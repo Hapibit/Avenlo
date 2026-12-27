@@ -1224,10 +1224,10 @@ export class GraphSessionStore {
       try {
         await selectionResult(remote.update(this.sessionId, state, controller.signal))
         if (this.unconfirmedSelection === state) this.unconfirmedSelection = undefined
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('publishSelection', error, controller.signal)
         if (!controller.signal.aborted && this.selectionKey === key) {
-          this.selectionKey = undefined
-          this.pendingSelectionEchoes.delete(key)
+          this.selectionKey = undefined; this.pendingSelectionEchoes.delete(key)
         }
       }
     })()

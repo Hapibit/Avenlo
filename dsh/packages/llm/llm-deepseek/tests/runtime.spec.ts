@@ -1271,8 +1271,9 @@ describe('DeepSeekAdapter against a mock server', () => {
     expect(server.headers[0]?.['x-deepseek-harness-compact']).toBe('1')
   })
 
-  it('switches dynamically from the configured low default through off to max', async () => {
+  it('switches dynamically from the configured low default through off and xhigh to max', async () => {
     const server = await mockServer([
+      { kind: 'sse', events: textEvents },
       { kind: 'sse', events: textEvents },
       { kind: 'sse', events: textEvents },
       { kind: 'sse', events: textEvents },
@@ -1296,6 +1297,14 @@ describe('DeepSeekAdapter against a mock server', () => {
     })
     await assemble(ctx,{
       model: 'deepseek-v4-flash',
+      reasoningEffort: brandString<ReasoningEffortId>('xhigh'),
+      messages: [createUserMessage({
+        content: [{ type: 'text', text: 'extra high' }],
+        source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      })],
+    })
+    await assemble(ctx,{
+      model: 'deepseek-v4-flash',
       reasoningEffort: brandString<ReasoningEffortId>('max'),
       messages: [createUserMessage({
         content: [{ type: 'text', text: 'one more time' }],
@@ -1311,6 +1320,10 @@ describe('DeepSeekAdapter against a mock server', () => {
     })
     expect(server.requests[1]).not.toHaveProperty('output_config')
     expect(server.requests[2]).toMatchObject({
+      thinking: { type: 'enabled' },
+      output_config: { effort: 'max' },
+    })
+    expect(server.requests[3]).toMatchObject({
       thinking: { type: 'enabled' },
       output_config: { effort: 'max' },
     })
@@ -1377,7 +1390,7 @@ describe('DeepSeekAdapter against a mock server', () => {
     expect(server.requests).toHaveLength(0)
   })
 
-  it.each(['high', 'max'])(
+  it.each(['high', 'xhigh', 'max'])(
     'rejects direct adapter effort %s before I/O when thinking is disabled',
     async (effort) => {
       const server = await mockServer([])
@@ -1848,6 +1861,7 @@ describe('plugin registration and config', () => {
             { id: brandString<ReasoningEffortId>('off'), name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
             { id: brandString<ReasoningEffortId>('low'), name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
             { id: brandString<ReasoningEffortId>('high'), name: 'High', description: 'The default balance for most tasks.' },
+            { id: brandString<ReasoningEffortId>('xhigh'), name: 'Extra High', description: 'Extended reasoning budget for complex tasks.' },
             { id: brandString<ReasoningEffortId>('max'), name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
           ],
           defaultEffort: brandString<ReasoningEffortId>('high'),
@@ -1870,7 +1884,7 @@ describe('plugin registration and config', () => {
     expect(info?.systemPromptUpdate).toBeUndefined()
   })
 
-  it.each(['off', 'low', 'max'] as const)('uses the configured %s reasoning default', async (effort) => {
+  it.each(['off', 'low', 'xhigh', 'max'] as const)('uses the configured %s reasoning default', async (effort) => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(DeepSeekAuth)
@@ -1885,6 +1899,7 @@ describe('plugin registration and config', () => {
             { id: brandString<ReasoningEffortId>('off'), name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
             { id: brandString<ReasoningEffortId>('low'), name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
             { id: brandString<ReasoningEffortId>('high'), name: 'High', description: 'The default balance for most tasks.' },
+            { id: brandString<ReasoningEffortId>('xhigh'), name: 'Extra High', description: 'Extended reasoning budget for complex tasks.' },
             { id: brandString<ReasoningEffortId>('max'), name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
           ],
           defaultEffort: brandString<ReasoningEffortId>(effort),
@@ -1914,7 +1929,7 @@ describe('plugin registration and config', () => {
       })
   })
 
-  it.each(['low', 'high', 'max'] as const)(
+  it.each(['low', 'high', 'xhigh', 'max'] as const)(
     'rejects configured reasoning effort %s when thinking is disabled',
     async (reasoningEffort) => {
       const ctx = new Context()
@@ -1929,7 +1944,7 @@ describe('plugin registration and config', () => {
     },
   )
 
-  it.each(['low', 'high', 'max'] as const)(
+  it.each(['low', 'high', 'xhigh', 'max'] as const)(
     'rejects disabled-thinking effort %s at the resolver boundary',
     (reasoningEffort) => {
       expect(() => resolveAdapterOptions({ thinking: 'disabled', reasoningEffort }))

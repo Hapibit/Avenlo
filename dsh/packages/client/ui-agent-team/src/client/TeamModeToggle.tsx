@@ -1,7 +1,7 @@
-/** Session-owned Agent Teams summary and settings inside the model menu. */
+/** Session-owned Agent Teams inline switch and settings pane inside the model menu. */
 
 import { useCallback, useId, useState } from 'react'
-import { IconChevronRightOutlineRegular, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-agent-team/client'
@@ -9,7 +9,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type { NS } from './locales.ts'
 import css from './TeamModeToggle.module.css'
 
-/** Session selection callbacks supplied to the Team settings pane. */
+/** Session selection callbacks supplied to the Team switch and settings pane. */
 export interface TeamModePaneInjected {
   /** Save the selection; null means success, otherwise the string describes the failure. */
   selectTeamMode: (enabled: boolean) => Promise<string | null>
@@ -17,17 +17,40 @@ export interface TeamModePaneInjected {
   requestDisableConfirmation: () => void
 }
 
-/** Full props of the model-menu Team summary. */
-export type TeamModeToggleProps = PropsRuntime<'conversation.input.model.options'> & PropsLocale<typeof NS>
+/** Full props of the model-menu inline Team switch. */
+export type TeamModeToggleProps = PropsRuntime<'conversation.input.model.options'>
+  & PropsLocale<typeof NS> & TeamModePaneInjected
 
 /** Full props of the model-menu Team settings pane. */
 export type TeamModePaneProps = PropsRuntime<'conversation.input.model.pane'>
   & PropsLocale<typeof NS> & TeamModePaneInjected
 
+function useTeamModeSwitch({
+  useProjection, dismiss, reportFailure, selectTeamMode, requestDisableConfirmation, t,
+}: Pick<TeamModePaneProps, 'useProjection' | 'dismiss' | 'reportFailure' | 'selectTeamMode' | 'requestDisableConfirmation' | 't'>) {
+  const mode = useProjection('agentTeam')
+  const modelSelection = useProjection('modelSelection')
+  const [pending, setPending] = useState(false)
+  const select = useCallback((enabled: boolean): void => {
+    if (!enabled && modelSelection !== undefined && modelSelection.lastUsed !== null) {
+      dismiss()
+      requestDisableConfirmation()
+      return
+    }
+    setPending(true)
+    void selectTeamMode(enabled).then((failure) => {
+      if (failure !== null) reportFailure(t('mode.failed', { message: failure }))
+    }, (error: unknown) => {
+      reportFailure(t('mode.failed', { message: error instanceof Error ? error.message : String(error) }))
+    }).finally(() => { setPending(false) })
+  }, [dismiss, modelSelection, reportFailure, requestDisableConfirmation, selectTeamMode, t])
+  return { mode, modelSelection, pending, select }
+}
+
 /**
- * Show the saved Team state and open its settings without changing the mode.
- * @param props - Session projection, pane navigation, and locale.
- * @returns the summary when Team mode is available on a root Session.
+ * Show the persisted Team switch directly inside the root model menu.
+ * @param props - Session projections, mode operations, menu dismissal, and locale.
+ * @returns the inline switch row when Team mode is available on a root Session.
  */
 export function TeamModeToggle(props: TeamModeToggleProps) {
   const addressedChild = props.useSession(snapshot => snapshot.subagent !== null)
@@ -36,22 +59,24 @@ export function TeamModeToggle(props: TeamModeToggleProps) {
   return <RootTeamModeSummary {...props} />
 }
 
-function RootTeamModeSummary({ useProjection, locked, openPane, t }: TeamModeToggleProps) {
-  const mode = useProjection('agentTeam')
+function RootTeamModeSummary({
+  useProjection, locked, dismiss, reportFailure, selectTeamMode, requestDisableConfirmation, t,
+}: TeamModeToggleProps) {
+  const { mode, modelSelection, pending, select } = useTeamModeSwitch({
+    useProjection, dismiss, reportFailure, selectTeamMode, requestDisableConfirmation, t,
+  })
   if (mode === undefined) return null
   return (
-    <button
-      type="button"
-      role="menuitem"
-      className={css.summary}
-      data-model-menu-pane="agent-team"
-      disabled={locked}
-      onClick={() => { openPane({ key: 'agent-team', title: t('command.title') }) }}
-    >
+    <div className={css.row} title={t('mode.description')}>
       <span className={css.summaryLabel}>{t('command.title')}</span>
-      <span className={css.state}>{t(mode.enabled ? 'mode.on' : 'mode.off')}</span>
-      <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />
-    </button>
+      <Switch
+        className={css.toggle}
+        checked={mode.enabled}
+        disabled={locked || pending || modelSelection === undefined}
+        label={t('command.title')}
+        onChange={select}
+      />
+    </div>
   )
 }
 
@@ -71,23 +96,10 @@ export function TeamModePane(props: TeamModePaneProps) {
 function RootTeamModePane({
   useProjection, locked, dismiss, reportFailure, selectTeamMode, requestDisableConfirmation, t,
 }: TeamModePaneProps) {
-  const mode = useProjection('agentTeam')
-  const modelSelection = useProjection('modelSelection')
-  const [pending, setPending] = useState(false)
+  const { mode, modelSelection, pending, select } = useTeamModeSwitch({
+    useProjection, dismiss, reportFailure, selectTeamMode, requestDisableConfirmation, t,
+  })
   const descriptionId = useId()
-  const select = useCallback((enabled: boolean): void => {
-    if (!enabled && modelSelection !== undefined && modelSelection.lastUsed !== null) {
-      dismiss()
-      requestDisableConfirmation()
-      return
-    }
-    setPending(true)
-    void selectTeamMode(enabled).then((failure) => {
-      if (failure !== null) reportFailure(t('mode.failed', { message: failure }))
-    }, (error: unknown) => {
-      reportFailure(t('mode.failed', { message: error instanceof Error ? error.message : String(error) }))
-    }).finally(() => { setPending(false) })
-  }, [dismiss, modelSelection, reportFailure, requestDisableConfirmation, selectTeamMode, t])
   if (mode === undefined) return null
   return (
     <div className={css.pane}>

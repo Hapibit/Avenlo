@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { ValidatedAppearance } from './appearance.ts'
 import type { PetAssets } from './assets.ts'
 import { AutomaticWhisperLease } from './automatic-whisper-lease.ts'
@@ -59,7 +60,9 @@ export interface PetStoreMutationHost {
 }
 
 function compareRevision(current: PetState, expected: number): void {
-  if (current.revision !== expected) throw new Error('pet: revision conflict')
+  if (current.revision !== expected) {
+    throw new RemoteError('pet/revision-conflict', 'pet: revision conflict', {})
+  }
 }
 
 function wasRevoked(pending: Pending): boolean {

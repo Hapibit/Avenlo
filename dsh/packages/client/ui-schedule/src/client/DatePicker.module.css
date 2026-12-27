@@ -109,3 +109,15 @@
 .blank {
   height: 28px;
 }
+
+@media (pointer: coarse) {
+  .nav {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .cell,
+  .blank {
+    min-height: 44px;
+  }
+}

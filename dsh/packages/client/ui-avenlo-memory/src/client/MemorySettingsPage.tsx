@@ -3,9 +3,7 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import {
   Button,
   Checkbox,
-  PathLabel,
   SegmentedControl,
-  SettingsForm,
   SettingsValueField,
   type SegmentedControlOption,
   type SettingsFieldState,
@@ -25,6 +23,20 @@ export type MemorySettingsPageProps = Pick<PropsRuntime<'settings.section'>, 'us
 
 type PrimaryRetrievalMode = 'lexical' | 'api'
 type ApiEmbeddingProvider = Exclude<MemoryEmbeddingMode, 'lexical'>
+
+const MEMORY_SETTINGS_PENDING_TIMEOUT_MS = 10_000
+
+/**
+ * Collapse long directory prefixes into an ellipsis-prefixed tail (e.g. `…/avenlo/memory`)
+ * while preserving the full path for tooltips and clipboard copy actions.
+ */
+export function formatCompactMemoryPath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0) return ''
+  const segments = trimmed.split(/[\\/]+/u).filter(Boolean)
+  if (segments.length <= 2) return trimmed
+  return `…/${segments.slice(-2).join('/')}`
+}
 
 const MODE_DESC_KEYS: Readonly<Record<MemoryEmbeddingMode, MemoryKey>> = {
   lexical: 'memoryModeLexicalDesc',
@@ -49,10 +61,8 @@ type EmbeddingTextFieldKey =
   | 'remoteEndpoint'
   | 'remoteModel'
   | 'remoteApiKeyEnv'
-  | 'remoteDimensions'
   | 'endpoint'
   | 'model'
-  | 'dimensions'
 
 type ScopeToggleFieldKey = 'remoteAuthorizeGlobal' | 'authorizeGlobal' | 'remoteAuthorizeSession' | 'authorizeSession'
 
@@ -161,8 +171,8 @@ export function MemorySettingsPage({
   useWorkspaces,
   embedding,
   useEmbeddingSettings,
+  retryConfig,
   readStorageDir,
-  warmVectors,
   t,
 }: MemorySettingsPageProps): JSX.Element {
   const state = useEmbeddingSettings(snapshot => snapshot)
@@ -173,7 +183,6 @@ export function MemorySettingsPage({
   const remoteWorkspaceIdsRef = useRef<readonly string[]>(state.remoteWorkspaceIds)
   remoteWorkspaceIdsRef.current = state.remoteWorkspaceIds
   const [copiedPath, setCopiedPath] = useState(false)
-  const [warmStatusText, setWarmStatusText] = useState<string | null>(null)
   const lastApiProviderRef = useRef<ApiEmbeddingProvider>(
     state.mode !== 'lexical'
       ? state.mode
@@ -189,9 +198,30 @@ export function MemorySettingsPage({
     lastApiProviderRef.current = state.mode
   }
   const copyTimerRef = useRef<number | undefined>(undefined)
+  const discardRef = useRef(embedding.discard)
+  discardRef.current = embedding.discard
+  const [formPendingTimedOut, setFormPendingTimedOut] = useState(false)
+  const [storagePendingTimedOut, setStoragePendingTimedOut] = useState(false)
 
-  const { data: rawStorageDir } = useAbortableResource(
-    signal => (readStorageDir === undefined ? Promise.resolve(undefined) : readStorageDir(signal)),
+  const {
+    data: rawStorageDir,
+    loading: storageLoading,
+    error: storageError,
+    refresh: refreshStorageDir,
+  } = useAbortableResource(
+    async (signal) => {
+      if (readStorageDir === undefined) return undefined
+      try {
+        return await readStorageDir(signal)
+      } catch (error: unknown) {
+        if (typeof error === 'object' && error !== null && Reflect.get(error, 'name') === 'AbortError') {
+          const aborted = new Error(t('memoryStorageReadAborted'))
+          aborted.name = 'AbortError'
+          throw aborted
+        }
+        throw error
+      }
+    },
     [readStorageDir],
     {
       enabled: readStorageDir !== undefined,
@@ -203,30 +233,48 @@ export function MemorySettingsPage({
   )
   const storageDir = typeof rawStorageDir === 'string' && rawStorageDir.trim() !== '' ? rawStorageDir : undefined
 
-  const { loading: warmingVectors, refresh: refreshWarmVectors } = useAbortableResource(
-    signal => (warmVectors === undefined ? Promise.resolve({ warmed: 0, skipped: true }) : warmVectors(signal)),
-    [warmVectors],
-    {
-      enabled: warmVectors !== undefined,
-      immediate: false,
-      onSuccess: (res) => {
-        setWarmStatusText(res.warmed > 0 ? t('memoryWarmVectorsDone', { count: res.warmed }) : t('memoryWarmVectorsUpToDate'))
-      },
-      onError: () => {
-        setWarmStatusText(t('memoryWarmVectorsFailed'))
-      },
-    },
-  )
+  const formLoading = !state.available && state.formStatus === 'loading'
+  useEffect(() => {
+    if (!formLoading) {
+      setFormPendingTimedOut(false)
+      return
+    }
+    const timer = window.setTimeout(() => { setFormPendingTimedOut(true) }, MEMORY_SETTINGS_PENDING_TIMEOUT_MS)
+    return () => { window.clearTimeout(timer) }
+  }, [formLoading])
+
+  useEffect(() => {
+    if (!storageLoading || storageDir !== undefined) {
+      setStoragePendingTimedOut(false)
+      return
+    }
+    const timer = window.setTimeout(() => { setStoragePendingTimedOut(true) }, MEMORY_SETTINGS_PENDING_TIMEOUT_MS)
+    return () => { window.clearTimeout(timer) }
+  }, [storageLoading, storageDir])
 
   useEffect(() => () => {
     if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current)
+    discardRef.current()
   }, [])
 
-  const runWarmVectors = useCallback((): void => {
-    if (warmVectors === undefined || warmingVectors) return
-    setWarmStatusText(null)
-    refreshWarmVectors()
-  }, [refreshWarmVectors, warmVectors, warmingVectors])
+  const handleRetryUnavailable = useCallback((): void => {
+    setFormPendingTimedOut(false)
+    setStoragePendingTimedOut(false)
+    if (readStorageDir !== undefined) refreshStorageDir()
+    if (retryConfig !== undefined) {
+      void Promise.resolve(retryConfig()).catch((error: unknown) => {
+        console.debug('[avenlo-memory] settings config retry failed:', error instanceof Error ? error.message : String(error))
+      })
+    }
+  }, [readStorageDir, refreshStorageDir, retryConfig])
+
+  const storageErrorText = storageError === null
+    ? null
+    : storageError.name === 'AbortError'
+      ? t('memoryStorageReadAborted')
+      : storageError.message.trim().length > 0
+        ? `${t('memoryStorageReadFailed')} ${storageError.message.trim()}`
+        : t('memoryStorageReadFailed')
 
   const copyStoragePath = useCallback((): void => {
     if (storageDir === undefined || storageDir.trim().length === 0) return
@@ -319,6 +367,10 @@ export function MemorySettingsPage({
 
   const primaryMode: PrimaryRetrievalMode = state.mode === 'lexical' ? 'lexical' : 'api'
   const activeApiProvider: ApiEmbeddingProvider = state.mode === 'lexical' ? lastApiProviderRef.current : state.mode
+  const isOfflineMode = state.mode === 'lexical' || state.mode === 'local'
+  const recallStrategyDescKey: MemoryKey = state.recallStrategy === 'model-first' && isOfflineMode
+    ? 'memoryRecallModelFirstOfflineDesc'
+    : RECALL_STRATEGY_DESC_KEYS[state.recallStrategy]
 
   const modeOptions: readonly SegmentedControlOption<PrimaryRetrievalMode>[] = [
     { value: 'lexical', label: t('memoryModeLexicalChoice') },
@@ -365,29 +417,41 @@ export function MemorySettingsPage({
         <h3 id="avenlo-memory-storage-heading" className={css.infoTitle}>{t('memoryStorageGroup')}</h3>
         <p className={css.infoIntro}>{t('memoryStorageIntro')}</p>
       </div>
-      <div className={css.pathBox}>
-        <div className={css.pathMeta}>
-          <span className={css.pathCaption}>{t('memoryStoragePathLabel')}</span>
-          {storageDir !== undefined ? (
-            <code className={css.storagePathCode} title={storageDir}>{storageDir}</code>
-          ) : (
-            <code className={css.storagePathFallback}>{t('memoryStoragePathFallback')}</code>
-          )}
+      {storageErrorText !== null && (
+        <div className={css.stateRow} role="alert">
+          <p className={css.error}>{storageErrorText}</p>
+          <Button variant="outline" size="sm" onClick={refreshStorageDir}>{t('memorySettingsRetry')}</Button>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={storageDir === undefined || storageDir.trim().length === 0}
-          title={storageDir === undefined ? t('memoryStoragePathFallback') : undefined}
-          onClick={copyStoragePath}
-        >
-          {copiedPath ? t('memoryStorageCopied') : t('memoryStorageCopyPath')}
-        </Button>
-      </div>
-      <details className={css.fileDisclosure}>
-        <summary className={css.fileDisclosureSummary}>
-          <span className={css.filesCaption}>{t('memoryStorageFilesHeading')}</span>
-        </summary>
+      )}
+      {storageErrorText === null && storagePendingTimedOut && storageDir === undefined && (
+        <div className={css.stateRow} role="status">
+          <p className={css.hint}>{t('memoryStoragePendingTimeout')}</p>
+          <Button variant="outline" size="sm" onClick={refreshStorageDir}>{t('memorySettingsRetry')}</Button>
+        </div>
+      )}
+      <div className={css.storageBody}>
+        <div className={css.pathBox}>
+          <div className={css.pathMeta}>
+            <span className={css.pathCaption}>{t('memoryStoragePathLabel')}</span>
+            {storageDir !== undefined ? (
+              <code className={css.storagePathCode} title={storageDir} data-full-path={storageDir}>
+                {formatCompactMemoryPath(storageDir)}
+              </code>
+            ) : (
+              <code className={css.storagePathFallback}>{t('memoryStoragePathFallback')}</code>
+            )}
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={storageDir === undefined || storageDir.trim().length === 0}
+            title={storageDir === undefined ? t('memoryStoragePathFallback') : undefined}
+            onClick={copyStoragePath}
+          >
+            {copiedPath ? t('memoryStorageCopied') : t('memoryStorageCopyPath')}
+          </Button>
+        </div>
+        <h4 className={css.filesCaption}>{t('memoryStorageFilesHeading')}</h4>
         <ul className={css.fileList}>
           {STORAGE_FILE_CATEGORIES.map(item => (
             <li key={item.titleKey} className={css.fileItem}>
@@ -399,7 +463,7 @@ export function MemorySettingsPage({
             </li>
           ))}
         </ul>
-      </details>
+      </div>
     </section>
   )
 
@@ -481,190 +545,215 @@ export function MemorySettingsPage({
         )}
       </header>
 
-      <SettingsForm
-        labels={{
-          unavailable: t('memorySettingsUnavailable'),
-          readOnly: t('memorySettingsReadOnly'),
-          saveFailed: t('memorySettingsSaveFailed'),
-          save: t('memorySettingsSave'),
-          saving: t('memorySettingsSaving'),
-        }}
-        state={state}
-        onSave={embedding.save}
-        onDiscard={embedding.discard}
-      >
-        <section className={css.card} aria-labelledby="avenlo-memory-retrieval-heading">
-          <div className={css.modeBlock}>
-            <h3 id="avenlo-memory-retrieval-heading" className={css.modeLabel}>{t('memoryEmbeddingModeLabel')}</h3>
-            <SegmentedControl
-              id="avenlo-memory-embedding-mode"
-              label={t('memoryEmbeddingModeLabel')}
-              value={primaryMode}
-              disabled={disabled}
-              options={modeOptions}
-              onChange={handlePrimaryModeChange}
-              className={css.modeControl}
-            />
-          </div>
-
-          <div
-            id={`avenlo-memory-embedding-mode-${primaryMode}-panel`}
-            role="tabpanel"
-            aria-labelledby={`avenlo-memory-embedding-mode-${primaryMode}`}
-            className={css.modePanel}
-          >
-            {primaryMode === 'api' && state.mode !== 'bailian' && renderApiProviderSelect()}
-
-            <div className={css.modeSummary}>
-              <p className={css.modeDesc}>{t(MODE_DESC_KEYS[state.mode])}</p>
+      {state.available ? (
+        <div className={css.formBody}>
+          {!state.writable && (
+            <p className={css.hint} role="status">{t('memorySettingsReadOnly')}</p>
+          )}
+          <section className={css.card} aria-labelledby="avenlo-memory-retrieval-heading">
+            <div className={css.modeBlock}>
+              <h3 id="avenlo-memory-retrieval-heading" className={css.modeLabel}>{t('memoryEmbeddingModeLabel')}</h3>
+              <SegmentedControl
+                id="avenlo-memory-embedding-mode"
+                label={t('memoryEmbeddingModeLabel')}
+                value={primaryMode}
+                disabled={disabled}
+                options={modeOptions}
+                onChange={handlePrimaryModeChange}
+                className={css.modeControl}
+              />
             </div>
 
-            {state.mode === 'bailian' && (
-              <div className={css.fieldGridThree}>
-                {renderApiProviderSelect()}
-                <SelectMenu
-                  id="avenlo-memory-bailian-region"
-                  label={t('memoryBailianRegion')}
-                  value={state.region}
-                  disabled={disabled}
-                  options={regionOptions}
-                  className={css.field}
-                  triggerClassName={css.selectMenuTrigger}
-                  onChange={handleRegionChange}
-                />
-                <SelectMenu
-                  id="avenlo-memory-bailian-model"
-                  label={t('memoryBailianModel')}
-                  value={state.bailianModel}
-                  disabled={disabled}
-                  options={modelOptions}
-                  className={css.field}
-                  triggerClassName={css.selectMenuTrigger}
-                  onChange={handleBailianModelChange}
-                />
-              </div>
-            )}
-
-            {state.showRemote && renderValueFields([
-              { id: 'avenlo-memory-remote-endpoint', field: 'remoteEndpoint', labelKey: 'memoryRemoteEndpoint', hintKey: 'memoryRemoteEndpointHint', placeholderKey: 'memoryRemoteEndpointExample', invalidLabelKey: 'memoryRemoteInvalidEndpoint', valueState: state.remoteEndpoint },
-              { id: 'avenlo-memory-remote-model', field: 'remoteModel', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryRemoteIncomplete', valueState: state.remoteModel },
-              { id: 'avenlo-memory-remote-apikey-env', field: 'remoteApiKeyEnv', labelKey: 'memoryRemoteApiKeyEnv', hintKey: 'memoryRemoteApiKeyEnvHint', placeholderKey: 'memoryRemoteApiKeyEnvExample', invalidLabelKey: 'memoryRemoteApiKeyEnvInvalid', valueState: state.remoteApiKeyEnv },
-              { id: 'avenlo-memory-remote-dimensions', field: 'remoteDimensions', labelKey: 'memoryLocalDimensions', hintKey: 'memoryLocalDimensionsHint', invalidLabelKey: 'memoryLocalInvalidDimensions', valueState: state.remoteDimensions },
-            ])}
-
-            {state.showLocal && renderValueFields([
-              { id: 'avenlo-memory-local-endpoint', field: 'endpoint', labelKey: 'memoryLocalEndpoint', hintKey: 'memoryLocalEndpointHint', placeholderKey: 'memoryLocalEndpointExample', invalidLabelKey: 'memoryLocalInvalidEndpoint', valueState: state.endpoint },
-              { id: 'avenlo-memory-local-model', field: 'model', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryLocalIncomplete', valueState: state.model },
-              { id: 'avenlo-memory-local-dimensions', field: 'dimensions', labelKey: 'memoryLocalDimensions', hintKey: 'memoryLocalDimensionsHint', invalidLabelKey: 'memoryLocalInvalidDimensions', valueState: state.dimensions },
-            ])}
-          </div>
-
-          {state.remoteIncomplete && (
-            <p role="status" className={state.remoteEndpoint.text.trim() === '' && state.remoteModel.text.trim() === '' ? css.hint : css.error}>
-              {t('memoryRemoteIncomplete')}
-            </p>
-          )}
-          <div className={css.modeBlock}>
-            <h3 className={css.modeLabel}>{t('memoryRecallStrategyLabel')}</h3>
-            <SegmentedControl
-              id="avenlo-memory-recall-strategy"
-              label={t('memoryRecallStrategyLabel')}
-              value={state.recallStrategy}
-              disabled={disabled}
-              options={strategyOptions}
-              onChange={handleRecallStrategyChange}
-              className={css.modeControl}
-            />
-            <p className={css.hint} aria-live="polite">{t(RECALL_STRATEGY_DESC_KEYS[state.recallStrategy])}</p>
-          </div>
-          {warmVectors !== undefined && state.configured && state.savedMode !== 'lexical' && (
-            <div className={css.discardRow}>
-              <Button variant="outline" size="sm" disabled={warmingVectors || state.saving} onClick={runWarmVectors}>
-                {warmingVectors ? t('memoryWarmVectorsBusy') : t('memoryWarmVectorsAction')}
-              </Button>
-              {warmStatusText !== null && <span role="status" className={css.hint}>{warmStatusText}</span>}
-            </div>
-          )}
-          {state.incomplete && (
-            <p
-              role="status"
-              className={
-                state.endpoint.text.trim() === '' && state.model.text.trim() === ''
-                  ? css.hint
-                  : css.error
-              }
+            <div
+              id={`avenlo-memory-embedding-mode-${primaryMode}-panel`}
+              role="tabpanel"
+              aria-labelledby={`avenlo-memory-embedding-mode-${primaryMode}`}
+              className={css.modePanel}
             >
-              {t('memoryLocalIncomplete')}
-            </p>
-          )}
-        </section>
-        {(state.mode === 'bailian' || remote) && (
-          <section className={css.card} aria-labelledby="avenlo-memory-authorization-heading">
-            <h3 id="avenlo-memory-authorization-heading" className={css.infoTitle}>{t('memoryAuthorizationGroup')}</h3>
-            <p id={privacyId} className={css.privacyCallout}>
-              {t(remote ? 'memoryRemotePrivacyNotice' : 'memoryBailianPrivacyNotice')}
-            </p>
-            <fieldset className={css.scopeSection} aria-labelledby="avenlo-memory-scope-heading">
-              <div className={css.scopeInner}>
-                <div className={css.scopeHeader}>
-                  <h4 id="avenlo-memory-scope-heading">{t(remote ? 'memoryRemoteScopeHeading' : 'memoryBailianScopeHeading')}</h4>
-                  <span className={css.scopeCountTag}>
-                    {selectedScopeCount > 0
-                      ? t('memoryScopeSelectedCount', { count: selectedScopeCount })
-                      : t('memoryScopeNoneSelected')}
-                  </span>
-                </div>
+              {primaryMode === 'api' && state.mode !== 'bailian' && renderApiProviderSelect()}
 
-                <div className={css.scopeList}>
-                  {scopeToggleRows.map(row => (
-                    <div key={row.id} className={css.scopeRow}>
-                      <ScopeToggleCheckbox
-                        field={row.field}
-                        checked={row.checked}
-                        disabled={disabled}
-                        label={t(row.labelKey)}
-                        onToggle={handleScopeToggle}
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div className={css.workspaceSubsection}>
-                  <h4 className={css.subsectionTitle}>{t('memoryWorkspaceScopesLabel')}</h4>
-                  {workspaces.length === 0 ? (
-                    <p className={css.hint}>{t('memoryNoRegisteredWorkspaces')}</p>
-                  ) : (
-                    <ul className={css.workspaceList}>
-                      {workspaces.map(ws => (
-                        <li key={ws.workspaceId} className={`${css.scopeRow} ${css.scopeWorkspaceRow}`}>
-                          <WorkspaceScopeCheckbox
-                            workspaceId={ws.workspaceId}
-                            checked={selectedIds.includes(ws.workspaceId)}
-                            disabled={disabled}
-                            label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
-                            onToggle={handleWorkspaceScopeToggle}
-                          />
-                          <PathLabel path={ws.path} className={css.workspacePath} />
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+              <div className={css.modeSummary}>
+                <p className={css.modeDesc}>{t(MODE_DESC_KEYS[state.mode])}</p>
               </div>
-            </fieldset>
+
+              {state.mode === 'bailian' && (
+                <div className={css.fieldGridThree}>
+                  {renderApiProviderSelect()}
+                  <SelectMenu
+                    id="avenlo-memory-bailian-region"
+                    label={t('memoryBailianRegion')}
+                    value={state.region}
+                    disabled={disabled}
+                    options={regionOptions}
+                    className={css.field}
+                    triggerClassName={css.selectMenuTrigger}
+                    onChange={handleRegionChange}
+                  />
+                  <SelectMenu
+                    id="avenlo-memory-bailian-model"
+                    label={t('memoryBailianModel')}
+                    value={state.bailianModel}
+                    disabled={disabled}
+                    options={modelOptions}
+                    className={css.field}
+                    triggerClassName={css.selectMenuTrigger}
+                    onChange={handleBailianModelChange}
+                  />
+                </div>
+              )}
+
+              {state.showRemote && renderValueFields([
+                { id: 'avenlo-memory-remote-endpoint', field: 'remoteEndpoint', labelKey: 'memoryRemoteEndpoint', hintKey: 'memoryRemoteEndpointHint', placeholderKey: 'memoryRemoteEndpointExample', invalidLabelKey: 'memoryRemoteInvalidEndpoint', valueState: state.remoteEndpoint },
+                { id: 'avenlo-memory-remote-model', field: 'remoteModel', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryRemoteIncomplete', valueState: state.remoteModel },
+                { id: 'avenlo-memory-remote-apikey-env', field: 'remoteApiKeyEnv', labelKey: 'memoryRemoteApiKeyEnv', hintKey: 'memoryRemoteApiKeyEnvHint', placeholderKey: 'memoryRemoteApiKeyEnvExample', invalidLabelKey: 'memoryRemoteApiKeyEnvInvalid', valueState: state.remoteApiKeyEnv },
+              ])}
+
+              {state.showLocal && renderValueFields([
+                { id: 'avenlo-memory-local-endpoint', field: 'endpoint', labelKey: 'memoryLocalEndpoint', hintKey: 'memoryLocalEndpointHint', placeholderKey: 'memoryLocalEndpointExample', invalidLabelKey: 'memoryLocalInvalidEndpoint', valueState: state.endpoint },
+                { id: 'avenlo-memory-local-model', field: 'model', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryLocalIncomplete', valueState: state.model },
+              ])}
+            </div>
+
+            {state.remoteIncomplete && (
+              <p role="status" className={state.remoteEndpoint.text.trim() === '' && state.remoteModel.text.trim() === '' ? css.hint : css.error}>
+                {t('memoryRemoteIncomplete')}
+              </p>
+            )}
+            <div className={css.modeBlock}>
+              <h3 className={css.modeLabel}>{t('memoryRecallStrategyLabel')}</h3>
+              <SegmentedControl
+                id="avenlo-memory-recall-strategy"
+                label={t('memoryRecallStrategyLabel')}
+                value={state.recallStrategy}
+                disabled={disabled}
+                options={strategyOptions}
+                onChange={handleRecallStrategyChange}
+                className={css.modeControl}
+              />
+              <p className={css.hint} aria-live="polite">{t(recallStrategyDescKey)}</p>
+            </div>
+            {state.incomplete && (
+              <p
+                role="status"
+                className={
+                  state.endpoint.text.trim() === '' && state.model.text.trim() === ''
+                    ? css.hint
+                    : css.error
+                }
+              >
+                {t('memoryLocalIncomplete')}
+              </p>
+            )}
           </section>
-        )}
-        {storageCard}
-        {state.failed && (
-          <div className={css.discardRow}>
-            <Button variant="outline" size="sm" onClick={embedding.discard}>
-              {t('memorySettingsDiscard')}
+          {(state.mode === 'bailian' || remote) && (
+            <section className={css.card} aria-labelledby="avenlo-memory-authorization-heading">
+              <h3 id="avenlo-memory-authorization-heading" className={css.infoTitle}>{t('memoryAuthorizationGroup')}</h3>
+              <p id={privacyId} className={css.privacyCallout}>
+                {t(remote ? 'memoryRemotePrivacyNotice' : 'memoryBailianPrivacyNotice')}
+              </p>
+              <fieldset className={css.scopeSection} aria-labelledby="avenlo-memory-scope-heading">
+                <div className={css.scopeInner}>
+                  <div className={css.scopeHeader}>
+                    <h4 id="avenlo-memory-scope-heading">{t(remote ? 'memoryRemoteScopeHeading' : 'memoryBailianScopeHeading')}</h4>
+                    <span className={css.scopeCountTag}>
+                      {selectedScopeCount > 0
+                        ? t('memoryScopeSelectedCount', { count: selectedScopeCount })
+                        : t('memoryScopeNoneSelected')}
+                    </span>
+                  </div>
+
+                  <div className={css.scopeList}>
+                    {scopeToggleRows.map(row => (
+                      <div key={row.id} className={css.scopeRow}>
+                        <ScopeToggleCheckbox
+                          field={row.field}
+                          checked={row.checked}
+                          disabled={disabled}
+                          label={t(row.labelKey)}
+                          onToggle={handleScopeToggle}
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className={css.workspaceSubsection}>
+                    <h4 className={css.subsectionTitle}>{t('memoryWorkspaceScopesLabel')}</h4>
+                    {workspaces.length === 0 ? (
+                      <p className={css.hint}>{t('memoryNoRegisteredWorkspaces')}</p>
+                    ) : (
+                      <ul className={css.workspaceList}>
+                        {workspaces.map(ws => (
+                          <li key={ws.workspaceId} className={`${css.scopeRow} ${css.scopeWorkspaceRow}`}>
+                            <WorkspaceScopeCheckbox
+                              workspaceId={ws.workspaceId}
+                              checked={selectedIds.includes(ws.workspaceId)}
+                              disabled={disabled}
+                              label={t(remote ? 'memoryRemoteAuthorizeWorkspaceItem' : 'memoryAuthorizeWorkspaceItem', { workspace: ws.title })}
+                              onToggle={handleWorkspaceScopeToggle}
+                            />
+                            <code className={`${css.storagePathCode} ${css.workspacePath}`} title={ws.path} data-full-path={ws.path}>
+                              {formatCompactMemoryPath(ws.path)}
+                            </code>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </fieldset>
+            </section>
+          )}
+          {storageCard}
+          <div className={css.saveBar} data-dirty={state.dirty ? 'true' : undefined}>
+            {state.failed && (
+              <p className={css.saveError} role="status">{t('memorySettingsSaveFailed')}</p>
+            )}
+            {state.failed && (
+              <Button variant="outline" size="sm" onClick={embedding.discard}>
+                {t('memorySettingsDiscard')}
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              className={css.saveBtn}
+              disabled={!state.dirty || state.invalid || state.saving}
+              onClick={embedding.save}
+            >
+              {state.saving ? t('memorySettingsSaving') : t('memorySettingsSave')}
             </Button>
           </div>
-        )}
-      </SettingsForm>
-
-      {!state.available && storageCard}
+        </div>
+      ) : (
+        <>
+          <section
+            className={`${css.card} ${css.stateCard}`}
+            role="status"
+            aria-live="polite"
+            data-memory-settings-state={formLoading ? (formPendingTimedOut ? 'timeout' : 'loading') : 'unavailable'}
+          >
+            {formLoading ? (
+              formPendingTimedOut ? (
+                <>
+                  <p className={css.stateMessage}>{t('memorySettingsPendingTimeout')}</p>
+                  <p className={css.stateHint}>{t('memorySettingsPendingHint')}</p>
+                  <div className={css.stateRow}>
+                    <Button variant="outline" size="sm" onClick={handleRetryUnavailable}>{t('memorySettingsRetry')}</Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className={css.stateHint}>{t('memorySettingsLoading')}</p>
+                  <div className={css.skeletonBlock} aria-hidden="true" />
+                  <div className={css.skeletonBlock} aria-hidden="true" />
+                </>
+              )
+            ) : (
+              <p className={css.stateMessage}>{t('memorySettingsUnavailable')}</p>
+            )}
+          </section>
+          {storageCard}
+        </>
+      )}
     </section>
   )
 }

@@ -1620,6 +1620,8 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   EstimateLayer1SavingsOptions: 'Layer-1 savings estimation options are owned by packages/compaction/compaction-tool-result-pruner/README.md',
   Layer1SavingsEstimate: 'Layer-1 savings estimate payload is owned by packages/compaction/compaction-tool-result-pruner/README.md',
   ToolResultPruneOutcome: 'Layer-1 tool-result pruning outcome is owned by packages/compaction/compaction-tool-result-pruner/README.md',
+  MemoryBackupImportInput: 'memory backup import input is owned by packages/avenlo/memory/README.md',
+  MemoryOwnerBackupImportInput: 'owner memory backup import input is owned by packages/avenlo/memory/README.md',
   MemoryCategory: 'memory category is owned by packages/avenlo/memory/README.md',
   MemoryConsolidateResult: 'memory consolidation outcome is owned by packages/avenlo/memory/README.md',
   MemoryCue: 'memory cue record is owned by packages/avenlo/memory/README.md',

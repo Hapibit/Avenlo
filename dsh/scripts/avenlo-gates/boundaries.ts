@@ -492,8 +492,9 @@ export function findPotetoBoundaryViolationsFromAst(
   sf: ts.SourceFile,
 ): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
+  const category = classifyAvenloFile(norm)
 
-  if (norm.startsWith('packages/avenlo/') || norm.startsWith('packages/api/session-controller/src/')) {
+  if ((category === 'host' || category === 'session-controller') && !norm.includes('/__tests__/')) {
     violations.push(...findPlanModeViolationsFromAst(norm, sf))
   }
 
@@ -562,7 +563,7 @@ export function findPotetoBoundaryViolationsFromAst(
     }
   }
 
-  if (classifyAvenloFile(norm) === 'host' && !norm.includes('/__tests__/') && !REFLECT_APPLY_ALLOWLIST.has(norm)) {
+  if (category === 'host' && !norm.includes('/__tests__/') && !REFLECT_APPLY_ALLOWLIST.has(norm)) {
     const scanReflectApply = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && isReflectApplyCall(node)) {
         addViolation(

@@ -673,9 +673,13 @@ function registerToolPairOnAgent(
   }
 }
 
+function isQqDesktopToolsEnabledPreset(agentPreset: string | undefined): boolean {
+  return agentPreset === 'chat' || agentPreset === 'super-agent'
+}
+
 /**
- * Mount `avenlo_qq_list_contacts` and `avenlo_qq_send` synchronously onto live root `chat`-preset
- * desktop agents on `ctx` (zero QQ tools in `standard` or other presets, zero global fallback).
+ * Mount `avenlo_qq_list_contacts` and `avenlo_qq_send` synchronously onto live root `chat` / `super-agent`
+ * desktop agents on `ctx` (zero QQ tools in `standard` / `minimal` / other presets or subagents, zero global fallback).
  * Returns an idempotent disposer that unregisters all installed tools.
  * @param ctx - Host Cordis context exposing `inject(['agents', 'tools'], ...)`.
  * @param deps - QQ chat service and runtime status accessors.
@@ -695,7 +699,7 @@ export function attachQqDesktopTools(ctx: StructuralHostToolsContext, deps: QqDe
       const install = (candidate: unknown): void => {
         if (disposed || !isDesktopAgent(candidate) || byAgent.has(candidate)) return
         if (!isLiveRootDesktopAgent(rawAgents, candidate)) return
-        if (candidate.session?.header?.agentPreset !== 'chat') return
+        if (!isQqDesktopToolsEnabledPreset(candidate.session?.header?.agentPreset)) return
         const undo = registerToolPairOnAgent(candidate, rawAgents, deps, ctx)
         byAgent.set(candidate, undo)
       }

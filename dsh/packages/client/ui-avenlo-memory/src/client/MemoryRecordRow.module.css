@@ -117,6 +117,17 @@ ul > li.record {
   .controls .details span { display: inline; }
 }
 
+@media (pointer: coarse) {
+  .controls .iconButton,
+  .controls .details {
+    min-width: 44px;
+    min-height: 44px;
+    height: auto;
+  }
+  .controls .iconButton { width: 44px; height: 44px; }
+  .confirmation button { min-height: 44px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .details svg { transition: none; }
 }

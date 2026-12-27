@@ -164,7 +164,7 @@ async function createHybridHarness(backend: ObservationBackend) {
 
   ctx.provide('avenloObservationBackend', backend)
   ctx.llm.registerAdapter(['mock'], new ImageCapableMockAdapter())
-  await ctx.plugin(observation)
+  await ctx.plugin(observation, { enableControl: true })
   const loop = await mountChatAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('hybrid-root-1'), { provider: 'mock', model: 'mock' })
 

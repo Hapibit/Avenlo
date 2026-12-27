@@ -28,6 +28,18 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
 
+type DesktopOs = 'mac' | 'windows' | 'other'
+
+function detectDesktopOs(): DesktopOs {
+  const platform = typeof navigator !== 'undefined' ? navigator.platform : ''
+  const source = platform.length > 0
+    ? platform
+    : (typeof navigator !== 'undefined' ? navigator.userAgent : '')
+  if (/Mac|Darwin/i.test(source)) return 'mac'
+  if (/Win/i.test(source)) return 'windows'
+  return 'other'
+}
+
 /**
  * 渲染麦克风权限被拒或缺失授权时的本地诊断与系统设置跳转引导。
  * @param props - 包含宿主权限异常标识与本地化翻译函数。
@@ -55,8 +67,9 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
     }
   }, [])
   const { t } = props
-  const mac = /Mac/i.test(navigator.platform)
+  const desktopOs = detectDesktopOs()
   const desktop = window.location.protocol === 'dsh-app:'
+  const canOpenSystemSettings = desktop && (desktopOs === 'mac' || desktopOs === 'windows')
   const missing = desktop && props.hostIssue === 'missing-audio-entitlement'
 
   const handleOpenSettings = useCallback(() => {
@@ -69,7 +82,9 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
       try {
         const opened = await openMicrophonePrivacySettings(signal)
         if (signal?.aborted) return
-        if (!opened) throw new Error(t('recovery.openSettingsFailed'))
+        if (!opened) {
+          throw new Error(t(desktopOs === 'windows' ? 'recovery.openSettingsFailedWindows' : 'recovery.openSettingsFailed'))
+        }
         setNotice(t('recovery.settingsOpened'))
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) return
@@ -79,7 +94,7 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
         if (!signal?.aborted) setOpeningSettings(false)
       }
     })()
-  }, [t])
+  }, [desktopOs, t])
 
   const handleTestMicrophone = useCallback(() => {
     if (checkingRef.current || missing) return
@@ -116,11 +131,11 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
         {missing
           ? props.t('recovery.missingEntitlement')
           : desktop
-            ? props.t('recovery.desktopHint')
+            ? props.t(desktopOs === 'windows' ? 'recovery.desktopHintWindows' : 'recovery.desktopHint')
             : props.t('recovery.browserHint')}
       </div>
       <div className={css.recoveryActions}>
-        {desktop && mac
+        {canOpenSystemSettings
           ? (
             <Button
               size="sm"

@@ -182,6 +182,32 @@ it('denies child mood and posture writes while leaving global mood and root post
   await child.dispose()
 })
 
+it('rejects out-of-range mood deltas with ToolArgsError [-1, 1] guidance and accepts boundary values', async () => {
+  const h = await fixture()
+  const invokeMood = (args: object) => executeSingleTool(h.ctx, {
+    name: 'avenlo_companion_mood',
+    arguments: args,
+    agent: h.first,
+    callId: ToolCallId('mood-range'),
+    signal: new AbortController().signal,
+  })
+  const before = ownerUi(h.ctx).current(h.first, new AbortController().signal).current.mood
+  for (const badArgs of [
+    { reason: '超上界', energy_delta: 20 },
+    { reason: '超下界', warmth_delta: -1.01 },
+    { reason: '别名超界', calmDelta: 1.5 },
+  ]) {
+    const res = await invokeMood(badArgs)
+    expect(res.isError).toBe(true)
+    expect(res.isError && res.error.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+    expect(res.isError && res.error.message).toContain('[-1, 1]')
+  }
+  expect(ownerUi(h.ctx).current(h.first, new AbortController().signal).current.mood).toEqual(before)
+
+  expect((await invokeMood({ label: '边界下限', reason: '测试 -1 边界', energy_delta: -1 })).isError).toBe(false)
+  expect((await invokeMood({ label: '边界上限', reason: '测试 +1 边界', warmth_delta: 1, calm_delta: -1 })).isError).toBe(false)
+})
+
 it('auto-resolves omitted source_seq on Turn 2+ to current.at(-1) without failing and documents growth/mood schemas', async () => {
   const h = await fixture()
   const before = await h.reopen()
@@ -346,7 +372,7 @@ it('rejects malformed and oversized style lists without changing durable values 
   const projected = projectedStyle(adapter.requests.at(-1)!)
   for (const args of [
     { swear_words: [42] }, { swear_words: [''] }, { swear_words: ['汉'.repeat(22)] },
-    { swear_words: Array.from({ length: 13 }, () => '词') }, { filler: 'false' }, { self_mock: 0 },
+    { swear_words: Array.from({ length: 13 }, () => '词') }, { filler: 'not-a-bool' }, { self_mock: 0 },
   ]) {
     const beforeCall = await reopen()
     const result = await call({ ...args, name: '不能部分提交', custom_style: '不能部分提交' })

@@ -52,7 +52,7 @@ it('renders live body, diary and routine data from the same resource without gen
   if (diaryGeneration) expect(diaryGeneration).toHaveProperty('disabled', true)
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
-  expect(view.container.querySelector('details')?.open).toBe(false)
+  expect(view.container.querySelector('details')).toBeNull()
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(metricsTrigger)
@@ -140,6 +140,7 @@ it('forwards body edits, body actions and life commands with the original abort 
   fireEvent.change(screen.getByRole('spinbutton', { name: '周期天数' }), { target: { value: '30' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存身体设置' })) })
   expect(f.updateBody).toHaveBeenCalledWith({ cycleDays: 30 }, expect.any(AbortSignal))
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   expect(f.actBody).toHaveBeenCalledWith('comfort', '2026-11-13', expect.any(AbortSignal))
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
@@ -161,6 +162,7 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
     expect(screen.getByRole('spinbutton', { name: '周期天数' })).toHaveProperty('value', '30')
   } else if (kind === 'action') {
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   } else {
     fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
@@ -182,6 +184,7 @@ it('changes month and refreshes by revising the resource address', async () => {
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/0')
   expect(screen.getByText('2026-10')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '平静一下' })) })
   expect(f.actBody).toHaveBeenCalledWith('calm', '2026-11-13', expect.any(AbortSignal))
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/1')
@@ -260,6 +263,10 @@ it('guards late-night prompt buttons with busy lock, displays completion/error f
     />,
   )
 
+  // On the default 'life' tab, today's diary CTA lives in the journal card (no duplicate top-strip button).
+  expect(screen.queryByRole('button', { name: zh.lifeLateGenerateDiary })).toBeNull()
+  // Switch to 'body' tab where both late-night shortcuts surface without duplicating adjacent cards.
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   await waitFor(() => { expect(screen.getByRole('button', { name: zh.lifeLateGenerateDiary })).toBeTruthy() })
   const diaryBtn = screen.getByRole('button', { name: zh.lifeLateGenerateDiary })
   const planBtn = screen.getByRole('button', { name: zh.lifeLateGeneratePlan })
@@ -302,6 +309,7 @@ it('forwards CompanionBodyActionOutcome inline in CompanionLifestyle and degrade
 
   const view = render(<CompanionLifestyle {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort })) })
   const outcomeBar = view.container.querySelector('[data-body-feedback="comfort"]')
   expect(outcomeBar?.getAttribute('aria-live')).toBe('polite')
@@ -408,6 +416,7 @@ it('reloads lifestyle resource when refreshKey changes and focuses requestedTab 
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow }).getAttribute('aria-selected')).toBe('true')
 
   // Internal refresh adds on top of refreshKey
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '平静一下' })) })
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/2')
 

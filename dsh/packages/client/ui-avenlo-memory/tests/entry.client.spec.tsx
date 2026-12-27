@@ -47,10 +47,7 @@ it('mounts the same-owner lifestyle resource under the owner page she tab', asyn
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview })).toBeTruthy()
   expect(screen.getByRole('tab', { name: zh.lifeRoutine })).toBeTruthy()
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
-  const settings = screen.getByRole('region', { name: zh.lifeSettingsTitle }).querySelector('details')!
-  expect(settings.open).toBe(false)
-  fireEvent.click(settings.querySelector('summary')!)
-  expect(settings.open).toBe(true)
+  expect(screen.getByRole('region', { name: zh.lifeSettingsTitle }).querySelector('details')).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
@@ -169,6 +166,7 @@ it('runs memory review in the background and shows suggestions without a chat tu
   f.props.requestReview = requestReview
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  fireEvent.click(await screen.findByText(zh.growthHubMaintenanceSummary))
   const reviewBtn = await screen.findByRole('button', { name: '整理记忆' })
   await act(async () => { fireEvent.click(reviewBtn) })
   expect(requestReview).toHaveBeenCalledWith(target, expect.any(AbortSignal))
@@ -180,6 +178,7 @@ it('runs a read-only ledger verification and shows its counts', async () => {
   f.props.verifyLedger = vi.fn(async () => ({ ok: true, records: 2, drafts: 1, evolutions: 3, issues: [] }))
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  fireEvent.click(await screen.findByText(zh.growthHubMaintenanceSummary))
   const ledgerBtn = await screen.findByRole('button', { name: zh.ledgerAction })
   await act(async () => { fireEvent.click(ledgerBtn) })
   expect(screen.getByRole('region', { name: zh.ledgerTitle }).textContent).toContain('2 条记忆')
@@ -191,6 +190,7 @@ it('disables memory review without a captured main Session and reports queue fai
   f.props.requestReview = vi.fn()
   const view = render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  fireEvent.click(await screen.findByText(zh.growthHubMaintenanceSummary))
   expect(await screen.findByRole('button', { name: '整理记忆' })).toHaveProperty('disabled', true)
   view.unmount()
   const target = 'chosen-root' as SessionId, failed = ownerFixture(data(false))
@@ -198,6 +198,7 @@ it('disables memory review without a captured main Session and reports queue fai
   failed.props.requestReview = vi.fn(async () => { throw new Error('review queue rejected') })
   render(<CompanionPage {...failed.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  fireEvent.click(await screen.findByText(zh.growthHubMaintenanceSummary))
   const failedReviewBtn = await screen.findByRole('button', { name: '整理记忆' })
   await act(async () => { fireEvent.click(failedReviewBtn) })
   expect(screen.getByRole('alert').textContent).toContain(zh.memoryReviewFailed)
@@ -215,7 +216,7 @@ it('saves the chosen style levels and independent sliders through the existing g
   fireEvent.click(within(within(card).getByRole('radiogroup', { name: '文字动作' })).getByRole('radio', { name: '可以多' }))
   fireEvent.click(within(within(card).getByRole('radiogroup', { name: '粗口级别' })).getByRole('radio', { name: '轻度' }))
   expect(f.props.companionActions.savePersona).not.toHaveBeenCalled()
-  fireEvent.click(within(card).getByRole('button', { name: '保存表达设置' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   await act(async () => { fireEvent.click(within(screen.getByRole('dialog', { name: '确认保存全局人设' })).getByRole('button', { name: '确认保存' })) })
   expect(f.props.companionActions.savePersona).toHaveBeenCalledWith(expect.objectContaining({
     style: styleContaining({ length: 'short', sass: 2, playfulness: 85, proactivity: 72, cute: 1, action: 2, swearLevel: 'light' }),
@@ -244,7 +245,11 @@ it('searches owner memories by source without displaying repeated scope controls
   expect(screen.queryByText(zh.globalManagement)).toBeNull()
   expect(within(screen.getByText('一起讨论过网络').closest('li')!).getByText(/会话记忆/)).toBeTruthy()
   const search = screen.getByRole('searchbox', { name: '搜索记忆' })
-  fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+  const ctrlK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true })
+  window.dispatchEvent(ctrlK)
+  expect(ctrlK.defaultPrevented).toBe(false)
+  expect(document.activeElement).not.toBe(search)
+  fireEvent.keyDown(window, { key: '/' })
   expect(document.activeElement).toBe(search)
   fireEvent.change(search, { target: { value: '共同经历' } })
   fireEvent.click(screen.getByRole('button', { name: '记忆来源' }))
@@ -371,26 +376,13 @@ it('distinguishes an empty memory library from a filtered empty result and clear
   expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
   expect(screen.queryByText(zh.recent)).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-  fireEvent.change(screen.getByRole('searchbox', { name: zh.searchMemory }), { target: { value: '不存在' } })
-  fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
-  expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: '清空筛选' }))
-  expect(screen.getByText('还没有记下的内容，你可以直接在这里记一条。')).toBeTruthy()
+  expect(screen.getByRole('tab', { name: zh.evolutionTab }).getAttribute('aria-selected')).toBe('true')
   expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
-  fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
-  expect(screen.getByRole('searchbox', { name: zh.searchMemory })).toHaveProperty('value', '')
-  expect(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }).getAttribute('aria-selected')).toBe('true')
-  fireEvent.click(screen.getByRole('tab', { name: '变更记录 0' }))
+  fireEvent.click(screen.getByRole('tab', { name: zh.changesTab }))
+  expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
   expect(screen.getByText('还没有历史记录')).toBeTruthy()
   expect(screen.getByText(zh.emptyHistoryHint)).toBeTruthy()
-  expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
-  fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '不存在' } })
-  expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
-  expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: `${zh.evolutionTab} 0` }))
-  expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: '清空筛选' }))
-  expect(screen.getByText('还没有演化记录')).toBeTruthy()
+  expect(screen.queryByRole('region', { name: zh.growthHubLogDividerHeading })).toBeNull()
 })
 
 it('shows priority, usage and last use on current rows and enriches history and evolution rows', () => {
@@ -409,7 +401,7 @@ it('shows priority, usage and last use on current rows and enriches history and 
   expect(details.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(details)
   expect(details.getAttribute('aria-expanded')).toBe('true')
-  expect(within(row).getByText('重要度 75')).toBeTruthy()
+  expect(within(row).queryByRole('spinbutton', { name: zh.importance })).toBeNull()
   expect(within(row).getByText('使用 3 次')).toBeTruthy()
   expect(within(row).getByText(/最近使用/u)).toBeTruthy()
   expect(within(row).getByText('来源：原用户表述')).toBeTruthy()
@@ -484,9 +476,8 @@ it('lets the human pin a memory and save its importance without editing the fact
   fireEvent.keyDown(unpin, { key: 'Escape' })
   expect(screen.queryByRole('menuitem', { name: zh.unpinMemory })).toBeNull()
   fireEvent.click(within(row).getByRole('button', { name: zh.memoryDetails }))
-  fireEvent.change(within(row).getByRole('spinbutton', { name: '重要度' }), { target: { value: '75' } })
-  await act(async () => { fireEvent.click(within(row).getByRole('button', { name: '保存重要度' })) })
-  expect(setPreference).toHaveBeenLastCalledWith('approved-one', { importance: 75 }, preference, expect.any(AbortSignal))
+  expect(within(row).queryByRole('spinbutton', { name: '重要度' })).toBeNull()
+  expect(within(row).queryByRole('button', { name: '保存重要度' })).toBeNull()
   expect(value.approved[0]!.text).toBe('一起讨论过网络')
 })
 
@@ -498,8 +489,9 @@ it('shows settings on request and keeps drafts when returning to the overview', 
   const card = screen.getByRole('region', { name: '搭子的名字与人设' })
   expect(within(card).getByRole('textbox', { name: '搭子名称' })).toHaveProperty('value', '小鱼')
   expect(within(card).getByRole('textbox', { name: '基础设定' })).toBeTruthy()
-  expect(within(card).getByRole('button', { name: '保存人设' })).toBeTruthy()
+  expect(within(card).queryByRole('button', { name: '保存人设' })).toBeNull()
   fireEvent.change(within(card).getByRole('textbox', { name: zh.personaName }), { target: { value: '草稿名' } })
+  expect(screen.getByRole('button', { name: zh.floatingSaveAll })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: zh.backToCompanion }))
   expect(screen.queryByRole('textbox', { name: zh.personaName })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
@@ -579,7 +571,7 @@ it('lets the human edit the global persona and requires the displayed confirmati
   expect(screen.getByRole('textbox', { name: '搭子名称' })).toBeTruthy()
   fireEvent.change(screen.getByRole('textbox', { name: '搭子名称' }), { target: { value: '月月' } })
   fireEvent.change(screen.getByRole('textbox', { name: '基础设定' }), { target: { value: '一起探索与完成事情。' } })
-  fireEvent.click(screen.getByRole('button', { name: '保存人设' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   expect(actions.savePersona).not.toHaveBeenCalled()
   expect(screen.getByRole('dialog', { name: '确认保存全局人设' })).toBeTruthy()
   expect(within(screen.getByRole('dialog', { name: '确认保存全局人设' })).getByText('小鱼')).toBeTruthy()
@@ -594,11 +586,11 @@ it('keeps the edited persona after failed saving and cancels a confirmation with
   render(<MemoryEntry {...f.props} companionActions={{ savePersona }} presentation="page" />)
   expect(screen.getByRole('textbox', { name: '搭子名称' })).toBeTruthy()
   fireEvent.change(screen.getByRole('textbox', { name: '搭子名称' }), { target: { value: '未保存的名称' } })
-  fireEvent.click(screen.getByRole('button', { name: '保存人设' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   fireEvent.click(within(screen.getByRole('dialog', { name: '确认保存全局人设' })).getByRole('button', { name: '取消' }))
   expect(savePersona).not.toHaveBeenCalled()
   expect(screen.getByRole('textbox', { name: '搭子名称' })).toHaveProperty('value', '未保存的名称')
-  fireEvent.click(screen.getByRole('button', { name: '保存人设' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认保存' })) })
   expect(screen.getByRole('alert').textContent).toContain('基础人设已变化')
   expect(screen.getByRole('textbox', { name: '搭子名称' })).toHaveProperty('value', '未保存的名称')
@@ -614,15 +606,24 @@ it('opens the main-page presentation directly and uses the official keyboard tab
   expect(screen.getByRole('tab', { name: '历史与演化' }).getAttribute('aria-selected')).toBe('true')
 })
 
-it('renders global state without selecting or fabricating a Session and can refresh it', async () => {
+it('renders global state without selecting or fabricating a Session and refreshes via live subscription without a header refresh button', async () => {
   const f = fixture(data(false)), addresses: string[] = []
-  const props = { ...ownerFixture(data(false)).props, useResource: (address: string) => { addresses.push(address); return { status: 'live', value: data(false) } } } as CompanionPageProps
+  let notifyChange: (() => void) | undefined
+  const props = {
+    ...ownerFixture(data(false)).props,
+    subscribeChanges: (onChange: () => void) => { notifyChange = onChange },
+    useResource: (address: string) => { addresses.push(address); return { status: 'live', value: data(false) } },
+  } as CompanionPageProps
   render(<CompanionPage {...props} />)
   expect(screen.getByRole('heading', { name: '搭子', level: 1 })).toBeTruthy()
   expect(await screen.findByText(/轻松/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '刷新' })).toBeNull()
   expect(addresses.some(address => address.startsWith('dsh-resource://avenlolifestyle/'))).toBe(false)
   expect(addresses.filter(address => address !== '').every(address => address.startsWith('dsh-resource://avenloowner/all/'))).toBe(true)
-  fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+  await act(async () => {
+    notifyChange?.()
+    await Promise.resolve()
+  })
   expect(addresses.findLast(address => address.startsWith('dsh-resource://avenloowner/'))).toBe('dsh-resource://avenloowner/all/0/0/0/0/1')
   expect(f.actions.remember).not.toHaveBeenCalled()
 })
@@ -684,7 +685,7 @@ it('keeps raw word-list separators while typing and parses two entries only when
     fireEvent.change(input, { target: { value } })
     expect(input).toHaveProperty('value', value)
   }
-  fireEvent.click(screen.getByRole('button', { name: '保存表达设置' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认保存' })) })
   expect(f.props.companionActions.savePersona).toHaveBeenCalledWith(expect.objectContaining({ style: styleContaining({ swearLevel: 'light', swearWords: ['词一', '词二'] }) }), expect.any(Object), expect.any(AbortSignal))
 })
@@ -697,6 +698,7 @@ it('keeps unsaved persona and trait drafts across tabs and a resource loading-to
   fireEvent.change(screen.getByRole('textbox', { name: zh.addTrait }), { target: { value: '尚未提交的模拟特征' } })
   fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
   fireEvent.click(screen.getByRole('tab', { name: '搭子' }))
+  fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
   expect(screen.getByRole('textbox', { name: '搭子名称' })).toHaveProperty('value', '尚未提交的名称')
   expect(screen.getByRole('textbox', { name: zh.addTrait })).toHaveProperty('value', '尚未提交的模拟特征')
   f.setLoading(true); view.rerender(<CompanionPage {...f.props} />)
@@ -706,29 +708,26 @@ it('keeps unsaved persona and trait drafts across tabs and a resource loading-to
   expect(screen.getByRole('textbox', { name: zh.addTrait })).toHaveProperty('value', '尚未提交的模拟特征')
 })
 
-it('keeps identity and expression drafts independent and cancels only the chosen card', async () => {
+it('keeps identity and expression drafts together in the single floating save bar and discards cleanly', async () => {
   const f = ownerFixture(data(false))
   await renderOwnerSettings(f.props)
   const identityCard = screen.getByRole('region', { name: zh.homePersonaTitle })
   const styleCard = screen.getByRole('region', { name: zh.style })
   fireEvent.change(within(identityCard).getByRole('textbox', { name: zh.personaName }), { target: { value: '尚未提交的名称' } })
   fireEvent.change(within(styleCard).getByRole('slider', { name: zh.sass }), { target: { value: '85' } })
-  expect(within(identityCard).getByText(zh.homeUnsaved)).toBeTruthy()
-  expect(within(styleCard).getByText(zh.homeUnsaved)).toBeTruthy()
+  expect(within(identityCard).queryByRole('button', { name: zh.savePersona })).toBeNull()
+  expect(within(styleCard).queryByRole('button', { name: zh.homeSaveStyle })).toBeNull()
+  const floatingBar = screen.getByRole('region', { name: zh.floatingSaveBarAria })
+  expect(within(floatingBar).getByText(zh.floatingUnsavedBoth)).toBeTruthy()
 
-  fireEvent.click(within(identityCard).getByRole('button', { name: zh.cancelSettings }))
+  fireEvent.click(within(floatingBar).getByRole('button', { name: zh.floatingDiscardAll }))
   expect(within(identityCard).getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '小鱼')
-  expect(within(identityCard).getByText(zh.homeSynced)).toBeTruthy()
-  expect(within(styleCard).getByRole('slider', { name: zh.sass })).toHaveProperty('value', '85')
-  expect(within(styleCard).getByText(zh.homeUnsaved)).toBeTruthy()
-
-  fireEvent.click(within(styleCard).getByRole('button', { name: zh.cancelSettings }))
   expect(within(styleCard).getByRole('slider', { name: zh.sass })).toHaveProperty('value', '15')
-  expect(within(styleCard).getByText(zh.homeSynced)).toBeTruthy()
+  expect(screen.queryByRole('region', { name: zh.floatingSaveBarAria })).toBeNull()
   expect(f.props.companionActions.savePersona).not.toHaveBeenCalled()
 })
 
-it('submits only the chosen card fields and keeps the other card draft when the human confirms', async () => {
+it('submits staged identity and expression fields together through the single floating save bar when confirmed', async () => {
   const value = data(false), f = ownerFixture(value)
   const savePersona = vi.fn(async (update: PersonaUpdate, _expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>, _signal: AbortSignal) => ({ ...value.persona, ...update, style: { ...value.persona.style, ...update.style } }))
   f.props.companionActions.savePersona = savePersona
@@ -738,25 +737,12 @@ it('submits only the chosen card fields and keeps the other card draft when the 
   fireEvent.change(within(identityCard).getByRole('textbox', { name: zh.personaName }), { target: { value: '月月' } })
   fireEvent.click(within(within(styleCard).getByRole('radiogroup', { name: zh.length })).getByRole('radio', { name: zh.styleShort }))
 
-  fireEvent.click(within(styleCard).getByRole('button', { name: zh.homeSaveStyle }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   await act(async () => { fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave })) })
-  const styleUpdate = savePersona.mock.calls[0]![0]
-  expect(styleUpdate).toMatchObject({ style: styleContaining({ length: 'short' }) })
-  expect(styleUpdate).not.toHaveProperty('name')
-  expect(styleUpdate).not.toHaveProperty('description')
+  const mergedUpdate = savePersona.mock.calls[0]![0]
+  expect(mergedUpdate).toMatchObject({ name: '月月', description: '一起探索与完成工作', style: styleContaining({ length: 'short' }) })
   expect(savePersona.mock.calls[0]![1]).toMatchObject({ name: '小鱼', style: styleContaining({ length: 'normal' }) })
-  expect(within(styleCard).getByText(zh.homeSynced)).toBeTruthy()
-  expect(within(identityCard).getByText(zh.homeUnsaved)).toBeTruthy()
-  expect(within(identityCard).getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '月月')
-
-  fireEvent.click(within(identityCard).getByRole('button', { name: zh.savePersona }))
-  await act(async () => { fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave })) })
-  const identityUpdate = savePersona.mock.calls[1]![0]
-  expect(identityUpdate).toMatchObject({ name: '月月', description: '一起探索与完成工作' })
-  expect(identityUpdate).not.toHaveProperty('style')
-  expect(savePersona.mock.calls[1]![1]).toMatchObject({ name: '小鱼', style: styleContaining({ length: 'short' }) })
-  expect(within(identityCard).getByText(zh.homeSynced)).toBeTruthy()
-  expect(within(styleCard).getByText(zh.homeSynced)).toBeTruthy()
+  expect(screen.queryByRole('region', { name: zh.floatingSaveBarAria })).toBeNull()
 })
 
 it('keeps drafts when saving a baseline and clears them only after restoring it', async () => {
@@ -792,8 +778,7 @@ it('keeps drafts when saving a baseline and clears them only after restoring it'
 
   fireEvent.change(within(identityCard).getByRole('textbox', { name: zh.personaName }), { target: { value: '尚未提交的名称' } })
   fireEvent.click(within(within(styleCard).getByRole('radiogroup', { name: zh.length })).getByRole('radio', { name: zh.styleShort }))
-  expect(zh.baselineDraftHint).toBe('恢复基准会清除未保存草稿。')
-  expect(within(identityCard).getByText(zh.baselineDraftHint)).toBeTruthy()
+  expect(screen.getByRole('region', { name: zh.floatingSaveBarAria })).toBeTruthy()
 
   await act(async () => { fireEvent.click(saveBaselineBtn) })
   expect(savePersonaBaseline).toHaveBeenCalledWith(expect.any(AbortSignal))
@@ -808,11 +793,10 @@ it('keeps drafts when saving a baseline and clears them only after restoring it'
   expect(screen.getByRole('status').textContent).toContain(zh.baselineRestoredDraftsCleared)
   expect(within(identityCard).getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '基准名')
   expect(within(styleCard).getByRole('radio', { name: zh.styleShort })).toHaveProperty('checked', true)
-  expect(within(identityCard).getByText(zh.homeSynced)).toBeTruthy()
-  expect(within(styleCard).getByText(zh.homeSynced)).toBeTruthy()
+  expect(screen.queryByRole('region', { name: zh.floatingSaveBarAria })).toBeNull()
 
   fireEvent.change(within(identityCard).getByRole('textbox', { name: zh.personaName }), { target: { value: '恢复后名称' } })
-  fireEvent.click(within(identityCard).getByRole('button', { name: zh.savePersona }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   await act(async () => { fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave })) })
   expect(f.props.companionActions.savePersona).toHaveBeenCalledWith(expect.objectContaining({ name: '恢复后名称' }),
     expect.objectContaining({ name: '基准名', style: styleContaining({ length: 'short' }) }), expect.any(AbortSignal))
@@ -830,8 +814,7 @@ it('restores independent drafts after unmount while their committed fields still
   await waitFor(() =>{  expect(screen.getByRole('textbox', { name: zh.personaName })).toHaveProperty('value', '卸载前名称') })
   const styleCard = screen.getByRole('region', { name: zh.style })
   expect(within(styleCard).getByRole('radio', { name: zh.styleShort })).toHaveProperty('checked', true)
-  expect(within(screen.getByRole('region', { name: zh.homePersonaTitle })).getByText(zh.homeUnsaved)).toBeTruthy()
-  expect(within(styleCard).getByText(zh.homeUnsaved)).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: zh.floatingSaveBarAria })).getByText(zh.floatingUnsavedBoth)).toBeTruthy()
 })
 
 it('does not restore a draft whose committed fields changed underneath it', async () => {
@@ -1285,50 +1268,14 @@ it('preserves lifestyle drafts through top-level tabs and owner loading while re
   expect(screen.getByLabelText(zh.lifeScheduleNote)).toHaveProperty('value', '作息草稿')
 })
 
-it('clears only a successfully submitted importance draft and displays subsequent Host updates', async () => {
+it('omits internal numeric importance spinbutton from MemoryRecordRow details while keeping pin and scope controls', () => {
   const value = data(false), f = fixture(value)
   const setPreference = vi.fn(async () => {})
-  const view = render(<MemoryEntry {...f.props} setPreference={setPreference} />)
-  fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByText(zh.memoryDetails))
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '75' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.saveImportance })) })
-  value.preferences = [{ factId: value.approved[0]!.factId, importance: 20, pinned: false, updatedAt: new Date().toISOString() }]
-  view.rerender(<MemoryEntry {...f.props} setPreference={setPreference} />)
-  expect(screen.getByLabelText(zh.importance)).toHaveProperty('value', '20')
-})
-
-it.each(['success', 'failure'] as const)('retains newer importance input after an asynchronous %s', async (outcome) => {
-  const value = data(false), f = fixture(value), pending = deferred<undefined>()
-  const setPreference = vi.fn(() => pending.promise)
   render(<MemoryEntry {...f.props} setPreference={setPreference} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
   fireEvent.click(screen.getByText(zh.memoryDetails))
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '75' } })
-  fireEvent.click(screen.getByRole('button', { name: zh.saveImportance }))
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '35' } })
-  await act(async () => { if (outcome === 'success') pending.resolve(undefined); else pending.reject(new Error('synthetic failure')) })
-  expect(screen.getByLabelText(zh.importance)).toHaveProperty('value', '35')
-})
-
-it('clears the submitted importance draft even when a stale MemoryRecordRow callback runs after rapid draft updates', async () => {
-  const value = data(false), f = fixture(value), pending = deferred<undefined>()
-  const setPreference = vi.fn(() => pending.promise)
-  const view = render(<MemoryEntry {...f.props} setPreference={setPreference} />)
-  fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByText(zh.memoryDetails))
-  // Trigger save at 75 so the save handler holds the pre-recreate closure, then edit 80 -> 75 creating a fresh draft object
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '75' } })
-  fireEvent.click(screen.getByRole('button', { name: zh.saveImportance }))
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '80' } })
-  fireEvent.change(screen.getByLabelText(zh.importance), { target: { value: '75' } })
-  await act(async () => {
-    pending.resolve(undefined)
-    await pending.promise
-  })
-  value.preferences = [{ factId: value.approved[0]!.factId, importance: 20, pinned: false, updatedAt: new Date().toISOString() }]
-  view.rerender(<MemoryEntry {...f.props} setPreference={setPreference} />)
-  expect(screen.getByLabelText(zh.importance)).toHaveProperty('value', '20')
+  expect(screen.queryByLabelText(zh.importance)).toBeNull()
+  expect(screen.queryByRole('button', { name: zh.saveImportance })).toBeNull()
 })
 
 it('hides the retained lifestyle panel under the real top-level flex CSS on other pages', () => {
@@ -1578,7 +1525,7 @@ it('renders localized alert titles for persona conflict, baseline failure, and g
   fireEvent.change(screen.getByRole('textbox', { name: zh.personaName }), { target: { value: '本地草稿名' } })
   value.persona = { ...value.persona, name: '远端新名' }
   view.rerender(<CompanionPage {...f.props} />)
-  fireEvent.click(screen.getByRole('button', { name: zh.savePersona }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   expect(screen.getByRole('alert').textContent).toContain(zh.personaSectionConflict)
   expect(screen.getByRole('alert').textContent).toContain(zh.personaSectionConflictHint)
 })
@@ -1597,7 +1544,7 @@ it('removes presenceHero, keeps tabs/choices sliding indicators + keyboard nav, 
   expect(screen.queryByRole('meter', { name: zh.calm })).toBeNull()
 
   // 2. Sliding indicators rendered in HomeTabs & HomeChoices without breaking keyboard nav
-  const tablist = screen.getByRole('tablist', { name: zh.title })
+  const tablist = screen.getByRole('tablist', { name: zh.companionNavigation })
   expect(tablist.querySelector('[data-tab-indicator]')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
   const radioGroup = screen.getByRole('radiogroup', { name: zh.length })
@@ -1627,7 +1574,7 @@ it('removes presenceHero, keeps tabs/choices sliding indicators + keyboard nav, 
   expect(screen.queryByRole('region', { name: zh.recent })).toBeNull()
 })
 
-it('opens the owner diary from the memory workspace without requesting generation', () => {
+it('shows the owner diary shortcut only in companion settings and opens diary without requesting generation', () => {
   const f = ownerFixture(data(false))
   const life = lifestyleFixture()
   const generate = vi.fn(async () => {})
@@ -1636,8 +1583,17 @@ it('opens the owner diary from the memory workspace without requesting generatio
     status: 'live', value: address.includes('avenlolifestyle') ? life : data(false),
   })) as CompanionPageProps['useResource']
   render(<CompanionPage {...f.props} />)
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
-  fireEvent.click(screen.getByRole('button', { name: zh.viewDiary }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.todoTab }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.companionTab }))
+  fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeLifestyleTab }))
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByText(zh.lifeDiaryEmpty)).toBeTruthy()
   expect(generate).not.toHaveBeenCalled()
@@ -1647,6 +1603,8 @@ it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when 
   const f = ownerFixture(data(false))
   const lifestyle = lifestyleFixture()
   const addresses: string[] = []
+  let notifyChange: (() => void) | undefined
+  f.props.subscribeChanges = (onChange: () => void) => { notifyChange = onChange }
   f.props.useResource = ((address: string) => {
     addresses.push(address)
     return { status: 'live', value: address.includes('avenlolifestyle') ? lifestyle : data(false) }
@@ -1667,7 +1625,10 @@ it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when 
   const firstLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
   expect(firstLifeAddr).toMatch(/\/1$/u)
 
-  fireEvent.click(screen.getByRole('button', { name: zh.refresh }))
+  await act(async () => {
+    notifyChange?.()
+    await Promise.resolve()
+  })
   const refreshedLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
   expect(refreshedLifeAddr).toMatch(/\/2$/u)
 })
@@ -1726,7 +1687,7 @@ it('fills identity and style drafts from archetype presets without auto-saving a
   expect(screen.getByText(zh.archetypeAppliedStatus.replace('{name}', zh.archetypeArchitectName))).toBeTruthy()
 
   // User can still explicitly save identity through the existing confirmation modal
-  fireEvent.click(screen.getByRole('button', { name: zh.savePersona }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
   const dialog = screen.getByRole('dialog', { name: zh.confirmPersona })
   await act(async () => {
     fireEvent.click(within(dialog).getByRole('button', { name: zh.confirmSave }))
@@ -2279,6 +2240,8 @@ it('sanitizes raw LLM and transport errors in zh/en while preserving readable do
   const zhT = ((key: MemoryKey) => zh[key]) as CompanionPageProps['t']
   const samples = [
     { raw: 'DeepSeek Messages transport failed', zhKey: 'errLlmTransport', enKey: 'errLlmTransport' },
+    { raw: 'companion: 后台生成失败（Not Found (request_id: 502aa9a9-ca16-4aaf-aa5c-52b086166ece)）。', zhKey: 'errLlmNoApiKey', enKey: 'errLlmNoApiKey' },
+    { raw: 'companion: 当前尚未配置可用的默认模型，无法后台生成。', zhKey: 'errLlmNoApiKey', enKey: 'errLlmNoApiKey' },
     { raw: 'HTTP 401 unauthorized invalid_api_key', zhKey: 'errLlmAuth', enKey: 'errLlmAuth' },
     { raw: 'HTTP 403 Forbidden', zhKey: 'errLlmAuth', enKey: 'errLlmAuth' },
     { raw: '402 insufficient balance', zhKey: 'errLlmQuota', enKey: 'errLlmQuota' },
@@ -2299,6 +2262,56 @@ it('sanitizes raw LLM and transport errors in zh/en while preserving readable do
     expect(formatCompanionSaveError(sample.raw, enT)).toBe(en[sample.enKey])
   }
   expect(formatFriendlyMemoryError(new Error('Failed to fetch'), zh.digestActionFailed)).toBe(zh.digestActionFailed)
+  expect(
+    formatFriendlyMemoryError(
+      new Error('typert gateway: avenloCompanion/applyLife: wire field "command" failed boundary validation'),
+      zh.digestActionFailed,
+    ),
+  ).toBe(zh.digestActionFailed)
   expect(formatFriendlyMemoryError(new Error('queue rejected'), zh.growthEvolveFailed)).toBe('queue rejected')
   expect(formatCompanionSaveError('queue rejected', enT)).toBe('queue rejected')
+})
+
+it('keeps the owner lifestyle tab and QQ pane reachable when no companion persona exists', async () => {
+  const raw = data(false)
+  const noCompanionData: MemoryPageView & CompanionPageView = { ...raw }
+  delete (noCompanionData as { persona?: unknown }).persona
+  delete (noCompanionData as { current?: unknown }).current
+  const f = ownerFixture(noCompanionData)
+  let lifestyleStatus: 'failed' | 'live' = 'failed'
+  f.props.useResource = ((address: string) => (
+    address.startsWith('dsh-resource://avenlolifestyle/')
+      ? (lifestyleStatus === 'failed'
+        ? { status: 'failed' as const, value: undefined, failure: new Error('companion unavailable') }
+        : { status: 'live' as const, value: { life: undefined, body: undefined } as never, failure: undefined })
+      : { status: 'live' as const, value: noCompanionData, failure: undefined }
+  )) as CompanionPageProps['useResource']
+  f.props.companionActions.qqPane = ({ active }) => (
+    <div data-testid="qq-pane-stub" data-active={String(Boolean(active))}>QQ 配置已就绪</div>
+  )
+
+  const view = render(<CompanionPage {...f.props} />)
+
+  // Companion tab is hidden without persona, while lifestyle and top-level QQ tab remain visible
+  expect(screen.queryByRole('tab', { name: zh.companionTab })).toBeNull()
+  const lifestyleTab = screen.getByRole('tab', { name: zh.lifeLifestyleTab })
+  fireEvent.click(lifestyleTab)
+  expect(lifestyleTab.getAttribute('aria-selected')).toBe('true')
+
+  // CR2 regression: status === 'failed' shows read failure alert, NOT uninitialized persona guide
+  expect(screen.queryByRole('region', { name: zh.lifePersonaMissingTitle })).toBeNull()
+  expect(screen.getByRole('alert').textContent).toContain('companion unavailable')
+
+  // When status === 'live' and life/body is absent, shows empty-state guide with a direct jump to top-level QQ tab
+  lifestyleStatus = 'live'
+  view.rerender(<CompanionPage {...f.props} />)
+  const guide = await screen.findByRole('region', { name: zh.lifePersonaMissingTitle })
+  expect(within(guide).getByText(zh.lifePersonaMissingDesc)).toBeTruthy()
+  fireEvent.click(within(guide).getByRole('button', { name: zh.lifeQqCompanion }))
+
+  // Clicking the jump button switches to top-level QQ tab (max 2 navigation layers) and renders the QQ pane
+  expect(screen.getByRole('tab', { name: zh.lifeQqCompanion }).getAttribute('aria-selected')).toBe('true')
+  const qqStub = await screen.findByTestId('qq-pane-stub')
+  expect(qqStub.getAttribute('data-active')).toBe('true')
+  expect(qqStub.textContent).toContain('QQ 配置已就绪')
 })

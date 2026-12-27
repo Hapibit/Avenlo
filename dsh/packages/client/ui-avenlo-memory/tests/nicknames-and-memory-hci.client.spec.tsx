@@ -121,8 +121,11 @@ describe('Companion multi-nickname pool and Memory HCI upgrades', () => {
     }
   })
 
-  it('renders collapsed inline attribution for avenlo_memory_search with session mute and edit jump', async () => {
+  it('renders collapsed inline attribution for avenlo_memory_search with session mute, unmute round-trip, and edit jump', async () => {
     const muteFn = vi.fn(async () => {})
+    const unmuteFn = vi.fn()
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockResolvedValueOnce(undefined)
     const openFn = vi.fn()
     render(
       <MemoryToolChip
@@ -132,6 +135,7 @@ describe('Companion multi-nickname pool and Memory HCI upgrades', () => {
         t={t}
         undoMemoryWrite={vi.fn(async () => {})}
         muteMemoryForSession={muteFn}
+        unmuteMemoryForSession={unmuteFn}
         openMemoryPanel={openFn}
         block={{
           content: [{
@@ -152,10 +156,29 @@ describe('Companion multi-nickname pool and Memory HCI upgrades', () => {
     expect(screen.getByText('项目统一使用 pnpm')).toBeTruthy()
     expect(screen.queryByText(/CODE_DRIFTED/u)).toBeNull()
 
+    // Mute record -> displays muted status and in-place unmute button
     fireEvent.click(screen.getByRole('button', { name: t('memoryAttributionMuteAria', { text: '项目统一使用 pnpm' }) }))
     await waitFor(() => {
       expect(muteFn).toHaveBeenCalledWith('sess-1', 'mem-1', expect.any(AbortSignal))
       expect(screen.getByText(zh.memoryAttributionMuted)).toBeTruthy()
+    })
+
+    // First unmute failure preserves muted visual state and surfaces alert
+    const unmuteBtn = screen.getByRole('button', { name: t('memoryAttributionUnmuteAria', { text: '项目统一使用 pnpm' }) })
+    fireEvent.click(unmuteBtn)
+    await waitFor(() => {
+      expect(unmuteFn).toHaveBeenCalledWith('sess-1', 'mem-1', expect.any(AbortSignal))
+      expect(screen.getByRole('alert').textContent).toBe(zh.memoryAttributionUnmuteFailed)
+      expect(screen.getByText(zh.memoryAttributionMuted)).toBeTruthy()
+    })
+
+    // Retry unmute -> restores unmuted state and mute button reappears
+    fireEvent.click(screen.getByRole('button', { name: t('memoryAttributionUnmuteAria', { text: '项目统一使用 pnpm' }) }))
+    await waitFor(() => {
+      expect(unmuteFn).toHaveBeenCalledTimes(2)
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.queryByText(zh.memoryAttributionMuted)).toBeNull()
+      expect(screen.getByRole('button', { name: t('memoryAttributionMuteAria', { text: '项目统一使用 pnpm' }) })).toBeTruthy()
     })
 
     const editBtns = screen.getAllByRole('button', { name: zh.memoryAttributionOpenAria })

@@ -21,6 +21,7 @@ import {
   FORBIDDEN_PREVIEW_URL_PROBES,
   TOOL_DEFERRAL_HELPER_FILES,
 } from '../avenlo-gates/historical-regressions.ts'
+import { findEmptyCatchViolations } from '../avenlo-gates/type-and-catch.ts'
 
 const tempDirs: string[] = []
 
@@ -111,6 +112,71 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
       { rule: 'no-webserver-re-admit', line: 2 },
     ])
 
+    // Destructured and extracted register/registerUpgrade bindings from webServer (including nested patterns).
+    const badDestructured = findWebServerReAdmitViolations(
+      'packages/avenlo/voice/src/routes.ts',
+      [
+        'const { register } = webServer',
+        'register({',
+        '  kind: "exact",',
+        '  path: "/api/voice/destructured",',
+        '  handler: (req: unknown) => voiceRequestRejection(webCtx, req),',
+        '})',
+        'const ws = webCtx.get("webServer")',
+        'const { register: reg, registerUpgrade: regUp } = ws',
+        'reg({',
+        '  path: "/api/voice/renamed",',
+        '  handler: (req: unknown) => webCtx.get("connection").admit(req),',
+        '})',
+        'regUp({',
+        '  path: "/api/voice/upgrade",',
+        '  handler: (req: unknown) => voiceRequestRejection(webCtx, req),',
+        '})',
+        'const boundRegister = webCtx.webServer.register.bind(webCtx.webServer)',
+        'boundRegister({',
+        '  path: "/api/voice/bound",',
+        '  handler: (req: unknown) => webCtx.get("connection").admit(req),',
+        '})',
+        'const { webServer: { register: nestedReg, registerUpgrade: nestedUp } } = webCtx',
+        'nestedReg({',
+        '  path: "/api/voice/nested-destructured",',
+        '  handler: (req: unknown) => voiceRequestRejection(webCtx, req),',
+        '})',
+        'nestedUp({',
+        '  path: "/api/voice/nested-upgrade",',
+        '  handler: (req: unknown) => webCtx.get("connection").admit(req),',
+        '})',
+        'const { services: { webServer: { register: deepReg } } } = app',
+        'deepReg({',
+        '  path: "/api/voice/deep-nested",',
+        '  handler: (req: unknown) => voiceRequestRejection(webCtx, req),',
+        '})',
+      ].join('\n'),
+    )
+    expect(badDestructured.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-webserver-re-admit', line: 5 },
+      { rule: 'no-webserver-re-admit', line: 11 },
+      { rule: 'no-webserver-re-admit', line: 15 },
+      { rule: 'no-webserver-re-admit', line: 20 },
+      { rule: 'no-webserver-re-admit', line: 25 },
+      { rule: 'no-webserver-re-admit', line: 29 },
+      { rule: 'no-webserver-re-admit', line: 34 },
+    ])
+
+    const cleanDestructured = findWebServerReAdmitViolations(
+      'packages/avenlo/voice/src/routes.ts',
+      [
+        'const { register: reg, registerUpgrade: regUp } = webCtx.webServer',
+        'const { webServer: { register: nestedReg } } = webCtx',
+        'const { other: { register: unrelatedReg } } = webCtx',
+        'reg({ path: "/api/voice/live", handler: (req, res, peer) => voiceRequestRejection(webCtx, req, peer) })',
+        'regUp({ path: "/api/voice/audio", handler: (req, sock, head, peer) => voiceRequestRejection(webCtx, req, peer) })',
+        'nestedReg({ path: "/api/voice/nested-ok", handler: (req, res, peer) => voiceRequestRejection(webCtx, req, peer) })',
+        'unrelatedReg({ path: "/other", handler: (req: unknown) => voiceRequestRejection(webCtx, req) })',
+      ].join('\n'),
+    )
+    expect(cleanDestructured).toEqual([])
+
     // Clean: standalone helper packages/avenlo/voice/src/http.ts:80 + handlers passing 3rd peer arg (including via local guard).
     const cleanHttpHelper = findWebServerReAdmitViolations(
       'packages/avenlo/voice/src/http.ts',
@@ -195,6 +261,19 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
       { rule: 'no-static-t-in-toolview-inject', line: 1 },
       { rule: 'no-static-t-in-toolview-inject', line: 5 },
     ])
+
+    // Also enforced on packages/avenlo/*/src/client/** surfaces (e.g. voice client).
+    const badVoiceClientToolview = findStaticTInToolViewInjectViolations(
+      'packages/avenlo/voice/src/client/index.tsx',
+      'ctx.slots.register({ name: "tool.call.toolview", key: "avenlo_voice_hangup", inject: () => ({ t }) }, VoiceCard)\n',
+    )
+    expect(badVoiceClientToolview.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-static-t-in-toolview-inject', line: 1 },
+    ])
+    expect(findStaticTInToolViewInjectViolations(
+      'packages/avenlo/voice/src/client/index.tsx',
+      'ctx.slots.register({ name: "tool.call.toolview", key: "avenlo_voice_hangup", locale: NS, inject: () => ({ openVoice }) }, VoiceCard)\n',
+    )).toEqual([])
 
     // Clean: tool.call.toolview with reactive locale: NS, non-t spread base, and non-toolview slot injecting t.
     const clean = findStaticTInToolViewInjectViolations(
@@ -304,6 +383,24 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
       { rule: 'no-tool-call-images-slot-collision', line: 6 },
       { rule: 'no-tool-call-images-slot-collision', line: 7 },
     ])
+
+    // Also enforced on packages/avenlo/*/src/client/** surfaces (e.g. voice client).
+    const badVoiceClientImages = findToolCallImagesSlotCollisionViolations(
+      'packages/avenlo/voice/src/client/index.tsx',
+      [
+        'const { register } = ctx.slots',
+        'register("tool.call.images", VoiceImageCard)',
+        'ctx.slots.inject("tool.call.images", () => {})',
+      ].join('\n'),
+    )
+    expect(badVoiceClientImages.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-tool-call-images-slot-collision', line: 2 },
+      { rule: 'no-tool-call-images-slot-collision', line: 3 },
+    ])
+    expect(findToolCallImagesSlotCollisionViolations(
+      'packages/avenlo/voice/src/client/index.tsx',
+      'ctx.slots.inject("conversation.input.right", () => ctx.slots.register({ name: "conversation.input.right" }, LiveChip))\n',
+    )).toEqual([])
 
     // Clean: ui-avenlo-* registering tool.call.toolview (even via aliases/.call), and official ui-attachment owning tool.call.images.
     expect(findToolCallImagesSlotCollisionViolations(
@@ -484,11 +581,51 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
     writeFixture(tmpRoot, 'packages/client/ui-avenlo-memory/lib/client2.locales.js', 'export {}\n')
     writeFixture(tmpRoot, 'packages/client/ui-avenlo-graph/lib/chunk-ABCD1234.js', 'export {}\n')
     writeFixture(tmpRoot, 'packages/client/ui-avenlo-graph/lib/nested/helper.js', 'export {}\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/lib/index.js', 'export {}\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/lib/client.js', 'export {}\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/lib/types/controller.js', 'export {}\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/lib/client2.locales.js', 'export {}\n')
+    writeFixture(tmpRoot, 'packages/avenlo/voice/lib/chunk-VOICE999.js', 'export {}\n')
 
     const violations = findNonClientChunkFileViolations(tmpRoot)
     expect(violations.map(v => ({ file: v.file, rule: v.rule, line: v.line }))).toEqual([
+      { file: 'packages/avenlo/voice/lib/chunk-VOICE999.js', rule: 'no-non-client-chunk-files', line: 1 },
+      { file: 'packages/avenlo/voice/lib/client2.locales.js', rule: 'no-non-client-chunk-files', line: 1 },
       { file: 'packages/client/ui-avenlo-graph/lib/chunk-ABCD1234.js', rule: 'no-non-client-chunk-files', line: 1 },
       { file: 'packages/client/ui-avenlo-memory/lib/client2.locales.js', rule: 'no-non-client-chunk-files', line: 1 },
     ])
+  })
+
+  it('Silent-catch gate (no-empty-catch-in-avenlo): rejects silent .catch(() => false | true | "" | 0 | []) while allowing explicit logging', () => {
+    const badTrivialCatches = findEmptyCatchViolations(
+      'packages/avenlo/observation/src/tools.ts',
+      [
+        'const a = probe().catch(() => false)',
+        'const b = probe().catch(() => true)',
+        'const c = probe().catch(() => "")',
+        'const d = probe().catch(() => ``)',
+        'const e = probe().catch(() => 0)',
+        'const f = probe().catch(() => [])',
+        'const g = probe().catch(() => { return false })',
+      ].join('\n'),
+    )
+    expect(badTrivialCatches.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-empty-catch-in-avenlo', line: 1 },
+      { rule: 'no-empty-catch-in-avenlo', line: 2 },
+      { rule: 'no-empty-catch-in-avenlo', line: 3 },
+      { rule: 'no-empty-catch-in-avenlo', line: 4 },
+      { rule: 'no-empty-catch-in-avenlo', line: 5 },
+      { rule: 'no-empty-catch-in-avenlo', line: 6 },
+      { rule: 'no-empty-catch-in-avenlo', line: 7 },
+    ])
+
+    const cleanLoggedCatches = findEmptyCatchViolations(
+      'packages/avenlo/observation/src/tools.ts',
+      [
+        'const a = probe().catch((error: unknown) => { console.warn("probe failed", error); return false })',
+        'const b = probe().catch((error: unknown) => { if (!signal.aborted) ctx.logger.warn(error); return "" })',
+      ].join('\n'),
+    )
+    expect(cleanLoggedCatches).toEqual([])
   })
 })

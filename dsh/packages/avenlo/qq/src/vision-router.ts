@@ -691,6 +691,59 @@ export async function consumeLlmTextStream(
   }
 }
 
+type VisionLlmResult = {
+  readonly text: string
+  readonly finishReason?: string | undefined
+  readonly reasoningTokens?: number | undefined
+  readonly usage?: DshLlmStreamChunk['usage'] | undefined
+}
+
+/** Safely emit `avenlo/token-usage-recorded` (`source: 'qq'`) when an LLM call produced real usage or non-empty output. */
+export function emitQqTokenUsage(params: {
+  readonly llm: DshLlmServiceLike
+  readonly provider: string
+  readonly model: string
+  readonly usage?: DshLlmStreamChunk['usage'] | undefined
+  readonly responseText?: string | undefined
+  readonly promptChars?: number | undefined
+  readonly onTokenUsage?: ((provider: string, model: string, usage: NonNullable<DshLlmStreamChunk['usage']>) => void) | undefined
+  readonly nowMs?: (() => number) | undefined
+  readonly log?: LoggerLike | undefined
+}): void {
+  const provider = params.provider.trim()
+  const model = params.model.trim()
+  if (!provider || !model) return
+  const u = params.usage
+  const posInt = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0)
+  const realParts = u
+    ? posInt(u.inputTokens) + posInt(u.cacheReadTokens) + posInt(u.cacheWriteTokens)
+      + posInt(u.outputTokens) + posInt(u.reasoningTokens)
+    : 0
+  const realSum = u ? Math.max(posInt(u.totalTokens), realParts) : 0
+  const hasReal = u !== undefined && realSum > 0
+  const cleanText = params.responseText?.trim() ?? ''
+  if (!hasReal && cleanText.length === 0) return
+  const occurredAtMs = params.nowMs?.() ?? Date.now()
+  const payload = hasReal
+    ? { source: 'qq' as const, provider, model, ...u, callCount: 1, estimated: false, occurredAtMs }
+    : (() => {
+      const inputTokens = Math.max(1, Math.ceil((params.promptChars ?? 0) * 0.75))
+      const outputTokens = Math.max(1, Math.ceil(Array.from(cleanText).length * 0.75))
+      return { source: 'qq' as const, provider, model, inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, callCount: 1, estimated: true, occurredAtMs }
+    })()
+  try {
+    if (hasReal && params.onTokenUsage) { params.onTokenUsage(provider, model, u); return }
+    const llmWithCtx = params.llm as DshLlmServiceLike & {
+      readonly ctx?: { emit?(event: string, payload: unknown): unknown }
+    }
+    if (typeof llmWithCtx.ctx?.emit === 'function') {
+      llmWithCtx.ctx.emit('avenlo/token-usage-recorded', payload)
+    }
+  } catch (err: unknown) {
+    params.log?.warn?.(`[avenlo-qq] token usage emit skipped: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function executeLlmVision(
   llm: DshLlmServiceLike,
   req: {
@@ -702,47 +755,25 @@ async function executeLlmVision(
     systemPrompt?: string | undefined
     signal?: AbortSignal | undefined
   },
-): Promise<{
-  readonly text: string
-  readonly finishReason?: string | undefined
-  readonly reasoningTokens?: number | undefined
-}> {
+): Promise<VisionLlmResult> {
   const signal = req.signal ?? AbortSignal.timeout(VISION_STREAM_TIMEOUT_MS)
   signal.throwIfAborted()
   if (llm.generate) {
-    const generateReq = { ...req, signal }
-    let pending: Promise<{
-      readonly text: string
-      readonly finishReason?: string | undefined
-      readonly reasoningTokens?: number | undefined
-    }>
-    try {
-      pending = Promise.resolve(llm.generate(generateReq))
-    } catch (error) {
-      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
-    }
+    let pending: Promise<VisionLlmResult>
+    try { pending = Promise.resolve(llm.generate({ ...req, signal })) }
+    catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
     return raceAbort(pending, signal)
   }
-  const streamReq = {
+  const baseStreamReq = {
     provider: req.provider,
     model: req.model,
     system: req.systemPrompt ?? '',
     messages: [{ role: 'user' as const, content: req.content }],
     maxTokens: req.maxTokens,
     signal,
-    ...(req.reasoningEffort !== undefined ? { reasoningEffort: req.reasoningEffort } : {}),
   }
-  if (!llm.prepareCall && !llm.stream) throw new Error('ctx.llm missing generate/stream')
   let chunks: AsyncIterable<DshLlmStreamChunk>
   if (llm.prepareCall) {
-    const baseStreamReq = {
-      provider: req.provider,
-      model: req.model,
-      system: req.systemPrompt ?? '',
-      messages: [{ role: 'user' as const, content: req.content }],
-      maxTokens: req.maxTokens,
-      signal,
-    }
     const prepared = await llm.prepareCall(
       { provider: req.provider, model: req.model, maxTokens: req.maxTokens },
       signal,
@@ -750,7 +781,7 @@ async function executeLlmVision(
     )
     chunks = prepared.stream({ ...baseStreamReq, ...prepared.config })
   } else if (llm.stream) {
-    chunks = llm.stream(streamReq)
+    chunks = llm.stream({ ...baseStreamReq, ...(req.reasoningEffort !== undefined ? { reasoningEffort: req.reasoningEffort } : {}) })
   } else {
     throw new Error('ctx.llm missing generate/stream')
   }
@@ -768,6 +799,7 @@ export async function askVisionModel(
     readonly llm: DshLlmServiceLike
     readonly attachments: DshAttachmentsServiceLike
     readonly nowMs?: (() => number) | undefined
+    readonly onTokenUsage?: ((provider: string, model: string, usage: NonNullable<DshLlmStreamChunk['usage']>) => void) | undefined
     readonly log?: LoggerLike | undefined
   },
   opts: {
@@ -780,18 +812,9 @@ export async function askVisionModel(
     signal?: AbortSignal | undefined
   },
 ): Promise<VisionModelAnswer> {
-  const route = await resolveVisionRoute(ctx, opts.preferred, VISION_CAPABILITY_TTL_MS, {
-    excludeModels: opts.excludeModels,
-  })
+  const route = await resolveVisionRoute(ctx, opts.preferred, VISION_CAPABILITY_TTL_MS, { excludeModels: opts.excludeModels })
   if (!route.supportsImage) {
-    return {
-      route,
-      text: '',
-      attempts: 0,
-      retriedWithoutReasoning: false,
-      widenedMaxTokens: false,
-      finalMaxTokens: 0,
-    }
+    return { route, text: '', attempts: 0, retriedWithoutReasoning: false, widenedMaxTokens: false, finalMaxTokens: 0 }
   }
   const content = await ctx.attachments.admitPromptContent(opts.content)
   const cachedEfforts = capabilityCache.get(`${route.provider}::${route.model}`)?.efforts
@@ -800,12 +823,23 @@ export async function askVisionModel(
   let attempts = 0
   let retriedWithoutReasoning = false
   let widenedMaxTokens = false
-
-  const call = (reasoningEffort: string | undefined, tokens: number) => {
+  const promptChars = (opts.systemPrompt?.length ?? 0) + 256
+  const recordUsage = (activeRoute: VisionRoute, result: VisionLlmResult): void => {
+    emitQqTokenUsage({
+      llm: ctx.llm, provider: activeRoute.provider, model: activeRoute.model, usage: result.usage,
+      responseText: result.text, promptChars, onTokenUsage: ctx.onTokenUsage, nowMs: ctx.nowMs, log: ctx.log,
+    })
+  }
+  const toAnswer = (targetRoute: VisionRoute, rawText: string): VisionModelAnswer => ({
+    route: targetRoute,
+    text: opts.maxOutputChars ? sliceUtf16Safe(rawText, opts.maxOutputChars) : rawText,
+    attempts, retriedWithoutReasoning, widenedMaxTokens, finalMaxTokens: maxTokens,
+  })
+  const call = (target: VisionRoute, reasoningEffort: string | undefined, tokens: number) => {
     attempts += 1
     return executeLlmVision(ctx.llm, {
-      provider: route.provider,
-      model: route.model,
+      provider: target.provider,
+      model: target.model,
       content,
       maxTokens: tokens,
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -814,13 +848,10 @@ export async function askVisionModel(
     })
   }
 
-  let res: {
-    readonly text: string
-    readonly finishReason?: string | undefined
-    readonly reasoningTokens?: number | undefined
-  }
+  let activeRoute = route
+  let res: VisionLlmResult
   try {
-    res = await call(effort, maxTokens)
+    res = await call(route, effort, maxTokens)
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err)
     const causeText = err instanceof Error && err.cause instanceof Error ? ` ${err.cause.message}` : ''
@@ -828,66 +859,36 @@ export async function askVisionModel(
     if (effort !== undefined && isUnsupportedReasoningEffortError(errText)) {
       effort = undefined
       retriedWithoutReasoning = true
-      res = await call(undefined, maxTokens)
+      res = await call(route, undefined, maxTokens)
     } else if (!opts.signal?.aborted && VISION_RETRYABLE_ERR_RE.test(combinedErr)) {
-      const nextExcluded: VisionModelExclusion[] = [
-        ...(opts.excludeModels ?? []),
-        { provider: route.provider, model: route.model },
-      ]
+      const nextExcluded: VisionModelExclusion[] = [...(opts.excludeModels ?? []), { provider: route.provider, model: route.model }]
       const fallbackRoute = await resolveVisionRoute(ctx, opts.preferred, VISION_CAPABILITY_TTL_MS, {
         excludeModels: nextExcluded,
         ...(VISION_PROVIDER_LEVEL_ERR_RE.test(combinedErr) ? { excludeProviders: [route.provider] } : {}),
       })
-      if (
-        !fallbackRoute.supportsImage
-        || (fallbackRoute.provider === route.provider && fallbackRoute.model === route.model)
-      ) {
-        throw err
-      }
+      if (!fallbackRoute.supportsImage || (fallbackRoute.provider === route.provider && fallbackRoute.model === route.model)) throw err
       ctx.log?.warn?.(
         `[avenlo-qq] vision model ${route.provider}/${route.model} failed (${sliceUtf16Safe(combinedErr, 120)}); retrying once on ${fallbackRoute.provider}/${fallbackRoute.model}`,
       )
-      const fbEfforts = capabilityCache.get(`${fallbackRoute.provider}::${fallbackRoute.model}`)?.efforts
-      const fbEffort = pickReasoningEffort(fbEfforts, fallbackRoute.reasoningEffort)
-      attempts += 1
-      res = await executeLlmVision(ctx.llm, {
-        provider: fallbackRoute.provider,
-        model: fallbackRoute.model,
-        content,
-        maxTokens,
-        ...(fbEffort !== undefined ? { reasoningEffort: fbEffort } : {}),
-        ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-      })
-      return {
-        route: fallbackRoute,
-        text: opts.maxOutputChars ? sliceUtf16Safe(res.text, opts.maxOutputChars) : res.text,
-        attempts,
-        retriedWithoutReasoning,
-        widenedMaxTokens,
-        finalMaxTokens: maxTokens,
-      }
+      const fbEffort = pickReasoningEffort(capabilityCache.get(`${fallbackRoute.provider}::${fallbackRoute.model}`)?.efforts, fallbackRoute.reasoningEffort)
+      activeRoute = fallbackRoute
+      res = await call(fallbackRoute, fbEffort, maxTokens)
+      recordUsage(activeRoute, res)
+      return toAnswer(activeRoute, res.text)
     } else {
       throw err
     }
   }
 
-  const shouldWiden =
-    !res.text.trim()
+  const shouldWiden = !res.text.trim()
     && maxTokens < MAX_WIDENED_TOKENS
     && ((res.reasoningTokens ?? 0) > 0 || res.finishReason === 'max-tokens' || res.finishReason === 'length' || effort !== 'off')
   if (shouldWiden) {
+    if (res.usage !== undefined) recordUsage(activeRoute, res)
     maxTokens = Math.min(MAX_WIDENED_TOKENS, maxTokens * 3)
     widenedMaxTokens = true
-    res = await call(effort, maxTokens)
+    res = await call(activeRoute, effort, maxTokens)
   }
-
-  return {
-    route,
-    text: opts.maxOutputChars ? sliceUtf16Safe(res.text, opts.maxOutputChars) : res.text,
-    attempts,
-    retriedWithoutReasoning,
-    widenedMaxTokens,
-    finalMaxTokens: maxTokens,
-  }
+  recordUsage(activeRoute, res)
+  return toAnswer(activeRoute, res.text)
 }

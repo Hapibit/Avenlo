@@ -275,7 +275,7 @@ describe('P1-2 observation CoDrive controlState exit transition guarantees', () 
         async performAction(action) { return { kind: action.kind } },
       }
       ctx.provide('avenloObservationBackend', backend)
-      await ctx.plugin(observation)
+      await ctx.plugin(observation, { enableControl: true })
       const loop = await mountChatAgentLoopTestHarness(ctx)
       const sid = SessionId('obs-p1-2-spotlight')
       const agent = await loop.create(sid, { provider: 'mock', model: 'mock' })

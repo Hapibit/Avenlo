@@ -17,7 +17,7 @@ import {
 import {
   joinNonCompanionText, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
-import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
+import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
 import { inferRecallQueryDomain } from './retrieval-harness.ts'
 import { isSkydiveContinuation } from './sources.ts'
 import type { MemoryStore } from './store.ts'
@@ -109,6 +109,15 @@ async function extractRecentlyRecalledTexts(
   return texts
 }
 
+type PendingSubagentDelta = {
+  readonly agent: Agent
+  readonly messageId: string
+  readonly markSnapshotInjected: boolean
+  readonly addedProjectedIds: readonly MemoryId[]
+  readonly clearedInvalidatedIds: readonly MemoryId[]
+  readonly clearedRevokedByForgetIds: readonly MemoryId[]
+}
+
 function handleSubagentPreStep(
   ctx: Context,
   store: MemoryStore,
@@ -116,40 +125,62 @@ function handleSubagentPreStep(
   agent: Agent,
   decision: Extract<PreStepDecision, { kind: 'enter' }>,
   subProj: SubagentProjection,
+  pendingSubagentDeltaCommits: Map<SessionId, PendingSubagentDelta>,
 ): PreStepDecision {
+  pendingSubagentDeltaCommits.delete(agent.session.id)
   const extraBlocks: string[] = []
+  let markSnapshotInjected = false
+  const addedProjectedIds: MemoryId[] = []
   if (!subProj.snapshotInjected) {
-    subProj.snapshotInjected = true
     if (agent.session.inheritedEventCount === 0) {
       try {
         const rootView = store.applySessionPolicyToView(memoryView(ctx, subProj.rootSessionId))
         if (rootView.lens !== 'incognito') {
           const snap = renderSubagentWorkspaceSnapshot(store, rootView, 2048)
           if (snap.text.length > 0) {
-            for (const id of snap.projectedIds) subProj.projectedIds.add(id)
+            addedProjectedIds.push(...snap.projectedIds)
             extraBlocks.push(snap.text)
+            markSnapshotInjected = true
+          } else {
+            subProj.snapshotInjected = true
           }
+        } else {
+          subProj.snapshotInjected = true
         }
       } catch (error) {
         ctx.logger.debug('avenlo-memory: subagent workspace snapshot skipped: %s', error)
+        subProj.snapshotInjected = true
       }
+    } else {
+      subProj.snapshotInjected = true
     }
   }
-  if (subProj.invalidatedIds.size > 0) {
-    const revoked = [...subProj.invalidatedIds]
-    subProj.invalidatedIds.clear()
-    subProj.revokedByForget.clear()
+  const clearedInvalidatedIds = subProj.invalidatedIds.size > 0 ? [...subProj.invalidatedIds] : []
+  const clearedRevokedByForgetIds = subProj.revokedByForget.size > 0 ? [...subProj.revokedByForget] : []
+  if (clearedInvalidatedIds.length > 0) {
+    const escapedRevoked = clearedInvalidatedIds.map(id => escapeXmlAngles(id))
     extraBlocks.push(
-      `<memory_invalidation>\n以下先前参考的工作区记忆已被用户撤销或更改，请勿继续作为约束依据：${revoked.join(', ')}\n</memory_invalidation>`,
+      `<memory_invalidation>\n以下先前参考的工作区记忆已被用户撤销或更改，请勿继续作为约束依据：${escapedRevoked.join(', ')}\n</memory_invalidation>`,
     )
   }
   if (extraBlocks.length === 0) return decision
+  const injectedMessage = createUserMessage({
+    content: [{ type: 'text', text: extraBlocks.join('\n') }],
+    source: { kind: pluginName, form: 'notice', summary: 'subagent workspace memory snapshot' },
+  })
+  if (markSnapshotInjected || clearedInvalidatedIds.length > 0 || clearedRevokedByForgetIds.length > 0) {
+    pendingSubagentDeltaCommits.set(agent.session.id, {
+      agent,
+      messageId: injectedMessage.id,
+      markSnapshotInjected,
+      addedProjectedIds,
+      clearedInvalidatedIds,
+      clearedRevokedByForgetIds,
+    })
+  }
   return {
     ...decision,
-    messages: [...decision.messages, createUserMessage({
-      content: [{ type: 'text', text: extraBlocks.join('\n') }],
-      source: { kind: pluginName, form: 'notice', summary: 'subagent workspace memory snapshot' },
-    })],
+    messages: [...decision.messages, injectedMessage],
   }
 }
 
@@ -163,12 +194,36 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
     subagentProjections, rootCoreProjections, pendingRootDeltaCommits, lastZeroHitPreRecall,
     pendingTurnRecalledIdsBySession, turnAdoptionSignals, recordSessionSearchHits, addHelpfulCandidates, trackInFlight,
   } = params
+  const pendingSubagentDeltaCommits = new Map<SessionId, PendingSubagentDelta>()
+
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'user/message') return
+    const pending = pendingSubagentDeltaCommits.get(session.id)
+    if (pending === undefined || pending.messageId !== event.data.id) return
+    pendingSubagentDeltaCommits.delete(session.id)
+    const subProj = subagentProjections.get(pending.agent)
+    if (subProj === undefined) return
+    if (pending.markSnapshotInjected) subProj.snapshotInjected = true
+    for (const id of pending.addedProjectedIds) subProj.projectedIds.add(id)
+    for (const id of pending.clearedInvalidatedIds) subProj.invalidatedIds.delete(id)
+    for (const id of pending.clearedRevokedByForgetIds) subProj.revokedByForget.delete(id)
+  }, { global: true })
+
+  ctx.on('session/disposed', (session) => {
+    pendingSubagentDeltaCommits.delete(session.id)
+  }, { global: true })
+
+  ctx.effect(() => () => {
+    pendingSubagentDeltaCommits.clear()
+  })
 
   ctx.on('agent/pre-step', async ({ agent, messages, signal }, next): Promise<PreStepDecision> => {
     const decision = await next()
     if (decision.kind !== 'enter' || signal.aborted || lifetimeSignal.aborted) return decision
     const subProj = subagentProjections.get(agent)
-    if (subProj !== undefined) return handleSubagentPreStep(ctx, store, pluginName, agent, decision, subProj)
+    if (subProj !== undefined) {
+      return handleSubagentPreStep(ctx, store, pluginName, agent, decision, subProj, pendingSubagentDeltaCommits)
+    }
     if (!isLiveNonSubagentRoot(ctx.get('agents'), agent)) return decision
     store.notifyTurnStart()
 
@@ -206,7 +261,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         latestUserText = extracted
         latestUserMsgId = msgId
       } else {
-        priorUserTexts.push(extracted.slice(0, 120))
+        priorUserTexts.push(sliceSafeUtf16(extracted, 120))
         if (priorUserTexts.length >= 2) break
       }
     }
@@ -230,7 +285,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
     }
     const deltaState = rootProj === undefined || currentLens === 'incognito'
       ? {
-        invalidationBlock: '', coreUpdateBlock: '',
+        invalidationBlock: '', coreUpdateBlock: '', coreUpdateEntries: [],
         effectiveDeliveredIds: new Set<MemoryId>(), effectiveTruncatedIds: new Set<MemoryId>(),
         pendingRemovedIds: [] as MemoryId[], pendingClearedInvalidationIds: [] as MemoryId[],
         pendingAddedEntries: [],
@@ -240,7 +295,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         rootProj, maxInvalidationDelta: MAX_INVALIDATION_DELTA, maxCoreUpdateDelta: MAX_CORE_UPDATE_DELTA,
       })
     const {
-      invalidationBlock, coreUpdateBlock, effectiveDeliveredIds, effectiveTruncatedIds,
+      invalidationBlock, coreUpdateBlock, coreUpdateEntries, effectiveDeliveredIds, effectiveTruncatedIds,
       pendingRemovedIds, pendingClearedInvalidationIds, pendingAddedEntries,
     } = deltaState
 
@@ -250,7 +305,8 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
     const combinedSignal = AbortSignal.any([signal, lifetimeSignal])
     if (shouldRunPreStepRecall(currentLens, latestUserText)) {
       const recallQuery = priorUserTexts.length > 0 && latestUserText.length < 180
-        ? `${latestUserText} ${priorUserTexts.reverse().join(' ')}`.slice(0, 400) : latestUserText
+        ? sliceSafeUtf16(`${latestUserText} ${priorUserTexts.reverse().join(' ')}`, 400)
+        : latestUserText
       const recentRecalled = await extractRecentlyRecalledTexts(params, agent, messages, combinedSignal)
       const recallLimit = store.getHarnessKnobs(inferRecallQueryDomain(recallQuery)).recommendedLimit
       const nonTruncatedDelivered = new Set<MemoryId>()
@@ -290,6 +346,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
     }
     const budgeted = budgetDynamicPreStepBlocks<MemoryId>({
       coreUpdateBlock,
+      coreUpdateEntries,
       recalledBlock: rawRecalledBlock,
       recalledIds: rawRecalledIds,
       studyDueBlock: studyDue,
@@ -329,15 +386,20 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       source: budgeted.recalledBlock.length > 0
         ? { kind: pluginName, form: 'recall' } : { kind: pluginName, form: 'notice', summary: 'root core memory delta' },
     })
+    const coreUpdateIdSet = new Set<MemoryId>(coreUpdateEntries.map(entry => entry.id))
+    const keptCoreUpdateIdSet = new Set<MemoryId>(budgeted.keptCoreUpdateIds)
+    const deliveredAddedEntries = pendingAddedEntries.filter(
+      entry => !coreUpdateIdSet.has(entry.id) || keptCoreUpdateIdSet.has(entry.id),
+    )
     const hasPendingRootDelta = pendingRemovedIds.length > 0
       || pendingClearedInvalidationIds.length > 0
-      || pendingAddedEntries.length > 0
+      || deliveredAddedEntries.length > 0
     if (rootProj !== undefined && hasPendingRootDelta) {
       pendingRootDeltaCommits.set(agent.session.id, {
         messageId: injectedMessage.id, replaceGeneration: rootProj.replaceGeneration,
         workspaceId: rootProj.workspaceId, maxRecentBytes: rootProj.maxRecentBytes,
         removedIds: pendingRemovedIds, clearedInvalidationIds: pendingClearedInvalidationIds,
-        addedEntries: pendingAddedEntries,
+        addedEntries: deliveredAddedEntries,
       })
     }
     const skillStartIdx = decision.messages.findIndex(m => (m.source.kind as string) === 'skill-invocation')

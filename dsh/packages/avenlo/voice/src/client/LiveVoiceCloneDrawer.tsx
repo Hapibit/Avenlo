@@ -191,7 +191,9 @@ export interface LiveOmniCloneDrawerProps {
  * @returns Omni 音色复刻抽屉元素。
  */
 export const LiveOmniCloneDrawer = memo(function LiveOmniCloneDrawer(props: LiveOmniCloneDrawerProps) {
+  const [open, setOpen] = useState(false)
   const [omniCloneFile, setOmniCloneFile] = useState<File | undefined>()
+  const handleToggleOpen = useCallback(() => { setOpen(current => !current) }, [])
   const [omniCloneName, setOmniCloneName] = useState('')
   const [omniCloneConsent, setOmniCloneConsent] = useState(false)
   const [uploadingOmniVoice, setUploadingOmniVoice] = useState(false)
@@ -229,30 +231,39 @@ export const LiveOmniCloneDrawer = memo(function LiveOmniCloneDrawer(props: Live
   }, [getUnmountSignal, omniCloneConsent, omniCloneFile, omniCloneName, onSubmitEnrollment, t])
 
   return (
-    <details className={css.studioDrawer}>
-      <summary>{props.t('settings.voice.cloneSummary')}</summary>
-      <div className={css.studioDrawerBody}>
-        <VoiceCloneFields
-          t={props.t}
-          nameInputId="live-omni-clone-name"
-          nameValue={omniCloneName}
-          onNameChange={setOmniCloneName}
-          file={omniCloneFile}
-          onFileSelected={handleOmniFileSelected}
-          consent={omniCloneConsent}
-          onConsentChange={setOmniCloneConsent}
-          uploading={uploadingOmniVoice}
-          error={omniCloneError}
-          notice={omniCloneNotice}
-          extraTop={props.selectedCustom !== undefined && (
-            <p className={css.infoNote}>
-              {formatMessage(props.t, 'settings.voice.cloned', { voice: props.selectedCustom.name || props.selectedCustom.id })}
-            </p>
-          )}
-          onSubmit={handleCloneOmniSubmit}
-        />
-      </div>
-    </details>
+    <div className={css.studioDrawer}>
+      <Button
+        variant="outline"
+        size="sm"
+        aria-expanded={open}
+        onClick={handleToggleOpen}
+      >
+        {props.t('settings.voice.cloneSummary')}
+      </Button>
+      {open && (
+        <div className={css.studioDrawerBody}>
+          <VoiceCloneFields
+            t={props.t}
+            nameInputId="live-omni-clone-name"
+            nameValue={omniCloneName}
+            onNameChange={setOmniCloneName}
+            file={omniCloneFile}
+            onFileSelected={handleOmniFileSelected}
+            consent={omniCloneConsent}
+            onConsentChange={setOmniCloneConsent}
+            uploading={uploadingOmniVoice}
+            error={omniCloneError}
+            notice={omniCloneNotice}
+            extraTop={props.selectedCustom !== undefined && (
+              <p className={css.infoNote}>
+                {formatMessage(props.t, 'settings.voice.cloned', { voice: props.selectedCustom.name || props.selectedCustom.id })}
+              </p>
+            )}
+            onSubmit={handleCloneOmniSubmit}
+          />
+        </div>
+      )}
+    </div>
   )
 })
 
@@ -273,7 +284,9 @@ export interface LiveTtsStudioDrawerProps {
  * @returns CosyVoice 声音工坊抽屉元素。
  */
 export const LiveTtsStudioDrawer = memo(function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
+  const [open, setOpen] = useState(false)
   const [studioTab, setStudioTab] = useState<StudioTab>('design')
+  const handleToggleOpen = useCallback(() => { setOpen(current => !current) }, [])
   const [voiceFile, setVoiceFile] = useState<File | undefined>()
   const [cloneConsent, setCloneConsent] = useState(false)
   const [uploadingVoice, setUploadingVoice] = useState(false)
@@ -444,171 +457,180 @@ export const LiveTtsStudioDrawer = memo(function LiveTtsStudioDrawer(props: Live
   }, [getUnmountSignal, onRecoverVoiceId, recoveryId, t])
 
   return (
-    <details className={css.studioDrawer}>
-      <summary>{props.t('settings.tts.studioSummary')}</summary>
-      <div className={css.studioDrawerBody}>
-        <SegmentedControl
-          id="live-voice-studio"
-          label={props.t('settings.studio.modeLabel')}
-          value={studioTab}
-          onChange={handleSelectStudioTab}
-          options={[
-            { value: 'design', label: props.t('settings.studio.tabDesign') },
-            { value: 'clone', label: props.t('settings.studio.tabClone') },
-          ]}
-        />
+    <div className={css.studioDrawer}>
+      <Button
+        variant="outline"
+        size="sm"
+        aria-expanded={open}
+        onClick={handleToggleOpen}
+      >
+        {props.t('settings.tts.studioSummary')}
+      </Button>
+      {open && (
+        <div className={css.studioDrawerBody}>
+          <SegmentedControl
+            id="live-voice-studio"
+            label={props.t('settings.studio.modeLabel')}
+            value={studioTab}
+            onChange={handleSelectStudioTab}
+            options={[
+              { value: 'design', label: props.t('settings.studio.tabDesign') },
+              { value: 'clone', label: props.t('settings.studio.tabClone') },
+            ]}
+          />
 
-        {studioTab === 'design'
-          ? (
-            <div
-              id="live-voice-studio-design-panel"
-              role="tabpanel"
-              aria-labelledby="live-voice-studio-design"
-              className={css.subBlock}
-            >
-              <p className={css.infoNote}>{props.t('settings.tts.designNote')}</p>
+          {studioTab === 'design'
+            ? (
+              <div
+                id="live-voice-studio-design-panel"
+                role="tabpanel"
+                aria-labelledby="live-voice-studio-design"
+                className={css.subBlock}
+              >
+                <p className={css.infoNote}>{props.t('settings.tts.designNote')}</p>
 
-              <div className={css.formGrid}>
-                <VoiceTextField
-                  id="live-design-name"
-                  label={props.t('settings.tts.designName')}
-                  placeholder={props.t('settings.tts.designNamePlaceholder')}
-                  maxLength={40}
-                  value={designName}
-                  onValueChange={setDesignName}
-                />
-                <VoiceTextField
-                  id="live-design-prefix"
-                  label={props.t('settings.tts.designPrefix')}
-                  placeholder={props.t('settings.tts.designPrefixPlaceholder')}
-                  maxLength={10}
-                  spellCheck={false}
-                  value={designPrefix}
-                  onValueChange={setDesignPrefix}
-                  error={prefixValid ? undefined : props.t('settings.tts.designPrefixInvalid')}
-                />
-              </div>
-
-              <div className={css.field}>
-                <div className={css.fieldLabelRow}>
-                  <label htmlFor="live-design-preview" className={css.fieldLabel}>
-                    {props.t('settings.tts.previewLabel')}
-                  </label>
-                  <span className={css.charCount} data-invalid={previewOutOfRange ? '' : undefined}>
-                    {formatMessage(props.t, 'settings.tts.previewCount', { count: previewLen })}
-                  </span>
+                <div className={css.formGrid}>
+                  <VoiceTextField
+                    id="live-design-name"
+                    label={props.t('settings.tts.designName')}
+                    placeholder={props.t('settings.tts.designNamePlaceholder')}
+                    maxLength={40}
+                    value={designName}
+                    onValueChange={setDesignName}
+                  />
+                  <VoiceTextField
+                    id="live-design-prefix"
+                    label={props.t('settings.tts.designPrefix')}
+                    placeholder={props.t('settings.tts.designPrefixPlaceholder')}
+                    maxLength={10}
+                    spellCheck={false}
+                    value={designPrefix}
+                    onValueChange={setDesignPrefix}
+                    error={prefixValid ? undefined : props.t('settings.tts.designPrefixInvalid')}
+                  />
                 </div>
-                <Input
-                  id="live-design-preview"
-                  aria-label={props.t('settings.tts.previewLabel')}
-                  maxLength={200}
-                  value={designPreview}
-                  onChange={handleDesignPreviewChange}
-                />
-                {previewOutOfRange
-                  ? <p className={css.fieldErrorHint} role="alert">{props.t('settings.tts.previewInvalid')}</p>
-                  : <p className={css.fieldHint}>{props.t('settings.tts.previewHint')}</p>}
-              </div>
 
-              <div className={css.field}>
-                <div className={css.fieldLabelRow}>
-                  <label htmlFor="live-design-prompt" className={css.fieldLabel}>
-                    {props.t('settings.tts.prompt')}
-                  </label>
-                  <span className={css.charCount} data-invalid={promptLen > 500 ? '' : undefined}>
-                    {formatMessage(props.t, 'settings.tts.promptCount', { count: promptLen })}
-                  </span>
+                <div className={css.field}>
+                  <div className={css.fieldLabelRow}>
+                    <label htmlFor="live-design-preview" className={css.fieldLabel}>
+                      {props.t('settings.tts.previewLabel')}
+                    </label>
+                    <span className={css.charCount} data-invalid={previewOutOfRange ? '' : undefined}>
+                      {formatMessage(props.t, 'settings.tts.previewCount', { count: previewLen })}
+                    </span>
+                  </div>
+                  <Input
+                    id="live-design-preview"
+                    aria-label={props.t('settings.tts.previewLabel')}
+                    maxLength={200}
+                    value={designPreview}
+                    onChange={handleDesignPreviewChange}
+                  />
+                  {previewOutOfRange
+                    ? <p className={css.fieldErrorHint} role="alert">{props.t('settings.tts.previewInvalid')}</p>
+                    : <p className={css.fieldHint}>{props.t('settings.tts.previewHint')}</p>}
                 </div>
-                <textarea
-                  id="live-design-prompt"
-                  aria-label={props.t('settings.tts.prompt')}
-                  className={css.designTextarea}
-                  rows={3}
-                  maxLength={500}
-                  placeholder={props.t('settings.tts.promptPlaceholder')}
-                  value={designPrompt}
-                  onChange={(event) => { setDesignPrompt(event.target.value) }}
+
+                <div className={css.field}>
+                  <div className={css.fieldLabelRow}>
+                    <label htmlFor="live-design-prompt" className={css.fieldLabel}>
+                      {props.t('settings.tts.prompt')}
+                    </label>
+                    <span className={css.charCount} data-invalid={promptLen > 500 ? '' : undefined}>
+                      {formatMessage(props.t, 'settings.tts.promptCount', { count: promptLen })}
+                    </span>
+                  </div>
+                  <textarea
+                    id="live-design-prompt"
+                    aria-label={props.t('settings.tts.prompt')}
+                    className={css.designTextarea}
+                    rows={3}
+                    maxLength={500}
+                    placeholder={props.t('settings.tts.promptPlaceholder')}
+                    value={designPrompt}
+                    onChange={(event) => { setDesignPrompt(event.target.value) }}
+                  />
+                </div>
+
+                {designAudioSrc.length > 0 && (
+                  <div className={css.audioCard}>
+                    <span className={css.fieldLabel}>{props.t('settings.tts.previewAudioLabel')}</span>
+                    <audio ref={designAudioRef} controls src={designAudioSrc}>
+                      <track kind="captions" />
+                    </audio>
+                  </div>
+                )}
+
+                <VoiceFeedback error={studioError} />
+
+                <div className={css.actionRow}>
+                  <Button
+                    variant="primary"
+                    size="md"
+                    className={css.submitBtn}
+                    disabled={designingVoice || !canSubmitDesign}
+                    onClick={handleDesignVoiceSubmit}
+                  >
+                    {props.t(designingVoice ? 'settings.tts.creating' : 'settings.tts.create')}
+                  </Button>
+                  <VoiceFeedback notice={studioNotice} />
+                </div>
+              </div>
+            )
+            : (
+              <div
+                id="live-voice-studio-clone-panel"
+                role="tabpanel"
+                aria-labelledby="live-voice-studio-clone"
+                className={css.subBlock}
+              >
+                <VoiceCloneFields
+                  t={props.t}
+                  nameInputId="live-clone-name"
+                  nameValue={props.voiceName}
+                  onNameChange={props.onVoiceNameChange}
+                  file={voiceFile}
+                  onFileSelected={handleCloneFileSelected}
+                  consent={cloneConsent}
+                  onConsentChange={setCloneConsent}
+                  uploading={uploadingVoice}
+                  error={studioError}
+                  notice={studioNotice}
+                  onSubmit={handleCloneVoiceSubmit}
                 />
               </div>
+            )}
 
-              {designAudioSrc.length > 0 && (
-                <div className={css.audioCard}>
-                  <span className={css.fieldLabel}>{props.t('settings.tts.previewAudioLabel')}</span>
-                  <audio ref={designAudioRef} controls src={designAudioSrc}>
-                    <track kind="captions" />
-                  </audio>
-                </div>
-              )}
+          <div className={css.subDivider} />
 
-              <VoiceFeedback error={studioError} />
-
-              <div className={css.actionRow}>
-                <Button
-                  variant="primary"
-                  size="md"
-                  className={css.submitBtn}
-                  disabled={designingVoice || !canSubmitDesign}
-                  onClick={handleDesignVoiceSubmit}
-                >
-                  {props.t(designingVoice ? 'settings.tts.creating' : 'settings.tts.create')}
-                </Button>
-                <VoiceFeedback notice={studioNotice} />
-              </div>
-            </div>
-          )
-          : (
-            <div
-              id="live-voice-studio-clone-panel"
-              role="tabpanel"
-              aria-labelledby="live-voice-studio-clone"
-              className={css.subBlock}
-            >
-              <VoiceCloneFields
-                t={props.t}
-                nameInputId="live-clone-name"
-                nameValue={props.voiceName}
-                onNameChange={props.onVoiceNameChange}
-                file={voiceFile}
-                onFileSelected={handleCloneFileSelected}
-                consent={cloneConsent}
-                onConsentChange={setCloneConsent}
-                uploading={uploadingVoice}
-                error={studioError}
-                notice={studioNotice}
-                onSubmit={handleCloneVoiceSubmit}
+          <div className={css.field}>
+            <label htmlFor="live-recover-id" className={css.fieldLabel}>
+              {props.t('settings.tts.recover')}
+            </label>
+            <div className={css.inlineInputRow}>
+              <Input
+                id="live-recover-id"
+                aria-label={props.t('settings.tts.recover')}
+                className={css.inlineInputGrow}
+                placeholder={props.t('settings.tts.recoverPlaceholder')}
+                spellCheck={false}
+                value={recoveryId}
+                onChange={handleRecoveryIdChange}
               />
+              <Button
+                size="sm"
+                variant="outline"
+                className={css.inlineInputBtn}
+                disabled={registeringVoice || recoveryId.trim().length === 0}
+                onClick={handleRecoverTtsSubmit}
+              >
+                {props.t('settings.tts.addVoice')}
+              </Button>
             </div>
-          )}
-
-        <div className={css.subDivider} />
-
-        <div className={css.field}>
-          <label htmlFor="live-recover-id" className={css.fieldLabel}>
-            {props.t('settings.tts.recover')}
-          </label>
-          <div className={css.inlineInputRow}>
-            <Input
-              id="live-recover-id"
-              aria-label={props.t('settings.tts.recover')}
-              className={css.inlineInputGrow}
-              placeholder={props.t('settings.tts.recoverPlaceholder')}
-              spellCheck={false}
-              value={recoveryId}
-              onChange={handleRecoveryIdChange}
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              className={css.inlineInputBtn}
-              disabled={registeringVoice || recoveryId.trim().length === 0}
-              onClick={handleRecoverTtsSubmit}
-            >
-              {props.t('settings.tts.addVoice')}
-            </Button>
+            <VoiceFeedback notice={recoverNotice} error={recoverError} />
           </div>
-          <VoiceFeedback notice={recoverNotice} error={recoverError} />
         </div>
-      </div>
-    </details>
+      )}
+    </div>
   )
 })

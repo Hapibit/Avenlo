@@ -38,7 +38,7 @@ export interface TemplateMenuProps {
 }
 
 const MENU_WIDTH = 220
-const MENU_HEIGHT = 560
+const MENU_HEIGHT = 360
 const LAYERED_SET: ReadonlySet<DiagramTemplateId> = new Set(LAYERED_DIAGRAM_TEMPLATES)
 
 function TemplateIcon({ id }: { id: DiagramTemplateId }): React.JSX.Element {
@@ -108,31 +108,33 @@ export function TemplateMenu({ x, y, labels, onPick, onClose }: TemplateMenuProp
       tabIndex={-1}
       onKeyDown={handleMenuKeyDown}
     >
-      <div className={css.heading} title={labels.title}>{labels.title}</div>
-      <div className={css.separator} aria-hidden="true" />
-      {LAYERED_DIAGRAM_TEMPLATES.map(id => (
-        <button
-          key={id}
-          type="button"
-          className={css.item}
-          onClick={() => { onClose(); onPick(id) }}
-        >
-          <span className={css.itemIcon}><TemplateIcon id={id} /></span>
-          {labels[id]}
-        </button>
-      ))}
-      <div className={css.separator} aria-hidden="true" />
-      {classicTemplates.map(id => (
-        <button
-          key={id}
-          type="button"
-          className={css.item}
-          onClick={() => { onClose(); onPick(id) }}
-        >
-          <span className={css.itemIcon}><TemplateIcon id={id} /></span>
-          {labels[id]}
-        </button>
-      ))}
+      <div className={css.body}>
+        <div className={css.heading} title={labels.title}>{labels.title}</div>
+        <div className={css.separator} aria-hidden="true" />
+        {LAYERED_DIAGRAM_TEMPLATES.map(id => (
+          <button
+            key={id}
+            type="button"
+            className={css.item}
+            onClick={() => { onClose(); onPick(id) }}
+          >
+            <span className={css.itemIcon}><TemplateIcon id={id} /></span>
+            {labels[id]}
+          </button>
+        ))}
+        <div className={css.separator} aria-hidden="true" />
+        {classicTemplates.map(id => (
+          <button
+            key={id}
+            type="button"
+            className={css.item}
+            onClick={() => { onClose(); onPick(id) }}
+          >
+            <span className={css.itemIcon}><TemplateIcon id={id} /></span>
+            {labels[id]}
+          </button>
+        ))}
+      </div>
     </MenuSurface>
   ), document.body)
 }

@@ -18,6 +18,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { CommandUiRuntime } from './service.ts'
 import type { PopupSelectInjected } from './PopupSelectView.tsx'
 import { PopupSelectView } from './PopupSelectView.tsx'
+import type { CommandPaletteInjected } from './CommandPalette.tsx'
+import { CommandPalette } from './CommandPalette.tsx'
+import { createPaletteAdapter } from './palette-model.ts'
 import { en, ja, es, fr, de, ru, pt, zh, type CommandKey } from './locales.ts'
 
 export { CommandUiRuntime } from './service.ts'
@@ -72,5 +75,26 @@ export function apply(ctx: ClientContext): void {
         return { popup: command.popupFor(actx) }
       },
     }, PopupSelectView))
+    const palette = createPaletteAdapter(scope, command, sessions)
+    const injectOverlay: unknown = Reflect.get(scope.slots, 'inject')
+    const registerOverlay: unknown = Reflect.get(scope.slots, 'register')
+    if (typeof injectOverlay === 'function' && typeof registerOverlay === 'function') {
+      Reflect.apply(injectOverlay, scope.slots, [
+        'shell.overlay',
+        (): (() => void) => {
+          const dispose: unknown = Reflect.apply(registerOverlay, scope.slots, [
+            {
+              name: 'shell.overlay',
+              id: 'command-palette',
+              order: 20,
+              locale: NS,
+              inject: (): CommandPaletteInjected => ({ palette }),
+            },
+            CommandPalette,
+          ])
+          return typeof dispose === 'function' ? () => { Reflect.apply(dispose, undefined, []) } : () => {}
+        },
+      ])
+    }
   })
 }

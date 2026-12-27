@@ -13,7 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { refuseDeniedWrite } from './authority.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import { pickDefined } from './internal-helpers.ts'
+import { escapeXmlAngles, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { normalizeMemoryProposeArgs } from './tools-arg-aliases.ts'
 import type { MemoryStore } from './store.ts'
 import { MEMORY_DOMAINS, MEMORY_KINDS, type MemoryId, type MemoryView } from './types.ts'
@@ -332,10 +332,13 @@ export function renderSubagentWorkspaceSnapshot(
   }
   const lines: string[] = []
   const projectedIds: MemoryId[] = []
-  let usedBytes = 80
+  const openTag = `<workspace_memory_readonly commit_seq="${String(baseCommitSeq)}">`
+  const closeTag = '</workspace_memory_readonly>'
+  let usedBytes = Math.max(80, Buffer.byteLength(`${openTag}\n\n${closeTag}`, 'utf8'))
   for (const row of eligible.slice(0, 12)) {
-    const tag = row.kind === 'feedback' ? 'feedback' : (row.kind ?? 'project')
-    const line = `- [${tag}] ${row.text.replaceAll(/\s+/gu, ' ').trim().slice(0, 220)}`
+    const tag = escapeXmlAngles(row.kind === 'feedback' ? 'feedback' : (row.kind ?? 'project'))
+    const body = escapeXmlAngles(sliceSafeUtf16(stripUnsafeControlChars(row.text).replaceAll(/\s+/gu, ' ').trim(), 220))
+    const line = `- [${tag}] ${body}`
     const nextBytes = usedBytes + Buffer.byteLength(line, 'utf8') + 1
     if (nextBytes > maxBytes) break
     lines.push(line)
@@ -346,7 +349,7 @@ export function renderSubagentWorkspaceSnapshot(
     return { text: '', projectedIds: [], baseCommitSeq }
   }
   return {
-    text: `<workspace_memory_readonly commit_seq="${String(baseCommitSeq)}">\n${lines.join('\n')}\n</workspace_memory_readonly>`,
+    text: `${openTag}\n${lines.join('\n')}\n${closeTag}`,
     projectedIds,
     baseCommitSeq,
   }

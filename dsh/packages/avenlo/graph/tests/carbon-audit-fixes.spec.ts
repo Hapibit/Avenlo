@@ -11,7 +11,7 @@ describe('Carbon-Fix Worker A graph schema & alias parity', () => {
     for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
   })
 
-  it('declares avenlo_graph_write.parameters.json as oneOf string|object and accepts direct object payloads', async () => {
+  it('declares avenlo_graph_write.parameters.json as clean string (no oneOf), accepts direct object payloads, and keeps set_meta null/empty clearing', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'avenlo-graph-oneof-'))
     dirs.push(cwd)
     const tools: Array<{
@@ -37,15 +37,28 @@ describe('Carbon-Fix Worker A graph schema & alias parity', () => {
     const dispose = registerGraphTools(agent)
     try {
       const writeTool = tools.find(t => t.name === 'avenlo_graph_write')!
-      expect(writeTool.parameters?.properties?.['json']).toMatchObject({
-        oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }],
-      })
+      const jsonProp = writeTool.parameters?.properties?.['json'] as Record<string, unknown> | undefined
+      expect(jsonProp?.['type']).toBe('string')
+      expect(jsonProp?.['oneOf']).toBeUndefined()
 
       const written = await writeTool.execute({
         path: 'sample.graph.json',
-        json: { format: 'avenlo-graph', version: 1, nodes: [{ id: 'n1', label: 'A' }], edges: [] },
+        json: { format: 'avenlo-graph', version: 1, name: 'Initial', parentNodeId: 'root-1', nodes: [{ id: 'n1', label: 'A' }], edges: [] },
       })
       expect(written.hash).toMatch(/^[a-f0-9]{64}$/u)
+
+      const patchTool = tools.find(t => t.name === 'avenlo_graph_patch')!
+      const opsItems = (patchTool.parameters?.properties?.['ops'] as { items?: { properties?: Record<string, Record<string, unknown>> } } | undefined)?.items?.properties
+      for (const metaKey of ['name', 'graphType', 'parentGraph', 'parentNodeId']) {
+        expect(opsItems?.[metaKey]?.['type']).toBe('string')
+        expect(opsItems?.[metaKey]?.['oneOf']).toBeUndefined()
+      }
+      const patchedNull = await patchTool.execute({
+        path: 'sample.graph.json',
+        expected_hash: written.hash,
+        ops: [{ op: 'set_meta', parentNodeId: null, name: '' }],
+      })
+      expect(patchedNull.hash).toMatch(/^[a-f0-9]{64}$/u)
 
       const readMaterial = tools.find(t => t.name === 'avenlo_graph_read_material')!
       expect(readMaterial.isConcurrencySafe?.({ path: 'sample.graph.json', nodeId: 'n1' })).toBe(true)

@@ -2,9 +2,9 @@
 import type React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
-import type { MemoryEntryInjected, MemoryPageView } from './types.ts'
+import type { EntryActionResult, MemoryEntryInjected, MemoryPageView } from './types.ts'
 import type { MemoryKey, NS } from './locales.ts'
 import { downloadTextFile, formatFriendlyMemoryError, readUploadedTextFile } from './ui-helpers.ts'
 import {
@@ -15,16 +15,38 @@ import {
   exportMemoriesToJson,
   exportMemoriesToMarkdown,
   parseMemoryBackupJson,
+  resolveImportedMemoryScope,
+  type ImportedMemoryCandidate,
   type MemoryExportLabels,
+  type MemoryImportScopeSkipReason,
 } from './memory-export.ts'
-import { MEMORY_IMPORT_ERROR_KEYS, type MemoryImportPreviewState } from './memory-entry-parts.tsx'
+import {
+  MEMORY_IMPORT_ERROR_KEYS,
+  type MemoryImportPreviewEntry,
+  type MemoryImportPreviewState,
+} from './memory-entry-parts.tsx'
 import type { MemoryActionFailure, MemoryPerformFn } from './useMemoryEntryActions.ts'
 
+/** Record of one backup item that was intentionally skipped during import rather than silently escalated. */
+export interface MemoryImportSkippedItem {
+  readonly body: string
+  readonly scopeKind: MemoryScope['kind']
+  readonly reason: MemoryImportScopeSkipReason
+}
+
+/** Final outcome summary reported after confirming a structured memory JSON backup import. */
 export interface MemoryImportReceipt {
   readonly imported: number
   readonly drafts: number
+  /** Count of `workspace`-scoped backup items skipped because no active workspace was bound. */
+  readonly skippedWorkspace: number
+  /** Count of `session`-scoped backup items skipped because no active session was bound. */
+  readonly skippedSession: number
+  /** Explicit per-item skip breakdown so callers and tests can audit skipped scoped memories. */
+  readonly skippedReasons: readonly MemoryImportSkippedItem[]
 }
 
+/** Inputs required by {@link useMemoryBackupActions}. */
 export interface UseMemoryBackupActionsOptions {
   readonly data: MemoryPageView | undefined
   readonly exportableRecords: readonly MemoryRecord[]
@@ -35,13 +57,35 @@ export interface UseMemoryBackupActionsOptions {
   readonly busy: boolean
   readonly memoryFiltered: boolean
   readonly mountedRef: React.RefObject<boolean>
+  /**
+   * Optional active workspace ID bound to the current owner view.
+   * When omitted in owner views, `workspace`-scoped backup items are skipped with
+   * `missing-workspace-context` instead of silently escalating into `global`.
+   */
+  readonly actionWorkspaceId?: Extract<MemoryScope, { kind: 'workspace' }>['workspaceId'] | undefined
+  /**
+   * Optional active session ID bound to the current view.
+   * When omitted in owner views, `session`-scoped backup items are skipped with
+   * `missing-session-context` instead of silently escalating into `global`.
+   */
+  readonly actionSessionId?: Extract<MemoryScope, { kind: 'session' }>['sessionId'] | undefined
   readonly loadGraphRecords: MemoryEntryInjected['loadGraphRecords']
   readonly remember: MemoryEntryInjected['remember']
+  /**
+   * Optional metadata-preserving Host import callback (`domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt`).
+   * Falls back to `remember(...)` (preserving `expiresAt`) when omitted.
+   */
+  readonly importBackupItem?: ((
+    item: ImportedMemoryCandidate,
+    scopeKind: MemoryScope['kind'],
+    signal: AbortSignal,
+  ) => Promise<EntryActionResult>) | undefined
   readonly performStable: MemoryPerformFn
   readonly setActionFailed: React.Dispatch<React.SetStateAction<MemoryActionFailure | null>>
   readonly setFeedback: React.Dispatch<React.SetStateAction<MemoryKey | null>>
 }
 
+/** State and action handlers returned by {@link useMemoryBackupActions}. */
 export interface MemoryBackupActionsState {
   readonly memoryImportInputRef: React.RefObject<HTMLInputElement | null>
   readonly importPreview: MemoryImportPreviewState | null
@@ -55,10 +99,18 @@ export interface MemoryBackupActionsState {
   readonly handleCloseImportPreview: () => void
 }
 
+/**
+ * Manage Markdown/JSON backup export and safe deduplicated JSON import for `MemoryEntry`.
+ * Enforces 4 MiB / 2,000-item ceilings, fails closed on unbound `workspace` and `session`
+ * scopes in owner views, and submits deduplicated candidates via `remember`.
+ * @param options - Active memory page data, localization helpers, scope bindings, and mutation callbacks.
+ * @returns Backup export triggers, import preview modal state, and import receipt summary.
+ */
 export function useMemoryBackupActions(options: UseMemoryBackupActionsOptions): MemoryBackupActionsState {
   const {
     data, exportableRecords, t, tRef, owner, ready, busy, memoryFiltered, mountedRef,
-    loadGraphRecords, remember, performStable, setActionFailed, setFeedback,
+    actionWorkspaceId, actionSessionId, loadGraphRecords, remember, importBackupItem,
+    performStable, setActionFailed, setFeedback,
   } = options
 
   const backupLoadController = useRef<AbortController | null>(null)
@@ -194,9 +246,34 @@ export function useMemoryBackupActions(options: UseMemoryBackupActionsOptions): 
       return
     }
     const { unique, duplicates } = deduplicateImportedMemories(parsed.items, existingOutcome.records)
+    const scopeContext = {
+      owner,
+      activeWorkspaceId: actionWorkspaceId,
+      activeSessionId: actionSessionId,
+    }
+    let actionableCount = 0
+    let skippedWorkspaceCount = 0
+    let skippedSessionCount = 0
+    const entries: MemoryImportPreviewEntry[] = unique.map((item) => {
+      const resolution = resolveImportedMemoryScope(item, scopeContext)
+      if (resolution.ok) {
+        actionableCount += 1
+        return { item }
+      }
+      if (resolution.reason === 'missing-workspace-context') {
+        skippedWorkspaceCount += 1
+      } else {
+        skippedSessionCount += 1
+      }
+      return { item, skipReason: resolution.reason }
+    })
     setImportPreview({
       filename: file.name,
       unique,
+      entries,
+      actionableCount,
+      skippedWorkspaceCount,
+      skippedSessionCount,
       duplicateCount: duplicates.length,
       skippedInvalidCount: parsed.skippedCount,
     })
@@ -206,7 +283,15 @@ export function useMemoryBackupActions(options: UseMemoryBackupActionsOptions): 
     if (importPreview === null || importPreview.unique.length === 0 || !ready) return
     const candidates = importPreview.unique
     setImportPreview(null)
-    const needsQuestion = !owner && candidates.some(
+    const scopeContext = {
+      owner,
+      activeWorkspaceId: actionWorkspaceId,
+      activeSessionId: actionSessionId,
+    }
+    const actionableCandidates = candidates.filter(
+      item => resolveImportedMemoryScope(item, scopeContext).ok,
+    )
+    const needsQuestion = !owner && actionableCandidates.some(
       item => needsSensitiveConfirmation(item.body)
         || (item.scopeKind === 'global' && defaultScopeKind(item.body) !== 'global'),
     )
@@ -216,11 +301,30 @@ export function useMemoryBackupActions(options: UseMemoryBackupActionsOptions): 
       let draftsSaved = 0
       let cancelled = 0
       let failed = 0
+      let skippedWorkspace = 0
+      let skippedSession = 0
+      const skippedReasons: MemoryImportSkippedItem[] = []
       let firstError: unknown
       for (const item of candidates) {
         if (isAborted()) break
+        const scopeResolution = resolveImportedMemoryScope(item, scopeContext)
+        if (!scopeResolution.ok) {
+          if (scopeResolution.reason === 'missing-workspace-context') {
+            skippedWorkspace += 1
+          } else {
+            skippedSession += 1
+          }
+          skippedReasons.push({
+            body: item.body,
+            scopeKind: item.scopeKind,
+            reason: scopeResolution.reason,
+          })
+          continue
+        }
         try {
-          const result = await remember(item.body, item.category, item.scopeKind, undefined, signal)
+          const result = importBackupItem !== undefined
+            ? await importBackupItem(item, scopeResolution.scopeKind, signal)
+            : await remember(item.body, item.category, scopeResolution.scopeKind, item.expiresAt, signal)
           if (isAborted()) break
           if (result.cancelled) {
             cancelled += 1
@@ -236,25 +340,50 @@ export function useMemoryBackupActions(options: UseMemoryBackupActionsOptions): 
         }
       }
       if (isAborted()) return { cancelled: true }
+      const skippedTotal = skippedWorkspace + skippedSession
+      const formatSkipDetail = (): string => {
+        if (skippedWorkspace > 0 && skippedSession > 0) {
+          return `${tRef.current('workspaceNeedsTarget')} ${tRef.current('sessionNeedsTarget')}`
+        }
+        return skippedWorkspace > 0
+          ? tRef.current('workspaceNeedsTarget')
+          : tRef.current('sessionNeedsTarget')
+      }
+      const receipt: MemoryImportReceipt = {
+        imported,
+        drafts: draftsSaved,
+        skippedWorkspace,
+        skippedSession,
+        skippedReasons,
+      }
       if (imported === 0 && draftsSaved === 0 && failed > 0) {
+        setImportReceipt(receipt)
         throw firstError
       }
+      if (imported === 0 && draftsSaved === 0 && skippedTotal > 0 && cancelled === 0) {
+        setImportReceipt(receipt)
+        throw new Error(formatSkipDetail())
+      }
       if (imported === 0 && draftsSaved === 0 && cancelled > 0) {
+        if (skippedTotal > 0) setImportReceipt(receipt)
         return { cancelled: true }
       }
-      if (failed > 0) {
+      if (failed > 0 || skippedTotal > 0) {
         const partialFailureKey: MemoryKey = 'memoryImportPartialFailed'
+        const detail = failed > 0
+          ? formatFriendlyMemoryError(firstError, tRef.current('memoryImportFailed'))
+          : formatSkipDetail()
         setActionFailed({
           title: partialFailureKey,
-          detail: formatFriendlyMemoryError(firstError, tRef.current('memoryImportFailed')),
+          detail,
         })
       }
-      setImportReceipt({ imported, drafts: draftsSaved })
+      setImportReceipt(receipt)
       return {
         feedbackKey: draftsSaved > 0 && imported === 0 ? 'draftSaved' : 'memoryImported',
       }
     }, 'memoryImported', needsQuestion, 'memoryImportFailed')
-  }, [importPreview, owner, performStable, ready, remember, setActionFailed, tRef])
+  }, [actionSessionId, actionWorkspaceId, importBackupItem, importPreview, owner, performStable, ready, remember, setActionFailed, tRef])
 
   const handleTriggerImportClick = useCallback(() => { memoryImportInputRef.current?.click() }, [])
   const handleCloseImportPreview = useCallback(() => { if (!busy) setImportPreview(null) }, [busy])

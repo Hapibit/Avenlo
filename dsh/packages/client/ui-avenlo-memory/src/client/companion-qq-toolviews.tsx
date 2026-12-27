@@ -503,6 +503,61 @@ const BODY_ACTIONS: Readonly<Record<string, ToolViewLocaleKey>> = {
   reroll: 'bodyActionReroll',
 }
 
+function reservePercentFromDslToken(rawValue: string, invert: boolean): number | undefined {
+  const trimmed = rawValue.trim()
+  const hasPercent = trimmed.endsWith('%')
+  const numText = hasPercent ? trimmed.slice(0, -1).trim() : trimmed
+  if (numText.length === 0) return undefined
+  const n = Number(numText)
+  if (!Number.isFinite(n)) return undefined
+  if (hasPercent) {
+    const clamped = Math.max(0, Math.min(100, n))
+    return Math.round(invert ? 100 - clamped : clamped)
+  }
+  return pctFromUnit(n, invert)
+}
+
+function parseBodyPhysicalLine(raw: string, locale: ToolViewLocale): string | undefined {
+  const parts: string[] = []
+  for (const token of raw.split(',')) {
+    const item = token.trim()
+    if (item.length === 0) continue
+    const eqIdx = item.indexOf('=')
+    if (eqIdx <= 0) {
+      parts.push(item)
+      continue
+    }
+    const key = item.slice(0, eqIdx).trim()
+    const val = item.slice(eqIdx + 1).trim()
+    if (key === 'hunger') {
+      const pct = reservePercentFromDslToken(val, true)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsSatiety')} ${String(pct)}%`)
+    } else if (key === 'thirst') {
+      const pct = reservePercentFromDslToken(val, true)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsHydration')} ${String(pct)}%`)
+    } else if (key === 'sleepiness') {
+      const pct = reservePercentFromDslToken(val, true)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsEnergy')} ${String(pct)}%`)
+    } else if (key === 'satiety') {
+      const pct = reservePercentFromDslToken(val, false)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsSatiety')} ${String(pct)}%`)
+    } else if (key === 'hydration') {
+      const pct = reservePercentFromDslToken(val, false)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsHydration')} ${String(pct)}%`)
+    } else if (key === 'energy') {
+      const pct = reservePercentFromDslToken(val, false)
+      if (pct !== undefined) parts.push(`${translateToolView(locale, 'vitalsEnergy')} ${String(pct)}%`)
+    } else if (key === 'temp') {
+      if (val.length > 0) parts.push(val)
+    } else if (key === 'glucose') {
+      continue
+    } else if (val.length > 0) {
+      parts.push(`${key} ${val}`)
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined
+}
+
 function parseBodyPayload(rawText: string, json: Record<string, unknown> | null, locale: ToolViewLocale) {
   if (json !== null) {
     if (json.enabled === false) return { enabled: false }
@@ -555,13 +610,7 @@ function parseBodyPayload(rawText: string, json: Record<string, unknown> | null,
       mood = strVal(kv.mood)
       phase = strVal(kv.phase)
     } else if (line.startsWith('physical:')) {
-      physical = strVal(
-        line.slice('physical:'.length)
-          .replace(/\bhunger=/gu, `${translateToolView(locale, 'vitalsSatiety')} `)
-          .replace(/\bthirst=/gu, `${translateToolView(locale, 'vitalsHydration')} `)
-          .replace(/\bsleepiness=/gu, `${translateToolView(locale, 'vitalsEnergy')} `)
-          .replace(/\btemp=/gu, ''),
-      )
+      physical = parseBodyPhysicalLine(line.slice('physical:'.length), locale)
     } else if (line.startsWith('hormones:')) {
       hormones = strVal(line.slice('hormones:'.length).replaceAll('=', ' '))
     } else if (line.startsWith('cycle:')) {

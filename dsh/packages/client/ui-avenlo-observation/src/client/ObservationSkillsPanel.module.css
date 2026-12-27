@@ -4,7 +4,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 2px 22px;
+  padding: 2px 18px;
   border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
@@ -60,11 +60,28 @@
   overflow-wrap: anywhere;
 }
 
-.headerActions {
+.emptyRow {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 12px 0;
+  min-width: 0;
+}
+
+.emptyRow h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.emptyInline {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .notice,
@@ -308,10 +325,7 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.riskBadgeInner {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+.riskBadgeText {
   font-size: 12px;
   line-height: 1.3;
 }

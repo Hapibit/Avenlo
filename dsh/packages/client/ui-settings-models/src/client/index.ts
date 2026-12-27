@@ -84,10 +84,10 @@ export const inject = [
  * @param config - Host-synced credential-onboarding choice, followed live until the official-DeepSeek step mounts.
  */
 export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): void {
-  const nativeShell = 'dshDesktop' in globalThis
-  // Whether the official-DeepSeek step opens on its own; the native shell owns its own onboarding.
+  // Desktop and Web share the in-app onboarding steps so first-run users without
+  // any usable model key always receive a visible path to Settings -> Models.
   const automatic: ObservableSnapshot<boolean> = {
-    getSnapshot: () => !nativeShell && (config.credentialOnboarding.get() ?? ABSENT_CREDENTIAL_ONBOARDING),
+    getSnapshot: () => config.credentialOnboarding.get() ?? ABSENT_CREDENTIAL_ONBOARDING,
     subscribe: listener => config.credentialOnboarding.subscribe(listener),
   }
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-settings-models: copy dictionaries')
@@ -164,7 +164,7 @@ export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): v
       'settings.models.footer': { kind: 'list', scope: 'root' },
     },
   }, ModelsSection))
-  if (!nativeShell) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
+  ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
     name: 'settings.onboarding',
     id: 'welcome-notice',
     order: -100,

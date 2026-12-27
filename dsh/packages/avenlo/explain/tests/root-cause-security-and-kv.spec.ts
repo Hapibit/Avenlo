@@ -74,6 +74,8 @@ describe('explain readonly-ptc throttling, HTML5 security bypasses, and capabili
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     await mountAgentLoopTestHarness(ctx)
+    const mutableCtx: { provide(name: string, value: unknown): void } = ctx
+    mutableCtx.provide('sandbox', { enforcement: 'full' })
     await ctx.plugin({
       name: 'throttle-ptc-runtime',
       apply(pluginCtx: Context) {

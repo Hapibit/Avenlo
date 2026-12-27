@@ -743,6 +743,19 @@ export class AvenloCoreDbService {
   }
 
   /**
+   * 绕过 250ms 读路径 stat TTL 缓存校验磁盘文件身份；若磁盘文件缺失或身份变化，立即清空 stat 缓存并淘汰陈旧池化句柄。
+   * @returns 实际淘汰了陈旧池化句柄时返回 `true`。
+   */
+  evictIfFileReplaced(): boolean {
+    if (this.closed) return false
+    const key = canonicalDbKey(this.dbPath)
+    const before = coreDbPool.get(key)
+    invalidateReadStatCache(key)
+    evictCoreDbIfMissing(this.dbPath)
+    return before !== undefined && coreDbPool.get(key) !== before
+  }
+
+  /**
    * 向进程内同库跨领域监听者广播领域状态变更（异常隔离）。
    * @param domain - 发生变更的核心领域名。
    * @param detail - 可选的附加变更详情载荷。

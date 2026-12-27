@@ -73,8 +73,8 @@ describe('Knowledge Base 2.0 Wave 2 performance, quantization, and security inva
   })
 
   it('rejects Windows \\\\?\\ system paths, UNC network shares, and normalizes drive letter tags', async () => {
-    await expect(validateLinkedFolderPath('\\\\?\\C:\\Windows')).rejects.toThrow(/系统目录|不能关联/u)
-    await expect(validateLinkedFolderPath('\\\\?\\C:\\Windows\\System32')).rejects.toThrow(/系统目录|不能关联/u)
+    await expect(validateLinkedFolderPath('\\\\?\\C:\\Windows')).rejects.toThrow(/网络共享|UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\?\\C:\\Windows\\System32')).rejects.toThrow(/网络共享|UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\localhost\\c$\\Windows')).rejects.toThrow(/网络共享|UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\?\\UNC\\localhost\\c$\\Windows')).rejects.toThrow(/网络共享|UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\.\\PhysicalDrive0')).rejects.toThrow(/网络共享|UNC|设备路径/u)

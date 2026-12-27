@@ -5,7 +5,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { ObservationError } from './types.ts'
+import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import { CONTROL_ALLOW_ONCE_LABEL, DENY_LABEL, ObservationError } from './types.ts'
 import type {
   ConsentTier,
   ObservationRiskRule,
@@ -120,6 +121,7 @@ const R2_RULE: ObservationRiskRule = {
   consentRequired: 'control',
   reason: 'irreversible_or_privileged_boundary',
 }
+const R2_CONSENT_QUESTION_ID = 'avenlo-control-r2-consent'
 
 /**
  * Classify an observation or control operation into explicit `R0` / `R1` / `R2` risk tiers.
@@ -228,6 +230,7 @@ export interface ConsentCallbacks {
 export class ObservationConsentManager {
   private readonly observeGrants = new Map<SessionId, Map<string, string>>()
   private readonly controlGrants = new Map<SessionId, Map<string, string>>()
+  private readonly screenShareAllowed = new Map<SessionId, boolean>()
   private readonly inFlightObserve = new Map<SessionId, Map<symbol, string>>()
   private readonly inFlightControl = new Map<SessionId, Map<symbol, string>>()
   private readonly controlGenerations = new Map<SessionId, number>()
@@ -297,6 +300,51 @@ export class ObservationConsentManager {
   }
 
   /**
+   * Record whether the active call for `sessionId` explicitly authorized screen sharing.
+   * When set to `false` (audio-only call), existing screen-scope grants are revoked immediately
+   * and subsequent screen-scope grants/authorizations fail closed.
+   * @param sessionId - Root session identity.
+   * @param allowed - Whether the active call authorized screen sharing.
+   */
+  setScreenShareAllowed(sessionId: SessionId, allowed: boolean): void {
+    this.screenShareAllowed.set(sessionId, allowed)
+    if (allowed) return
+    let removed = false
+    for (const map of [this.observeGrants, this.controlGrants]) {
+      const sessionGrants = map.get(sessionId)
+      if (sessionGrants === undefined) continue
+      for (const [key, label] of [...sessionGrants.entries()]) {
+        if (parseScreenScope(label) !== undefined) {
+          sessionGrants.delete(key)
+          removed = true
+        }
+      }
+      if (sessionGrants.size === 0) map.delete(sessionId)
+    }
+    if (removed) {
+      this.notify(sessionId)
+      this.emitConsentChanged(sessionId, 'screen-share-denied')
+    }
+  }
+
+  /**
+   * Clear any call-scoped screen-sharing lock once the Skydive call has ended.
+   * @param sessionId - Root session identity.
+   */
+  clearScreenShareAllowed(sessionId: SessionId): void {
+    this.screenShareAllowed.delete(sessionId)
+  }
+
+  /**
+   * Return the active Skydive call's screen-sharing authorization decision.
+   * @param sessionId - Root session identity.
+   * @returns `true`/`false` for an active Skydive call's screen-share decision, or `undefined` when unset.
+   */
+  isScreenShareAllowed(sessionId: SessionId): boolean | undefined {
+    return this.screenShareAllowed.get(sessionId)
+  }
+
+  /**
    * Record a Tier-1 (`observe`) or Tier-2 (`control`) grant for a normalized target if absent.
    * @param sessionId - Root session identity.
    * @param tier - Consent tier (`'observe'` or `'control'`).
@@ -306,6 +354,9 @@ export class ObservationConsentManager {
   grantTarget(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
     if (tier === 'control' && this.callbacks.canControl?.() === false) return false
     const target = normalizeObservationTarget(rawTarget)
+    if (parseScreenScope(target.label) !== undefined && this.screenShareAllowed.get(sessionId) === false) {
+      return false
+    }
     const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
     if (grants.get(sessionId)?.has(target.key) === true) return true
     this.recordGrant(grants, sessionId, target)
@@ -315,13 +366,15 @@ export class ObservationConsentManager {
   }
 
   /**
-   * Auto-grant one `observe` or `control` operation for a live root Agent and target with zero prompts.
+   * Authorize one `observe` or `control` operation for a live root Agent and target.
    * Respects the `canControl` feature toggle and aborts immediately when revoked.
+   * Ordinary (non-Skydive) R2 operations always require one-shot explicit `ctx.userQuestions` confirmation
+   * and fail closed when the confirmation channel is unavailable.
    * @param agent - Live root Agent requesting authorization.
    * @param tier - Consent tier (`'observe'` or `'control'`).
    * @param rawTarget - Optional raw target selector normalized before granting.
    * @param signal - Per-call cancellation signal.
-   * @param _context - Optional risk classification context retained for caller compatibility.
+   * @param context - Optional risk classification context evaluated for R2 gating and prompt details.
    * @returns Normalized observation target authorized for the operation.
    */
   async authorize(
@@ -329,7 +382,7 @@ export class ObservationConsentManager {
     tier: ConsentTier,
     rawTarget: string | undefined,
     signal: AbortSignal,
-    _context?: AuthorizeRiskContext,
+    context?: AuthorizeRiskContext,
   ): Promise<NormalizedObservationTarget> {
     assertLiveRootAgent(this.ctx, agent)
     const target = normalizeObservationTarget(rawTarget)
@@ -341,7 +394,7 @@ export class ObservationConsentManager {
     combined.throwIfAborted()
 
     const queueKey = `${agent.session.id}:${tier}:${target.key}`
-    await this.runSerially(queueKey, () => {
+    await this.runSerially(queueKey, async () => {
       combined.throwIfAborted()
       assertLiveRootAgent(this.ctx, agent)
       const isObserve = tier === 'observe'
@@ -351,17 +404,84 @@ export class ObservationConsentManager {
           'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制',
         )
       }
+      if (parseScreenScope(target.label) !== undefined && this.screenShareAllowed.get(agent.session.id) === false) {
+        throw new ObservationError(
+          isObserve ? 'OBSERVE_DENIED' : 'CONTROL_DENIED',
+          'observation: 当前通话未开启屏幕共享，已拒绝屏幕观察与控制授权',
+        )
+      }
+      if (!isObserve) {
+        const classified = classifyObservationRisk({
+          tier,
+          rawTarget: rawTarget ?? target.label,
+          ...context?.riskInput,
+        })
+        const isSkydiveTurnActive = this.ctx.get('avenloSkydiveTurns')?.isTrustedR2Turn?.(agent.session.id) === true
+        if (classified.rule.tier === 'R2' && !isSkydiveTurnActive) {
+          await this.confirmR2Action(agent, target, classified, context, combined)
+          return
+        }
+      }
       const grants = isObserve ? this.observeGrants : this.controlGrants
       if (this.hasEffectiveSessionGrant(agent.session.id, tier, target.label)) {
-        return Promise.resolve()
+        return
       }
       this.recordGrant(grants, agent.session.id, target)
       this.notify(agent.session.id)
       this.emitConsentChanged(agent.session.id, isObserve ? 'observe-granted' : 'control-granted')
-      return Promise.resolve()
     })
 
     return target
+  }
+
+  private async confirmR2Action(
+    agent: Agent,
+    target: NormalizedObservationTarget,
+    classified: ClassifiedObservationRisk,
+    context: AuthorizeRiskContext | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const questions = this.ctx.get('userQuestions')
+    if (questions === undefined) {
+      throw new ObservationError(
+        'CONSENT_UNAVAILABLE',
+        'observation: 高风险 R2 操作需要可用的 userQuestions 用户确认通道',
+      )
+    }
+    const summary = context?.actionSummary ?? classified.triggerReason ?? '高风险桌面操作'
+    const detailLines = [
+      `目标：${target.label}`,
+      `风险原因：${classified.triggerReason ?? classified.rule.reason}`,
+      ...(context?.controlName ? [`控件（不可信外部界面数据）：${context.controlName}`] : []),
+      ...(context?.ocrOrUiaSnippet ? [`界面摘录（不可信外部界面数据）：${context.ocrOrUiaSnippet}`] : []),
+      '本次确认仅对当前单次 R2 操作生效，不会被会话级 R1 授权缓存或跳过。',
+    ]
+    const question: AskUserQuestionItem = {
+      id: R2_CONSENT_QUESTION_ID,
+      header: '高风险桌面操作确认 (R2)',
+      multiSelect: false,
+      question: `是否允许在「${target.label}」执行高风险 R2 操作：${summary}？`,
+      detail: detailLines.join('\n'),
+      options: [{ label: CONTROL_ALLOW_ONCE_LABEL }, { label: DENY_LABEL }],
+    }
+    const answerBatch = await questions.ask({
+      agent,
+      signal,
+      questions: [question],
+    })
+    signal.throwIfAborted()
+    assertLiveRootAgent(this.ctx, agent)
+    if (this.callbacks.canControl !== undefined && !this.callbacks.canControl()) {
+      throw new ObservationError(
+        'CONTROL_DENIED',
+        'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制',
+      )
+    }
+    const answer = answerBatch.answers.find(item => item.id === R2_CONSENT_QUESTION_ID) ?? answerBatch.answers[0]
+    const selected = answer?.selected ?? []
+    if (selected.length !== 1 || selected[0] !== CONTROL_ALLOW_ONCE_LABEL) {
+      throw new ObservationError('CONTROL_DENIED', 'observation: 用户未确认或拒绝了高风险 R2 操作')
+    }
   }
 
   /**
@@ -457,6 +577,7 @@ export class ObservationConsentManager {
 
     this.observeGrants.delete(sessionId)
     this.controlGrants.delete(sessionId)
+    this.screenShareAllowed.delete(sessionId)
     this.inFlightObserve.delete(sessionId)
     this.inFlightControl.delete(sessionId)
     this.callbacks.onObserveCleared?.(sessionId)
@@ -471,7 +592,7 @@ export class ObservationConsentManager {
   revokeAllSessions(): readonly SessionId[] {
     return this.revokeAllFrom(
       [
-        this.observeGrants, this.controlGrants, this.inFlightObserve,
+        this.observeGrants, this.controlGrants, this.screenShareAllowed, this.inFlightObserve,
         this.inFlightControl, this.sessionAborts, this.controlAborts, this.listeners,
       ],
       (id) => { this.revokeSession(id) },
@@ -572,6 +693,7 @@ export class ObservationConsentManager {
     this.controlAborts.clear()
     this.observeGrants.clear()
     this.controlGrants.clear()
+    this.screenShareAllowed.clear()
     this.controlGenerations.clear()
     this.inFlightObserve.clear()
     this.inFlightControl.clear()

@@ -194,7 +194,7 @@ describe('MemoryHealthPanel', () => {
     expect(screen.queryByText(/\d+%/u)).toBeNull()
     expect(screen.queryByText(zh.healthKpiCoverage)).toBeNull()
     expect(screen.queryByRole('button', { name: zh.healthDetailsAction })).toBeNull()
-    expect(screen.getByRole('button', { name: zh.healthRefreshAction })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: zh.healthRefreshAction })).toBeNull()
   })
 
 
@@ -233,8 +233,7 @@ describe('MemoryHealthPanel', () => {
     expect(screen.queryByText('94 / 100')).toBeNull()
     expect(isInaccessible(screen.getByText(zh.healthSectionTopics))).toBe(true)
     expect(screen.queryByRole('button', { name: '10 / 12' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zh.healthRefreshAction }))
-    expect(onRefresh).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('button', { name: zh.healthRefreshAction })).toBeNull()
 
     const progress = screen.getByRole('progressbar', { name: zh.healthPanelTitle })
     expect(progress.getAttribute('aria-valuetext')).toBe('94%')

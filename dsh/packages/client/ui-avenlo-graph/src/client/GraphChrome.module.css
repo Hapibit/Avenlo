@@ -24,7 +24,7 @@
 
 .selectionBar {
   position: absolute;
-  bottom: 52px;
+  bottom: 60px;
   left: 50%;
   z-index: 26;
   flex-wrap: nowrap;
@@ -43,18 +43,24 @@
 
 .zoomBar {
   position: absolute;
-  bottom: 12px;
-  left: 12px;
+  bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  left: 16px;
   z-index: 20;
+  height: 36px;
   margin: 0;
   min-inline-size: 0;
-  padding: 3px;
+  padding: 0 4px;
   border-radius: var(--dsw-radius-md);
 }
 
 @keyframes chrome-in {
-  from { opacity: 0; transform: translate(-50%, 4px); }
+  from { opacity: 0; transform: translate(-50%, 6px); }
   to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@keyframes chrome-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .selectionCount {
@@ -80,7 +86,7 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease-out;
 }
 
 .action { width: 28px; height: 28px; }
@@ -88,9 +94,9 @@
 .askActionPrimary { background: color-mix(in oklab, var(--dsw-alias-state-business-primary) 11%, transparent); color: var(--dsw-alias-state-business-primary); font-weight: 600; }
 .askText { line-height: 1; }
 .arrangeGroup { display: inline-flex; flex: none; align-items: center; gap: 2px; }
-.zoomButton { width: 26px; height: 26px; }
-.action:active,
-.zoomButton:active { background: var(--dsw-alias-interactive-bg-active); transform: scale(0.96); }
+.zoomButton { width: 28px; height: 28px; }
+.action:active:not(:disabled),
+.zoomButton:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); transform: scale(0.94); }
 
 .action:focus-visible,
 .zoomButton:focus-visible {
@@ -105,7 +111,7 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  line-height: 26px;
+  line-height: 28px;
   text-align: center;
   white-space: nowrap;
 }
@@ -118,9 +124,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .selectionBar { animation: none; }
+  .selectionBar { animation: chrome-fade 120ms ease-out backwards; }
   .action,
-  .zoomButton { transition: none; }
+  .zoomButton { transition: background-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out; }
+  .action:active:not(:disabled),
+  .zoomButton:active:not(:disabled) { transform: none; }
 }
 
 @container (min-width: 501px) and (max-width: 620px) {
@@ -134,11 +142,18 @@
 
 @container (max-width: 500px) {
   .selectionBar { bottom: 48px; padding: 3px; gap: 1px; }
-  .zoomBar { bottom: 8px; left: 8px; padding: 2px; }
+  .zoomBar { bottom: max(8px, env(safe-area-inset-bottom, 0px)); left: 8px; padding: 2px; }
   .selectionCount { min-width: 28px; padding: 0 4px; font-size: 12px; }
   .divider { margin: 0 2px; }
   .action { width: 24px; height: 26px; }
   .askAction { width: 24px; gap: 0; padding: 0; }
   .askText { display: none; }
   .arrangeGroup { gap: 1px; }
+}
+
+@media (pointer: coarse) {
+  .zoomBar { bottom: max(12px, env(safe-area-inset-bottom, 0px)); }
+  .selectionBar { bottom: max(68px, calc(60px + env(safe-area-inset-bottom, 0px))); }
+  .action,
+  .zoomButton { min-width: 44px; min-height: 44px; }
 }

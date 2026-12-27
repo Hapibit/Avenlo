@@ -170,10 +170,19 @@ function parseUiaTargetIdentifiers(actionName: string, raw: RawActionInput): {
   return pickDefined({ automationId, name, controlType })
 }
 
+const SUPPORTED_OBSERVATION_ACTIONS = [
+  'click', 'double_click', 'triple_click', 'hover', 'mouse_move', 'drag', 'scroll',
+  'type_text', 'press_key', 'hotkey', 'invoke_element', 'set_value', 'wait', 'open_url', 'batch',
+] as const
+
 function parseMouseButton(button: string | undefined): MouseButton {
   return button === undefined
     ? 'left'
-    : parseEnumOrThrow(mouseButtonSchema, button, `observation: 不支持的鼠标按键 "${button}"`)
+    : parseEnumOrThrow(
+      mouseButtonSchema,
+      button,
+      `observation: 不支持的鼠标按键 "${button}"（仅支持 "left" | "right" | "middle"，省略默认 "left"）`,
+    )
 }
 
 function parseOptionalCoordinateSpace(rawSpace: string | undefined): CoordinateSpace | undefined {
@@ -286,13 +295,16 @@ function parseAtomicObservationAction(raw: RawActionInput, targetLabel: string):
       return { kind: 'press_key', target: targetLabel, key: keyValue }
     }
     case 'hotkey': {
-      if (!Array.isArray(raw.keys)) {
-        throw new ObservationError('INVALID_ACTION', 'observation: hotkey 动作必须提供非空字符串数组 keys')
+      if (!Array.isArray(raw.keys) || raw.keys.length === 0) {
+        throw new ObservationError(
+          'INVALID_ACTION',
+          'observation: hotkey 动作必须提供 1–5 个按键组成的非空字符串数组 keys，例如 ["Ctrl","c"] 或 ["Alt","Tab"]',
+        )
       }
       const normalizedKeys = parseEnumOrThrow(
         z.array(z.string()),
         raw.keys,
-        'observation: hotkey 按键名称必须是字符串',
+        'observation: hotkey 参数 keys 的每个按键名称必须是字符串，例如 ["Ctrl","c"] 或 ["Ctrl","Shift","s"]',
       ).map(k => k.trim())
       const resolvedVks = normalizeHotkeyVirtualKeys(normalizedKeys)
       if (parseScreenScope(targetLabel) === undefined) assertWindowScopedHotkeyAllowed(resolvedVks)
@@ -351,7 +363,10 @@ function parseAtomicObservationAction(raw: RawActionInput, targetLabel: string):
     case 'batch':
       throw new ObservationError('INVALID_ACTION', 'observation: batch 动作禁止嵌套 batch')
     default:
-      throw new ObservationError('INVALID_ACTION', `observation: 未知控制动作 "${raw.action}"`)
+      throw new ObservationError(
+        'INVALID_ACTION',
+        `observation: 未知控制动作 "${raw.action}"（支持：${SUPPORTED_OBSERVATION_ACTIONS.join(' | ')}；例如 {"action":"click","x":100,"y":200} 或 {"action":"hotkey","keys":["Ctrl","c"]}）`,
+      )
   }
 }
 

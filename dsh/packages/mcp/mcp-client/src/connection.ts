@@ -19,6 +19,7 @@ import type { McpStatusCell } from './status.ts'
 import type { McpCloseResult } from './types.ts'
 import { McpGeneration } from './generation.ts'
 import { McpTemplateBinding } from './credentials.ts'
+import { McpReadCache, resolveReadCacheTtlMs } from './read-cache.ts'
 import { MissingTemplateValue } from './templates.ts'
 import { McpSessionRefused, McpToolRegistrationError, syncTools } from './tools.ts'
 import { McpToolLoader } from './tool-loading.ts'
@@ -141,6 +142,8 @@ export function startConnection(
     : undefined
   const schemaCompact = config.schemaCompact ?? true
   const freezeToolsDuringSession = config.freezeToolsDuringSession ?? true
+  const readCacheTtlMs = resolveReadCacheTtlMs(config.readCacheTtlMs, `${label}: readCacheTtlMs`)
+  const readCache = readCacheTtlMs > 0 ? new McpReadCache({ ttlMs: readCacheTtlMs }) : undefined
   type Generation = {
     wire: McpGeneration
     connectedAt?: number
@@ -208,6 +211,7 @@ export function startConnection(
     sends = new Map()
     serverInstructions = ''
     hasFrozenInstructions = false
+    readCache?.clear()
   }
 
   async function close(record: Generation, reason?: Error): Promise<boolean> {
@@ -241,6 +245,7 @@ export function startConnection(
               if (frozenSnapshot === undefined) frozenSnapshot = snapshot
             },
           } : {},
+          ...readCache === undefined ? {} : { readCache },
           registrar: status,
         }, disposers, () => isCurrent(record))
       })
@@ -285,6 +290,7 @@ export function startConnection(
     // `reconnectTimer` closes a generation whose session expired.
     if (!isCurrent(record) || record.expired !== undefined) return
     current = undefined
+    readCache?.clear()
     settling = close(record, reason).then((confirmed) => {
       readiness.resolve({ error: new Error(error) })
       if (confirmed) scheduleReconnect(error, record.connectedAt)
@@ -297,6 +303,7 @@ export function startConnection(
    */
   async function release(record: Generation): Promise<void> {
     current = undefined
+    readCache?.clear()
     await close(record, new McpLocalError(SESSION_EXPIRED, 'MCP_CONNECTION_CLOSED'))
   }
 
@@ -384,6 +391,7 @@ export function startConnection(
 
   async function connectGeneration(): Promise<void> {
     if (isStopped()) return
+    readCache?.clear()
     const client = new Client({ name: 'dsh-mcp-client', version: '0.0.1' }, {
       capabilities: {}, versionNegotiation: { mode: 'auto' },
       listChanged: {
@@ -391,6 +399,7 @@ export function startConnection(
           autoRefresh: false,
           debounceMs: 0,
           onChanged: () => {
+            readCache?.clear()
             if (freezeToolsDuringSession) {
               if (isCurrent(record)) {
                 ctx.logger.warn(`${label}: ignoring notifications/tools/list_changed while freezeToolsDuringSession is enabled; reload or start a new session to apply tool changes`)
@@ -414,6 +423,7 @@ export function startConnection(
       if (record.connectedAt !== undefined && client.transport?.sessionId !== undefined) {
         if (sessionRejected(error)) {
           if (!isCurrent(record) || record.expired !== undefined) return
+          readCache?.clear()
           record.expired = replacement()
           // The generation stays open for the reconnect delay: each request the server refuses receives its own
           // rejection, and a request the server accepted can still return its result.
@@ -566,6 +576,7 @@ export function startConnection(
       disposed = true
       readiness.resolve({ error: new Error('MCP client disposed') })
       lifetime.abort(new Error('MCP client disposed'))
+      readCache?.dispose()
       stopTimers()
       const record = current
       current = undefined

@@ -54,6 +54,7 @@ import {
   type CompanionVoiceTier,
 } from './proactive-prompts.ts'
 import { DesktopFileWatcher } from './desktop-watcher.ts'
+import { findMatchingOrganizeExclusion } from './file-organizer-rules.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
 import { WindowsDesktopEnvironment } from './windows-known-folders.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
@@ -479,11 +480,18 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     ctx.effect(() => () => { organizer.close() })
     const desktopWatcher = new DesktopFileWatcher({
       env: desktopEnv,
+      getOrganizeRules: () => {
+        const activePet = resolveActivePetView()
+        return activePet === undefined ? undefined : desktopInteractionSettings(activePet.profile).organizeRules
+      },
       onFileDiscovered: (discovery) => {
         if (lifetime.signal.aborted || panicSilent) return
         if (readCompanionPosture(ctx).silent || hasActiveVoiceCall(ctx)) return
         const activePet = resolveActivePetView()
-        if (!activePet?.enabled || !desktopInteractionSettings(activePet.profile).desktopWatchEnabled) return
+        if (!activePet?.enabled) return
+        const desktopCfg = desktopInteractionSettings(activePet.profile)
+        if (!desktopCfg.desktopWatchEnabled) return
+        if (findMatchingOrganizeExclusion(discovery.path, desktopCfg.organizeRules.excludePatterns) !== undefined) return
         const targetSession = resolvePrimaryRootAgent()?.session.id ?? null
         const clippedName = discovery.name.length > 96 ? `${discovery.name.slice(0, 95)}…` : discovery.name
         const askDraft = `桌面上刚新增了「${clippedName}」，帮我看看这是什么文件以及怎么处理比较合适？`
@@ -772,10 +780,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose(); proactiveDelivery.dispose()
       }
     }, 'pet session work status')
-    // KV-Cache static tool freeze: register pet tools synchronously at agent/created ONLY for chat root sessions (zero tools in standard).
+    // KV-Cache static tool freeze: register pet tools synchronously at agent/created for chat/super-agent roots only.
     const install = (agent: Agent): void => {
       if (lifetime.signal.aborted || !isLiveRootAgent(ctx.agents, agent) || installed.has(agent)) return
-      if ((agent.session.header.agentPreset ?? 'standard') !== 'chat') return
+      const agentPreset = agent.session.header.agentPreset ?? 'standard'
+      if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
       const fiber = agent.ctx.inject(['tools'], (owner) => {
         owner.fiber.assertActive()
         lifetime.signal.throwIfAborted()

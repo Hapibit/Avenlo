@@ -4,7 +4,6 @@ import type * as React from 'react'
 import type {
   AmbientActivityCategory,
   ObservationSettingsView,
-  R2ConfirmationPreview,
 } from '@deepseek-ai/dsh-avenlo-observation/types'
 import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { pickDefined, useAbortableResource } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -57,6 +56,28 @@ export const OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'
 /** Display order for {@link ObservationSettingsPage} in the system settings navigation. */
 export const OBSERVATION_SETTINGS_SECTION_ORDER = 48
 
+/** Clean monitor-pointer glyph for the computer-control settings section. */
+export function ObservationNavIcon({ size = 16 }: { readonly size?: number }): React.JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2.5" y="3.5" width="19" height="13.5" rx="2.5" />
+      <path d="M8.5 20.5h7" />
+      <path d="M12 17v3.5" />
+      <path d="M9.5 7.5l5.5 2.4-2.4.9-.9 2.4-2.2-5.7Z" />
+    </svg>
+  )
+}
+
 /** Optional shell callbacks supplied by the `settings.section` slot owner. */
 export interface ObservationSettingsSectionOwnerProps {
   /** Close the settings modal/panel when triggered by the user. */
@@ -76,33 +97,13 @@ export interface ObservationExtendedSettingsFields {
 /** Combined settings view supporting both base `ObservationSettingsView` and extended feature fields. */
 export type ObservationSettingsViewWithFeatures = ObservationSettingsView & ObservationExtendedSettingsFields
 
-/** Optional callbacks for extended feature settings and ephemeral R2 highlighted PNG modal previews. */
+/** Optional callbacks for extended feature settings. */
 export interface ObservationSettingsExtendedCallbacks {
   /** Persist updates to `groundingEndpoint`, `groundingModel`, `coDriveEnabled`, or `spotlightEnabled`. */
   readonly setFeatureSettings?: (
     patch: ObservationExtendedSettingsFields,
     signal?: AbortSignal,
   ) => Promise<ObservationSettingsViewWithFeatures>
-  /** Session ID monitored for active R2 highlighted screenshot confirmation prompts. */
-  readonly r2SessionId?: string
-  /** Optional explicit R2 preview token fetched via `getR2Preview` when stream is unavailable. */
-  readonly r2PreviewToken?: string
-  /** Stream live R2 confirmation prompts and highlighted PNG previews for `sessionId`. */
-  readonly watchR2Prompt?: (
-    sessionId: string,
-    signal?: AbortSignal,
-  ) => AsyncIterable<R2ConfirmationPreview | null> & { dispose?(): void }
-  /** Fetch an active ephemeral R2 confirmation preview by `sessionId` and `token`. */
-  readonly getR2Preview?: (
-    sessionId: string,
-    token: string,
-    signal?: AbortSignal,
-  ) => Promise<R2ConfirmationPreview | null>
-  /** Optional decision handler invoked when the user clicks Allow Once / Allow Session / Deny in the R2 preview modal. */
-  readonly onR2Decision?: (
-    decision: 'allow-once' | 'allow-session' | 'deny',
-    preview: R2ConfirmationPreview,
-  ) => void | Promise<void>
 }
 
 /** Props supplied to {@link ObservationSettingsPage}. */
@@ -136,8 +137,6 @@ export function ObservationSettingsPage({
   const [revokeDone, setRevokeDone] = useState(false)
   const [groundingDraft, setGroundingDraft] = useState<{ endpoint: string; model: string } | null>(null)
   const [featureSavedDone, setFeatureSavedDone] = useState(false)
-  const [preferencesOpen, setPreferencesOpen] = useState(false)
-  const prevEnableControlRef = useRef<boolean | null>(null)
   const lifetimeRef = useRef<AbortController | null>(null)
   const settingsGenerationRef = useRef(0)
   const [streamEpoch, setStreamEpoch] = useState(0)
@@ -156,13 +155,6 @@ export function ObservationSettingsPage({
   const settings = settingsResource.data
   const loading = settingsResource.loading
   const loadFailed = settingsResource.error !== null
-  useEffect(() => {
-    if (settings === null) return
-    if (prevEnableControlRef.current !== settings.enableControl) {
-      setPreferencesOpen(settings.enableControl)
-      prevEnableControlRef.current = settings.enableControl
-    }
-  }, [settings])
   const {
     abort: abortSettingsResource,
     clearError: clearSettingsResourceError,
@@ -363,8 +355,8 @@ export function ObservationSettingsPage({
       || settings.groundingEndpoint !== undefined
       || settings.groundingModel !== undefined
     )
-  const coDriveChecked = settings?.coDriveEnabled ?? true
-  const spotlightChecked = settings?.spotlightEnabled ?? true
+  const coDriveChecked = Boolean(settings?.enableControl) && (settings?.coDriveEnabled ?? true)
+  const spotlightChecked = Boolean(settings?.enableControl) && (settings?.spotlightEnabled ?? true)
 
   return (
     <section className={css.page} aria-label={t('settingsPageTitle')} data-avenlo-observation-settings="">
@@ -408,6 +400,7 @@ export function ObservationSettingsPage({
                   )}
                 </div>
                 <p className={css.description}>{t('settingsControlDesc')}</p>
+                <p className={css.description}>{t('settingsControlShortcuts')}</p>
               </div>
               <div className={css.rowAction}>
                 <Switch
@@ -418,16 +411,6 @@ export function ObservationSettingsPage({
                 />
               </div>
             </div>
-            <details className={css.safetyDetails}>
-              <summary>{t('settingsSafetySummary')}</summary>
-              <ul className={css.guardList}>
-                <li>{t('settingsControlGuard1')}</li>
-                <li>{t('settingsControlGuard2')}</li>
-                <li>{t('settingsControlGuard3')}</li>
-                <li>{t('settingsControlShortcuts')}</li>
-                <li>{t('settingsVoiceData')}</li>
-              </ul>
-            </details>
           </div>
 
           <div className={css.settingRowInline} data-avenlo-settings-card="overview">
@@ -515,116 +498,109 @@ export function ObservationSettingsPage({
           {showFeatureControls && (
             <>
               <div className={css.settingRow} data-avenlo-settings-card="codrive" data-control-inactive={settings.enableControl ? undefined : 'true'}>
-                <details
-                  className={css.preferenceDetails}
-                  open={preferencesOpen}
-                  onToggle={(event) => { setPreferencesOpen(event.currentTarget.open) }}
-                >
-                  <summary>
-                    <span>{t('settingsControlPreferences')}</span>
-                    {!settings.enableControl && (
-                      <span className={css.inactiveHint} data-avenlo-codrive-inactive-hint="">{t('settingsCoDriveRequiresControl')}</span>
-                    )}
-                  </summary>
-                  <div className={css.rowHeader}>
-                    <div className={css.rowMain}>
-                      <div className={css.titleGroup}>
-                        <h3>{t('settingsCoDriveTitle')}</h3>
-                      </div>
-                      <p className={css.description}>{t('settingsCoDriveDesc')}</p>
+                <div className={css.rowHeader}>
+                  <div className={css.rowMain}>
+                    <div className={css.titleGroup}>
+                      <h3>{t('settingsCoDriveTitle')}</h3>
+                      {!settings.enableControl && (
+                        <span className={css.inactiveHint} data-avenlo-codrive-inactive-hint="">
+                          {t('settingsCoDriveRequiresControl')}
+                        </span>
+                      )}
                     </div>
-                    <div className={css.rowAction}>
-                      <Switch
-                        checked={coDriveChecked}
-                        label={t('settingsCoDriveSwitchLabel')}
-                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                        data-avenlo-codrive-switch=""
-                        onChange={handleToggleCoDrive}
-                      />
-                    </div>
+                    <p className={css.description}>{t('settingsCoDriveDesc')}</p>
                   </div>
-                  <div className={css.subRow}>
-                    <div className={css.rowMain}>
-                      <h4 className={css.subRowTitle}>{t('settingsSpotlightTitle')}</h4>
-                      <p className={css.description}>{t('settingsSpotlightDesc')}</p>
-                    </div>
-                    <div className={css.rowAction}>
-                      <Switch
-                        checked={spotlightChecked}
-                        label={t('settingsSpotlightSwitchLabel')}
-                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                        data-avenlo-spotlight-switch=""
-                        onChange={handleToggleSpotlight}
-                      />
-                    </div>
+                  <div className={css.rowAction}>
+                    <Switch
+                      checked={coDriveChecked}
+                      label={t('settingsCoDriveSwitchLabel')}
+                      disabled={!settings.enableControl || loading || pendingOp !== null || setFeatureSettings === undefined}
+                      data-avenlo-codrive-switch=""
+                      onChange={handleToggleCoDrive}
+                    />
                   </div>
-                </details>
+                </div>
+                <div className={css.subRow}>
+                  <div className={css.rowMain}>
+                    <h4 className={css.subRowTitle}>{t('settingsSpotlightTitle')}</h4>
+                    <p className={css.description}>{t('settingsSpotlightDesc')}</p>
+                  </div>
+                  <div className={css.rowAction}>
+                    <Switch
+                      checked={spotlightChecked}
+                      label={t('settingsSpotlightSwitchLabel')}
+                      disabled={!settings.enableControl || loading || pendingOp !== null || setFeatureSettings === undefined}
+                      data-avenlo-spotlight-switch=""
+                      onChange={handleToggleSpotlight}
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className={css.settingRow} data-avenlo-settings-card="grounding">
-                <details className={css.preferenceDetails}>
-                  <summary>
-                    <span>{t('settingsGroundingTitle')}</span>
-                    <span className={css.statusMeta}>
+                <div className={css.rowMain}>
+                  <div className={css.titleGroup}>
+                    <h3>{t('settingsGroundingTitle')}</h3>
+                    <span className={css.statusMeta} data-avenlo-grounding-status="">
                       {t(isGroundingDirty ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
                     </span>
-                  </summary>
+                  </div>
                   <p className={css.description}>{t('settingsGroundingDesc')}</p>
-                  <div className={css.fieldGrid}>
-                    <label className={css.field}>
-                      <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
-                      <Input
-                        type="url"
-                        value={groundingEndpointDraft}
-                        placeholder={t('settingsGroundingEndpointPlaceholder')}
-                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                        data-avenlo-grounding-endpoint=""
-                        onChange={handleEndpointChange}
-                      />
-                    </label>
-                    <label className={css.field}>
-                      <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
-                      <Input
-                        type="text"
-                        value={groundingModelDraft}
-                        placeholder={t('settingsGroundingModelPlaceholder')}
-                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                        data-avenlo-grounding-model=""
-                        onChange={handleModelChange}
-                      />
-                    </label>
-                  </div>
-                  <div className={css.fieldActions}>
-                    <Button
-                      variant="outline"
-                      size="sm"
+                </div>
+                <div className={css.fieldGrid}>
+                  <label className={css.field}>
+                    <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
+                    <Input
+                      type="url"
+                      value={groundingEndpointDraft}
+                      placeholder={t('settingsGroundingEndpointPlaceholder')}
                       disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                      data-avenlo-grounding-save=""
-                      onClick={handleSaveGrounding}
-                    >
-                      {t('settingsGroundingSaveButton')}
-                    </Button>
-                    {isGroundingDirty && (
-                      <>
-                        <span className={css.statusMeta} role="status" data-avenlo-grounding-draft="">
-                          {t('settingsGroundingDraft')}
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={loading || pendingOp !== null}
-                          data-avenlo-grounding-discard=""
-                          onClick={handleDiscardGrounding}
-                        >
-                          {t('settingsGroundingDiscardButton')}
-                        </Button>
-                      </>
-                    )}
-                    {featureSavedDone && (
-                      <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
-                    )}
-                  </div>
-                </details>
+                      data-avenlo-grounding-endpoint=""
+                      onChange={handleEndpointChange}
+                    />
+                  </label>
+                  <label className={css.field}>
+                    <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
+                    <Input
+                      type="text"
+                      value={groundingModelDraft}
+                      placeholder={t('settingsGroundingModelPlaceholder')}
+                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                      data-avenlo-grounding-model=""
+                      onChange={handleModelChange}
+                    />
+                  </label>
+                </div>
+                <div className={css.fieldActions}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                    data-avenlo-grounding-save=""
+                    onClick={handleSaveGrounding}
+                  >
+                    {t('settingsGroundingSaveButton')}
+                  </Button>
+                  {isGroundingDirty && (
+                    <>
+                      <span className={css.statusMeta} role="status" data-avenlo-grounding-draft="">
+                        {t('settingsGroundingDraft')}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={loading || pendingOp !== null}
+                        data-avenlo-grounding-discard=""
+                        onClick={handleDiscardGrounding}
+                      >
+                        {t('settingsGroundingDiscardButton')}
+                      </Button>
+                    </>
+                  )}
+                  {featureSavedDone && (
+                    <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
+                  )}
+                </div>
               </div>
             </>
           )}

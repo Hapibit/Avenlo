@@ -28,79 +28,83 @@ function props(enabled: boolean | undefined, selectTeamMode = vi.fn(async () => 
 
 it.each(Object.entries({ zh, en, ja, es, fr, de, ru, pt }).flatMap(([locale, dictionary]) =>
   [false, true].map(enabled => ({ locale, dictionary, enabled })),
-))('opens Team settings from the $locale summary without changing mode (enabled: $enabled)', ({ locale, dictionary, enabled }) => {
+))('renders an inline $locale switch in the root menu without drill-down (enabled: $enabled)', async ({ dictionary, enabled }) => {
   const input = props(enabled)
   render(<TeamModeToggle {...input} t={makeTranslate(dictionary)} />)
-  const summary = screen.getByRole('menuitem', { name: new RegExp(dictionary['command.title']) })
-  expect(summary.textContent).toBe(dictionary['command.title'] + dictionary[enabled ? 'mode.on' : 'mode.off'])
-  if (locale === 'zh') expect(summary.textContent).toBe(`智能体团队协作${enabled ? '开启' : '关闭'}`)
-  expect(summary.getAttribute('data-model-menu-pane')).toBe('agent-team')
-  expect(screen.queryByRole('switch')).toBeNull()
+  expect(screen.queryByRole('menuitem')).toBeNull()
   expect(screen.queryByRole('tooltip', { hidden: true })).toBeNull()
   expect(screen.queryByText(dictionary['mode.description'])).toBeNull()
-  fireEvent.click(summary)
-  expect(input.openPane).toHaveBeenCalledExactlyOnceWith({ key: 'agent-team', title: dictionary['command.title'] })
-  expect(input.selectTeamMode).not.toHaveBeenCalled()
+  const toggle = screen.getByRole('switch', { name: dictionary['command.title'] })
+  expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
+  expect(toggle.parentElement?.getAttribute('title')).toBe(dictionary['mode.description'])
+  expect(toggle.parentElement?.textContent).toBe(dictionary['command.title'])
+  await act(async () => { fireEvent.click(toggle) })
+  expect(input.selectTeamMode).toHaveBeenCalledExactlyOnceWith(!enabled)
+  expect(input.openPane).not.toHaveBeenCalled()
   expect(input.requestDisableConfirmation).not.toHaveBeenCalled()
   expect(input.dismiss).not.toHaveBeenCalled()
 })
 
-it('keeps summary state projection-owned and blocks navigation while locked', () => {
+it('keeps inline switch state projection-owned and blocks toggles while locked', () => {
   const input = props(false)
   const view = render(<TeamModeToggle {...input} />)
-  expect(screen.getByText('关闭')).toBeTruthy()
+  const toggle = screen.getByRole('switch', { name: '智能体团队协作' })
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
   const lockedInput = props(true)
   view.rerender(<TeamModeToggle {...lockedInput} locked />)
-  expect(screen.getByText('开启')).toBeTruthy()
-  const summary = screen.getByRole('menuitem')
-  expect(summary.hasAttribute('disabled')).toBe(true)
-  fireEvent.click(summary)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  expect(toggle.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(toggle)
+  expect(lockedInput.selectTeamMode).not.toHaveBeenCalled()
   expect(lockedInput.openPane).not.toHaveBeenCalled()
 })
 
-it('allows reading settings from the summary while model history loads', () => {
-  const input = props(false, undefined, undefined, 'loading')
-  render(<TeamModeToggle {...input} />)
-  fireEvent.click(screen.getByRole('menuitem'))
-  expect(input.openPane).toHaveBeenCalledOnce()
-  expect(input.selectTeamMode).not.toHaveBeenCalled()
-})
+const switchVariants = [
+  { name: 'inline toggle', Component: TeamModeToggle, label: '智能体团队协作' },
+  { name: 'settings pane', Component: TeamModePane, label: '开启智能体团队协作' },
+] as const
 
-it.each([false, true])('blocks repeated writes while waiting for persisted mode (enabled: %s)', async (enabled) => {
-  const pending = Promise.withResolvers<string | null>()
-  onTestFinished(async () => { await act(async () => { pending.resolve(null) }) })
-  const select = vi.fn(() => pending.promise)
-  const view = render(<TeamModePane {...props(enabled, select)} />)
-  const toggle = screen.getByRole('switch', { name: '开启智能体团队协作' })
-  toggle.focus()
-  fireEvent.click(toggle)
-  expect(select).toHaveBeenCalledExactlyOnceWith(!enabled)
-  expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
-  expect(toggle.hasAttribute('disabled')).toBe(true)
-  fireEvent.click(toggle)
-  fireEvent.click(toggle)
-  expect(select).toHaveBeenCalledTimes(1)
-  await act(async () => { pending.resolve(null) })
-  expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
-  expect(toggle.hasAttribute('disabled')).toBe(false)
-  view.rerender(<TeamModePane {...props(!enabled, select)} />)
-  expect(toggle.getAttribute('aria-checked')).toBe(String(!enabled))
-})
+it.each(switchVariants.flatMap(variant => [false, true].map(enabled => ({ ...variant, enabled }))))(
+  'blocks repeated writes from $name while waiting for persisted mode (enabled: $enabled)',
+  async ({ Component, label, enabled }) => {
+    const pending = Promise.withResolvers<string | null>()
+    onTestFinished(async () => { await act(async () => { pending.resolve(null) }) })
+    const select = vi.fn(() => pending.promise)
+    const view = render(<Component {...props(enabled, select)} />)
+    const toggle = screen.getByRole('switch', { name: label })
+    toggle.focus()
+    fireEvent.click(toggle)
+    expect(select).toHaveBeenCalledExactlyOnceWith(!enabled)
+    expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
+    expect(toggle.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    expect(select).toHaveBeenCalledTimes(1)
+    await act(async () => { pending.resolve(null) })
+    expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
+    expect(toggle.hasAttribute('disabled')).toBe(false)
+    view.rerender(<Component {...props(!enabled, select)} />)
+    expect(toggle.getAttribute('aria-checked')).toBe(String(!enabled))
+  },
+)
 
-it.each(['returned', 'error', 'string'])('reports rejected mode writes through the menu host (%s)', async (failure) => {
-  const input = props(false, vi.fn(async () => {
-    if (failure === 'error') throw new Error('offline')
-    if (failure === 'string') throw 'offline'
-    return 'offline'
-  }))
-  render(<TeamModePane {...input} />)
-  const toggle = screen.getByRole('switch')
-  toggle.focus()
-  await act(async () => { fireEvent.click(toggle) })
-  expect(input.reportFailure).toHaveBeenCalledWith(expect.stringContaining('offline'))
-  expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false')
-  expect(screen.getByRole('switch').hasAttribute('disabled')).toBe(false)
-})
+it.each(switchVariants.flatMap(variant => (['returned', 'error', 'string'] as const).map(failure => ({ ...variant, failure }))))(
+  'reports rejected mode writes from $name through the menu host ($failure)',
+  async ({ Component, failure }) => {
+    const input = props(false, vi.fn(async () => {
+      if (failure === 'error') throw new Error('offline')
+      if (failure === 'string') throw 'offline'
+      return 'offline'
+    }))
+    render(<Component {...input} />)
+    const toggle = screen.getByRole('switch')
+    toggle.focus()
+    await act(async () => { fireEvent.click(toggle) })
+    expect(input.reportFailure).toHaveBeenCalledWith(expect.stringContaining('offline'))
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByRole('switch').hasAttribute('disabled')).toBe(false)
+  },
+)
 
 it.each(Object.entries({ zh, en, ja, es, fr, de, ru, pt }).flatMap(([locale, dictionary]) =>
   [false, true].map(locked => ({ locale, dictionary, locked })),
@@ -119,9 +123,9 @@ it.each(Object.entries({ zh, en, ja, es, fr, de, ru, pt }).flatMap(([locale, dic
   expect(input.selectTeamMode).not.toHaveBeenCalled()
 })
 
-it('dismisses the menu before requesting disable confirmation after a recorded model request', () => {
+it.each(switchVariants)('dismisses the menu before requesting disable confirmation after a recorded model request ($name)', ({ Component }) => {
   const input = props(true, undefined, undefined, true)
-  render(<TeamModePane {...input} />)
+  render(<Component {...input} />)
   fireEvent.click(screen.getByRole('switch'))
   expect(input.dismiss).toHaveBeenCalledOnce()
   expect(input.dismiss).toHaveBeenCalledBefore(vi.mocked(input.requestDisableConfirmation))
@@ -130,27 +134,30 @@ it('dismisses the menu before requesting disable confirmation after a recorded m
   expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true')
 })
 
-it.each([false, true])('enables directly regardless of model history (requested: %s)', async (requested) => {
-  const input = props(false, undefined, undefined, requested)
-  render(<TeamModePane {...input} />)
-  await act(async () => { fireEvent.click(screen.getByRole('switch')) })
-  expect(input.selectTeamMode).toHaveBeenCalledWith(true)
-  expect(input.requestDisableConfirmation).not.toHaveBeenCalled()
-  expect(input.dismiss).not.toHaveBeenCalled()
-})
+it.each(switchVariants.flatMap(variant => [false, true].map(requested => ({ ...variant, requested }))))(
+  'enables directly from $name regardless of model history (requested: $requested)',
+  async ({ Component, requested }) => {
+    const input = props(false, undefined, undefined, requested)
+    render(<Component {...input} />)
+    await act(async () => { fireEvent.click(screen.getByRole('switch')) })
+    expect(input.selectTeamMode).toHaveBeenCalledWith(true)
+    expect(input.requestDisableConfirmation).not.toHaveBeenCalled()
+    expect(input.dismiss).not.toHaveBeenCalled()
+  },
+)
 
-it('disables directly when a model is selected but no request has been recorded', async () => {
+it.each(switchVariants)('disables directly from $name when a model is selected but no request has been recorded', async ({ Component }) => {
   const input = props(true)
-  render(<TeamModePane {...input} />)
+  render(<Component {...input} />)
   await act(async () => { fireEvent.click(screen.getByRole('switch')) })
   expect(input.selectTeamMode).toHaveBeenCalledWith(false)
   expect(input.requestDisableConfirmation).not.toHaveBeenCalled()
   expect(input.dismiss).not.toHaveBeenCalled()
 })
 
-it('waits for model history before allowing the settings switch to change', () => {
+it.each(switchVariants)('waits for model history before allowing $name switch to change', ({ Component }) => {
   const input = props(true, undefined, undefined, 'loading')
-  render(<TeamModePane {...input} />)
+  render(<Component {...input} />)
   expect(screen.getByRole('switch').hasAttribute('disabled')).toBe(true)
   fireEvent.click(screen.getByRole('switch'))
   expect(input.selectTeamMode).not.toHaveBeenCalled()

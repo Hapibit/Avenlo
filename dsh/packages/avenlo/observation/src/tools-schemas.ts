@@ -31,7 +31,7 @@ import {
   withObsKeyAliases,
   type RawActionInput,
 } from './tools-schemas-parse.ts'
-import { ObservationError, toAbortedObservationError, UNTRUSTED_UI_WARNING } from './types.ts'
+import { isObservationArgsError, ObservationError, toAbortedObservationError, UNTRUSTED_UI_WARNING } from './types.ts'
 import type {
   BrowserLaneProvider,
   BrowserLaneRequest,
@@ -114,13 +114,7 @@ export interface ZoomScreenResult {
 }
 
 const JSON_TEXT_OUTPUT = {
-  schema: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      result: { type: 'string', required: true },
-    },
-  },
+  schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } },
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }],
 } as const
 
@@ -146,12 +140,7 @@ const OPTIONAL_IMAGE_VALUE_SCHEMA = {
 } as const
 
 const SCREEN_OBSERVE_OUTPUT_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    result: { type: 'string', required: true },
-    image: OPTIONAL_IMAGE_VALUE_SCHEMA,
-  },
+  type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true }, image: OPTIONAL_IMAGE_VALUE_SCHEMA },
 } as const
 
 type ScreenObserveOutputValue = InferValue<typeof SCREEN_OBSERVE_OUTPUT_SCHEMA>
@@ -371,6 +360,79 @@ function stripParameterDescriptions<const T extends Record<string, ParameterProp
 
 const ATOMIC_ACT_STEP_PARAMETERS = stripParameterDescriptions(ATOMIC_ACT_SHARED_PARAMETERS)
 
+const SAVE_SKILL_STEP_SNAKE_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['risk_tier', 'riskTier'], ['target_selector', 'targetSelector'], ['element_selector', 'elementSelector'],
+  ['to_coords', 'toCoords'], ['delta_x', 'deltaX'], ['delta_y', 'deltaY'],
+  ['duration_ms', 'durationMs'], ['text_template', 'textTemplate'], ['expected_state', 'expectedState'],
+]
+
+/** Map argument-class {@link ObservationError} (`INVALID_ACTION` / `INVALID_TARGET`) to {@link ToolArgsError} (`INVALID_ARGS`). */
+export function rethrowObservationToolError(error: unknown): never {
+  if (isObservationArgsError(error)) {
+    const mapped = new ToolArgsError([error.message])
+    mapped.cause = error
+    throw mapped
+  }
+  throw error
+}
+
+function renameAliasKeys(
+  record: Record<string, unknown>,
+  pairs: ReadonlyArray<readonly [string, string]>,
+  prefix: string,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...record }
+  for (const [alias, canonical] of pairs) {
+    if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
+    if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
+      throw new ToolArgsError([`${prefix}请勿同时传入 ${canonical} 与别名 ${alias}`])
+    }
+    next[canonical] = next[alias]
+    Reflect.deleteProperty(next, alias)
+  }
+  return next
+}
+
+function withSaveSkillAliases(tool: ToolDefinition): ToolDefinition {
+  return {
+    ...tool,
+    execute(rawArgs, exec) {
+      if (!isPlainObject(rawArgs)) return tool.execute(rawArgs, exec)
+      const next = renameAliasKeys(rawArgs, [['parameterValues', 'parameter_values']], 'observation: ')
+      if (Array.isArray(next['steps'])) {
+        next['steps'] = (next['steps'] as unknown[]).map((step, index): unknown => {
+          if (!isPlainObject(step)) return step
+          const label = `observation (avenlo_observe_save_skill): 技能第 ${String(index + 1)} 步`
+          const normStep = renameAliasKeys(step, SAVE_SKILL_STEP_SNAKE_ALIASES, label)
+          if (isPlainObject(normStep['elementSelector'])) {
+            normStep['elementSelector'] = renameAliasKeys(normStep['elementSelector'], [['automation_id', 'automationId']], `${label} elementSelector `)
+          }
+          return normStep
+        })
+      }
+      return tool.execute(next, exec)
+    },
+  }
+}
+
+const makeCoordPairSchema = (description: string, xDesc: string, yDesc: string) => ({
+  type: 'object' as const, additionalProperties: false as const, description,
+  properties: {
+    x: { type: 'number' as const, required: true as const, description: xDesc },
+    y: { type: 'number' as const, required: true as const, description: yDesc },
+  },
+})
+
+function withObservationToolErrorMapping(tool: ToolDefinition): ToolDefinition {
+  return {
+    ...tool,
+    async execute(rawArgs, exec) {
+      try { return await tool.execute(rawArgs, exec) }
+      catch (error: unknown) { rethrowObservationToolError(error) }
+    },
+  }
+}
+
 /**
  * Construct all enabled observation tool definitions bound to `rootAgent`, `controller`, and `lifetime`.
  * @param rootAgent - Owning live root Agent scope.
@@ -389,19 +451,13 @@ export function buildObservationToolDefinitions(
     if (combined.aborted) throw toAbortedObservationError(combined.reason)
     return { caller: verified, signal: combined }
   }
-  const verifyWritable = (
-    caller: Agent | undefined,
-    signal: AbortSignal,
-    readOnlyMsg: string,
-  ) => {
+  const verifyWritable = (caller: Agent | undefined, signal: AbortSignal, readOnlyMsg: string) => {
     const res = verifyCaller(caller, signal)
-    if (isSkydiveReadOnly(res.caller)) {
-      throw new ObservationError('CONTROL_DENIED', readOnlyMsg)
-    }
+    if (isSkydiveReadOnly(res.caller)) throw new ObservationError('CONTROL_DENIED', readOnlyMsg)
     return res
   }
 
-  return [
+  const definitions: ToolDefinition[] = [
     defineTool({
       name: 'avenlo_observe_windows',
       description: '请求只读观察（observe）授权后列出当前可见窗口标题，并将有界摘要写入会话级 avenlo-observation 状态域。界面可见内容不代表用户情绪、卡住或程序正确。',
@@ -682,7 +738,7 @@ export function buildObservationToolDefinitions(
           },
         }),
         ...(controller.supportsControlActions() ? [
-          defineTool({
+          withSaveSkillAliases(defineTool({
             name: 'avenlo_observe_save_skill',
             description:
               '在用户显式交互确认后保存参数化桌面自动化技能配方（自动脱敏 PII/密码/令牌并提取 {{param}} 变量），'
@@ -694,46 +750,33 @@ export function buildObservationToolDefinitions(
               steps: {
                 type: 'array',
                 required: true,
-                description: '桌面操作步骤数组（每步必填 action，可选 targetSelector、elementSelector{role,name,automationId}、coords{x,y}、toCoords{x,y}、button、deltaX、deltaY、durationMs、textTemplate、keys、riskTier、expectedState）。',
+                description: '桌面操作步骤数组（每步必填 action，可选 targetSelector、elementSelector{role,name,automationId}、coords{x,y}、toCoords{x,y}、button、deltaX、deltaY、durationMs、textTemplate、keys、riskTier、expectedState；入口兼容对应蛇形键名）。',
                 items: {
                   type: 'object',
                   additionalProperties: false,
                   properties: {
-                    action: { type: 'string', required: true, enum: [...SKILL_ATOMIC_ACTIONS] },
-                    riskTier: { type: 'string', enum: ['R0', 'R1', 'R2'] },
-                    targetSelector: { type: 'string' },
+                    action: { type: 'string', required: true, enum: [...SKILL_ATOMIC_ACTIONS], description: '原子动作类型（必填）。' },
+                    riskTier: { type: 'string', enum: ['R0', 'R1', 'R2'], description: '风险等级：R0 只读、R1 可逆操作（默认）、R2 高风险不可逆操作。' },
+                    targetSelector: { type: 'string', description: '可选目标窗口标题或进程名选择器（如 "Chrome"、"微信"）。' },
                     elementSelector: {
                       type: 'object',
                       additionalProperties: false,
+                      description: '可选 UIA 控件选择器（invoke_element / set_value 必填，至少提供 role/name/automationId 之一）。',
                       properties: {
-                        role: { type: 'string' },
-                        name: { type: 'string' },
-                        automationId: { type: 'string' },
+                        role: { type: 'string', description: '控件角色（如 "button"、"edit"）。' },
+                        name: { type: 'string', description: '控件可访问名称。' },
+                        automationId: { type: 'string', description: '控件 UIA AutomationId。' },
                       },
                     },
-                    coords: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: {
-                        x: { type: 'number', required: true },
-                        y: { type: 'number', required: true },
-                      },
-                    },
-                    toCoords: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: {
-                        x: { type: 'number', required: true },
-                        y: { type: 'number', required: true },
-                      },
-                    },
-                    button: { type: 'string', enum: ['left', 'right', 'middle'] },
-                    deltaX: { type: 'number' },
-                    deltaY: { type: 'number' },
-                    durationMs: { type: 'integer' },
-                    textTemplate: { type: 'string' },
-                    keys: { type: 'array', items: { type: 'string' } },
-                    expectedState: { type: 'object', additionalProperties: true },
+                    coords: makeCoordPairSchema('物理屏幕坐标 {x, y}（click/hover/drag 起点；无 elementSelector 时必填）。', '物理屏幕横坐标。', '物理屏幕纵坐标。'),
+                    toCoords: makeCoordPairSchema('drag 动作必填终点物理屏幕坐标 {x, y}。', '终点横坐标。', '终点纵坐标。'),
+                    button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按键（默认 left）。' },
+                    deltaX: { type: 'number', description: 'scroll 水平滚轮格数。' },
+                    deltaY: { type: 'number', description: 'scroll 垂直滚轮格数（正上负下）。' },
+                    durationMs: { type: 'integer', description: 'wait 等待毫秒数（50..5000 整数）。' },
+                    textTemplate: { type: 'string', description: 'type_text / set_value 输入文本或 open_url 网址（支持 {{param}} 模板变量）。' },
+                    keys: { type: 'array', items: { type: 'string' }, description: 'press_key（如 ["Enter"]）或 hotkey（如 ["Ctrl","S"]）按键数组。' },
+                    expectedState: { type: 'object', additionalProperties: true, description: '可选步骤后预期状态校验对象。' },
                   },
                 },
               },
@@ -743,14 +786,9 @@ export function buildObservationToolDefinitions(
             output: JSON_TEXT_OUTPUT,
             async execute(args, exec) {
               const { caller, signal } = verifyWritable(exec.agent, exec.signal, 'observation: 计划模式下禁止保存桌面自动化技能')
-              const raw: Record<string, unknown> = { ...args }
-              assertNoUnknownObsKeys(raw, ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values', 'parameterValues'], ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values'], 'avenlo_observe_save_skill')
-              const hasParamAlias = Object.hasOwn(raw, 'parameterValues') && raw['parameterValues'] !== undefined
-              if (args.parameter_values !== undefined && hasParamAlias) throw new ToolArgsError(['observation: 请勿同时传入 parameter_values 与别名 parameterValues'])
-              if (hasParamAlias && !isPlainObject(raw['parameterValues'])) throw new ToolArgsError(['observation: parameter_values 必须为对象'])
-              const rawParamMap = args.parameter_values ?? (isPlainObject(raw['parameterValues']) ? raw['parameterValues'] : undefined)
+              assertNoUnknownObsKeys({ ...args }, ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values'], ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values'], 'avenlo_observe_save_skill')
               const rawSteps: Record<string, unknown>[] = Array.isArray(args.steps) ? args.steps.filter(s => isPlainObject(s)) : []
-              const paramValues = collectStringRecord(rawParamMap)
+              const paramValues = collectStringRecord(args.parameter_values)
               const saved = await controller.saveDesktopSkill(caller, {
                 id: args.id, name: args.name, description: args.description, steps: rawSteps,
                 ...pickDefined({
@@ -760,7 +798,7 @@ export function buildObservationToolDefinitions(
               }, signal)
               return { result: JSON.stringify(saved) }
             },
-          }),
+          })),
           withObsKeyAliases(defineTool({
             name: 'avenlo_observe_replay_skill',
             description: '零大模型调用快速本地回放已保存的桌面技能配方（支持 UIA/OCR 自愈与 R2 高风险步骤强制截图确认硬停）。',
@@ -845,4 +883,5 @@ export function buildObservationToolDefinitions(
       ]
       : []),
   ]
+  return definitions.map(withObservationToolErrorMapping)
 }

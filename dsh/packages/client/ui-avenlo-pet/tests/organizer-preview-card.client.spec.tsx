@@ -138,7 +138,7 @@ describe('PetOrganizerPreviewCard R1 preview, apply, cancel, and 1-click undo', 
     expect(onUndoEntry).toHaveBeenCalledWith('entry-1')
 
     await waitFor(() => {
-      expect(card.textContent).toContain('已精确撤销 1 个文件至原位置')
+      expect(card.textContent).toContain('已将 1 个文件放回原位置')
     })
 
     const cancelBtn = card.querySelector('[data-preview-cancel]') as HTMLButtonElement

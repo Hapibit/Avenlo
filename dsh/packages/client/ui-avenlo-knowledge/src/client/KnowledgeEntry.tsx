@@ -11,7 +11,7 @@ import {
   useAbortableResource,
   useAnchoredPosition,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconCloseOutlineRegular, IconPlanOutlineRegular, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
@@ -282,7 +282,7 @@ function WorkspaceKnowledgeEntry({
     }
   }, [open])
 
-  const handleToggle = (): void => {
+  const handleToggle = useCallback((): void => {
     const nextOpen = !open
     setExternalStyle(null)
     if (nextOpen) {
@@ -296,7 +296,7 @@ function WorkspaceKnowledgeEntry({
       }
     }
     setOpen(nextOpen)
-  }
+  }, [open])
 
   const handleQuickUpload = async (files: readonly File[]): Promise<void> => {
     if (
@@ -312,7 +312,10 @@ function WorkspaceKnowledgeEntry({
     setQuickUploading(true)
     setQuickUploadFailed(false)
     setQuickUploadMessage(null)
-    let succeeded = 0
+    let indexed = 0
+    let partialOcr = 0
+    let ocrRequired = 0
+    let pending = 0
     let failed = 0
     try {
       for (const [index, file] of files.entries()) {
@@ -327,8 +330,17 @@ function WorkspaceKnowledgeEntry({
             undefined,
             quickUploadLibraryId,
           )
-          if (outcome.kind === 'saved' && (outcome.fileStatus === 'indexed' || outcome.fileStatus === 'ocr_required' || outcome.fileStatus === 'pending' || outcome.fileStatus === 'processing')) {
-            succeeded += 1
+          if (outcome.kind === 'saved') {
+            if (outcome.fileStatus === 'indexed') {
+              indexed += 1
+              if (outcome.partialOcr === true) partialOcr += 1
+            } else if (outcome.fileStatus === 'ocr_required') {
+              ocrRequired += 1
+            } else if (outcome.fileStatus === 'pending' || outcome.fileStatus === 'processing') {
+              pending += 1
+            } else {
+              failed += 1
+            }
           } else {
             failed += 1
           }
@@ -337,16 +349,20 @@ function WorkspaceKnowledgeEntry({
         }
       }
       if (!controller.signal.aborted) {
-        if (failed > 0 && succeeded === 0) {
+        const savedNonFailed = indexed + ocrRequired + pending
+        const isGlobalTarget = hasGlobalScope || quickUploadLibraryId !== undefined || kbStatus?.raglite === true
+        const indexedKey = partialOcr > 0 ? 'uploadPartialOcr' : (isGlobalTarget ? 'uploadIndexedGlobal' : 'uploadIndexed')
+        if (failed > 0 && savedNonFailed === 0) {
           setQuickUploadFailed(true)
           setQuickUploadMessage(t('uploadFailed'))
-        } else if (failed > 0) {
-          setQuickUploadFailed(true)
-          setQuickUploadMessage(t('uploadPartialSuccess', { succeeded, failed }))
         } else {
-          setQuickUploadFailed(false)
-          const isGlobalTarget = hasGlobalScope || quickUploadLibraryId !== undefined || kbStatus?.raglite === true
-          setQuickUploadMessage(t(isGlobalTarget ? 'uploadIndexedGlobal' : 'uploadIndexed'))
+          setQuickUploadFailed(failed > 0)
+          const parts: string[] = []
+          if (failed > 0) parts.push(t('uploadPartialSuccess', { succeeded: indexed, failed }))
+          else if (indexed > 0) parts.push(t(indexedKey))
+          if (ocrRequired > 0) parts.push(t('uploadOcrRequired'))
+          if (pending > 0) parts.push(t('uploadRagflowQueued'))
+          setQuickUploadMessage(parts.join(' '))
         }
         retryStatus()
       }
@@ -415,7 +431,7 @@ function WorkspaceKnowledgeEntry({
     }
   }
 
-  const handleSync = async (): Promise<void> => {
+  const handleSync = useCallback(async (): Promise<void> => {
     if (syncRequest.current !== undefined) return
     const controller = new AbortController()
     syncRequest.current = controller
@@ -458,7 +474,11 @@ function WorkspaceKnowledgeEntry({
         setSyncing(false)
       }
     }
-  }
+  }, [sync, t, targetId, watchStatus])
+  const handleSyncClick = useCallback(() => { void handleSync() }, [handleSync])
+  const handleQuickUploadClick = useCallback(() => { quickUploadPickerRef.current?.click() }, [])
+  const handleClosePopoverClick = useCallback(() => { setOpen(false); buttonRef.current?.focus() }, [])
+  const handleOpenSettings = useCallback(() => { setOpen(false); openSettings?.() }, [openSettings])
 
   const indexedCount = remote?.parsedDocumentCount ?? kbStatus?.indexedFileCount ?? 0
   const chunkCount = kbStatus?.totalChunks ?? 0
@@ -541,50 +561,24 @@ function WorkspaceKnowledgeEntry({
       <div className={css.headerRow}>
         <h2 className={css.heading}>{title}</h2>
         <div className={css.headerActions}>
-          <button
-            type="button"
-            className={css.syncBtn}
+          <Button size="sm" variant="outline" className={css.syncBtn}
             disabled={syncing || !canOperate || (remote !== undefined && remote.state !== 'ready')}
-            onClick={() => { void handleSync() }}
-          >
-            {syncing ? t('syncingButton') : t('syncButton')}
-          </button>
+            onClick={handleSyncClick}>{syncing ? t('syncingButton') : t('syncButton')}</Button>
           {canOperate && remote === undefined && uploadWorkspaceFile !== undefined
             && (citationWorkspaceId !== undefined || quickUploadLibraryId !== undefined) && (
             <>
-              <input
-                ref={quickUploadPickerRef}
-                hidden
-                type="file"
-                multiple
-                aria-label={t('quickUploadButton')}
+              <input ref={quickUploadPickerRef} hidden type="file" multiple aria-label={t('quickUploadButton')}
                 onChange={(event) => {
                   const files = Array.from(event.currentTarget.files ?? [])
                   event.currentTarget.value = ''
                   void handleQuickUpload(files)
-                }}
-              />
-              <button
-                type="button"
-                className={css.uploadBtn}
-                disabled={quickUploading || syncing}
-                onClick={() => { quickUploadPickerRef.current?.click() }}
-              >
-                {t('quickUploadButton')}
-              </button>
+                }} />
+              <Button size="sm" variant="outline" className={css.uploadBtn}
+                disabled={quickUploading || syncing} onClick={handleQuickUploadClick}>{t('quickUploadButton')}</Button>
             </>
           )}
-          <button
-            type="button"
-            className={css.closeBtn}
-            aria-label={t('closePopover')}
-            onClick={() => {
-              setOpen(false)
-              buttonRef.current?.focus()
-            }}
-          >
-            ×
-          </button>
+          <Button size="sm" variant="ghost" className={css.closeBtn} aria-label={t('closePopover')}
+            icon={<IconCloseOutlineRegular size={14} />} onClick={handleClosePopoverClick} />
         </div>
       </div>
 
@@ -595,10 +589,7 @@ function WorkspaceKnowledgeEntry({
               type="button"
               className={css.quickNavBtn}
               data-avenlo-kb-open-settings=""
-              onClick={() => {
-                setOpen(false)
-                openSettings()
-              }}
+              onClick={handleOpenSettings}
             >
               {t('quickManageSettings')}
             </button>
@@ -807,15 +798,21 @@ function WorkspaceKnowledgeEntry({
                 <code>{item.path}</code> — {item.diagnostic}
               </li>)}
             </ul>
+            {kbStatus.errorFiles.length > 10 && (
+              <div className={css.errorBanner} data-avenlo-kb-errors-overflow="">
+                <span className={css.notice}>{t('indexErrorsMore', { count: kbStatus.errorFiles.length - 10 })}</span>
+                {openSettings !== undefined && (
+                  <Button size="sm" variant="outline" className={css.syncBtn} onClick={handleOpenSettings}>
+                    {t('indexErrorsManageInSettings')}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>}
 
-          {remote === undefined && <div className={css.ocrSection}>
+          {remote === undefined && ocrFiles.length > 0 && <div className={css.ocrSection}>
             <div>{t('ocrSectionTitle', { count: ocrFiles.length })}</div>
-            {ocrFiles.length === 0 ? (
-              <div className={css.notice}>{t('ocrEmpty')}</div>
-            ) : (
-              <KnowledgeFileRows kind="diagnostic" files={ocrFiles} listClassName={css.ocrList} itemClassName={css.ocrItem} />
-            )}
+            <KnowledgeFileRows kind="diagnostic" files={ocrFiles} listClassName={css.ocrList} itemClassName={css.ocrItem} />
           </div>}
 
           {hasWorkspaceScope && remote === undefined && libraries !== undefined && citationWorkspaceId !== undefined && (
@@ -890,23 +887,21 @@ function WorkspaceKnowledgeEntry({
 
   return (
     <div ref={wrapperRef} className={css.wrapper} data-avenlo-knowledge-entry="">
-      <button
+      <Button
         ref={buttonRef}
-        type="button"
+        size="sm"
+        variant="ghost"
         className={css.capsule}
         title={statusError === null ? (hasCount ? t('capsuleTitleIndexed', { count: indexedCount }) : t('capsuleTitle')) : capsuleLabel}
         aria-label={statusError === null ? (hasCount ? t('capsuleAriaIndexed', { count: indexedCount }) : t('capsuleLabel')) : capsuleLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
+        icon={<IconPlanOutlineRegular size={14} />}
         onClick={handleToggle}
       >
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M3 2.5h7.5L13 5v8.5H3V2.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-          <path d="M5.5 7h5M5.5 9.8h5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-        </svg>
         <span className={css.capsuleText}>{capsuleLabel}</span>
         {ocrFiles.length > 0 && <span data-ocr-indicator="" aria-hidden="true" />}
-      </button>
+      </Button>
 
       {open && typeof document !== 'undefined' && createPortal(panel, document.body)}
     </div>

@@ -20,7 +20,7 @@ import {
   DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
 } from '../src/kv-cache-shield.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule } from '../src/life.ts'
-import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -155,11 +155,23 @@ describe('Companion Diversity & Persona Coherence Acceptance Suite', () => {
     vi.stubEnv('DSH_HOME', home)
 
     // Pre-seed body intimacy near the acquaintance (<20) / warming (>=20) boundary:
-    // intimacy = 130 / 400 * 45 = 14.625 -> score 15 without shared memories, +8 with 10 shared memories -> score 23 (warming)
+    // intimacy = 200 / 400 * 25 = 12.5 (score 13); +10 SQLite memories (+8) + 1 active day (+1.5) -> score 22 (warming)
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
     const bodyStore = await HomeBodyStore.open(dbPath)
     const now = Date.now()
-    await bodyStore.update({ intimacy: 130, firstMetAt: now }, new AbortController().signal)
+    await bodyStore.update({ intimacy: 200, firstMetAt: now }, new AbortController().signal)
+    const oldIso = new Date(now - 20 * 86_400_000).toISOString()
+    const seedDb = openCompanionCoreDb(dbPath)
+    seedDb.withImmediateTx((_db, prepare) => {
+      const ins = prepare(
+        `INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json)
+         VALUES (?, 'active', 'user_fact', 'profile', 'global', NULL, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      for (let idx = 0; idx < 10; idx += 1) {
+        ins.run(`mem-${idx}`, `共同记忆条目 ${idx}`, idx + 1, oldIso, JSON.stringify({ id: `mem-${idx}`, createdAt: oldIso }))
+      }
+    })
+    seedDb.close()
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -167,15 +179,6 @@ describe('Companion Diversity & Persona Coherence Acceptance Suite', () => {
     await ctx.plugin(TestSessionQueryEngine)
     await ctx.plugin(PluginState)
     await ctx.plugin(UserQuestions)
-
-    const digestItems = Array.from({ length: 10 }, (_, idx) => ({
-      id: `mem-${idx}`,
-      summary: `共同记忆条目 ${idx}`,
-      createdAt: new Date(now - idx * 60_000).toISOString(),
-    }))
-    ctx.provide('avenloMemoryDigest', {
-      getPetDigest: () => digestItems,
-    } as never)
 
     const adapter = new CapturingAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)

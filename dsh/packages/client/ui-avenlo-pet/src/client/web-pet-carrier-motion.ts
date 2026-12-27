@@ -16,7 +16,13 @@ import {
   type PetSlot,
   type PetSlotState,
 } from './web-pet-carrier-assets.ts'
-import { isCompactMobileViewport, type WebPetLayoutController } from './web-pet-carrier-layout.ts'
+import {
+  getComposerAvoidanceRect,
+  getHeroHeadlineRect,
+  isCompactMobileViewport,
+  type WebPetLayoutController,
+} from './web-pet-carrier-layout.ts'
+import { clampPointToBounds, measureLiveDragBounds } from './web-pet-drag-guard.ts'
 import {
   computeWebThrowBounds,
   landingSquash,
@@ -32,14 +38,24 @@ import {
   type WebThrowHit,
 } from './web-pet-physics.ts'
 
+const controllerIdleListeners = new Set<(slot: PetSlotState) => void>()
+const activeWalkCleanups = new WeakMap<PetSlotState, () => void>()
+
 /**
  * Update a slot's active motion state and mirror it onto `data-pet-motion`.
  * @param slot Target pet slot state.
  * @param kind New motion mode.
  */
 export function setMotionKind(slot: PetSlotState, kind: PetSlotState['motionKind']): void {
+  const prevKind = slot.motionKind
   slot.motionKind = kind
   slot.root.dataset.petMotion = kind
+  if (kind === 'idle' && prevKind !== 'idle' && controllerIdleListeners.size > 0) {
+    queueMicrotask(() => {
+      if (slot.dragging || slot.motionKind !== 'idle') return
+      for (const listener of controllerIdleListeners) listener(slot)
+    })
+  }
 }
 
 /**
@@ -145,6 +161,7 @@ export function startStageSquash(
 export function stopActiveMotion(slot: PetSlot, animateTiltSettle = false): void {
   const prevKind = slot.motionKind
   cancelMotionRaf(slot)
+  activeWalkCleanups.get(slot)?.()
   slot.dragging = false
   slot.flightVelocity = null
   if (prevKind === 'drag' || prevKind === 'flight') {
@@ -172,6 +189,14 @@ export function triggerRootShake(slot: PetSlotState): void {
   }, SHAKE_DURATION_MS)
 }
 
+/** Target coordinates and optional clip/return parameters for a host-directed `walk-to` command. */
+export interface WebPetWalkToTarget {
+  readonly x: number
+  readonly y: number
+  readonly clip?: string | undefined
+  readonly returnAfterMs?: number | undefined
+}
+
 /** Carrier state hooks required by the Web pet motion, idle-loop, and gaze controller. */
 export interface WebPetMotionHost {
   readonly layout: WebPetLayoutController
@@ -181,6 +206,7 @@ export interface WebPetMotionHost {
   getSlot(petId: string): PetSlot | undefined
   getAllSlots(): Iterable<PetSlot>
   cancelActiveHostCommand(slot: PetSlotState): void
+  onMotionIdle?(slot: PetSlotState): void
 }
 
 /** Controller governing physics flights, autonomous walking, idle scheduling, and pointer gaze. */
@@ -188,6 +214,7 @@ export interface WebPetMotionController {
   canRunIdleLoop(slot: PetSlotState): boolean
   armIdleLoop(slot: PetSlotState): void
   startWalkMove(slot: PetSlot, clipName: string, movement: PetMovement): void
+  startWalkTo(slot: PetSlot, target: WebPetWalkToTarget): boolean
   startFlight(slot: PetSlot, vxInit: number, vyInit: number): boolean
   dispose(): void
 }
@@ -199,6 +226,67 @@ export interface WebPetMotionController {
  */
 export function createWebPetMotionController(host: WebPetMotionHost): WebPetMotionController {
   const { layout } = host
+  const walkReturnTimers = new Map<PetSlotState, ReturnType<typeof setTimeout>>()
+
+  const onSlotIdle = host.onMotionIdle === undefined
+    ? undefined
+    : (slot: PetSlotState): void => {
+      if (!host.isDisposed() && host.getSlot(slot.petId) === slot) {
+        host.onMotionIdle?.(slot)
+      }
+    }
+  if (onSlotIdle !== undefined) {
+    controllerIdleListeners.add(onSlotIdle)
+  }
+
+  const clearWalkReturnTimer = (slot: PetSlotState): void => {
+    const existing = walkReturnTimers.get(slot)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      walkReturnTimers.delete(slot)
+    }
+  }
+
+  const measureLiveStageGeometry = (slot: PetSlotState): {
+    readonly stageW: number
+    readonly stageH: number
+    readonly offsetLeft: number
+    readonly offsetTop: number
+  } => {
+    const stageRect = slot.stage.getBoundingClientRect()
+    const stageW = slot.stage.offsetWidth > 0
+      ? slot.stage.offsetWidth
+      : (stageRect.width > 0 ? stageRect.width : slot.bounds.width)
+    const stageH = slot.stage.offsetHeight > 0
+      ? slot.stage.offsetHeight
+      : (stageRect.height > 0 ? stageRect.height : slot.bounds.height)
+    const offsetLeft = slot.stage.offsetLeft > 0 ? slot.stage.offsetLeft : 0
+    const offsetTop = slot.stage.offsetTop > 0 ? slot.stage.offsetTop : 0
+    return { stageW, stageH, offsetLeft, offsetTop }
+  }
+
+  const readWalkOrigin = (slot: PetSlotState): { readonly x: number; readonly y: number } => {
+    const startRect = slot.root.getBoundingClientRect()
+    const hasRootBox = startRect.width > 0 || startRect.height > 0
+    const hasExplicitLeft = slot.root.style.left.endsWith('px')
+    const hasExplicitTop = slot.root.style.top.endsWith('px')
+    return {
+      x: hasRootBox && !hasExplicitLeft ? startRect.left : slot.bounds.x,
+      y: hasRootBox && !hasExplicitTop ? startRect.top : slot.bounds.y,
+    }
+  }
+
+  const clampMotionLanding = (
+    slot: PetSlotState,
+    x: number,
+    y: number,
+  ): { readonly x: number; readonly y: number } =>
+    clampPointToBounds(x, y, measureLiveDragBounds(slot, layout.getLeftSidebarAvoidanceWidth()))
+
+  const settleMotionPosition = (slot: PetSlotState, x: number, y: number): void => {
+    const clamped = clampMotionLanding(slot, x, y)
+    layout.applyFreePosition(slot, clamped.x, clamped.y)
+  }
 
   const canRunIdleLoop = (slot: PetSlotState): boolean =>
     !host.isDisposed()
@@ -219,19 +307,164 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
 
   let armIdleLoop = (_slot: PetSlotState): void => {}
 
+  const runWalkInterpolation = (
+    slot: PetSlot,
+    params: {
+      readonly fromX: number
+      readonly fromY: number
+      readonly toX: number
+      readonly toY: number
+      readonly clipName: string | undefined
+      readonly movement: PetMovement
+      readonly onArrived?: () => void
+    },
+  ): void => {
+    const { fromX, fromY, toX, toY, clipName, movement, onArrived } = params
+    clearWalkReturnTimer(slot)
+    activeWalkCleanups.get(slot)?.()
+    cancelMotionRaf(slot)
+    setMotionKind(slot, 'move')
+
+    const leadMs = Math.max(0, movement.leadSec * 1000)
+    const tailMs = Math.max(0, movement.tailSec * 1000)
+    const nominalMs = Math.max(900, leadMs + 1500 + tailMs)
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    let walkEndTimer: ReturnType<typeof setTimeout> | undefined
+    let finished = false
+    let maxProgress = 0
+
+    const cleanupWalk = (): void => {
+      finished = true
+      if (walkEndTimer !== undefined) {
+        clearTimeout(walkEndTimer)
+        walkEndTimer = undefined
+      }
+      clearWalkReturnTimer(slot)
+      if (activeWalkCleanups.get(slot) === cleanupWalk) {
+        activeWalkCleanups.delete(slot)
+      }
+    }
+    activeWalkCleanups.set(slot, cleanupWalk)
+
+    const finishWalk = (): void => {
+      if (finished || slot.motionKind !== 'move') return
+      cleanupWalk()
+      cancelMotionRaf(slot)
+      setMotionKind(slot, 'idle')
+      settleMotionPosition(slot, toX, toY)
+      host.onMotionIdle?.(slot)
+      playBaseLoop(slot)
+      armIdleLoop(slot)
+      onArrived?.()
+    }
+
+    if (clipName !== undefined) {
+      playClip(slot, clipName, false, finishWalk)
+    }
+
+    const stepWalk = (frameTime: number): void => {
+      if (finished || host.isDisposed() || slot.motionKind !== 'move') return
+      slot.motionRafId = undefined
+      const hasVideoDuration = clipName !== undefined
+        && slot.currentClipName === clipName
+        && Number.isFinite(slot.video.duration)
+        && slot.video.duration > 0
+      const videoDurMs = hasVideoDuration ? slot.video.duration * 1000 : nominalMs
+      const minTravelMs = Math.min(400, Math.max(120, videoDurMs * 0.4))
+      let effectiveLeadMs = leadMs
+      let effectiveTailMs = tailMs
+      if (effectiveLeadMs + effectiveTailMs + minTravelMs > videoDurMs) {
+        const availPadMs = Math.max(0, videoDurMs - minTravelMs)
+        const padTotal = effectiveLeadMs + effectiveTailMs
+        if (padTotal > 0) {
+          const ratio = availPadMs / padTotal
+          effectiveLeadMs *= ratio
+          effectiveTailMs *= ratio
+        } else {
+          effectiveLeadMs = 0
+          effectiveTailMs = 0
+        }
+      }
+      const travelMs = Math.max(minTravelMs, videoDurMs - effectiveLeadMs - effectiveTailMs)
+      const wallElapsed = Math.max(0, frameTime - startedAt)
+      const useVideoClock = hasVideoDuration
+        && slot.video.readyState >= 2
+        && Number.isFinite(slot.video.currentTime)
+        && slot.video.currentTime >= 0
+        && (!slot.video.paused || slot.video.ended || slot.video.currentTime > 0)
+      const clockMs = useVideoClock ? slot.video.currentTime * 1000 : wallElapsed
+      const rawProgress = clockMs <= effectiveLeadMs
+        ? 0
+        : clockMs < effectiveLeadMs + travelMs
+          ? (clockMs - effectiveLeadMs) / travelMs
+          : 1
+      const progress = Math.max(maxProgress, Math.min(1, rawProgress))
+      maxProgress = progress
+      if (progress > 0) {
+        const nextX = fromX + (toX - fromX) * progress
+        const nextY = fromY + (toY - fromY) * progress
+        layout.applyFreePosition(slot, nextX, nextY)
+      }
+      if (progress >= 1) {
+        if (clipName === undefined || slot.video.ended || wallElapsed >= videoDurMs + 400) {
+          finishWalk()
+          return
+        }
+        if (walkEndTimer === undefined) {
+          const remainingMs = Math.max(effectiveTailMs, videoDurMs - clockMs)
+          const safetyMs = Math.min(8000, Math.max(150, Math.round(remainingMs) + 400))
+          walkEndTimer = setTimeout(() => {
+            walkEndTimer = undefined
+            finishWalk()
+          }, safetyMs)
+        }
+        return
+      }
+      if (wallElapsed > videoDurMs + 1200) {
+        finishWalk()
+        return
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        slot.motionRafId = window.requestAnimationFrame(stepWalk)
+      }
+    }
+
+    if (typeof window.requestAnimationFrame === 'function') {
+      slot.motionRafId = window.requestAnimationFrame(stepWalk)
+    } else {
+      walkEndTimer = setTimeout(() => {
+        walkEndTimer = undefined
+        finishWalk()
+      }, nominalMs)
+    }
+  }
+
   const startWalkMove = (slot: PetSlot, clipName: string, movement: PetMovement): void => {
-    const stageSize = slot.bounds.width
+    const origin = readWalkOrigin(slot)
+    const { stageW, stageH } = measureLiveStageGeometry(slot)
+    const heroRect = getHeroHeadlineRect()
+    if (heroRect !== undefined) {
+      const petTop = origin.y
+      const petBottom = petTop + stageH
+      if (petTop < heroRect.bottom + 16 && petBottom > heroRect.top - 16) {
+        playClip(slot, clipName, false, () => {
+          playBaseLoop(slot)
+          armIdleLoop(slot)
+        })
+        return
+      }
+    }
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
     const leftAvoid = layout.getLeftSidebarAvoidanceWidth()
     const rightAvoid = layout.getRightbarAvoidanceWidth()
     const plan = planWebWalkTarget({
-      currentX: slot.bounds.x,
+      currentX: origin.x,
       facing: slot.facing,
-      stageWidth: stageSize,
+      stageWidth: stageW,
       viewportWidth: vw,
       movement,
       ...(leftAvoid > 0 ? { minX: leftAvoid + 16 } : {}),
-      ...(rightAvoid > 0 ? { maxX: vw - stageSize - rightAvoid - 16 } : {}),
+      ...(rightAvoid > 0 ? { maxX: vw - stageW - rightAvoid - 16 } : {}),
     })
     if (plan === null) {
       playClip(slot, clipName, false, () => {
@@ -240,61 +473,135 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
       })
       return
     }
+    const composerRect = getComposerAvoidanceRect()
+    if (composerRect !== undefined) {
+      const sweepLeft = Math.min(origin.x, plan.targetX)
+      const sweepRight = Math.max(origin.x, plan.targetX) + stageW
+      const sweepTop = origin.y
+      const sweepBottom = sweepTop + stageH
+      const hitsComposer = sweepLeft < composerRect.right + 16
+        && sweepRight > composerRect.left - 16
+        && sweepTop < composerRect.bottom + 16
+        && sweepBottom > composerRect.top - 16
+      if (hitsComposer) {
+        playClip(slot, clipName, false, () => {
+          playBaseLoop(slot)
+          armIdleLoop(slot)
+        })
+        return
+      }
+    }
     if (slot.facing !== plan.direction) {
       slot.facing = plan.direction
       applyVideoFacing(slot)
     }
-    const fromX = slot.bounds.x
-    const fromY = slot.bounds.y
-    const toX = plan.targetX
-    slot.userDragged = true
-    setMotionKind(slot, 'move')
-    const leadMs = Math.max(0, movement.leadSec * 1000)
-    const tailMs = Math.max(0, movement.tailSec * 1000)
-    const nominalMs = Math.max(900, leadMs + 1500 + tailMs)
-    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    runWalkInterpolation(slot, {
+      fromX: origin.x,
+      fromY: origin.y,
+      toX: plan.targetX,
+      toY: origin.y,
+      clipName,
+      movement,
+    })
+  }
 
-    const finishWalk = (): void => {
-      if (slot.motionKind !== 'move') return
-      cancelMotionRaf(slot)
-      setMotionKind(slot, 'idle')
-      layout.applyDraggedPosition(slot, toX, fromY)
-      playBaseLoop(slot)
-      armIdleLoop(slot)
+  const startWalkTo = (slot: PetSlot, target: WebPetWalkToTarget): boolean => {
+    if (
+      host.isDisposed()
+      || host.isPanicHidden()
+      || slot.root.dataset.panicHidden === 'true'
+      || !slot.visible
+      || slot.sleeping
+      || slot.softSleeping
+      || slot.fixed
+      || slot.dragging
+      || slot.motionKind === 'drag'
+      || slot.motionKind === 'flight'
+      || slot.active === undefined
+      || prefersReducedMotion()
+      || !Number.isFinite(target.x)
+      || !Number.isFinite(target.y)
+    ) {
+      return false
     }
-
-    playClip(slot, clipName, false, finishWalk)
-
-    const stepWalk = (frameTime: number): void => {
-      if (host.isDisposed() || slot.motionKind !== 'move') return
-      slot.motionRafId = undefined
-      const videoDurMs = Number.isFinite(slot.video.duration) && slot.video.duration > 0
-        ? slot.video.duration * 1000
-        : nominalMs
-      const elapsed = Math.max(0, frameTime - startedAt)
-      const travelMs = Math.max(1, videoDurMs - leadMs - tailMs)
-      const progress = elapsed < leadMs
-        ? 0
-        : elapsed < leadMs + travelMs
-          ? (elapsed - leadMs) / travelMs
-          : 1
-      const nextX = fromX + (toX - fromX) * progress
-      layout.applyFreePosition(slot, nextX, fromY)
-      if (progress >= 1 || elapsed > videoDurMs + 400) {
-        finishWalk()
-        return
+    const origin = readWalkOrigin(slot)
+    const clampedTarget = clampMotionLanding(slot, target.x, target.y)
+    if (Math.hypot(clampedTarget.x - origin.x, clampedTarget.y - origin.y) < 8) {
+      return false
+    }
+    if (slot.motionKind === 'move') {
+      stopActiveMotion(slot)
+    }
+    clearIdleLoop(slot)
+    const actions = slot.active.catalog.actions
+    const requestedClip = target.clip !== undefined && slot.active.assets.has(target.clip)
+      ? target.clip
+      : undefined
+    const requestedAction = requestedClip === undefined
+      ? undefined
+      : actions.find(action => action.name === requestedClip)
+    const fallbackMoveAction = actions.find(
+      action => action.pool === 'move' && slot.active?.assets.has(action.name) === true,
+    )
+    const chosenClipName = requestedClip ?? fallbackMoveAction?.name
+    const movement: PetMovement = requestedAction?.movement
+      ?? fallbackMoveAction?.movement
+      ?? { minDist: 48, maxDist: 480, leadSec: 0, tailSec: 0, margin: 16 }
+    if (Math.abs(clampedTarget.x - origin.x) > 4) {
+      const nextFacing = clampedTarget.x >= origin.x ? 'right' : 'left'
+      if (slot.facing !== nextFacing) {
+        slot.facing = nextFacing
+        applyVideoFacing(slot)
       }
-      if (typeof window.requestAnimationFrame === 'function') {
-        slot.motionRafId = window.requestAnimationFrame(stepWalk)
-      }
     }
-    if (typeof window.requestAnimationFrame === 'function') {
-      slot.motionRafId = window.requestAnimationFrame(stepWalk)
-    }
+    const returnAfterMs = target.returnAfterMs !== undefined
+      && Number.isFinite(target.returnAfterMs)
+      && target.returnAfterMs > 0
+      ? Math.min(60_000, Math.round(target.returnAfterMs))
+      : undefined
+    runWalkInterpolation(slot, {
+      fromX: origin.x,
+      fromY: origin.y,
+      toX: clampedTarget.x,
+      toY: clampedTarget.y,
+      clipName: chosenClipName,
+      movement,
+      ...(returnAfterMs === undefined ? {} : {
+        onArrived: () => {
+          const arrivedX = slot.bounds.x
+          const arrivedY = slot.bounds.y
+          const timer = setTimeout(() => {
+            walkReturnTimers.delete(slot)
+            if (
+              host.isDisposed()
+              || !slot.visible
+              || slot.sleeping
+              || slot.softSleeping
+              || slot.fixed
+              || slot.dragging
+              || slot.motionKind !== 'idle'
+              || slot.userDragged
+            ) {
+              return
+            }
+            if (Math.hypot(slot.bounds.x - arrivedX, slot.bounds.y - arrivedY) > 4) return
+            startWalkTo(slot, {
+              x: origin.x,
+              y: origin.y,
+              ...(target.clip === undefined ? {} : { clip: target.clip }),
+            })
+          }, returnAfterMs)
+          walkReturnTimers.set(slot, timer)
+        },
+      }),
+    })
+    return true
   }
 
   const startFlight = (slot: PetSlot, vxInit: number, vyInit: number): boolean => {
     if (host.isDisposed() || !slot.visible || prefersReducedMotion()) return false
+    clearWalkReturnTimer(slot)
+    activeWalkCleanups.get(slot)?.()
     cancelMotionRaf(slot)
     clearIdleLoop(slot)
     host.cancelActiveHostCommand(slot)
@@ -326,6 +633,8 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
     let vx = vxInit
     let vy = vyInit
     let lastAt = startedAt
+    let lastBubbleSyncX = x
+    let lastBubbleSyncY = y
     let previousGrounded = false
     let shakeUntil = 0
     let deferredDizzy = false
@@ -344,7 +653,12 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
       const liveStageH = slot.stage.offsetHeight > 0 ? slot.stage.offsetHeight : fallbackStageH
       const liveOffsetLeft = slot.stage.offsetLeft > 0 ? slot.stage.offsetLeft : 0
       const liveOffsetTop = slot.stage.offsetTop > 0 ? slot.stage.offsetTop : 0
-      const bounds = computeWebThrowBounds(liveStageW, liveStageH, vw, vh, isCompactMobileViewport(), liveOffsetLeft, liveOffsetTop)
+      const leftAvoid = layout.getLeftSidebarAvoidanceWidth()
+      const bounds = computeWebThrowBounds(
+        liveStageW, liveStageH, vw, vh, isCompactMobileViewport(), liveOffsetLeft, liveOffsetTop,
+        leftAvoid > 0 ? leftAvoid + 16 : 0,
+        slot.root.offsetWidth > 0 ? slot.root.offsetWidth : liveStageW,
+      )
       if (x < bounds.minX) x = bounds.minX
       else if (x > bounds.maxX) x = bounds.maxX
       if (y < bounds.minY) y = bounds.minY
@@ -390,10 +704,15 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
         x + (jitter > 0 ? (Math.random() - 0.5) * jitter : 0),
         y + (jitter > 0 ? (Math.random() - 0.5) * jitter : 0),
       )
+      if (slot.bubbleCtrl.element.dataset.visible === 'true' && (Math.abs(x - lastBubbleSyncX) >= 24 || Math.abs(y - lastBubbleSyncY) >= 24)) {
+        lastBubbleSyncX = x
+        lastBubbleSyncY = y
+        slot.bubbleCtrl.syncPlacement()
+      }
 
       const grounded = y >= bounds.maxY - 1
       const hitFloorThisFrame = floorImpactSpeed > 0 || (anyBounced && grounded)
-      if (!anyBounced && !grounded) {
+      if (!anyBounced && !grounded && slot.squashTimer === undefined) {
         const leanDeg = Math.max(-18, Math.min(18, vx / 115))
         slot.stage.style.transformOrigin = '50% 45%'
         slot.stage.style.transform = Math.abs(leanDeg) > 0.2 ? `rotateZ(${leanDeg.toFixed(2)}deg)` : ''
@@ -417,7 +736,7 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
       }
       previousGrounded = grounded
 
-      if (anyBounced && strongestHit !== null && strongestHit.speed >= 650) {
+      if (anyBounced && strongestHit !== null && strongestHit.speed >= (strongestHit.edge === 'floor' ? 1500 : 1100)) {
         const nowBounce = Date.now()
         if (nowBounce - slot.lastDizzyBounceAt >= 3500) {
           slot.lastDizzyBounceAt = nowBounce
@@ -431,8 +750,10 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
 
       if (result.atRest || frameTime - startedAt > 12_000) {
         stopActiveMotion(slot, true)
-        layout.applyFreePosition(slot, x, y)
+        settleMotionPosition(slot, x, y)
         saveDraggedPosition(slot.petId, slot.bounds.x, slot.bounds.y)
+        if (slot.bubbleCtrl.element.dataset.visible === 'true') slot.bubbleCtrl.syncPlacement()
+        host.onMotionIdle?.(slot)
         if (deferredDizzy && !slot.sleeping) {
           const dizzyClip = findPreferredClip(slot, DIZZY_BOUNCE_CLIP_NAMES)
           if (dizzyClip !== undefined) {
@@ -552,8 +873,16 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
     canRunIdleLoop,
     armIdleLoop,
     startWalkMove,
+    startWalkTo,
     startFlight,
     dispose() {
+      if (onSlotIdle !== undefined) {
+        controllerIdleListeners.delete(onSlotIdle)
+      }
+      for (const timer of walkReturnTimers.values()) {
+        clearTimeout(timer)
+      }
+      walkReturnTimers.clear()
       window.removeEventListener('pointermove', onWindowPointerMove)
       if (gazeRafId !== undefined && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(gazeRafId)

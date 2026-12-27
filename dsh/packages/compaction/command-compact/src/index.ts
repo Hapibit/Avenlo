@@ -5,14 +5,26 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/types'
-import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
+import type { CommandDefinitionId, CommandId } from '@deepseek-ai/dsh-commands/types'
+import {
+  ManualCompactionError,
+  type CompactionResult,
+  type ManualCompactAgentContext,
+} from '@deepseek-ai/dsh-compaction'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 
 export const name = 'command-compact'
 export const inject = ['commands', 'compaction']
 
-const USAGE = 'Usage: /compact (no arguments)'
+/** Structural seam for compaction backends supporting an optional manual focus directive. */
+interface FocusCapableCompactionEngine {
+  compactNow(
+    agent: ManualCompactAgentContext,
+    signal: AbortSignal,
+    sourceCommandId?: CommandId,
+    options?: { readonly focus?: string },
+  ): Promise<CompactionResult | null>
+}
 
 /** Fail loudly if a locally closed union gains an unhandled member. */
 /* v8 ignore start -- closed-union backstop is unreachable without violating the TypeScript contract */
@@ -56,16 +68,17 @@ function expectedFailure(error: ManualCompactionError): CommandResult {
   }
 }
 
-/** Execute one argument-free manual compaction request. */
+/** Execute one manual compaction request with an optional trimmed focus directive. */
 async function executeCompact(
   ctx: Context,
   invocation: CommandInvocation,
 ): Promise<CommandResult> {
-  if (invocation.rawInput.trim().length > 0) {
-    return { kind: 'error', text: USAGE }
-  }
+  const focus = invocation.rawInput.trim()
+  const compaction: FocusCapableCompactionEngine = ctx.compaction
   try {
-    const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
+    const result = focus.length > 0
+      ? await compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId, { focus })
+      : await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
     if (result === null) return { kind: 'success', text: 'No compactable history yet.' }
     return {
       kind: 'success',

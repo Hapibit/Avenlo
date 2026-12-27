@@ -158,6 +158,21 @@ function assertIntRange(value: number | undefined, min: number, max: number, lab
   }
 }
 
+function assertFloatRange(
+  value: number | undefined,
+  min: number,
+  max: number,
+  label: string,
+  field: string,
+  hint?: string,
+): void {
+  if (value === undefined) return
+  if (!Number.isFinite(value) || value < min || value > max) {
+    const suffix = hint === undefined ? '' : `（${hint}）`
+    throw new ToolArgsError([`companion ${label}: ${field} 必须在 [${min}, ${max}] 范围内${suffix}，当前收到 ${String(value)}`])
+  }
+}
+
 function assertUtf8Bytes(value: string | undefined, maxBytes: number, label: string, field: string, allowEmpty = false): void {
   if (value === undefined) return
   if (!allowEmpty && value.trim().length === 0) {
@@ -325,19 +340,19 @@ export function registerCompanionTools(
       name: 'avenlo_companion_profile_set',
       description: '用户要求改称呼（如「以后叫我老板」）、改搭子名、改长期语气/性格/脾气滑杆时首选本工具，勿只写 avenlo_memory_remember；仅本轮临时调语气用 avenlo_companion_posture。按用户的明确要求修改唯一产品人设；成长附录低于基础设定。',
       parameters: {
-        name: { type: 'string', description: '用户为搭子选择的名字。' },
+        name: { type: 'string', description: '用户为搭子选择的名字（非空，<= 128 UTF-8 字节）。' },
         description: { type: 'string', description: '用户选择的基础设定，最多 2048 UTF-8 字节。' },
-        style_length: { type: 'string', enum: ['short', 'normal', 'long'] },
+        style_length: { type: 'string', enum: ['short', 'normal', 'long'], description: '回复篇幅偏好：short 简短 / normal 适中 / long 详尽。' },
         sass: { type: 'integer', description: '兼容调皮档位 0–2（温和 / 自然 / 俏皮活泼）；与 playfulness 同步映射，独立于主动程度。' },
         playfulness: { type: 'integer', description: '调皮程度 0–100（温和到俏皮活泼）；独立于主动程度。' },
         proactivity: { type: 'integer', description: '主动程度 0–100（安静免打扰到积极陪伴）；独立于调皮程度。' },
         cute: { type: 'integer', description: '可爱表达 0–2。' },
         action: { type: 'integer', description: '文字动作表达 0–2，不等同真实桌宠动画。' },
-        swear_level: { type: 'string', enum: ['off', 'light', 'mid', 'custom'] },
+        swear_level: { type: 'string', enum: ['off', 'light', 'mid', 'custom'], description: '口癖/吐槽强度：off 关闭 / light 轻度 / mid 中度 / custom 使用 swear_words。' },
         swear_words: { type: 'array', items: { type: 'string' }, description: '用户选择的词表，最多 12 项，每项非空且最多 64 UTF-8 字节；空列表清除词表。' },
         filler: { type: 'boolean', description: '是否使用语气词；省略保留当前值。' },
         self_mock: { type: 'boolean', description: '是否使用自嘲表达；省略保留当前值。' },
-        custom_style: { type: 'string', description: '用户选择的额外表达风格。' },
+        custom_style: { type: 'string', description: '用户选择的额外表达风格（<= 1200 UTF-8 字节，传空串清除）。' },
         user_addresses: {
           type: 'array',
           items: {
@@ -576,6 +591,10 @@ export function registerCompanionTools(
         const energy = readCompanionNumberAlias(rawRecord, 'energy_delta', 'energyDelta', 'mood')
         const warmth = readCompanionNumberAlias(rawRecord, 'warmth_delta', 'warmthDelta', 'mood')
         const calm = readCompanionNumberAlias(rawRecord, 'calm_delta', 'calmDelta', 'mood')
+        const moodDeltaHint = '常规步长 ±0.05 至 ±0.2，非 0–100 百分制'
+        assertFloatRange(energy, -1, 1, 'mood', 'energy_delta', moodDeltaHint)
+        assertFloatRange(warmth, -1, 1, 'mood', 'warmth_delta', moodDeltaHint)
+        assertFloatRange(calm, -1, 1, 'mood', 'calm_delta', moodDeltaHint)
         await store.setMood(agent.session.id, {
           ...pickDefined({ label: args.label }), reason: args.reason,
           deltas: pickDefined({ energy, warmth, calm }),
@@ -587,10 +606,10 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_vitals',
-      description: '显式改变搭子自己的模拟生理，跨会话和重启保留并按时间结算。只接受搭子自己的吃饭、喝水、睡过或熬夜事件及有界增量；用户说吃饭、喝茶、困了或健康陈述不代表搭子事件。不推断用户身体或健康事实，不写记忆，不改心情，不影响任务权限、回复完整性或响应时机。',
+      description: '显式改变搭子自己的模拟生理，跨会话和重启保留并按时间结算。边界：记录搭子自己吃饭/喝水/睡眠/熬夜的生理节律事件用本工具；查看或互动模拟身体/周期/递质状态（get/comfort/annoy/calm/reroll）改用 avenlo_companion_body。只接受搭子自己的吃饭、喝水、睡过或熬夜事件及有界增量；用户说吃饭、喝茶、困了或健康陈述不代表搭子事件。不推断用户身体或健康事实，不写记忆，不改心情，不影响任务权限、回复完整性或响应时机。',
       parameters: {
-        event: { type: 'string', required: true, enum: ['ate', 'drank', 'slept', 'stayed_up'] },
-        delta: { type: 'object', additionalProperties: false, properties: {
+        event: { type: 'string', required: true, enum: ['ate', 'drank', 'slept', 'stayed_up'], description: '搭子自己的模拟生理事件：ate 吃饭 / drank 喝水 / slept 睡过 / stayed_up 熬夜。' },
+        delta: { type: 'object', additionalProperties: false, description: '可选额外增量，各字段均须在 [-0.25, 0.25] 内。', properties: {
           hunger: { type: 'number', description: '额外饥饿变化，-0.25至0.25；超界在执行前拒绝。' },
           thirst: { type: 'number', description: '额外口渴变化，-0.25至0.25；超界在执行前拒绝。' },
           sleepiness: { type: 'number', description: '额外困倦变化，-0.25至0.25；超界在执行前拒绝。' },
@@ -607,7 +626,10 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_posture', description: '仅改本会话临时表达姿态，例如严肃、简洁；永久改人设/称呼/风格改用 avenlo_companion_profile_set，不改全局人设或心情。',
-      parameters: { label: { type: 'string', required: true }, constraints: { type: 'array', items: { type: 'string' } } }, output,
+      parameters: {
+        label: { type: 'string', required: true, description: '本会话临时表达姿态标签（非空，<= 128 UTF-8 字节，不含控制字符），如“严肃”“简洁”。' },
+        constraints: { type: 'array', items: { type: 'string' }, description: '可选临时表达约束列表（最多 8 条，每条非空且 <= 256 UTF-8 字节，不含控制字符）。' },
+      }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
         assertNotInPlanMode(owner, agent, 'posture')

@@ -3,14 +3,27 @@
 const INVALID_URL_RE = /\bERR_INVALID_URL\b|invalid url/iu
 const TIMEOUT_RE = /\b(?:ETIMEDOUT|TimeoutError)\b|timed?\s*out|timeout|aborted/iu
 const CONNECTION_CODE_RE = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ERR_CONNECTION_\w+|ERR_NAME_NOT_RESOLVED|ERR_NETWORK)\b/iu
-const CONNECTION_TEXT_RE = /fetch failed|failed to fetch|socket hang up|networkerror|disconnect/iu
-const AUTH_RE = /\b(?:401|403|unauthorized|forbidden)\b|invalid api key|api key required|credential|authentication failed/iu
+const CONNECTION_TEXT_RE = new RegExp([
+  String.raw`fetch failed|failed to fetch|socket hang up|networkerror|disconnect`,
+  String.raw`websocket.*(?:closed|not open|error)|readystate`,
+].join('|'), 'iu')
+const MISSING_API_KEY_RE = new RegExp([
+  String.raw`\bAPI_KEY_REQUIRED\b`,
+  String.raw`(?:missing|no|empty|unconfigured)\s+api[\s_-]?key`,
+  String.raw`api[\s_-]?key\s+(?:required|missing|is\s+not\s+configured|not\s+(?:configured|set|provided))`,
+].join('|'), 'iu')
+const AUTH_RE = /\b(?:401|403|unauthorized|forbidden)\b|invalid api key|credential|authentication failed/iu
 const QUOTA_RATE_RE = /\b429\b|rate[\s-]?limit|too many requests|quota|insufficient_quota/iu
 const MEDIA_RE = /\bmicrophone\b|\bgetusermedia\b|\bnotallowederror\b|\bnotfounderror\b/iu
 const SERVER_5XX_RE = /\b(?:500|502|503|504)\b|internal server error|bad gateway|service unavailable|gateway timeout/iu
 const STACK_TRACE_RE = /\n\s*at\s+/u
 const JS_RUNTIME_ERROR_RE = /^(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError)\b/iu
+const RAW_TECHNICAL_ERROR_RE = new RegExp([
+  String.raw`\b(?:ENOENT|EACCES|EPERM|EISDIR|EMFILE|ENOSPC|EPIPE|SQLITE_[A-Z_]+|ERR_[A-Z0-9_]+)\b`,
+  String.raw`unexpected token|json at position|cannot read propert|is not a function|is not defined`,
+].join('|'), 'iu')
 const CJK_RE = /[\u4e00-\u9fff]/u
+const DEFAULT_ZH_FALLBACK = '语音服务暂时不可用，请稍后重试。'
 
 function extractRawErrorText(error: unknown): string {
   if (error instanceof Error) return error.message.trim()
@@ -24,18 +37,25 @@ function extractRawErrorText(error: unknown): string {
 /**
  * Sanitize raw transport, authentication, quota, rate-limit, URL, HTTP 5xx, stack trace,
  * or JS runtime errors into clean localized messages aligned with `LiveChip`.
- * Preserves domain/localized messages that do not expose internal failure details.
+ * Preserves safe localized messages while preventing unmapped raw English technical
+ * exceptions from leaking into Chinese UI surfaces.
  * @param error - Unknown thrown error or raw message string.
  * @param fallback - Localized fallback copy used for unsafe/unmapped raw runtime errors or empty messages.
  * @returns User-safe error string.
  */
 export function formatFriendlyLiveError(error: unknown, fallback: string): string {
+  const safeFallback = fallback.trim().length > 0 ? fallback.trim() : DEFAULT_ZH_FALLBACK
   const raw = extractRawErrorText(error)
-  if (raw.length === 0) return fallback
-  const zh = CJK_RE.test(fallback)
+  if (raw.length === 0) return safeFallback
+  const zh = CJK_RE.test(safeFallback)
 
   if (INVALID_URL_RE.test(raw)) {
     return zh ? '服务地址格式无效，请检查后重试。' : 'The service URL is invalid. Please check it and try again.'
+  }
+  if (MISSING_API_KEY_RE.test(raw)) {
+    return zh
+      ? '尚未配置语音服务 API Key，请在「设置 → 语音通话」中填写。'
+      : 'Voice API key is not configured. Configure it in Settings → Voice call.'
   }
   if (AUTH_RE.test(raw)) {
     return zh
@@ -60,20 +80,21 @@ export function formatFriendlyLiveError(error: unknown, fallback: string): strin
     return zh ? '语音服务暂时不可用，请稍后重试。' : 'Voice service is temporarily unavailable. Please try again.'
   }
 
-  if (STACK_TRACE_RE.test(raw)) return fallback
   if (
-    zh
-    && !CJK_RE.test(raw)
-    && (
-      JS_RUNTIME_ERROR_RE.test(raw)
-      || error instanceof TypeError
-      || error instanceof ReferenceError
-      || error instanceof RangeError
-      || error instanceof SyntaxError
-      || error instanceof URIError
-    )
+    STACK_TRACE_RE.test(raw)
+    || RAW_TECHNICAL_ERROR_RE.test(raw)
+    || JS_RUNTIME_ERROR_RE.test(raw)
+    || error instanceof TypeError
+    || error instanceof ReferenceError
+    || error instanceof RangeError
+    || error instanceof SyntaxError
+    || error instanceof URIError
   ) {
-    return fallback
+    return safeFallback
+  }
+
+  if (zh) {
+    return CJK_RE.test(raw) ? raw : safeFallback
   }
 
   return raw

@@ -732,7 +732,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
         fileInput.dispatchEvent(new Event('change', { bubbles: true }))
       })
       await vi.waitFor(() => {
-        expect(container.querySelector('[role="alert"]')?.textContent).toContain('network down')
+        const alertText = container.querySelector('[role="alert"]')?.textContent ?? ''
+        expect(alertText).toContain(zh.errorNetwork)
+        expect(alertText).not.toContain('network down')
       })
       expect(warnSpy).toHaveBeenCalledTimes(1)
       expect(container.textContent).toContain(zh.uploadNameConflict)
@@ -1754,7 +1756,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       expect(workspaceLibraries).toHaveBeenCalledTimes(1)
       const bindingSection = container.querySelector(`section[aria-label="${zh.libraryAttachedTitle}"]`)
       assert(bindingSection)
-      expect(bindingSection.querySelector('[role="alert"]')?.textContent).toContain('Failed to fetch')
+      const bindingAlertText = bindingSection.querySelector('[role="alert"]')?.textContent ?? ''
+      expect(bindingAlertText).toContain(zh.errorNetwork)
+      expect(bindingAlertText).not.toContain('Failed to fetch')
       const retryBtn = [...bindingSection.querySelectorAll('button')].find(btn => btn.textContent === zh.retryStatus)
       assert(retryBtn)
 
@@ -1999,5 +2003,122 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     } finally {
       embedding.dispose()
     }
+  })
+
+  it('shows error overflow count with settings button when errorFiles > 10 and global libraries settings entry', async () => {
+    const sessionId = SessionId('sess-kb-overflow')
+    const libId = 'lib-global-overflow'
+    const openSettings = vi.fn()
+    const errorFiles = Array.from({ length: 13 }, (_, idx) => ({
+      path: `broken/file-${idx + 1}.pdf`,
+      diagnostic: `parse failure ${idx + 1}`,
+    }))
+    const emptyWorkspaces: WorkspaceState = {
+      items: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      state: 'idle',
+      phase: 'ready',
+      error: null,
+    }
+    const status = vi.fn(async () => ({
+      raglite: true as const,
+      workspaceRoot: '',
+      workspaceHash: 'global',
+      indexedFileCount: 1,
+      ocrRequiredFiles: [],
+      errorFiles,
+      skippedLargeFiles: 0,
+      totalChunks: 2,
+      lastSyncedAt: '2026-12-01T00:00:00.000Z',
+      defaultLibraryId: libId,
+      attachedLibraryIds: [libId],
+      libraries: [{ id: libId, name: '全库资料', indexedFileCount: 1, totalChunks: 2 }],
+    }))
+    const sync = vi.fn(async () => ({
+      workspaceRoot: '',
+      workspaceHash: 'global',
+      added: [],
+      updated: [],
+      removed: [],
+      unchangedCount: 1,
+      ocrRequired: [],
+      errors: errorFiles,
+      skippedLargeFiles: 0,
+      indexedFileCount: 1,
+      totalChunks: 2,
+      syncedAt: '2026-12-01T01:00:00.000Z',
+    }))
+
+    root = createRoot(container)
+    await act(async () => {
+      root?.render(
+        <KnowledgeEntry
+          sessionId={sessionId}
+          useSession={sessionHook(sessionId)}
+          useSessions={sessionCatalogHook(sessionId, '')}
+          useWorkspaces={select => select(emptyWorkspaces)}
+          t={formatZh}
+          status={status}
+          sync={sync}
+          openSettings={openSettings}
+        />,
+      )
+    })
+
+    const capsuleBtn = container.querySelector<HTMLButtonElement>('button')
+    assert(capsuleBtn)
+    await act(async () => { capsuleBtn.click() })
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-avenlo-kb-errors-overflow]')).not.toBeNull()
+    })
+
+    const dialog = document.body.querySelector('[role="dialog"]')!
+    const overflow = dialog.querySelector('[data-avenlo-kb-errors-overflow]')!
+    expect(overflow.textContent).toContain('还有 3 个错误文件未显示')
+    expect(dialog.querySelectorAll('ul li code')).toHaveLength(10)
+
+    const overflowManageBtn = [...overflow.querySelectorAll('button')]
+      .find(btn => btn.textContent === zh.indexErrorsManageInSettings)
+    assert(overflowManageBtn)
+    await act(async () => { overflowManageBtn.click() })
+    expect(openSettings).toHaveBeenCalledTimes(1)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    await act(async () => { capsuleBtn.click() })
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-avenlo-kb-open-settings]')).not.toBeNull()
+    })
+    expect(document.body.querySelector('[data-avenlo-kb-global-manage]')).toBeNull()
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).not.toContain(zh.ocrEmpty)
+    const openSettingsBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-open-settings]')
+    assert(openSettingsBtn)
+    expect(openSettingsBtn.textContent).toBe(zh.quickManageSettings)
+    await act(async () => { openSettingsBtn.click() })
+    expect(openSettings).toHaveBeenCalledTimes(2)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    await act(async () => {
+      root?.render(
+        <KnowledgeEntry
+          sessionId={sessionId}
+          useSession={sessionHook(sessionId)}
+          useSessions={sessionCatalogHook(sessionId, '')}
+          useWorkspaces={select => select(emptyWorkspaces)}
+          t={formatZh}
+          status={status}
+          sync={sync}
+        />,
+      )
+    })
+    await act(async () => { capsuleBtn.click() })
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-avenlo-kb-errors-overflow]')).not.toBeNull()
+    })
+    const readonlyDialog = document.body.querySelector('[role="dialog"]')!
+    expect(readonlyDialog.textContent).toContain('还有 3 个错误文件未显示')
+    expect(readonlyDialog.querySelector('[data-avenlo-kb-errors-overflow] button')).toBeNull()
+    expect(readonlyDialog.querySelector('[data-avenlo-kb-open-settings]')).toBeNull()
+    expect(readonlyDialog.querySelector('[data-avenlo-kb-global-manage]')).toBeNull()
   })
 })

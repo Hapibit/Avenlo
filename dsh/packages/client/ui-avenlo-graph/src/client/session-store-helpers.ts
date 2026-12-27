@@ -357,7 +357,8 @@ export function readStoredGraph(storageKey: string): GraphFile | undefined {
     const raw = localStorage.getItem(storageKey)
     if (raw === null) return undefined
     return parseGraph(raw) ?? undefined
-  } catch {
+  } catch (error: unknown) {
+    reportStorageFallback('readStoredGraph', error)
     return undefined
   }
 }
@@ -418,7 +419,8 @@ export function readStoredMeta(metaKey: string): PersistedMetaRecord | undefined
         history: history.length > 0 ? history : undefined,
       }),
     }
-  } catch {
+  } catch (error: unknown) {
+    reportStorageFallback('readStoredMeta', error)
     return undefined
   }
 }

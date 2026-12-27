@@ -75,10 +75,11 @@ export const Config: z<Config> = z.object({
 /** Cordis plugin name. */
 export const name = 'avenlo-explain'
 
-/** Static creation-time `agentPreset` gate: only non-subagent `chat` preset root Agents receive explain tools. */
+/** Static creation-time `agentPreset` gate: only non-subagent `chat` or `super-agent` preset root Agents receive explain tools. */
 function isExplainChatRootAgent(agent: Agent): boolean {
   if (agent.session.header.origin === 'subagent') return false
-  return (agent.session.header.agentPreset ?? 'standard') === 'chat'
+  const agentPreset = agent.session.header.agentPreset ?? 'standard'
+  return agentPreset === 'chat' || agentPreset === 'super-agent'
 }
 
 function mountOnChatRootAgents(
@@ -129,6 +130,11 @@ function isOptionalServiceReader(value: unknown): value is OptionalServiceReader
   return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
 }
 
+function hasSandboxService(scope: Context): boolean {
+  const raw: unknown = isOptionalServiceReader(scope) ? scope.get('sandbox') : undefined
+  return typeof raw === 'object' && raw !== null
+}
+
 function describeReadonlySandboxSkipReason(scope: Context): string {
   const raw: unknown = isOptionalServiceReader(scope) ? scope.get('sandbox') : undefined
   if (isSandboxStatusHandle(raw)) {
@@ -175,7 +181,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
 
   let loggedReadonlyPtcSkip = false
-  const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context], async (scope) => {
+  const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context, 'sandbox' as keyof Context], async (scope) => {
     if (peekPtcRuntime(scope)?.supportsStrictReadOnlyProcess !== true) return
     if (!await supportsFullReadonlySandbox(scope, lifetime.signal)) {
       if (!loggedReadonlyPtcSkip && !lifetime.signal.aborted) {
@@ -191,7 +197,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (lifetime.signal.aborted) return
     mountOnChatRootAgents(scope, agent => registerReadonlyPtcTool(agent, scope, lifetime.signal))
   })
-  if (peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true) {
+  if (peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true && hasSandboxService(ctx)) {
     await mountReadonlyPtc
   }
 }

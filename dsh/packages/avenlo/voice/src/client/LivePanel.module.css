@@ -10,7 +10,7 @@
   max-width: 100%;
 }
 
-/* Keep the call button beside dictation. Optional call controls grow toward the left. */
+/* Align the idle voice call trigger with the 32px primary send seat; active controls grow left. */
 .trigger {
   position: relative;
   order: 1;
@@ -19,8 +19,8 @@
   align-items: center;
   justify-content: center;
   gap: 0;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: none;
   border-radius: 999px;
@@ -40,15 +40,25 @@
 .trigger:active:not(:disabled) { transform: scale(0.96); }
 .trigger:disabled { cursor: default; opacity: 0.55; }
 
-.icon, .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
-.icon { color: var(--dsw-alias-state-business-primary); }
-.trigger[data-error] .icon { color: var(--dsw-alias-label-secondary); }
+.icon {
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex: none;
+  color: var(--dsw-alias-button-primary-fill);
+  transition: color var(--ds-transition-duration, 140ms) var(--ds-ease-in-out, ease-out);
+}
+.inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
+.trigger[data-error] .icon {
+  color: var(--dsw-alias-button-primary-dimmed);
+  --live-idle-glyph-stroke: var(--dsw-alias-label-primary);
+}
 
 .trigger[data-error]::after {
   content: '';
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: 0;
+  right: 0;
   width: 6px;
   height: 6px;
   border-radius: 999px;
@@ -234,19 +244,26 @@
 
 .trigger:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
 
-@media (max-width: 688px), (pointer: coarse) {
+@media (max-width: 640px), (pointer: coarse) {
   .trigger {
-    width: 40px;
-    height: 40px;
-    min-width: 40px;
-    min-height: 40px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .icon {
+    width: 44px;
+    height: 44px;
   }
 
   .trigger[data-error]::after {
-    top: 7px;
-    right: 7px;
+    top: 2px;
+    right: 2px;
   }
+}
 
+@media (max-width: 688px), (pointer: coarse) {
   .callAction,
   .errorPopoverActions .callAction {
     min-width: 40px;
@@ -260,13 +277,21 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .trigger:hover:not(:disabled) {
+  .trigger[data-live]:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
+  }
+  .trigger:hover:not(:disabled):not([data-live]):not([data-error]) .icon {
+    color: var(--dsw-alias-button-primary-hover);
+  }
+  .trigger[data-error]:hover:not(:disabled):not([data-live]) .icon {
+    color: var(--dsw-alias-interactive-bg-hover-solid);
   }
   .callAction:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .trigger { transition: none; }
+  .trigger,
+  .icon { transition: none; }
+  .trigger:active:not(:disabled) { transform: none; }
 }

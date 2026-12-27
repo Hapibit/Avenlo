@@ -748,9 +748,9 @@ describe('memory-export structured JSON backup, parser & deduplication', () => {
     const filename = buildMemoryJsonBackupFilename('2026-12-07T12:34:56.000Z')
     expect(filename).toBe('avenlo-memories-2026-12-07.json')
     expect(filename).not.toMatch(/[<>:"/\\|?*]/u)
-    expect(MEMORY_BACKUP_SCHEMA_VERSION).toBe(1)
-    expect(MAX_MEMORY_BACKUP_BYTES).toBe(256 * 1024)
-    expect(MAX_MEMORY_BACKUP_ITEMS).toBe(200)
+    expect(MEMORY_BACKUP_SCHEMA_VERSION).toBe(2)
+    expect(MAX_MEMORY_BACKUP_BYTES).toBe(4 * 1024 * 1024)
+    expect(MAX_MEMORY_BACKUP_ITEMS).toBe(2_000)
   })
 
   it('sanitizes control chars, skips invalid or overlong items, and rejects malformed envelopes', () => {

@@ -3,7 +3,7 @@ import type { StatementSync } from 'node:sqlite'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { HomeLifeStore, LifeOverviewSliceOptions, LifeSchedulerSnapshot } from './life-store.ts'
 import type { AmbientBodyInput, AmbientLifeInput } from './ambient.ts'
-import { computeDiscretePetExpressiveState, VIBE_PRESET_SPECS, type PersistedVibeState } from './body-action-transition.ts'
+import { VIBE_PRESET_SPECS, type PersistedVibeState } from './body-action-transition.ts'
 import type { BodyAction, BodyCueSummary, BodyOverview, BodyUpdate, CanonicalVitals } from './body-state.ts'
 import type { HomeBodyStore } from './body-store.ts'
 import type { CompanionCoreDb } from './core-db-client.ts'
@@ -21,9 +21,13 @@ import { createCachedCrossSurfaceMetricsReader } from './relationship-metrics.ts
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
   appendGrowthTrait, applyBase, assertPostureValid, assertSnapshotBudget, boolean, buildCompanionSnapshot,
-  commitMoodRecord, commitVitalsRecord, currentDay, mutatePersonaDb, openCompanionEnvironment, readBaselineFromDb,
-  saveBaselineRecord, validatePersonaRecord, type SettledSnapshot,
+  mutatePersonaDb, openCompanionEnvironment, readBaselineFromDb, saveBaselineRecord, validatePersonaRecord,
+  type SettledSnapshot,
 } from './store-persistence.ts'
+import {
+  clearStoreStalePromiseMoodReason, commitStoreMood, commitStoreVitals, computeStoreDiscretePetState,
+  type StoreMoodVitalsHost,
+} from './store-promise-mood.ts'
 import {
   assertValidTeachingStyle, buildAmbientNow, buildBodyOverview, buildLifeHeroSnapshot, buildRelationshipSummary,
   buildSetSilentMutation, buildUpdatePersonaMutation, executeApplyLife, executeReconcileMemoryChange,
@@ -386,44 +390,26 @@ export class CompanionStore {
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
    */
   setMood(session: SessionId, change: MoodChange, signal?: AbortSignal): Promise<void> {
-    return this.serialize(() => this.commitMood(session, change, signal), signal)
+    return this.serialize(() => commitStoreMood(this.moodVitalsHost(), session, change, signal), signal)
   }
 
-  private async commitMood(
-    session: SessionId | undefined, change: MoodChange, signal?: AbortSignal, checkLive?: () => void, suppressRevision = false,
-  ): Promise<void> {
-    const { mood, eventNo } = await commitMoodRecord({
-      db: this.db, session, change, isSessionAttached: target => this.postures.has(target),
-      moodEnabled: () => this.moodEnabled(), nextEventNumber: persisted => this.nextEventNumber(persisted),
-      assertBudget: (next) => { this.assertSnapshot(this.record, next) }, signal, checkLive,
-    })
-    this.mood = mood; this.eventNo = eventNo
-    if (!suppressRevision) this.moodRevision += 1
-  }
-
-  private nextEventNumber(persisted = 0): number {
-    const next = Math.max(this.eventNo, persisted) + 1
-    if (!Number.isSafeInteger(next)) throw new Error('companion: invalid event number')
-    return next
+  private moodVitalsHost(): StoreMoodVitalsHost {
+    return {
+      db: this.db, life: this.life, body: this.body,
+      isSessionAttached: target => this.postures.has(target), moodEnabled: () => this.moodEnabled(),
+      getEventNo: () => this.eventNo, assertMoodBudget: (next) => { this.assertSnapshot(this.record, next) },
+      assertVitalsBudget: (stored, now) => { this.assertSnapshot(this.record, decayMood(this.mood, now), stored) },
+      applyMoodResult: (mood, eventNo, suppress) => {
+        this.mood = mood; this.eventNo = eventNo; if (!suppress) this.moodRevision += 1
+      },
+      applyVitalsResult: (vitals, eventNo, suppress) => {
+        this.vitals = vitals; this.eventNo = eventNo; if (!suppress) this.moodRevision += 1
+      },
+    }
   }
 
   setVitals(session: SessionId, change: VitalsChange, signal?: AbortSignal): Promise<void> {
-    return this.serialize(() => this.commitVitals(session, change, signal), signal)
-  }
-
-  private async commitVitals(
-    session: SessionId | undefined, change: VitalsChange, signal?: AbortSignal, checkLive?: () => void, suppressRevision = false,
-  ): Promise<void> {
-    const { vitals, eventNo, meal } = await commitVitalsRecord({
-      db: this.db, session, change, isSessionAttached: target => this.postures.has(target),
-      scheduleAt: () => this.life.currentSchedule(), nextEventNumber: persisted => this.nextEventNumber(persisted),
-      assertBudget: (stored, now) => { this.assertSnapshot(this.record, decayMood(this.mood, now), stored) }, signal, checkLive,
-    })
-    this.vitals = vitals; this.eventNo = eventNo
-    if (!suppressRevision) this.moodRevision += 1
-    if (meal !== undefined && this.body.enabled()) {
-      await this.body.meal(meal.beforeHunger, meal.current, meal.now, this.life.currentSchedule())
-    }
+    return this.serialize(() => commitStoreVitals(this.moodVitalsHost(), session, change, signal), signal)
   }
 
   private recordRecentMoment(kind: CompanionExtendedPetAction, at: number, summary: string, bumpRevision = true): void {
@@ -432,11 +418,10 @@ export class CompanionStore {
   }
 
   private discretePetState(now: number): { readonly moodKey: string; readonly relStageId: string } {
-    const day = currentDay(now), schedule = this.life.currentSchedule(), settledVitals = settleVitals(this.vitals, now, schedule)
-    const bodyCue = this.body.enabled() ? this.body.cueSummary(day, settledVitals.current, schedule, now) : undefined
-    return computeDiscretePetExpressiveState({
-      moodEnabled: this.moodEnabled(), settledMood: { label: this.settledMoodValues(now).label, current: { ...this.mood.current } },
-      settledVitals, bodyCue, recentPetMoment: this.getRecentPetMoment(now), relStageId: this.relationshipSummary(now).stageId,
+    return computeStoreDiscretePetState({
+      now, life: this.life, body: this.body, vitals: this.vitals, mood: this.mood, moodEnabled: this.moodEnabled(),
+      settledMoodLabel: this.settledMoodValues(now).label, recentPetMoment: this.getRecentPetMoment(now),
+      relStageId: this.relationshipSummary(now).stageId,
     })
   }
 
@@ -526,8 +511,8 @@ export class CompanionStore {
       restoreSnapshot: (snap) => {
         this.mood = snap.mood; this.vitals = snap.vitals; this.eventNo = snap.eventNo; this.moodRevision = snap.moodRevision
       },
-      commitMood: (src, change, sig, checkLive, suppressRev) => this.commitMood(src, change, sig, checkLive, suppressRev),
-      commitVitals: (src, change, sig, checkLive, suppressRev) => this.commitVitals(src, change, sig, checkLive, suppressRev),
+      commitMood: (src, ch, sig, liveFn, sup) => commitStoreMood(this.moodVitalsHost(), src, ch, sig, liveFn, sup),
+      commitVitals: (src, ch, sig, liveFn, sup) => commitStoreVitals(this.moodVitalsHost(), src, ch, sig, liveFn, sup),
       recordRecentMoment: (kind, at, summary, bump) => { this.recordRecentMoment(kind, at, summary, bump) },
       bumpRevisions: (moodChanged, lifeChanged) => { if (moodChanged) this.moodRevision += 1; if (lifeChanged) this.lifeRevision += 1 },
     }, session, action, live, signal), signal)
@@ -915,7 +900,8 @@ export class CompanionStore {
   applyLife(command: LifeCommand, source: Parameters<HomeLifeStore['apply']>[1], signal: AbortSignal): Promise<void> {
     return this.serialize(() => executeApplyLife({
       life: this.life, command, source, signal, moodEnabled: () => this.moodEnabled(),
-      commitMood: (change, sig) => this.commitMood(undefined, change, sig),
+      commitMood: (change, sig) => commitStoreMood(this.moodVitalsHost(), undefined, change, sig),
+      clearStalePromiseMoodReason: sig => clearStoreStalePromiseMoodReason(this.moodVitalsHost(), sig),
       markLifeChanged: () => { this.lifeRevision += 1; this.crossSurfaceMetrics.invalidate(); this.lastDbStamp = this.db.getChangeStamp() },
       ...pickDefined({ promiseFulfilledListener: this.promiseFulfilledListener }),
     }), signal)
@@ -954,7 +940,7 @@ export class CompanionStore {
       getRecord: () => this.record, getMoodLabel: () => this.mood.label, moodEnabled: () => this.moodEnabled(),
       isSessionAttached: target => this.postures.has(target), snapshot: now => this.snapshot(undefined, now),
       assertSnapshot: (record, mood) => { this.assertSnapshot(record, mood) },
-      commitMood: (src, change, sig) => this.commitMood(src, change, sig),
+      commitMood: (src, change, sig) => commitStoreMood(this.moodVitalsHost(), src, change, sig),
       recordRecentMoment: (kind, at, summary) => { this.recordRecentMoment(kind, at, summary) },
       markLifeChanged: () => { this.lifeRevision += 1; this.lastDbStamp = this.db.getChangeStamp() },
     }, action, day, signal, session), signal)

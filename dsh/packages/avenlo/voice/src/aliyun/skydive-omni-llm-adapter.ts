@@ -53,7 +53,7 @@ const QUOTA_EXCEEDED_RE = new RegExp(
   + '|quota[\\s_-]+(?:exceeded|exhausted)|out[\\s_-]+of[\\s_-]+credits?)',
   'iu',
 )
-const USER_AGENT_HEADER = 'deepseek-harness/0.2.1 (+https://github.com/deepseek-ai/deepseek-harness)'
+const USER_AGENT_HEADER = 'deepseek-harness/0.4.0 (+https://github.com/deepseek-ai/deepseek-harness)'
 
 /** Minimal attachment store slice required to read image bytes for multimodal requests. */
 export interface SkydiveAttachmentReader {

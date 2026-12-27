@@ -39,6 +39,65 @@ it('buckets mood scalars into coarse low/mid/high tiers and ambientNow start/end
 
   const shortWindow = renderWith({ energy: 0.5, warmth: 0.5, calm: 0.5 }, '14:05', '14:20')
   expect(shortWindow).toContain('Now (simulated): 听歌看书 @ 虚拟小屋 (14:00-14:30); due: 晚饭后检查构建')
+
+  // Align moodTier thresholds strictly with kv-cache-shield.ts (0.33 / 0.67).
+  expect(renderWith({ energy: 0.32, warmth: 0.33, calm: 0.67 }, '14:05', '14:20')).toContain('energy=low, warmth=mid, calm=mid')
+  expect(renderWith({ energy: 0.34, warmth: 0.66, calm: 0.68 }, '14:05', '14:20')).toContain('energy=mid, warmth=mid, calm=high')
+})
+
+it('sorts growth traits and duePromises deterministically before slicing for KV-cache stability', () => {
+  const renderOrder = (
+    growth: ReadonlyArray<{ text: string; enabled?: boolean; pinned?: boolean }>,
+    duePromises: ReadonlyArray<{ id?: string; text: string; targetDate?: string; dueAt?: number }>,
+  ): string => {
+    const ctx = new Context()
+    ctx.provide('avenloCompanion', {
+      snapshot: () => ({
+        persona: { name: '大肥鱼' },
+        growthEnabled: true,
+        growth,
+      }),
+      ambientNow: () => ({
+        activity: '整理笔记',
+        location: '书房',
+        start: '10:05',
+        end: '10:25',
+        duePromises,
+      }),
+    })
+    return renderCompanionContext(ctx, 's-order')
+  }
+
+  const outA = renderOrder(
+    [
+      { text: 'zeta', pinned: false },
+      { text: 'beta', pinned: true },
+      { text: 'alpha', pinned: false },
+      { text: 'aardvark', pinned: true },
+    ],
+    [
+      { id: 'p-3', text: '晚间复盘', targetDate: '2026-11-23', dueAt: 300 },
+      { id: 'p-2', text: '下午喝水', targetDate: '2026-11-22', dueAt: 200 },
+      { id: 'p-1', text: '上午提交周报', targetDate: '2026-11-22', dueAt: 100 },
+    ],
+  )
+  const outB = renderOrder(
+    [
+      { text: 'alpha', pinned: false },
+      { text: 'aardvark', pinned: true },
+      { text: 'zeta', pinned: false },
+      { text: 'beta', pinned: true },
+    ],
+    [
+      { id: 'p-1', text: '上午提交周报', targetDate: '2026-11-22', dueAt: 100 },
+      { id: 'p-3', text: '晚间复盘', targetDate: '2026-11-23', dueAt: 300 },
+      { id: 'p-2', text: '下午喝水', targetDate: '2026-11-22', dueAt: 200 },
+    ],
+  )
+  expect(outA).toBe(outB)
+  expect(outA).toContain('Growth: aardvark; beta; alpha; zeta')
+  expect(outA).toContain('due: 上午提交周报 / 下午喝水')
+  expect(outA).not.toContain('晚间复盘')
 })
 
 it('redacts or blocks sensitive credentials before outbound TTS synthesis', async () => {

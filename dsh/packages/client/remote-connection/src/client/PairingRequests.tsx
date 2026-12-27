@@ -67,6 +67,7 @@ export function PairingRequests({ useResource, useApproval, decide, t }: Pick<Re
   const retryRequests = useCallback(() => { setRetry(value => value + 1) }, [])
   const pendingRequests = requests.status === 'live' ? requests.value?.requests : undefined
   const hasRequests = pendingRequests !== undefined && pendingRequests.length > 0
+  if (requests.status === 'live' && !hasRequests) return null
   return <section className={`${card.card} ${css.section}`} aria-labelledby={title}>
     <header className={card.cardHeader}>
       <h3 className={card.methodTitle} id={title}>{t('pairing.title')}</h3>

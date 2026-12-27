@@ -41,8 +41,9 @@ export function SettingsDocumentAction({ controller, useSnapshot, t }: SettingsD
     <div className={css.action}>
       {state.error === null ? null : <span className={css.error} role="alert">{t('openDocument.error')}</span>}
       <Button
-        variant="outline"
+        variant="ghost"
         size="sm"
+        className={css.trigger}
         disabled={state.opening}
         onClick={openDocument}
       >

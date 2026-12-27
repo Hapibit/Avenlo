@@ -213,7 +213,7 @@ export async function captureSkydiveInitialFrame(
       assertSignalNotAborted(captureSignal)
       if (!imageCapable) return undefined
       if (!deps.consent.hasSessionGrant(sessionId, 'observe', 'screen')
-      && !deps.consent.grantTarget(sessionId, 'observe', 'screen')) {
+        && !deps.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
         return undefined
       }
       assertSignalNotAborted(captureSignal)
@@ -400,10 +400,11 @@ export async function captureSkydiveInitialFrame(
           screenshotAttachmentId: screenshotRef.attachmentId,
         }),
       }, expectedGeneration)
-      // Grant control:screen only after capture, state persistence, and final policy checks succeed.
+      // Fail closed: never implicitly grant control:screen during initial-frame capture.
       if (!canFinalizeInitialFrame()) return undefined
-      if (!deps.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-        deps.consent.grantTarget(sessionId, 'control', 'screen')
+      if (!deps.consent.hasSessionGrant(sessionId, 'control', 'screen')
+        && !deps.consent.hasSessionGrant(sessionId, 'observe', 'screen')) {
+        return undefined
       }
       const clearUnchanged = previous !== undefined && (elementsSnapshot === undefined || elementsSnapshot.elements.length === 0)
       const elementsText = commitSkydiveElements(

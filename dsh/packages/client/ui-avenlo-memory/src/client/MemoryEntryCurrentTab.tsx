@@ -22,6 +22,8 @@ export interface MemoryEntryManualSlice {
   readonly manualTextRef: React.RefObject<HTMLTextAreaElement | null>
   readonly newText: string
   readonly setNewText: React.Dispatch<React.SetStateAction<string>>
+  readonly newExpiry: string
+  readonly setNewExpiry: React.Dispatch<React.SetStateAction<string>>
   readonly newCategory: MemoryCategory
   readonly setNewCategory: React.Dispatch<React.SetStateAction<MemoryCategory>>
   readonly newScope: MemoryScope['kind'] | 'auto'
@@ -134,11 +136,22 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
           aria-label={`${t('manual')} · ${t('memoryText')}`} value={manual.newText}
           onChange={(event) => { manual.setNewText(event.currentTarget.value) }} disabled={!ready} />
       </label>
+      <label className={css.homeField}>
+        <span>{t('expiry')}</span>
+        <input
+          className={css.textInput}
+          aria-label={`${t('manual')} · ${t('expiry')}`}
+          placeholder={t('expiryPlaceholder')}
+          value={manual.newExpiry}
+          onChange={(event) => { manual.setNewExpiry(event.currentTarget.value) }}
+          disabled={!ready}
+        />
+      </label>
       <div className={`${css.composerActions} ${management.formActions}`}>
         {!owner && (
           <label className={css.scopeSelectLabel}>
             {t('scope')}{' '}
-            <select className={css.selectInput} aria-label={t('manual') + t('scope')} value={manual.newScope} disabled={!ready}
+            <select className={css.selectInput} aria-label={t('manualScopeLabel')} value={manual.newScope} disabled={!ready}
               onChange={(event) => { manual.setNewScope(event.currentTarget.value as MemoryScope['kind'] | 'auto') }}>
               <option value="auto">{t('automaticScope')}</option>
               <option value="global">{t('global')}</option>
@@ -191,12 +204,20 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
           onPage={pagination.setPendingPage}
         />
       )}
-      <section className={`${css.memorySection} ${page ? css.sheetSection : ''}`} aria-label={t('approved')}>
-        <div className={management.sectionHeading}>
+      <section
+        className={`${css.memorySection} ${page ? css.sheetSection : ''}`}
+        data-empty={emptyLibrary ? 'true' : undefined}
+        data-composing={emptyLibrary && manual.manualOpen ? 'true' : undefined}
+        aria-label={t('approved')}
+      >
+        <div className={`${management.sectionHeading} ${css.emptySectionHeading}`}>
           <div className={css.ledgerTitle}>
             <h3 className={management.sectionTitle}>{t(emptyLibrary ? 'memoryFirstTitle' : 'memorySavedHeading')}</h3>
             {!emptyLibrary && <span className={css.count}>{t(memoryFiltered ? 'filteredResultCount' : 'resultCount', { count: data.approvedTotal })}</span>}
           </div>
+          {page && emptyLibrary && !manual.manualOpen && (
+            <p className={`${css.muted} ${css.emptyLead}`}>{t('emptyApproved')}</p>
+          )}
           <div className={css.firstActions}>
             {emptyLibrary && !manual.manualOpen && importBackup}
             <Button
@@ -211,17 +232,14 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
             </Button>
           </div>
         </div>
-        {manual.manualOpen && <div className={management.inlineManualWrap}>{manualForm}</div>}
-        {data.approved.length === 0 ? (emptyLibrary && manual.manualOpen ? null : memoryFiltered
+        {manual.manualOpen && <div className={`${management.inlineManualWrap} ${css.emptyComposerWrap}`}>{manualForm}</div>}
+        {data.approved.length === 0 ? (emptyLibrary && (page || manual.manualOpen) ? null : memoryFiltered
           ? <FilteredEmpty t={t} onClear={onClearFilters} />
           : <p className={css.muted}>{t('emptyApproved')}</p>) : (
           <ul className={`${css.list} ${management.records}`}>
             {data.approved.map(record => (
               <MemoryRecordRow key={record.id} record={record} ready={ready} draft={actions.drafts.get(record.id)}
                 preference={preferenceByFactId.get(record.factId)}
-                importanceDraft={actions.importanceDrafts.get(record.factId)?.value}
-                onClearImportance={actions.onClearRecordImportance}
-                onChangeImportance={actions.onChangeRecordImportance}
                 {...capabilities.setPreference === undefined ? {} : { setPreference: capabilities.setPreference }}
                 onEdit={actions.edit}
                 onChangeDraft={actions.changeDraft}
@@ -256,7 +274,7 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
         ))}
       {page && capabilities.listProspectiveTriggers !== undefined && capabilities.addProspectiveTrigger !== undefined
         && capabilities.resolveProspectiveTrigger !== undefined && capabilities.removeProspectiveTrigger !== undefined && (
-        <LazyMemoryProspectivePanel t={t} revision={revision}
+        <LazyMemoryProspectivePanel t={t} revision={revision} hideWhenEmpty={emptyLibrary}
           {...(actionWorkspaceId === undefined ? {} : { workspaceId: actionWorkspaceId })}
           listTriggers={capabilities.listProspectiveTriggers} addTrigger={capabilities.addProspectiveTrigger}
           resolveTrigger={capabilities.resolveProspectiveTrigger}

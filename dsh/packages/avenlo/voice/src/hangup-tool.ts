@@ -5,6 +5,21 @@
  * @module @deepseek-ai/dsh-avenlo-voice/src/hangup-tool
  */
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
+
+/**
+ * Invalid model-generated arguments for `avenlo_voice_hangup`, matching `@deepseek-ai/dsh-tools`'s
+ * `ToolArgsError` contract (`name: 'ToolArgsError'`, `code: 'INVALID_ARGS'`, `extends HarnessError`).
+ */
+export class ToolArgsError extends HarnessError {
+  readonly violations: string[]
+
+  constructor(violations: string[]) {
+    super(`invalid arguments: ${violations.join('; ')}`, 'INVALID_ARGS')
+    this.name = 'ToolArgsError'
+    this.violations = violations
+  }
+}
 
 /** Main-LLM tool name allowing the bound logical model to hang up an active voice call. */
 export const VOICE_HANGUP_TOOL_NAME = 'avenlo_voice_hangup'
@@ -225,22 +240,30 @@ export function registerVoiceHangupTool(options: {
           throw new Error('avenlo_voice_hangup: 仅允许当前语音通话的根会话挂断通话。')
         }
         if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-          throw new Error('avenlo_voice_hangup: 参数必须为普通对象。')
+          throw new ToolArgsError([
+            'avenlo_voice_hangup: 参数必须为普通 JSON 对象（可选字段：reason?: string, immediate?: boolean），例如 {} 或 {"reason":"user_requested","immediate":false}。',
+          ])
         }
         const entries = rawArgs === undefined ? [] : Object.entries(rawArgs)
         const unknownKeys = entries
           .filter(([key, value]) => value !== undefined && !ALLOWED_HANGUP_PARAM_KEYS.has(key))
           .map(([key]) => key)
         if (unknownKeys.length > 0) {
-          throw new Error(`avenlo_voice_hangup: 不支持的参数字段 ${unknownKeys.join(', ')}（可用：reason, immediate）。`)
+          throw new ToolArgsError([
+            `avenlo_voice_hangup: 不支持的参数字段 ${unknownKeys.join(', ')}（仅允许可选字段：reason?: string, immediate?: boolean）。`,
+          ])
         }
         const rawReason = entries.find(([key]) => key === 'reason')?.[1]
         if (rawReason !== undefined && typeof rawReason !== 'string') {
-          throw new Error('avenlo_voice_hangup: reason 必须为字符串。')
+          throw new ToolArgsError([
+            'avenlo_voice_hangup: reason 必须为字符串（例如 "user_requested" 或 "farewell"，可省略）。',
+          ])
         }
         const rawImmediate = entries.find(([key]) => key === 'immediate')?.[1]
         if (rawImmediate !== undefined && typeof rawImmediate !== 'boolean') {
-          throw new Error('avenlo_voice_hangup: immediate 必须为布尔值。')
+          throw new ToolArgsError([
+            'avenlo_voice_hangup: immediate 必须为布尔值（true 表示立即静音挂断，false 或省略表示等待道别语音播完后挂断）。',
+          ])
         }
         if (!options.isCallActive()) {
           resolve({

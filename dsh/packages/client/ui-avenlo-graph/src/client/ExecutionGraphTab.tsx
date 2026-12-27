@@ -38,6 +38,13 @@ import {
   type ExecutionToolNode,
   type PositionedExecutionNode,
 } from './execution-graph-model.ts'
+import {
+  areViewportRectsEqual,
+  cullExecutionGraphView,
+  EXECUTION_VIEWPORT_CULL_THRESHOLD,
+  measureExecutionViewportRect,
+  type ExecutionViewportRect,
+} from './execution-graph-viewport.ts'
 import css from './ExecutionGraphTab.module.css'
 
 /** Minimal observable source matching DSH's `ObservableSnapshot<T>`. */
@@ -49,6 +56,7 @@ export interface ExecutionObservable<T> {
 /** Optional bindings injected by the plugin registration or isolated tests. */
 export interface ExecutionGraphTabInjected {
   readonly resolveBinding?: ((sessionId: SessionId) => SessionBinding | undefined) | undefined
+  readonly subscribeBinding?: ((sessionId: SessionId, listener: () => void) => () => void) | undefined
   readonly eventSource?: ExecutionObservable<SessionEventWindow> | undefined
   readonly tokenUsageSource?: ExecutionObservable<unknown> | undefined
   readonly initialEntries?: readonly SessionEventLikeEntry[] | undefined
@@ -79,6 +87,8 @@ const ABSENT_PROJECTION_SOURCE: ExecutionObservable<unknown> = {
   subscribe: () => () => {},
 }
 
+const NOOP_UNSUBSCRIBE = (): void => {}
+
 function localize(
   t: ExecutionGraphTabProps['t'],
   key: ExecutionGraphKey,
@@ -98,11 +108,6 @@ function formatDurationText(ms: number | null, tr: TranslateFn): string {
   }
   const whole = Math.round(totalSec)
   return tr('durationMinutes', { minutes: Math.floor(whole / 60), seconds: whole % 60 })
-}
-
-function kvCacheTone(hitRate: number | null): 'idle' | 'good' | 'warn' {
-  if (hitRate === null) return 'idle'
-  return hitRate >= 0.6 ? 'good' : 'warn'
 }
 
 function StatusGlyph({ status }: { readonly status: 'running' | 'done' | 'error' | 'interrupted' }): React.JSX.Element {
@@ -343,13 +348,24 @@ export function ExecutionGraphTab({
   sessionId,
   useSessions,
   resolveBinding,
+  subscribeBinding,
   eventSource,
   tokenUsageSource,
   initialEntries,
   initialTokenUsage,
 }: ExecutionGraphTabProps): React.JSX.Element {
   const tr = useCallback<TranslateFn>((key, params) => localize(t, key, params), [t])
-  const binding = resolveBinding?.(sessionId)
+  // Track retention changes in `sessions.list` as a fallback trigger when `subscribeBinding` is omitted.
+  useSessions(state => state.byId[sessionId]?.retainedBy)
+  const subscribeBindingReady = useCallback(
+    (listener: () => void) => subscribeBinding?.(sessionId, listener) ?? NOOP_UNSUBSCRIBE,
+    [sessionId, subscribeBinding],
+  )
+  const readBinding = useCallback(
+    () => resolveBinding?.(sessionId),
+    [resolveBinding, sessionId],
+  )
+  const binding = useSyncExternalStore(subscribeBindingReady, readBinding, readBinding)
   const effectiveEventSource = eventSource ?? binding?.eventSource ?? ABSENT_EVENT_SOURCE
   const effectiveTokenSource = tokenUsageSource
     ?? binding?.session.projections.faceOf('tokenUsage')
@@ -384,12 +400,14 @@ export function ExecutionGraphTab({
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [viewportRect, setViewportRect] = useState<ExecutionViewportRect | null>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
   const centeredKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     setSelectedNodeId(null)
     setCollapsedIds(new Set())
+    setViewportRect(null)
     centeredKeyRef.current = null
   }, [sessionId])
 
@@ -409,6 +427,14 @@ export function ExecutionGraphTab({
     [collapsedIds, graph, layout],
   )
 
+  const hasCanvas = graph.nodes.length > 0
+  const shouldCullViewport = view.visibleNodes.length > EXECUTION_VIEWPORT_CULL_THRESHOLD
+
+  const syncViewportRect = useCallback(() => {
+    const next = measureExecutionViewportRect(viewportRef.current)
+    setViewportRect(prev => (areViewportRectsEqual(prev, next) ? prev : next))
+  }, [])
+
   useEffect(() => {
     if (view.width <= 0) return
     const key = `${sessionId}:${view.width}`
@@ -418,6 +444,7 @@ export function ExecutionGraphTab({
       if (el === null || el.clientWidth <= 0) return false
       el.scrollLeft = Math.max(0, Math.round((view.width - el.clientWidth) / 2))
       centeredKeyRef.current = key
+      syncViewportRect()
       return true
     }
     if (centerMainChain()) return
@@ -426,7 +453,39 @@ export function ExecutionGraphTab({
       centerMainChain()
     })
     return () => { window.cancelAnimationFrame(rafId) }
-  }, [sessionId, view.width])
+  }, [sessionId, syncViewportRect, view.width])
+
+  useEffect(() => {
+    if (!hasCanvas || !shouldCullViewport) {
+      setViewportRect(prev => (prev === null ? prev : null))
+      return
+    }
+    const el = viewportRef.current
+    if (el === null) return
+    syncViewportRect()
+    let rafId: number | null = null
+    const scheduleSync = (): void => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (rafId !== null) return
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null
+          syncViewportRect()
+        })
+        return
+      }
+      syncViewportRect()
+    }
+    el.addEventListener('scroll', scheduleSync, { passive: true })
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleSync) : null
+    observer?.observe(el)
+    return () => {
+      el.removeEventListener('scroll', scheduleSync)
+      observer?.disconnect()
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+      }
+    }
+  }, [hasCanvas, sessionId, shouldCullViewport, syncViewportRect])
 
   const toolCountByAssistant = useMemo(() => {
     const counts = new Map<string, number>()
@@ -484,6 +543,11 @@ export function ExecutionGraphTab({
     return map
   }, [view.capsules, view.visibleNodes])
 
+  const renderView = useMemo(
+    () => cullExecutionGraphView(view, boxById, shouldCullViewport ? viewportRect : null),
+    [boxById, shouldCullViewport, view, viewportRect],
+  )
+
   const { kpi } = graph
   const kvDisplay = kpi.kvCache.hitPercentText === null
     ? tr('kpiKvCacheUnknown')
@@ -496,7 +560,6 @@ export function ExecutionGraphTab({
     running: kpi.runningTools,
     error: kpi.errorTools,
   })
-  const toolsTone = kpi.errorTools > 0 ? 'error' : kpi.runningTools > 0 ? 'running' : kpi.doneTools > 0 ? 'good' : 'idle'
 
   const renderNodeCard = (positioned: PositionedExecutionNode): React.JSX.Element => {
     const { node } = positioned
@@ -660,7 +723,6 @@ export function ExecutionGraphTab({
           <div className={css.kpiItem} title={kvTooltip} data-kpi="kv-cache">
             <span className={css.kpiLabel}>{tr('kpiKvCacheLabel')}</span>
             <span className={css.kpiValueRow}>
-              <span className={css.kpiDot} data-tone={kvCacheTone(kpi.kvCache.hitRate)} aria-hidden="true" />
               <span data-kpi-value="kv-cache">{kvDisplay}</span>
             </span>
           </div>
@@ -671,7 +733,6 @@ export function ExecutionGraphTab({
           <div className={css.kpiItem} title={toolsTitle} data-kpi="tools">
             <span className={css.kpiLabel}>{tr('kpiToolsLabel')}</span>
             <span className={css.kpiValueRow}>
-              <span className={css.kpiDot} data-tone={toolsTone} aria-hidden="true" />
               <span data-kpi-value="tools">{kpi.totalTools}</span>
               {kpi.totalTools > 0 && (
                 <span className={css.kpiSubtext}>{toolsTitle}</span>
@@ -734,7 +795,7 @@ export function ExecutionGraphTab({
                 aria-hidden="true"
                 focusable="false"
               >
-                {view.visibleEdges.map((edge: ExecutionGraphEdge) => {
+                {renderView.edges.map((edge: ExecutionGraphEdge) => {
                   const source = boxById.get(edge.source)
                   const target = boxById.get(edge.target)
                   if (source === undefined || target === undefined) return null
@@ -748,8 +809,8 @@ export function ExecutionGraphTab({
                   )
                 })}
               </svg>
-              {view.visibleNodes.map(renderNodeCard)}
-              {view.capsules.map(renderCapsule)}
+              {renderView.nodes.map(renderNodeCard)}
+              {renderView.capsules.map(renderCapsule)}
             </div>
           </div>
         )}

@@ -124,7 +124,13 @@ export async function sendHibernateRpc(
   })
   try {
     const response = await post(acceptsReason.value ? { reason } : {})
-    if (!response.ok && acceptsReason.value && (await response.text().catch(() => '')).includes('gateway/arguments-invalid')) {
+    const responseBody = !response.ok && acceptsReason.value
+      ? await response.text().catch((bodyError: unknown) => {
+        console.warn('desktop main: failed to read hibernate RPC error body', bodyError instanceof Error ? bodyError.name : typeof bodyError)
+        return ''
+      })
+      : ''
+    if (responseBody.includes('gateway/arguments-invalid')) {
       acceptsReason.value = false
       await post({})
     }

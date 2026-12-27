@@ -354,6 +354,8 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const mutableCtx: { provide(name: string, value: unknown): void } = ctx
+    mutableCtx.provide('sandbox', { enforcement: 'full' })
     ctx.plugin(FakePtcRuntime, async (spec: ReadonlyPtcRunSpec) => {
       const toolsNs = spec.bindings.find(b => b.global === 'tools')
       const probe = toolsNs?.functions['avenlo_readonly_probe']

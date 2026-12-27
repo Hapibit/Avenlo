@@ -31,6 +31,7 @@ import {
   resolveCandidateScopes, toSemanticCandidates, viewCacheKey,
   type BM25CacheEntry, type LiveMemoryIndex,
 } from './store-recall-bm25.ts'
+import type { HybridRecallEvidenceCapture } from './store-recall-vector-cache.ts'
 import type { MemoryUsageTracker } from './store-usage.ts'
 import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
 import type { MemoryId, MemoryPreference, MemoryRecallOutcome, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
@@ -379,6 +380,7 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
   readonly onFallbackError?: ((error: unknown) => void) | undefined
   readonly renderLexicalFallback: (cleaned: string, coreIds: ReadonlySet<MemoryId>) => RecalledContextResult
   readonly getCachedHybridScores: (cacheKey: string) => ReadonlyMap<MemoryId, number> | undefined
+  readonly getDirectHybridEvidence?: () => HybridRecallEvidenceCapture | undefined
 }): Promise<RecalledContextResult> {
   const {
     sessionId, visible, query, maxBytes, maxBytesCap, limit, signal, excludeTexts, coreIds, embeddingMode,
@@ -403,10 +405,16 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
     const nowMs = Date.now()
     const recordById = new Map<MemoryId, MemoryRecord>(outcome.records.map(r => [r.id, r]))
     const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
-    const cachedScores = params.getCachedHybridScores(`${viewCacheKey(params.view)}\0${cleaned}`)
+    const directEvidence = params.getDirectHybridEvidence?.()
+    const directPreBelief = directEvidence?.preBeliefScores
+    const cachedScores = directPreBelief !== undefined && outcome.records.every(r => directPreBelief.has(r.id))
+      ? directPreBelief
+      : params.getCachedHybridScores(`${viewCacheKey(params.view)}\0${cleaned}`)
     const matchedHybridScores = cachedScores !== undefined && outcome.records.every(r => cachedScores.has(r.id))
       ? cachedScores : undefined
-    return rankAndFormatAsyncRecalledContextDetailed({
+    const rawLexicalScores = directEvidence?.rawLexicalScores
+    const semanticScores = directEvidence?.semanticScores
+    const formatted = rankAndFormatAsyncRecalledContextDetailed({
       records: outcome.records, preferences, sessionId, visible, coreIds,
       effectiveEbbinghausScore: (record, pinned, ts) =>
         usageTracker.effectiveEbbinghausScore(record, pinned, ts) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, ts)),
@@ -426,8 +434,28 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
             nowMs,
           ).map(item => ({ record: item.record, score: item.finalScore })),
         }),
-      ...pickDefined({ excludeTexts, isCodeDrifted, activeSlotProfile, turnCompartment, query: cleaned, queryEntities }),
+      ...pickDefined({
+        rawLexicalScores, semanticScores, excludeTexts, isCodeDrifted, activeSlotProfile,
+        turnCompartment, query: cleaned, queryEntities,
+      }),
     })
+    if (formatted.ids.length === 0) return formatted
+    if (rawLexicalScores === undefined) {
+      const { topRawLexicalScore: _discardRrfLexical, ...withoutRrfLexical } = formatted
+      return withoutRrfLexical
+    }
+    let topRawLexicalScore = 0
+    let topSemanticScore: number | undefined
+    for (const id of formatted.ids) {
+      const lex = rawLexicalScores.get(id)
+      if (lex !== undefined && Number.isFinite(lex) && lex > topRawLexicalScore) topRawLexicalScore = lex
+      const sem = semanticScores?.get(id)
+      if (sem !== undefined && Number.isFinite(sem) && (topSemanticScore === undefined || sem > topSemanticScore)) {
+        topSemanticScore = sem
+      }
+    }
+    const { topRawLexicalScore: _prevLex, topSemanticScore: _prevSem, ...baseFormatted } = formatted
+    return { ...baseFormatted, topRawLexicalScore, ...pickDefined({ topSemanticScore }) }
   } catch (error: unknown) {
     signal?.throwIfAborted()
     if (!isAbortError(error) || timeoutSignal.aborted) params.onFallbackError?.(error)

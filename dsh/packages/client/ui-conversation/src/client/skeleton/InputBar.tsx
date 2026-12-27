@@ -8,7 +8,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import {
-  focusWithoutRing, IconPlusOutlineMedium, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
+  focusWithoutRing, IconCloseOutlineMedium, IconPlusOutlineMedium, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -36,11 +36,35 @@ import css from './InputBar.module.css'
 
 export type InputBarProps = ComposerBarProps<keyof typeof inputBarChildren>
 
+function isNoAdapterPromptError(error: {
+  readonly code: string
+  readonly message: string
+  readonly details?: unknown
+}): boolean {
+  const upperCode = error.code.toUpperCase()
+  if (
+    upperCode === 'NO_ADAPTER'
+    || upperCode === 'NO_DEFAULT_MODEL'
+    || upperCode.endsWith('/NO_ADAPTER')
+    || upperCode.endsWith('/NO_MODEL')
+  ) return true
+  const details = error.details as { readonly code?: unknown; readonly reason?: unknown } | undefined
+  if (typeof details?.code === 'string' && (details.code === 'NO_ADAPTER' || details.code === 'NO_DEFAULT_MODEL')) {
+    return true
+  }
+  if (typeof details?.reason === 'string' && (details.reason === 'NO_ADAPTER' || details.reason === 'NO_DEFAULT_MODEL')) {
+    return true
+  }
+  return /\b(?:NO_ADAPTER|NO_DEFAULT_MODEL)\b/u.test(error.message)
+    || /no adapter (?:found|registered|available)/iu.test(error.message)
+}
+
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload, registerFileIntake,
-  toggleCommandMenu, stop, retry, resumeQueue, t,
+  toggleCommandMenu, stop, hangUpVoice, retry, resumeQueue, hasAvailableModel, openModelSettings, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
+  useVoiceActive, useVoiceAvailable, useVoiceHasError,
   useAccess, useMobile, useDocumentPortal,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
@@ -50,6 +74,11 @@ export const InputBar = memo(function InputBar({
   const notice = useNotices(s => s)
   const busyEnter = useBusyEnter(s => s)
   const stopKeys = useStopShortcut(keys => keys)
+  const voiceActive = useVoiceActive(active => active)
+  const voiceAvailable = useVoiceAvailable(available => available)
+  const voiceHasError = useVoiceHasError(hasError => hasError)
+  const activeSession = useRef(sessionId)
+  activeSession.current = sessionId
   const mobile = useMobile()
   const Portal = useDocumentPortal()
   // A page whose access snapshot excludes prompting, stopping, or uploading to this Session is offered
@@ -102,13 +131,42 @@ export const InputBar = memo(function InputBar({
   // Transient error banner (machine notices, image-intake rejections, and
   // prompt failures): the seq keys the Toast so an identical repeated message
   // restarts the hold-then-fade cycle instead of reusing the faded one.
-  const [toast, setToast] = useState<{ seq: number; text: string } | null>(null)
+  const [toast, setToast] = useState<{
+    seq: number
+    text: string
+    holdMs?: number
+    action?: { readonly label: string; readonly onClick: () => void }
+  } | null>(null)
   const toastSeq = useRef(0)
-  const showToast = useCallback((text: string) => {
+  const showToast = useCallback((
+    text: string,
+    options?: { readonly holdMs?: number; readonly action?: { readonly label: string; readonly onClick: () => void } },
+  ) => {
     toastSeq.current += 1
-    setToast({ seq: toastSeq.current, text })
+    setToast({
+      seq: toastSeq.current,
+      text,
+      ...(options?.holdMs === undefined ? {} : { holdMs: options.holdMs }),
+      ...(options?.action === undefined ? {} : { action: options.action }),
+    })
   }, [])
   const dismissToast = useCallback(() => { setToast(null) }, [])
+  const showNoModelToast = useCallback(() => {
+    showToast(t('error.noAvailableModel'), {
+      holdMs: 8_000,
+      ...(openModelSettings === undefined
+        ? {}
+        : {
+          action: {
+            label: t('error.openModelSettings'),
+            onClick: () => {
+              dismissToast()
+              openModelSettings()
+            },
+          },
+        }),
+    })
+  }, [dismissToast, openModelSettings, showToast, t])
   // The deployment's image-intake limits (absent while no attachment service
   // is composed — the pre-check below then defers entirely to the host).
   const imageLimits = useProjection('imageLimits')
@@ -126,10 +184,14 @@ export const InputBar = memo(function InputBar({
       showToast(t('error.sessionInUse'))
       return
     }
+    if (isNoAdapterPromptError(error)) {
+      showNoModelToast()
+      return
+    }
     showToast(error.code === 'session/attachment-invalid' || error.code === 'subagent/attachment-invalid'
       ? attachmentErrorText(t, error.details.reason, imageLimits)
       : `${error.message} (${error.code})`)
-  }, [promptError, showToast, t, imageLimits])
+  }, [promptError, showNoModelToast, showToast, t, imageLimits])
   useEffect(() => {
     if (notice?.level === 'error') showToast(notice.text)
   }, [notice, showToast])
@@ -141,6 +203,20 @@ export const InputBar = memo(function InputBar({
   }, [])
   const cardRef = useRef<HTMLDivElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const [composing, setComposing] = useState(false)
+  useEffect(() => {
+    setComposing(false)
+    const card = cardRef.current
+    if (card === null) return
+    const onStart = (): void => { setComposing(true) }
+    const onEnd = (): void => { setComposing(false) }
+    card.addEventListener('compositionstart', onStart)
+    card.addEventListener('compositionend', onEnd)
+    return () => {
+      card.removeEventListener('compositionstart', onStart)
+      card.removeEventListener('compositionend', onEnd)
+    }
+  }, [editor])
 
   const continuable = subagent?.address.mode === 'continuable'
   const disabled = removed || inert || !live || blocked !== undefined
@@ -275,15 +351,16 @@ export const InputBar = memo(function InputBar({
     if (picked.length > 0) intakeFiles(picked)
   }
 
+  const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
     locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    intakeFiles, uploadsPending, uploadsHeldText, plainMessageDraft, hasAvailableModel, showNoModelToast, showToast, canAcceptDrop,
   })
   gate.current = {
     locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    intakeFiles, uploadsPending, uploadsHeldText, plainMessageDraft, hasAvailableModel, showNoModelToast, showToast, canAcceptDrop,
   }
 
   useEffect(() => {
@@ -355,34 +432,49 @@ export const InputBar = memo(function InputBar({
     }
   }, [onRequestWorkspace, workspaceTrigger])
 
-  // While running, show Stop for empty or blocked drafts. Name the delivery mode only when the enabled
-  // click would send a plain message, since uploads and command adjudication may prevent delivery.
-  const primaryStops = running && steeringAvailable && !sending && (empty || blocked !== undefined)
+  // While running, show Stop for empty or blocked drafts unless a live voice call takes the primary seat.
+  const callActive = voiceActive && hangUpVoice !== undefined && !removed && !inert
+  const editorComposing = composing || (editor?.isComposing() ?? false)
   const primaryRetries = !running && subagent === null && empty && retryableFailure !== undefined
     && !pendingHumanInput && historyOpen && !submissionPending && !disabled && input.queue.length === 0
     && input.phase === 'plain' && retry !== undefined
   const primaryResumesQueue = !running && steeringAvailable && empty && !disabled && !machineBusy
     && input.phase === 'plain' && input.queue.length > 0 && resumeQueue !== undefined && !resumeQueueDenied
   const primaryContinues = primaryRetries || primaryResumesQueue
+  const primaryHangsUp = callActive && empty && input?.attachmentIds.length === 0 && !editorComposing && !primaryContinues
+  const primaryStops = running && steeringAvailable && !sending && (empty || blocked !== undefined) && !callActive
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = primaryStops ? stopAction === undefined
-    : (!primaryContinues && empty) || disabled || machineBusy || uploadsPending || (primaryResumesQueue && resumingQueue)
-  const interruptible = running && steeringAvailable && sending
+  const primaryDisabled = primaryHangsUp ? false
+    : primaryStops ? stopAction === undefined
+      : (!primaryContinues && empty) || disabled || machineBusy || uploadsPending
+        || (primaryResumesQueue && resumingQueue) || (callActive && editorComposing)
+  const interruptible = running && steeringAvailable && (sending || (callActive && !primaryStops))
   const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
-  const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  const labelWithoutResume = primaryStops
-    ? t('input.stop')
-    : sending
-      ? t('input.sending')
-      : primaryRetries
-        ? t('input.continue')
-        : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
-          ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
-          : t('input.send')
+  const labelWithoutResume = primaryHangsUp
+    ? t('input.hangUpVoice')
+    : primaryStops
+      ? t('input.stop')
+      : sending
+        ? t('input.sending')
+        : primaryRetries
+          ? t('input.continue')
+          : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
+            ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
+            : t('input.send')
   const primaryLabel = primaryResumesQueue ? t('queue.resume') : labelWithoutResume
   // Resuming a queue needs session/resumeQueue, which primaryResumesQueue already requires.
   const sendDenied = promptDenied && !primaryResumesQueue
+  const showVoiceSeat = voiceAvailable && !activity && !running && !callActive
+    && empty && !primaryContinues && !sending && !disabled && !sendDenied
+  const showRightSlot = !voiceAvailable || callActive || showVoiceSeat || voiceHasError
+  const hidePrimary = showVoiceSeat
   const onPrimary = (): void => {
+    if (primaryHangsUp) {
+      void hangUpVoice().catch(() => {
+        if (activeSession.current === sessionId) showToast(t('input.hangUpVoiceFailed'))
+      })
+      return
+    }
     if (primaryStops) {
       stopAction?.()
       return
@@ -403,6 +495,10 @@ export const InputBar = memo(function InputBar({
       return
     }
     if (keyboard === undefined) return // absent machine: the button is disabled
+    if (plainMessageDraft && hasAvailableModel?.() === false) {
+      showNoModelToast()
+      return
+    }
     /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
     if (!empty && !disabled && !machineBusy && !uploadsPending) keyboard.submit(primarySubmitMode, 'click')
   }
@@ -443,6 +539,8 @@ export const InputBar = memo(function InputBar({
           text={toast.text}
           icon={<IconWarningOutlineRegular />}
           anchor={cardRef.current}
+          {...(toast.holdMs === undefined ? {} : { holdMs: toast.holdMs })}
+          {...(toast.action === undefined ? {} : { actions: [toast.action] })}
           onDone={dismissToast}
         />
       )}
@@ -539,19 +637,21 @@ export const InputBar = memo(function InputBar({
           </div>
           <div className={clsx(css.trailing, activity && css.trailingActive)}>
             <div className={css.standardControls} hidden={activity}>
-              {input === undefined || sessionId === undefined
-                ? null
-                : renderSlot('conversation.input.right', {})}
               {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
             </div>
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
             </div>}
+            {input === undefined || sessionId === undefined ? null : (
+              <div className={css.rightControls} hidden={activity || !showRightSlot}>
+                {renderSlot('conversation.input.right', {})}
+              </div>
+            )}
             {interruptible && !cancelDenied && (
               <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
                 <button
                   type="button"
-                  className={css.primary}
+                  className={clsx(css.primary, css.stop)}
                   aria-label={t('input.stop')}
                   disabled={stopAction === undefined}
                   onMouseDown={keepFocus}
@@ -563,11 +663,11 @@ export const InputBar = memo(function InputBar({
                 </button>
               </Tooltip>
             )}
-            {(primaryStops ? cancelDenied : sendDenied) ? null : (
+            {hidePrimary || (primaryHangsUp ? false : primaryStops ? cancelDenied : sendDenied) ? null : (
               <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled} portal>
                 <button
                   type="button"
-                  className={css.primary}
+                  className={clsx(css.primary, primaryHangsUp && css.hangUp, primaryStops && css.stop)}
                   aria-label={primaryLabel}
                   aria-busy={sending}
                   data-sending={sending ? '' : undefined}
@@ -579,6 +679,8 @@ export const InputBar = memo(function InputBar({
                     <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                       <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
                     </svg>
+                  ) : primaryHangsUp ? (
+                    <IconCloseOutlineMedium size={16} />
                   ) : sending ? (
                     <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                       <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />

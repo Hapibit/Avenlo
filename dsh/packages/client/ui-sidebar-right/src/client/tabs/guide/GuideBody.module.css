@@ -17,6 +17,7 @@
   box-sizing: border-box;
   padding: 14px 24px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* The lift, as a share of the pane's height (a column flex basis resolves
@@ -59,6 +60,11 @@
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsl-guide-entry-radius);
   cursor: pointer;
+}
+
+.entry:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 @media (hover: hover) {

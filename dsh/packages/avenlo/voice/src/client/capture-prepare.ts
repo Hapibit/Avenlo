@@ -104,7 +104,19 @@ export function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Prom
     })
     promise.then(
       (value) => { detach(); resolve(value) },
-      (error: unknown) => { detach(); reject(error instanceof Error ? error : new Error(String(error))) },
+      (error: unknown) => {
+        detach()
+        if (error instanceof Error) {
+          reject(error)
+        } else if (typeof error === 'object' && error !== null && 'name' in error && typeof error.name === 'string') {
+          const message = 'message' in error && typeof error.message === 'string' ? error.message : error.name
+          const wrapped = new Error(message, { cause: error })
+          wrapped.name = error.name
+          reject(wrapped)
+        } else {
+          reject(new Error(String(error)))
+        }
+      },
     )
   })
 }

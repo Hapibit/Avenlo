@@ -3,41 +3,44 @@ import { closeAudioContext, shortTraceCallId } from './audio-utils.js'
 import { prepareAliyunCapture, type PreparedCapture } from './capture-prepare.js'
 import { MicrophoneAccessError } from './microphone-error.js'
 import { DEFAULT_LIVE_VOICE, type LiveVoice, resolveLiveVoice } from '../voices.js'
-import { isLiveClientErrorCode, type LiveClientErrorCode, type LiveFailureKind, type VoiceProviderKind } from '../kinds.js'
-import { liveFailureKind, LiveVoiceStopFence, loadVoice, statusFetchFailure } from './session-helpers.js'
+import { isLiveClientErrorCode, type LiveClientErrorCode, type LiveFailureKind } from '../kinds.js'
+import {
+  buildIdleResetPatch,
+  computeEffectiveOutputLevel,
+  createNotReadyVoiceError,
+  evaluateInputLevelSample,
+  evaluateOutputLevelUpdate,
+  liveFailureKind,
+  LiveVoiceStopFence,
+  loadVoice,
+  planAudioReconnectAttempt,
+  resolvePhaseEventTransition,
+  statusFetchFailure,
+  type LiveClientListener,
+  type LiveClientState,
+  type LiveSessionPeer,
+} from './session-helpers.js'
 import {
   callOwnerOf, chooseStoredVoice, isConversationCallOwner, LiveVoiceOwnerBase, storedLiveVoice,
-  subscribeStoredVoice, type CallLaunchIntent, type LiveCallOwner, type LiveVoiceActivity,
+  subscribeStoredVoice, type CallLaunchIntent, type LiveVoiceActivity,
 } from './owner.js'
-import type { LiveUsageMetric, LiveUsageSource } from '../protocol.js'
 import {
   cancelLiveSpeech, fetchLiveStatus, LiveCallError, startLiveCall, stopLiveCallConfirmed,
-  stopLiveSessionConfirmed, subscribeLiveEvents, type LiveCallResponse, type LiveCallTransport,
-  type LiveStatus, type LiveUiEvent, type LiveVideoTelemetry,
+  stopLiveSessionConfirmed, subscribeLiveEvents, type LiveCallResponse,
+  type LiveStatus, type LiveUiEvent,
 } from './api.js'
 import { createAliyunPeer } from './aliyun.js'
 import { canUseAliyunWebRtc } from './aliyun-webrtc.js'
 import { dialAliyunWebRtcCall } from './webrtc-dial.js'
-import { shouldGateEcho } from './levels.js'
 import type { LivePhase } from '../protocol.js'
-import {
-  mergeLiveTaskReceipt,
-  stopTrackingLiveTaskReceipts,
-  type LiveTaskReceipt,
-} from '../receipts.js'
+import { mergeLiveTaskReceipt } from '../receipts.js'
 
-const AUDIO_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
-const AUDIO_RECONNECT_FLAP_WINDOW_MS = 60_000
-const AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW = 5
-const ECHO_TAIL_WINDOW_MS = 150
-const BARGE_IN_MIN_LEVEL = 0.10
-const BARGE_IN_ECHO_RATIO = 0.85
-const BARGE_IN_REQUIRED_FRAMES = 2
 /** Delay after PTT key/button release before committing buffered speech and muting mic (prevents tail clipping). */
 export const PTT_COMMIT_TAIL_MS = 100
 /** Warm standby duration in milliseconds after PTT release before auto-closing the idle voice session (3 minutes). */
 export const PTT_STANDBY_TIMEOUT_MS = 3 * 60_000
 const PTT_COMMIT_FRAME_PREFIX = '__ptt_commit__:'
+const SCREEN_SHARE_DENIED_WARNING = '屏幕共享已拒绝，当前仅保留纯音频通话。'
 
 export {
   chooseStoredVoice,
@@ -45,56 +48,10 @@ export {
   storedLiveVoice,
   subscribeStoredVoice,
   type CallLaunchIntent,
+  type LiveClientListener,
+  type LiveClientState,
   type LiveVoiceActivity,
 }
-
-/** 阿里云实时语音 WebSocket 音频对端公共接口。 */
-interface LiveSessionPeer {
-  readonly localStream: MediaStream
-  readonly captureLabel: string
-  isMicrophoneUsable(): boolean
-  isPlayingOutput?(): boolean
-  getOutputLatencyMs?(): number
-  setMuted(muted: boolean): void
-  /** 清空已排队、尚未播放完的下行音频（阿里云 PCM 通道支持）。 */
-  clearPlayback?(): void
-  /** 向音频 WebSocket 发送指定响应已排空回执。 */
-  reportPlaybackDrained?(responseId: string): void
-  /** 保留麦克风与 AudioContext 并重建音频 WebSocket 连接。 */
-  reconnectSocket?(): Promise<void>
-  close(): void
-}
-
-/** 客户端实时语音会话的只读状态快照。 */
-export interface LiveClientState {
-  phase: LivePhase | 'idle'
-  stage?: string | undefined
-  dialStartedAt?: number | undefined
-  connectedAt?: number | undefined
-  muted: boolean
-  silent?: boolean | undefined
-  inputLevel: number
-  outputLevel: number
-  transcript?: { role: 'user' | 'assistant'; text: string; final: boolean } | undefined
-  replyTextOnly?: boolean | undefined
-  microphoneBlocked?: boolean | undefined
-  error?: string | undefined
-  errorKind?: LiveFailureKind | undefined
-  errorCode?: LiveClientErrorCode | undefined
-  errorOwner?: LiveCallOwner | undefined
-  mediaWarning?: string | undefined
-  usageSource?: LiveUsageSource | undefined
-  usageMetrics?: readonly LiveUsageMetric[] | undefined
-  voice: LiveVoice
-  provider?: VoiceProviderKind | undefined
-  transport?: LiveCallTransport | undefined
-  videoTelemetry?: LiveVideoTelemetry | undefined
-  status?: LiveStatus
-  capture?: string | undefined
-  receipts: readonly LiveTaskReceipt[]
-}
-
-export type LiveClientListener = (state: LiveClientState) => void
 
 /** 拥有同一 Client 中按 Session 唯一的语音会话及其停止门槛。 */
 export class LiveVoiceOwner extends LiveVoiceOwnerBase<LiveClientSession> {
@@ -450,30 +407,27 @@ export class LiveClientSession {
 
   private updateOutputLevel(expectedGen: number, level: number): void {
     if (expectedGen !== this.startGen || this.state.phase === 'idle') return
-    if (this.state.muted && !this.pttStandby) {
-      if (this.state.outputLevel !== 0) this.patch({ outputLevel: 0 })
-      return
+    const result = evaluateOutputLevelUpdate(
+      this.state.outputLevel,
+      level,
+      this.state.muted && !this.pttStandby,
+      Date.now(),
+    )
+    if (result.activeOutputAt !== undefined && result.activeOutputLevel !== undefined) {
+      this.lastActiveOutputAt = result.activeOutputAt
+      this.lastActiveOutputLevel = result.activeOutputLevel
     }
-    const clamped = level < 0.005 ? 0 : Math.min(1, level)
-    if (clamped > 0.015) {
-      this.lastActiveOutputAt = Date.now()
-      this.lastActiveOutputLevel = clamped
-    }
-    const crossedThreshold = (this.state.outputLevel > 0.01) !== (clamped > 0.01)
-    if ((clamped === 0 && this.state.outputLevel !== 0)
-      || crossedThreshold
-      || Math.abs(clamped - this.state.outputLevel) >= 0.015) {
-      this.patch({ outputLevel: clamped })
-    }
+    if (result.nextOutputLevel !== undefined) this.patch({ outputLevel: result.nextOutputLevel })
   }
 
   private effectiveOutputLevel(now: number): number {
-    if (this.state.outputLevel > 0.015) return this.state.outputLevel
-    const echoTailWindowMs = ECHO_TAIL_WINDOW_MS + (this.peer?.getOutputLatencyMs?.() ?? 0)
-    if (this.lastActiveOutputAt > 0 && now - this.lastActiveOutputAt < echoTailWindowMs) {
-      return Math.max(this.state.outputLevel, this.lastActiveOutputLevel)
-    }
-    return this.state.outputLevel
+    return computeEffectiveOutputLevel(
+      this.state.outputLevel,
+      this.lastActiveOutputAt,
+      this.lastActiveOutputLevel,
+      this.peer?.getOutputLatencyMs?.() ?? 0,
+      now,
+    )
   }
 
   private handlePlaybackIdle(expectedGen: number, responseId?: string): void {
@@ -563,7 +517,11 @@ export class LiveClientSession {
     const context = new AudioContext({ latencyHint: 'interactive' })
     const syncState = (): void => {
       if (this.callAudio?.context !== context) return
-      this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
+      if (context.state !== 'running') {
+        this.patch({ mediaWarning: 'media.playbackBlocked' })
+      } else if (this.state.mediaWarning === 'media.playbackBlocked') {
+        this.patch({ mediaWarning: undefined })
+      }
     }
     this.callAudio = { context, syncState }
     context.addEventListener('statechange', syncState)
@@ -662,16 +620,7 @@ export class LiveClientSession {
         if (providerKind !== undefined && providerKind !== this.state.provider) {
           this.patch({ provider: providerKind })
         }
-        throw new LiveCallError(
-          status?.provider?.error ?? (status
-            ? (providerKind === 'openai-compatible'
-              ? 'OpenAI-compatible voice is not configured.'
-              : 'Aliyun realtime voice is not configured.')
-            : 'Live voice status is unavailable.'),
-          status?.provider?.errorCode === 'INVALID_BASE_URL' ? 'signaling' : 'auth',
-          undefined,
-          status?.provider?.errorCode,
-        )
+        throw createNotReadyVoiceError(status, providerKind)
       }
       const aligned = status.voiceId ?? status.provider?.voiceId ?? status.defaultVoice
       if (aligned) {
@@ -797,6 +746,11 @@ export class LiveClientSession {
         if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
       },
     })
+    if (outcome.status === 'fallback-audio-only') {
+      this.callIntent = { ...this.callIntent, shareScreen: false }
+      this.patch({ mediaWarning: SCREEN_SHARE_DENIED_WARNING })
+      return false
+    }
     if (outcome.status === 'fallback') return false
     if (outcome.status === 'stale') return true
     this.peer = outcome.peer
@@ -904,28 +858,19 @@ export class LiveClientSession {
       if (this.state.inputLevel !== 0) this.patch({ inputLevel: 0 })
       return
     }
-    const effectiveOutput = this.effectiveOutputLevel(Date.now())
-    if (this.state.phase === 'speaking') {
-      // Barge-in requires consecutive frames above the dynamic echo floor to resist single-frame transients.
-      const threshold = Math.max(BARGE_IN_MIN_LEVEL, effectiveOutput * BARGE_IN_ECHO_RATIO)
-      if (level > threshold) {
-        this.bargeInStreak += 1
-        if (this.bargeInStreak >= BARGE_IN_REQUIRED_FRAMES) {
-          this.interrupt()
-          return
-        }
-      } else {
-        this.bargeInStreak = 0
-      }
-    } else {
-      this.bargeInStreak = 0
-    }
-    if (shouldGateEcho(level, effectiveOutput)) {
-      if (this.state.inputLevel !== 0) this.patch({ inputLevel: 0 })
+    const decision = evaluateInputLevelSample({
+      phase: this.state.phase,
+      currentInputLevel: this.state.inputLevel,
+      level,
+      effectiveOutput: this.effectiveOutputLevel(Date.now()),
+      bargeInStreak: this.bargeInStreak,
+    })
+    this.bargeInStreak = decision.bargeInStreak
+    if (decision.kind === 'interrupt') {
+      this.interrupt()
       return
     }
-    if (Math.abs(level - this.state.inputLevel) < 0.02) return
-    this.patch({ inputLevel: level })
+    if (decision.kind === 'patch') this.patch({ inputLevel: decision.inputLevel })
   }
 
   private canReconnectActiveAudio(
@@ -948,31 +893,21 @@ export class LiveClientSession {
     lastReason: string,
     attempt: number,
   ): void {
-    if (attempt === 1) {
-      if (this.audioReconnecting) return
-      const now = Date.now()
-      this.audioReconnectTimestamps = this.audioReconnectTimestamps.filter(ts => now - ts < AUDIO_RECONNECT_FLAP_WINDOW_MS)
-      if (this.audioReconnectTimestamps.length >= AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW) {
-        this.audioReconnecting = false
-        this.clearAudioReconnectTimer()
-        void this.stop(lastReason, 'media')
-        return
-      }
-      this.audioReconnectTimestamps.push(now)
-    }
-    if (attempt > AUDIO_RECONNECT_DELAYS_MS.length) {
+    const plan = planAudioReconnectAttempt(this.audioReconnectTimestamps, attempt, this.audioReconnecting, Date.now())
+    if (plan.action === 'ignore') return
+    this.audioReconnectTimestamps = plan.nextTimestamps
+    if (plan.action === 'stop') {
       this.audioReconnecting = false
       this.clearAudioReconnectTimer()
       void this.stop(lastReason, 'media')
       return
     }
     this.audioReconnecting = true
-    const delayMs = AUDIO_RECONNECT_DELAYS_MS[attempt - 1] ?? 3_000
     this.clearAudioReconnectTimer()
     this.audioReconnectTimer = globalThis.setTimeout(() => {
       this.audioReconnectTimer = undefined
       void this.runAudioReconnectAttempt(gen, call, abort, context, onClose, lastReason, attempt)
-    }, delayMs)
+    }, plan.delayMs)
   }
 
   private async runAudioReconnectAttempt(
@@ -1139,27 +1074,7 @@ export class LiveClientSession {
     }
     const lastOwner = this.callOwner
     this.callIntent = {}
-    this.patch({
-      phase: 'idle',
-      stage: undefined,
-      dialStartedAt: undefined,
-      connectedAt: undefined,
-      muted: false,
-      silent: undefined,
-      inputLevel: 0,
-      outputLevel: 0,
-      transport: undefined,
-      videoTelemetry: undefined,
-      capture: undefined,
-      mediaWarning: undefined,
-      replyTextOnly: undefined,
-      usageSource: undefined,
-      usageMetrics: undefined,
-      receipts: stopTrackingLiveTaskReceipts(this.state.receipts),
-      ...error === undefined
-        ? { error: this.state.error, errorKind: this.state.errorKind, errorCode: this.state.errorCode, errorOwner: this.state.errorOwner }
-        : { error, errorKind: kind, errorCode: code, errorOwner: lastOwner },
-    })
+    this.patch(buildIdleResetPatch(this.state, lastOwner, error, kind, code))
     return stopping
   }
 
@@ -1202,47 +1117,29 @@ export class LiveClientSession {
   }
 
   private handlePhaseEvent(phase: LivePhase): void {
-    if (this.starting) {
-      this.pendingPhase = phase
-      return
-    }
-    if (this.state.muted) {
-      if (this.pttStandby && (phase === 'working' || phase === 'speaking')) {
-        this.deferredListening = false
-        this.patch({
-          phase,
-          ...(phase === 'working' ? { outputLevel: 0 } : {}),
-          stage: undefined,
-          dialStartedAt: undefined,
-        })
-        return
-      }
-      if (this.pttStandby && phase === 'listening') {
-        if (this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
-          this.deferredListening = true
-          return
-        }
-        this.deferredListening = false
-        this.patch({ phase: 'muted', outputLevel: 0 })
-        return
-      }
-      // Keep the real phase so unmuting does not resurrect a finished task.
-      this.deferredListening = false
-      this.phaseBeforeMute = phase
-      return
-    }
-    if (phase === 'listening' && this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
-      this.deferredListening = true
-      return
-    }
-    this.deferredListening = false
-    this.patch({
+    const transition = resolvePhaseEventTransition({
       phase,
-      ...(phase === 'listening' || phase === 'working' ? { outputLevel: 0 } : {}),
-      ...(phase === 'listening' || phase === 'speaking' || phase === 'working' || phase === 'error'
-        ? { stage: undefined, dialStartedAt: undefined }
-        : {}),
+      starting: this.starting,
+      muted: this.state.muted,
+      pttStandby: this.pttStandby,
+      currentPhase: this.state.phase,
+      isPlayingOutput: () => this.peer?.isPlayingOutput?.() === true,
     })
+    switch (transition.kind) {
+      case 'pending':
+        this.pendingPhase = transition.pendingPhase
+        return
+      case 'defer-listening':
+        this.deferredListening = true
+        return
+      case 'remember-muted':
+        this.deferredListening = false
+        this.phaseBeforeMute = transition.phaseBeforeMute
+        return
+      case 'patch':
+        this.deferredListening = false
+        this.patch(transition.patch)
+    }
   }
 
   private handleEvent(event: LiveUiEvent): void {

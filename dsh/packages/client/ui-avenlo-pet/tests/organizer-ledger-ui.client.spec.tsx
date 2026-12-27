@@ -92,7 +92,7 @@ function pageFixture(overrides?: Partial<PetPageProps>) {
 }
 
 describe('PetOrganizerLedgerSection visual history ledger UI', () => {
-  it('loads entries, displays metadata/paths/timestamps, and supports status pill + search + refresh filtering', async () => {
+  it('loads entries, displays metadata/paths/timestamps, and supports status pill + search filtering without manual refresh button', async () => {
     const all = sampleEntries()
     const listOrganizedEntries = vi.fn<NonNullable<PetPageProps['listOrganizedEntries']>>(
       async (req?: PetListOrganizedEntriesRequest) => {
@@ -191,14 +191,9 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
       expect(ledger.querySelectorAll('[data-ledger-entry-id]')).toHaveLength(3)
     })
 
-    // Refresh button triggers reload
-    const callsBeforeRefresh = listOrganizedEntries.mock.calls.length
-    await act(async () => {
-      fireEvent.click(within(ledger).getByRole('button', { name: zh.organizerLedgerRefresh }))
-    })
-    await waitFor(() => {
-      expect(listOrganizedEntries.mock.calls.length).toBeGreaterThan(callsBeforeRefresh)
-    })
+    // No redundant manual refresh button; mount and status filter changes auto-sync entries
+    expect(within(ledger).queryByRole('button', { name: zh.organizerLedgerRefresh })).toBeNull()
+    expect(listOrganizedEntries.mock.calls.length).toBeGreaterThanOrEqual(4)
   })
 
   it('reveals in Explorer, refiles category via inline picker, and updates status in place on confirmed undo', async () => {

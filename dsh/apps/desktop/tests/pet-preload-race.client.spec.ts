@@ -259,7 +259,7 @@ it('finishDrag commits non-transient resting position when startFlight returns f
   const firstFrame = rafQueue.shift()
   expect(firstFrame).toBeDefined()
   firstFrame?.(now)
-  expect(moveNative).toHaveBeenLastCalledWith(1, expect.objectContaining({ width: 240, height: 240 }), true)
+  expect(moveNative).toHaveBeenLastCalledWith(1, expect.objectContaining({ width: 240, height: 240 }), true, undefined)
   const dragState = shape.motion as Extract<NonNullable<PetMotionShape['motion']>, { kind: 'drag' }>
   expect(dragState.pendingTransientCommit).toBe(true)
   // Align target to current rounded position so finishDrag's immediate dragStep has moved === false,
@@ -274,7 +274,7 @@ it('finishDrag commits non-transient resting position when startFlight returns f
 
   expect(shape.motion).toBeUndefined()
   expect(moveNative).toHaveBeenCalledTimes(1)
-  expect(moveNative).toHaveBeenCalledWith(1, { x: restingX, y: restingY, width: 240, height: 240 }, false)
+  expect(moveNative).toHaveBeenCalledWith(1, { x: restingX, y: restingY, width: 240, height: 240 }, false, undefined)
   expect(normalScreen).toEqual({ x: restingX, y: restingY })
 })
 

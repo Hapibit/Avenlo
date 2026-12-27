@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
 import { audit, canonicalFact, includesPlan, isTemporaryMemory, sameFact, visible as inScope } from './evolution.ts'
-import { createInitialFsrsState, classifyTransferability, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import { createInitialFsrsState, classifyTransferability, extractDeterministicSlotKey, isFsrsTrackedStudyRecord, normalizeFactSlotKey, normalizeSlotKeyAlias } from './fsrs.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { computeBodySha256, computeCardRelativePath } from './memory-cards.ts'
 import { computeEffectClosureHash } from './ops-log.ts'
@@ -11,6 +11,7 @@ import type {
   MemoryDomain,
   MemoryDraft,
   MemoryId,
+  MemoryKind,
   MemoryProposal,
   MemoryRecord,
   MemoryScope,
@@ -335,6 +336,32 @@ function sameMemoryScope(a: MemoryScope, b: MemoryScope): boolean {
 }
 
 /**
+ * 解析供演化与冲突比对使用的规范中英双语槽位键：
+ * 优先对显式或工程确定性槽位执行别名归一化，未命中时回退至双语 `normalizeFactSlotKey`。
+ * @param record - 包含正文及可选领域、种类、槽位键、范围与来源描述的记录片段。
+ * @returns 归一化后的可比对槽位键；无确定性槽位时返回 `undefined`。
+ */
+export function resolveComparableSlotKey(record: {
+  readonly text: string
+  readonly domain?: MemoryDomain | undefined
+  readonly kind?: MemoryKind | undefined
+  readonly slotKey?: string | undefined
+  readonly scope?: MemoryScope | undefined
+  readonly source: Pick<MemoryProposal['source'], 'detail'>
+}): string | undefined {
+  const domain = effectiveRecordDomain(record)
+  const rawExplicit = record.slotKey !== undefined && normalizeSlotKeyAlias(record.slotKey) === 'user::allergy'
+    ? undefined
+    : record.slotKey
+  const deterministic = rawExplicit ?? extractDeterministicSlotKey(record.text, domain, record.kind)
+  if (deterministic !== undefined) return normalizeSlotKeyAlias(deterministic)
+  return normalizeFactSlotKey(record.text, {
+    domain,
+    ...pickDefined({ kind: record.kind }),
+  })
+}
+
+/**
  * 先解析完整演化目标（单目标 replaces 或多目标 merge），再决定立即提交或落草稿。
  * @param document - 当前记忆文档快照。
  * @param input - 原始记忆提案。
@@ -349,7 +376,13 @@ export function resolveEvolution(
   if (input.replaces !== undefined || input.merge !== undefined) return { ...input, scope }
   const active = memoryValidity(document)
   const inputDomain = effectiveRecordDomain({ domain: input.domain, text: input.text, scope, source: input.source })
-  const inputSlot = input.slotKey ?? extractDeterministicSlotKey(input.text, inputDomain, input.kind)
+  const rawInputSlot = input.slotKey !== undefined && normalizeSlotKeyAlias(input.slotKey) === 'user::allergy'
+    ? undefined
+    : input.slotKey
+  const persistedSlot = rawInputSlot ?? extractDeterministicSlotKey(input.text, inputDomain, input.kind)
+  const comparableSlot = persistedSlot !== undefined
+    ? normalizeSlotKeyAlias(persistedSlot)
+    : normalizeFactSlotKey(input.text, { domain: inputDomain, ...pickDefined({ kind: input.kind }) })
   const inputHasFact = sameFact(input.text, { text: input.text })
   const targets = document.records.filter(row => active(row.id) && row.category === input.category && (owner || inScope(row.scope, view))
     && sameMemoryScope(row.scope, scope) && row.expiresAt === input.expiresAt
@@ -357,15 +390,15 @@ export function resolveEvolution(
       (inputHasFact && sameFact(input.text, row))
       || includesPlan(input.text, row)
       || (
-        inputSlot !== undefined
-        && (row.slotKey ?? extractDeterministicSlotKey(row.text, effectiveRecordDomain(row), row.kind)) === inputSlot
+        comparableSlot !== undefined
+        && resolveComparableSlotKey(row) === comparableSlot
       )
     )).map(row => row.id)
   return {
     ...input,
     scope,
     ...pickDefined({
-      slotKey: inputSlot,
+      slotKey: persistedSlot ?? comparableSlot,
       merge: targets.length > 1 ? targets : undefined,
       replaces: targets.length <= 1 ? targets[0] : undefined,
     }),
@@ -376,7 +409,7 @@ interface PrecomputedConflictInput {
   readonly category: MemoryProposal['category']
   readonly text: string
   readonly canonical: string
-  readonly inputSlot: string | undefined
+  readonly comparableSlot: string | undefined
   readonly hasFact: boolean
   readonly source: MemoryProposal['source']
 }
@@ -385,13 +418,19 @@ function precomputeConflictInput(
   input: Pick<MemoryProposal, 'text' | 'category' | 'source' | 'slotKey' | 'domain' | 'kind'>,
   scope: MemoryScope,
 ): PrecomputedConflictInput {
-  const inputDomain = effectiveRecordDomain({ domain: input.domain, text: input.text, scope, source: input.source })
-  const inputSlot = input.slotKey ?? extractDeterministicSlotKey(input.text, inputDomain, input.kind)
+  const comparableSlot = resolveComparableSlotKey({
+    text: input.text,
+    domain: input.domain,
+    kind: input.kind,
+    slotKey: input.slotKey,
+    scope,
+    source: input.source,
+  })
   return {
     category: input.category,
     text: input.text,
     canonical: canonicalFact(input.text),
-    inputSlot,
+    comparableSlot,
     hasFact: sameFact(input.text, { text: input.text }),
     source: input.source,
   }
@@ -405,8 +444,8 @@ function conflictsWithPrecomputed(
   overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
 ): boolean {
   if (record.category !== pre.category) return false
-  const slotMatch = pre.inputSlot !== undefined
-    && (record.slotKey ?? extractDeterministicSlotKey(record.text, effectiveRecordDomain(record), record.kind)) === pre.inputSlot
+  const slotMatch = pre.comparableSlot !== undefined
+    && resolveComparableSlotKey(record) === pre.comparableSlot
   if (!(
     slotMatch
     || canonicalFact(record.text) === pre.canonical
@@ -492,7 +531,12 @@ export function applyEvolution(
     }
   }
   const draftDomain = effectiveRecordDomain({ domain: draft.domain, text: draft.text, scope, source: draft.source })
-  const slotKey = draft.slotKey ?? extractDeterministicSlotKey(draft.text, draftDomain, draft.kind)
+  const rawDraftSlot = draft.slotKey !== undefined && normalizeSlotKeyAlias(draft.slotKey) === 'user::allergy'
+    ? undefined
+    : draft.slotKey
+  const slotKey = rawDraftSlot
+    ?? extractDeterministicSlotKey(draft.text, draftDomain, draft.kind)
+    ?? normalizeFactSlotKey(draft.text, { domain: draftDomain, ...pickDefined({ kind: draft.kind }) })
   const transferability = draft.transferability ?? classifyTransferability({ text: draft.text, ...pickDefined({ kind: draft.kind }) })
   const needsInitialFsrs = draft.fsrs === undefined && isFsrsTrackedStudyRecord(pickDefined({
     domain: draft.domain,

@@ -154,7 +154,7 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
   if (locale === 'en') {
     return {
       enableWatchCheck: 'Watch videos when idle',
-      frameCountLabel: 'Frames per video',
+      frameCountLabel: 'Snapshots per video',
       bilibiliTriggerButton: 'Browse Bilibili',
       bilibiliTriggeringButton: 'Browsing Bilibili…',
       douyinTriggerButton: 'Browse Douyin',
@@ -167,15 +167,15 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
       listAria: 'Watched videos history',
       douyinCooldownPrefix: 'Douyin: ',
       frameCountOption: (count) => {
-        if (count === 0) return '0 frames · summary only'
-        if (count === 4) return '4 frames (default)'
-        return `${count} frames`
+        if (count === 0) return 'Summary only (no snapshots)'
+        if (count === 4) return '4 snapshots (default)'
+        return `${count} snapshots`
       },
       methodReadout: (frameCount) => {
         if (frameCount <= 0) {
-          return 'Current mode: 0 frames, reading Bilibili title & summary only (no vision tokens); Douyin supports read-only hot feed browsing and chat link logs.'
+          return 'Current mode: reads Bilibili title & summary only (no image tokens); Douyin supports read-only hot feed browsing and chat link logs.'
         }
-        return `Current mode: samples ${frameCount} Bilibili preview frames for your active vision model to write impressions (set 0 for title & summary only); Douyin supports read-only hot feed browsing and chat link logs.`
+        return `Current mode: captures ${frameCount} Bilibili video snapshots for your vision model to write impressions (pick summary only for title & summary); Douyin supports read-only hot feed browsing and chat link logs.`
       },
       filterOptionLabel: (filter, count) => {
         const name = filter === 'bilibili' ? 'Bilibili' : filter === 'douyin' ? 'Douyin' : 'All'
@@ -192,18 +192,18 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
       watchModeLabel: (mode, framesSampled) => {
         const count = Math.max(0, Math.round(framesSampled ?? 0))
         switch (mode) {
-          case 'frames_vision': return `${count} frames · vision watched`
-          case 'videoshot_only': return `${count} frames · summary only (no vision model)`
-          case 'chat_link': return 'Chat link parsed'
-          default: return 'Title & summary only (0 frames)'
+          case 'frames_vision': return `${count} snapshots watched`
+          case 'videoshot_only': return `Summary only (${count} snapshots unread)`
+          case 'chat_link': return 'Chat link saved'
+          default: return 'Title & summary only'
         }
       },
-      sampledFramesLine: formattedTimes => `Sampled frames: ${formattedTimes}`,
+      sampledFramesLine: formattedTimes => `Checked moments: ${formattedTimes}`,
     }
   }
   return {
     enableWatchCheck: '开启闲时看视频',
-    frameCountLabel: '每次抽帧数',
+    frameCountLabel: '每次看几张画面',
     bilibiliTriggerButton: '逛一次 B 站',
     bilibiliTriggeringButton: '正在逛 B 站…',
     douyinTriggerButton: '逛一次抖音',
@@ -216,15 +216,15 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
     listAria: '看过的视频记录',
     douyinCooldownPrefix: '抖音：',
     frameCountOption: (count) => {
-      if (count === 0) return '0 帧 · 仅读简介'
-      if (count === 4) return '4 帧（默认）'
-      return `${count} 帧`
+      if (count === 0) return '不看画面 · 仅读简介'
+      if (count === 4) return '4 张画面（默认）'
+      return `${count} 张画面`
     },
     methodReadout: (frameCount) => {
       if (frameCount <= 0) {
-        return '当前方式：0 帧模式，仅读 B 站标题简介写观后感（不消耗视觉模型额度）；抖音支持只读热榜逛一逛与聊天链接记录。'
+        return '当前方式：仅读 B 站标题简介写观后感（不消耗看图额度）；抖音支持只读热榜逛一逛与聊天链接记录。'
       }
-      return `当前方式：抽取 ${frameCount} 帧 B 站视频画面截图交给当前视觉模型看画面写观后感（设 0 帧仅看标题简介）；抖音支持只读热榜逛一逛与聊天链接记录。`
+      return `当前方式：从 B 站视频截取 ${frameCount} 张画面截图交给当前看图模型写观后感（选「不看画面」可只读标题简介）；抖音支持只读热榜逛一逛与聊天链接记录。`
     },
     filterOptionLabel: (filter, count) => {
       const name = filter === 'bilibili' ? 'B 站' : filter === 'douyin' ? '抖音' : '全部'
@@ -241,12 +241,12 @@ export function createQqSurfTranslator(locale: QqLocale): QqSurfCopy {
     watchModeLabel: (mode, framesSampled) => {
       const count = Math.max(0, Math.round(framesSampled ?? 0))
       switch (mode) {
-        case 'frames_vision': return `抽帧 ${count} 张 · 视觉观看`
-        case 'videoshot_only': return `抽帧 ${count} 张 · 仅简介（无视觉模型）`
-        case 'chat_link': return '聊天链接解析'
-        default: return '仅标题简介（0 帧）'
+        case 'frames_vision': return `看了 ${count} 张画面`
+        case 'videoshot_only': return `仅读简介（${count} 张未识图）`
+        case 'chat_link': return '聊天链接记录'
+        default: return '仅标题简介'
       }
     },
-    sampledFramesLine: formattedTimes => `采样帧：${formattedTimes}`,
+    sampledFramesLine: formattedTimes => `查看时间点：${formattedTimes}`,
   }
 }

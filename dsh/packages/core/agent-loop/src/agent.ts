@@ -15,7 +15,12 @@ import type {
   ModelSelectionProjectionState,
   InboxTarget,
   PreStepDecision,
+  ReasoningEffortSource,
   RequestFinishAction,
+  SourcedAgentOptions,
+  SourcedModelSelection,
+  StepEffortOverride,
+  StepEffortResolver,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type {
@@ -47,7 +52,19 @@ import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
-import { RuntimeContextProjection } from './runtime-context.ts'
+import {
+  RuntimeContextProjection,
+  classifyUserMessageSource,
+  isAuxiliaryUserMessageSource,
+  isHumanUserMessageSource,
+  isRuntimeContextSource,
+} from './runtime-context.ts'
+export {
+  classifyUserMessageSource,
+  isAuxiliaryUserMessageSource,
+  isHumanUserMessageSource,
+  isRuntimeContextSource,
+}
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 
 /** Projected facts consumed by this driver; registration stays with the factory. */
@@ -77,7 +94,9 @@ type PreparedStep =
     messages: UserMessage[]
     startsRequestSeries?: true
     assembly: PromptAssembly
-    selection: Readonly<ModelSelection>
+    selection: Readonly<SourcedModelSelection>
+    /** Optional non-deprecated ephemeral reasoning-effort override attached on `agent/pre-step`. */
+    ephemeralEffort?: StepEffortOverride | StepEffortResolver
     /** Entries the step declared; its tool batch and program calls execute only these. */
     toolStep: ToolStep
   }
@@ -113,21 +132,33 @@ interface PreparedRequest {
 
 /**
  * Validate and clamp a listener-supplied ephemeral reasoning effort against the
- * captured adapter's declared reasoning capabilities without altering thinking
- * enabled/disabled state or bypassing an active explicit effort lock.
+ * captured adapter's declared reasoning capabilities without flipping thinking
+ * from off to on or bypassing an active explicit user effort lock.
+ * Single-step downgrade to `'off'` / `'none'` is allowed when the adapter declares
+ * an off-effort level.
  */
 function resolveEphemeralReasoningEffort(
   requestedEffort: ReasoningEffortId,
   selectionEffort: ReasoningEffortId | undefined,
+  selectionEffortSource: ReasoningEffortSource | undefined,
   preserveExplicitEffort: boolean,
   reasoning: LlmModelReasoningInfo | undefined,
 ): ReasoningEffortId | undefined {
   if (typeof requestedEffort !== 'string' || requestedEffort.length === 0) return undefined
-  if (preserveExplicitEffort && selectionEffort !== undefined) return undefined
+  const isExplicitEffortLock = selectionEffort !== undefined
+    && selectionEffortSource !== 'default'
+    && selectionEffortSource !== 'auto'
+  if (preserveExplicitEffort && isExplicitEffortLock) return undefined
   if (reasoning === undefined || reasoning.efforts.length === 0) return undefined
-  if (OFF_REASONING_EFFORTS.has(requestedEffort)) return undefined
   const baselineEffort = selectionEffort ?? reasoning.defaultEffort
   if (baselineEffort !== undefined && OFF_REASONING_EFFORTS.has(baselineEffort)) return undefined
+  if (OFF_REASONING_EFFORTS.has(requestedEffort)) {
+    const offEfforts = reasoning.efforts
+      .map(entry => entry.id)
+      .filter(id => OFF_REASONING_EFFORTS.has(id))
+    if (offEfforts.length === 0) return undefined
+    return offEfforts.includes(requestedEffort) ? requestedEffort : offEfforts[0]
+  }
   const activeEfforts = reasoning.efforts
     .map(entry => entry.id)
     .filter(id => !OFF_REASONING_EFFORTS.has(id))
@@ -383,7 +414,16 @@ export class ReactLoopAgent implements Agent {
     )
     signal.throwIfAborted()
     if (decision.kind === 'reject') return decision
-    return { ...decision, assembly, selection, toolStep }
+    const ephemeralEffort = 'ephemeralEffort' in decision
+      ? (decision as { readonly ephemeralEffort?: StepEffortOverride | StepEffortResolver }).ephemeralEffort
+      : undefined
+    return {
+      ...decision,
+      assembly,
+      selection,
+      toolStep,
+      ...ephemeralEffort === undefined ? {} : { ephemeralEffort },
+    }
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -504,7 +544,7 @@ export class ReactLoopAgent implements Agent {
     const { assembly } = decision
     let firstAttempt = true
     while (true) {
-      const prepared = await this.prepareRequest(turn, step, decision.selection, signal)
+      const prepared = await this.prepareRequest(turn, step, decision.selection, signal, decision.ephemeralEffort)
       const { config, preparedCall } = prepared
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection,
@@ -520,7 +560,7 @@ export class ReactLoopAgent implements Agent {
       }
       if (firstAttempt) {
         for (const message of decision.messages) {
-          if (message.source.kind === 'runtime-context') {
+          if (isRuntimeContextSource(message.source)) {
             if (context !== undefined && !contextAdmitted) {
               this.session.append('user/message', context, { surfaceOp: 'append' })
               contextAdmitted = true
@@ -688,8 +728,9 @@ export class ReactLoopAgent implements Agent {
   private async prepareRequest(
     turn: number,
     step: number,
-    selection: Readonly<ModelSelection>,
+    selection: Readonly<SourcedModelSelection>,
     signal: AbortSignal,
+    preStepEffort?: StepEffortOverride | StepEffortResolver,
   ): Promise<PreparedRequest> {
     const { session } = this
 
@@ -701,7 +742,8 @@ export class ReactLoopAgent implements Agent {
       ? requestProposal(session.requestHeader()!)
       : maxTokens === undefined ? {} : { maxTokens }
     const { provider: _provider, model: _model, reasoningEffort: _effort, ...controls } = persisted
-    const seedConfig = deepFreeze(structuredClone({ ...controls, ...selection }))
+    const { effortSource: selectionEffortSource, ...routeSelection } = selection
+    const seedConfig = deepFreeze(structuredClone({ ...controls, ...routeSelection }))
     const proposedConfig = await this.dispatch.waterfall(
       'agent/request', { turn, step, signal },
       () => Promise.resolve(seedConfig),
@@ -714,12 +756,28 @@ export class ReactLoopAgent implements Agent {
       throw new Error(`agent "${this.id}": agent/request proposed reasoning effort "${proposedConfig.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${selection.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`)
     }
     const {
-      ephemeralReasoningEffort: requestedEphemeralEffort,
-      ephemeralReasoningReason: requestedEphemeralReason,
-      preserveExplicitEffort: requestedPreserveExplicitEffort,
+      ephemeralReasoningEffort: requestEphemeralEffort,
+      ephemeralReasoningReason: requestEphemeralReason,
+      preserveExplicitEffort: requestPreserveExplicitEffort,
       ...baseProposedConfig
     } = proposedConfig
-    const preserveExplicitEffort = requestedPreserveExplicitEffort ?? true
+    let resolvedStepOverride: StepEffortOverride | undefined
+    if (requestEphemeralEffort === undefined) {
+      const candidate = preStepEffort ?? (this.options as SourcedAgentOptions).resolveStepEffort
+      if (typeof candidate === 'function') {
+        resolvedStepOverride = await candidate({ agent: this, turn, step, modelSelection: selection, signal })
+        signal.throwIfAborted()
+      } else {
+        resolvedStepOverride = candidate
+      }
+    }
+    const requestedEphemeralEffort = requestEphemeralEffort ?? resolvedStepOverride?.effort
+    const requestedEphemeralReason = requestEphemeralEffort !== undefined
+      ? requestEphemeralReason
+      : resolvedStepOverride?.reason
+    const preserveExplicitEffort = (requestEphemeralEffort !== undefined
+      ? requestPreserveExplicitEffort
+      : resolvedStepOverride?.preserveExplicitEffort) ?? true
     let ephemeralOverride: EphemeralEffortOverride | undefined
     let config: LlmCallConfig
     let preparedCall: PreparedLlmCall | undefined
@@ -730,6 +788,7 @@ export class ReactLoopAgent implements Agent {
           const clampedEffort = resolveEphemeralReasoningEffort(
             requestedEphemeralEffort,
             selection.reasoningEffort,
+            selectionEffortSource,
             preserveExplicitEffort,
             modelInfo.reasoning,
           )
@@ -883,7 +942,7 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    const boundaryMessages = session.deriveMessages()
+    const boundaryMessages = this.runtimeContext.filterRequestMessages(session)
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)

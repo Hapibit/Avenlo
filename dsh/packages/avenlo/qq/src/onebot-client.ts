@@ -46,6 +46,7 @@ export interface QqOneBotClientOptions {
   readonly maxQueued?: number | undefined
   readonly stabilityWindowMs?: number | undefined
   readonly heartbeatIntervalMs?: number | undefined
+  readonly heartbeatTimeoutMs?: number | undefined
   readonly onMessage?: ((msg: InboundQqMessage) => void) | undefined
   readonly onPoke?: ((event: InboundQqPokeEvent) => void) | undefined
   readonly createSocket?: ((url: string, headers: Record<string, string>) => Promise<WebSocketLike>) | undefined
@@ -59,7 +60,8 @@ const MAX_RECONNECT_DELAY_MS = 30_000
 const DEFAULT_MAX_IN_FLIGHT = 64
 const DEFAULT_MAX_QUEUED = 256
 const DEFAULT_STABILITY_WINDOW_MS = 10_000
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 0
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000
 const QUEUE_COMPACT_THRESHOLD = 64
 const AUTH_FAILURE_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4001, 4003])
 const AUTH_FAILURE_HTTP_RE = /\b(?:401|403|unauthorized|forbidden|invalid\s+token|bad\s+token)\b/iu
@@ -87,6 +89,28 @@ function resolvePositiveIntOption(value: number | undefined, fallback: number, m
   return Math.max(min, Math.trunc(value))
 }
 
+function hasTerminate(ws: WebSocketLike): ws is WebSocketLike & { terminate(): void } {
+  return 'terminate' in ws && typeof ws.terminate === 'function'
+}
+
+function hasPongListener(ws: WebSocketLike): ws is WebSocketLike & { on(event: 'pong', listener: () => void): void } {
+  return 'on' in ws && typeof ws.on === 'function'
+}
+
+function terminateOrCloseSocket(ws: WebSocketLike): void {
+  if (hasTerminate(ws)) {
+    ws.terminate()
+    return
+  }
+  ws.close()
+}
+
+function attachPongListener(ws: WebSocketLike, listener: () => void): void {
+  if (hasPongListener(ws)) {
+    ws.on('pong', listener)
+  }
+}
+
 /** Deduplicated OneBot v11 WebSocket JSON-RPC client with `< 10 ms` outbound panic-silent latch and ingress dedup. */
 export class QqOneBotClient {
   #ws: WebSocketLike | null = null
@@ -101,6 +125,7 @@ export class QqOneBotClient {
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
   #stabilityTimer: ReturnType<typeof setTimeout> | null = null
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  #heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null
   #queue: Array<RpcEntry | undefined> = []
   #queueHead = 0
   #queuedCount = 0
@@ -111,6 +136,7 @@ export class QqOneBotClient {
   readonly #reconnectJitterRatio: number
   readonly #stabilityWindowMs: number
   readonly #heartbeatIntervalMs: number
+  readonly #heartbeatTimeoutMs: number
   readonly #seenInboundKeys = new Set<string>()
   readonly #pending = new Map<string, RpcEntry>()
   readonly #opts: QqOneBotClientOptions
@@ -127,6 +153,10 @@ export class QqOneBotClient {
       : 0
     this.#stabilityWindowMs = resolvePositiveIntOption(opts.stabilityWindowMs, DEFAULT_STABILITY_WINDOW_MS, 0)
     this.#heartbeatIntervalMs = resolvePositiveIntOption(opts.heartbeatIntervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS, 0)
+    const defaultTimeout = this.#heartbeatIntervalMs > 0
+      ? Math.min(DEFAULT_HEARTBEAT_TIMEOUT_MS, Math.max(1, Math.floor(this.#heartbeatIntervalMs / 2)))
+      : 0
+    this.#heartbeatTimeoutMs = resolvePositiveIntOption(opts.heartbeatTimeoutMs, defaultTimeout, 0)
   }
 
   /** Current WebSocket gateway lifecycle status. */
@@ -191,16 +221,38 @@ export class QqOneBotClient {
     }
   }
 
+  #clearHeartbeatTimeoutTimer(): void {
+    if (this.#heartbeatTimeoutTimer) {
+      clearTimeout(this.#heartbeatTimeoutTimer)
+      this.#heartbeatTimeoutTimer = null
+    }
+  }
+
   #clearHeartbeatTimer(): void {
     if (this.#heartbeatTimer) {
       clearInterval(this.#heartbeatTimer)
       this.#heartbeatTimer = null
     }
+    this.#clearHeartbeatTimeoutTimer()
   }
 
   #clearConnectionTimers(): void {
     this.#clearStabilityTimer()
     this.#clearHeartbeatTimer()
+  }
+
+  #handleHeartbeatTimeout(ws: WebSocketLike): void {
+    if (this.#ws !== ws || this.#disposed) return
+    this.#opts.log?.warn?.(
+      `[avenlo-qq] OneBot heartbeat pong timeout after ${this.#heartbeatTimeoutMs}ms; closing stale socket to reconnect`,
+    )
+    this.#handleSocketClose(ws, 1006, 'heartbeat_timeout', 'OneBot heartbeat timeout')
+    try {
+      terminateOrCloseSocket(ws)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.#opts.log?.warn?.(`[avenlo-qq] dead socket terminate warning: ${msg}`)
+    }
   }
 
   #startHeartbeat(ws: WebSocketLike): void {
@@ -211,9 +263,18 @@ export class QqOneBotClient {
         this.#clearHeartbeatTimer()
         return
       }
+      const armedHere = this.#heartbeatTimeoutMs > 0 && !this.#heartbeatTimeoutTimer
+      if (armedHere) {
+        this.#heartbeatTimeoutTimer = setTimeout(() => {
+          this.#heartbeatTimeoutTimer = null
+          this.#handleHeartbeatTimeout(ws)
+        }, this.#heartbeatTimeoutMs)
+        this.#heartbeatTimeoutTimer.unref()
+      }
       try {
         ws.ping?.()
       } catch (err) {
+        if (armedHere) this.#clearHeartbeatTimeoutTimer()
         const msg = err instanceof Error ? err.message : String(err)
         this.#opts.log?.warn?.(`[avenlo-qq] OneBot heartbeat ping warning: ${msg}`)
       }
@@ -284,6 +345,38 @@ export class QqOneBotClient {
     }, delayMs)
   }
 
+  #handleSocketClose(
+    ws: WebSocketLike,
+    code?: number,
+    reason?: Buffer | string,
+    rejectReason = 'OneBot socket closed',
+  ): void {
+    if (this.#ws !== ws) return
+    const connectedAt = this.#connectedAtMs
+    this.#clearConnectionTimers()
+    this.#connectedAtMs = null
+    this.#ws = null
+    this.#rejectAll(rejectReason)
+    if (this.#disposed) {
+      this.#status = 'disconnected'
+      return
+    }
+    if (typeof code === 'number' && AUTH_FAILURE_CLOSE_CODES.has(code)) {
+      const reasonText = reason ? (typeof reason === 'string' ? reason : reason.toString('utf8')).trim() : ''
+      this.#markAuthFailure(reasonText ? `code ${code}: ${reasonText}` : `code ${code}`)
+      return
+    }
+    if (this.#status === 'disabled') return
+    if (
+      this.#opts.reconnectDelayMs === undefined
+      && connectedAt !== null
+      && Date.now() - connectedAt >= this.#stabilityWindowMs
+    ) {
+      this.#reconnectAttempt = 0
+    }
+    this.#scheduleReconnect()
+  }
+
   async #openSocket(): Promise<void> {
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer)
@@ -342,8 +435,12 @@ export class QqOneBotClient {
     ws.on('open', () => {
       this.#handleSocketOpen(ws)
     })
+    attachPongListener(ws, () => {
+      if (this.#ws === ws && !this.#disposed) this.#clearHeartbeatTimeoutTimer()
+    })
     ws.on('message', (raw) => {
       if (this.#ws !== ws) return
+      this.#clearHeartbeatTimeoutTimer()
       try {
         const frame = parseOneBotJsonFrame(typeof raw === 'string' ? raw : raw.toString('utf8'))
         if (typeof frame.echo === 'string') {
@@ -387,30 +484,7 @@ export class QqOneBotClient {
       }
     })
     ws.on('close', (code?: number, reason?: Buffer | string) => {
-      if (this.#ws !== ws) return
-      const connectedAt = this.#connectedAtMs
-      this.#clearConnectionTimers()
-      this.#connectedAtMs = null
-      this.#ws = null
-      this.#rejectAll('OneBot socket closed')
-      if (this.#disposed) {
-        this.#status = 'disconnected'
-        return
-      }
-      if (typeof code === 'number' && AUTH_FAILURE_CLOSE_CODES.has(code)) {
-        const reasonText = reason ? (typeof reason === 'string' ? reason : reason.toString('utf8')).trim() : ''
-        this.#markAuthFailure(reasonText ? `code ${code}: ${reasonText}` : `code ${code}`)
-        return
-      }
-      if (this.#status === 'disabled') return
-      if (
-        this.#opts.reconnectDelayMs === undefined
-        && connectedAt !== null
-        && Date.now() - connectedAt >= this.#stabilityWindowMs
-      ) {
-        this.#reconnectAttempt = 0
-      }
-      this.#scheduleReconnect()
+      this.#handleSocketClose(ws, code, reason)
     })
   }
 

@@ -46,7 +46,7 @@
   min-block-size: 28px;
   box-sizing: border-box;
   padding: 4px 8px;
-  border: 1px solid var(--hot-control-border);
+  border: 0.5px solid var(--hot-control-border);
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-settings-input-fill);
   color: var(--dsw-alias-label-primary);
@@ -97,7 +97,7 @@
   align-items: center;
   min-block-size: 28px;
   padding: 3px 8px;
-  border: 1px solid var(--hot-control-border);
+  border: 0.5px solid var(--hot-control-border);
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-primary);
@@ -192,7 +192,7 @@
   justify-content: center;
   min-block-size: 26px;
   padding: 3px 9px;
-  border: 1px solid var(--hot-control-border);
+  border: 0.5px solid var(--hot-control-border);
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-primary);
@@ -255,7 +255,7 @@
   .sendBtn,
   .queueToggleBtn,
   .revokeBtn {
-    min-block-size: 40px;
+    min-block-size: 44px;
   }
 }
 

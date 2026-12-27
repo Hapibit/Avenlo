@@ -120,24 +120,28 @@
   outline-offset: 2px;
 }
 
-/* A failed wallet read keeps its muted copy, but as a link: the user can still
+/* A failed wallet read keeps a compact button treatment so the user can still
    inspect the balance on Platform through the same destination as Usage. */
 .unavailableLink {
-  color: var(--dsw-alias-label-tertiary);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  text-decoration: none;
 }
 
 @media (hover: hover) {
   .unavailableLink:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
   }
 }
 
 .unavailableLink:focus-visible {
-  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
-  border-radius: 4px;
 }
 
 .primary {
@@ -214,7 +218,24 @@
   white-space: pre;
 }
 
-.accountInfo { display: inline-flex; align-items: center; gap: 2px; flex: none; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 22px; text-decoration: none; }
+.accountInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 10px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 22px;
+  text-decoration: none;
+}
+
+@media (hover: hover) {
+  .accountInfo:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
 
 .bonusValue {
   display: flex;

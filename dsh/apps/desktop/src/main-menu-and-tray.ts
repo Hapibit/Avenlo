@@ -1,5 +1,6 @@
 /** Application menu, Windows/Linux popup menus, tray, background notice, and quit confirmation for Electron main. */
 
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   app,
@@ -36,6 +37,7 @@ export interface MainShellChromeOptions {
   readonly isQuitting: () => boolean
   readonly showAbout: () => Promise<void>
   readonly openUpdatePrompt: (manual?: boolean) => Promise<void>
+  readonly hasUpdateSource?: () => boolean
   readonly quitWithoutConfirmation: () => void
   readonly focusPrimaryWindow: (secondLaunch?: boolean) => void
   readonly getMainWindow: () => BrowserWindow | undefined
@@ -57,13 +59,24 @@ export interface MainShellChrome {
   readonly quitConfirmation: DesktopQuitConfirmation
 }
 
+/**
+ * Whether this Electron process has an explicitly enabled packaged update source.
+ * @returns true when auto-update is enabled, the app is packaged, and `app-update.yml` exists.
+ */
+export function hasPackagedUpdateSource(): boolean {
+  return process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1'
+    && app.isPackaged
+    && existsSync(join(process.resourcesPath, 'app-update.yml'))
+}
+
 /** Initialize Electron About panel, application menu, Windows/Linux popup menu & appearance IPC, tray, and quit confirmation. */
 export async function createMainShellChrome(options: MainShellChromeOptions): Promise<MainShellChrome> {
+  const hasUpdateSource = options.hasUpdateSource ?? hasPackagedUpdateSource
   const applicationIconPath = options.development
     ? join(app.getAppPath(), 'resources', 'icon-windows.png')
     : join(process.resourcesPath, 'icon.png')
   app.setAboutPanelOptions({
-    applicationName: 'DeepSeek Harness',
+    applicationName: 'Avenlo',
     applicationVersion: app.getVersion(),
     // The release has no separate build number; omit Electron's bundle version.
     version: '',
@@ -123,41 +136,47 @@ export async function createMainShellChrome(options: MainShellChromeOptions): Pr
       default: return { role: 'quit' }
     }
   }
-  const applicationItems = (): MenuItemConstructorOptions[] => [
-    process.platform === 'win32' || process.platform === 'linux'
-      ? {
-        label: options.currentDesktopLocale().messages.aboutMenu,
-        click: () => { void options.showAbout().catch((error: unknown) => { console.error(error) }) },
-      }
-      : { label: options.currentDesktopLocale().messages.aboutMenu, role: 'about' },
-    { type: 'separator' },
-    options.shortcuts.settingsMenuItem(
-      options.currentDesktopLocale().messages.settingsMenu,
-      options.isEnteredWorkspace() && !options.isMandatory(),
-      () => { options.focusPrimaryWindow() },
-    ),
-    { type: 'separator' },
-    { label: options.currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void options.openUpdatePrompt(true) } },
-    ...process.platform === 'darwin' || process.platform === 'win32'
-      || (process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE && process.getuid?.() !== 0)
-      ? [{ label: options.currentDesktopLocale().messages.cliCommandMenu, click: () => { void options.commandManager.show() } }] : [],
-    { type: 'separator' },
-    ...options.development ? [
-      { label: options.currentDesktopLocale().messages.reloadPageMenu, role: 'reload' as const },
-      {
-        label: options.currentDesktopLocale().messages.restartAppHostMenu,
-        click: () => {
-          if (options.isQuitting()) return
-          app.relaunch({ args: relaunchArguments(process.argv) })
-          options.quitWithoutConfirmation()
+  const applicationItems = (): MenuItemConstructorOptions[] => {
+    const maintenanceItems: MenuItemConstructorOptions[] = [
+      ...(hasUpdateSource()
+        ? [{ label: options.currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void options.openUpdatePrompt(true) } }]
+        : []),
+      ...process.platform === 'darwin' || process.platform === 'win32'
+        || (process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE && process.getuid?.() !== 0)
+        ? [{ label: options.currentDesktopLocale().messages.cliCommandMenu, click: () => { void options.commandManager.show() } }] : [],
+    ]
+    return [
+      process.platform === 'win32' || process.platform === 'linux'
+        ? {
+          label: options.currentDesktopLocale().messages.aboutMenu,
+          click: () => { void options.showAbout().catch((error: unknown) => { console.error(error) }) },
+        }
+        : { label: options.currentDesktopLocale().messages.aboutMenu, role: 'about' },
+      { type: 'separator' },
+      options.shortcuts.settingsMenuItem(
+        options.currentDesktopLocale().messages.settingsMenu,
+        options.isEnteredWorkspace() && !options.isMandatory(),
+        () => { options.focusPrimaryWindow() },
+      ),
+      ...(maintenanceItems.length > 0 ? [{ type: 'separator' as const }, ...maintenanceItems] : []),
+      { type: 'separator' },
+      ...options.development ? [
+        { label: options.currentDesktopLocale().messages.reloadPageMenu, role: 'reload' as const },
+        {
+          label: options.currentDesktopLocale().messages.restartAppHostMenu,
+          click: () => {
+            if (options.isQuitting()) return
+            app.relaunch({ args: relaunchArguments(process.argv) })
+            options.quitWithoutConfirmation()
+          },
         },
-      },
-    ] : [],
-    { role: 'toggleDevTools', label: options.currentDesktopLocale().messages.toggleDevToolsMenu },
-    { type: 'separator' },
-    ...hideCommands(),
-    quitMenuItem(),
-  ]
+      ] : [],
+      { role: 'toggleDevTools', label: options.currentDesktopLocale().messages.toggleDevToolsMenu },
+      { type: 'separator' },
+      ...hideCommands(),
+      quitMenuItem(),
+    ]
+  }
   const devToolsF12Shortcut: MenuItemConstructorOptions = { role: 'toggleDevTools', visible: false, accelerator: 'F12' }
   const windowsDevToolsShortcuts: MenuItemConstructorOptions[] = [
     { role: 'toggleDevTools', visible: false },

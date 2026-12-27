@@ -2,7 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, IconChecklistOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isImeComposing, useAvenloVirtualizer } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { resolveDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
 import type { MemoryChangeSubscription, PersonalTodo, PersonalTodoActions } from './types.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
@@ -13,6 +13,7 @@ export const TODO_TEXT_MAX = 200
 
 interface Props {
   active: boolean
+  locale?: string | undefined
   t: (key: MemoryKey) => string
   actions?: PersonalTodoActions
   refreshKey?: number
@@ -128,7 +129,7 @@ const TodoRow = memo(function TodoRow({
 })
 
 /** @param props 待办 Host 回调与页面可见状态。 @returns 同一份个人待办的用户界面。 */
-export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges }: Props) {
+export function PersonalTodos({ active, locale = 'zh', t, actions, refreshKey, subscribeChanges }: Props) {
   const [items, setItems] = useState<readonly PersonalTodo[]>([])
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
@@ -298,7 +299,7 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
     }, 60_000)
     return () => { clearInterval(timer) }
   }, [active])
-  const diaryLocale = useMemo(() => detectDiaryLocale(t('close')), [t])
+  const diaryLocale = useMemo(() => resolveDiaryLocale(locale), [locale])
   const pending = useMemo(
     () => sortPendingTodos(items.filter(item => !item.done), nowMs),
     [items, nowMs],
@@ -392,6 +393,10 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
       onConfirmRemove={handleConfirmRemove}
     />
   )
+  const emptyText = t('todoEmpty')
+  const emptyEnterHint = /[\u4e00-\u9fff]/u.test(emptyText)
+    ? '在上方输入待办后按回车，即可快速添加'
+    : 'Type a to-do above and press Enter to add it quickly.'
   const clean = text.trim()
   const tooLong = Array.from(clean).length > TODO_TEXT_MAX
   const dueAt = due ? new Date(due).getTime() : null
@@ -471,9 +476,13 @@ export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges
     </form>
     {tooLong && <p className={css.status} role="alert">{t('todoTooLong').replace('{count}', String(TODO_TEXT_MAX))}</p>}
     {state === 'loading' && <p role="status" className={css.status}>{t('loading')}</p>}
-    {state === 'ready' && items.length === 0 && <div className={css.empty}>
-      <span aria-hidden="true"><IconChecklistOutlineRegular size={26} /></span>
-      <p>{t('todoEmpty')}</p></div>}
+    {state === 'ready' && items.length === 0 && (
+      <div className={css.empty}>
+        <span aria-hidden="true"><IconChecklistOutlineRegular size={26} /></span>
+        <p className={css.emptyTitle}>{emptyText}</p>
+        <p className={css.emptyHint}>{emptyEnterHint}</p>
+      </div>
+    )}
     {pending.length > 0 && <section className={css.group} aria-label={t('lifePending')}>
       <div className={css.groupHeader}>
         <span className={css.groupTitleMeta}>

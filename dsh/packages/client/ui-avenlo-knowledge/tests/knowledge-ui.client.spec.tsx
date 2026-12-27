@@ -920,7 +920,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     })
     expect(container.textContent).toContain(formatZh('statusUnavailable'))
     await act(async () => { container.querySelector('button')?.click() })
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('workspace access denied')
+    const alertText = document.querySelector('[role="alert"]')?.textContent ?? ''
+    expect(alertText).toContain(zh.errorAccessDenied)
+    expect(alertText).not.toContain('workspace access denied')
     expect(status).not.toHaveBeenCalled()
   })
 
@@ -943,7 +945,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     expect(container.textContent).toContain('状态不可用')
     await act(async () => { container.querySelector('button')?.click() })
     expect(status).toHaveBeenCalledTimes(1)
-    expect(document.querySelector('[role="alert"]')?.textContent ?? '').toContain('synthetic status failure')
+    const statusAlertText = document.querySelector('[role="alert"]')?.textContent ?? ''
+    expect(statusAlertText).toContain(zh.errorUnexpected)
+    expect(statusAlertText).not.toContain('synthetic status failure')
     const retry = [...document.body.querySelectorAll('button')].find(button => button.textContent === '重试状态')
     expect(retry).toBeDefined()
     await act(async () => { retry?.click() })
@@ -1931,7 +1935,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       await act(async () => { askPageBtn.click() })
       expect(failingPrefill).toHaveBeenCalledTimes(1)
       expect(pdfDialog.hasAttribute('open')).toBe(true)
-      expect(pdfDialog.querySelector('[role="alert"]')?.textContent).toContain('draft channel busy')
+      const prefillAlertText = pdfDialog.querySelector('[role="alert"]')?.textContent ?? ''
+      expect(prefillAlertText).toContain(zh.errorUnexpected)
+      expect(prefillAlertText).not.toContain('draft channel busy')
     } finally {
       vi.unstubAllGlobals()
       showModalSpy.mockRestore()

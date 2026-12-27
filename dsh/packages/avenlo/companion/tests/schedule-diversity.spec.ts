@@ -107,6 +107,12 @@ describe('companion daily schedule diversity (M3)', () => {
     expect(allWeekLocations).toContain('社区旧书店')
     expect(allMorningActivities.size).toBeGreaterThanOrEqual(5)
     expect(allAfternoonActivities.size).toBeGreaterThanOrEqual(5)
+    const fullWeekText = plans.flatMap(p => p.items.map(item => `${item.location}:${item.detail}`)).join('\n')
+    expect(fullWeekText).not.toContain('拉上窗帘调暗灯光')
+    expect(fullWeekText).not.toContain('不熬夜透支精神')
+    expect(fullWeekText).toContain('豆光烘焙')
+    expect(fullWeekText).toContain('洋桔梗')
+    expect(fullWeekText).toContain('番茄肥牛锅')
 
     // Seasonal texture varies across Spring / Summer / Autumn / Winter
     const spring = builtinDayPlan('2026-04-15', now)
@@ -321,6 +327,8 @@ describe('companion daily schedule diversity (M3)', () => {
     expect(tomorrowPrompt).not.toContain('2026-11-06[上周同星期]')
     expect(tomorrowPrompt).not.toContain('在虚拟小屋')
     expect(tomorrowPrompt).toContain('严禁编造')
+    expect(tomorrowPrompt).toContain('豆光烘焙')
+    expect(tomorrowPrompt).toContain('严禁使用「出门散步」')
   })
 
   it('removes virtual-cottage confinement from instruction() and scheduledInstruction() while keeping anti-fabrication boundaries', async () => {

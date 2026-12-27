@@ -38,7 +38,7 @@
 }
 
 .emptyHint { color: var(--health-ink-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.heroBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; padding: 10px 16px 10px 20px; }
+.heroBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; padding: 10px 20px; }
 .scoreCluster { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 140px; }
 .ringWrap {
   --ring-size: 42px;
@@ -54,7 +54,6 @@
   height: var(--ring-size);
   border-radius: 50%;
   corner-shape: round;
-  background: radial-gradient(closest-side, transparent 58%, color-mix(in srgb, var(--health-meter-fill) 10%, transparent));
 }
 
 .healthPanel[data-compact="true"] .ringWrap { --ring-size: 38px; --ring-thickness: 3px; }
@@ -201,8 +200,7 @@
 
 .headerActions { display: flex; align-items: center; flex-wrap: wrap; justify-content: end; gap: 4px; max-width: 100%; margin-left: auto; }
 
-.detailsAction,
-.refreshAction {
+.detailsAction {
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -222,19 +220,10 @@
   cursor: pointer;
 }
 
-.refreshAction:disabled,
 .inlineAction:disabled { opacity: 0.45; cursor: default; }
 
-.refreshAction { width: 36px; padding: 0; }
 .detailsAction[aria-expanded="true"] .chevron { transform: rotate(180deg); }
-.detailsAction:focus-visible,
-.refreshAction:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 2px; }
-.refreshIcon { flex: none; }
-
-@keyframes healthRefreshSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
+.detailsAction:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 2px; }
 
 .hygieneCta {
   border-color: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, var(--dsw-alias-border-l2));
@@ -297,7 +286,7 @@
 }
 
 .accordion[open] > .accordionSummary::before { transform: rotate(0deg); }
-.accordionSummary:focus-visible { outline-style: solid; outline-offset: -2px; }
+.accordionSummary:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: -2px; }
 .accordionLabel { flex: 1; min-width: 0; }
 .accordionCount { flex: none; color: var(--health-ink-3); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .accordionCount[data-tone="warn"] { color: var(--health-warn-ink); }
@@ -371,7 +360,7 @@
 .inlineActionDanger { color: var(--health-error-ink); }
 
 .inlineAction:focus-visible,
-.topicChip:focus-visible { outline-style: solid; outline-offset: 2px; }
+.topicChip:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 2px; }
 
 .topicGrid { display: flex; flex-wrap: wrap; gap: 4px 10px; }
 
@@ -399,8 +388,8 @@
 .topicCount { flex: none; color: var(--health-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 @container (max-width: 719px) {
-  .heroBar { padding: 10px 12px 10px 16px; gap: 8px; }
-  .metrics { padding: 10px 12px; }
+  .heroBar { padding: 10px 16px; gap: 8px; }
+  .metrics { padding: 10px 16px; }
   .kpiItem { flex-direction: column; padding: 4px 8px; text-align: center; }
   .kpiLabel { font-size: 12px; }
   .accordionSummary { padding-inline: 16px; }
@@ -422,8 +411,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .kpiItem[data-interactive="true"]:hover { background: var(--dsw-alias-interactive-bg-hover); }
-  .detailsAction:hover,
-  .refreshAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--health-ink-1); }
+  .detailsAction:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--health-ink-1); }
   .accordionSummary:hover { color: var(--health-ink-1); background: color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, transparent); }
   .accordionSummary:hover::before { background: var(--health-ink-1); }
   .inlineAction:hover:not(:disabled),
@@ -441,7 +429,6 @@
     .healthMeter { --health-ring-value: 0; }
   }
   .chevron { transition: transform 150ms ease; }
-  .refreshAction[data-loading="true"] .refreshIcon { animation: healthRefreshSpin 780ms linear infinite; }
   .kpiItem[data-interactive="true"] { transition: background-color 140ms ease; }
   .accordionSummary::before { transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease; }
   .accordion { interpolate-size: allow-keywords; }
@@ -455,11 +442,9 @@
   }
   .accordion[open]::details-content { block-size: auto; opacity: 1; }
   .detailsAction,
-  .refreshAction,
   .inlineAction,
   .topicChip,
   .kpiTrigger { transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1); }
-  .refreshAction:active:not(:disabled),
   .inlineAction:active:not(:disabled),
   .topicChip:active:not(.topicChipStatic),
   .kpiTrigger:active { transform: scale(0.97); }

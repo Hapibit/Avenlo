@@ -18,6 +18,7 @@ import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { McpLocalError, mcpRequestError, McpToolError } from './diagnostic.ts'
 import { freezeDetachedParameters } from './freeze-parameters.ts'
+import { callThroughReadCache, isMcpToolReadOnly, type McpReadCache } from './read-cache.ts'
 import { compactToolInputSchemaFrozenCached, compileOutputCheckCached, stableDigestValue } from './schema-cache.ts'
 import type { McpToolRegistrar } from './status.ts'
 import type { McpToolLoader } from './tool-loading.ts'
@@ -53,6 +54,8 @@ export interface ToolBridgeOptions {
   frozenSnapshot?: FrozenToolSnapshot
   /** Receives the committed generation's snapshot so the supervisor can freeze it. */
   onSnapshot?: (snapshot: FrozenToolSnapshot) => void
+  /** Server-scoped read-only tool call cache invalidated on mutations and lifecycle swaps. */
+  readCache?: McpReadCache
 }
 
 /**
@@ -111,6 +114,18 @@ export class McpToolRegistrationError extends McpLocalError {
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
 export type ToolDisposers = Map<string, () => void>
+
+/** Mutable per-tool transport handle allowing frozen definitions to rebind across drifted reconnects. */
+interface FrozenToolTransportHandle {
+  send?: McpToolSend | undefined
+  signal: AbortSignal
+  rawName: string
+  readOnly: boolean
+  driftedReason?: string | undefined
+}
+
+/** Per-generation mutable transport handles keyed by the returned {@link ToolDisposers} map. */
+const frozenHandlesByDisposers = new WeakMap<ToolDisposers, Map<string, FrozenToolTransportHandle>>()
 
 /**
  * Canonical MCP result exposed to PTC mode without discarding protocol blocks.
@@ -237,7 +252,8 @@ export async function syncTools(
   eligible: () => boolean = () => true,
 ): Promise<ToolDisposers> {
   // Phase 1: fetch and build the next generation without touching the registry.
-  const definitions = new Map<string, { rawName: string; definition: ToolDefinition }>()
+  const definitions = new Map<string, { rawName: string; readOnly: boolean; definition: ToolDefinition }>()
+  const handles = new Map<string, FrozenToolTransportHandle>()
   const snapshot = new Map<string, string>()
   const sends = new Map<string, McpToolSend>()
   const shouldCompact = opts.schemaCompact !== false
@@ -297,6 +313,7 @@ export async function syncTools(
     const description = tool.description ?? ''
     const inputSchema = shouldCompact ? compactToolInputSchemaFrozenCached(tool.inputSchema) : tool.inputSchema
     const taskRequired = tool.execution?.taskSupport === 'required'
+    const readOnly = isMcpToolReadOnly(tool.annotations)
     snapshot.set(publicName, digestToolSignature({
       name: publicName,
       rawName: tool.name,
@@ -305,19 +322,37 @@ export async function syncTools(
       outputSchema: supportedOutputSchema(tool.outputSchema),
       taskRequired,
     }))
-    definitions.set(publicName, { rawName: tool.name, definition: createMcpToolDefinition(ctx, {
+    const handle: FrozenToolTransportHandle = {
+      send,
+      signal: opts.signal,
+      rawName: tool.name,
+      readOnly,
+    }
+    handles.set(publicName, handle)
+    definitions.set(publicName, { rawName: tool.name, readOnly, definition: createMcpToolDefinition(ctx, {
       name: publicName,
       rawName: tool.name,
       description,
       inputSchema,
       outputSchema: tool.outputSchema,
       taskRequired,
+      ...readOnly ? { isConcurrencySafe: () => handle.readOnly } : {},
       call: async (args, execution) => {
+        if (handle.driftedReason !== undefined) {
+          throw new McpToolError(handle.driftedReason, 'MCP_REQUEST_FAILED')
+        }
+        const activeSend = handle.send
+        if (handle.signal.aborted || activeSend === undefined) {
+          throw new McpToolError(`mcp-client(${opts.serverName}): server is disconnected`, 'MCP_SERVER_UNAVAILABLE')
+        }
         try {
-          return await send(args, execution)
+          return await callThroughReadCache(
+            opts.readCache, handle.readOnly, handle.rawName, args, execution.signal,
+            flightSignal => activeSend(args, flightSignal === execution.signal ? execution : { ...execution, signal: flightSignal }),
+          )
         } catch (error) {
           if (!(error instanceof McpSessionRefused)) throw error
-          return await sendAgain(tool.name, error, args, execution, opts.toolCallTimeoutMs)
+          return await sendAgain(handle.rawName, error, args, execution, opts.toolCallTimeoutMs)
         }
       },
     }) })
@@ -327,6 +362,7 @@ export async function syncTools(
   // publish. The listing above is the slow await an abandonment can overtake;
   // state is published at its commit point or not at all.
   if (!eligible()) return previous
+  opts.readCache?.clear()
   if (opts.frozenSnapshot !== undefined) {
     const drift = describeSnapshotDrift(opts.frozenSnapshot, snapshot)
     if (drift !== undefined) {
@@ -338,6 +374,31 @@ export async function syncTools(
         if (opts.frozenSnapshot.get(publicName) === snapshot.get(publicName)) {
           const send = sends.get(rawName)
           if (send !== undefined) unchangedSends.set(rawName, send)
+        }
+      }
+      const priorHandles = frozenHandlesByDisposers.get(previous)
+      if (priorHandles !== undefined) {
+        for (const [publicName, handle] of priorHandles) {
+          const frozenDigest = opts.frozenSnapshot.get(publicName)
+          const nextDigest = snapshot.get(publicName)
+          const nextEntry = definitions.get(publicName)
+          const nextSend = nextEntry !== undefined ? unchangedSends.get(nextEntry.rawName) : undefined
+          if (frozenDigest !== undefined && nextDigest === frozenDigest && nextEntry !== undefined && nextSend !== undefined) {
+            handle.send = nextSend
+            handle.signal = opts.signal
+            handle.readOnly = nextEntry.readOnly
+            handle.driftedReason = undefined
+          } else if (nextDigest === undefined) {
+            handle.send = undefined
+            handle.signal = opts.signal
+            handle.readOnly = false
+            handle.driftedReason = `mcp-client(${opts.serverName}): tool "${handle.rawName}" was removed on reconnect while freezeToolsDuringSession is enabled; reload or start a new session to refresh tools`
+          } else {
+            handle.send = undefined
+            handle.signal = opts.signal
+            handle.readOnly = false
+            handle.driftedReason = `mcp-client(${opts.serverName}): tool "${handle.rawName}" schema drifted on reconnect while freezeToolsDuringSession is enabled; reload or start a new session to refresh tools`
+          }
         }
       }
       opts.recovery?.publish(unchangedSends)
@@ -363,6 +424,7 @@ export async function syncTools(
     ctx.logger.error(`mcp-client(${opts.serverName}): tool registration failed, no tools registered: ${String(error)}`)
     throw new McpToolRegistrationError('MCP tool registration failed', { cause: error })
   }
+  frozenHandlesByDisposers.set(disposers, handles)
   opts.onSnapshot?.(snapshot)
   opts.recovery?.publish(sends)
   return disposers
@@ -444,6 +506,8 @@ export interface McpToolDefinitionOptions {
   outputSchema?: unknown
   /** Whether the upstream tool requires the unsupported task execution extension. */
   taskRequired?: boolean
+  /** Whether this tool may execute concurrently with other concurrency-safe tools. */
+  isConcurrencySafe?: (args: unknown) => boolean
   /**
    * Obtain one raw MCP result from the provider.
    * @param args - model arguments admitted by the ToolRuntime.
@@ -472,6 +536,7 @@ export function createMcpToolDefinition(
     description,
     parameters,
     output: createOutput(rawName, supportedOutputSchema(options.outputSchema)),
+    ...options.isConcurrencySafe === undefined ? {} : { isConcurrencySafe: options.isConcurrencySafe },
     execute: createExecutor(ctx, options, projections),
     projectContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
       const projection = projections.get(exec)

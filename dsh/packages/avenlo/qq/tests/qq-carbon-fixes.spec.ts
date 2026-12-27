@@ -418,12 +418,19 @@ describe('Carbon-Fix Worker D regressions', () => {
 
     expect(calls).toHaveLength(2)
     expect(calls[1]!.system).toBe(calls[0]!.system)
+    const expectedSharedStaticSystem = buildQqStaticSystemPrompt(principal, {
+      suppliedCapabilities: ['sticker_send', 'voice_say'],
+      companionContext: liveCtx,
+    })
+    expect(calls[0]!.system).toBe(expectedSharedStaticSystem)
     expect(calls[0]!.system).toContain('篇幅偏好:short；调皮度:25/100')
     expect(calls[0]!.system).not.toContain('平静')
     expect(calls[0]!.system).not.toContain('翻看笔记')
-    expect(calls[0]!.system).not.toContain('阿明')
+    expect(calls[0]!.system).not.toContain('current_address_hint')
+    expect(calls[0]!.system).not.toContain('proactive_reachout_mode')
     expect(calls[0]!.system).not.toContain('爬山')
     expect(calls[0]!.user).toContain('current_address_hint: 阿明')
+    expect(calls[0]!.user).toContain('proactive_reachout_mode: true')
     expect(calls[0]!.user).toContain('当前关系阶段：熟络（自然温和，少客套）')
     expect(calls[0]!.user).toContain('记得主人熬夜会头疼')
     expect(calls[0]!.user).toContain('主人周末常去爬山')

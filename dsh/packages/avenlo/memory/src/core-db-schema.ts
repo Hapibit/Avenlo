@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS memory_meta (
 );
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
+  fact_id TEXT,
   status TEXT NOT NULL,
   category TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -173,6 +174,8 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS idx_memories_status_scope ON memories(status, scope_kind, scope_id);
 CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at);
+CREATE INDEX IF NOT EXISTS idx_memories_fact_id ON memories(fact_id);
+CREATE INDEX IF NOT EXISTS idx_memories_status_updated ON memories(status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS memory_drafts (
   id TEXT PRIMARY KEY,
@@ -532,6 +535,20 @@ CREATE TABLE IF NOT EXISTS token_usage_live_events (
 );
 `
 
+function ensureMemoriesFactIdColumn(db: DatabaseSync): void {
+  const cols = db.prepare('PRAGMA table_info(memories)').all() as { name?: unknown }[]
+  if (cols.length === 0) return
+  if (!cols.some(col => col.name === 'fact_id')) {
+    db.exec('ALTER TABLE memories ADD COLUMN fact_id TEXT;')
+  }
+}
+
+function backfillMemoriesFactId(db: DatabaseSync): void {
+  if (db.prepare('SELECT 1 FROM memories WHERE fact_id IS NULL LIMIT 1').get() !== undefined) {
+    db.exec("UPDATE memories SET fact_id = json_extract(payload_json, '$.factId') WHERE fact_id IS NULL;")
+  }
+}
+
 function upgradeMemoryTombstonesSchema(db: DatabaseSync): void {
   const cols = db.prepare('PRAGMA table_info(memory_tombstones)').all() as { name?: unknown }[]
   if (cols.length === 0) return
@@ -551,7 +568,9 @@ function dropDeprecatedCardTokensTable(db: DatabaseSync): void {
  * @param db - 已打开的可写 `DatabaseSync` 实例。
  */
 export function initAvenloCoreSchema(db: DatabaseSync): void {
+  ensureMemoriesFactIdColumn(db)
   db.exec(AVENLO_CORE_SCHEMA_SQL)
+  backfillMemoriesFactId(db)
   dropDeprecatedCardTokensTable(db)
   upgradeMemoryTombstonesSchema(db)
   upgradeMemoriesCascadeTriggers(db)

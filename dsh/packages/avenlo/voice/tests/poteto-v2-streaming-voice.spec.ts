@@ -342,7 +342,7 @@ describe('Poteto v2 A2: Full-Streaming Voice & Ultra-Low-Latency Skydive', () =>
       captureSkydiveInitialFrame,
     })
 
-    const call = await registry.start({ sessionId: 'skydive-ultra-fast', skydive: true })
+    const call = await registry.start({ sessionId: 'skydive-ultra-fast', skydive: true, shareScreen: true })
     cleanups.push(() => call.close())
 
     providerEvents.onEvent({ type: 'user.speech.started', itemId: 'u-fast-1' })
@@ -617,7 +617,7 @@ describe('Poteto v2 A2: Full-Streaming Voice & Ultra-Low-Latency Skydive', () =>
       captureSkydiveInitialFrame,
     })
 
-    const call = await registry.start({ sessionId: 'skydive-webrtc-prefetch', skydive: true })
+    const call = await registry.start({ sessionId: 'skydive-webrtc-prefetch', skydive: true, shareScreen: true })
     cleanups.push(() => call.close())
 
     providerEvents.onEvent({ type: 'user.speech.started', itemId: 'u-rtc-1' })

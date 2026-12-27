@@ -35,6 +35,7 @@ import { ConversationController, UnsupportedImageMediaTypeError, isImageMediaTyp
 import type { IConversation } from './service.ts'
 import { ComposerBlockRegistry } from './input/blocks.ts'
 import type { ComposerBlock } from './contract/composer-blocks.ts'
+import type { ComposerVoiceControls } from './contract/composer-voice-controls.ts'
 import { InputHub } from './input/hub.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
@@ -52,6 +53,12 @@ import { installStopShortcut } from './stop-shortcut.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ConversationKey } from './locales.ts'
+import {
+  installKnowledgeStatusBridge,
+  SESSION_AGGREGATE_TARGET,
+  sessionAggregateDefinition,
+  sessionAggregateViewDefinition,
+} from './session-aggregate-definition.ts'
 import { CONVERSATION_SETTINGS_NAMESPACE, type ConversationSettings } from '../submission-settings.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
@@ -96,6 +103,10 @@ const ABSENT_FILE_UPLOADS = {
   getSnapshot: () => EMPTY_FILE_UPLOADS,
   subscribe: () => () => {},
 }
+const INACTIVE_VOICE = {
+  getSnapshot: (): boolean => false,
+  subscribe: () => () => {},
+}
 
 /**
  * Browser-shell bridge reporting the harness-host path of a picked file. The
@@ -131,6 +142,26 @@ interface FileCommandRegistry {
   }): () => void
 }
 
+interface SettingsShellActions {
+  readonly openSection?: (id: string) => void
+  readonly open?: () => void
+}
+
+interface SettingsShellStoreHandle {
+  create?(): { readonly actions?: SettingsShellActions } | undefined
+}
+
+interface DynamicSlotEntriesReader {
+  entries(name: string): readonly { readonly store?: SettingsShellStoreHandle }[]
+}
+
+function isDynamicSlotEntriesReader(value: unknown): value is DynamicSlotEntriesReader {
+  return typeof value === 'object'
+    && value !== null
+    && 'entries' in value
+    && typeof value.entries === 'function'
+}
+
 /** Resolve the session-scoped Conversation action face, failing loud. */
 function scopedConversation(sessions: ISessions, id: SessionId): IConversation {
   const scoped = sessions.scope(id)
@@ -163,6 +194,9 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   uiConversation.userText.register(sessionReferenceRule)
   uiConversation.userText.register(collapseWhitespaceRule)
   uiConversation.userText.register(trimWhitespaceRule)
+  uiConversation.events.register(sessionAggregateDefinition)
+  uiConversation.views.register(sessionAggregateViewDefinition)
+  ctx.effect(() => installKnowledgeStatusBridge(), 'ui-conversation: knowledge status bridge')
   slots.registerFactory({
     name: 'conversation.user.text',
     scope: 'session',
@@ -301,6 +335,22 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
 
   const inputHub = new InputHub(ctx, t)
   const composerBlocks = new ComposerBlockRegistry()
+  let voiceControls: ComposerVoiceControls | undefined
+  const voiceRevision = createSnapshotStore(0)
+  const refreshVoice = (): void => { voiceRevision.set(voiceRevision.getSnapshot() + 1) }
+  ctx.inject(['composerVoiceControls'], (scope) => {
+    scope.effect(() => {
+      const controls = scope.composerVoiceControls
+      const unsubscribe = controls.subscribe(refreshVoice)
+      voiceControls = controls
+      refreshVoice()
+      return () => {
+        voiceControls = undefined
+        unsubscribe()
+        refreshVoice()
+      }
+    }, 'ui-conversation: composerVoiceControls')
+  })
 
   ctx.inject(['commandUi'], (scope) => {
     const commands = scope.get('commandUi') as FileCommandRegistry
@@ -322,6 +372,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       trackBinding(binding)
       const shell = inputHub.shellFor(binding)
       const conversation = uiConversation.binding(binding)
+      conversation.activate(SESSION_AGGREGATE_TARGET)
       restoreView(binding.sessionId)
       return {
         hooks: {
@@ -484,6 +535,30 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   }, ConversationSessionHeader)
 
   const fileIntake = createComposerFileIntake()
+  const hasAvailableModel = (): boolean => {
+    const directory = ctx.get('modelDirectories') as {
+      readonly catalogState?: {
+        getSnapshot(): {
+          readonly status?: string
+          readonly value?: { readonly groups?: readonly { readonly models?: readonly unknown[] }[] } | null
+        }
+      }
+    } | undefined
+    const snapshot = directory?.catalogState?.getSnapshot()
+    if (snapshot?.status !== 'ready' || snapshot.value == null) return true
+    return (snapshot.value.groups ?? []).some(group => (group.models?.length ?? 0) > 0)
+  }
+  const openModelSettings = (): void => {
+    const slotReader: unknown = slots
+    if (!isDynamicSlotEntriesReader(slotReader)) return
+    const first = slotReader.entries('sidebar.settings')[0]
+    const actions = first?.store?.create?.()?.actions
+    if (typeof actions?.openSection === 'function') {
+      actions.openSection('models')
+      return
+    }
+    actions?.open?.()
+  }
   const registerComposerBar = () => slots.register({
     name: 'conversation.composer.bar',
     locale: NS,
@@ -499,8 +574,11 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           retryFileUpload: undefined,
           toggleCommandMenu: undefined,
           stop: undefined,
+          hangUpVoice: undefined,
           retry: undefined,
           resumeQueue: undefined,
+          hasAvailableModel,
+          openModelSettings,
           hooks: {
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
@@ -508,6 +586,9 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             notices: ABSENT_NOTICES,
             lexicon: ABSENT_LEXICON,
             menuLauncher: ABSENT_MENU_LAUNCHER,
+            voiceActive: INACTIVE_VOICE,
+            voiceAvailable: INACTIVE_VOICE,
+            voiceHasError: INACTIVE_VOICE,
           },
         }
       }
@@ -580,8 +661,14 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             })
           },
         stop: () => { stop(sessionId) },
+        hangUpVoice: async () => {
+          const controls = voiceControls
+          if (controls?.isActive(sessionId)) await controls.hangUp(sessionId)
+        },
         retry: (failureSeq) => { inputHub.retry(sessionId, failureSeq) },
         resumeQueue: () => scopedConversation(sessions, sessionId).resumeQueue(),
+        hasAvailableModel,
+        openModelSettings,
         hooks: {
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
@@ -589,6 +676,18 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           notices: shell.notices,
           lexicon: shell.lexicon,
           menuLauncher: inputTriggers?.launcher ?? ABSENT_MENU_LAUNCHER,
+          voiceActive: {
+            getSnapshot: () => voiceControls?.isActive(sessionId) ?? false,
+            subscribe: listener => voiceRevision.subscribe(listener),
+          },
+          voiceAvailable: {
+            getSnapshot: () => voiceControls !== undefined,
+            subscribe: listener => voiceRevision.subscribe(listener),
+          },
+          voiceHasError: {
+            getSnapshot: () => voiceControls?.hasError?.(sessionId) ?? false,
+            subscribe: listener => voiceRevision.subscribe(listener),
+          },
         },
       }
     },

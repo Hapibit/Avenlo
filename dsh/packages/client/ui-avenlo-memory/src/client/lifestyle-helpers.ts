@@ -17,7 +17,7 @@ import type {
 } from './types.ts'
 
 /** 生活与身体子面板使用的本地化翻译函数。 */
-export type Translate = (key: LifeKey) => string
+export type Translate = (key: LifeKey, params?: Record<string, string | number>) => string
 
 /** 允许从面板触发的模拟内容生成动作类型。 */
 export type Generation = 'diary' | 'daily' | 'weekly' | 'monthly' | 'dayplan' | 'tomorrow' | 'schedule'
@@ -37,6 +37,7 @@ export type MeterTone = 'blue' | 'pink' | 'amber' | 'green' | 'orange' | 'rose' 
 export interface LifestylePanelsProps {
   currentDay?: string | undefined
   active?: boolean
+  locale?: string | undefined
   actionSessionId?: string | undefined
   sessionOptions?: readonly CompanionRootSessionOption[] | undefined
   readDayPlan?: (date: string, signal: AbortSignal) => Promise<DayPlan | null>

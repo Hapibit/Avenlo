@@ -245,7 +245,11 @@ describe('Stage B Fast Control, ROI Diff, Dry-Run, CoDrive Ripple & Settings Rem
     ctx.on('user-questions/request', async request => ({
       answers: request.questions.map(q => ({
         id: q.id,
-        selected: [q.id.includes('control') ? observation.CONTROL_ALLOW_SESSION_LABEL : observation.OBSERVE_ALLOW_SESSION_LABEL],
+        selected: [
+          q.id === 'avenlo-control-r2-consent'
+            ? observation.CONTROL_ALLOW_ONCE_LABEL
+            : q.id.includes('control') ? observation.CONTROL_ALLOW_SESSION_LABEL : observation.OBSERVE_ALLOW_SESSION_LABEL,
+        ],
       })),
     }))
 

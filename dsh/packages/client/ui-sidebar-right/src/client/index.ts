@@ -188,6 +188,54 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => registerSidebarShortcuts(ctx.shortcuts, controller, t, () => {
     void ctx.shortcuts.closeWindow().catch((error: unknown) => { console.error('Window close failed', error) })
   }), 'ui-sidebar-right: shortcuts')
+  ctx.effect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' || typeof window.removeEventListener !== 'function') return () => {}
+    const openFilesFallback = (): void => {
+      if (tabs.get('files') !== undefined) controller.openTab('files')
+      else if (!controller.isExpanded()) controller.toggleExpanded()
+    }
+    const matchesMountedSession = (detail: { readonly sessionId?: unknown } | undefined): boolean => {
+      const mounted = controller.mounted.getSnapshot()
+      return mounted !== undefined
+        && mounted.trim().length > 0
+        && typeof detail?.sessionId === 'string'
+        && detail.sessionId.trim().length > 0
+        && detail.sessionId === mounted
+    }
+    const onOpenRightbarFiles = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly sessionId?: unknown; readonly address?: unknown } | undefined>).detail
+      if (!matchesMountedSession(detail)) return
+      const address = typeof detail?.address === 'string' ? detail.address.trim() : ''
+      if (address.startsWith('dsh-resource://') && address.length > 'dsh-resource://'.length) {
+        try {
+          controller.openResource(address)
+          return
+        } catch (error) {
+          console.warn('Sidebar right resource open failed, falling back to files tab:', error)
+        }
+      }
+      try {
+        openFilesFallback()
+      } catch (error) {
+        console.warn('Sidebar right files fallback failed:', error)
+      }
+    }
+    const onCloseRightbar = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly sessionId?: unknown } | undefined>).detail
+      if (!matchesMountedSession(detail) || !controller.isExpanded()) return
+      try {
+        controller.toggleExpanded()
+      } catch (error) {
+        console.warn('Sidebar right close failed:', error)
+      }
+    }
+    window.addEventListener('avenlo:open-rightbar-files', onOpenRightbarFiles)
+    window.addEventListener('avenlo:close-rightbar', onCloseRightbar)
+    return () => {
+      window.removeEventListener('avenlo:open-rightbar-files', onOpenRightbarFiles)
+      window.removeEventListener('avenlo:close-rightbar', onCloseRightbar)
+    }
+  }, 'ui-sidebar-right: aggregate card bridge')
   if (typeof document !== 'undefined') ctx.effect(() => observeSidebarFocus(document), 'ui-sidebar-right: focus')
 
   ctx.effect(() => {

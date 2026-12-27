@@ -13,8 +13,8 @@ import {
   MAX_AUTO_STAGED_RECOVERY_PENDING_DRAFTS,
   type AutonomousRecoveryDraftInput,
 } from './experience.ts'
-import { pickDefined } from './internal-helpers.ts'
-import { computeEffectiveTier, selectExpiredShortTermIds } from './memory-governance.ts'
+import { errorMessage, pickDefined } from './internal-helpers.ts'
+import { computeEffectiveTier, selectExpiredShortTermIds, SHORT_TERM_PROMOTION_REUSE_THRESHOLD } from './memory-governance.ts'
 import { applyConflictResolutionInDocument } from './memory-governance-ops.ts'
 import { inspectMemoryHealth } from './memory-health.ts'
 import { buildMemoryTopicDirectory } from './memory-index-dir.ts'
@@ -145,7 +145,11 @@ export async function runStoreDreamHygiene(params: {
   readonly stageProposal: (proposal: MemoryProposal, signal: AbortSignal) => Promise<MemoryDraft | undefined>
 }): Promise<MemoryDreamHygieneResult> {
   const { resolvedView, signal, syncReadOnly, inspectHealth, getMemories, listApproved, getRecord, usageTracker, stageProposal } = params
-  await syncReadOnly().catch(() => false)
+  try {
+    await syncReadOnly()
+  } catch (error: unknown) {
+    console.warn('[avenlo-memory] runStoreDreamHygiene syncReadOnly fallback:', errorMessage(error))
+  }
   const resolveExpiredShortTerm = (): readonly MemoryId[] => {
     const activePool = resolvedView === undefined ? getMemories().records : listApproved(resolvedView)
     const pinnedIds = new Set(activePool.filter(r => params.isPinned?.(r.id) === true).map(r => r.id))
@@ -186,19 +190,28 @@ export async function runStoreDreamHygiene(params: {
   })
 }
 
-/** 在持锁文档中将过期零命中短期非置顶记忆安全标为 `stale_suspect`（豁免 `T0_OWNER` 与置顶条目）。 */
+/** 在持锁文档中将过期短期非置顶记忆安全标为 `stale_suspect`（豁免 `T0_OWNER` 与置顶条目；单次未晋升按双倍闲置窗口放行）。 */
 export function flagExpiredShortTermRecordsInDocument(
   document: MemoryDocument,
   ids: readonly MemoryId[],
   isFactPinned: (factId: MemoryId) => boolean,
+  nowMs: number = Date.now(),
+  maxIdleDays = 14,
 ): MemoryId[] {
   if (ids.length === 0) return []
+  const singleUseMaxIdleDays = Math.max(1, maxIdleDays) * 2
   const idSet = new Set(ids)
   const flagged: MemoryId[] = []
   for (const row of document.records) {
     if (!idSet.has(row.id) || row.status !== 'active' || row.trustTier === 'T0_OWNER') continue
     if (isFactPinned(row.factId)) continue
-    if ((row.reuseCount ?? row.useCount) > 0 || computeEffectiveTier(row) !== 'short_term') continue
+    const effectiveReuse = Math.max(row.reuseCount ?? 0, row.useCount)
+    if (effectiveReuse >= SHORT_TERM_PROMOTION_REUSE_THRESHOLD || computeEffectiveTier(row) !== 'short_term') continue
+    if (effectiveReuse > 0) {
+      const anchorMs = Date.parse(row.lastUsedAt || row.createdAt)
+      const idleDays = Number.isFinite(anchorMs) ? Math.max(0, (nowMs - anchorMs) / 86_400_000) : 0
+      if (idleDays < singleUseMaxIdleDays) continue
+    }
     row.status = 'stale_suspect'
     flagged.push(row.id)
   }

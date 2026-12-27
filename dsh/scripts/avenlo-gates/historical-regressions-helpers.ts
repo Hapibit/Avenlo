@@ -195,51 +195,167 @@ export function isDirectWebServerExpr(expr: ts.Expression): boolean {
   return false
 }
 
+/** Alias sets tracking `webServer` receivers and extracted `register`/`registerUpgrade` functions. */
+export interface WebServerBindingSets {
+  /** Local identifiers aliasing `webServer`, `*.webServer`, or `*.get('webServer')`. */
+  readonly webServerAliases: ReadonlySet<string>
+  /** Local identifiers aliasing `webServer.register`, `webServer.registerUpgrade`, or `.bind(...)` derivatives. */
+  readonly registerFnAliases: ReadonlySet<string>
+}
+
+/**
+ * Return whether an expression evaluates to a `webServer` service receiver or known local alias.
+ * @param expr - Expression to test.
+ * @param webServerAliases - Known local `webServer` alias identifiers.
+ * @returns `true` if `expr` references `webServer`, `*.webServer`, `*.get('webServer')`, or an alias.
+ */
+export function isWebServerReceiver(
+  expr: ts.Expression,
+  webServerAliases: ReadonlySet<string>,
+): boolean {
+  if (isDirectWebServerExpr(expr)) return true
+  const inner = unwrapTypeWrappers(expr)
+  return ts.isIdentifier(inner) && webServerAliases.has(inner.text)
+}
+
+/**
+ * Return whether an expression evaluates to `webServer.register`, `webServer.registerUpgrade`,
+ * an extracted/destructured alias of either, or a `.bind(...)` wrapper over one.
+ * @param expr - Expression to test.
+ * @param webServerAliases - Known local `webServer` alias identifiers.
+ * @param registerFnAliases - Known local `register`/`registerUpgrade` function alias identifiers.
+ * @param constants - Known static string constant bindings.
+ * @returns `true` if `expr` represents a `webServer` route/upgrade registration function.
+ */
+export function isWebServerRegisterMethodExpr(
+  expr: ts.Expression,
+  webServerAliases: ReadonlySet<string>,
+  registerFnAliases: ReadonlySet<string>,
+  constants: ReadonlyMap<string, string>,
+): boolean {
+  const inner = unwrapTypeWrappers(expr)
+  if (ts.isIdentifier(inner)) return registerFnAliases.has(inner.text)
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    const member = readMemberName(inner, constants)
+    return (member === 'register' || member === 'registerUpgrade')
+      && isWebServerReceiver(inner.expression, webServerAliases)
+  }
+  if (ts.isCallExpression(inner)) {
+    const callee = unwrapTypeWrappers(inner.expression)
+    if (
+      (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+      && readMemberName(callee, constants) === 'bind'
+    ) {
+      return isWebServerRegisterMethodExpr(callee.expression, webServerAliases, registerFnAliases, constants)
+    }
+  }
+  return false
+}
+
+/**
+ * Collect local `webServer` receiver aliases and destructured/assigned `register`/`registerUpgrade`
+ * function bindings via fixed-point traversal across variable declarations in `sf`.
+ * @param sf - Parsed TypeScript source file.
+ * @param constants - Known static string constant bindings.
+ * @returns Sets of `webServer` receiver aliases and registration method function aliases.
+ */
+export function collectWebServerBindings(
+  sf: ts.SourceFile,
+  constants: ReadonlyMap<string, string>,
+): WebServerBindingSets {
+  const webServerAliases = new Set<string>(['webServer'])
+  const registerFnAliases = new Set<string>()
+  const varDecls: ts.VariableDeclaration[] = []
+  const collectDecls = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && node.initializer !== undefined) varDecls.push(node)
+    ts.forEachChild(node, collectDecls)
+  }
+  collectDecls(sf)
+
+  const visitObjectBindingPattern = (
+    pattern: ts.ObjectBindingPattern,
+    parentIsWebServer: boolean,
+  ): boolean => {
+    let patternChanged = false
+    for (const el of pattern.elements) {
+      const propName = el.propertyName === undefined
+        ? (ts.isIdentifier(el.name) ? el.name.text : undefined)
+        : staticPropName(el.propertyName)
+      if (ts.isIdentifier(el.name)) {
+        if (propName === 'webServer' && !webServerAliases.has(el.name.text)) {
+          webServerAliases.add(el.name.text)
+          patternChanged = true
+        } else if (
+          parentIsWebServer
+          && (propName === 'register' || propName === 'registerUpgrade')
+          && !registerFnAliases.has(el.name.text)
+        ) {
+          registerFnAliases.add(el.name.text)
+          patternChanged = true
+        }
+      } else if (ts.isObjectBindingPattern(el.name)) {
+        if (visitObjectBindingPattern(el.name, propName === 'webServer')) {
+          patternChanged = true
+        }
+      }
+    }
+    return patternChanged
+  }
+
+  for (let pass = 0; pass < 8; pass += 1) {
+    let changed = false
+    for (const decl of varDecls) {
+      if (decl.initializer === undefined) continue
+      const init = unwrapTypeWrappers(decl.initializer)
+      if (ts.isIdentifier(decl.name)) {
+        if (isWebServerReceiver(init, webServerAliases) && !webServerAliases.has(decl.name.text)) {
+          webServerAliases.add(decl.name.text)
+          changed = true
+        } else if (
+          isWebServerRegisterMethodExpr(init, webServerAliases, registerFnAliases, constants)
+          && !registerFnAliases.has(decl.name.text)
+        ) {
+          registerFnAliases.add(decl.name.text)
+          changed = true
+        }
+      } else if (ts.isObjectBindingPattern(decl.name)) {
+        if (visitObjectBindingPattern(decl.name, isWebServerReceiver(init, webServerAliases))) {
+          changed = true
+        }
+      }
+    }
+    if (!changed) break
+  }
+
+  return { webServerAliases, registerFnAliases }
+}
+
 /**
  * Collect local variable names aliasing `webServer` within `sf`.
  * @param sf - Parsed TypeScript source file.
  * @returns Set of identifier names known to alias `webServer`.
  */
 export function collectWebServerAliases(sf: ts.SourceFile): Set<string> {
-  const aliases = new Set<string>(['webServer'])
-  const visit = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
-      if (ts.isIdentifier(node.name) && isDirectWebServerExpr(node.initializer)) {
-        aliases.add(node.name.text)
-      } else if (ts.isObjectBindingPattern(node.name)) {
-        for (const el of node.name.elements) {
-          const propName = el.propertyName === undefined
-            ? (ts.isIdentifier(el.name) ? el.name.text : undefined)
-            : staticPropName(el.propertyName)
-          if (propName === 'webServer' && ts.isIdentifier(el.name)) aliases.add(el.name.text)
-        }
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(sf)
-  return aliases
+  return new Set(collectWebServerBindings(sf, new Map()).webServerAliases)
 }
 
 /**
- * Return whether `call` invokes `webServer.register(...)` or `webServer.registerUpgrade(...)`.
+ * Return whether `call` invokes `webServer.register(...)`, `webServer.registerUpgrade(...)`,
+ * or an extracted/destructured/bound alias of either method.
  * @param call - Call expression to inspect.
  * @param aliases - Known local `webServer` alias identifiers.
  * @param constants - Known static string constant bindings.
+ * @param registerFnAliases - Optional local `register`/`registerUpgrade` function alias identifiers.
  * @returns `true` if `call` registers a route or upgrade handler on `webServer`.
  */
 export function isWebServerRegisterCall(
   call: ts.CallExpression,
   aliases: ReadonlySet<string>,
   constants: ReadonlyMap<string, string>,
+  registerFnAliases: ReadonlySet<string> = new Set(),
 ): boolean {
   const callee = unwrapTypeWrappers(call.expression)
-  if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return false
-  const method = readMemberName(callee, constants)
-  if (method !== 'register' && method !== 'registerUpgrade') return false
-  if (isDirectWebServerExpr(callee.expression)) return true
-  const receiver = unwrapTypeWrappers(callee.expression)
-  return ts.isIdentifier(receiver) && aliases.has(receiver.text)
+  return isWebServerRegisterMethodExpr(callee, aliases, registerFnAliases, constants)
 }
 
 /**

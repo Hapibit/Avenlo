@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import { packageTarget, parseDesktopPackageInvocation } from '../scripts/package-target.ts'
+import { hasDotnetSdk } from '../scripts/desktop-toolchain-preflight.ts'
 import { withMacOSNotarizationProxy } from '../scripts/macos-notarization-proxy.ts'
 import { packageMacOSArtifacts } from '../scripts/package-macos.ts'
 import { withWindowsSigningStage } from '../scripts/windows-signing-stage.mjs'
@@ -22,9 +23,13 @@ vi.mock('../scripts/windows-signature-cache-directory.mjs', () => ({
   resolveWindowsSignatureCacheDirectory: vi.fn(() => 'C:\\fixture-cache'),
 }))
 
-// The real environment probes the build host for Visual Studio; this one records the requested target.
+// The real environment probes the build host for Visual Studio and .NET SDK; keep tests host-independent.
 vi.mock('../scripts/native-package-builds.mjs', () => ({
   nativeBuildEnvironment: vi.fn((arch: string, environment: NodeJS.ProcessEnv) => ({ ...environment, VSCMD_ARG_TGT_ARCH: arch })),
+}))
+vi.mock('../scripts/desktop-toolchain-preflight.ts', () => ({
+  hasDotnetSdk: vi.fn(async () => true),
+  requireDesktopToolchain: vi.fn(async () => {}),
 }))
 
 const buildHelper = (arch: string) => `--dir packages/computer-use/cua-windows run build:native:${arch}`
@@ -36,7 +41,11 @@ vi.mock('node:fs', async importOriginal => ({
   rmSync: vi.fn(), mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), appendFileSync: vi.fn(),
 }))
 
-afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks() })
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.clearAllMocks()
+  vi.mocked(hasDotnetSdk).mockResolvedValue(true)
+})
 
 const environment = { DSH_DESKTOP_APP_ID: 'com.example.test', DSH_DESKTOP_AUTO_UPDATE_ENV: 'test',
   DOWNLOAD_TEST_ORIGIN: 'https://updates.example.com', DOWNLOAD_TEST_RELEASE_ID: '0123456789abcdef0123456789abcdef',
@@ -107,6 +116,22 @@ it.each([
     const nativeCall = run.run.mock.calls.find(([stage]) => stage === native)!
     expect(nativeCall[3].env).not.toHaveProperty('DSH_DESKTOP_WINDOWS_TOKEN_PIN')
   }
+})
+
+it.each([['win-x64', 'x64'], ['win-arm64', 'arm64']] as const)('skips disabled cua-windows helper for unsigned %s when .NET SDK is absent while still building non-unsigned modes', async (target, arch) => {
+  vi.mocked(hasDotnetSdk).mockResolvedValue(false)
+  const unsigned = supervisor()
+  await packageTarget(parseDesktopPackageInvocation([target, '--unsigned'], 'win32', 'x64'), environment, unsigned.run)
+  expect(unsigned.stages).not.toContain(buildHelper(arch))
+  expect(unsigned.stages).toContain(buildCaptureHelper(arch))
+  const preparePackages = unsigned.run.run.mock.calls.find(([stage]) => stage === 'run prepare:packages')
+  expect(preparePackages?.[3].env.DSH_DESKTOP_SKIP_CUA_WINDOWS).toBe('1')
+  const prepareDsh = unsigned.run.run.mock.calls.find(([stage]) => stage.startsWith('run prepare:dsh'))
+  expect(prepareDsh?.[3].env.DSH_DESKTOP_SKIP_CUA_WINDOWS).toBe('1')
+
+  const prepareOnly = supervisor()
+  await packageTarget(parseDesktopPackageInvocation([target, '--prepare-only'], 'win32', 'x64'), environment, prepareOnly.run)
+  expect(prepareOnly.stages).toContain(buildHelper(arch))
 })
 
 it.each(['pack', 'runtime'] as const)('overlaps Windows preparation and waits for both before signing when %s finishes first', async (first) => {

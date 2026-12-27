@@ -1,11 +1,10 @@
 import type React from 'react'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useId } from 'react'
 import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { HomeChoices } from '../HomeCard.tsx'
 import { NumberField, TextField } from '../LifestyleFields.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import { translateQqErrorCode, type QqLocale, type QqTranslator } from './locales.ts'
-import { createQqGatewayTranslator } from './locales/gateway.ts'
 import type { QqTtsBackend, QqVoiceReplyMode } from './qq-contract.ts'
 import {
   DEFAULT_TTS_BACKEND_OPTION,
@@ -62,14 +61,6 @@ export function QqVoiceSection(props: QqVoiceSectionProps): React.JSX.Element {
     onPatch,
   } = props
   const voiceHeadingId = useId()
-  const gatewayCopy = createQqGatewayTranslator(locale)
-  const hasVoiceErrors = voiceErrorEntries.length > 0
-  const [detailsOpen, setDetailsOpen] = useState(hasVoiceErrors)
-  const prevHasVoiceErrorsRef = useRef(hasVoiceErrors)
-  useEffect(() => {
-    if (hasVoiceErrors && !prevHasVoiceErrorsRef.current) setDetailsOpen(true)
-    prevHasVoiceErrorsRef.current = hasVoiceErrors
-  }, [hasVoiceErrors])
   const selectedBackend = TTS_BACKEND_OPTIONS.find(o => o.value === draft.ttsBackend)
     ?? DEFAULT_TTS_BACKEND_OPTION
 
@@ -102,67 +93,56 @@ export function QqVoiceSection(props: QqVoiceSectionProps): React.JSX.Element {
           {auditioning ? t.auditioningButton : t.auditionButton}
         </Button>
       </div>
-      <details
-        className={qqCss.fold}
-        open={detailsOpen}
-        onToggle={(event) => { setDetailsOpen(event.currentTarget.open) }}
-      >
-        <summary>
-          <span>{gatewayCopy.voiceDetailsSummary}</span>
-        </summary>
-        <div className={qqCss.foldBody}>
-          <p className={lifeCss.note}>{t.voiceCardSubtitle(nativeSilkAvailable)}</p>
-          <HomeChoices<QqVoiceReplyMode>
-            label={t.voiceReplyModeLabel}
-            hint={t.voiceReplyModeHint}
-            value={draft.voiceReplyMode}
-            items={VOICE_REPLY_MODES.map(value => ({ value, label: t.voiceReplyModeChoice(value) }))}
+      <p className={lifeCss.note}>{t.voiceCardSubtitle(nativeSilkAvailable)}</p>
+      <HomeChoices<QqVoiceReplyMode>
+        label={t.voiceReplyModeLabel}
+        hint={t.voiceReplyModeHint}
+        value={draft.voiceReplyMode}
+        items={VOICE_REPLY_MODES.map(value => ({ value, label: t.voiceReplyModeChoice(value) }))}
+        disabled={disabled}
+        onChange={handleVoiceReplyModeChange}
+      />
+      <HomeChoices<QqTtsBackend>
+        label={t.ttsEngineGroupTitle}
+        value={draft.ttsBackend}
+        items={TTS_BACKEND_OPTIONS.map(o => ({ value: o.value, label: t.ttsBackendChoice(o.value) }))}
+        disabled={disabled}
+        onChange={handleTtsBackendChange}
+      />
+      <div className={qqCss.formGrid}>
+        <TextField
+          label={t.voiceIdField}
+          value={draft.ttsVoiceId}
+          disabled={disabled}
+          onChange={handleVoiceIdChange}
+        />
+        <NumberField
+          label={t.speechRateField}
+          min={SPEECH_RATE_MIN}
+          max={SPEECH_RATE_MAX}
+          step={0.05}
+          value={draft.ttsSpeechRate}
+          disabled={disabled}
+          onChange={handleSpeechRateChange}
+        />
+        {selectedBackend.needsKey && (
+          <TextField
+            label={t.ttsApiKeyField}
+            type="password"
+            value={draft.ttsApiKeyInput}
             disabled={disabled}
-            onChange={handleVoiceReplyModeChange}
+            onChange={handleApiKeyChange}
           />
-          <HomeChoices<QqTtsBackend>
-            label={t.ttsEngineGroupTitle}
-            value={draft.ttsBackend}
-            items={TTS_BACKEND_OPTIONS.map(o => ({ value: o.value, label: t.ttsBackendChoice(o.value) }))}
-            disabled={disabled}
-            onChange={handleTtsBackendChange}
-          />
-          <div className={qqCss.formGrid}>
-            <TextField
-              label={t.voiceIdField}
-              value={draft.ttsVoiceId}
-              disabled={disabled}
-              onChange={handleVoiceIdChange}
-            />
-            <NumberField
-              label={t.speechRateField}
-              min={SPEECH_RATE_MIN}
-              max={SPEECH_RATE_MAX}
-              step={0.05}
-              value={draft.ttsSpeechRate}
-              disabled={disabled}
-              onChange={handleSpeechRateChange}
-            />
-            {selectedBackend.needsKey && (
-              <TextField
-                label={t.ttsApiKeyField}
-                type="password"
-                value={draft.ttsApiKeyInput}
-                disabled={disabled}
-                onChange={handleApiKeyChange}
-              />
-            )}
-          </div>
-          {selectedBackend.needsKey && hasSavedApiKey && (
-            <Checkbox
-              label={t.clearTtsApiKeyCheck}
-              checked={draft.clearTtsApiKey}
-              disabled={disabled}
-              onChange={handleClearApiKeyChange}
-            />
-          )}
-        </div>
-      </details>
+        )}
+      </div>
+      {selectedBackend.needsKey && hasSavedApiKey && (
+        <Checkbox
+          label={t.clearTtsApiKeyCheck}
+          checked={draft.clearTtsApiKey}
+          disabled={disabled}
+          onChange={handleClearApiKeyChange}
+        />
+      )}
       {voiceErrorEntries.map(([k, code]) => (
         <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
       ))}

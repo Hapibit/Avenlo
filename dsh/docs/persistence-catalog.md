@@ -7400,7 +7400,7 @@ Sources: [`packages/avenlo/pet/src/types.ts`](../packages/avenlo/pet/src/types.t
 
 SHA-256: `5668de096eeced9b4ddd0ffe87569aec82a233bc7c7a739f37b538d519fd1641`
 
-Sources: [`packages/avenlo/memory/src/tools.ts`](../packages/avenlo/memory/src/tools.ts)
+Sources: [`packages/avenlo/memory/src/tools-schemas.ts`](../packages/avenlo/memory/src/tools-schemas.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7499,7 +7499,7 @@ Sources: [`packages/core/session/src/types.ts`](../packages/core/session/src/typ
 
 SHA-256: `06ffe67a334e6ba3029c7eea6d12c071fc2c0e5e05113675ae65933f8ef5de1c`
 
-Sources: [`packages/avenlo/memory/src/tools.ts`](../packages/avenlo/memory/src/tools.ts)
+Sources: [`packages/avenlo/memory/src/tools-schemas.ts`](../packages/avenlo/memory/src/tools-schemas.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8894,7 +8894,7 @@ Sources: [`packages/core/tools/src/index.ts`](../packages/core/tools/src/index.t
 
 SHA-256: `ea043739b6f117f260d92dce0f59ea8ea8a80daf536bf3b85aa552708d65baa5`
 
-Sources: [`packages/avenlo/memory/src/tools.ts`](../packages/avenlo/memory/src/tools.ts)
+Sources: [`packages/avenlo/memory/src/tools-schemas.ts`](../packages/avenlo/memory/src/tools-schemas.ts)
 
 | Property | Presence | Type |
 |---|---|---|

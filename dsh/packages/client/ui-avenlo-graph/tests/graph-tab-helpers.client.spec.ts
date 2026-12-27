@@ -11,6 +11,7 @@ import {
   isEditableElementTarget,
   isGraphStatusError,
   isGraphStatusWarning,
+  shouldShowGraphMiniMap,
 } from '../src/client/graph-tab-helpers.ts'
 import type { GraphKey } from '../src/client/locales.ts'
 
@@ -128,5 +129,24 @@ describe('graph-tab-helpers pure status, DOM target, and export helpers', () => 
       allNodes: [sampleNode],
       allEdges: [],
     })).toBe('图={nodePart} $& 文件= (g.graph.json)  节点=「REAL_LABEL」(n1) 邻居=')
+  })
+
+  it('hides the MiniMap on empty or starter canvases (<= 3 close nodes) and reveals it once the graph grows', () => {
+    const makeNode = (id: string, x: number, y: number): AnyGraphNode => ({
+      id,
+      type: 'graph',
+      position: { x, y },
+      data: { label: id },
+    })
+    const starter = [
+      makeNode('start', 40, 160),
+      makeNode('step', 320, 170),
+      makeNode('choice', 600, 130),
+    ]
+    expect(shouldShowGraphMiniMap([], true)).toBe(false)
+    expect(shouldShowGraphMiniMap(starter, true)).toBe(false)
+    expect(shouldShowGraphMiniMap([...starter, makeNode('n4', 880, 160)], true)).toBe(true)
+    expect(shouldShowGraphMiniMap([...starter, makeNode('n4', 880, 160)], false)).toBe(false)
+    expect(shouldShowGraphMiniMap([makeNode('a', 0, 0), makeNode('b', 1600, 0)], true)).toBe(true)
   })
 })

@@ -130,18 +130,21 @@ describe('explain-card-runtime pure helpers and message router', () => {
       showSource: false,
       hasInspect: false,
     })
-    expect(disabledExport.map(item => item.id)).toEqual(['export-html', 'copy-source', 'export-sep', 'source'])
-    expect(disabledExport[0]).toMatchObject({ id: 'export-html', disabled: true })
-    expect(disabledExport[3]).toMatchObject({ id: 'source', label: zh.showSource })
+    expect(disabledExport.map(item => item.id)).toEqual(['reset', 'reset-sep', 'export-html', 'copy-source', 'export-sep', 'source'])
+    expect(disabledExport[0]).toMatchObject({ id: 'reset', label: zh.resetWidget })
+    expect(disabledExport[2]).toMatchObject({ id: 'export-html', disabled: true })
+    expect(disabledExport[5]).toMatchObject({ id: 'source', label: zh.showSource })
 
     const fullItems = buildExplainDevMenuItems({
       t: formatZh,
       hasExportableHtml: true,
       showSource: true,
       hasInspect: true,
+      resetConfirming: true,
     })
-    expect(fullItems.map(item => item.id)).toEqual(['export-html', 'copy-source', 'export-sep', 'source', 'inspect'])
-    expect(fullItems[3]).toMatchObject({ id: 'source', label: zh.hideSource })
+    expect(fullItems.map(item => item.id)).toEqual(['reset', 'reset-sep', 'export-html', 'copy-source', 'export-sep', 'source', 'inspect'])
+    expect(fullItems[0]).toMatchObject({ id: 'reset', label: zh.resetWidgetConfirm, danger: true })
+    expect(fullItems[5]).toMatchObject({ id: 'source', label: zh.hideSource })
   })
 
   it('routes window messages exclusively by frameToken and cleans up subscribers idempotently', () => {

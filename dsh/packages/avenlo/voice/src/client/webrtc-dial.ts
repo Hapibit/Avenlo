@@ -24,6 +24,13 @@ export type WebRtcDialOutcome =
   | { readonly status: 'connected'; readonly call: LiveCallResponse; readonly peer: AliyunWebRtcPeer; readonly dialStart: number }
   | { readonly status: 'stale' }
   | { readonly status: 'fallback' }
+  | { readonly status: 'fallback-audio-only'; readonly reason: 'screen-share-denied' }
+
+function isScreenShareDeniedError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('name' in error)) return false
+  const { name } = error
+  return name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'AbortError'
+}
 
 /** Host callbacks required by {@link dialAliyunWebRtcCall} without exposing `LiveClientSession` internals. */
 export interface WebRtcDialCallbacks {
@@ -58,7 +65,17 @@ export async function dialAliyunWebRtcCall(cb: WebRtcDialCallbacks): Promise<Web
   let handedToPeer = false
   try {
     cb.onStage('dial.mic')
-    prepared = await prepareAliyunWebRtcOffer(cb.abort.signal)
+    try {
+      prepared = await prepareAliyunWebRtcOffer(cb.abort.signal)
+    } catch (error) {
+      if (error instanceof MicrophoneAccessError) throw error
+      if (cb.abort.signal.aborted || !cb.isCurrent()) throw error
+      if (isScreenShareDeniedError(error)) {
+        console.warn('[avenlo-voice] Screen share denied, falling back to audio-only WebSocket:', error instanceof Error ? error.message : String(error))
+        return { status: 'fallback-audio-only', reason: 'screen-share-denied' }
+      }
+      throw error
+    }
     if (!cb.isCurrent() || cb.abort.signal.aborted) return { status: 'stale' }
     cb.onStage('dial.offer')
     const request = startLiveCall({

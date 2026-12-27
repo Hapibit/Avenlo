@@ -40,6 +40,7 @@ import {
   formatStatus,
   isGraphStatusError,
   isGraphStatusWarning,
+  shouldShowGraphMiniMap,
 } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
@@ -494,7 +495,9 @@ function GraphCanvasBody({
     sendGraphToSession,
     duplicateNodes,
     undo,
+    onDismissGuide: dismissGuide,
   })
+  const miniMapVisible = shouldShowGraphMiniMap(viewNodes, showMiniMap)
 
   return (
     <section ref={shell} className={css.root} aria-label={graphKey('title')}>
@@ -505,7 +508,7 @@ function GraphCanvasBody({
       >
         <GraphWorkspaceLeadOverlays
           t={graphKey}
-          showGuide={showGuide}
+          showGuide={showGuide && !hasOpenOverlay && nodes.length > 0}
           onDismissGuide={dismissGuide}
           readerMaterial={readerMaterial}
           readerIndex={readerIndex}
@@ -617,7 +620,7 @@ function GraphCanvasBody({
                       defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
                     >
                       <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
-                      {showMiniMap && <MiniMap position="bottom-left" pannable zoomable style={MINIMAP_STYLE} />}
+                      {miniMapVisible && <MiniMap position="bottom-left" pannable zoomable style={MINIMAP_STYLE} />}
                     </ReactFlow>
                   </EdgeRoutingContext.Provider>
                 </EdgeDraggingContext.Provider>

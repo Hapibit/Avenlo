@@ -180,6 +180,30 @@ describe('inline voice call controls', () => {
     expect(trigger.hasAttribute('data-error')).toBe(false)
   })
 
+  it('treats phase=error as inactive (no orb or mute) and keeps retry/dismiss actions visible', () => {
+    const { session, spies } = createFakeLiveSession({
+      phase: 'error',
+      error: 'signaling down',
+      errorKind: 'signaling',
+    })
+    render(<LiveChip {...makeLiveProps(session)} />)
+    const trigger = screen.getByRole('button', { name: zh['chip.aria'] })
+    expect(trigger.getAttribute('aria-pressed')).toBe('false')
+    expect(trigger.hasAttribute('data-live')).toBe(false)
+    expect(trigger.hasAttribute('data-error')).toBe(true)
+    expect(document.querySelector('[data-live-voice-orb]')).toBeNull()
+    expect(screen.queryByRole('button', { name: zh['action.mute'] })).toBeNull()
+    expect(screen.queryByRole('button', { name: zh['chip.ariaActive'] })).toBeNull()
+
+    const popover = document.querySelector('[data-live-voice-error-popover]')
+    expect(popover).not.toBeNull()
+    expect(screen.getByRole('alert').textContent).toBe(zh['error.friendly.signaling'])
+    fireEvent.click(screen.getByRole('button', { name: zh['action.retry'] }))
+    expect(session.start).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: zh['action.dismiss'] }))
+    expect(spies.dismissError).toHaveBeenCalledOnce()
+  })
+
   it('reconciles via retryStop before redialing on CALL_STOP_UNCONFIRMED and surfaces failed reconciliation without redial', async () => {
     const order: string[] = []
     const { session, patch } = createFakeLiveSession({

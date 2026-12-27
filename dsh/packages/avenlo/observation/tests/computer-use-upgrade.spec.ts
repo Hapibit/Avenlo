@@ -145,6 +145,7 @@ async function createUpgradeHarness(
 
   const askedQuestions: AskUserQuestionItem[] = []
   let selectAnswer: (q: AskUserQuestionItem) => Promise<string> | string = (q) => {
+    if (q.id === 'avenlo-control-r2-consent') return observation.CONTROL_ALLOW_ONCE_LABEL
     const sessionOpt = q.options?.find(
       opt =>
         opt.label === observation.OBSERVE_ALLOW_SESSION_LABEL
@@ -166,7 +167,7 @@ async function createUpgradeHarness(
 
   ctx.provide('avenloObservationBackend', backend)
   ctx.llm.registerAdapter(['mock'], new ImageCapableAdapter())
-  await ctx.plugin(observation)
+  await ctx.plugin(observation, { enableControl: true })
   const loop = await mountChatAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('upgrade-root-1'), { provider: 'mock', model: 'mock' })
 
@@ -871,7 +872,7 @@ describe('Computer Use Upgrade Suite', () => {
       expect(batchRes.postActionDiff?.changed).toBe(true)
       expect(batchRes.diagnosticHint).toBeUndefined()
       expect(thumbCalls).toBe(2)
-      expect(h.askedQuestions).toHaveLength(0)
+      expect(h.askedQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
       expect(dispatched).toHaveLength(5)
     })
 

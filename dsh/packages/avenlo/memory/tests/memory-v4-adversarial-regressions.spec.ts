@@ -229,12 +229,13 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
       lastUsedAt: staleDate,
       useCount: 0,
     })
+    const recentSingleUseDate = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000).toISOString()
     const usedActive = makeRecord('used-short', '临时记一下最近常查的测试账号', {
       tier: 'short_term',
       reusableKind: 'ephemeral',
       trustTier: 'T2_CONSOLIDATED',
       createdAt: staleDate,
-      lastUsedAt: staleDate,
+      lastUsedAt: recentSingleUseDate,
       useCount: 1,
     })
 

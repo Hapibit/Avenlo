@@ -27,6 +27,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   /* A 9px rail carries the 5px thumb inset 2px from the pane edge (rendered by
      ui-theme styles/scrollbar.css). */
@@ -50,6 +51,45 @@
 @media (max-width: 767px) {
   .pageContent {
     padding-inline: 20px;
+  }
+
+  .pageHeading {
+    padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 0px) - 20px));
+  }
+
+  .headerAction {
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .createMore {
+    min-width: 40px;
+    width: 40px;
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .createMenu [role='menuitem'] {
+    min-height: 40px;
+  }
+
+  .filterTab {
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .searchTools {
+    --task-search-height: 40px;
+  }
+
+  .searchClear {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .saveFooter > button {
+    min-height: 40px;
+    height: 40px;
   }
 }
 
@@ -102,6 +142,7 @@
   line-height: 20px;
   padding: 0 12px;
   border-radius: var(--dsw-radius-md);
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 100ms ease-out;
 }
 
 /* The existing Plugins page's adjacent creation menu. */
@@ -113,8 +154,28 @@
   padding: 0;
   border-radius: 0 var(--dsw-radius-md) var(--dsw-radius-md) 0;
   border-left: 0.5px solid color-mix(in srgb, var(--dsw-alias-label-primary-foreground) 30%, transparent);
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
 }
-.createMenu [role='menuitem'] { gap: 10px; padding: 6px 12px; }
+
+.headerAction:active:not(:disabled),
+.createMore:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.createMenu {
+  transform-origin: top right;
+  animation: scheduleMenuOpen 150ms ease-out backwards;
+}
+
+.createMenu [role='menuitem'] {
+  gap: 10px;
+  padding: 6px 12px;
+  transition: background-color 120ms ease-out, transform 100ms ease-out;
+}
+
+.createMenu [role='menuitem']:active:not(:disabled) {
+  transform: scale(0.98);
+}
 .targetMenu { width: 320px; max-width: calc(100vw - 48px); }
 .targetMenu [role='menuitem'] { height: 72px; box-sizing: border-box; gap: 10px; padding: 6px 12px; }
 .targetMenuItem { display: flex; flex-direction: column; gap: 2px; white-space: normal; }
@@ -176,6 +237,11 @@
   line-height: 22px;
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
+}
+
+.filterTab:active {
+  transform: scale(0.96);
 }
 
 @media (hover: hover) {
@@ -205,6 +271,11 @@
   width: var(--task-search-height);
   height: var(--task-search-height);
   padding: 0;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.catalogMore:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .catalogMore[aria-expanded='true'] {
@@ -279,6 +350,11 @@
   margin-right: -6px;
   padding: 0;
   color: var(--dsw-alias-label-tertiary);
+  transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
+}
+
+.searchClear:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .searchClear svg {
@@ -317,6 +393,11 @@
   border-radius: var(--dsw-radius-lg);
   text-align: left;
   white-space: normal;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.row:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 @media (hover: hover) {
@@ -695,6 +776,11 @@
   height: 28px;
   padding: 0;
   color: var(--dsw-alias-label-tertiary);
+  transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
+}
+
+.detailIconButton:active:not(:disabled):not([aria-disabled='true']) {
+  transform: scale(0.96);
 }
 
 /* 13/16 text with 13px below it, the Tasks page's own 44px bar, so the label
@@ -740,6 +826,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 24px var(--detail-gutter) 28px;
   padding-right: max(0px, calc(var(--detail-gutter) - var(--detail-scrollbar-space, 0px)));
   scrollbar-gutter: stable;
@@ -1328,6 +1415,11 @@
 .saveFooter > button {
   height: 32px;
   font-size: 13px;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.saveFooter > button:active:not(:disabled):not([aria-disabled='true']) {
+  transform: scale(0.96);
 }
 
 .saveNotice {
@@ -1474,6 +1566,53 @@
   .zoneSearch {
     font-size: 16px;
   }
+
+  .detailIconButton,
+  .retentionInfo {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .detailTab {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .headerAction {
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .createMore {
+    min-width: 40px;
+    width: 40px;
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .createMenu [role='menuitem'] {
+    min-height: 40px;
+  }
+
+  .filterTab {
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .searchTools {
+    --task-search-height: 40px;
+  }
+
+  .searchClear {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .saveFooter > button {
+    min-height: 40px;
+    height: 40px;
+  }
 }
 
 /* Recommended tasks under the empty Enabled and All views: a two-column grid,
@@ -1493,6 +1632,37 @@
   font-weight: 500;
 }
 
+@keyframes scheduleMenuOpen {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes recommendationEnter {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scheduleFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .recommendationGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1500,6 +1670,30 @@
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.recommendationGrid > li {
+  animation: recommendationEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.recommendationGrid > li:nth-child(2) {
+  animation-delay: 35ms;
+}
+
+.recommendationGrid > li:nth-child(3) {
+  animation-delay: 70ms;
+}
+
+.recommendationGrid > li:nth-child(4) {
+  animation-delay: 105ms;
+}
+
+.recommendationGrid > li:nth-child(5) {
+  animation-delay: 140ms;
+}
+
+.recommendationGrid > li:nth-child(n + 6) {
+  animation-delay: 175ms;
 }
 
 @container (max-width: 600px) {
@@ -1516,9 +1710,31 @@
   width: 100%;
   height: auto;
   padding: 12px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
   text-align: left;
   white-space: normal;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (hover: hover) {
+  .recommendation:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l3);
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .recommendation:hover {
+    transform: translateY(-1.5px);
+  }
+}
+
+.recommendation:active {
+  background: var(--dsw-alias-interactive-bg-active);
+  border-color: var(--dsw-alias-border-l3);
+  transform: scale(0.985);
 }
 
 /* Tiles take the empty illustration's background. Glyphs draw in the blue
@@ -1584,6 +1800,7 @@
 .recommendationTitle {
   font-weight: 500;
   line-height: 22px;
+  text-wrap: balance;
 }
 
 .recommendationDescription {
@@ -1591,6 +1808,8 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 13px;
   line-height: 20px;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
 }
 
 .recommendationWhen {
@@ -1614,4 +1833,42 @@
   justify-content: center;
   min-height: 280px;
   box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recommendationGrid > li,
+  .createMenu {
+    animation: scheduleFadeIn 120ms ease-out backwards;
+    animation-delay: 0ms;
+  }
+
+  .searchField,
+  .ruleValueFace,
+  .ruleInput,
+  .instruction,
+  .headerAction,
+  .createMore,
+  .createMenu [role='menuitem'],
+  .filterTab,
+  .catalogMore,
+  .searchClear,
+  .row,
+  .detailIconButton,
+  .saveFooter > button,
+  .recommendation {
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
+  }
+
+  .headerAction:active:not(:disabled),
+  .createMore:active:not(:disabled),
+  .createMenu [role='menuitem']:active:not(:disabled),
+  .filterTab:active,
+  .catalogMore:active:not(:disabled),
+  .searchClear:active:not(:disabled),
+  .row:active:not(:disabled),
+  .detailIconButton:active:not(:disabled):not([aria-disabled='true']),
+  .saveFooter > button:active:not(:disabled):not([aria-disabled='true']),
+  .recommendation:active {
+    transform: none;
+  }
 }

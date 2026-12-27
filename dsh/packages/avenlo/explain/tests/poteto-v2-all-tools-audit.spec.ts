@@ -198,6 +198,8 @@ describe('Poteto v2 explain schema, catalog & PTC audit regressions', () => {
       cleanups.push(() => ctx.fiber.dispose())
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
       ctx.llm.registerAdapter(['mock'], new MockAdapter())
+      const mutableCtx: { provide(name: string, value: unknown): void } = ctx
+      mutableCtx.provide('sandbox', { enforcement: 'full' })
       await ctx.plugin({
         name: `fake-ptc-${errCode}`,
         apply(pluginCtx: Context) {

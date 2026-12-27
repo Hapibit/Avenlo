@@ -34,7 +34,11 @@ class StubCompactionEngine extends CompactionEngine {
   result: CompactionResult | null = RESULT
   failure: unknown
   operation: (() => Promise<CompactionResult | null>) | undefined
-  calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
+  calls: {
+    agent: ManualCompactAgentContext
+    signal: AbortSignal
+    options?: { readonly focus?: string }
+  }[] = []
 
   override compactIfNeeded(
     _agent: CompactionAgentContext,
@@ -52,8 +56,9 @@ class StubCompactionEngine extends CompactionEngine {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
+    options?: { readonly focus?: string },
   ): Promise<CompactionResult | null> {
-    this.calls.push({ agent, signal })
+    this.calls.push({ agent, signal, ...(options === undefined ? {} : { options }) })
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
       ? Promise.resolve(this.result === null ? null : this.appendResult(agent, this.result, sourceCommandId))
@@ -189,23 +194,39 @@ describe('/compact human command', () => {
     expect(test.compact.calls).toEqual([{ agent: test.agent, signal: controller.signal }])
   })
 
-  it('returns direct no-history and argument-rejection results', async () => {
+  it('returns direct no-history results and forwards optional trimmed focus directives', async () => {
     const test = await harness()
     test.compact.result = null
-    const empty = await run(test)
+    const emptyController = new AbortController()
+    const empty = await run(test, '', emptyController)
     expect(empty.result).toEqual({
       kind: 'success',
       text: 'No compactable history yet.',
     })
     expect(empty.commandId).toBe(expectLastLifecycle(test, '', empty.result))
 
-    const rejected = await run(test, ' now')
-    expect(rejected.result).toEqual({
-      kind: 'error',
-      text: 'Usage: /compact (no arguments)',
+    const blankController = new AbortController()
+    const blank = await run(test, '   \t ', blankController)
+    expect(blank.result).toEqual({
+      kind: 'success',
+      text: 'No compactable history yet.',
     })
-    expect(rejected.commandId).toBe(expectLastLifecycle(test, ' now', rejected.result))
-    expect(test.compact.calls).toHaveLength(1)
+    expect(blank.commandId).toBe(expectLastLifecycle(test, '   \t ', blank.result))
+
+    test.compact.result = RESULT
+    const focusController = new AbortController()
+    const focused = await run(test, '  保留数据库迁移细节  ', focusController)
+    expect(focused.result).toEqual({
+      kind: 'success',
+      text: 'Compacted 3 history items (~42 tokens).',
+      sourceEventSeq: RESULT.summarySeq,
+    })
+    expect(focused.commandId).toBe(expectLastLifecycle(test, '  保留数据库迁移细节  ', focused.result))
+    expect(test.compact.calls).toEqual([
+      { agent: test.agent, signal: emptyController.signal },
+      { agent: test.agent, signal: blankController.signal },
+      { agent: test.agent, signal: focusController.signal, options: { focus: '保留数据库迁移细节' } },
+    ])
   })
 
   it.each([

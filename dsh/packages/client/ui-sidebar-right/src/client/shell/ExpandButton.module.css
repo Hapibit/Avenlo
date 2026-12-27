@@ -19,3 +19,10 @@
 .icon {
   transform: scaleX(-1);
 }
+
+@media (pointer: coarse) {
+  .button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

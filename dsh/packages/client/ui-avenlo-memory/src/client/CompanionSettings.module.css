@@ -133,21 +133,6 @@
   line-height: 1.72;
 }
 
-.actionBar {
-  display: flex;
-  align-items: center;
-  gap: 10px 12px;
-  flex-wrap: wrap;
-  padding: 10px 24px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-  background: transparent;
-}
-
-.quietActionBtn,
-.quietSaveBtn { border-radius: var(--dsw-radius-sm); box-shadow: none; font-weight: 500; }
-.quietActionBtn { color: var(--dsw-alias-label-tertiary); }
-.quietSaveBtn { color: var(--dsw-alias-label-secondary); }
-.actionBar[data-dirty="true"] .quietSaveBtn { color: var(--dsw-alias-label-primary); }
 .baselineHeaderActions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 .baselineStatus {
@@ -162,8 +147,7 @@
 }
 
 .baselineHeaderActions > button:disabled,
-.cardPortabilityActions > button:disabled,
-.actionBar button:disabled {
+.cardPortabilityActions > button:disabled {
   opacity: 1;
   color: var(--dsw-alias-label-secondary);
   background: var(--dsw-alias-bg-layer-2);
@@ -181,13 +165,6 @@
   line-height: 18px;
   white-space: nowrap;
 }
-
-.syncMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
-.baselineDraftHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.5; }
-.syncState { display: inline-flex; align-items: center; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
-.syncState[data-dirty="true"] { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 72%, var(--dsw-alias-label-primary)); font-weight: 500; }
-.actionButtons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.actionButtons > button { border-radius: var(--dsw-radius-md); }
 
 .notice {
   margin: 0;
@@ -282,8 +259,8 @@
 
 .livePreviewSceneBtn {
   box-sizing: border-box;
-  min-height: 22px;
-  padding: 1px 8px;
+  min-height: 36px;
+  padding: 0 12px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
   corner-shape: round;
@@ -352,7 +329,7 @@
 }
 
 .settingRowChoices > div::-webkit-scrollbar { display: none; }
-.settingRowChoices > div[data-has-indicator="true"] > span[data-choice-indicator] { border: 0; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-settings-segment-active, var(--dsw-alias-button-elevated-fill)); }
+.settingRowChoices > div[data-has-indicator="true"] > span[data-choice-indicator] { border: 0; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-button-elevated-fill); }
 
 .settingRowChoices label {
   position: relative;
@@ -374,7 +351,7 @@
   transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.settingRowChoices label[data-selected="true"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-settings-segment-active, var(--dsw-alias-button-elevated-fill)); font-weight: 500; }
+.settingRowChoices label[data-selected="true"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-button-elevated-fill); font-weight: 500; }
 .settingRowChoices > div[data-has-indicator="true"] label[data-selected="true"] { background: transparent; box-shadow: none; }
 .settingSwitchRow { display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; padding: 13px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
 .settingSwitchMeta { gap: 2px; }
@@ -427,17 +404,17 @@
   display: inline-flex;
   align-items: center;
   min-height: 28px;
-  padding: 0 4px;
-  border: 0;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-xs);
-  background: transparent;
-  color: var(--dsw-alias-link);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .trialRow > button { flex: none; border-radius: var(--dsw-radius-md); }
@@ -556,9 +533,9 @@
 .previewPair[data-changed="true"] dd { color: var(--dsw-alias-state-business-primary); font-weight: 500; }
 
 button.dangerConfirmBtn {
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-state-error-primary);
-  color: var(--dsw-alias-label-primary-foreground);
+  border: 0.5px solid var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
   font-weight: 500;
 }
 
@@ -595,7 +572,7 @@ button.dangerConfirmBtn {
 
 .archetypeButton:active:not(:disabled) { transform: scale(0.975); }
 .archetypeButton:disabled { opacity: 0.5; cursor: not-allowed; }
-.archetypeButton[data-selected="true"] { border-color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-settings-segment-active); }
+.archetypeButton[data-selected="true"] { border-color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-button-elevated-fill); }
 .archetypeHead { display: inline-flex; align-items: center; gap: 6px; min-width: 0; transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1); }
 .archetypeName { font-size: 13.5px; font-weight: 500; line-height: 1.4; color: var(--dsw-alias-label-primary); }
 .archetypeTag { text-wrap: balance; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); }
@@ -624,8 +601,8 @@ button.dangerConfirmBtn {
 
 .addressSceneChip {
   box-sizing: border-box;
-  min-height: 24px;
-  padding: 2px 9px;
+  min-height: 36px;
+  padding: 0 12px;
   border: 0.5px solid transparent;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
@@ -681,8 +658,8 @@ button.dangerConfirmBtn {
 
 .addressChipScene {
   box-sizing: border-box;
-  min-height: 22px;
-  padding: 0 7px;
+  min-height: 36px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-settings-well-fill);
@@ -698,8 +675,8 @@ button.dangerConfirmBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  min-height: 24px;
+  min-width: 36px;
+  min-height: 36px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -829,6 +806,7 @@ button.dangerConfirmBtn {
 .settingRowChoices:not(:disabled) label:active { transform: scale(0.97); }
 .traitActions > button:active:not(:disabled) { transform: scale(0.97); }
 .livePreviewSceneBtn:active,
+.trialQuickSaveLink:active:not(:disabled),
 .addressSceneChip:active:not(:disabled),
 .addressChipScene:active:not(:disabled),
 .addressChipRemove:active:not(:disabled),
@@ -852,6 +830,7 @@ button.dangerConfirmBtn {
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .trialQuickSaveLink:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); }
   .silentCard:hover { border-color: var(--dsw-alias-border-l3); }
   .settingRowChoices:not(:disabled) label:hover:not([data-selected="true"]) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
   .traitList > li:hover .traitActions > button { opacity: 1; }
@@ -861,8 +840,8 @@ button.dangerConfirmBtn {
   .dangerAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); }
   button.dangerConfirmBtn:hover:not(:disabled) {
     border-color: var(--dsw-alias-state-error-primary);
-    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-label-primary));
-    color: var(--dsw-alias-label-primary-foreground);
+    background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover-danger) 92%, var(--dsw-alias-state-error-primary));
+    color: var(--dsw-alias-state-error-primary);
   }
   .addressChipScene:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); color: var(--dsw-alias-state-business-primary); }
   .addressChipRemove:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); color: var(--dsw-alias-state-error-primary); }
@@ -876,7 +855,6 @@ button.dangerConfirmBtn {
   .silentCard { padding: 13px 16px; }
   .settings section.editorCard > div:first-child { padding: 14px 16px 11px; }
   .settings .cardBody { padding: 14px 16px 16px; }
-  .actionBar { padding: 10px 16px; }
   .sliderGrid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .settingRowChoices { align-items: flex-start; }
   .settingRowChoices > div { margin-left: 0; }
@@ -887,7 +865,6 @@ button.dangerConfirmBtn {
 @container (max-width: 360px) {
   .settings section.editorCard > div:first-child { padding: 12px 12px 10px; }
   .settings .cardBody { padding: 12px 12px 14px; }
-  .actionBar { padding: 10px 12px; }
   .archetypeGrid { grid-template-columns: minmax(0, 1fr); }
 }
 
@@ -922,6 +899,7 @@ button.dangerConfirmBtn {
   .archetypeButton[data-selected="true"],
   .archetypeHead,
   .customDisclosureSummary::before,
+  .trialQuickSaveLink,
   .addressChip,
   .addressSceneLabelPop,
   .addressSceneChip,
@@ -939,5 +917,6 @@ button.dangerConfirmBtn {
   .addressChipScene:active:not(:disabled),
   .addressChipRemove:active:not(:disabled),
   .floatingJumpBtn:active,
+  .trialQuickSaveLink:active:not(:disabled),
   .livePreviewSceneBtn:active { transform: none; }
 }

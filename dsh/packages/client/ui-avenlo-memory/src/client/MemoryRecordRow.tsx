@@ -6,6 +6,7 @@ import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confi
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import type { MemoryEntryInjected, EntryActionResult, MemoryEditDraft } from './types.ts'
 import type { MemoryKey } from './locales.ts'
+import { normalizeMemoryExpiryInput } from './memory-export.ts'
 import {
   Button,
   IconChevronDownOutlineRegular,
@@ -25,11 +26,6 @@ import management from './MemoryManagement.module.css'
 
 type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' | 'correctWithIntent' | 'forget' | 'changeScope' | 'promoteToGlobal' | 'recordStudyReview'> & {
   preference?: MemoryPreference | undefined
-  importanceDraft?: string | undefined
-  changeImportance?: ((value: string) => void) | undefined
-  clearImportance?: ((submitted: string) => void) | undefined
-  onChangeImportance?: ((factId: MemoryId, value: string) => void) | undefined
-  onClearImportance?: ((factId: MemoryId, submitted: string) => void) | undefined
   setPreference?: MemoryEntryInjected['setPreference']
   record: MemoryRecord
   ready: boolean
@@ -69,9 +65,43 @@ export function formatMemoryTime(value: string): string {
   return MEMORY_TIME_FORMATTER.format(timestamp)
 }
 
+const EMBEDDED_PATH_RE = new RegExp(
+  '(?<![A-Za-z0-9:/\\\\])(?:'
+  + '[A-Za-z]:[\\\\/][^\\s,，。；;()（）]+'
+  + '|(?:\\/|~\\/)[^\\s,，。；;()（）]+'
+  + '|(?![0-9]{4}\\/[0-9]{1,2}\\/[0-9]{1,2}\\b)[^\\s,，。；;()（）\\\\/]+(?:[\\\\/][^\\s,，。；;()（）\\\\/]+){2,})',
+  'gu',
+)
+
+function compactSinglePath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0) return ''
+  const segments = trimmed.split(/[\\/]+/u).filter(Boolean)
+  if (segments.length <= 2) return trimmed
+  return `…/${segments.slice(-2).join('/')}`
+}
+
+/**
+ * Collapse long filesystem path prefixes in a memory source string (`…/parent/leaf`)
+ * while leaving short human labels, dates, and URLs untouched.
+ */
+export function formatCompactMemorySource(rawSource: string | undefined): string {
+  if (typeof rawSource !== 'string') return ''
+  const trimmed = rawSource.trim()
+  if (trimmed.length === 0) return rawSource
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(trimmed)) return rawSource
+  if (/^(?:[A-Za-z]:[\\/]|\\\\|\/|~\/)/u.test(trimmed)) {
+    return compactSinglePath(trimmed)
+  }
+  return rawSource.replace(EMBEDDED_PATH_RE, (match) => {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(match)) return match
+    return compactSinglePath(match)
+  })
+}
+
 function formatFriendlyCardRef(bodyRef: string): string {
-  const normalized = bodyRef.trim().replace(/^\/+/u, '').replace(/^files\//u, '').replace(/^cards\//u, '')
-  const segments = normalized.split('/').filter(Boolean)
+  const normalized = bodyRef.trim().replace(/^[\\/]+/u, '').replace(/^files[\\/]/u, '').replace(/^cards[\\/]/u, '')
+  const segments = normalized.split(/[\\/]+/u).filter(Boolean)
   const fileName = segments.at(-1) ?? normalized
   return fileName.replace(/\.md$/iu, '')
 }
@@ -80,8 +110,7 @@ function formatFriendlyCardRef(bodyRef: string): string {
 export const MemoryRecordRow = memo(function MemoryRecordRow({
   record, ready, draft, edit, changeDraft, cancelDraft, onEdit, onChangeDraft, onCancelDraft,
   t, correct, correctWithIntent, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
-  owner = false, currentSessionId, actionWorkspaceId, preference, importanceDraft,
-  changeImportance, clearImportance, onChangeImportance, onClearImportance, setPreference,
+  owner = false, currentSessionId, actionWorkspaceId, preference, setPreference,
 }: Props): React.JSX.Element {
   const handleEdit = useCallback((): void => {
     if (onEdit !== undefined) onEdit(record)
@@ -95,22 +124,11 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     if (onCancelDraft !== undefined) onCancelDraft(record.id)
     else cancelDraft?.()
   }, [cancelDraft, onCancelDraft, record.id])
-  const handleChangeImportance = useCallback((value: string): void => {
-    if (onChangeImportance !== undefined) onChangeImportance(record.factId, value)
-    else changeImportance?.(value)
-  }, [changeImportance, onChangeImportance, record.factId])
-  const handleClearImportance = useCallback((submitted: string): void => {
-    if (onClearImportance !== undefined) onClearImportance(record.factId, submitted)
-    else clearImportance?.(submitted)
-  }, [clearImportance, onClearImportance, record.factId])
   const reusableBadgeKey = record.reusableKind !== undefined ? REUSABLE_KIND_KEYS[record.reusableKind] : undefined
   const [confirmation, setConfirmation] = useState<'forget' | 'promote' | undefined>()
   const [detailsOpen, setDetailsOpen] = useState(false)
   const detailsPanelId = useId()
   const conflict = draft !== undefined && (draft.baseText !== record.text || draft.baseExpiry !== (record.expiresAt ?? ''))
-  const importanceScore = preference?.importance ?? 0
-  const importance = importanceDraft ?? String(importanceScore)
-  const validImportance = importance.trim() !== '' && Number.isInteger(Number(importance)) && Number(importance) >= 0 && Number(importance) <= 100
   const scopeBadgeKey: MemoryKey = record.scope.kind === 'global'
     ? (owner ? 'global' : 'filterScopeGlobal')
     : record.scope.kind === 'workspace' ? 'workspaceMemories' : 'sessionMemories'
@@ -192,22 +210,17 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
   const handleSaveCorrection = useCallback(() => {
     if (draft === undefined) return
     const intent = draft.evolutionIntent ?? 'change'
+    const normalizedExpiry = normalizeMemoryExpiryInput(draft.expiry)
     void perform(
       signal => (correctWithIntent !== undefined
-        ? correctWithIntent(record.id, draft.text, draft.expiry.trim() || undefined, intent, signal)
-        : correct(record.id, draft.text, draft.expiry.trim() || undefined, signal)),
+        ? correctWithIntent(record.id, draft.text, normalizedExpiry, intent, signal)
+        : correct(record.id, draft.text, normalizedExpiry, signal)),
       'corrected',
       !owner && needsSensitiveConfirmation(draft.text),
     ).then((result) => {
       if (result !== undefined && !result.cancelled) handleCancelDraft()
     })
   }, [correct, correctWithIntent, draft, handleCancelDraft, owner, perform, record.id])
-  const handleSaveImportance = useCallback(() => {
-    if (setPreference === undefined) return
-    void perform(signal => setPreference(record.id, { importance: Number(importance) }, preference ?? null, signal).then(() => ({})), 'preferenceSaved').then((result) => {
-      if (result !== undefined && !result.cancelled) handleClearImportance(importance)
-    })
-  }, [handleClearImportance, importance, perform, preference, record.id, setPreference])
   const handleOwnerScopeClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const kind = event.currentTarget.dataset.scopeKind as MemoryScope['kind'] | undefined
     if (kind === 'global' || kind === 'workspace' || kind === 'session') {
@@ -325,13 +338,28 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
             {domainBadgeKey !== undefined && <span>{t(domainBadgeKey)}</span>}
             {record.tier !== undefined && <span>{t(record.tier === 'short_term' ? 'tierShortTerm' : 'tierLongTerm')}</span>}
             {reusableBadgeKey !== undefined && <span>{t(reusableBadgeKey)}</span>}
-            {importanceScore > 0 && <span>{t('importance')} {importanceScore}</span>}
             {record.reuseCount !== undefined && record.reuseCount > 0 && <span>{t('reuseCountBadge', { count: record.reuseCount })}</span>}
             <span>{t('useCount', { count: record.useCount })}</span>
             <span>{t('lastUsed', { at: formatMemoryTime(record.lastUsedAt) })}</span>
           </div>
-          <p className={management.source}>{t('source', { source: record.source.detail })}</p>
-          {record.bodyRef !== undefined && <p className={management.source}>{t('cardPathLabel', { path: formatFriendlyCardRef(record.bodyRef) })}</p>}
+          {(() => {
+            const compactSource = formatCompactMemorySource(record.source.detail)
+            const sourceCollapsed = compactSource.length > 0 && compactSource !== record.source.detail
+            return (
+              <p
+                className={management.source}
+                title={sourceCollapsed ? record.source.detail : undefined}
+                data-full-path={sourceCollapsed ? record.source.detail : undefined}
+              >
+                {t('source', { source: compactSource })}
+              </p>
+            )
+          })()}
+          {record.bodyRef !== undefined && (
+            <p className={management.source} title={record.bodyRef} data-full-path={record.bodyRef}>
+              {t('cardPathLabel', { path: formatFriendlyCardRef(record.bodyRef) })}
+            </p>
+          )}
           {record.validFrom !== undefined && <p className={management.source}>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</p>}
           {record.validTo !== undefined && <p className={management.source}>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</p>}
           {record.expiresAt !== undefined && <p className={management.source}>{t('expiry')} · {formatMemoryTime(record.expiresAt)}</p>}
@@ -360,11 +388,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
               )}
             </div>
           )}
-          {setPreference !== undefined && <div className={management.importanceRow}>
-            <label>{t('importance')} <input className={`${css.textInput} ${css.numberInput}`} type="number" min={0} max={100} step={1} aria-label={t('importance')} value={importance} disabled={!ready}
-              onChange={(event) => { handleChangeImportance(event.currentTarget.value) }} /></label>
-            <Button variant="outline" size="sm" disabled={!ready || !validImportance || Number(importance) === importanceScore} onClick={handleSaveImportance}>{t('saveImportance')}</Button>
-          </div>}
           {owner ? <div className={management.scopeRow}>
             <span>{t('scope')}</span>
             <div className={management.scopeGroup} role="group" aria-label={t('scope')}>

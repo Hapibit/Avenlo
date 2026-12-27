@@ -10,7 +10,9 @@ import type {} from '@deepseek-ai/dsh-user-approval'
 import { assertNever, deepFreeze, snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import { HostUnsupportedError, TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH, ToolCompositionError, ToolNotFoundError, ToolOutputError } from './contracts.ts'
 import { APPROVAL_CANCELLED, APPROVAL_ERROR_NAME, APPROVAL_REJECTED, APPROVAL_UNAVAILABLE, type ApprovalErrorCode } from './error-codes.ts'
-import { validateJsonSchemaValue } from './json-schema.ts'
+import { assertObjectJsonSchema, validateJsonSchemaValue, type ObjectJsonSchema } from './json-schema.ts'
+import { normalizeToolArgs } from './arg-normalize.ts'
+import { ToolArgsError } from './schema.ts'
 import type { ToolsService } from './index.ts'
 import type { ToolStep } from './step.ts'
 import type { ToolDefinition, ToolHostTarget, ToolExecutionInput, ToolExecutionMode, ToolExecution, ToolRunContext, ToolExecutionResult, ToolExecutionSuccess, ToolErrorInfo, ToolExecutionToken, PreToolDecision, PostToolDecision } from './contracts.ts'
@@ -123,13 +125,39 @@ export class ToolExecutionPipeline {
   }
 
   /**
+   * Visible callable tool names for one call within its current scope and
+   * model step. Fails closed to an empty list when unavailable or nested under
+   * a program execution whose binding source is not enumerated here.
+   */
+  private visibleCallableNames(exec: ToolExecution): readonly string[] {
+    if (exec.parent !== undefined) return []
+    try {
+      const candidates = exec.toolStep !== undefined
+        ? exec.toolStep.declarations
+        : this.tools.getAll(exec.agent)
+      const names = new Set<string>()
+      for (const entry of candidates) {
+        if (entry.name === exec.name) continue
+        if (this.source.get(entry.name, exec.agent, exec.toolStep) === entry) {
+          names.add(entry.name)
+        }
+      }
+      return [...names]
+    } catch {
+      return []
+    }
+  }
+
+  /**
    * The definition prepare captured for one call, while the source still offers exactly it; checked as dispatch starts.
    * @throws ToolNotFoundError when prepare captured none or the source now resolves another definition or none.
    * @throws ToolCompositionError when the lookup meets a composition failure.
    */
   private capturedDefinition(exec: ToolExecution): ToolDefinition {
     const definition = this.dispatchedDefinition(exec)
-    if (this.lookup(exec, () => this.resolveExecution(exec)) !== definition) throw new ToolNotFoundError(exec.name)
+    if (this.lookup(exec, () => this.resolveExecution(exec)) !== definition) {
+      throw new ToolNotFoundError(exec.name, [], this.visibleCallableNames(exec))
+    }
     return definition
   }
 
@@ -140,7 +168,9 @@ export class ToolExecutionPipeline {
    */
   private dispatchedDefinition(exec: ToolExecution): ToolDefinition {
     const definition = exec.definition
-    if (definition === undefined) throw new ToolNotFoundError(exec.name)
+    if (definition === undefined) {
+      throw new ToolNotFoundError(exec.name, [], this.visibleCallableNames(exec))
+    }
     return definition
   }
 
@@ -211,7 +241,10 @@ export class ToolExecutionPipeline {
       if (detached === undefined) {
         throw new TypeError('tool execution arguments must be losslessly JSON-serializable')
       }
-      args = { value: deepFreeze(detached) }
+      const normalized = visible === undefined
+        ? detached
+        : normalizeToolArgs(detached, visible.parameters)
+      args = { value: deepFreeze(normalized) }
     } catch (error: unknown) {
       args = { error }
     }
@@ -315,6 +348,19 @@ export class ToolExecutionPipeline {
         carrier, 'tools/pre-execute', exec,
         () => Promise.resolve<PreToolDecision>({ kind: 'allow' }),
       )
+      if (gate.kind === 'ask' && !this.callerCancelled(exec)) {
+        const schema = resolvePreApprovalSchema(exec.definition)
+        if (schema !== undefined) {
+          const violations = validateJsonSchemaValue(schema, exec.arguments, '')
+          if (violations.length > 0) {
+            return {
+              kind: 'post-result',
+              exec,
+              result: this.materializeFinalResult(toolErrorResult(new ToolArgsError(violations))),
+            }
+          }
+        }
+      }
       const askResolution = gate.kind === 'ask'
         ? await this.serviceAsk(exec, gate)
         : { decision: gate, approvalCancelled: false }
@@ -717,6 +763,31 @@ export class ToolExecutionPipeline {
       ...result.concludesTurn === true ? { concludesTurn: true as const } : {},
     })
     return deepFreeze({ ...detached, value: result.value })
+  }
+}
+
+/** Cached validation results for frozen native compiled parameter schemas. */
+const preApprovalSchemaCache = new WeakMap<object, ObjectJsonSchema | null>()
+
+/**
+ * Return the enforced parameter schema for pre-approval validation when the
+ * tool uses a frozen native compiled schema (as produced by `defineTool`).
+ * External/MCP schemas with non-subset keywords or unfrozen definitions are
+ * skipped to avoid rejecting valid calls.
+ */
+function resolvePreApprovalSchema(definition: ToolDefinition | undefined): ObjectJsonSchema | undefined {
+  if (definition === undefined) return undefined
+  const params: unknown = definition.parameters
+  if (typeof params !== 'object' || params === null || !Object.isFrozen(params)) return undefined
+  const cached = preApprovalSchemaCache.get(params)
+  if (cached !== undefined) return cached ?? undefined
+  try {
+    assertObjectJsonSchema(params)
+    preApprovalSchemaCache.set(params, params)
+    return params
+  } catch {
+    preApprovalSchemaCache.set(params, null)
+    return undefined
   }
 }
 

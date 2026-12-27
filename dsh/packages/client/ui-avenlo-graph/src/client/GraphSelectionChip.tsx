@@ -5,6 +5,7 @@ import type * as React from 'react'
 import type { GraphSelectionState } from '@deepseek-ai/dsh-avenlo-graph/types'
 import type { GraphKey } from './locales.ts'
 import { selectionResult, waitForRetry, type GraphSelectionRemote } from './selection-remote.ts'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 import css from './GraphSelectionChip.module.css'
 
 /** 由图插件注册时注入；Remote 不可用时整个提示隐藏。 */
@@ -53,7 +54,8 @@ export function GraphSelectionChip({ t, sessionId, selection, subscribeReconnect
             if (signal.aborted) return
             setEntry(next === null ? null : { sessionId, selection, state: next })
           }
-        } catch {
+        } catch (error: unknown) {
+          reportOptionalGraphError('selectionChipWatch', error, signal)
           if (!signal.aborted) setEntry(null)
         } finally {
           attempt.abort()
@@ -104,7 +106,8 @@ export function GraphSelectionChip({ t, sessionId, selection, subscribeReconnect
           void selectionResult(selection.update(sessionId, {
             graph: state.graph,
             selection: { nodes: [], edges: [], nodeCount: 0, edgeCount: 0, truncated: false },
-          }, owner?.signal)).catch(() => {
+          }, owner?.signal)).catch((error: unknown) => {
+            reportOptionalGraphError('selectionChipClear', error, owner?.signal)
             if (owner?.signal.aborted === false) setWatchGeneration(current => current + 1)
           })
         }}

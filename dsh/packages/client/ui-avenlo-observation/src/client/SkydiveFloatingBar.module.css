@@ -5,13 +5,16 @@
   --danger: color-mix(in srgb, var(--dsw-alias-state-error-primary) 80%, var(--ink));
   --edge: min(145px, 50vw);
   --center: clamp(var(--edge), calc(50vw + var(--dx, 0px)), calc(100vw - var(--edge)));
+  --bar-top: 8px;
+  --bar-bottom-gap: 8px;
+  --bar-fallback-extent: 108px;
   position: fixed;
   z-index: 1050;
-  top: 8px;
+  top: var(--bar-top);
   left: 50%;
   transform: translate3d(
     calc(var(--center) - 50vw - 50%),
-    clamp(0px, var(--dy, 0px), max(0px, calc(100vh - 116px))),
+    clamp(0px, var(--dy, 0px), var(--max-dy, max(0px, calc(100dvh - var(--bar-top) - var(--bar-bottom-gap) - var(--bar-fallback-extent))))),
     0
   );
   display: flex;
@@ -73,6 +76,31 @@
 .controls { height: 34px; max-width: 100%; gap: 2px; padding: 0 4px 0 13px; }
 .phase, .caption span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .phase { margin-right: 3px; }
+.mediaBadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  margin-right: 2px;
+  padding: 0 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  background: var(--dsw-alias-settings-well-fill);
+  color: var(--dsw-alias-label-secondary);
+}
+.mediaBadge[data-live-vision='true'],
+.mediaBadge[data-media-state='live_video'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 80%, var(--ink));
+}
+.mediaBadge[data-media-state='low_fps_video'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 82%, var(--ink));
+}
 .controls button {
   flex: none;
   display: grid;
@@ -119,6 +147,17 @@
   from { opacity: 0; translate: 0 -3px; }
   to { opacity: 1; translate: 0 0; }
 }
+@media (pointer: coarse) {
+  .controls {
+    min-height: 48px;
+  }
+
+  .controls button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .controls button, .controls, .caption {
     animation: none !important;

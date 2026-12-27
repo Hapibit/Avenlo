@@ -111,7 +111,7 @@ async function createControlHarness(options: {
 
   ctx.provide('avenloObservationBackend', options.backend)
   ctx.llm.registerAdapter(['mock'], new MockAdapter())
-  await ctx.plugin(observation)
+  await ctx.plugin(observation, { enableControl: true })
   const loop = await mountChatAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('hybrid-ctrl-root'), { provider: 'mock', model: 'mock' })
 
@@ -567,9 +567,21 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
       for (const name of expectedTools) {
         expect(h.agent.ctx.tools.get(name, h.agent)?.name).toBe(name)
       }
+      const superAgent = await h.loop.create(SessionId('hybrid-super-agent-0'), { provider: 'mock', model: 'mock' }, { agentPreset: 'super-agent' })
+      for (const name of expectedTools) {
+        expect(superAgent.ctx.tools.get(name, superAgent)?.name).toBe(name)
+      }
       const standardAgent = await h.loop.create(SessionId('hybrid-standard-0'), { provider: 'mock', model: 'mock' }, { agentPreset: 'standard' })
+      const minimalAgent = await h.loop.create(SessionId('hybrid-minimal-0'), { provider: 'mock', model: 'mock' }, { agentPreset: 'minimal' })
+      const superSubagent = await h.loop.create(
+        SessionId('hybrid-super-sub-0'),
+        { provider: 'mock', model: 'mock' },
+        { agentPreset: 'super-agent', origin: 'subagent', parentSession: superAgent.session.id },
+      )
       for (const name of expectedTools) {
         expect(standardAgent.ctx.tools.get(name, standardAgent)).toBeUndefined()
+        expect(minimalAgent.ctx.tools.get(name, minimalAgent)).toBeUndefined()
+        expect(superSubagent.ctx.tools.get(name, superSubagent)).toBeUndefined()
       }
     })
   })

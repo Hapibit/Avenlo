@@ -1,9 +1,12 @@
 .frame {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  margin: 0 24px 20px;
+  width: calc(100% - 48px);
+  max-width: var(--dsh-composer-card-max-width);
+  margin: 0 auto 20px;
   min-height: 54px;
   padding: 10px 16px;
   border: 0.5px solid var(--dsw-alias-border-l4);
@@ -16,5 +19,5 @@
 
 .frame strong {
   color: var(--dsw-alias-label-primary);
-  font-weight: 510;
+  font-weight: 500;
 }

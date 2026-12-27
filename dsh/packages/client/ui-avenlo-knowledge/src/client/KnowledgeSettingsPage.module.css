@@ -64,15 +64,46 @@
 .disclosure:not([open]) { padding-bottom: 0; }
 .disclosure > summary,
 .optionDisclosure > summary,
-.searchSection > summary {
+.searchSection > summary,
+.advancedSummary {
   box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   min-height: 44px;
   padding-block: 11px;
   line-height: 22px;
   font-size: 14px;
   font-weight: 500;
+  list-style: none;
   cursor: pointer;
+  user-select: none;
   overflow-wrap: anywhere;
+}
+.disclosure > summary::-webkit-details-marker,
+.optionDisclosure > summary::-webkit-details-marker,
+.searchSection > summary::-webkit-details-marker,
+.advancedSummary::-webkit-details-marker { display: none; }
+.disclosure > summary::before,
+.optionDisclosure > summary::before,
+.searchSection > summary::before,
+.advancedSummary::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-inline: 2px;
+  border-right: 1.5px solid var(--dsw-alias-label-secondary);
+  border-bottom: 1.5px solid var(--dsw-alias-label-secondary);
+  transform: rotate(-45deg) translate(-1px, -1px);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.disclosure[open] > summary::before,
+.optionDisclosure[open] > summary::before,
+.searchSection[open] > summary::before,
+.advancedDisclosure[open] > .advancedSummary::before {
+  transform: rotate(45deg) translate(-1px, -1px);
 }
 .page summary:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color);
@@ -82,11 +113,11 @@
 .disclosure[open] > summary { margin-bottom: 8px; }
 .optionDisclosure { border-top: 0.5px solid var(--dsw-alias-border-l1); }
 .optionDisclosure[open] { padding-bottom: 12px; }
-.optionTitle { margin-inline-end: 8px; }
+.optionTitle { margin-inline-end: 0; }
 .searchSection > summary { min-height: 32px; padding-block: 5px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .searchSection[open] > summary { margin-bottom: 8px; }
 .management { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; min-width: 0; }
-.fileCount { margin-inline: 8px; color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 400; }
+.fileCount { color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 400; }
 
 .card { box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; }
 
@@ -385,7 +416,7 @@
 }
 
 .advancedDisclosure { display: flex; flex-direction: column; gap: 10px; }
-.advancedSummary { color: var(--dsw-alias-label-secondary); font-size: 12.5px; font-weight: 500; cursor: pointer; user-select: none; }
+.advancedSummary { min-height: 32px; padding-block: 4px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; }
 
 .libraryBindMeta {
   display: flex;
@@ -510,7 +541,20 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+@media (pointer: coarse) {
+  .searchSection > summary,
+  .advancedSummary,
+  .candidatePill,
+  .textInput {
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .disclosure > summary::before,
+  .optionDisclosure > summary::before,
+  .searchSection > summary::before,
+  .advancedSummary::before,
   .candidatePill,
   .dropZone,
   .checkOptionRow,

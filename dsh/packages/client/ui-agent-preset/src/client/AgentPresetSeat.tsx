@@ -134,6 +134,7 @@ export function AgentPresetSeat({
       select={select}
       dismissRefusal={dismissRefusal}
       hint={t('seatHint')}
+      maxVisibleRows={4}
       classes={{
         anchor: css.menuAnchor,
         trigger: css.seat,

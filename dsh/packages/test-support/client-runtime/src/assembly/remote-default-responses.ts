@@ -8,6 +8,29 @@
  */
 import { ok, openStream, type RemoteTable } from '@deepseek-ai/dsh-remote-mock'
 
+const DEFAULT_COMPANION_STYLE = {
+  length: 'normal',
+  sass: 0,
+  playfulness: 0,
+  proactivity: 0,
+  cute: 0,
+  action: 0,
+  swearLevel: 'off',
+  swearWords: [],
+  filler: false,
+  selfMock: false,
+  custom: '',
+} as const
+
+const DEFAULT_OBSERVATION_SETTINGS = {
+  enableControl: false,
+  ambientEnabled: false,
+  ambientCategory: 'idle',
+  ambientPaused: true,
+  activeObserveSessions: 0,
+  activeControlSessions: 0,
+} as const
+
 /** Default responses of the boot-time Remote endpoints; a spec loads it first and layers its own table on top. */
 export const remoteDefaultResponses: RemoteTable = {
   unary: {
@@ -52,6 +75,77 @@ export const remoteDefaultResponses: RemoteTable = {
     'account/reportNotificationEvent': ok(true),
     // cua reads which native Computer Use providers the Host enabled, on every Host and connection.
     'pluginInventory/list': ok({ entries: [] }),
+    // ui-avenlo-observation settings section reads global observation/control settings at mount.
+    'avenloObservation/getSettings': ok(DEFAULT_OBSERVATION_SETTINGS),
+    // ui-avenlo-memory owner overview hydrates persona and settled companion snapshot at boot.
+    'avenloCompanion/globalCurrent': ok({
+      persona: {
+        name: 'Avenlo',
+        description: '',
+        style: DEFAULT_COMPANION_STYLE,
+        silent: false,
+        growthEnabled: false,
+        growth: [],
+      },
+      current: {
+        persona: {
+          name: 'Avenlo',
+          description: '',
+          style: DEFAULT_COMPANION_STYLE,
+        },
+        silent: false,
+        proactivity: 0,
+        growthEnabled: false,
+        growthPolicy: '',
+        growth: [],
+        mood: {
+          label: 'calm',
+          current: { energy: 0.5, warmth: 0.5, calm: 0.5 },
+          updatedAt: 0,
+          reason: '',
+          lastSource: null,
+          simulated: true,
+        },
+        vitals: {
+          current: { hunger: 0, thirst: 0, sleepiness: 0 },
+          updatedAt: 0,
+          lastSource: null,
+          label: 'rested',
+          hints: [],
+          simulated: true,
+        },
+      },
+    }),
+    // ui-avenlo-memory companion body panel reads simulated body overview at boot.
+    'avenloCompanion/bodyOverview': ok({
+      simulated: true,
+      config: {
+        enabled: false,
+        cycleStart: '',
+        cycleDays: 28,
+        periodDays: 5,
+        jitter: 0,
+        intimacy: 0,
+        note: '',
+        extraPrompt: '',
+        alwaysPrompt: '',
+      },
+      day: '2026-01-01',
+      month: '2026-01',
+      calendar: [],
+      hormones: null,
+      forecast: null,
+      phase: null,
+      neurotransmitters: [],
+      derived: [],
+      emotionCandidates: [],
+      state: [],
+      physical: { hunger: 0, thirst: 0, sleepiness: 0, glucose: 0.5, coreTemp: 36.6, sleeping: false, sleepMode: 'awake' },
+      symptoms: [],
+      flow: 0,
+      pain: 0,
+      dream: false,
+    }),
   },
   // Stream endpoints the roster opens later than boot; declared so a spec that forgets the script gets a stream miss.
   streams: [
@@ -80,5 +174,23 @@ export const remoteDefaultResponses: RemoteTable = {
     'connectorAccounts/watch': openStream([{ accounts: [] }]),
     // client-hmr browser `apply`: open without a baseline, so the page keeps the boot graph the harness composed.
     'pluginEvents/follow': openStream(),
+    // ui-avenlo-memory / ui-avenlo-pet follow global companion expression, ambient, and settings revisions.
+    'avenloCompanion/watchExpression': openStream([{ silent: false, moodLabel: '' }]),
+    'avenloCompanion/watchAmbient': openStream([{
+      simulated: true,
+      activity: '',
+      location: '',
+      start: '09:00',
+      end: '10:00',
+      resting: 'awake',
+      duePromises: [],
+      timeline: [],
+      summary: '',
+    }]),
+    'avenloCompanion/watchSettingsChanges': openStream([0]),
+    // ui-avenlo-observation streams live observation/control settings updates.
+    'avenloObservation/watchSettings': openStream([DEFAULT_OBSERVATION_SETTINGS]),
+    // ui-avenlo-pet streams the owner's pet collection view.
+    'avenloPet/watchPets': openStream([{ revision: 0, pets: [] }]),
   },
 }

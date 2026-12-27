@@ -192,9 +192,8 @@ describe('P0 CompanionLatestDiaryCard, honest scheduler status, and moodReason',
 
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     expect(screen.queryByRole('region', { name: companionDiaryZh.latestDiaryHeading })).toBeNull()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeReplanToday })) })
-    fireEvent.click(screen.getByRole('button', { name: zh.heroViewLifestyle }))
-    expect(onOpenLifestyleTab).toHaveBeenLastCalledWith('schedule')
+    expect(screen.queryByRole('button', { name: zh.lifeReplanToday })).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.heroPlanTodayBtn })).toBeNull()
 
     // Rhythm strip "完整日程" routes directly to 'schedule'
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule }))
@@ -480,6 +479,7 @@ describe('P0/P1 CompanionLifestyle default Life tab, milestones forwarding, deco
     )
 
     // Defaults straight to 'life' (日记 · 复盘), showing newest diary #1 at the top
+    expect(screen.getByRole('tablist', { name: zh.lifeSubNavigation })).toBeTruthy()
     expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
     const list = screen.getByRole('list', { name: zh.lifeJournalDiariesSection })
     const articles = within(list).getAllByRole('article')
@@ -491,10 +491,14 @@ describe('P0/P1 CompanionLifestyle default Life tab, milestones forwarding, deco
     expect(within(milestonesCard).getByText('4 / 6')).toBeTruthy()
     expect(within(milestonesCard).getByText('后端里程碑 6')).toBeTruthy()
 
-    // Late-night prompt appears even with NO ambientOverview / watchAmbient callback
+    // On the default 'life' tab, avoid duplicating the nearby '写日记或复盘' CTA;
+    // late prompt surfaces on non-diary tabs even without ambient callbacks.
+    expect(screen.queryByRole('button', { name: zh.lifeLateGenerateDiary })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     const lateBtn = screen.getByRole('button', { name: zh.lifeLateGenerateDiary })
     await act(async () => { fireEvent.click(lateBtn) })
     expect(generateSilently).toHaveBeenCalledWith('diary', '2026-12-23', expect.any(AbortSignal))
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeDiaryReview }))
 
     // Quick diary date/keyword filter narrows and clears cleanly
     fireEvent.click(screen.getByRole('button', { name: companionDiaryZh.diaryFilterLabel }))
@@ -539,7 +543,7 @@ describe('P0/P1 CompanionLifestyle default Life tab, milestones forwarding, deco
     const committedDiaryHour = String(fixture.life.settings.diaryHour)
     fireEvent.change(within(settingsCard).getByRole('spinbutton', { name: lifeZh.lifeDiaryHour }), { target: { value: '21' } })
     fireEvent.click(within(settingsCard).getByLabelText(lifeZh.lifeAutoScheduleEnabled))
-    expect(within(settingsCard).getByText(lifeZh.lifeUnsavedChanges)).toBeTruthy()
+    expect(within(settingsCard).getByRole('img', { name: lifeZh.lifeUnsavedChanges })).toBeTruthy()
     fireEvent.click(within(settingsCard).getByRole('button', { name: lifeZh.lifeDiscardChanges }))
     expect(within(settingsCard).getByRole<HTMLInputElement>('spinbutton', { name: lifeZh.lifeDiaryHour }).value).toBe(committedDiaryHour)
     expect(within(settingsCard).getByLabelText(lifeZh.lifeAutoScheduleEnabled)).toHaveProperty('checked', false)
@@ -555,7 +559,7 @@ describe('P0/P1 CompanionLifestyle default Life tab, milestones forwarding, deco
 
     // SchedulePane also unifies settings + routine into ONE Save button and shows honest paused hint
     view.rerender(<LifestylePanels {...baseProps} tab="schedule" />)
-    const routineCard = screen.getByRole('region', { name: lifeZh.lifeRoutine })
+    const routineCard = screen.getByRole('region', { name: '作息时间' })
     expect(within(routineCard).getByText(lifeZh.lifeAutoSchedulePausedHint)).toBeTruthy()
     expect(within(routineCard).queryByRole('button', { name: lifeZh.lifeSaveScheduleSettings })).toBeNull()
 
@@ -654,7 +658,7 @@ describe('P1 PersonalTodos & CompanionPromises real-time sync and overdue priori
     vi.setSystemTime(now)
     try {
       const addresses: string[] = []
-      let currentPromises = [
+      let currentPromises: Array<ReturnType<typeof lifestyleFixture>['life']['promises'][number]> = [
         {
           id: 'p-future',
           text: '下周一起看纪录片',
@@ -759,6 +763,31 @@ describe('P1 PersonalTodos & CompanionPromises real-time sync and overdue priori
         await vi.advanceTimersByTimeAsync(4_600)
       })
       expect(within(card).queryByRole('status')).toBeNull()
+
+      // Settled promises render in their own section with an undo button that restores pending status
+      currentPromises = [
+        {
+          id: 'p-done-undo',
+          text: '已完成可撤销的约定',
+          dueAt: 0,
+          status: 'done' as const,
+          source: 'user',
+          conversation: 'c1',
+          createdAt: 4,
+          doneAt: 5,
+          remindedAt: 0,
+        },
+      ]
+      act(() => { notifyChange?.() })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      const settledGroup = card.querySelector('[data-promise-group="settled"]') as HTMLElement
+      expect(settledGroup).toBeTruthy()
+      await act(async () => {
+        fireEvent.click(within(settledGroup).getByRole('button', { name: zh.lifeUndoPromiseDone }))
+      })
+      expect(applyLife).toHaveBeenLastCalledWith({ kind: 'promise-status', id: 'p-done-undo', status: 'pending' }, expect.any(AbortSignal))
     } finally {
       vi.useRealTimers()
     }

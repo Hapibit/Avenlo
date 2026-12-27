@@ -4,6 +4,7 @@
  */
 
 import type * as React from 'react'
+import { resolveAvenloToolStatus } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { DisclosureRow, IconDeliverDocRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
@@ -70,13 +71,7 @@ export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
 
   const { block, inspect, t } = props
   const settled = 'kind' in block
-  const state = !settled
-    ? 'running'
-    : block.error?.code === 'interrupted'
-      ? 'stopped'
-      : block.isError
-        ? 'error'
-        : 'done'
+  const state = resolveAvenloToolStatus(props.phase, props.phase === 'result' ? props.block : undefined)
   const settledMeta = settled && !block.isError ? parseExplainWidgetMeta(block.meta) : null
   const rawArgs = settled ? block.call?.argsRaw : block.argsRaw
   const partialArgs = settled ? {} : extractPartialExplainArgs(rawArgs)

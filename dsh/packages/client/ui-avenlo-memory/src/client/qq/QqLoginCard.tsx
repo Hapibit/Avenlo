@@ -402,7 +402,10 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
             </Button>
           </div>
         ) : (
-          <p className={lifeCss.note}>{t.login.loadingLoginState}</p>
+          <p className={`${lifeCss.note} ${qqCss.loadingRow}`} role="status" aria-live="polite">
+            <span className={qqCss.loadingSpinner} aria-hidden="true" />
+            <span>{t.login.loadingLoginState}</span>
+          </p>
         )}
       </HomeCard>
     )
@@ -633,12 +636,7 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
             </div>
 
             <div className={qqCss.qrInstructions}>
-              <span className={qqCss.stepsHeading}>{t.login.phoneStepsTitle}</span>
-              <ol className={qqCss.stepList}>
-                <li>{t.login.phoneStep1}</li>
-                <li>{t.login.phoneStep2}</li>
-                <li>{t.login.phoneStep3}</li>
-              </ol>
+              <p className={lifeCss.note}>{t.login.phoneStepsTitle}</p>
               <div className={qqCss.qrActionBar}>
                 <div className={lifeCss.actions}>
                   <Button

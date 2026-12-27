@@ -754,10 +754,12 @@ currentSkydiveControlEpoch?(sessionId: string): number
 
 /**
  * Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects.
+ * Grants `control:screen` ONLY when `options?.shareScreen === true`; omitted or `false` stays fail-closed.
  * @param sessionId - Root session identifier starting a live Skydive call.
  * @param startedAtMs - Optional call start epoch timestamp in milliseconds used to guard against stale revokes.
+ * @param options - Optional screen-share consent flag from the active call intent.
  */
-beginSkydiveCall?(sessionId: string, startedAtMs?: number): void
+beginSkydiveCall?(sessionId: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }): void
 
 /**
  * Prewarm the local observation worker and Skydive perception capabilities for an armed control session.
@@ -1343,6 +1345,23 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
  * @returns 记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。
  */
 @Remote remember( agent: Agent, text: string, category: MemoryCategory, scope: MemoryScope['kind'] | undefined, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
+
+/**
+ * 会话侧导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param item - 待导入的备份记忆条目及其结构化元数据。
+ * @param signal - 取消调用的中止信号。
+ * @returns 记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。
+ */
+@Remote async importMemory( agent: Agent, item: MemoryBackupImportInput, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
+
+/**
+ * Owner 全局视角导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。
+ * @param item - 待导入的备份记忆条目及其结构化元数据。
+ * @param signal - 取消调用的中止信号。
+ * @returns 记忆写入结果，或未产出写入结果时的 `{ cancelled: true }`。
+ */
+@Remote async importOwnerMemory( item: MemoryOwnerBackupImportInput, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
 
 /**
  * 用户更正可见条目并保留演化历史（默认演化意图为 `change`）。
@@ -1934,14 +1953,14 @@ endCoDriveSession(sessionId: SessionId): void
  * @param signal - Request cancellation signal.
  * @returns Current {@link ObservationUiStatus} snapshot.
  */
-@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus
+@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus & { readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable' }
 
 /** Stream real-time `observe` and `control` privacy status updates for a Session.
  * @param sessionId - Target root session identifier.
  * @param signal - Stream cancellation signal.
  * @returns Async iterable of distinct {@link ObservationUiStatus} snapshots.
  */
-@Remote({ mode: 'stream' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus>
+@Remote({ mode: 'stream' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus & { readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable' }>
 
 /**
  * Read the global computer observation/control settings and active session permission counts.
@@ -1985,7 +2004,7 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
  * @param signal - Request cancellation signal.
  * @returns Updated global/ambient privacy status summary.
  */
-@Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus>
+@Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus & { readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable' }>
 
 /**
  * Owner-only update for Vision Grounder sidecar (`groundingEndpoint`, `groundingModel`) and
@@ -2012,7 +2031,7 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
  * @param signal - Request cancellation signal.
  * @returns Updated {@link ObservationUiStatus} after revocation.
  */
-@Remote async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus>
+@Remote async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus & { readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable' }>
 
 /** Owner-only global panic revocation clearing all permissions and states across every session.
  * @param signal - Request cancellation signal.

@@ -23,6 +23,7 @@ const HTTP_URL_SCHEME_RE = /^https?:\/\//iu
 const GLOB_META_RE = /[*?[\]{}]/u
 const WINDOWS_DRIVE_ABS_RE = /^[a-z]:[\\/]/iu
 const WINDOWS_DRIVE_REL_RE = /^[a-z]:(?![\\/])/iu
+const WINDOWS_NT_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[.?][\\/]|[\\/]\?\?[\\/])/u
 const PERCENT_HEX_RE = /%([0-9a-f]{2})/giu
 
 const RELATIVE_PATH_IN_TEXT_RE = new RegExp(
@@ -186,6 +187,9 @@ export function normalizeWorkspaceRelativePath(rawPath: string, workspaceRoot?: 
   if (hasControlChars(trimmed) || URL_SCHEME_RE.test(trimmed) || hasDangerousPercentEncoding(trimmed)) {
     return { ok: false, reason: 'invalid-chars' }
   }
+  if (WINDOWS_NT_DEVICE_PREFIX_RE.test(trimmed)) {
+    return { ok: false, reason: 'outside-workspace' }
+  }
   if (GLOB_META_RE.test(trimmed)) {
     return { ok: false, reason: 'glob-pattern' }
   }
@@ -231,6 +235,7 @@ function assertSafeGlobPattern(rawGlob: string, workspaceRoot?: string): void {
     || hasControlChars(trimmed)
     || URL_SCHEME_RE.test(trimmed)
     || hasDangerousPercentEncoding(trimmed)
+    || WINDOWS_NT_DEVICE_PREFIX_RE.test(trimmed)
   ) {
     throw new Error(INVALID_WORKSPACE_PATH_ERROR)
   }

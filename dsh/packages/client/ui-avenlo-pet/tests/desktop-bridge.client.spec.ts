@@ -1,4 +1,5 @@
 import type { PetDesktopApi, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { expect, it, vi } from 'vitest'
 import * as bridgeModule from '../src/client/desktop-bridge.ts'
 import { startPetDesktopBridge, type PetBridgeRemote, type PetVoiceControl, type PetVoiceCoordinator } from '../src/client/desktop-bridge.ts'
@@ -3171,5 +3172,65 @@ it('P1-6: reverts visible when hide-request configure fails, never skips fail(er
   } finally {
     await f3Bridge.dispose()
     await f3Bridge.done
+  }
+})
+
+it('PetInv-2 P1-5: does not swallow drag-back to origin while write is in flight and retries once on pet/revision-conflict with latest revision', async () => {
+  // 1. Drag A -> B, then drag back to A while configure(B) is still in flight: A must NOT be swallowed.
+  const f1 = fixture()
+  const bridge1 = await activateCommitted(f1)
+  try {
+    const origin = { ...f1.first.placement }
+    const moved = { ...origin, x: origin.x + 180, y: origin.y + 40 }
+    const firstSave = deferred<PetView>()
+    vi.mocked(f1.remote.configure)
+      .mockImplementationOnce(async () => await firstSave.promise)
+      .mockResolvedValueOnce({ ...f1.first, revision: 5, placement: origin })
+
+    f1.emit({ type: 'placement', generation: 2, bounds: moved })
+    await flush()
+    expect(f1.remote.configure).toHaveBeenCalledTimes(1)
+    expect(f1.remote.configure).toHaveBeenLastCalledWith({ placement: moved }, 3, expect.any(AbortSignal))
+
+    f1.emit({ type: 'placement', generation: 2, bounds: origin })
+    await flush()
+    firstSave.resolve({ ...f1.first, revision: 4, placement: moved })
+    await flush()
+
+    expect(f1.remote.configure).toHaveBeenCalledTimes(2)
+    expect(f1.remote.configure).toHaveBeenLastCalledWith({ placement: origin }, 4, expect.any(AbortSignal))
+    expect(f1.onError).not.toHaveBeenCalled()
+  } finally {
+    await bridge1.dispose()
+    await bridge1.done
+  }
+
+  // 2. pet/revision-conflict retries once against the latest revision instead of dropping placementPending.
+  const f2 = fixture()
+  const bridge2 = await activateCommitted(f2)
+  try {
+    const dragged = { ...f2.first.placement, x: 460, y: 310 }
+    const conflictSave = deferred<PetView>()
+    vi.mocked(f2.remote.configure)
+      .mockImplementationOnce(async () => await conflictSave.promise)
+      .mockResolvedValueOnce({ ...f2.first, revision: 5, placement: dragged })
+
+    f2.emit({ type: 'placement', generation: 2, bounds: dragged })
+    await flush()
+    expect(f2.remote.configure).toHaveBeenCalledTimes(1)
+    expect(f2.remote.configure).toHaveBeenLastCalledWith({ placement: dragged }, 3, expect.any(AbortSignal))
+
+    // Watch advances revision to 4 while the initial write is in flight, then the initial write fails with pet/revision-conflict.
+    f2.push({ ...f2.first, revision: 4, profile: { ...f2.first.profile, name: '并发更新' } })
+    await flush()
+    conflictSave.reject(new RemoteError('pet/revision-conflict', 'pet: revision conflict', {}))
+    await flush()
+
+    expect(f2.remote.configure).toHaveBeenCalledTimes(2)
+    expect(f2.remote.configure).toHaveBeenLastCalledWith({ placement: dragged }, 4, expect.any(AbortSignal))
+    expect(f2.onError).not.toHaveBeenCalled()
+  } finally {
+    await bridge2.dispose()
+    await bridge2.done
   }
 })

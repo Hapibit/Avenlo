@@ -520,6 +520,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     })
     render(<CompanionPage {...withSession.props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    fireEvent.click(screen.getByText(zh.growthHubMaintenanceSummary))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.memoryReviewAction }))
     })
@@ -541,6 +542,7 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
 
     render(<CompanionPage {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    fireEvent.click(screen.getByText(zh.growthHubMaintenanceSummary))
     expect(await screen.findByRole('button', { name: zh.ledgerAction })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '检查本地导出' })).toBeNull()
     expect(scanLocalCardEdits).not.toHaveBeenCalled()

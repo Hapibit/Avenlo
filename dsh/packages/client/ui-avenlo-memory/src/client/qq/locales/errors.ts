@@ -38,17 +38,17 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     'qq.err.sticker_upload_failed': '上传表情包失败，请重试',
     'qq.err.sticker_caption_required': '请填写表情包备注后再保存',
     'qq.err.sticker_update_failed': '保存表情包信息失败，请重试',
-    'qq.err.local_import_empty': '请输入本地 NapCat 安装包（.zip）或解压目录路径',
-    'qq.err.local_import_failed': '本地导入 NapCat 失败，请检查路径或安装包完整性',
+    'qq.err.local_import_empty': '请输入本地连接服务安装包（.zip）或解压目录路径',
+    'qq.err.local_import_failed': '导入本地连接服务失败，请检查路径或安装包完整性',
     'qq.err.surf_disabled': '闲时看视频尚未开启，可直接在上方勾选「开启闲时看视频」',
     'qq.err.surf_silent_active': '免打扰模式已开启，已暂停主动看视频',
     'qq.err.surf_unavailable': '当前无法触发看视频，请稍后重试',
     'qq.err.surf_trigger_failed': '本次逛视频未能完成，请稍后重试',
-    'qq.err.surf_frame_count': '每次抽帧数需在 0–8 之间',
+    'qq.err.surf_frame_count': '每次查看画面数需在 0–8 张之间',
     'qq.err.proactive_min_interval': '最短间隔需在 15–720 分钟之间',
     'qq.err.proactive_quiet_hour': '安静免打扰时间需在 0–23 点之间',
-    'qq.err.proactive_threshold': '主动触发阈值需在 50–99 之间',
-    'qq.err.proactive_rate': '想念涨速需在 0.2–2.5/分之间',
+    'qq.err.proactive_threshold': '主动找你聊的频率需在 50–99 之间',
+    'qq.err.proactive_rate': '久未联系的想念速度需在 0.2–2.5/分之间',
     'qq.err.proactive_trigger_failed': '触发主动找我失败，请稍后重试',
     'qq.err.owner_agent_cancel_failed': '取消电脑任务失败，请稍后重试',
     'Owner agent mode must be off, explicit, or auto.': '远程干活模式选项无效，请重新选择',
@@ -81,11 +81,11 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     'Message text cannot be empty.': '请输入要发送的消息内容',
     'Owner QQ is not configured.': '还没有填写你的 QQ 号，请先在「连接与设置」中填写并保存',
     'Do Not Disturb is active.': '当前处于免打扰状态，已暂停发送',
-    LOCAL_PATH_EMPTY: '请输入本地 NapCat 安装包（.zip）或解压目录路径',
+    LOCAL_PATH_EMPTY: '请输入本地连接服务安装包（.zip）或解压目录路径',
     LOCAL_PATH_UNSAFE: '路径格式不受支持，请填写本机常规文件夹或压缩包的完整路径',
     LOCAL_PATH_NOT_FOUND: '未找到指定的本地文件或目录，请确认路径正确',
     INVALID_ZIP_MAGIC: '所选文件不是有效的 ZIP 压缩包，请确认下载完整',
-    INVALID_NAPCAT_LAYOUT: '未在安装包或目录中找到 NapCat 启动文件（如 launcher-user.bat / napcat.mjs）',
+    INVALID_NAPCAT_LAYOUT: '未在安装包或目录中找到本地连接服务启动文件，请确认安装包完整',
     UNSAFE_SYMLINK: '出于安全限制，不支持导入包含符号链接的路径或目录',
     ZIP_BOMB_LIMIT: '压缩包内容过大或文件数量超出安全上限，已取消导入',
     platform_risk_backoff_active: '平台触发风控冷却中，暂时跳过',
@@ -103,13 +103,13 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     surf_disabled: '闲时看视频尚未开启，可直接在上方勾选「开启闲时看视频」',
     silent_latch_active: '免打扰模式已开启，已暂停主动看视频',
     invalid_surf_platform: '不支持的视频平台选项',
-    'Invalid surf frame count.': '每次抽帧数需在 0–8 之间',
+    'Invalid surf frame count.': '每次查看画面数需在 0–8 张之间',
     'Invalid surf platform.': '不支持的视频平台选项',
     runtime_disposed: 'QQ 分身服务正在关闭',
     'qq-running': '检测到电脑上的 QQ 正在运行，需先关闭后再继续',
     'uac-required': '启动本地连接服务需要系统权限确认，请在弹窗中允许后重试',
     'need-provision': '请先完成本地连接服务安装',
-    'unsupported-platform': '自动安装仅支持 Windows，请展开高级设置连接已有 NapCat',
+    'unsupported-platform': '自动安装仅支持 Windows，请展开高级设置连接已有的本地连接服务',
     'kill-qq-failed': '未能关闭本机 QQ，请手动退出桌面 QQ 后重试',
     'start-failed': '本地连接服务启动失败，请重试或检查高级设置',
     'install-failed': '本地连接服务安装未完成，请检查网络或切换下载镜像后重试',
@@ -132,7 +132,7 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     MIRROR_QUERY_HASH: '下载镜像地址不能包含查询参数或锚点',
     MIRROR_PRIVATE_HOST: '下载镜像地址不能指向本机或内网地址',
     MIRROR_SPOOF_HOST: '下载镜像域名不安全，请使用正规公开镜像',
-    INVALID_WEBUI_URL: 'NapCat WebUI 地址仅支持本机回环地址（如 http://127.0.0.1:6099）',
+    INVALID_WEBUI_URL: '本地连接服务地址仅支持本机地址（如 http://127.0.0.1:6099）',
     INVALID_TAG: '安装包版本标识无效，已中止下载',
     SSRF_BLOCKED: '下载地址安全校验未通过，请更换公开 https:// 镜像后重试',
     'Owner authentication required.': '需要主人身份验证后才能执行此操作',
@@ -180,17 +180,17 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     'qq.err.sticker_upload_failed': 'Sticker upload failed; please retry',
     'qq.err.sticker_caption_required': 'Please enter a sticker caption before saving',
     'qq.err.sticker_update_failed': 'Could not save sticker changes; please retry',
-    'qq.err.local_import_empty': 'Enter a local NapCat .zip file or extracted directory path',
-    'qq.err.local_import_failed': 'Could not import the local NapCat package; check the path and try again',
+    'qq.err.local_import_empty': 'Enter a local QQ bridge .zip file or extracted directory path',
+    'qq.err.local_import_failed': 'Could not import the local QQ bridge package; check the path and try again',
     'qq.err.surf_disabled': 'Idle video watching is off; turn on "Watch videos when idle" above',
     'qq.err.surf_silent_active': 'Do Not Disturb is active; video watching is paused',
     'qq.err.surf_unavailable': 'Video browsing is currently unavailable; please try again later',
     'qq.err.surf_trigger_failed': 'Could not complete video browse run; please try again',
-    'qq.err.surf_frame_count': 'Frame sample count must be between 0 and 8',
+    'qq.err.surf_frame_count': 'Snapshots per video must be between 0 and 8',
     'qq.err.proactive_min_interval': 'Minimum interval must be between 15 and 720 minutes',
     'qq.err.proactive_quiet_hour': 'Quiet hours must be between 0 and 23',
-    'qq.err.proactive_threshold': 'Trigger threshold must be between 50 and 99',
-    'qq.err.proactive_rate': 'Longing rate must be between 0.2 and 2.5 per minute',
+    'qq.err.proactive_threshold': 'Proactive check-in frequency must be between 50 and 99',
+    'qq.err.proactive_rate': 'Longing pace must be between 0.2 and 2.5 per minute',
     'qq.err.proactive_trigger_failed': 'Could not trigger proactive reachout; please retry',
     'qq.err.owner_agent_cancel_failed': 'Could not cancel the running desktop task; please retry',
     'Owner agent mode must be off, explicit, or auto.': 'Invalid remote desktop task mode; please choose a valid option',
@@ -223,11 +223,11 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     'Message text cannot be empty.': 'Enter a message before sending',
     'Owner QQ is not configured.': 'Your QQ number is not configured; add and save it in Connection & Settings first',
     'Do Not Disturb is active.': 'Do Not Disturb is active; sending is paused',
-    LOCAL_PATH_EMPTY: 'Enter a local NapCat .zip file or extracted directory path',
+    LOCAL_PATH_EMPTY: 'Enter a local QQ bridge .zip file or extracted directory path',
     LOCAL_PATH_UNSAFE: 'Unsupported path format; enter the full path to a standard local folder or .zip file',
     LOCAL_PATH_NOT_FOUND: 'Local file or folder not found; check the path and try again',
     INVALID_ZIP_MAGIC: 'Selected file is not a valid ZIP archive',
-    INVALID_NAPCAT_LAYOUT: 'No valid NapCat launcher files found inside the archive or folder',
+    INVALID_NAPCAT_LAYOUT: 'No valid local QQ bridge launcher files found inside the archive or folder',
     UNSAFE_SYMLINK: 'Symbolic links are not allowed for local import',
     ZIP_BOMB_LIMIT: 'Archive exceeds safe file count, nesting depth, or uncompressed size limits',
     platform_risk_backoff_active: 'Cooling down due to platform rate limit',
@@ -245,13 +245,13 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     surf_disabled: 'Idle video watching is off; turn on "Watch videos when idle" above',
     silent_latch_active: 'Do Not Disturb is active; video watching is paused',
     invalid_surf_platform: 'Unsupported video platform option',
-    'Invalid surf frame count.': 'Frame sample count must be between 0 and 8',
+    'Invalid surf frame count.': 'Snapshots per video must be between 0 and 8',
     'Invalid surf platform.': 'Unsupported video platform option',
     runtime_disposed: 'QQ companion service is shutting down',
     'qq-running': 'Desktop QQ is currently running; close it first to continue',
     'uac-required': 'System permission is required to start the local QQ bridge',
     'need-provision': 'Install the local QQ bridge first',
-    'unsupported-platform': 'Automatic setup is only supported on Windows; expand Advanced to use external NapCat',
+    'unsupported-platform': 'Automatic setup is only supported on Windows; expand Advanced to connect an existing local bridge',
     'kill-qq-failed': 'Could not close desktop QQ automatically; please quit QQ manually and retry',
     'start-failed': 'Failed to start the local QQ bridge; please retry',
     'install-failed': 'QQ bridge installation did not finish; check your network or try another mirror',
@@ -274,7 +274,7 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     MIRROR_QUERY_HASH: 'Download mirror URL cannot include query parameters or fragments',
     MIRROR_PRIVATE_HOST: 'Download mirror URL cannot point to localhost or a private network',
     MIRROR_SPOOF_HOST: 'Download mirror host is not allowed; use a trusted public mirror',
-    INVALID_WEBUI_URL: 'NapCat WebUI URL must use a local loopback address (e.g. http://127.0.0.1:6099)',
+    INVALID_WEBUI_URL: 'Local bridge URL must use a local address (e.g. http://127.0.0.1:6099)',
     INVALID_TAG: 'Invalid release tag; download aborted',
     SSRF_BLOCKED: 'Download URL blocked by safety checks; try another public https:// mirror',
     'Owner authentication required.': 'Owner verification is required for this action',
@@ -339,8 +339,8 @@ const ERROR_PATTERNS: ReadonlyArray<{
   },
   {
     test: /仅允许连接本机回环地址|WebUI 地址.*(?:格式不对|仅支持|用户名或密码)/iu,
-    zh: 'NapCat WebUI 地址仅支持本机回环地址（如 http://127.0.0.1:6099）',
-    en: 'NapCat WebUI URL must use a local loopback address (e.g. http://127.0.0.1:6099)',
+    zh: '本地连接服务地址仅支持本机地址（如 http://127.0.0.1:6099）',
+    en: 'Local bridge URL must use a local address (e.g. http://127.0.0.1:6099)',
   },
   {
     test: /QQ(?:\.exe)?\s*(?:is running|正在运行)/iu,
@@ -354,13 +354,13 @@ const ERROR_PATTERNS: ReadonlyArray<{
   },
   {
     test: /一键托管安装仅支持 Windows/u,
-    zh: '自动安装仅支持 Windows，请展开高级设置连接已有 NapCat',
-    en: 'Automatic setup is only supported on Windows; expand Advanced to connect an existing NapCat',
+    zh: '自动安装仅支持 Windows，请展开高级设置连接已有的本地连接服务',
+    en: 'Automatic setup is only supported on Windows; expand Advanced to connect an existing local bridge',
   },
   {
     test: /外部模式未配置/u,
-    zh: '请展开高级设置填写本机 NapCat WebUI 地址与密钥，或直接在外部 NapCat 中完成登录',
-    en: 'Expand Advanced to enter your local NapCat WebUI URL and token, or sign in directly in external NapCat',
+    zh: '请展开高级设置填写本机连接服务地址与密钥，或直接在已有连接服务中完成登录',
+    en: 'Expand Advanced to enter your local bridge URL and token, or sign in directly in your external bridge',
   },
   {
     test: /NapCat WebUI 尚未就绪/u,
@@ -424,8 +424,8 @@ const ERROR_PATTERNS: ReadonlyArray<{
   },
   {
     test: /token is invalid|WebUI token 不对|Unauthorized|WebUI 登录态失效|Authorization Failed/iu,
-    zh: 'NapCat WebUI 密钥无效或已失效，请重新填写后重试',
-    en: 'NapCat WebUI token is invalid or expired; please update it and retry',
+    zh: '本地连接服务密钥无效或已失效，请重新填写后重试',
+    en: 'Local bridge token is invalid or expired; please update it and retry',
   },
   {
     test: /Server token not initialized/iu,
@@ -554,8 +554,8 @@ const ERROR_PATTERNS: ReadonlyArray<{
   },
   {
     test: /未找到有效的 NapCat/u,
-    zh: '未在安装包或目录中找到 NapCat 启动文件（如 launcher-user.bat / napcat.mjs）',
-    en: 'No valid NapCat files found inside the selected archive or folder',
+    zh: '未在安装包或目录中找到本地连接服务启动文件，请确认安装包完整',
+    en: 'No valid local QQ bridge files found inside the selected archive or folder',
   },
 ]
 
@@ -650,8 +650,38 @@ const RAW_LLM_OR_TRANSPORT_PATTERNS: ReadonlyArray<{
   },
 ]
 
+const SENSITIVE_ERROR_DETAIL_RE = new RegExp(
+  [
+    '\\bBearer\\s+\\S+',
+    '|\\b(?:Set-)?Cookie\\s*[:=]',
+    '|\\b(?:SESSDATA|bili_jct|DedeUserID(?:__ckMd5)?|buvid[34]|sid)\\s*=',
+    '|\\bAuthorization\\s*[:=]',
+    '|\\bsk-[A-Za-z0-9_-]{6,}',
+    '|\\bgh[pousr]_[A-Za-z0-9_]{12,}',
+    '|\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}',
+    '|-----BEGIN\\s+[A-Z0-9\\s-]*PRIVATE\\s+KEY-----',
+    '|(?:access[\\s_-]?token|refresh[\\s_-]?token|api[\\s_-]?key|secret[\\s_-]?key|client[\\s_-]?secret|session[\\s_-]?id|token|cookie|password|passwd)\\s*[:=：]\\s*\\S+',
+  ].join(''),
+  'iu',
+)
+
+const RAW_STACK_OR_INTERNAL_ERROR_RE = new RegExp(
+  [
+    '\\n\\s+at\\s+',
+    '|^(?:Error|TypeError|RangeError|SyntaxError|ReferenceError|URIError|EvalError|AggregateError|SqliteError|AssertionError|DOMException)\\s*:',
+    '|\\b(?:SQLITE_[A-Z0-9_]+|ERR_[A-Z0-9_]+|ONEBOT_[A-Z0-9_]+|PANIC_SILENT_[A-Z0-9_]+|EACCES|ENOENT|EISDIR|ENOTDIR|EMFILE|EBUSY|EPERM)\\b',
+    '|^[A-Z][A-Z0-9_]{3,}(?:\\s*[:(].*)?$',
+    '|[A-Za-z]:\\\\[^\\s]+|/(?:Users|home|var|tmp|etc|opt|srv|packages|node_modules)/[^\\s]+',
+  ].join(''),
+  'u',
+)
+
 function classifyQqTransportOrLlmError(text: string, locale: QqLocale): string | undefined {
-  if (/[\u3400-\u9fff]/u.test(text) && !/deepseek\s+messages|err_invalid_url|\n\s+at\s+/iu.test(text)) {
+  if (
+    /[\u3400-\u9fff]/u.test(text)
+    && !/deepseek\s+messages|err_invalid_url|\n\s+at\s+/iu.test(text)
+    && !SENSITIVE_ERROR_DETAIL_RE.test(text)
+  ) {
     return undefined
   }
   for (const rule of RAW_LLM_OR_TRANSPORT_PATTERNS) {
@@ -662,29 +692,31 @@ function classifyQqTransportOrLlmError(text: string, locale: QqLocale): string |
 
 /**
  * Translate a `qq.err.*` code, structured Host error code, or diagnostic message cleanly for `zh` and `en`.
- * Never leaks internal field identifiers (`mirrorBase`) or raw Chinese strings in English locale.
+ * Never leaks internal field identifiers (`mirrorBase`), raw English stacks/error codes,
+ * credentials, or raw Chinese strings in English locale.
  * @param codeOrDetail - Error code key or Host error text.
  * @param locale - Active UI locale.
  * @returns Localized human-readable diagnostic message.
  */
 export function translateQqErrorCode(codeOrDetail: string, locale: QqLocale): string {
+  const fallbackMsg = ERROR_MESSAGES[locale]['qq.err.host_rpc']
+    ?? (locale === 'en' ? 'Request failed; please retry' : '操作失败，请稍后重试')
   const trimmed = codeOrDetail.trim()
-  if (!trimmed) return ERROR_MESSAGES[locale]['qq.err.host_rpc'] ?? ''
+  if (!trimmed) return fallbackMsg
   const mapped = ERROR_MESSAGES[locale][trimmed]
   if (mapped !== undefined) return mapped
   if (/^Expected revision \d+, current \d+$/u.test(trimmed)) {
-    return ERROR_MESSAGES[locale].REVISION_CONFLICT ?? trimmed
+    return ERROR_MESSAGES[locale].REVISION_CONFLICT ?? fallbackMsg
   }
   for (const rule of ERROR_PATTERNS) {
     if (rule.test.test(trimmed)) return rule[locale]
   }
-  const scrubbed = trimmed.replace(
-    /\bmirrorBase\b/gu,
-    locale === 'en' ? 'download mirror URL' : '下载镜像地址',
-  )
+  const scrubbed = trimmed
+    .replace(/\bmirrorBase\b/gu, locale === 'en' ? 'download mirror URL' : '下载镜像地址')
+    .replace(/免注入独立版/gu, locale === 'en' ? 'standalone mode' : '独立运行模式')
   if (locale === 'en' && /[\u3400-\u9fff]/u.test(scrubbed)) {
-    if (/NapCat 注入未生效|建议切换为「免注入独立版」/u.test(scrubbed)) {
-      return 'Timed out waiting for the local QQ bridge: desktop QQ opened, but injection did not take effect. Switch to the standalone no-injection edition.'
+    if (/NapCat 注入未生效|建议切换为「(?:免注入独立版|独立运行模式)」/u.test(scrubbed)) {
+      return 'Timed out waiting for the local QQ bridge: desktop QQ opened, but could not attach. Switch to standalone mode.'
     }
     const httpMatch = /\bHTTP\s+\d{3}\b/u.exec(scrubbed)
     return httpMatch
@@ -693,7 +725,13 @@ export function translateQqErrorCode(codeOrDetail: string, locale: QqLocale): st
   }
   const transportMsg = classifyQqTransportOrLlmError(scrubbed, locale)
   if (transportMsg !== undefined) return transportMsg
-  return scrubbed
+  if (SENSITIVE_ERROR_DETAIL_RE.test(scrubbed) || RAW_STACK_OR_INTERNAL_ERROR_RE.test(scrubbed)) {
+    return fallbackMsg
+  }
+  if (locale === 'zh' && /[\u3400-\u9fff]/u.test(scrubbed)) {
+    return scrubbed
+  }
+  return fallbackMsg
 }
 
 /**

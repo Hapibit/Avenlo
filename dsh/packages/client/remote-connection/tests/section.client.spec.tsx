@@ -9,7 +9,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { RemoteConnectionSection, type RemoteConnectionSectionProps } from '../src/client/RemoteConnectionSection.tsx'
 import type { RemoteConnectionState } from '../src/client/remote-connection-controller.ts'
 import type { LoginLinkState } from '../src/client/login-link-controller.ts'
-import type { RemoteLoginId } from '../src/types.ts'
+import type { PairingRequestId, PendingPairingRequest, RemoteLoginId } from '../src/types.ts'
 import { en, zh } from '../src/client/locales.ts'
 import type {} from '../src/client/index.ts'
 import { PairingApproval } from '../src/client/pairing-approval.ts'
@@ -23,7 +23,21 @@ const ready: RemoteConnectionState = {
 }
 const ticket = { id: 'code-a' as RemoteLoginId, url: 'https://host.example/app/?login=qr#token=private', lifetimeMs: 120_000 }
 
-function panel(overrides: Partial<RemoteConnectionState> = {}, language: 'en' | 'zh' = 'en', linkOverrides: Partial<LoginLinkState> = {}, pairingAvailable = false) {
+const samplePairingRequest: PendingPairingRequest = {
+  id: 'pairing-one' as PairingRequestId,
+  code: 'ABCD2345',
+  authority: 'https://host.example',
+  sourceIp: '192.0.2.17',
+  expiresInMs: 60_000,
+}
+
+function panel(
+  overrides: Partial<RemoteConnectionState> = {},
+  language: 'en' | 'zh' = 'en',
+  linkOverrides: Partial<LoginLinkState> = {},
+  pairingAvailable = false,
+  pairingRequests: readonly PendingPairingRequest[] = pairingAvailable ? [samplePairingRequest] : [],
+) {
   const state = createSnapshotStore({ ...ready, ...overrides })
   const linkState = createSnapshotStore<LoginLinkState>({ pageOrigin, url: 'https://host.example/app/?token=private-login-token', phase: 'ready', copied: false, notice: null, sequence: 0, ...linkOverrides })
   const actions = { create: vi.fn(), cancel: vi.fn(), reload: vi.fn(), copyLink: vi.fn(), reloadLink: vi.fn(), dismissCopyNotice: vi.fn() }
@@ -36,7 +50,7 @@ function panel(overrides: Partial<RemoteConnectionState> = {}, language: 'en' | 
   const approval = new PairingApproval({ decidePairing: vi.fn() }, async () => {})
   if (pairingAvailable) approval.activate()
   onTestFinished(() => { approval.dispose() })
-  const useResource = vi.fn(() => ({ status: 'live', value: { requests: [], pollIntervalMs: 1000 }, failure: undefined }))
+  const useResource = vi.fn(() => ({ status: 'live', value: { requests: pairingRequests, pollIntervalMs: 1000 }, failure: undefined }))
   const props = {
     ...actions, t, useRemoteConnection: bindSnapshotSelector(state), useLoginLink: bindSnapshotSelector(linkState),
     useApproval: bindSnapshotSelector(approval.state), useResource, decide: vi.fn(), dismiss: vi.fn(),
@@ -56,6 +70,12 @@ describe('Remote connection section', () => {
   it.each(additionsCases)('keeps pairing approvals visible when QR state is $label', ({ state }) => {
     const { useResource } = panel(state, 'en', {}, true)
     expect(screen.getByRole('region', { name: 'Pairing requests' })).toBeTruthy()
+    expect(useResource).toHaveBeenCalledExactlyOnceWith('dsh-resource://device-pairing/requests?retry=0')
+  })
+
+  it('omits the pairing card while still reading requests when none are pending', () => {
+    const { useResource } = panel({}, 'en', {}, true, [])
+    expect(screen.queryByRole('region', { name: 'Pairing requests' })).toBeNull()
     expect(useResource).toHaveBeenCalledExactlyOnceWith('dsh-resource://device-pairing/requests?retry=0')
   })
 
@@ -86,7 +106,8 @@ describe('Remote connection section', () => {
     expect(within(link).queryByRole('button', { name: en.generate })).toBeNull()
     expect(within(qr).queryByText('https://host.example/app/')).toBeNull()
     expect(within(qr).queryByRole('code')).toBeNull()
-    expect(within(link).getByText('https://host.example/app/?token=private-login-token')).toBeTruthy()
+    expect(within(link).getByText('https://host.example/app/?token=••••••')).toBeTruthy()
+    expect(within(link).queryByText('https://host.example/app/?token=private-login-token')).toBeNull()
     fireEvent.click(within(qr).getByRole('button', { name: en.generate }))
     fireEvent.click(within(link).getByRole('button', { name: en.copyLink }))
     expect(create).toHaveBeenCalledOnce()
@@ -294,7 +315,8 @@ describe('Remote connection section', () => {
     expect(button).toHaveProperty('disabled', false)
     expect(screen.getByText(copy.linkWarning)).toBeTruthy()
     expect(screen.queryByText(copy.warning)).toBeNull()
-    expect(screen.getByText('https://host.example/app/?token=private-login-token')).toBeTruthy()
+    expect(screen.getByText('https://host.example/app/?token=••••••')).toBeTruthy()
+    expect(screen.queryByText('https://host.example/app/?token=private-login-token')).toBeNull()
   })
 
   it.each(['en', 'zh'] as const)('shows only the current origin until access is confirmed in %s', (language) => {

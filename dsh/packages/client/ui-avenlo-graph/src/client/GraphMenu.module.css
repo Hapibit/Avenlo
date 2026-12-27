@@ -5,9 +5,10 @@
   box-sizing: border-box;
   width: 216px;
   max-width: calc(100vw - 16px);
-  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
   padding: 4px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
@@ -75,4 +76,8 @@
 @media (hover: hover) and (pointer: fine) {
   .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
   .danger:hover { background: var(--dsw-alias-interactive-bg-hover-danger); }
+}
+
+@media (pointer: coarse) {
+  .item { min-height: 44px; }
 }

@@ -337,7 +337,11 @@ function mount(
           useNotices={bindSnapshotSelector(wiring.notices)}
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
           useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
+          useVoiceActive={select => select(false)}
+          useVoiceAvailable={select => select(false)}
+          useVoiceHasError={select => select(false)}
           stop={stop}
+          hangUpVoice={undefined}
           t={t}
           renderSlotChain={(_key, _owner, options) => options?.fallback}
           renderSlot={((key: string, seatOwner: object) => {
@@ -446,11 +450,11 @@ function mount(
 }
 
 describe('Hero chrome', () => {
-  it('renders the English preview badge through the hero locale seat', () => {
+  it('renders the default headline without a preview badge and exposes the brand mark slot', () => {
     const renderSlot = vi.fn<(key: string, owner: object, opts?: { fallback?: ReactNode }) => ReactNode>(() => null)
     const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot as never} />)
     expect(view.getByText('Into the Unknown')).toBeTruthy()
-    expect(view.getByText('Preview')).toBeTruthy()
+    expect(view.queryByText('Preview')).toBeNull()
     expect(renderSlot).toHaveBeenCalledOnce()
     expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.brand.mark')
     // The occupant receives only the requested edge; it styles its own mark.
@@ -465,11 +469,12 @@ describe('Hero chrome', () => {
     expect(view.queryByText('Preview')).toBeNull()
   })
 
-  it('keeps the preview badge beside what a headline layer renders in place of the default headline', () => {
+  it('replaces the default headline through the headline slot without rendering a preview badge', () => {
     const renderSlot = (key: string) => key === 'conversation.hero.headline' ? <span>Good morning</span> : null
     const view = render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot as never} standalone />)
     expect(view.queryByText('Into the Unknown')).toBeNull()
-    expect(view.getByText('Preview').parentElement).toBe(view.getByText('Good morning').parentElement)
+    expect(view.getByText('Good morning')).toBeTruthy()
+    expect(view.queryByText('Preview')).toBeNull()
   })
 
   it('keeps an owner headline out of the headline slot', () => {
@@ -647,7 +652,7 @@ describe('ConversationRoot resident composer', () => {
     expect(b.headerFactory).not.toHaveBeenCalled()
     expect(b.slotCalls).not.toContain('conversation.session.header.actions')
     expect(b.view.getByText('探索未至之境')).toBeTruthy()
-    expect(b.view.getByText('预览版')).toBeTruthy()
+    expect(b.view.queryByText('预览版')).toBeNull()
     expect(b.view.queryByTestId('view-chat')).toBeNull()
     // The same machine-backed textarea is live in the hero, and the
     // persistence mirror stays bound (ConversationSession mounts chrome-hidden
@@ -746,11 +751,11 @@ describe('ConversationRoot resident composer', () => {
     expect(scroll?.parentElement).toBe(b.view.getByTestId('hero-frame'))
   })
 
-  it('passes the main home headline text to headline layers and keeps the preview badge beside them', () => {
+  it('passes the main home headline text to headline layers without rendering a preview badge', () => {
     const b = mount(sessionSnapshotOf({ blank: true }))
     const headline = b.view.getByTestId('hero-headline')
     expect(headline.textContent).toBe('探索未至之境')
-    expect(b.view.getByText('预览版').parentElement).toBe(headline.parentElement)
+    expect(b.view.queryByText('预览版')).toBeNull()
   })
 
   it('keeps an embedded home headline out of the headline slot', () => {

@@ -1,7 +1,7 @@
 /** Architectural Memory Health & Auto-Dream 2.0 surface with native progress ring, borderless hairline KPI ledger, and disclosures. */
 import { useCallback, useId, useRef, useState } from 'react'
 import type React from 'react'
-import { Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
   ConflictArbitrationAction,
@@ -26,7 +26,7 @@ export interface MemoryHealthPanelProps {
   readonly busy: boolean
   readonly stagedNotice: string | null
   readonly errorDetail: string | null
-  readonly onRefresh: () => void
+  readonly onRefresh?: (() => void) | undefined
   readonly onStageHygiene?: () => void
   readonly onReverifyRecord?: (id: MemoryId) => void
   readonly onResolveConflictKeepNewer?: (olderId: MemoryId) => void
@@ -242,7 +242,6 @@ export function MemoryHealthPanel({
   busy,
   stagedNotice,
   errorDetail,
-  onRefresh,
   onStageHygiene,
   onReverifyRecord,
   onResolveConflictKeepNewer,
@@ -315,7 +314,6 @@ export function MemoryHealthPanel({
   const hasDiagnostics = !empty && report !== null && (hasIssues || report.topicBuckets.length > 0)
   const allClear = report?.grade === 'healthy' && !empty && !hasIssues
   const collapsed = allClear && !showDetails
-  const refreshLabel = t(loading ? 'healthRefreshingAction' : 'healthRefreshAction')
 
   return (
     <section
@@ -351,18 +349,6 @@ export function MemoryHealthPanel({
         </div>
 
         <div className={css.headerActions}>
-          <Tooltip label={refreshLabel} side="top" portal>
-            <button
-              type="button"
-              className={css.refreshAction}
-              aria-label={refreshLabel}
-              data-loading={loading ? 'true' : undefined}
-              disabled={controlsDisabled}
-              onClick={onRefresh}
-            >
-              <IconRefreshOutlineRegular size={15} className={css.refreshIcon} />
-            </button>
-          </Tooltip>
           {allClear && (
             <button
               type="button"

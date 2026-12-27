@@ -21,6 +21,11 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.nameInput:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
 .nameInput:disabled {
   color: var(--dsw-alias-label-dimmed);
 }

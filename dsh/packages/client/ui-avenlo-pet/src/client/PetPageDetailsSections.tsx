@@ -1,9 +1,9 @@
 /**
- * Collection switcher card, size/margins details, startup greeting details, and physics/global
- * preference details extracted from `PetPage.tsx` to keep the page cleanly below its ceiling.
+ * Collection switcher card, size/margins section, startup greeting section, and physics/global
+ * preference sections extracted from `PetPage.tsx` to keep the page cleanly below its ceiling.
  */
 import type { ChangeEvent, ReactNode } from 'react'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -80,6 +80,7 @@ export function PetCollectionStripCard({
           <Button
             size="sm"
             variant="outline"
+            className={css.deletePetButton}
             disabled={collectionBusy || !ready || collection.pets.length <= 1}
             title={collection.pets.length <= 1 ? t('disabledHintKeepAtLeastOnePet') : undefined}
             aria-label={`${t('deletePet')} ${data.profile.name}`}
@@ -177,9 +178,11 @@ export function PetSizeAndMarginsDetails({
   readonly onOffsetYBlur: () => void
 }): React.JSX.Element {
   return (
-    <details className={css.detailsCard} data-invalid={!validSizePercent || !validOffsetX || !validOffsetY || undefined}>
-      <summary>{t('sizeAndMargins')}</summary>
-      <div className={css.detailsBody}>
+    <section className={css.flatSection} data-invalid={!validSizePercent || !validOffsetX || !validOffsetY || undefined}>
+      <div className={css.sectionHeader}>
+        <h3 className={css.sectionTitle}>{t('sizeAndMargins')}</h3>
+      </div>
+      <div className={css.sectionBody}>
         <div className={css.fieldGridThree}>
           <label htmlFor={`${fieldId}-screen-limit`} className={css.field}>
             <span className={css.fieldLabel}>{t('screenLimit')}</span>
@@ -224,7 +227,7 @@ export function PetSizeAndMarginsDetails({
           </label>
         </div>
       </div>
-    </details>
+    </section>
   )
 }
 
@@ -257,14 +260,14 @@ export function PetStartupGreetingDetails({
 }): React.JSX.Element {
   void petId
   return (
-    <details className={css.detailsCard} data-invalid={greetingLineError !== undefined || undefined}>
-      <summary>
-        {t('startupGreetingFeature')}
-        <span className={css.summaryValue}>
+    <section className={css.flatSection} data-invalid={greetingLineError !== undefined || undefined}>
+      <div className={css.sectionHeader}>
+        <h3 className={css.sectionTitle}>{t('startupGreetingFeature')}</h3>
+        <span className={css.sectionValue}>
           {t(greetingMode === 'off' ? 'startupGreetingOff' : greetingMode === 'display' ? 'startupGreetingDisplay' : 'startupGreetingSpeak')}
         </span>
-      </summary>
-      <div className={css.detailsBody}>
+      </div>
+      <div className={css.sectionBody}>
         <div className={css.settingMeta}>
           <PetSelectMenu<'off' | 'display' | 'speak'>
             label={t('startupGreetingFeature')}
@@ -311,7 +314,7 @@ export function PetStartupGreetingDetails({
           {startupStatus !== undefined && <small role="status" className={css.hint}>{t(`startupStatus_${startupStatus}`)}</small>}
         </div>
       </div>
-    </details>
+    </section>
   )
 }
 
@@ -346,58 +349,70 @@ export function PetPhysicsAndGlobalDetails({
 }): React.JSX.Element {
   return (
     <>
-      <details className={css.detailsCard} data-invalid={!validPhysics || !validFrequency || undefined}>
-        <summary>{t('physicsTitle')}</summary>
-        <div className={css.detailsBody}>
+      <section className={css.flatSection} data-invalid={!validPhysics || !validFrequency || undefined}>
+        <div className={css.sectionHeader}>
+          <h3 className={css.sectionTitle}>{t('physicsTitle')}</h3>
+        </div>
+        <div className={css.sectionBody}>
           {profileDraft !== null && <>
             {physicsGrid}
-            <div className={css.checkGrid}>
-              {([
-                { key: 'topBounce', labelKey: 'topBounce', checked: profileDraft.physics.topBounce, onChange: onTopBounceChange },
-                { key: 'collisionShake', labelKey: 'collisionShake', checked: profileDraft.physics.collisionShake, onChange: onCollisionShakeChange },
-              ] as const).map(item => (
-                <Checkbox
-                  key={item.key}
+            {([
+              { key: 'topBounce', labelKey: 'topBounce', checked: profileDraft.physics.topBounce, onChange: onTopBounceChange },
+              { key: 'collisionShake', labelKey: 'collisionShake', checked: profileDraft.physics.collisionShake, onChange: onCollisionShakeChange },
+            ] as const).map(item => (
+              <div key={item.key} className={css.switchRow}>
+                <span className={css.switchTitle}>{t(item.labelKey)}</span>
+                <Switch
                   label={t(item.labelKey)}
                   checked={item.checked}
                   disabled={!ready}
                   onChange={item.onChange}
                 />
-              ))}
-            </div>
+              </div>
+            ))}
           </>}
           <h2>{t('frequencyTitle')}</h2>
           {profileDraft !== null && frequencyGrid}
         </div>
-      </details>
+      </section>
 
-      <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier ? 'true' : undefined}>
-        <summary>
-          <span>{t('globalTitle')}</span>
-          {isWebCarrier && (
-            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-          )}
-        </summary>
-        <div className={css.detailsBody}>
-          {profileDraft !== null && (
-            <div className={css.checkGrid}>
-              {([
-                { key: 'notifications', labelKey: 'systemNotify', checked: profileDraft.notifications, onChange: onNotificationsChange },
-                { key: 'clickSound', labelKey: 'clickSound', checked: profileDraft.clickSound, onChange: onClickSoundChange },
-                { key: 'lockScreen', labelKey: 'lockScreen', checked: profileDraft.lockScreen, onChange: onLockScreenChange },
-              ] as const).map(item => (
-                <Checkbox
-                  key={item.key}
+      {profileDraft !== null && (
+        <div className={css.settingItem} data-pet-click-sound-row="">
+          <div className={css.switchRow}>
+            <span className={css.switchTitle}>{t('clickSound')}</span>
+            <Switch
+              label={t('clickSound')}
+              checked={profileDraft.clickSound}
+              disabled={!ready}
+              onChange={onClickSoundChange}
+            />
+          </div>
+        </div>
+      )}
+
+      {!isWebCarrier && (
+        <section className={css.flatSection}>
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{t('globalTitle')}</h3>
+          </div>
+          <div className={css.sectionBody}>
+            {profileDraft !== null && ([
+              { key: 'notifications', labelKey: 'systemNotify', checked: profileDraft.notifications, onChange: onNotificationsChange },
+              { key: 'lockScreen', labelKey: 'lockScreen', checked: profileDraft.lockScreen, onChange: onLockScreenChange },
+            ] as const).map(item => (
+              <div key={item.key} className={css.switchRow}>
+                <span className={css.switchTitle}>{t(item.labelKey)}</span>
+                <Switch
                   label={t(item.labelKey)}
                   checked={item.checked}
                   disabled={!ready}
                   onChange={item.onChange}
                 />
-              ))}
-            </div>
-          )}
-        </div>
-      </details>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </>
   )
 }

@@ -96,9 +96,9 @@ export interface GraphToolbarProps {
 export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
     t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
-    shapeMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
+    shapeMenuOpen = false, templateMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
     graphButtonRef, exportButtonRef, moreButtonRef, layoutButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
-    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu,
+    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
     onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onOpenSearch, onSave,
     onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
@@ -182,6 +182,7 @@ export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps)
         ><PlusIcon /></button>
         <button
           type="button"
+          className={css.secondaryAction}
           title={t('shapeMenuTitle')}
           aria-label={t('shapeMenuTitle')}
           aria-haspopup="menu"
@@ -192,6 +193,20 @@ export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps)
             onOpenShapeMenu(rect.left, rect.bottom + 6)
           }}
         ><ShapeIcon /></button>
+        <button
+          type="button"
+          className={css.secondaryAction}
+          title={t('templateMenuTitle')}
+          aria-label={t('templateMenuTitle')}
+          aria-haspopup="menu"
+          aria-expanded={templateMenuOpen}
+          data-open={templateMenuOpen ? '' : undefined}
+          data-graph-template-trigger=""
+          onClick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            onOpenTemplateMenu(rect.left, rect.bottom + 6)
+          }}
+        ><TemplateIcon /></button>
         <span className={css.toolbarDivider} aria-hidden="true" />
         {immediateParent !== undefined && (
           <button
@@ -436,6 +451,7 @@ export interface GraphToolbarOverlaysProps {
   readonly onSaveAs: () => void
   readonly onImportClipboard: () => void
   readonly onCopyForAi: () => void
+  readonly onOpenShapeMenu?: ((x: number, y: number) => void) | undefined
   readonly onAddFrame: () => void
   readonly onAutoLayout: (direction: 'auto' | 'TB' | 'LR') => void
   readonly onApplyQuickTemplate?: ((id: GraphTemplateId) => void) | undefined
@@ -463,7 +479,7 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
     onConfirmPendingReplace, onCancelPendingReplace, onLoadExternal, onAcceptNonConflicting, onKeepLocal,
     onCloseGraphMenu, onCloseLayoutMenu, onCloseExportMenu, onCloseMoreMenu, onRunExportAction, onSwitchGraph, onOpenRenameDialog,
     onCreateBlankGraph, onOpenFile, onPromptWorkspaceSave, onSaveAs, onImportClipboard,
-    onCopyForAi, onAddFrame, onAutoLayout, onApplyQuickTemplate, onOpenShortcuts, onToggleRoutingMode,
+    onCopyForAi, onOpenShapeMenu, onAddFrame, onAutoLayout, onApplyQuickTemplate, onOpenShortcuts, onToggleRoutingMode,
     onDuplicateSelected, onDeleteSelected, onChangeRenameTarget, onSubmitRename,
   } = props
 
@@ -775,6 +791,21 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
             <span className={css.moreItemLabel}>{t('copyForAi')}</span>
           </button>
           <div className={css.moreSeparator} aria-hidden="true" />
+          {onOpenShapeMenu !== undefined && (
+            <button
+              type="button"
+              role="menuitem"
+              className={css.moreItem}
+              onClick={() => {
+                const rect = moreButtonRef.current?.getBoundingClientRect()
+                onCloseMoreMenu()
+                onOpenShapeMenu(rect?.left ?? moreMenu?.x ?? 16, (rect?.bottom ?? moreMenu?.y ?? 48) + 6)
+              }}
+            >
+              <span className={css.moreItemIcon}><ShapeIcon size={14} /></span>
+              <span className={css.moreItemLabel}>{t('shapeMenuTitle')}</span>
+            </button>
+          )}
           <button type="button" role="menuitem" className={css.moreItem} onClick={runMoreAction(onAddFrame)}>
             <span className={css.moreItemIcon}><FrameIcon size={14} /></span>
             <span className={css.moreItemLabel}>{t('addFrame')}</span>

@@ -34,8 +34,33 @@ class Entry {
 /** The session-keyed directory cache. Plain class — the owning service wires events and RPC. */
 export class CommandDirectory {
   private readonly entries = new Map<SessionId, Entry>()
+  private readonly listeners = new Set<() => void>()
 
   constructor(private readonly fetchCommands: FetchCommands) {}
+
+  /**
+   * Subscribe to published snapshot changes.
+   * @param listener - callback invoked when a session snapshot is published or reset.
+   * @returns disposer that unsubscribes the listener.
+   */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  /**
+   * Return the currently served command snapshot for one session without triggering a fetch.
+   * @param sessionId - session key.
+   * @returns the ready command list, or an empty array when the session is not ready.
+   */
+  snapshot(sessionId: SessionId): readonly CommandDescriptor[] {
+    const entry = this.entries.get(sessionId)
+    return entry !== undefined && entry.state === 'ready' ? entry.commands : []
+  }
+
+  private notifyListeners(): void {
+    for (const listener of [...this.listeners]) listener()
+  }
 
   /**
    * Current cache status for one session.
@@ -72,6 +97,7 @@ export class CommandDirectory {
     entry.state = 'cold'
     entry.commands = []
     entry.lastError = undefined
+    this.notifyListeners()
     void this.refresh(sessionId)
   }
 
@@ -85,6 +111,7 @@ export class CommandDirectory {
       entry.commands = []
       void this.refresh(key)
     }
+    this.notifyListeners()
   }
 
   /**
@@ -120,7 +147,10 @@ export class CommandDirectory {
       entry.state = 'failed'
       entry.lastError = error
     } finally {
-      if (epoch === entry.epoch) notifyWaiters(entry)
+      if (epoch === entry.epoch) {
+        notifyWaiters(entry)
+        this.notifyListeners()
+      }
     }
   }
 

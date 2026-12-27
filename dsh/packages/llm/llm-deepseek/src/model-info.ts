@@ -7,6 +7,7 @@ import type { DeepSeekCatalogModel, DeepSeekConnectionOptions } from './types.ts
 const OFF_REASONING_EFFORT = brandString<ReasoningEffortId>('off')
 const LOW_REASONING_EFFORT = brandString<ReasoningEffortId>('low')
 const HIGH_REASONING_EFFORT = brandString<ReasoningEffortId>('high')
+const XHIGH_REASONING_EFFORT = brandString<ReasoningEffortId>('xhigh')
 const MAX_REASONING_EFFORT = brandString<ReasoningEffortId>('max')
 const REASONING_EFFORTS = [
   {
@@ -23,6 +24,11 @@ const REASONING_EFFORTS = [
     id: HIGH_REASONING_EFFORT,
     name: 'High',
     description: 'The default balance for most tasks.',
+  },
+  {
+    id: XHIGH_REASONING_EFFORT,
+    name: 'Extra High',
+    description: 'Extended reasoning budget for complex tasks.',
   },
   {
     id: MAX_REASONING_EFFORT,
@@ -94,9 +100,11 @@ export function modelInfo(
             ? OFF_REASONING_EFFORT
             : connection.defaults.reasoningEffort === 'low'
               ? LOW_REASONING_EFFORT
-              : connection.defaults.reasoningEffort === 'max'
-                ? MAX_REASONING_EFFORT
-                : HIGH_REASONING_EFFORT,
+              : connection.defaults.reasoningEffort === 'xhigh'
+                ? XHIGH_REASONING_EFFORT
+                : connection.defaults.reasoningEffort === 'max'
+                  ? MAX_REASONING_EFFORT
+                  : HIGH_REASONING_EFFORT,
         },
       },
   }

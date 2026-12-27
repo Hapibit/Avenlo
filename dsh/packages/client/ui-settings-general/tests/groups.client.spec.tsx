@@ -140,7 +140,7 @@ it('assembles ordered localized groups, legacy and targeted rows, and restores c
   expect(client.ctx.slots.spec(CUSTOM_SLOT)).toEqual({ kind: 'list', scope: 'root' })
   expect(client.ctx.slots.entries(CUSTOM_SLOT).map(row => row.options.id)).toEqual(['custom-child', 'null-child'])
 
-  fireEvent.click(screen.getByRole('button', { name: '账号菜单' }))
+  fireEvent.click(screen.getByRole('button', { name: '设置与帮助' }))
   fireEvent.click(screen.getByRole('menuitem', { name: '设置' }))
   const custom = screen.getByRole('region', { name: '扩展偏好' })
   expect(within(custom).getByText('Custom child preference')).toBeTruthy()

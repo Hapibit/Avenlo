@@ -30,10 +30,20 @@ import { describe, expect, it } from 'vitest'
 import { SHIPPED_LOCALE_IDS, localeTokens, hasInvisibleLocaleCharacters, type ShippedLocaleId } from './shipped-locales.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const BILINGUAL_LOCALE_IDS: readonly ShippedLocaleId[] = ['en', 'zh']
 
 /** Repo-relative path with `/` separators, so messages and suffix tests match on every OS. */
 function relative(file: string): string {
   return file.slice(root.length).replaceAll('\\', '/')
+}
+
+/** Avenlo-owned packages intentionally ship bilingual (`en`/`zh`) dictionaries. */
+function isAvenloBilingualPackage(relPath: string): boolean {
+  return relPath.startsWith('packages/avenlo/') || relPath.startsWith('packages/client/ui-avenlo-')
+}
+
+function requiredLocalesFor(relPath: string): readonly ShippedLocaleId[] {
+  return isAvenloBilingualPackage(relPath) ? BILINGUAL_LOCALE_IDS : SHIPPED_LOCALE_IDS
 }
 
 /** Every TypeScript source file under each workspace package's `src`, excluding declarations. */
@@ -275,6 +285,8 @@ function registrationProblems(file: string): string[] {
     ts.forEachChild(node, collect)
   }
   collect(source)
+  const rel = relative(file)
+  const required = new Set<ShippedLocaleId>(requiredLocalesFor(rel))
   const problems: string[] = []
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
@@ -291,11 +303,12 @@ function registrationProblems(file: string): string[] {
           }
         }
         if (entries.has('zh') && entries.has('en')) {
-          const site = `${relative(file)}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`
+          const site = `${rel}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`
           for (const language of SHIPPED_LOCALE_IDS) {
             const dictionary = entries.get(language)
-            if (dictionary === undefined) problems.push(`${site}: registration has no ${language} dictionary`)
-            else if (ts.isIdentifier(dictionary) && !imported.has(dictionary.text) && !locals.has(dictionary.text)) {
+            if (dictionary === undefined) {
+              if (required.has(language)) problems.push(`${site}: registration has no ${language} dictionary`)
+            } else if (ts.isIdentifier(dictionary) && !imported.has(dictionary.text) && !locals.has(dictionary.text)) {
               problems.push(`${site}: ${language} dictionary ${dictionary.text} is not imported or declared`)
             }
           }
@@ -362,6 +375,8 @@ describe('shipped locale dictionaries', () => {
       }
     }
 
+    const namedPlaceholders = (value: string): string => (value.match(/\{\w+\}/gu) ?? []).sort().join(', ')
+    const formatTokens = (value: string): string => localeTokens(value).join(', ')
     const problems: string[] = []
     let comparedPairs = 0
     for (const [key, slot] of [...groups].sort()) {
@@ -377,10 +392,18 @@ describe('shipped locale dictionaries', () => {
       const enOnly = en.keys.filter(k => !zh.keys.includes(k))
       if (zhOnly.length > 0) problems.push(`${zh.file} ${zh.name} has keys absent from ${en.name}: ${zhOnly.join(', ')}`)
       if (enOnly.length > 0) problems.push(`${en.file} ${en.name} has keys absent from ${zh.name}: ${enOnly.join(', ')}`)
+      for (const [name, text] of Object.entries(en.templates)) {
+        const zhText = zh.templates[name]
+        if (zhText === undefined) continue
+        if (namedPlaceholders(text) !== namedPlaceholders(zhText)) {
+          problems.push(`${zh.file} ${zh.name}.${name} changes placeholders from ${en.name}`)
+        }
+      }
+      const bilingualOnly = isAvenloBilingualPackage(zh.file) && isAvenloBilingualPackage(en.file)
       for (const language of SHIPPED_LOCALE_IDS.filter(id => id !== 'en' && id !== 'zh')) {
         const translatedDictionary = slot.get(language)
         if (translatedDictionary === undefined) {
-          problems.push(`${key} has no ${language} dictionary`)
+          if (!bilingualOnly) problems.push(`${key} has no ${language} dictionary`)
         } else {
           const missing = en.keys.filter(k => !translatedDictionary.keys.includes(k))
           const extra = translatedDictionary.keys.filter(k => !en.keys.includes(k))
@@ -390,8 +413,7 @@ describe('shipped locale dictionaries', () => {
           for (const [name, text] of Object.entries(en.templates)) {
             const translated = translatedDictionary.templates[name]
             if (translated === undefined) continue
-            const placeholders = (value: string): string => localeTokens(value).join(', ')
-            if (placeholders(text) !== placeholders(translated)) {
+            if (formatTokens(text) !== formatTokens(translated)) {
               problems.push(`${translatedDictionary.file} ${translatedDictionary.name}.${name} changes placeholders or literal tokens from ${en.name}`)
             }
           }

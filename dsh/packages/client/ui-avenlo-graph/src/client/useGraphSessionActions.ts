@@ -47,6 +47,7 @@ import { buildSelectionState } from './selection-state.ts'
 import type { SendIntent } from './SendMenu.tsx'
 import { draftInSession, sendToSession } from './session-send.ts'
 import type { GraphSessionStore } from './session-store.ts'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
 
@@ -310,7 +311,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           topic: firstSelectedLabel || current.documentMeta.name?.trim() || current.fileName,
           detail: selectionInfo,
         })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('sendGraphToSession', error, signal)
         if (!isAborted(signal)) store.setStatus({ key: 'sendFailed' })
       }
     } finally {
@@ -352,7 +354,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           topic: firstSelectedLabel || graphTitle,
           detail: draft,
         })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('askAboutSelection', error, signal)
         if (!signal.aborted) store.setStatus({ key: 'sendFailed' })
       }
     } finally {
@@ -425,7 +428,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           topic: picked.data.label.trim() || graphTitle,
           detail: basePrompt,
         })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('expandSubgraphWithAi', error, signal)
         if (!isAborted(signal)) store.setStatus({ key: 'sendFailed' })
       }
     } finally {
@@ -485,7 +489,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           topic: targetNodes[0]?.data.label.trim() || graphTitle,
           detail: draft,
         })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('explainSelectionInteractive', error, signal)
         if (!signal.aborted) store.setStatus({ key: 'sendFailed' })
       }
     } finally {
@@ -523,7 +528,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           topic: pendingDistill.title,
           detail: pendingDistill.state ?? draft,
         })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('applyPendingDistillMerge', error)
         store.setStatus({ key: 'sendFailed' })
       }
     } finally {
@@ -548,7 +554,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     try {
       await navigator.clipboard.writeText(prompt)
       store.setStatus({ key: 'copiedForAi' })
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('copyForAi', error)
       store.setStatus({ key: 'saveFailed' })
     }
   }, [snapshotSelectionState, store, t])
@@ -609,7 +616,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
       }
       await downloadGraphPng(exportNodes, exportEdges, { title: displayTitle, routingMode, theme })
       showBriefExportStatus('exportedPng')
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('exportGraph', error)
       store.setStatus({ key: action.kind === 'copy' ? 'exportCopyFailed' : 'exportGraphFailed' })
     }
   }, [displayTitle, routingMode, showBriefExportStatus, store, themeColorScheme])
@@ -635,7 +643,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     try {
       await draftInSession(sessionId, draft)
       store.setStatus({ key: 'sourceDrafted' })
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('askAboutSource', error)
       store.setStatus({ key: 'sendFailed' })
     }
   }, [sessionId, store, t])

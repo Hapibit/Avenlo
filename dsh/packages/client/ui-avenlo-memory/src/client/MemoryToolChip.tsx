@@ -49,6 +49,8 @@ interface ParsedWritePayload {
   readonly scope?: unknown
   readonly forgottenCount?: number | undefined
   readonly reasons?: readonly string[] | undefined
+  readonly notice?: string | undefined
+  readonly degradedReason?: string | undefined
 }
 
 interface ParsedSearchPayload {
@@ -65,6 +67,7 @@ export interface MemoryToolChipProps {
   readonly t: (key: MemoryKey, params?: Record<string, string | number>) => string
   readonly undoMemoryWrite: (sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>
   readonly muteMemoryForSession?: ((sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>) | undefined
+  readonly unmuteMemoryForSession?: ((sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>) | undefined
   readonly openMemoryPanel?: ((sessionId: SessionId) => void) | undefined
   readonly useDisclosure?: UseDisclosureLike | undefined
   readonly inspect?: (() => void) | undefined
@@ -116,6 +119,10 @@ function parseWritePayload(block: ToolBlockLike): ParsedWritePayload {
   const reasons = Array.isArray(parsed.reasons)
     ? parsed.reasons.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
     : undefined
+  const notice = typeof parsed.notice === 'string' && parsed.notice.trim().length > 0 ? parsed.notice.trim() : undefined
+  const degradedReason = typeof parsed.degradedReason === 'string' && parsed.degradedReason.trim().length > 0
+    ? parsed.degradedReason.trim()
+    : undefined
 
   return {
     state,
@@ -128,6 +135,8 @@ function parseWritePayload(block: ToolBlockLike): ParsedWritePayload {
     scope,
     forgottenCount,
     reasons,
+    notice,
+    degradedReason,
   }
 }
 
@@ -192,13 +201,14 @@ export const MemoryToolChip = memo(function MemoryToolChip({
   t,
   undoMemoryWrite,
   muteMemoryForSession,
+  unmuteMemoryForSession,
   openMemoryPanel,
   useDisclosure,
   inspect,
 }: MemoryToolChipProps) {
   const disclosure = useSafeToolDisclosure(useDisclosure)
   const [undoEntry, setUndoEntry] = useState<{ readonly id: string; readonly status: 'busy' | 'undone' | 'failed' } | null>(null)
-  const [mutedMap, setMutedMap] = useState<Readonly<Record<string, 'busy' | 'muted' | 'failed'>>>({})
+  const [mutedMap, setMutedMap] = useState<Readonly<Record<string, 'idle' | 'muting' | 'muted' | 'mute_failed' | 'unmuting' | 'unmute_failed'>>>({})
   const controllerRef = useRef<AbortController | null>(null)
   const muteControllersRef = useRef<Set<AbortController>>(new Set())
 
@@ -299,18 +309,38 @@ export const MemoryToolChip = memo(function MemoryToolChip({
 
     const handleMute = (memoryId: string): void => {
       if (muteMemoryForSession === undefined) return
-      const existingState = mutedMap[memoryId]
-      if (existingState === 'busy' || existingState === 'muted') return
+      const existingState = mutedMap[memoryId] ?? 'idle'
+      if (existingState !== 'idle' && existingState !== 'mute_failed') return
       const controller = new AbortController()
       muteControllersRef.current.add(controller)
-      setMutedMap(prev => ({ ...prev, [memoryId]: 'busy' }))
+      setMutedMap(prev => ({ ...prev, [memoryId]: 'muting' }))
       void muteMemoryForSession(sessionId, memoryId, controller.signal).then(() => {
         if (!controller.signal.aborted) {
           setMutedMap(prev => ({ ...prev, [memoryId]: 'muted' }))
         }
       }, () => {
         if (!controller.signal.aborted) {
-          setMutedMap(prev => ({ ...prev, [memoryId]: 'failed' }))
+          setMutedMap(prev => ({ ...prev, [memoryId]: 'mute_failed' }))
+        }
+      }).finally(() => {
+        muteControllersRef.current.delete(controller)
+      })
+    }
+
+    const handleUnmute = (memoryId: string): void => {
+      if (unmuteMemoryForSession === undefined) return
+      const existingState = mutedMap[memoryId] ?? 'idle'
+      if (existingState !== 'muted' && existingState !== 'unmute_failed') return
+      const controller = new AbortController()
+      muteControllersRef.current.add(controller)
+      setMutedMap(prev => ({ ...prev, [memoryId]: 'unmuting' }))
+      void unmuteMemoryForSession(sessionId, memoryId, controller.signal).then(() => {
+        if (!controller.signal.aborted) {
+          setMutedMap(prev => ({ ...prev, [memoryId]: 'idle' }))
+        }
+      }, () => {
+        if (!controller.signal.aborted) {
+          setMutedMap(prev => ({ ...prev, [memoryId]: 'unmute_failed' }))
         }
       }).finally(() => {
         muteControllersRef.current.delete(controller)
@@ -331,24 +361,39 @@ export const MemoryToolChip = memo(function MemoryToolChip({
       >
         <ul className={css.attributionList}>
           {recalledItems.map((item) => {
-            const muteStatus = mutedMap[item.id]
+            const muteStatus = mutedMap[item.id] ?? 'idle'
+            const isMutedVisual = muteStatus === 'muted' || muteStatus === 'unmuting' || muteStatus === 'unmute_failed'
             return (
-              <li key={item.id} className={css.attributionItem} data-muted={muteStatus === 'muted' ? 'true' : undefined}>
+              <li key={item.id} className={css.attributionItem} data-muted={isMutedVisual ? 'true' : undefined}>
                 <span className={css.attributionText}>{item.text}</span>
                 <span className={css.attributionActions}>
-                  {muteMemoryForSession !== undefined && muteStatus !== 'muted' && (
+                  {muteMemoryForSession !== undefined && !isMutedVisual && (
                     <button
                       type="button"
                       className={css.inlineActionBtn}
-                      disabled={muteStatus === 'busy'}
+                      disabled={muteStatus === 'muting'}
                       aria-label={t('memoryAttributionMuteAria', { text: item.text })}
                       onClick={() => { handleMute(item.id) }}
                     >
                       {t('memoryAttributionMute')}
                     </button>
                   )}
-                  {muteStatus === 'muted' && <span className={css.status}>{t('memoryAttributionMuted')}</span>}
-                  {muteStatus === 'failed' && <span className={css.status} role="alert">{t('memoryAttributionMuteFailed')}</span>}
+                  {isMutedVisual && (
+                    <span className={css.status}>{t('memoryAttributionMuted')}</span>
+                  )}
+                  {unmuteMemoryForSession !== undefined && isMutedVisual && (
+                    <button
+                      type="button"
+                      className={css.inlineActionBtn}
+                      disabled={muteStatus === 'unmuting'}
+                      aria-label={t('memoryAttributionUnmuteAria', { text: item.text })}
+                      onClick={() => { handleUnmute(item.id) }}
+                    >
+                      {t('memoryAttributionUnmute')}
+                    </button>
+                  )}
+                  {muteStatus === 'mute_failed' && <span className={css.status} role="alert">{t('memoryAttributionMuteFailed')}</span>}
+                  {muteStatus === 'unmute_failed' && <span className={css.status} role="alert">{t('memoryAttributionUnmuteFailed')}</span>}
                   {openMemoryPanel !== undefined && (
                     <button
                       type="button"
@@ -475,28 +520,39 @@ export const MemoryToolChip = memo(function MemoryToolChip({
       const catLabel = formatCategoryLabel(writePayload.category ?? readToolArgString(block, 'category'), locale)
       const scopeLabel = formatScopeLabel(writePayload.scope ?? readToolArgString(block, 'scope'), locale)
       const isTruncated = summary !== undefined && effectiveText.length > summary.length
-      if (isTruncated || catLabel.length > 0 || scopeLabel.length > 0) {
+      const noticeText = writePayload.notice ?? writePayload.degradedReason
+      const hasDetailRows = isTruncated || catLabel.length > 0 || scopeLabel.length > 0
+      if (hasDetailRows || noticeText !== undefined) {
         detailBody = (
-          <dl className={css.detailList}>
-            {effectiveText.length > 0 && (
-              <div className={css.detailRow}>
-                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryContentLabel')}</dt>
-                <dd className={css.detailValue}>{effectiveText}</dd>
-              </div>
+          <>
+            {noticeText !== undefined && (
+              <p className={css.detailNote} data-degraded-reason={writePayload.degradedReason}>
+                {noticeText}
+              </p>
             )}
-            {catLabel.length > 0 && (
-              <div className={css.detailRow}>
-                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryCategoryLabel')}</dt>
-                <dd className={css.detailValue}>{catLabel}</dd>
-              </div>
+            {hasDetailRows && (
+              <dl className={css.detailList}>
+                {effectiveText.length > 0 && (
+                  <div className={css.detailRow}>
+                    <dt className={css.detailLabel}>{translateToolView(locale, 'memoryContentLabel')}</dt>
+                    <dd className={css.detailValue}>{effectiveText}</dd>
+                  </div>
+                )}
+                {catLabel.length > 0 && (
+                  <div className={css.detailRow}>
+                    <dt className={css.detailLabel}>{translateToolView(locale, 'memoryCategoryLabel')}</dt>
+                    <dd className={css.detailValue}>{catLabel}</dd>
+                  </div>
+                )}
+                {scopeLabel.length > 0 && (
+                  <div className={css.detailRow}>
+                    <dt className={css.detailLabel}>{translateToolView(locale, 'memoryScopeLabel')}</dt>
+                    <dd className={css.detailValue}>{scopeLabel}</dd>
+                  </div>
+                )}
+              </dl>
             )}
-            {scopeLabel.length > 0 && (
-              <div className={css.detailRow}>
-                <dt className={css.detailLabel}>{translateToolView(locale, 'memoryScopeLabel')}</dt>
-                <dd className={css.detailValue}>{scopeLabel}</dd>
-              </div>
-            )}
-          </dl>
+          </>
         )
       }
     }

@@ -1,6 +1,7 @@
 /** Mount the workspace knowledge controls in the Session header and system settings. */
-import type { ComponentProps } from 'react'
+import { createElement, type ComponentProps } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
+import { IconDatabaseOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
 import type {} from '@deepseek-ai/dsh-client-file-upload/client'
@@ -11,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
-import { getOptionalMethod, isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import { getOptionalMethod, isPlainRecord, pickDefined, registerAvenloToolViews } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { KnowledgeEntry } from './KnowledgeEntry.tsx'
 import { KnowledgeSettings } from './KnowledgeSettingsLazy.tsx'
 import { en, NS, zh } from './locales.ts'
@@ -290,23 +291,11 @@ function registerKnowledgeUi(innerCtx: Context): void {
       hooks: { activeSession: settingsSession },
     }),
   }, KnowledgeTurnCitations))
-  const slotInject = Reflect.get(innerCtx.slots, 'inject')
-  const slotRegister = Reflect.get(innerCtx.slots, 'register')
-  if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
-    for (const [key, component] of KNOWLEDGE_TOOLVIEW_ENTRIES) {
-      Reflect.apply(slotInject, innerCtx.slots, [
-        'tool.call.toolview',
-        (): unknown => Reflect.apply(slotRegister, innerCtx.slots, [
-          {
-            name: 'tool.call.toolview',
-            key,
-            locale: KNOWLEDGE_TOOLVIEW_NS,
-          },
-          component,
-        ]),
-      ])
-    }
-  }
+  registerAvenloToolViews(
+    innerCtx.slots,
+    KNOWLEDGE_TOOLVIEW_NS,
+    KNOWLEDGE_TOOLVIEW_ENTRIES.map(([key, component]) => ({ key, component })),
+  )
   const ragflow: NonNullable<KnowledgeSettingsInjected['ragflow']> = {
     profile,
     connection: signal => unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.ragflowConnection(signal)),
@@ -316,6 +305,10 @@ function registerKnowledgeUi(innerCtx: Context): void {
   innerCtx.effect(() => embedding.dispose, 'avenlo-knowledge: embedding settings subscription')
   innerCtx.effect(() => rerank.dispose, 'avenlo-knowledge: rerank settings subscription')
   innerCtx.effect(() => ocr.dispose, 'avenlo-knowledge: ocr settings subscription')
+  innerCtx.slots.inject('settings.section.icon', () => innerCtx.slots.register({
+    name: 'settings.section.icon',
+    id: 'avenlo-knowledge',
+  }, KnowledgeSectionIcon))
   innerCtx.slots.inject('settings.section', () => innerCtx.slots.register({
     name: 'settings.section',
     id: 'avenlo-knowledge',
@@ -357,6 +350,10 @@ function registerKnowledgeUi(innerCtx: Context): void {
       },
     }) satisfies KnowledgeSettingsInjected,
   }, KnowledgeSettings))
+}
+
+function KnowledgeSectionIcon({ size }: { size: number }) {
+  return createElement(IconDatabaseOutlineMedium, { size })
 }
 
 function buildLibrariesActions(

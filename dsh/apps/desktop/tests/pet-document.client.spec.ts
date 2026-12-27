@@ -5428,7 +5428,7 @@ it('positions dom.anchor via GPU translate3d during transient drag/flight frames
   expect(css).toMatch(/\[data-pet-motion="drag"\][\s\S]*?\.pet-dock[\s\S]*?opacity:\s*0;[\s\S]*?pointer-events:\s*none;/)
 })
 
-it('preserves live anchor transform during active flight, walk-to, and move when !sizeChanged layout arrives, and updates normalWindow on mid-drag sizePercent layout', async () => {
+it('preserves live anchor transform during active flight, walk-to, and move when !sizeChanged layout arrives, and defers sizeChanged layout until active motion settles', async () => {
   vi.useFakeTimers()
   try {
     let now = 2000
@@ -5453,7 +5453,7 @@ it('preserves live anchor transform during active flight, walk-to, and move when
       return { x: left + (m ? Number(m[1]) : 0), y: top + (m ? Number(m[2]) : 0) }
     }
 
-    // 1. Mid-drag cross-monitor sizePercent layout updates dom.anchor size & normalWindow while preserving live drag position
+    // 1. Mid-drag cross-monitor sizePercent layout is deferred until motion settles, preserving live drag size & position
     body.dispatchEvent(pointer('pointerdown', 300, 250, 1))
     now += 16
     window.dispatchEvent(pointer('pointermove', 420, 310, 1))
@@ -5468,10 +5468,10 @@ it('preserves live anchor transform during active flight, walk-to, and move when
         viewport: { x: -92, y: -228, width: 1720, height: 1280 },
       },
     })
-    expect(anchor.style.width).toBe('320px')
-    expect(anchor.style.height).toBe('320px')
+    expect(anchor.style.width).toBe('240px')
+    expect(anchor.style.height).toBe('240px')
     expect(parseVisualPos()).toEqual(dragPosBeforeResize)
-    expect(api.input).toHaveBeenCalled()
+    expect(api.input).not.toHaveBeenCalled()
 
     // 2. Fast release enters active flight; stale !sizeChanged layout must NOT snap anchor back to server bounds
     now += 16
@@ -5489,21 +5489,35 @@ it('preserves live anchor transform during active flight, walk-to, and move when
     dispatch({
       type: 'layout',
       generation: 1,
-      layout: { bounds: { x: 200, y: 150, width: 320, height: 320 }, viewport: baseViewport },
+      layout: { bounds: { x: 200, y: 150, width: 240, height: 240 }, viewport: baseViewport },
     })
     expect(container.dataset.petMotion).toBe('flight')
     expect(anchor.style.transform).not.toBe('')
     expect(parseVisualPos()).toEqual(flightPos)
     expect(api.input).not.toHaveBeenCalled()
 
-    // A sizeChanged layout stops active flight and resets transform cleanly to rest
+    // A sizeChanged layout during flight must NOT stop flight mid-air; it applies smoothly once flight settles
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 200, y: 150, width: 320, height: 320 }, viewport: baseViewport },
+    })
+    expect(container.dataset.petMotion).toBe('flight')
+    expect(anchor.style.width).toBe('240px')
+    for (let i = 0; i < 600 && container.dataset.petMotion === 'flight'; i++) {
+      now += 32
+      vi.advanceTimersToNextFrame()
+    }
+    expect(container.dataset.petMotion).toBe('idle')
+    expect(anchor.style.width).toBe('320px')
+    expect(anchor.style.height).toBe('320px')
+
+    // Restore 240px size at rest before walk-to test
     dispatch({
       type: 'layout',
       generation: 1,
       layout: { bounds: { x: 200, y: 150, width: 240, height: 240 }, viewport: baseViewport },
     })
-    expect(container.dataset.petMotion).toBe('idle')
-    expect(anchor.style.transform).toBe('')
     expect(anchor.style.width).toBe('240px')
 
     // 3. Active walk-to: stale !sizeChanged layout preserves live walking position without snapback
@@ -6552,4 +6566,203 @@ it('OPT-R6: syncs data-menu-open/data-panel-open on #pet-root, keeps pet.css sel
 
   dispatch({ type: 'notice', generation: 1, text: '通话已结束', call: 'ended' })
   expect(container.dataset.panelOpen).toBeUndefined()
+})
+
+it('PetFix-4: aligns viewport-panning moves without double-shift flash, bounds dragStep with bodyBox, filters mixed-DPI spikes, and guards ambient move planning & double-buffer commit', async () => {
+  vi.useFakeTimers()
+  const originalDpr = window.devicePixelRatio
+  try {
+    let now = 8000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const base = appearance()
+    const moveAppearance: PetDesktopAppearance = {
+      ...base,
+      assets: [...base.assets, { ...base.assets[1]!, name: 'drag' }, { ...base.assets[1]!, name: 'walk' }],
+      catalog: {
+        ...base.catalog,
+        actions: [
+          ...base.catalog.actions,
+          { name: 'drag', role: 'action', pool: 'drag' },
+          { name: 'walk', role: 'action', pool: 'move', movement: { minDist: 120, maxDist: 120, margin: 20, leadSec: 0, tailSec: 0 } },
+        ],
+      },
+    }
+    const { container, api, dispatch, players } = await activated(moveAppearance)
+    const sendHud = (message: PetDesktopMessage | DesktopPetHudMessage): void => {
+      Reflect.apply(dispatch, undefined, [message])
+    }
+
+    // 1. P0-1: pending viewport shift holds old-viewport translate3d until viewport arrives, then aligns synchronously
+    dispatch({
+      type: 'displays',
+      displays: [
+        { bounds: { x: 0, y: 0, width: 1536, height: 824 }, workArea: { x: 0, y: 0, width: 1536, height: 824 } },
+        { bounds: { x: 1536, y: 0, width: 1536, height: 824 }, workArea: { x: 1536, y: 0, width: 1536, height: 824 } },
+      ],
+    })
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 1200, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1536, height: 824 } },
+    })
+    const anchor = container.querySelector<HTMLElement>('[data-pet-anchor]')!
+    const body = container.querySelector('[data-pet-body]')!
+    let resolvePan!: () => void
+    api.move.mockReset()
+    api.move.mockImplementationOnce(() => new Promise<void>((resolve) => { resolvePan = resolve }))
+      .mockImplementation(async () => {})
+
+    body.dispatchEvent(pointer('pointerdown', 1320, 320, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 1620, 320, 1))
+    vi.advanceTimersToNextFrame()
+    expect(api.move).toHaveBeenCalledTimes(1)
+    // While viewport pan is pending, transform does NOT paint an unconfirmed +300px off-viewport shift
+    expect(anchor.style.transform).toBe('')
+    sendHud({ type: 'viewport', generation: 1, viewport: { x: 1536, y: 0, width: 1536, height: 824 } })
+    expect(anchor.style.transform).toMatch(/^translate3d\(-?\d+px, 0px, 0\)$/)
+    resolvePan()
+    await flush()
+    window.dispatchEvent(pointer('pointercancel', 1620, 320, 0))
+    await flush()
+
+    // 2. P0-2: lockScreen=true matches landed bodyBox (no 101px jump), and lockScreen=false clamps to workArea union
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 100, y: 463, width: 462, height: 462 }, viewport: { x: 0, y: -120, width: 1536, height: 1100 } },
+    })
+    dispatch({
+      type: 'command',
+      command: { ...homeBehavior(), switches: { ...homeBehavior().switches, lockScreen: true } },
+    })
+    api.move.mockClear()
+    body.dispatchEvent(pointer('pointerdown', 200, 600, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 220, 600, 1))
+    vi.advanceTimersToNextFrame()
+    await flush()
+    // 462x462 with 16:9 body (height 259.875, offsetY 101.0625) in workArea height 824 => maxWinY = 824 - 259.875 - 101.0625 = 463
+    const firstLockedMove = api.move.mock.calls[0]?.[1]
+    expect(firstLockedMove).toBeDefined()
+    expect(firstLockedMove!.y).toBe(463)
+    window.dispatchEvent(pointer('pointercancel', 220, 600, 0))
+    await flush()
+
+    // lockScreen=false still clamps off-screen drag targets to the multi-screen workArea union
+    dispatch({
+      type: 'command',
+      command: { ...homeBehavior(), switches: { ...homeBehavior().switches, lockScreen: false } },
+    })
+    api.move.mockClear()
+    body.dispatchEvent(pointer('pointerdown', 200, 600, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', -900, 600, 1))
+    for (let i = 0; i < 6; i++) {
+      now += 16
+      vi.advanceTimersToNextFrame()
+      await flush()
+    }
+    expect(api.move.mock.calls.length).toBeGreaterThan(0)
+    expect(api.move.mock.calls.every(([, bounds]) => bounds.x >= 0)).toBe(true)
+    window.dispatchEvent(pointer('pointercancel', -900, 600, 0))
+    await flush()
+
+    // 3. P0-3: mixed-DPI screenX jump spike is filtered and does NOT fling pet into flight on release
+    dispatch({
+      type: 'command',
+      command: { ...homeBehavior(), switches: { ...homeBehavior().switches, lockScreen: false } },
+    })
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 1200, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1536, height: 824 } },
+    })
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1.5 })
+    body.dispatchEvent(pointer('pointerdown', 1320, 320, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 1340, 320, 1))
+    now += 16
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1 })
+    // Simulate Chromium DPI switch teleport (+800px in 16ms)
+    window.dispatchEvent(pointer('pointermove', 2140, 320, 1))
+    window.dispatchEvent(pointer('pointerup', 2140, 320, 0))
+    expect(container.dataset.petMotion).toBe('idle')
+    const postDragIdle = [...players[0]!.play.mock.calls].reverse().map(([cmd]) => cmd).find(cmd => cmd.name === 'idle')
+    if (postDragIdle !== undefined) {
+      players[0]!.options.onReceipt({ ...postDragIdle, status: 'playing' })
+    }
+
+    // 4. P0-4: narrow screen cancels ambient walk before playLocal; double-buffer waits for new video playing before moving
+    dispatch({
+      type: 'displays',
+      displays: [{ bounds: { x: 0, y: 0, width: 260, height: 824 }, workArea: { x: 0, y: 0, width: 260, height: 824 } }],
+    })
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 10, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 260, height: 824 } },
+    })
+    dispatch({
+      type: 'command',
+      command: { ...homeBehavior(), frequency: { idle: 0, turn: 0, move: 100, action: 0 } },
+    })
+    players[0]!.play.mockClear()
+    vi.advanceTimersByTime(8500)
+    expect(players[0]!.play.mock.calls.some(([cmd]) => cmd.name === 'walk')).toBe(false)
+    expect(container.dataset.petMotion).toBe('idle')
+    const dwellIdleCmd = players[0]!.play.mock.calls.map(([cmd]) => cmd).find(cmd => cmd.name === 'idle')
+    if (dwellIdleCmd !== undefined) {
+      players[0]!.options.onReceipt({ ...dwellIdleCmd, status: 'playing' })
+    }
+
+    // Double-buffer commit guard: old front video at currentTime=3.8s must NOT advance move before playing receipt commits
+    dispatch({
+      type: 'displays',
+      displays: [{ bounds: { x: 0, y: 0, width: 1536, height: 824 }, workArea: { x: 0, y: 0, width: 1536, height: 824 } }],
+    })
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 600, y: 200, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1536, height: 824 } },
+    })
+    const videos = Array.from(container.querySelectorAll<HTMLVideoElement>('video'))
+    const oldFront = videos[0]!
+    const newBack = videos[1]!
+    oldFront.classList.add('is-front')
+    oldFront.setAttribute('src', 'blob:old-idle')
+    Object.defineProperty(oldFront, 'duration', { configurable: true, value: 4 })
+    Object.defineProperty(oldFront, 'currentTime', { configurable: true, value: 3.8 })
+    Object.defineProperty(oldFront, 'paused', { configurable: true, value: false })
+    api.move.mockClear()
+    players[0]!.play.mockClear()
+    dispatch({
+      type: 'command',
+      command: { ...homeBehavior(), frequency: { idle: 0, turn: 0, move: 100, action: 0 } },
+    })
+    vi.advanceTimersByTime(8500)
+    const walkCmd = players[0]!.play.mock.calls.map(([cmd]) => cmd).find(cmd => cmd.name === 'walk')
+    expect(walkCmd).toBeDefined()
+    expect(container.dataset.petMotion).toBe('move')
+    now += 32
+    vi.advanceTimersToNextFrame()
+    // Must NOT have jumped using oldFront's currentTime=3.8s!
+    expect(api.move).not.toHaveBeenCalled()
+
+    // Swap in new back video and emit playing receipt => displacement starts cleanly from 0
+    oldFront.classList.remove('is-front')
+    newBack.classList.add('is-front')
+    newBack.setAttribute('src', 'blob:new-walk')
+    Object.defineProperty(newBack, 'duration', { configurable: true, value: 2 })
+    Object.defineProperty(newBack, 'currentTime', { configurable: true, value: 0.5 })
+    Object.defineProperty(newBack, 'paused', { configurable: true, value: false })
+    players[0]!.options.onReceipt({ ...walkCmd!, status: 'playing' })
+    now += 32
+    vi.advanceTimersToNextFrame()
+    expect(api.move).toHaveBeenCalled()
+    expect(container.dataset.petMotion).toBe('move')
+  } finally {
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: originalDpr })
+    vi.useRealTimers()
+  }
 })

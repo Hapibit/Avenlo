@@ -9,6 +9,21 @@
   margin-top: 24px;
 }
 
+.alternateProvider {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.fallbackActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+}
+
 @media (max-width: 560px) {
   .editor {
     margin-top: 20px;

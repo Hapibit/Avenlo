@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -96,56 +96,32 @@ describe('formatFriendlyPetError', () => {
   })
 })
 
-describe('PetProactiveSection whisper interval <details> toggle', () => {
-  it('auto-opens on dirty/invalid transitions while allowing the user to collapse and reopen manually', () => {
+describe('PetProactiveSection whisper interval flat layout', () => {
+  it('renders whisper interval inputs directly without <details> and surfaces invalid range alert', () => {
     const props = buildProactiveProps()
     const { rerender } = render(<PetProactiveSection {...props} />)
 
-    const summary = screen.getByText(zh.whisperIntervalAdvanced).closest('summary')!
-    const details = summary.closest('details')!
-    expect(details.open).toBe(false)
+    const sectionTitle = screen.getByText(zh.whisperIntervalAdvanced)
+    expect(sectionTitle.closest('details')).toBeNull()
+    expect(document.querySelectorAll('details')).toHaveLength(0)
 
-    // User manually opens and closes when clean and valid.
-    fireEvent.click(summary)
-    details.open = true
-    fireEvent(details, new Event('toggle'))
-    expect(details.open).toBe(true)
+    const minInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.whisperMinimum })
+    const maxInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.whisperMaximum })
+    expect(minInput.value).toBe('60')
+    expect(maxInput.value).toBe('180')
+    expect(screen.queryByRole('alert')).toBeNull()
 
-    fireEvent.click(summary)
-    details.open = false
-    fireEvent(details, new Event('toggle'))
-    expect(details.open).toBe(false)
-
-    // Transition clean -> invalid auto-opens <details>.
     rerender(<PetProactiveSection {...buildProactiveProps({ validAutomaticInterval: false })} />)
-    expect(details.open).toBe(true)
+    expect(screen.getByRole('alert').textContent).toContain(zh.whisperIntervalInvalid)
 
-    // User can still collapse <details> while invalid without getting trapped open.
-    details.open = false
-    fireEvent(details, new Event('toggle'))
-    expect(details.open).toBe(false)
-
-    // Rerendering while still invalid keeps user's collapsed choice.
-    rerender(<PetProactiveSection {...buildProactiveProps({
-      validAutomaticInterval: false,
-      currentIntervalEdit: {
-        baseMin: 60,
-        baseMax: 180,
-        interval: { minMinutes: 200, maxMinutes: 180 },
-      },
-    })} />)
-    expect(details.open).toBe(false)
-
-    // Resetting back to valid+clean, then transitioning to dirty again auto-opens <details>.
-    rerender(<PetProactiveSection {...buildProactiveProps()} />)
-    expect(details.open).toBe(false)
     rerender(<PetProactiveSection {...buildProactiveProps({
       currentIntervalEdit: {
         baseMin: 60,
         baseMax: 180,
         interval: { minMinutes: 90, maxMinutes: 180 },
       },
+      automatic: { minMinutes: 90, maxMinutes: 180 },
     })} />)
-    expect(details.open).toBe(true)
+    expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.whisperMinimum }).value).toBe('90')
   })
 })

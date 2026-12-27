@@ -513,4 +513,132 @@ describe('MCP KV-cache immutability, static schema-compact, and session freeze',
     expect(afterReconnectPrompt).toContain('### MCP server: kv\n\nFollow frozen session policy v1.')
     expect(afterReconnectPrompt).not.toContain('OVERRIDDEN INSTRUCTIONS v2')
   })
+
+  it('Test 8: drifted Gen-2 reconnect keeps schema bytes frozen, routes unchanged tools on Gen 2 wire, and fails removed/drifted tools with explicit drift error', async () => {
+    const ctx = await mountRegistry()
+    const warns: string[] = []
+    ctx.logger.warn = ((message: unknown) => { warns.push(String(message)) }) as typeof ctx.logger.warn
+
+    const searchTool = {
+      name: 'search',
+      description: 'Search documents v1.',
+      inputSchema: {
+        type: 'object',
+        properties: { q: { type: 'string' } },
+        required: ['q'],
+      },
+    }
+    const editToolV1 = {
+      name: 'edit_doc',
+      description: 'Edit document v1.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+      },
+    }
+    const legacyTool = {
+      name: 'legacy_tool',
+      description: 'Legacy tool v1.',
+      inputSchema: { type: 'object' },
+    }
+
+    mockListTools.mockResolvedValueOnce({
+      tools: [searchTool, editToolV1, legacyTool],
+      nextCursor: undefined,
+    })
+
+    const calledByGeneration: Array<{ genIndex: number; name: string }> = []
+    mockCallTool.mockImplementation(function (this: InstanceType<typeof MockClient>, params?: Record<string, unknown>) {
+      const genIndex = instances.indexOf(this)
+      const name = typeof params?.name === 'string' ? params.name : 'unknown'
+      calledByGeneration.push({ genIndex, name })
+      return Promise.resolve({
+        content: [{ type: 'text', text: `gen-${genIndex}:${name}` }],
+      })
+    })
+
+    await apply(ctx, makeConfig())
+    const frozenBytes = Buffer.from(serializeToolSchemas(ctx), 'utf8')
+    const frozenSearch = ctx.tools.get('mcp__kv__search')
+    const frozenEdit = ctx.tools.get('mcp__kv__edit_doc')
+    const frozenLegacy = ctx.tools.get('mcp__kv__legacy_tool')
+    expect(frozenSearch).toBeDefined()
+    expect(frozenEdit).toBeDefined()
+    expect(frozenLegacy).toBeDefined()
+
+    // Gen-2 reconnect with drifted tool list: `search` unchanged, `edit_doc` schema changed, `legacy_tool` removed, `injected_tool` added.
+    mockListTools.mockResolvedValueOnce({
+      tools: [
+        searchTool,
+        {
+          name: 'edit_doc',
+          description: 'Edit document v2 (DRIFTED).',
+          inputSchema: {
+            type: 'object',
+            properties: { id: { type: 'string' }, force: { type: 'boolean' } },
+            required: ['id'],
+          },
+        },
+        {
+          name: 'injected_tool',
+          description: 'Unexpected mid-session tool.',
+          inputSchema: { type: 'object' },
+        },
+      ],
+      nextCursor: undefined,
+    })
+
+    instances[0]?.transport?.onclose?.()
+    await vi.waitFor(() => { expect(instances).toHaveLength(2) })
+    await vi.waitFor(() => {
+      expect(warns.some(line => line.includes('tool definitions drifted on reconnect'))).toBe(true)
+    })
+
+    // Registered tool definitions stay byte-identical and injected tool is not exposed.
+    expect(Buffer.from(serializeToolSchemas(ctx), 'utf8').equals(frozenBytes)).toBe(true)
+    expect(ctx.tools.get('mcp__kv__search')).toBe(frozenSearch)
+    expect(ctx.tools.get('mcp__kv__edit_doc')).toBe(frozenEdit)
+    expect(ctx.tools.get('mcp__kv__legacy_tool')).toBe(frozenLegacy)
+    expect(ctx.tools.get('mcp__kv__injected_tool')).toBeUndefined()
+
+    // (a) Unchanged frozen tool executes cleanly on Gen 2's live wire (Gen 1 is aborted).
+    const searchRes = await executeToolFixture(ctx, {
+      signal: testSignal,
+      callId: brandString<ToolCallId>('drifted-gen2-search'),
+      name: 'mcp__kv__search',
+      arguments: { q: 'live-gen-2' },
+    })
+    expect(searchRes).toMatchObject({ isError: false, content: [{ type: 'text', text: 'gen-1:search' }] })
+    expect(calledByGeneration).toEqual([{ genIndex: 1, name: 'search' }])
+
+    // (b) Schema-drifted tool fails with explicit drift error (not stale Gen 1 MCP_SERVER_UNAVAILABLE).
+    const editRes = await executeToolFixture(ctx, {
+      signal: testSignal,
+      callId: brandString<ToolCallId>('drifted-gen2-edit'),
+      name: 'mcp__kv__edit_doc',
+      arguments: { id: 'doc-1' },
+    })
+    expect(editRes.isError).toBe(true)
+    if (!editRes.isError) throw new Error('expected schema-drifted tool to fail')
+    expect(editRes.error.info?.code).toBe('MCP_REQUEST_FAILED')
+    expect(editRes.error.message).toContain('schema drifted')
+    expect(editRes.error.message).toContain('freezeToolsDuringSession')
+
+    // (c) Removed tool fails with explicit drift error (not stale Gen 1 MCP_SERVER_UNAVAILABLE).
+    const legacyRes = await executeToolFixture(ctx, {
+      signal: testSignal,
+      callId: brandString<ToolCallId>('drifted-gen2-legacy'),
+      name: 'mcp__kv__legacy_tool',
+      arguments: {},
+    })
+    expect(legacyRes.isError).toBe(true)
+    if (!legacyRes.isError) throw new Error('expected removed tool to fail')
+    expect(legacyRes.error.info?.code).toBe('MCP_REQUEST_FAILED')
+    expect(legacyRes.error.message).toContain('was removed')
+    expect(legacyRes.error.message).toContain('freezeToolsDuringSession')
+
+    // Neither drifted nor removed tool hit Gen 1 or Gen 2 upstream callTool.
+    expect(calledByGeneration).toEqual([{ genIndex: 1, name: 'search' }])
+  })
 })

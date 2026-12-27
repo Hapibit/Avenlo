@@ -50,7 +50,8 @@ export async function apply(ctx: Context): Promise<void> {
         selections.attach(agent.session.id)
         attachedRoots.add(agent.session.id)
       }
-      if ((agent.session.header.agentPreset ?? 'standard') !== 'chat') return
+      const agentPreset = agent.session.header.agentPreset ?? 'standard'
+      if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
       if (installed.has(agent)) return
       installed.set(agent, registerGraphTools(agent, {
         currentBinding: () => {

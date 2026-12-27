@@ -80,12 +80,28 @@ describe('recent messages recorded in a checkpoint', () => {
   })
 
   it.each([
-    'user', 'user-question-reply', 'im', 'agent-message', 'team-message', 'goal', 'schedule', 'webhook',
+    'user',
+    'user-question-reply',
+    'im',
+    'avenlo-pet',
+    'avenlo-voice',
+    'agent-message',
+    'team-message',
+    'goal',
+    'schedule',
+    'webhook',
   ])('records a user-role message from the %s source', (kind) => {
     expect(record([sourced(kind, 'input')])).toBe('[User] input')
   })
 
-  it.each(['agent-instructions', 'runtime-context', 'tool-skill', 'action-cards'])(
+  it.each([
+    'agent-instructions',
+    'runtime-context',
+    'tool-skill',
+    'action-cards',
+    'avenlo-memory',
+    'avenlo-pet-whisper',
+  ])(
     'leaves a user-role message from the %s source out',
     (kind) => {
       expect(record([sourced(kind, 'injected context')])).toBeUndefined()

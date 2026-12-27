@@ -93,24 +93,32 @@ describe('avenlo-graph root session isolation and remote validation', () => {
     await rm(cwd, { recursive: true, force: true })
   })
 
-  it('freezes graph tool registration statically at agent/created: chat only, 0 tools on standard or undefined agentPreset', async () => {
+  it('freezes graph tool registration statically at agent/created: chat and super-agent only, 0 tools on standard, minimal, or undefined agentPreset', async () => {
     const ctx = new Context()
     const pluginState = new FakePluginState()
     const chatRootId = 'preset-chat-root' as SessionId
+    const superRootId = 'preset-super-root' as SessionId
     const stdRootId = 'preset-standard-root' as SessionId
+    const minRootId = 'preset-minimal-root' as SessionId
     const undefRootId = 'preset-undefined-root' as SessionId
     const lateChatId = 'preset-late-chat' as SessionId
+    const lateSuperId = 'preset-late-super' as SessionId
     const lateStdId = 'preset-late-standard' as SessionId
 
     const chatEntry = createFakeAgent(chatRootId, cwd, undefined, undefined, 'chat')
+    const superEntry = createFakeAgent(superRootId, cwd, undefined, undefined, 'super-agent')
     const stdEntry = createFakeAgent(stdRootId, cwd, undefined, undefined, 'standard')
+    const minEntry = createFakeAgent(minRootId, cwd, undefined, undefined, 'minimal')
     const undefEntry = createFakeAgent(undefRootId, cwd, undefined, undefined, null)
     const lateChatEntry = createFakeAgent(lateChatId, cwd, undefined, undefined, 'chat')
+    const lateSuperEntry = createFakeAgent(lateSuperId, cwd, undefined, undefined, 'super-agent')
     const lateStdEntry = createFakeAgent(lateStdId, cwd, undefined, undefined, 'standard')
 
     const live = new Map<SessionId, Agent>([
       [chatRootId, chatEntry.agent],
+      [superRootId, superEntry.agent],
       [stdRootId, stdEntry.agent],
+      [minRootId, minEntry.agent],
       [undefRootId, undefEntry.agent],
     ])
     const agents: AgentRegistry = {
@@ -126,21 +134,27 @@ describe('avenlo-graph root session isolation and remote validation', () => {
     const fiber = ctx.plugin(avenloGraph)
     await fiber
     try {
-      expect(chatEntry.tools.map(t => t.name).sort()).toEqual([
+      const expectedGraphTools = [
         'avenlo_graph_patch',
         'avenlo_graph_read',
         'avenlo_graph_read_material',
         'avenlo_graph_write',
-      ])
+      ]
+      expect(chatEntry.tools.map(t => t.name).sort()).toEqual(expectedGraphTools)
+      expect(superEntry.tools.map(t => t.name).sort()).toEqual(expectedGraphTools)
       expect(stdEntry.tools).toHaveLength(0)
+      expect(minEntry.tools).toHaveLength(0)
       expect(undefEntry.tools).toHaveLength(0)
 
       live.set(lateChatId, lateChatEntry.agent)
+      live.set(lateSuperId, lateSuperEntry.agent)
       live.set(lateStdId, lateStdEntry.agent)
       ctx.emit('agent/created', { agent: lateChatEntry.agent, source: 'startup' })
+      ctx.emit('agent/created', { agent: lateSuperEntry.agent, source: 'startup' })
       ctx.emit('agent/created', { agent: lateStdEntry.agent, source: 'startup' })
 
       expect(lateChatEntry.tools).toHaveLength(4)
+      expect(lateSuperEntry.tools).toHaveLength(4)
       expect(lateStdEntry.tools).toHaveLength(0)
     } finally {
       await fiber.dispose()

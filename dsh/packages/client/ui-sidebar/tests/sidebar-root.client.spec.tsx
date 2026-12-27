@@ -146,16 +146,63 @@ function mountShell({ collapsed = false, width = 300, drawer = false, shortcuts 
 }
 
 describe('SidebarRoot shell', () => {
-  it('puts navigation and workspaces in one viewport without scrolling primary controls or the footer', () => {
+  it('keeps navigation in the persistent rail and workspaces in the drawer scrollport without scrolling primary controls or the footer', () => {
     mountShell({ panels: [{ id: 'notes' as SidebarPanelMetadata['id'], order: 1, label: 'Notes' }] })
     const viewport = document.querySelector('[data-sidebar-scrollport]')!
-    expect(viewport.contains(screen.getByRole('navigation'))).toBe(true)
+    expect(viewport.contains(screen.getByRole('navigation'))).toBe(false)
     expect(viewport.contains(screen.getByTestId('region'))).toBe(true)
     for (const button of screen.getAllByRole('button', { name: 'New session' })) {
       expect(viewport.contains(button)).toBe(false)
     }
     expect(viewport.contains(screen.getByTestId('settings-seat'))).toBe(false)
     expect(viewport.contains(screen.getByTestId('footer-action-seat'))).toBe(false)
+  })
+
+  it('routes the Home circle button to selectPanel(null) and renders the featured Companion row in expanded and collapsed states', () => {
+    const selectPanel = vi.fn()
+    const panels: SidebarPanelMetadata[] = [
+      { id: 'plugins' as SidebarPanelMetadata['id'], order: 1, label: 'Plugins' },
+      { id: 'avenlo-companion' as SidebarPanelMetadata['id'], order: 2, label: 'Companion' },
+    ]
+    const view = render(
+      <SidebarRoot
+        drawer={false} animating={false} collapsed={false} width={300}
+        useSessions={neverHook} useSessionStatus={useSessionStatus} useSessionRetainInfo={neverHook}
+        usePanelInfo={usePanelInfo} selectPanel={selectPanel} usePanels={selector => selector(panels)}
+        useEntryPins={selector => selector([])} useEntryActions={selector => selector(false)} setPinned={vi.fn()}
+        useShortcuts={selector => selector([])} useContextMenu={contextMenuHook()} {...responsiveHooks()} {...themeHooks()}
+        useResource={useResource} useWorkspaces={neverHook} {...allowAllAccess}
+        startSession={vi.fn()} toggleSidebar={vi.fn()} trackEntryClick={vi.fn()} t={t}
+        renderFactorySlot={() => null}
+        renderSlot={(() => null) as SidebarRootComponentProps['renderSlot']}
+      />,
+    )
+    const home = screen.getByRole('button', { name: 'Home' })
+    expect(home.getAttribute('aria-current')).toBe('page')
+    fireEvent.click(home)
+    expect(selectPanel).toHaveBeenCalledWith(null)
+    const nav = screen.getByRole('navigation', { name: 'Global panels' })
+    expect(nav.querySelector('button[aria-label="Plugins"]')).not.toBeNull()
+    expect(nav.querySelector('button[aria-label="Companion"]')).toBeNull()
+    const companion = screen.getByRole('button', { name: 'Companion' })
+    expect(companion.textContent).toBe('Companion')
+    fireEvent.click(companion)
+    expect(selectPanel).toHaveBeenLastCalledWith('avenlo-companion')
+
+    view.rerender(
+      <SidebarRoot
+        drawer={false} animating={false} collapsed width={56}
+        useSessions={neverHook} useSessionStatus={useSessionStatus} useSessionRetainInfo={neverHook}
+        usePanelInfo={usePanelInfo} selectPanel={selectPanel} usePanels={selector => selector(panels)}
+        useEntryPins={selector => selector([])} useEntryActions={selector => selector(false)} setPinned={vi.fn()}
+        useShortcuts={selector => selector([])} useContextMenu={contextMenuHook()} {...responsiveHooks()} {...themeHooks()}
+        useResource={useResource} useWorkspaces={neverHook} {...allowAllAccess}
+        startSession={vi.fn()} toggleSidebar={vi.fn()} trackEntryClick={vi.fn()} t={t}
+        renderFactorySlot={() => null}
+        renderSlot={(() => null) as SidebarRootComponentProps['renderSlot']}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Companion' })).toBeTruthy()
   })
 
   it('marks its column while the frame reports that its tracks ease', () => {
@@ -290,7 +337,7 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('DSH Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
     expect(screen.getByText('1.2.3-rc.4-0123456-dirty')).toBeTruthy()
     expect(container.querySelector('svg')).not.toBeNull()
   })
@@ -315,7 +362,7 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('DSH Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
     expect(screen.getByText(expected)).toBeTruthy()
   })
 
@@ -346,11 +393,11 @@ describe('SidebarRoot shell', () => {
     vi.useFakeTimers()
 
     const copiedToasts = () => screen.queryAllByRole('alert').map(toast => toast.textContent)
-    await act(async () => { fireEvent.click(screen.getByText('DSH Local Build')) })
+    await act(async () => { fireEvent.click(screen.getByText('Avenlo Local Build')) })
     expect(writeText).toHaveBeenLastCalledWith('1.2.3-abcdef0')
     expect(copiedToasts()).toEqual(['Version copied'])
     // The brand itself keeps its title and version.
-    expect(screen.getByText('DSH Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
     expect(screen.getByText('1.2.3-abcdef0')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(4000) })
     expect(copiedToasts()).toEqual([])
@@ -362,7 +409,7 @@ describe('SidebarRoot shell', () => {
     // The fallback mark copies too, and its click still reaches document.
     const documentClick = vi.fn()
     document.addEventListener('click', documentClick)
-    const mark = screen.getByText('DSH Local Build').closest('[aria-hidden]')!.querySelector('svg')!
+    const mark = screen.getByText('Avenlo Local Build').closest('[aria-hidden]')!.querySelector('svg')!
     await act(async () => { fireEvent.click(mark) })
     document.removeEventListener('click', documentClick)
     expect(documentClick).toHaveBeenCalledOnce()
@@ -396,15 +443,15 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('DSH Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
   })
 
   it('hands the region its wide flag and clamps expandSidebar to the collapsed state', () => {
     const b = mountShell()
     expect(b.regionOwner().wide).toBe(true)
-    // The settings seat rides the same wide flag (ui-settings renders the row).
-    expect(b.settingsOwner().wide).toBe(true)
-    expect(b.footerActionOwner().wide).toBe(true)
+    // Footer seats stay icon-only inside the persistent 56px rail in both states.
+    expect(b.settingsOwner().wide).toBe(false)
+    expect(b.footerActionOwner().wide).toBe(false)
     expect(b.sessionActionOwner().wide).toBe(true)
     // The HOC layer receives the New-session row content as its children.
     expect(b.sessionActionChildren()).toBeTruthy()
@@ -499,7 +546,7 @@ it('keeps the macOS sidebar toggle in its top strip', () => {
   expect(document.querySelector('[data-window-drag]')?.className).toContain('topStrip')
   cleanup()
   mountShell({ collapsed: true, width: 0 })
-  expect(document.querySelector('[class*="topStrip"]')?.hasAttribute('data-window-drag')).toBe(false)
+  expect(document.querySelector('[class*="topStrip"]')?.hasAttribute('data-window-drag') ?? false).toBe(false)
 })
 
 it('wires the shell.leading controls to the shared sidebar actions', () => {
@@ -778,4 +825,29 @@ it.each([false, true])('moves hidden sidebar focus only to an available opener (
   const expected = hasOpener ? screen.getByRole('button', { name: 'Open navigation' }) : previous
   expect(document.activeElement).toBe(expected)
   if (hasOpener) expect(expected.hasAttribute('data-dsh-automatic-focus')).toBe(true)
+})
+
+it('places the mobile drawer close button in its own header row separate from the panel navigation bar', () => {
+  mountShell({
+    drawer: true,
+    width: 280,
+    panels: [
+      { id: 'plugins' as SidebarPanelMetadata['id'], order: 1, label: 'Plugins' },
+      { id: 'schedules' as SidebarPanelMetadata['id'], order: 2, label: 'Schedules' },
+    ],
+  })
+  const close = screen.getByRole('button', { name: 'Collapse sidebar' })
+  const nav = screen.getByRole('navigation', { name: 'Global panels' })
+  expect(close.parentElement).not.toBe(nav.parentElement)
+  expect(nav.contains(close)).toBe(false)
+})
+
+it('restores focus to the frame opener when collapsing the macOS desktop sidebar', () => {
+  document.documentElement.dataset.platform = 'darwin'
+  render(<button data-sidebar-opener>Open navigation</button>)
+  const h = mountShell({ collapsed: false, width: 300 })
+  const toggle = screen.getByRole('button', { name: en['toggle.collapse'] })
+  toggle.focus()
+  h.rerender({ collapsed: true, width: 0 })
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open navigation' }))
 })

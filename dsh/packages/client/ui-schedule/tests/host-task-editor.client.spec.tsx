@@ -196,7 +196,8 @@ describe('Host task editor on the existing manager', () => {
 
   it.each([en, zh, ja, es, fr, de, ru, pt])('localizes empty field hints and lets an untouched form be discarded', (dictionary) => {
     const h = mount([], { t: makeTranslate(dictionary) })
-    fireEvent.click(screen.getByRole('button', { name: dictionary['empty.action'] }))
+    fireEvent.click(screen.getByRole('button', { name: dictionary['host.createMethod'] }))
+    fireEvent.click(screen.getByRole('menuitem', { name: dictionary['host.manualCreate'] }))
     const detail = screen.getByRole('complementary', { name: dictionary['host.createTitle'] })
     const title = within(detail).getByRole('heading', { level: 2 })
     expect(title.textContent).toBe(dictionary['host.createTitle'])
@@ -336,11 +337,10 @@ describe('Host task editor on the existing manager', () => {
     expect(h.props.hostActions.edit).not.toHaveBeenCalled()
   })
 
-  it.each(['menu', 'empty'])('returns focus to the %s creation control when the editor closes', (source) => {
+  it('returns focus to the header creation control when the editor closes', () => {
     mount([])
-    const trigger = screen.getByRole('button', { name: source === 'menu' ? en['host.createMethod'] : en['empty.action'] })
-    if (source === 'menu') openManual()
-    else fireEvent.click(trigger)
+    const trigger = screen.getByRole('button', { name: en['host.createMethod'] })
+    openManual()
     fireEvent.keyDown(screen.getByRole('complementary'), { key: 'Escape' })
     expect(screen.queryByRole('complementary')).toBeNull()
     expect(document.activeElement).toBe(trigger)
@@ -401,7 +401,8 @@ describe('Host task editor on the existing manager', () => {
 
   it.each([en, zh])('offers only new conversation strategies and registered workspaces, starting in the default one', (dictionary) => {
     mount([], { t: makeTranslate(dictionary), useWorkspaces: select => select(registered) })
-    fireEvent.click(screen.getByRole('button', { name: dictionary['empty.action'] }))
+    fireEvent.click(screen.getByRole('button', { name: dictionary['host.createMethod'] }))
+    fireEvent.click(screen.getByRole('menuitem', { name: dictionary['host.manualCreate'] }))
     const modal = screen.getByRole('complementary')
     const location = within(modal).getByRole('region', { name: dictionary['host.location'] })
     expect(within(location).getByRole('heading', { name: dictionary['host.location'] })).toBeDefined()
@@ -681,14 +682,16 @@ describe('Host task editor on the existing manager', () => {
     expect(within(detail).queryByText(dictionary['host.latestConversation'])).toBeNull()
   })
 
-  it.each([en, zh])('names an empty status filter and opens the manual form from its action', (dictionary) => {
-    const h = mount([], { t: makeTranslate(dictionary) })
+  it.each([en, zh])('names an empty status filter and opens the manual form from the header menu', (dictionary) => {
+    const h = mount([task], { t: makeTranslate(dictionary) })
     fireEvent.click(screen.getByRole('button', { name: dictionary['status.paused'] }))
     expect(screen.getByRole('status').textContent).toContain(dictionary['list.emptyPaused'])
     expect(screen.getByRole('status').textContent).not.toContain(dictionary['list.noMatches'])
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'news' } })
     expect(screen.getByRole('status').textContent).toContain(dictionary['list.noMatches'])
-    fireEvent.click(screen.getByRole('button', { name: dictionary['empty.action'] }))
+    expect(screen.queryByRole('button', { name: dictionary['empty.action'] })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: dictionary['host.createMethod'] }))
+    fireEvent.click(screen.getByRole('menuitem', { name: dictionary['host.manualCreate'] }))
     expect(screen.getByRole('complementary')).toBeDefined()
     expect(h.props.onNewTask).not.toHaveBeenCalled()
   })

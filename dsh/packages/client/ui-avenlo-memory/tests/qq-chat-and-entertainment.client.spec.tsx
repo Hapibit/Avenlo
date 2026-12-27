@@ -589,6 +589,7 @@ describe('QqChatPanel interactions & UX guards', () => {
   })
 
   it('renders honest empty states when disconnected/unsynced and supports contact search + EN locale across themes', async () => {
+    const enT = createQqTranslator('en')
     const enChat = createQqChatTranslator('en')
     const emptyDisconnectedRemote = makeRemote(
       { listConversations: vi.fn(async () => ({ ok: true as const, value: [] })) },
@@ -599,7 +600,13 @@ describe('QqChatPanel interactions & UX guards', () => {
     await waitFor(() => { expect(screen.getByRole('tab', { name: enChat.tabChat })).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: enChat.tabChat }))
     await waitFor(() => { expect(screen.getByText(enChat.emptyNotConnectedTitle)).toBeTruthy() })
-    expect(screen.getByRole('button', { name: enChat.sendButton })).toHaveProperty('disabled', true)
+    expect(screen.queryByText(enChat.gatewayDisconnectedBanner)).toBeNull()
+    expect(screen.queryByRole('button', { name: enChat.sendButton })).toBeNull()
+    const connectBtn = screen.getByRole('button', { name: 'Connect QQ' })
+    fireEvent.click(connectBtn)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: enT.tabGateway }).getAttribute('aria-selected')).toBe('true')
+    })
     view.unmount()
 
     document.documentElement.setAttribute('data-theme', 'light')

@@ -3,7 +3,7 @@
 import { isAbsolute, join, resolve } from 'node:path'
 
 const APP_ROOT = resolve(import.meta.dirname, '..')
-const BUILD_ROOT = join(APP_ROOT, '.desktop-build')
+const DEFAULT_BUILD_ROOT = join(APP_ROOT, '.desktop-build')
 const TARGETS = /** @type {const} */ ({
   'linux-x64': { platform: 'linux', arch: 'x64' },
   'mac-arm64': { platform: 'darwin', arch: 'arm64' },
@@ -11,6 +11,14 @@ const TARGETS = /** @type {const} */ ({
   'win-arm64': { platform: 'win32', arch: 'arm64' },
   'win-x64': { platform: 'win32', arch: 'x64' },
 })
+
+function resolveBuildRoot(env = process.env) {
+  const override = env.DSH_DESKTOP_BUILD_ROOT?.trim()
+  if (!override || !isAbsolute(override) || override.includes('\0')) {
+    return DEFAULT_BUILD_ROOT
+  }
+  return resolve(override)
+}
 
 /**
  * Resolve the fixed build target selected by a packaging environment.
@@ -46,11 +54,12 @@ function assertSupportedTarget(target) {
  */
 export function desktopTargetBuildPaths(target, environment = process.env) {
   assertSupportedTarget(target)
-  const cacheRoot = environment.DSH_DESKTOP_PACKAGE_CACHE_DIR ?? BUILD_ROOT
+  const buildRoot = resolveBuildRoot(environment)
+  const cacheRoot = environment.DSH_DESKTOP_PACKAGE_CACHE_DIR ?? buildRoot
   if (!cacheRoot.trim() || !isAbsolute(cacheRoot) || cacheRoot.includes('\0')) {
     throw new Error('desktop package: DSH_DESKTOP_PACKAGE_CACHE_DIR must be a nonempty absolute directory')
   }
-  const root = join(BUILD_ROOT, 'targets', target)
+  const root = join(buildRoot, 'targets', target)
   const packed = join(root, 'packed')
   return {
     root,

@@ -1,151 +1,38 @@
 /** Viewport bounds clamping and sidebar/composer avoidance tracking for the Web pet carrier. */
 import type { PetDesktopBounds, PetDesktopHome } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import {
+  clampBottomOffset,
+  clampDraggedBounds,
+  clampHorizontalOffset,
+  clampTopOffset,
+  clampWebSize,
+  COMPOSER_AVOID_MARGIN,
+  computeAnchorBounds,
+  DOCK_FOOTPRINT_WIDTH,
+  getComposerAvoidanceRect,
+  getHeroHeadlineRect,
+  isCompactMobileViewport,
+  isNarrowViewport,
+  rectsOverlapWithMargin,
+  resolveLeftEdgeOffset,
+  resolveRightEdgeOffset,
+} from './web-pet-carrier-geometry.ts'
 
-/** Default anchor corner and margins when the host omits `home`. */
-export const DEFAULT_HOME: PetDesktopHome = { anchor: 'bottom-right', offsetX: 24, offsetY: 44 }
-
-/** Horizontal footprint width reserved for the hover dock. */
-export const DOCK_FOOTPRINT_WIDTH = 260
-
-const RIGHTBAR_AVOID_GAP = 12
-const LEFTBAR_AVOID_GAP = 16
-const COMPOSER_AVOID_MARGIN = 16
-const SIDE_BUBBLE_GAP = 14
-
-/** Resolved bubble placement relative to the pet wrapper and visible sprite bounds. */
-export interface BubblePlacementResult {
-  readonly placement: 'below' | 'side-left' | 'side-right' | undefined
-  readonly align: 'left' | 'right' | undefined
-  readonly sideRightPx: number | undefined
-  readonly sideLeftPx: number | undefined
-}
-
-/**
- * Compute bubble placement (`above` default, `below` near top edge, or `side-left`/`side-right`
- * anchored tightly to the visible pet sprite edge) while keeping a 16px buffer from the composer.
- * @param params Measured wrapper, visible sprite, optional composer, bubble, and viewport bounds.
- * @returns Placement, horizontal alignment, and sprite-anchored side offsets in CSS pixels.
- */
-export function resolveBubblePlacement(params: {
-  readonly rootRect: DOMRect
-  readonly spriteRect: DOMRect | undefined
-  readonly composerRect: DOMRect | undefined
-  readonly bubbleWidth: number
-  readonly bubbleHeight: number
-  readonly viewportWidth: number
-}): BubblePlacementResult {
-  const { rootRect, spriteRect, composerRect, bubbleWidth, bubbleHeight, viewportWidth } = params
-  if (rootRect.height <= 0 || rootRect.width <= 0) {
-    return { placement: undefined, align: undefined, sideRightPx: undefined, sideLeftPx: undefined }
-  }
-  const anchorRect = spriteRect !== undefined && spriteRect.width > 0 && spriteRect.height > 0
-    ? spriteRect
-    : rootRect
-  const centerX = rootRect.left + rootRect.width / 2
-  let align: 'left' | 'right' | undefined
-  if (centerX + bubbleWidth / 2 > viewportWidth - 12) {
-    align = 'right'
-  } else if (centerX - bubbleWidth / 2 < 12) {
-    align = 'left'
-  }
-  if (rootRect.top < 120) {
-    return { placement: 'below', align, sideRightPx: undefined, sideLeftPx: undefined }
-  }
-  if (viewportWidth > 640 && composerRect !== undefined && composerRect.width > 0 && composerRect.height > 0) {
-    const aboveLeft = align === 'right'
-      ? rootRect.right - bubbleWidth
-      : align === 'left'
-        ? rootRect.left
-        : centerX - bubbleWidth / 2
-    const aboveRight = aboveLeft + bubbleWidth
-    const aboveBottom = rootRect.top - 10
-    const aboveTop = aboveBottom - bubbleHeight
-    const hitsComposerAbove = aboveLeft < composerRect.right + COMPOSER_AVOID_MARGIN
-      && aboveRight > composerRect.left - COMPOSER_AVOID_MARGIN
-      && aboveTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
-      && aboveBottom > composerRect.top - COMPOSER_AVOID_MARGIN
-    if (hitsComposerAbove) {
-      const sideTop = rootRect.top + 12
-      const sideBottom = sideTop + bubbleHeight
-      const sideLeftRightEdge = anchorRect.left - SIDE_BUBBLE_GAP
-      const sideLeftLeftEdge = sideLeftRightEdge - bubbleWidth
-      const sideRightLeftEdge = anchorRect.right + SIDE_BUBBLE_GAP
-      const sideRightRightEdge = sideRightLeftEdge + bubbleWidth
-      const roomLeft = sideLeftLeftEdge >= 12
-      const roomRight = sideRightRightEdge <= viewportWidth - 12
-      const leftHitsComposer = sideLeftRightEdge > composerRect.left - COMPOSER_AVOID_MARGIN
-        && sideLeftLeftEdge < composerRect.right + COMPOSER_AVOID_MARGIN
-        && sideTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
-        && sideBottom > composerRect.top - COMPOSER_AVOID_MARGIN
-      const rightHitsComposer = sideRightRightEdge > composerRect.left - COMPOSER_AVOID_MARGIN
-        && sideRightLeftEdge < composerRect.right + COMPOSER_AVOID_MARGIN
-        && sideTop < composerRect.bottom + COMPOSER_AVOID_MARGIN
-        && sideBottom > composerRect.top - COMPOSER_AVOID_MARGIN
-      const preferLeft = centerX >= viewportWidth / 2
-      let sidePlacement: 'side-left' | 'side-right' | undefined
-      if (preferLeft && roomLeft && !leftHitsComposer) {
-        sidePlacement = 'side-left'
-      } else if (!preferLeft && roomRight && !rightHitsComposer) {
-        sidePlacement = 'side-right'
-      } else if (roomLeft && !leftHitsComposer) {
-        sidePlacement = 'side-left'
-      } else if (roomRight && !rightHitsComposer) {
-        sidePlacement = 'side-right'
-      }
-      if (sidePlacement === 'side-left') {
-        return {
-          placement: 'side-left',
-          align: undefined,
-          sideRightPx: Math.max(0, Math.round(rootRect.right - anchorRect.left + SIDE_BUBBLE_GAP)),
-          sideLeftPx: undefined,
-        }
-      }
-      if (sidePlacement === 'side-right') {
-        return {
-          placement: 'side-right',
-          align: undefined,
-          sideRightPx: undefined,
-          sideLeftPx: Math.max(0, Math.round(anchorRect.right - rootRect.left + SIDE_BUBBLE_GAP)),
-        }
-      }
-    }
-  }
-  return { placement: undefined, align, sideRightPx: undefined, sideLeftPx: undefined }
-}
-
-/**
- * Whether the current window viewport matches compact mobile layout rules.
- * @returns True on narrow viewports (`<= 640px`).
- */
-export function isCompactMobileViewport(): boolean {
-  return typeof window !== 'undefined' && window.innerWidth <= 640
-}
-
-/**
- * Clamp requested stage width to the Web carrier's desktop or mobile visual envelope.
- * @param requestedWidth Desired width from profile/open request, or `undefined` for default.
- * @returns Clamped stage width in CSS pixels.
- */
-export function clampWebSize(requestedWidth: number | undefined): number {
-  const raw = requestedWidth ?? 220
-  if (isCompactMobileViewport()) {
-    return Math.max(76, Math.min(128, Math.round(raw * 0.3)))
-  }
-  const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
-    ? window.innerWidth
-    : 1280
-  const maxDesktop = Math.max(220, Math.min(320, Math.floor(vw * 0.34)))
-  return Math.max(108, Math.min(maxDesktop, Math.round(raw * 0.46)))
-}
-
-/**
- * Serialize a `PetDesktopHome` config to detect actual anchor/offset changes.
- * @param home Anchor placement settings.
- * @returns Stable comparison key.
- */
-export function serializeHome(home: PetDesktopHome): string {
-  return `${home.anchor}:${String(home.offsetX)}:${String(home.offsetY)}`
-}
+export {
+  clampDraggedBounds,
+  clampWebSize,
+  computeAnchorBounds,
+  DEFAULT_HOME,
+  DOCK_FOOTPRINT_WIDTH,
+  getComposerAvoidanceRect,
+  getHeroHeadlineRect,
+  isCompactMobileViewport,
+  isNarrowViewport,
+  NARROW_COLLAPSE_BREAKPOINT,
+  resolveBubblePlacement,
+  serializeHome,
+  type BubblePlacementResult,
+} from './web-pet-carrier-geometry.ts'
 
 function isTruthyAttr(element: Element | null, name: string): boolean {
   if (element === null) return false
@@ -159,113 +46,6 @@ function parsePx(raw: string): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
 }
 
-function clampHorizontalOffset(offsetX: number | undefined): number {
-  if (isCompactMobileViewport()) {
-    return Math.max(12, Math.min(16, Math.round(offsetX ?? 16)))
-  }
-  return Math.max(16, Math.min(160, Math.round(offsetX ?? DEFAULT_HOME.offsetX)))
-}
-
-function clampBottomOffset(offsetY: number | undefined): number {
-  if (isCompactMobileViewport()) {
-    return Math.max(76, Math.min(84, Math.round(offsetY ?? 76)))
-  }
-  return Math.max(44, Math.min(48, Math.round(offsetY ?? DEFAULT_HOME.offsetY)))
-}
-
-function clampTopOffset(offsetY: number | undefined): number {
-  return Math.max(16, Math.min(96, Math.round(offsetY ?? DEFAULT_HOME.offsetY)))
-}
-
-function resolveLeftEdgeOffset(size: number, offsetX: number | undefined, leftSidebarWidth: number): number {
-  const baseLeft = clampHorizontalOffset(offsetX)
-  if (isCompactMobileViewport() || leftSidebarWidth <= 0) return baseLeft
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-  const footprintW = Math.max(size, DOCK_FOOTPRINT_WIDTH)
-  const minSafeLeft = Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP
-  const maxSafeLeft = Math.max(12, vw - footprintW - 12)
-  return Math.min(maxSafeLeft, Math.max(baseLeft, minSafeLeft))
-}
-
-function resolveRightEdgeOffset(
-  size: number,
-  offsetX: number | undefined,
-  rightbarWidth: number,
-  leftSidebarWidth = 0,
-): number {
-  const baseRight = clampHorizontalOffset(offsetX)
-  if (isCompactMobileViewport() || rightbarWidth <= 0) return baseRight
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-  const footprintW = Math.max(size, DOCK_FOOTPRINT_WIDTH)
-  const minSafeLeft = leftSidebarWidth > 0 ? Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP : 12
-  const maxSafeRight = Math.max(12, vw - footprintW - minSafeLeft)
-  const desired = baseRight + Math.round(rightbarWidth) + RIGHTBAR_AVOID_GAP
-  return Math.min(desired, maxSafeRight)
-}
-
-/**
- * Compute viewport-clamped anchor bounds for a pet stage.
- * @param size Stage size in CSS pixels.
- * @param home Anchor corner and offset preference.
- * @param rightbarWidth Current right sidebar width to dodge when anchored right.
- * @param leftSidebarWidth Current left sidebar/navigation width to stay clear of.
- * @returns Screen-relative `PetDesktopBounds`.
- */
-export function computeAnchorBounds(
-  size: number,
-  home: PetDesktopHome = DEFAULT_HOME,
-  rightbarWidth = 0,
-  leftSidebarWidth = 0,
-): PetDesktopBounds {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-  const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-  const footprintH = size + 44
-  const anchor = home.anchor
-  const isLeft = anchor === 'top-left' || anchor === 'bottom-left'
-  const ox = isLeft
-    ? resolveLeftEdgeOffset(size, home.offsetX, leftSidebarWidth)
-    : resolveRightEdgeOffset(size, home.offsetX, rightbarWidth, leftSidebarWidth)
-  const oy = anchor === 'top-left' || anchor === 'top-right'
-    ? clampTopOffset(home.offsetY)
-    : clampBottomOffset(home.offsetY)
-  const rawX = isLeft ? ox : vw - footprintW - ox
-  const rawY = anchor === 'top-left' || anchor === 'top-right' ? oy : vh - footprintH - oy
-  const minX = !isCompactMobileViewport() && leftSidebarWidth > 0
-    ? Math.min(Math.max(12, vw - footprintW - 12), Math.round(leftSidebarWidth) + LEFTBAR_AVOID_GAP)
-    : 12
-  const maxX = Math.max(minX, vw - footprintW - 12)
-  const maxY = Math.max(12, vh - footprintH - 12)
-  return {
-    x: Math.max(minX, Math.min(maxX, rawX)),
-    y: Math.max(12, Math.min(maxY, rawY)),
-    width: size,
-    height: size,
-  }
-}
-
-/**
- * Clamp user-dragged pixel coordinates within the safe viewport region.
- * @param size Stage size in CSS pixels.
- * @param x Raw dragged left coordinate.
- * @param y Raw dragged top coordinate.
- * @returns Clamped bounds within the viewport.
- */
-export function clampDraggedBounds(size: number, x: number, y: number): PetDesktopBounds {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-  const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-  const bottomClearance = isCompactMobileViewport() ? 104 : 44
-  const maxX = Math.max(12, vw - footprintW - 12)
-  const maxY = Math.max(12, vh - size - bottomClearance)
-  return {
-    x: Math.max(12, Math.min(maxX, Math.round(x))),
-    y: Math.max(12, Math.min(maxY, Math.round(y))),
-    width: size,
-    height: size,
-  }
-}
-
 /** Slot surface fields manipulated by layout anchoring and drag positioning. */
 export interface WebPetLayoutTarget {
   root: HTMLDivElement
@@ -275,12 +55,21 @@ export interface WebPetLayoutTarget {
   userDragged: boolean
 }
 
+/** Live drag viewport bounds passed when settling a free pointer drag. */
+export interface WebPetDragBounds {
+  readonly minX: number
+  readonly maxX: number
+  readonly minY: number
+  readonly maxY: number
+}
+
 /** Rightbar/composer observer controller and slot layout applier. */
 export interface WebPetLayoutController {
   getLeftSidebarAvoidanceWidth(): number
   getRightbarAvoidanceWidth(): number
   applyAnchorPosition(slot: WebPetLayoutTarget, size?: number): void
   applyDraggedPosition(slot: WebPetLayoutTarget, x: number, y: number, size?: number): void
+  applySettledDragPosition(slot: WebPetLayoutTarget, x: number, y: number, liveBounds?: WebPetDragBounds, size?: number): void
   applyFreePosition(slot: WebPetLayoutTarget, x: number, y: number, size?: number): void
   syncSlotLayout(slot: WebPetLayoutTarget, size?: number): void
   syncRightbarObservers(): void
@@ -298,6 +87,7 @@ export function createWebPetLayoutController(
   onLayoutChange: () => void,
 ): WebPetLayoutController {
   const observedWidths = new WeakMap<Element, number>()
+  const preferredDraggedPos = new WeakMap<WebPetLayoutTarget, { x: number; y: number }>()
   const observedTargets = new Set<Element>()
   let rightbarResizeObserver: ResizeObserver | undefined
   let domMutationObserver: MutationObserver | undefined
@@ -410,31 +200,64 @@ export function createWebPetLayoutController(
     home: PetDesktopHome,
     isLeft: boolean,
     anchorXOffset: number,
+    collapsedBadge = false,
+    heroRect?: DOMRect,
+    heroSafe = false,
   ): number => {
     const baseBottom = clampBottomOffset(home.offsetY)
     if (typeof window === 'undefined') return baseBottom
-    const composer = document.querySelector<HTMLElement>('[data-composer-card]')
-    if (composer === null) return baseBottom
-    const rect = composer.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return baseBottom
+    const rect = getComposerAvoidanceRect()
     const vw = window.innerWidth
     const vh = window.innerHeight
-    const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-    const footprintH = size + 44
+    const compact = isCompactMobileViewport()
+    const narrow = isNarrowViewport()
+    const stageOnlyWidth = compact || heroSafe
+    const footprintW = stageOnlyWidth ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+    const footprintH = narrow && collapsedBadge ? 40 : (heroSafe ? size : size + 44)
     const petLeft = isLeft ? anchorXOffset : vw - anchorXOffset - footprintW
     const petRight = petLeft + footprintW
-    if (petRight <= rect.left - COMPOSER_AVOID_MARGIN || petLeft >= rect.right + COMPOSER_AVOID_MARGIN) return baseBottom
     const baseTop = vh - footprintH - baseBottom
     const baseBottomEdge = vh - baseBottom
-    if (baseBottomEdge <= rect.top - COMPOSER_AVOID_MARGIN || baseTop >= rect.bottom + COMPOSER_AVOID_MARGIN) return baseBottom
-    if (rect.bottom < vh - 120) {
-      const belowStageFit = Math.floor(vh - rect.bottom - size - 12)
-      if (belowStageFit >= 16) return Math.min(baseBottom, belowStageFit)
+    const overlapsComposer = rect !== undefined
+      && !(petRight <= rect.left - COMPOSER_AVOID_MARGIN || petLeft >= rect.right + COMPOSER_AVOID_MARGIN)
+      && !(baseBottomEdge <= rect.top - COMPOSER_AVOID_MARGIN || baseTop >= rect.bottom + COMPOSER_AVOID_MARGIN)
+    const overlapsHeroAtBase = heroRect !== undefined
+      && rectsOverlapWithMargin(petLeft, baseTop, petRight, baseBottomEdge, heroRect, COMPOSER_AVOID_MARGIN)
+    if (!overlapsComposer && !overlapsHeroAtBase) return baseBottom
+    const aboveGap = compact ? 12 : 52
+    const maxSafeBottom = Math.max(16, vh - footprintH - (compact ? 12 : 72))
+    if (rect !== undefined && overlapsComposer) {
+      if (rect.bottom < vh - 120 || heroRect !== undefined) {
+        const belowStageFit = Math.floor(vh - rect.bottom - footprintH - 12)
+        if (belowStageFit >= 16) return Math.min(baseBottom, belowStageFit)
+      }
+      const aboveBottom = Math.round(vh - rect.top + aboveGap)
+      const candidate = Math.max(baseBottom, Math.min(aboveBottom, maxSafeBottom))
+      if (heroRect === undefined) return candidate
+      const candidateTop = vh - footprintH - candidate
+      const candidateBottom = vh - candidate
+      if (!rectsOverlapWithMargin(petLeft, candidateTop, petRight, candidateBottom, heroRect, COMPOSER_AVOID_MARGIN)) {
+        return candidate
+      }
     }
-    const aboveGap = isCompactMobileViewport() ? 12 : 52
-    const aboveBottom = Math.round(vh - rect.top + aboveGap)
-    const maxSafeBottom = Math.max(16, vh - footprintH - 72)
-    if (aboveBottom <= maxSafeBottom) return Math.max(baseBottom, aboveBottom)
+    if (heroRect !== undefined) {
+      const aboveHeroBottom = Math.round(vh - heroRect.top + (compact ? 12 : 24))
+      const clampedAboveHero = Math.max(baseBottom, Math.min(aboveHeroBottom, maxSafeBottom))
+      const heroTop = vh - footprintH - clampedAboveHero
+      const heroBottom = vh - clampedAboveHero
+      const hitsHero = rectsOverlapWithMargin(petLeft, heroTop, petRight, heroBottom, heroRect, COMPOSER_AVOID_MARGIN)
+      const hitsComposer = rect !== undefined
+        && rectsOverlapWithMargin(petLeft, heroTop, petRight, heroBottom, rect, COMPOSER_AVOID_MARGIN)
+      if (!hitsHero && !hitsComposer) return clampedAboveHero
+      const safeTop = vh - footprintH - maxSafeBottom
+      const safeBottom = vh - maxSafeBottom
+      const safeHitsHero = rectsOverlapWithMargin(petLeft, safeTop, petRight, safeBottom, heroRect, COMPOSER_AVOID_MARGIN)
+      const safeHitsComposer = rect !== undefined
+        && rectsOverlapWithMargin(petLeft, safeTop, petRight, safeBottom, rect, COMPOSER_AVOID_MARGIN)
+      if (!safeHitsHero && !safeHitsComposer) {
+        return maxSafeBottom
+      }
+    }
     return baseBottom
   }
 
@@ -453,22 +276,18 @@ export function createWebPetLayoutController(
     const dodgeOffset = isLeft ? 0 : Math.max(0, effectiveRight - baseRight)
     let squeezedByRightbar = false
     let splitCompact = false
-    if (!isLeft && !isTop && rightbarWidth > 0 && typeof document !== 'undefined' && typeof window !== 'undefined') {
-      const composer = document.querySelector<HTMLElement>('[data-composer-card]')
-      if (composer !== null) {
-        const rect = composer.getBoundingClientRect()
-        if (rect.width > 0 && rect.height > 0) {
-          const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-          const petLeft = window.innerWidth - effectiveRight - footprintW
-          const petRight = petLeft + footprintW
-          const overlapsComposer = petLeft < rect.right + COMPOSER_AVOID_MARGIN && petRight > rect.left - COMPOSER_AVOID_MARGIN
-          const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= rect.left - COMPOSER_AVOID_MARGIN
-          if (overlapsComposer && canRelocateLeftCleanly) {
-            squeezedByRightbar = true
-          } else if (overlapsComposer) {
-            splitCompact = true
-          }
-        }
+    const composerRect = getComposerAvoidanceRect()
+    const heroRect = !isTop && !isCompactMobileViewport() ? getHeroHeadlineRect() : undefined
+    if (!isLeft && !isTop && rightbarWidth > 0 && !isNarrowViewport() && typeof document !== 'undefined' && typeof window !== 'undefined' && composerRect !== undefined) {
+      const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+      const petLeft = window.innerWidth - effectiveRight - footprintW
+      const petRight = petLeft + footprintW
+      const overlapsComposer = petLeft < composerRect.right + COMPOSER_AVOID_MARGIN && petRight > composerRect.left - COMPOSER_AVOID_MARGIN
+      const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= composerRect.left - COMPOSER_AVOID_MARGIN
+      if (overlapsComposer && canRelocateLeftCleanly) {
+        squeezedByRightbar = true
+      } else if (overlapsComposer) {
+        splitCompact = true
       }
     }
     const effectiveIsLeft = isLeft || squeezedByRightbar
@@ -486,15 +305,32 @@ export function createWebPetLayoutController(
     const compactRight = splitCompact ? Math.min(effectiveRight, Math.round(rightbarWidth) + 16) : effectiveRight
     const effectiveHorizontal = effectiveIsLeft ? effectiveLeft : compactRight
     const effectiveHome = squeezedByRightbar ? { ...slot.home, anchor: 'bottom-left' as const } : slot.home
-    const effectiveBottom = isTop ? 0 : resolveBottomAvoidanceOffset(size, effectiveHome, effectiveIsLeft, effectiveHorizontal)
+    const heroSafe = heroRect !== undefined
+    if (heroSafe) {
+      slot.root.dataset.heroSafe = 'true'
+    } else {
+      delete slot.root.dataset.heroSafe
+    }
+    const effectiveBottom = isTop ? 0 : resolveBottomAvoidanceOffset(
+      size,
+      effectiveHome,
+      effectiveIsLeft,
+      effectiveHorizontal,
+      slot.root.dataset.narrowCollapsed === 'true',
+      heroRect,
+      heroSafe,
+    )
     if (!isTop) {
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
       const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-      const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+      const footprintW = isCompactMobileViewport() || heroSafe ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+      const footprintH = isNarrowViewport() && slot.root.dataset.narrowCollapsed === 'true'
+        ? 40
+        : (heroSafe ? size : size + 44)
       slot.bounds = {
         ...slot.bounds,
         x: effectiveIsLeft ? effectiveLeft : vw - footprintW - compactRight,
-        y: Math.max(12, vh - (size + 44) - effectiveBottom),
+        y: Math.max(12, vh - footprintH - effectiveBottom),
       }
     }
     slot.root.style.setProperty('--avenlo-pet-rightbar-offset', `${String(squeezedByRightbar ? 0 : dodgeOffset)}px`)
@@ -506,19 +342,15 @@ export function createWebPetLayoutController(
     slot.root.style.bottom = isTop ? 'auto' : `${String(effectiveBottom)}px`
   }
 
-  const applyDraggedPosition = (
-    slot: WebPetLayoutTarget,
-    x: number,
-    y: number,
-    size: number = slot.bounds.width,
-  ): void => {
-    const clamped = clampDraggedBounds(size, x, y)
+  const commitDraggedBounds = (slot: WebPetLayoutTarget, clamped: PetDesktopBounds): void => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
     slot.bounds = clamped
     slot.root.dataset.anchorX = clamped.x + clamped.width / 2 < vw / 2 ? 'left' : 'right'
     delete slot.root.dataset.anchorY
     delete slot.root.dataset.rightbarSqueezed
     delete slot.root.dataset.rightbarRelocated
+    delete slot.root.dataset.splitCompact
+    delete slot.root.dataset.heroSafe
     slot.root.style.setProperty('--avenlo-pet-size', `${String(clamped.width)}px`)
     slot.root.style.setProperty('--avenlo-pet-rightbar-offset', '0px')
     slot.root.style.left = `${String(clamped.x)}px`
@@ -527,31 +359,161 @@ export function createWebPetLayoutController(
     slot.root.style.bottom = 'auto'
   }
 
+  const resolveDraggedBounds = (
+    slot: WebPetLayoutTarget,
+    x: number,
+    y: number,
+    size: number,
+    liveBounds?: WebPetDragBounds,
+  ): PetDesktopBounds => {
+    const composerRect = getComposerAvoidanceRect()
+    const heroRect = getHeroHeadlineRect()
+    const compact = isCompactMobileViewport()
+    const badgeH = isNarrowViewport() && slot.root.dataset.narrowCollapsed === 'true' ? 40 : undefined
+    const leftSidebarWidth = getLeftSidebarAvoidanceWidth()
+    const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : 1280
+    const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : 800
+    const footprintW = compact ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+    const avoidH = badgeH ?? size
+    const minSidebarX = !compact && leftSidebarWidth > 0 ? Math.round(leftSidebarWidth) + 16 : 12
+    const minX = liveBounds !== undefined ? Math.max(liveBounds.minX, minSidebarX) : minSidebarX
+    const maxX = liveBounds !== undefined
+      ? Math.max(minX, Math.min(liveBounds.maxX, vw - size - 12))
+      : Math.max(minX, vw - footprintW - 12)
+    const safeMaxX = Math.max(minX, Math.min(maxX, vw - footprintW - 12))
+    const minY = liveBounds !== undefined ? liveBounds.minY : 12
+    const maxY = liveBounds !== undefined
+      ? Math.max(minY, liveBounds.maxY)
+      : Math.max(minY, vh - size - (compact ? 104 : 44))
+    const clampedX = Math.max(minX, Math.min(maxX, Math.round(Number.isFinite(x) ? x : minX)))
+    const clampedY = Math.max(minY, Math.min(maxY, Math.round(Number.isFinite(y) ? y : minY)))
+
+    const obstacles: DOMRect[] = []
+    if (composerRect !== undefined && composerRect.width > 0 && composerRect.height > 0) {
+      obstacles.push(composerRect)
+    }
+    if (heroRect !== undefined && heroRect.width > 0 && heroRect.height > 0) {
+      obstacles.push(heroRect)
+    }
+    if (obstacles.length === 0) {
+      if (liveBounds !== undefined) return { x: clampedX, y: clampedY, width: size, height: size }
+      const base = clampDraggedBounds(size, clampedX, clampedY, undefined, badgeH, undefined)
+      return { ...base, x: Math.max(minX, Math.min(safeMaxX, base.x)) }
+    }
+
+    const hitsAny = (cx: number, cy: number, margin: number): boolean =>
+      obstacles.some(rect => rectsOverlapWithMargin(cx, cy, cx + footprintW, cy + avoidH, rect, margin))
+
+    if (!hitsAny(clampedX, clampedY, COMPOSER_AVOID_MARGIN)) {
+      if (liveBounds !== undefined) return { x: clampedX, y: clampedY, width: size, height: size }
+      const base = clampDraggedBounds(size, clampedX, clampedY, composerRect, badgeH, heroRect)
+      if (base.x >= minX && base.x <= safeMaxX && base.y >= minY && base.y <= maxY) return base
+      return { x: Math.max(minX, Math.min(safeMaxX, clampedX)), y: clampedY, width: size, height: size }
+    }
+
+    const delegated = clampDraggedBounds(size, clampedX, clampedY, composerRect, badgeH, heroRect)
+    if (
+      delegated.x >= minX
+      && delegated.x <= safeMaxX
+      && delegated.y >= minY
+      && delegated.y <= maxY
+      && !hitsAny(delegated.x, delegated.y, 0)
+    ) {
+      return delegated
+    }
+
+    const clampedCandidateX = Math.max(minX, Math.min(safeMaxX, clampedX))
+    for (const margin of [COMPOSER_AVOID_MARGIN, 0]) {
+      const candidates: { readonly x: number; readonly y: number }[] = [
+        { x: minX, y: minY },
+        { x: safeMaxX, y: minY },
+        { x: minX, y: maxY },
+        { x: safeMaxX, y: maxY },
+      ]
+      for (const rect of obstacles) {
+        candidates.push(
+          { x: clampedCandidateX, y: Math.floor(rect.top - avoidH - margin) },
+          { x: clampedCandidateX, y: Math.ceil(rect.bottom + margin) },
+          { x: Math.floor(rect.left - footprintW - margin), y: clampedY },
+          { x: Math.ceil(rect.right + margin), y: clampedY },
+        )
+      }
+      let best: { readonly x: number; readonly y: number } | undefined
+      let bestDistSq = Number.POSITIVE_INFINITY
+      for (const candidate of candidates) {
+        if (candidate.x < minX || candidate.x > safeMaxX || candidate.y < minY || candidate.y > maxY) continue
+        if (hitsAny(candidate.x, candidate.y, margin)) continue
+        const dx = candidate.x - clampedX
+        const dy = candidate.y - clampedY
+        const distSq = dx * dx + dy * dy
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq
+          best = candidate
+        }
+      }
+      if (best !== undefined) {
+        return { x: best.x, y: best.y, width: size, height: size }
+      }
+    }
+
+    return { x: clampedCandidateX, y: clampedY, width: size, height: size }
+  }
+
+  const applyDraggedPosition = (
+    slot: WebPetLayoutTarget,
+    x: number,
+    y: number,
+    size: number = slot.bounds.width,
+  ): void => {
+    preferredDraggedPos.set(slot, { x, y })
+    commitDraggedBounds(slot, resolveDraggedBounds(slot, x, y, size))
+  }
+
+  const applySettledDragPosition = (
+    slot: WebPetLayoutTarget,
+    x: number,
+    y: number,
+    liveBounds?: WebPetDragBounds,
+    size: number = slot.bounds.width,
+  ): void => {
+    const resolved = resolveDraggedBounds(slot, x, y, size, liveBounds)
+    preferredDraggedPos.set(slot, { x: resolved.x, y: resolved.y })
+    commitDraggedBounds(slot, resolved)
+  }
+
   const applyFreePosition = (
     slot: WebPetLayoutTarget,
     x: number,
     y: number,
     size: number = slot.bounds.width,
   ): void => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
     const rx = Math.round(x)
     const ry = Math.round(y)
-    slot.bounds = { x: rx, y: ry, width: size, height: size }
-    slot.root.dataset.anchorX = rx + size / 2 < vw / 2 ? 'left' : 'right'
-    delete slot.root.dataset.anchorY
-    delete slot.root.dataset.rightbarSqueezed
-    delete slot.root.dataset.rightbarRelocated
-    slot.root.style.setProperty('--avenlo-pet-size', `${String(size)}px`)
-    slot.root.style.setProperty('--avenlo-pet-rightbar-offset', '0px')
-    slot.root.style.left = `${String(rx)}px`
-    slot.root.style.top = `${String(ry)}px`
-    slot.root.style.right = 'auto'
-    slot.root.style.bottom = 'auto'
+    if (slot.userDragged) {
+      preferredDraggedPos.set(slot, { x: rx, y: ry })
+    }
+    commitDraggedBounds(slot, { x: rx, y: ry, width: size, height: size })
   }
 
   const syncSlotLayout = (slot: WebPetLayoutTarget, size: number = clampWebSize(slot.requestedWidth)): void => {
-    if (slot.userDragged) applyDraggedPosition(slot, slot.bounds.x, slot.bounds.y, size)
-    else applyAnchorPosition(slot, size)
+    const widePanelActive = typeof document !== 'undefined'
+      && document.querySelector('[data-avenlo-token-usage-page], [data-global-panel]') !== null
+    if (widePanelActive) {
+      slot.root.dataset.widePanelCollapsed = 'true'
+    } else {
+      delete slot.root.dataset.widePanelCollapsed
+    }
+    if (slot.userDragged) {
+      const target = preferredDraggedPos.get(slot) ?? { x: slot.bounds.x, y: slot.bounds.y }
+      commitDraggedBounds(slot, resolveDraggedBounds(slot, target.x, target.y, size))
+    } else {
+      preferredDraggedPos.delete(slot)
+      applyAnchorPosition(slot, size)
+    }
   }
 
   const syncRightbarObservers = (): void => {
@@ -670,6 +632,7 @@ export function createWebPetLayoutController(
     getRightbarAvoidanceWidth,
     applyAnchorPosition,
     applyDraggedPosition,
+    applySettledDragPosition,
     applyFreePosition,
     syncSlotLayout,
     syncRightbarObservers,

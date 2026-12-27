@@ -134,6 +134,42 @@ describe('SystemPrompt', () => {
     }
   })
 
+  it('drops disposed registered context providers on refreshContext while retaining waterfall-only contexts', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(SystemPrompt)
+      const disposeOptional = ctx.systemPrompt.context({ name: 'ephemeral-optional', order: 0, text: 'stale-optional' })
+      const disposeRequired = ctx.systemPrompt.context({ name: 'ephemeral-required', order: 5, text: 'stale-required', required: true })
+      const disposeLive = ctx.systemPrompt.context({ name: 'still-live', order: 10, text: 'live-v1' })
+      ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+        const accepted = await next()
+        return { ...accepted, contexts: [...accepted.contexts, { name: 'waterfall-only', text: 'kept' }] }
+      })
+
+      const accepted = await ctx.systemPrompt.assemble()
+      expect(accepted.contexts.map(entry => entry.name)).toEqual([
+        'ephemeral-optional', 'ephemeral-required', 'still-live', 'waterfall-only',
+      ])
+
+      disposeOptional()
+      disposeRequired()
+      const refreshedOnce = ctx.systemPrompt.refreshContext(accepted)
+      expect(refreshedOnce.contexts).toEqual([
+        { name: 'still-live', text: 'live-v1' },
+        { name: 'waterfall-only', text: 'kept' },
+      ])
+
+      // Chained refreshContext also drops providers disposed after the first refresh.
+      disposeLive()
+      const refreshedTwice = ctx.systemPrompt.refreshContext(refreshedOnce)
+      expect(refreshedTwice.contexts).toEqual([{ name: 'waterfall-only', text: 'kept' }])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('preserves literal context in both the joined snapshot and attributed sections', async () => {
     const ctx = new Context()
     try {

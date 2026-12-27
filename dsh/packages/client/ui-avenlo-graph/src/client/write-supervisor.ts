@@ -41,7 +41,9 @@ export function superviseGraphWrites(
         if (event?.openInCanvas === false) return
         if (!watches.has(id) || mounted.getSnapshot() !== id) return
         try { reveal() }
-        catch { ctx.logger.warn('图已更新，右侧图页签暂不可打开') }
+        catch (error: unknown) {
+          ctx.logger.warn('图已更新，右侧图页签暂不可打开: %s', error instanceof Error ? error.message : String(error))
+        }
       })
       watches.set(id, { store, release, running: row.running })
     }

@@ -72,18 +72,7 @@ export function GrowthEvolutionHubBar({
   const previewLimit = compact ? MAX_PREVIEW_COMPACT : MAX_PREVIEW_PAGE
   const previewItems = realGrowth.slice(0, previewLimit)
   const hiddenCount = Math.max(0, realGrowth.length - previewItems.length)
-
-  const statusKind: 'active' | 'paused' | 'disabled' = !persona.growthEnabled
-    ? 'disabled'
-    : autoState.enabled
-      ? 'active'
-      : 'paused'
-
-  const autoStatusLine = !persona.growthEnabled
-    ? t('growthHubDisabledBadge')
-    : autoState.enabled
-      ? t('growthHubAutoStatusOn', { every: autoState.everyTurns, turns: autoState.turnsSince })
-      : t('growthHubAutoStatusOff', { every: autoState.everyTurns, turns: autoState.turnsSince })
+  const hasSoftMeta = !persona.growthEnabled || lastRunAt !== null || autoState.lastSummary !== undefined || status !== null
 
   const handleEvolveGlobal = useCallback((): void => {
     if (onEvolveGlobal === undefined || evolving || !ready || !persona.growthEnabled) return
@@ -123,9 +112,11 @@ export function GrowthEvolutionHubBar({
         <div className={evo.hubTitleGroup}>
           <div className={evo.hubTitleRow}>
             <h3 className={evo.hubTitle}>{t('growthHubTitle')}</h3>
-            <span className={evo.hubCount}>
-              {t('growthHubCountStat', { count: realGrowth.length })}
-            </span>
+            {realGrowth.length > 0 && (
+              <span className={evo.hubCount}>
+                {t('growthHubCountStat', { count: realGrowth.length })}
+              </span>
+            )}
           </div>
           <p className={evo.hubSubtitle}>{t('growthHubSubtitle')}</p>
         </div>
@@ -153,23 +144,24 @@ export function GrowthEvolutionHubBar({
         </div>
       </div>
 
-      <div className={evo.hubTelemetryStrip}>
-        <div className={evo.hubTelemetryRow}>
-          <span className={evo.statusReadout} data-state={statusKind}>
-            <span>{autoStatusLine}</span>
-          </span>
-          <span className={evo.lastRunMeta}>
-            {lastRunAt !== null ? t('growthHubLastRun', { at: lastRunAt }) : t('growthHubLastRunNever')}
-          </span>
+      {hasSoftMeta && (
+        <div className={evo.hubTelemetryStrip}>
+          {(!persona.growthEnabled || lastRunAt !== null) && (
+            <div className={evo.hubTelemetryRow}>
+              {!persona.growthEnabled && (
+                <span className={evo.statusReadout} data-state="disabled">{t('growthHubDisabledBadge')}</span>
+              )}
+              {lastRunAt !== null && (
+                <span className={evo.lastRunMeta}>{t('growthHubLastRun', { at: lastRunAt })}</span>
+              )}
+            </div>
+          )}
+          {autoState.lastSummary !== undefined && (
+            <p className={evo.lastSummaryLine}>{autoState.lastSummary}</p>
+          )}
+          {status !== null && <GrowthEvolutionOutcomeLine status={status} t={t} />}
         </div>
-        {persona.growthEnabled && autoState.enabled && (
-          <progress className={evo.turnProgress} value={autoState.turnsSince} max={autoState.everyTurns} aria-label={autoStatusLine} />
-        )}
-        {autoState.lastSummary !== undefined && (
-          <p className={evo.lastSummaryLine}>{autoState.lastSummary}</p>
-        )}
-        {status !== null && <GrowthEvolutionOutcomeLine status={status} t={t} />}
-      </div>
+      )}
 
       <div className={evo.hubPreviewBlock}>
         <h4 className={evo.hubPreviewHeading}>{t('growthHubPreviewHeading')}</h4>
@@ -236,12 +228,14 @@ export interface MemoryEvolutionsTabPanelProps {
   readonly sessionId?: SessionId | undefined
   readonly onEvolved: () => void
   readonly onManageGrowth?: (() => void) | undefined
-  readonly toolbar?: React.ReactNode
+  readonly filterMeta?: React.ReactNode
+  readonly maintenanceTools?: React.ReactNode
+  readonly maintenanceOpen?: boolean | undefined
 }
 
 /**
- * Combined `History & Evolution -> Evolution` tabpanel clearly separating the top Persona Growth
- * Evolution hub from the lower Memory Maintenance Log (`MemoryEvolutionCard`).
+ * Combined `History & Evolution -> Evolution` tabpanel keeping Persona Growth Evolution front and center,
+ * showing the memory maintenance log only when entries exist (or filtered), and tucking raw maintenance tools into a collapsed disclosure.
  */
 export function MemoryEvolutionsTabPanel({
   panelId,
@@ -265,9 +259,12 @@ export function MemoryEvolutionsTabPanel({
   sessionId,
   onEvolved,
   onManageGrowth,
-  toolbar,
+  filterMeta,
+  maintenanceTools,
+  maintenanceOpen = false,
 }: MemoryEvolutionsTabPanelProps): React.JSX.Element {
   const onEvolveGlobal = resolveGlobalGrowthEvolve(companionActions, sessionId)
+  const showLogSection = persona === undefined || evolutions.length > 0 || evolutionTotal > 0 || historyFiltered
   return (
     <div
       role="tabpanel"
@@ -286,40 +283,52 @@ export function MemoryEvolutionsTabPanel({
           {...(onManageGrowth === undefined ? {} : { onManageGrowth })}
         />
       )}
-      {toolbar}
-      <section
-        className={`${css.memorySection} ${page ? css.sheetSection : ''}`}
-        aria-label={t('growthHubLogDividerHeading')}
-      >
-        <div className={evo.logHeader}>
-          <div className={evo.hubTitleRow}>
-            <h3 className={evo.hubTitle}>{t('growthHubLogDividerHeading')}</h3>
-            <span className={evo.hubCount}>{evolutionTotal}</span>
+      {filterMeta}
+      {showLogSection && (
+        <section
+          className={`${css.memorySection} ${page ? css.sheetSection : ''}`}
+          aria-label={t('growthHubLogDividerHeading')}
+        >
+          <div className={evo.logHeader}>
+            <div className={evo.hubTitleRow}>
+              <h3 className={evo.hubTitle}>{t('growthHubLogDividerHeading')}</h3>
+              {evolutionTotal > 0 && <span className={evo.hubCount}>{evolutionTotal}</span>}
+            </div>
+            <p className={evo.hubSubtitle}>{t('growthHubLogDividerHint')}</p>
           </div>
-          <p className={evo.hubSubtitle}>{t('growthHubLogDividerHint')}</p>
-        </div>
-        {evolutions.length === 0 ? (
-          historyFiltered
-            ? <FilteredEmpty t={t} onClear={onClearFilters} />
-            : <small className={management.emptyHint}>{t('evolutionsEmpty')}</small>
-        ) : (
-          <ul className={`${css.list} ${management.timeline}`}>
-            {evolutions.map(entry => (
-              <MemoryEvolutionCard
-                key={entry.id}
-                entry={entry}
-                recordById={evolutionRecordById}
-                t={t}
-                ready={ready}
-                confirmContextKey={confirmContextKey}
-                onUndo={onUndo}
-                {...(onRollbackCausalClosure === undefined ? {} : { onRollbackCausalClosure })}
-              />
-            ))}
-          </ul>
-        )}
-        <Pagination label={t('evolutions')} page={evolutionPage} pages={evolutionPages} onPage={onEvolutionPage} t={t} />
-      </section>
+          {evolutions.length === 0 ? (
+            historyFiltered
+              ? <FilteredEmpty t={t} onClear={onClearFilters} />
+              : <small className={management.emptyHint}>{t('evolutionsEmpty')}</small>
+          ) : (
+            <ul className={`${css.list} ${management.timeline}`}>
+              {evolutions.map(entry => (
+                <MemoryEvolutionCard
+                  key={entry.id}
+                  entry={entry}
+                  recordById={evolutionRecordById}
+                  t={t}
+                  ready={ready}
+                  confirmContextKey={confirmContextKey}
+                  onUndo={onUndo}
+                  {...(onRollbackCausalClosure === undefined ? {} : { onRollbackCausalClosure })}
+                />
+              ))}
+            </ul>
+          )}
+          <Pagination label={t('evolutions')} page={evolutionPage} pages={evolutionPages} onPage={onEvolutionPage} t={t} />
+        </section>
+      )}
+      {maintenanceTools !== undefined && maintenanceTools !== null && (
+        <details
+          className={evo.maintenanceFold}
+          open={maintenanceOpen || undefined}
+          data-avenlo-evolution-maintenance=""
+        >
+          <summary className={evo.maintenanceSummary}>{t('growthHubMaintenanceSummary')}</summary>
+          <div className={evo.maintenanceBody}>{maintenanceTools}</div>
+        </details>
+      )}
     </div>
   )
 }

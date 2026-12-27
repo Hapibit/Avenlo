@@ -1,15 +1,22 @@
 /**
  * KV-Cache-safe main-session adaptive reasoning-effort routing (`@deepseek-ai/dsh-avenlo-companion/adaptive-routing`).
  *
- * Wraps outside `installModelSelection` via `ctx.on('agent/request', ..., { prepend: true, global: true })`
+ * Attaches single-step `PreStepEffortDecision.ephemeralEffort` overrides via
+ * `ctx.on('agent/pre-step', ..., { prepend: true, global: true })` (zero dependency on deprecated `agent/request`)
  * so intra-model `reasoningEffort` scales bidirectionally per step without cross-model KV-cache breaks,
- * without header poisoning across turns/resumes, and without overriding explicit user `model/selection` locks.
+ * without header poisoning across turns/resumes, without overriding explicit user `model/selection` locks,
+ * and while preserving voice/inner ephemeral effort priority.
  *
  * @module @deepseek-ai/dsh-avenlo-companion/adaptive-routing
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentRequestConfig } from '@deepseek-ai/dsh-agent'
+import type {
+  Agent,
+  PreStepDecision,
+  PreStepEffortDecision,
+  SourcedModelSelection,
+} from '@deepseek-ai/dsh-agent'
 import {
   LlmError,
   ReasoningEffortId,
@@ -155,6 +162,24 @@ function extractWritePath(toolName: string, rawArgs: string): string | undefined
   }
 }
 
+function readEffortSource(selection: unknown): string | undefined {
+  if (!isRecord(selection)) return undefined
+  const raw = selection['effortSource']
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+function isExplicitEffortSource(source: string | undefined): boolean {
+  return source === 'user' || source === 'explicit'
+}
+
+function isNonExplicitEffortSource(source: string | undefined): boolean {
+  return source === 'default' || source === 'auto'
+}
+
+function hasPreStepEphemeralEffort(decision: PreStepDecision): boolean {
+  return 'ephemeralEffort' in decision && decision.ephemeralEffort !== undefined
+}
+
 function parseModelSelectionEvent(event: SessionEvent): {
   readonly route: RouteKey
   readonly reasoningEffort: string | null
@@ -168,11 +193,11 @@ function parseModelSelectionEvent(event: SessionEvent): {
   if (typeof provider !== 'string' || typeof model !== 'string') return undefined
   const effort = payload['reasoningEffort']
   const effortStr = typeof effort === 'string' && effort.length > 0 ? effort : null
-  const isDefaultEffort = payload['effortSource'] === 'default'
+  const isNonExplicitEffort = isNonExplicitEffortSource(readEffortSource(payload))
   return {
     route: { provider, model },
-    reasoningEffort: isDefaultEffort ? null : effortStr,
-    defaultEffort: isDefaultEffort ? effortStr : null,
+    reasoningEffort: isNonExplicitEffort ? null : effortStr,
+    defaultEffort: isNonExplicitEffort ? effortStr : null,
   }
 }
 
@@ -437,6 +462,50 @@ function sameRoute(left: RouteKey | null | undefined, right: RouteKey): boolean 
   return left !== null && left !== undefined && left.provider === right.provider && left.model === right.model
 }
 
+function hasExplicitEffortLock(
+  ctx: Context,
+  agent: Agent,
+  selection: Readonly<SourcedModelSelection>,
+  activeRoute: RouteKey,
+  projected: AdaptiveRoutingProjectionState,
+  runtime: SessionRuntimeState,
+): boolean {
+  const selectionSource = readEffortSource(selection)
+  if (selection.reasoningEffort !== undefined && isExplicitEffortSource(selectionSource)) {
+    return true
+  }
+  const msSnapshot = readModelSelectionProjection(ctx, agent.session)
+  const pending = msSnapshot?.pending
+  if (pending != null && pending.provider === activeRoute.provider && pending.model === activeRoute.model) {
+    if (pending.reasoningEffort === undefined) return false
+    if (isExplicitEffortSource(pending.effortSource)) return true
+    if (isNonExplicitEffortSource(pending.effortSource)) return false
+    return projected.explicitUserEffort !== null
+      || !sameRoute(projected.route, activeRoute)
+      || pending.reasoningEffort !== projected.lastDefaultEffort
+  }
+  if (isNonExplicitEffortSource(selectionSource)) return false
+  const lastUsed = msSnapshot?.lastUsed
+  if (
+    pending == null
+    && selection.reasoningEffort !== undefined
+    && lastUsed != null
+    && lastUsed.provider === activeRoute.provider
+    && lastUsed.model === activeRoute.model
+    && lastUsed.reasoningEffort !== undefined
+  ) {
+    if (isExplicitEffortSource(lastUsed.effortSource)) return true
+    if (isNonExplicitEffortSource(lastUsed.effortSource)) return false
+  }
+  if (projected.explicitUserEffort !== null && sameRoute(projected.explicitRoute, activeRoute)) {
+    return true
+  }
+  return runtime.lastRoutedEffort !== undefined
+    && selection.reasoningEffort !== undefined
+    && selection.reasoningEffort !== runtime.lastRoutedEffort
+    && (!runtime.baselineCaptured || selection.reasoningEffort !== runtime.baselineEffort)
+}
+
 /**
  * Install KV-cache-safe bidirectional adaptive reasoning-effort routing on `ctx`.
  *
@@ -489,14 +558,15 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     const cacheKey = `${provider}\0${model}`
     let pending = modelInfoCache.get(cacheKey)
     if (pending === undefined) {
-      pending = ctx.llm.resolveModelInfo(provider, model).catch((error: unknown) => {
-        modelInfoCache.delete(cacheKey)
+      const created = ctx.llm.resolveModelInfo(provider, model).catch((error: unknown) => {
+        if (modelInfoCache.get(cacheKey) === created) modelInfoCache.delete(cacheKey)
         if (error instanceof LlmError && (error.code === 'NO_ADAPTER' || error.code === 'UNKNOWN_MODEL')) {
           return undefined
         }
         throw error
       })
-      modelInfoCache.set(cacheKey, pending)
+      pending = created
+      modelInfoCache.set(cacheKey, created)
     }
     const resolved = await pending
     signal.throwIfAborted()
@@ -527,9 +597,11 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     }
   }, { global: true })
 
-  ctx.on('agent/pre-step', async ({ agent, messages, turn, step }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step, signal, modelSelection }, next): Promise<PreStepDecision> => {
     const decision = await next()
+    signal.throwIfAborted()
     if (!config.enabled || decision.kind !== 'enter' || !isEligibleAgent(agent)) return decision
+
     const userMessages = decision.messages.filter(message => message.source.kind === 'user')
     if (userMessages.length > 0) {
       const combined = userMessages.map(extractTextFromUserMessage).filter(text => text.trim().length > 0).join('\n').trim()
@@ -543,38 +615,16 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
         runtime.pendingUserText = { turn, text: combined, isUser: false }
       }
     }
-    return decision
-  }, { prepend: true, global: true })
 
-  ctx.on('session/event', (session: Session, event: SessionEvent) => {
-    if (event.type === 'turn/end') {
-      const runtime = sessions.get(session.id)
-      if (runtime?.pendingUserText?.turn === event.data.turn) runtime.pendingUserText = undefined
-    }
-    const eventType: string = event.type
-    const existing = sessions.get(session.id)
-    const runtime = existing ?? createInitialRuntimeState()
-    applyFallbackLifecycleFlags(runtime, event)
-    if (!hasLiveProjection) {
-      runtime.fallbackProjection = applyProjectionEvent(runtime.fallbackProjection, event)
-    }
-    if (existing !== undefined || !hasLiveProjection
-      || eventType === 'plan/mode' || eventType === 'command/run'
-      || eventType === 'goal/change' || eventType === 'agent-preset/selected') {
-      lruSet(sessions, session.id, runtime, MAX_TRACKED_SESSIONS)
-    }
-  }, { global: true })
+    // Preserve any inner pre-step ephemeralEffort override (e.g. active voice/Skydive low-latency downgrade).
+    if (hasPreStepEphemeralEffort(decision)) return decision
 
-  ctx.on('agent/request', async ({ agent, turn, step, signal }, next): Promise<AgentRequestConfig> => {
-    const baseConfig = await next()
-    signal.throwIfAborted()
-    if (!config.enabled || !isEligibleAgent(agent)) return baseConfig
-    if (!baseConfig.provider || !baseConfig.model) return baseConfig
-    // Skip non-turn / idle maintenance probe requests before turn 1 starts.
-    if (step < 0 || turn <= 0 || (step === 0 && agent.status === 'idle')) return baseConfig
+    const selection: Readonly<SourcedModelSelection> = modelSelection
+    if (!selection.provider || !selection.model) return decision
+    if (step <= 0 || turn <= 0) return decision
 
     const runtime = touchRuntimeState(agent.session.id)
-    const activeRoute: RouteKey = { provider: baseConfig.provider, model: baseConfig.model }
+    const activeRoute: RouteKey = { provider: selection.provider, model: selection.model }
     if (!sameRoute(runtime.route, activeRoute)) {
       runtime.route = activeRoute
       runtime.baselineCaptured = false
@@ -585,29 +635,13 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     const projected = (hasLiveProjection ? readAdaptiveProjection(ctx, agent.session) : undefined)
       ?? runtime.fallbackProjection
 
-    if (config.preserveExplicitEffort) {
-      const pending = readModelSelectionProjection(ctx, agent.session)?.pending
-      const pendingMatches = pending != null && pending.provider === baseConfig.provider
-        && pending.model === baseConfig.model && pending.reasoningEffort !== undefined
-      const isPendingExplicit = pendingMatches && pending.effortSource !== 'default' && (
-        pending.effortSource === 'explicit' || projected.explicitUserEffort !== null
-        || !sameRoute(projected.route, activeRoute) || pending.reasoningEffort !== projected.lastDefaultEffort
-      )
-      if (isPendingExplicit) return baseConfig
-      if (projected.explicitUserEffort !== null && sameRoute(projected.explicitRoute, activeRoute)) return baseConfig
-      if (
-        runtime.lastRoutedEffort !== undefined
-        && baseConfig.reasoningEffort !== undefined
-        && baseConfig.reasoningEffort !== runtime.lastRoutedEffort
-        && (!runtime.baselineCaptured || baseConfig.reasoningEffort !== runtime.baselineEffort)
-      ) {
-        return baseConfig
-      }
+    if (config.preserveExplicitEffort && hasExplicitEffortLock(ctx, agent, selection, activeRoute, projected, runtime)) {
+      return decision
     }
 
-    const modelInfo = await resolveCachedModelInfo(baseConfig.provider, baseConfig.model, signal)
+    const modelInfo = await resolveCachedModelInfo(selection.provider, selection.model, signal)
     if (modelInfo?.reasoning === undefined || modelInfo.reasoning.efforts.length <= 1) {
-      return baseConfig
+      return decision
     }
 
     if (!runtime.baselineCaptured) {
@@ -627,7 +661,7 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
         ? ReasoningEffortId(priorHeaderEffort)
         : hadPriorHeaderOnRoute
           ? modelInfo.reasoning.defaultEffort
-          : (baseConfig.reasoningEffort ?? modelInfo.reasoning.defaultEffort)
+          : (selection.reasoningEffort ?? modelInfo.reasoning.defaultEffort)
     }
 
     const inActiveProjectedTurn = projected.activeTurn === turn
@@ -661,18 +695,40 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       runtime.baselineEffort,
       config,
     )
-    if (chosenEffort === undefined) return baseConfig
+    if (chosenEffort === undefined) return decision
 
     runtime.lastRoutedEffort = chosenEffort
-    const effectiveBaseline = baseConfig.reasoningEffort ?? modelInfo.reasoning.defaultEffort
-    if (effectiveBaseline === chosenEffort) return baseConfig
-    return {
-      ...baseConfig,
-      ephemeralReasoningEffort: chosenEffort,
-      ephemeralReasoningReason: classification.reason,
-      preserveExplicitEffort: config.preserveExplicitEffort,
+    const effectiveBaseline = selection.reasoningEffort ?? modelInfo.reasoning.defaultEffort
+    if (effectiveBaseline === chosenEffort) return decision
+    const routed: PreStepEffortDecision = {
+      ...decision,
+      ephemeralEffort: {
+        effort: chosenEffort,
+        reason: classification.reason,
+        preserveExplicitEffort: config.preserveExplicitEffort,
+      },
     }
+    return routed
   }, { prepend: true, global: true })
+
+  ctx.on('session/event', (session: Session, event: SessionEvent) => {
+    if (event.type === 'turn/end') {
+      const runtime = sessions.get(session.id)
+      if (runtime?.pendingUserText?.turn === event.data.turn) runtime.pendingUserText = undefined
+    }
+    const eventType: string = event.type
+    const existing = sessions.get(session.id)
+    const runtime = existing ?? createInitialRuntimeState()
+    applyFallbackLifecycleFlags(runtime, event)
+    if (!hasLiveProjection) {
+      runtime.fallbackProjection = applyProjectionEvent(runtime.fallbackProjection, event)
+    }
+    if (existing !== undefined || !hasLiveProjection
+      || eventType === 'plan/mode' || eventType === 'command/run'
+      || eventType === 'goal/change' || eventType === 'agent-preset/selected') {
+      lruSet(sessions, session.id, runtime, MAX_TRACKED_SESSIONS)
+    }
+  }, { global: true })
 
   ctx.effect(() => () => {
     sessions.clear()

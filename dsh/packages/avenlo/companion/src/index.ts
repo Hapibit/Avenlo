@@ -6,7 +6,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { subscribeAvenloMemoryChanged, type DomainHandle } from '@deepseek-ai/dsh-plugin-state'
+import PluginState, { type DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
 import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
 import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
@@ -20,8 +20,11 @@ import {
   createSharedMemoryCountReader,
   extractArbiterFocusFromPulse,
   hasActiveVoiceCall,
+  isDesktopPromiseHumanUserEvent,
   isPersonalHistoryIsolatedLens,
+  maybeCaptureDesktopAssistantPromise,
   maybeCaptureDesktopOwnerPromise,
+  maybeRecordDesktopChatTurn,
   PLUGIN_STATE_CURRENT_CONTEXT_NAME,
   PLUGIN_STATE_CURRENT_CONTEXT_ORDER,
   quantizeCompanionSnapshotForPluginState,
@@ -46,6 +49,7 @@ import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
 export { TokenUsageUiRemote } from './token-usage-remote.ts'
 import { CompanionGenerationBridge } from './generation.ts'
+import { isAuxiliaryContextUserSource } from './cross-surface-growth-material.ts'
 import { CrossSurfaceGrowthCoordinator } from './cross-surface-growth.ts'
 import { CompanionLifeScheduler } from './life-scheduler.ts'
 import { attachDesktopRhythmTracker, UserRhythmStore } from './user-rhythm-store.ts'
@@ -289,7 +293,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   store.setLifeSchedulerStatusReader(nowMs => scheduler.status(nowMs))
   ctx.effect(() => async () => { store.setLifeSchedulerStatusReader(undefined); await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
-  const sharedMemoryReader = createSharedMemoryCountReader(ctx)
+  const sharedMemoryReader = createSharedMemoryCountReader(ctx, store.coreDb())
   ctx.effect(() => () => { sharedMemoryReader.dispose() })
   const expressionRenderer = createExpressionContextRenderer({
     ctx,
@@ -300,8 +304,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const evictExpressionSession = (sessionId: SessionId): void => { expressionRenderer.evict(sessionId) }
   const clearExpressionSessions = (): void => { expressionRenderer.clear() }
   ctx.effect(() => () => { clearExpressionSessions() })
+  const isCompanionEnabledPreset = (agentPreset: string | undefined): boolean =>
+    agentPreset === 'chat' || agentPreset === 'super-agent'
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent =>
-    isLiveRootAgent(ctx, agent) && agent.session.header.agentPreset === 'chat'
+    isLiveRootAgent(ctx, agent) && isCompanionEnabledPreset(agent.session.header.agentPreset)
   const handle = ctx.pluginState.register('avenlo-companion', {
     scope: { kind: 'global' },
     rootsOnly: true,
@@ -338,7 +344,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const { mood: _mood, ...withoutMood } = snapshot
       payload = withoutMood
     }
-    const nextJson = JSON.stringify(payload)
+    // 剥离与 persona.style.proactivity / <companion_expression> 重复的顶层 silent/proactivity，保留单测依赖的 mood 与 persona.style。
+    const { silent: _silent, proactivity: _proactivity, ...wirePayload } = payload
+    const nextJson = JSON.stringify(wirePayload)
     const structureJson = JSON.stringify(zeroCompanionContinuousFloats(payload))
     // 只要离散结构（人设、开关、可见成长、离散心情档位、体感阈值提示）未发生跃迁且非显式状态写入工具，
     // 绝不因 0.01 连续浮点漂移（如高频微桌宠点击或自然时间衰减）改写全局 pluginState，保护并发根会话 KV-Cache。
@@ -349,7 +357,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       lastPluginStateJson = nextJson
       lastPublishedPayload = payload
       lastPublishedStructureJson = structureJson
-      handle.write(payload)
+      handle.write(wirePayload)
     }
     for (const [agent, posture] of postures) {
       const value = store.postureFor(agent.session.id)
@@ -374,6 +382,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
   }
   const activeChatTurns = new Set<string>()
+  const humanPromiseTurns = new Set<string>()
   ctx.effect(() => {
     const offPanic = ctx.on('avenlo/panic-silent', (silent) => { attentionArbiter.setPanicSilent(silent) }, { global: true })
     const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
@@ -398,18 +407,31 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const offSessionEvent = ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') {
         activeChatTurns.add(session.id)
+        humanPromiseTurns.delete(session.id)
         attentionArbiter.updateFocusSignal({ activeChatTurn: true, lastChatActivityAt: event.time })
       } else if (event.type === 'turn/end') {
         activeChatTurns.delete(session.id)
+        humanPromiseTurns.delete(session.id)
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0, lastChatActivityAt: event.time })
       } else if (event.type === 'user/message') {
+        if (isDesktopPromiseHumanUserEvent(event)) humanPromiseTurns.add(session.id)
+        else if (!isAuxiliaryContextUserSource(event.data.source)) humanPromiseTurns.delete(session.id)
+        maybeRecordDesktopChatTurn({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { store.refreshFromCoreDb('companion'); remote.current?.changed() } })
         maybeCaptureDesktopOwnerPromise({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') } })
+      } else if (event.type === 'assistant/message' && humanPromiseTurns.has(session.id)) {
+        maybeCaptureDesktopAssistantPromise({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') } })
       }
     }, { global: true })
     let lastDomainPersonaRev = store.contextRevisions().persona
     let lastDomainLifeRev = store.contextRevisions().life
     const offDomain = store.coreDb().subscribeDomainChanged((event) => {
       if (lifetime.signal.aborted) return
+      if (event.domain === 'qq') {
+        store.refreshFromCoreDb('qq')
+        publish()
+        emitCompanionUpdated(ctx, 'life')
+        return
+      }
       if (event.domain === 'memory' || event.domain === 'commitments') {
         if (event.domain === 'memory') sharedMemoryReader.invalidate()
         const refreshed = store.refreshFromCoreDb(event.domain)
@@ -423,7 +445,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
       }
     })
-    const offMemoryChanged = subscribeAvenloMemoryChanged(ctx, (detail) => {
+    const offMemoryChanged = PluginState.subscribeAvenloMemoryChanged(ctx, (detail) => {
       sharedMemoryReader.invalidate()
       if (lifetime.signal.aborted) return
       const refreshed = store.refreshFromCoreDb('memory')
@@ -448,6 +470,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       offSessionEvent()
       offDomain()
       offMemoryChanged()
+      humanPromiseTurns.clear()
       if (activeChatTurns.size > 0) {
         activeChatTurns.clear()
         attentionArbiter.updateFocusSignal({ activeChatTurn: false })
@@ -600,7 +623,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const result = await next()
     signal.throwIfAborted()
     if (
-      agent.session.header.agentPreset !== 'chat'
+      !isCompanionEnabledPreset(agent.session.header.agentPreset)
       || !isLiveRootAgent(ctx, agent)
     ) return result
     publish(false)
@@ -611,7 +634,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const isScopeLiveRoot = (agent: Agent | undefined): agent is Agent => isLiveRootAgent(scope, agent)
     const install = (agent: Agent): ReturnType<Context['inject']> | undefined => {
       if (!isScopeLiveRoot(agent)) return undefined
-      if (agent.session.header.agentPreset !== 'chat') return undefined
+      if (!isCompanionEnabledPreset(agent.session.header.agentPreset)) return undefined
       const existing = installed.get(agent)
       if (existing !== undefined) return existing
       const fiber = agent.ctx.inject(['tools', 'systemPrompt'], async (owner) => {
@@ -729,6 +752,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
+      humanPromiseTurns.delete(agent.session.id)
       if (activeChatTurns.delete(agent.session.id)) {
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
       }
@@ -748,6 +772,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     })
     scope.on('session/disposed', (session) => {
+      humanPromiseTurns.delete(session.id)
       if (activeChatTurns.delete(session.id)) {
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
       }

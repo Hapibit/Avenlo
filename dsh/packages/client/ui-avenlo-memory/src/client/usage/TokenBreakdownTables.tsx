@@ -51,10 +51,9 @@ export function TokenBreakdownTables({
   const tabsId = useId()
   const captionId = useId()
 
-  const compositionTotal = Math.max(
-    1,
-    totals.cacheReadTokens + totals.inputTokens + totals.cacheWriteTokens + totals.outputTokens,
-  )
+  const compositionSum = totals.cacheReadTokens + totals.inputTokens + totals.cacheWriteTokens + totals.outputTokens
+  const hasCompositionData = totals.totalTokens > 0 && compositionSum > 0
+  const compositionTotal = Math.max(1, compositionSum)
   const segments = [
     { key: 'cacheRead', label: t('compositionCacheRead'), tokens: totals.cacheReadTokens, tone: 'cacheRead' },
     { key: 'input', label: t('compositionInput'), tokens: totals.inputTokens, tone: 'input' },
@@ -66,12 +65,16 @@ export function TokenBreakdownTables({
     '--col-label-2': JSON.stringify(t('colCalls')),
     '--col-label-3': JSON.stringify(t('colTokens')),
     '--col-label-4': JSON.stringify(t('colCacheRate')),
-    '--col-label-5': JSON.stringify(t('colAccuracy')),
-    '--col-label-6': JSON.stringify(t('colCost')),
+    '--col-label-5': JSON.stringify(t('colCost')),
   } as React.CSSProperties
 
   const activeSurfaceRows = bySource.filter(row => row.totalTokens > 0)
   const displayedSurfaces = activeSurfaceRows.length > 0 ? activeSurfaceRows : bySource
+  const hasModelCost = showCost && byModel.some(row => row.estimatedUsd !== null && row.estimatedCny !== null)
+  const hasSurfaceCost = showCost && displayedSurfaces.some(row => row.estimatedUsd !== null && row.estimatedCny !== null)
+  const activeCostColumn = tab === 'models' ? hasModelCost : hasSurfaceCost
+  const activeRows = tab === 'models' ? byModel : displayedSurfaces
+  const hasMixedAccuracy = activeRows.some(row => row.exactTokens > 0) && activeRows.some(row => row.estimatedTokens > 0)
 
   return (
     <section className={css.sheet} aria-label={t('breakdownHeading')}>
@@ -85,8 +88,12 @@ export function TokenBreakdownTables({
           )}
         </div>
 
-        <div className={css.compositionBar} aria-hidden="true">
-          {segments.map((seg) => {
+        <div
+          className={css.compositionBar}
+          data-empty={!hasCompositionData ? 'true' : undefined}
+          aria-hidden="true"
+        >
+          {hasCompositionData && segments.map((seg) => {
             if (seg.tokens <= 0) return null
             const widthPct = Math.max(0.8, (seg.tokens / compositionTotal) * 100)
             return (
@@ -124,6 +131,7 @@ export function TokenBreakdownTables({
         <h2 id={captionId} className={css.sectionHeading}>{t('breakdownHeading')}</h2>
         <SegmentedControl
           id={tabsId}
+          className={css.breakdownTabs}
           label={t('breakdownHeading')}
           value={tab}
           onChange={setTab}
@@ -148,27 +156,36 @@ export function TokenBreakdownTables({
               <th scope="col" className={css.numCell}>{t('colCalls')}</th>
               <th scope="col" className={css.numCell}>{t('colTokens')}</th>
               <th scope="col" className={css.numCell}>{t('colCacheRate')}</th>
-              <th scope="col" className={css.accuracyCell}>{t('colAccuracy')}</th>
-              {showCost && <th scope="col" className={css.numCell}>{t('colCost')}</th>}
+              {activeCostColumn && (
+                <th scope="col" className={css.numCell} title={`${t('costDisclaimer')} (${pricingTableVersion})`}>
+                  {t('colCost')}
+                </th>
+              )}
             </tr>
           </thead>
           <tbody>
             {tab === 'models'
               ? byModel.map((row) => {
                 const display = formatModelDisplay(row.provider, row.model, t)
+                const estimateTag = t('companionTaskEstimate')
+                const alreadyAnnotatedEstimate = display.secondary === estimateTag
+                  || (display.secondary?.endsWith(` · ${estimateTag}`) ?? false)
+                const basisNote = hasMixedAccuracy && row.estimatedTokens > 0 && !alreadyAnnotatedEstimate
+                  ? formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)
+                  : null
+                const secondary = [display.secondary, basisNote].filter(Boolean).join(' · ')
                 return (
                   <tr key={`${row.provider}/${row.model}`}>
                     <th scope="row" className={css.nameCell}>
                       <span className={css.primaryRowLabel}>{display.primary}</span>
-                      {display.secondary !== null && (
-                        <span className={css.secondaryRowLabel}>{display.secondary}</span>
+                      {secondary.length > 0 && (
+                        <span className={css.secondaryRowLabel}>{secondary}</span>
                       )}
                     </th>
                     <td className={css.numCell}>{formatFullTokens(row.callCount)}</td>
                     <td className={css.numCell}>{formatFullTokens(row.totalTokens)}</td>
                     <td className={css.numCell}>{formatPercent(row.cacheHitRate)}</td>
-                    <td className={css.accuracyCell}>{formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)}</td>
-                    {showCost && (
+                    {activeCostColumn && (
                       <td className={css.numCell}>
                         {formatReferenceCost(row.estimatedUsd, row.estimatedCny, t)}
                       </td>
@@ -176,31 +193,32 @@ export function TokenBreakdownTables({
                   </tr>
                 )
               })
-              : displayedSurfaces.map(row => (
-                <tr key={row.source}>
-                  <th scope="row" className={css.nameCell}>
-                    <span className={css.primaryRowLabel}>{formatSourceLabel(row.source, t)}</span>
-                  </th>
-                  <td className={css.numCell}>{formatFullTokens(row.callCount)}</td>
-                  <td className={css.numCell}>{formatFullTokens(row.totalTokens)}</td>
-                  <td className={css.numCell}>{formatPercent(row.cacheHitRate)}</td>
-                  <td className={css.accuracyCell}>{formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)}</td>
-                  {showCost && (
-                    <td className={css.numCell}>
-                      {formatReferenceCost(row.estimatedUsd, row.estimatedCny, t)}
-                    </td>
-                  )}
-                </tr>
-              ))}
+              : displayedSurfaces.map((row) => {
+                const basisNote = hasMixedAccuracy && row.estimatedTokens > 0
+                  ? formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)
+                  : null
+                return (
+                  <tr key={row.source}>
+                    <th scope="row" className={css.nameCell}>
+                      <span className={css.primaryRowLabel}>{formatSourceLabel(row.source, t)}</span>
+                      {basisNote !== null && (
+                        <span className={css.secondaryRowLabel}>{basisNote}</span>
+                      )}
+                    </th>
+                    <td className={css.numCell}>{formatFullTokens(row.callCount)}</td>
+                    <td className={css.numCell}>{formatFullTokens(row.totalTokens)}</td>
+                    <td className={css.numCell}>{formatPercent(row.cacheHitRate)}</td>
+                    {activeCostColumn && (
+                      <td className={css.numCell}>
+                        {formatReferenceCost(row.estimatedUsd, row.estimatedCny, t)}
+                      </td>
+                    )}
+                  </tr>
+                )
+              })}
           </tbody>
         </table>
       </div>
-
-      {showCost && (
-        <p className={css.costDisclaimer} title={pricingTableVersion}>
-          {t('costDisclaimer')}
-        </p>
-      )}
     </section>
   )
 }

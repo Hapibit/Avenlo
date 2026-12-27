@@ -1,4 +1,5 @@
 import type { WorkspaceKnowledgeAccess } from '../access.ts'
+import { truncateUtf16Safe } from '../parsers-streaming.ts'
 import type {
   KnowledgeFileFormat,
   KnowledgePdfCitation,
@@ -58,7 +59,7 @@ export function documentPreviewCitation(
     ...(page === undefined ? {} : { page }),
     ...(startLine === undefined ? {} : { startLine }),
     ...(endLine === undefined ? {} : { endLine }),
-    quote: trimmedQuote.slice(0, 280),
+    quote: truncateUtf16Safe(trimmedQuote, 280),
   }
 }
 

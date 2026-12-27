@@ -1,5 +1,6 @@
 /* Category marks and meter fills. Mix with primary ink for small labels. */
 :root {
+  color-scheme: light;
   --avenlo-hue-iris: rgb(80, 95, 200);
   --avenlo-hue-jade: rgb(17, 148, 93);
   --avenlo-hue-coral: rgb(216, 77, 89);
@@ -12,6 +13,10 @@
   --avenlo-hue-copper: rgb(181, 106, 69);
   --avenlo-hue-slate: rgb(104, 121, 172);
   --avenlo-hue-tangerine: rgb(212, 100, 33);
+}
+
+:root:has(body[data-ds-dark-theme]) {
+  color-scheme: dark;
 }
 
 /* Figma font-weight 510 (an SF Pro variable-font weight) always renders as
@@ -329,10 +334,10 @@ body {
   --dsw-alias-turn-trigger-bg-hover: var(--dsw-alias-interactive-bg-hover);
   --dsw-specific-bubble-highlight: rgb(235, 235, 240);
   --dsw-specific-bubble: var(--dsw-alias-bg-layer-2);
-  /* Black 8% in both palettes: the upload card keeps its original track value. */
+  /* Neutral translucent track for upload progress cards. */
   --dsw-specific-file-upload-track: rgba(0, 0, 0, 0.08);
   --dsw-specific-guide-hero: var(--dsw-static-neutral-200);
-  --dsw-specific-sidebar-right-flash: var(--dsw-alias-brand-primary-new-colorprimary-new-color);
+  --dsw-specific-sidebar-right-flash: var(--dsw-alias-brand-primary);
   --dsw-specific-input-major: rgb(255, 255, 255);
   --dsw-specific-login-input: rgb(248, 248, 250);
   --dsw-menu-surface-fill: rgba(252, 253, 254, 0.7);
@@ -356,6 +361,7 @@ body {
   --dsw-alias-switch-track-on: rgb(0, 113, 227);
   --dsw-alias-switch-thumb-off: rgb(255, 255, 255);
   --dsw-alias-switch-thumb-on: rgb(255, 255, 255);
+  --avenlo-graph-dot: rgba(41, 60, 82, 0.15);
   --avenlo-meter-track: rgb(232, 235, 240);
   --avenlo-card-shadow: 0 2px 8px rgba(20, 30, 45, 0.045);
   --avenlo-outline-button-shadow:
@@ -363,12 +369,18 @@ body {
     0 1px 2px rgba(0, 0, 0, 0.055),
     0 2px 6px -2px rgba(0, 0, 0, 0.04);
   --avenlo-mermaid-image-filter: none;
+  --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
+  --avenlo-bg-hero-aurora: var(--dsw-alias-bg-base);
+  --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
   --avenlo-gradient-primary-soft: rgba(0, 113, 227, 0.08);
+  --avenlo-gradient-bubble: var(--dsw-specific-bubble);
+  --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #0071E3 100%);
+  --avenlo-gradient-effort-max: linear-gradient(90deg, #0EA5E9 0%, #005BBF 100%);
 
   color-scheme: light;
-  background-color: var(--dsw-alias-bg-base);
+  background: var(--avenlo-bg-canvas-gradient);
 }
 
 body[data-ds-dark-theme] {
@@ -449,10 +461,10 @@ body[data-ds-dark-theme] {
   --dsw-alias-json-tree-property: #5db0d7;
   --dsw-alias-json-tree-punctuation: #e8eaed;
   --dsw-alias-json-tree-string: #f28b82;
-  --dsw-alias-label-caption: rgb(152, 152, 157);
+  --dsw-alias-label-caption: rgb(161, 165, 173);
   --dsw-alias-label-deep-diving: rgb(78, 166, 255);
   --dsw-alias-label-deep-diving-shimmer: rgb(147, 197, 253);
-  --dsw-alias-label-dimmed: rgb(124, 124, 130);
+  --dsw-alias-label-dimmed: rgb(156, 158, 166);
   --dsw-alias-label-on-color: var(--dsw-static-neutral-bluish-00);
   --dsw-alias-label-primary-bluish: rgb(245, 245, 247);
   --dsw-alias-label-primary-dimmed: rgb(229, 229, 234);
@@ -461,7 +473,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-label-primary: rgb(245, 245, 247);
   --dsw-alias-label-secondary: rgb(199, 199, 204);
   --dsw-alias-label-shimmer: color-mix(in srgb, var(--dsw-static-neutral-00) 42%, transparent);
-  --dsw-alias-label-tertiary: rgb(152, 152, 157);
+  --dsw-alias-label-tertiary: rgb(161, 165, 173);
   --dsw-alias-menu-icon: rgb(184, 184, 190);
   --dsw-alias-link: rgb(96, 176, 255);
   --dsw-alias-markdown-citation: rgb(34, 34, 37);
@@ -509,7 +521,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-trajectory-accent: var(--dsw-static-blue-500);
   --dsw-specific-bubble-highlight: rgb(68, 70, 76);
   --dsw-specific-bubble: var(--dsw-alias-bg-layer-2);
-  --dsw-specific-file-upload-track: rgba(0, 0, 0, 0.08);
+  --dsw-specific-file-upload-track: rgba(255, 255, 255, 0.12);
   --dsw-specific-guide-hero: var(--dsw-static-neutral-700);
   --dsw-specific-sidebar-right-flash: var(--dsw-static-neutral-00);
   --dsw-specific-input-major: var(--dsw-alias-bg-layer-2);
@@ -546,15 +558,22 @@ body[data-ds-dark-theme] {
   --avenlo-hue-copper: rgb(220, 153, 113);
   --avenlo-hue-slate: rgb(157, 174, 214);
   --avenlo-hue-tangerine: rgb(255, 152, 82);
+  --avenlo-graph-dot: rgba(255, 255, 255, 0.10);
   --avenlo-meter-track: rgb(62, 63, 67);
   --avenlo-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   --avenlo-outline-button-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
     0 1px 3px rgba(0, 0, 0, 0.32);
   --avenlo-mermaid-image-filter: invert(0.92) hue-rotate(180deg);
+  --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
+  --avenlo-bg-hero-aurora: var(--dsw-alias-bg-base);
+  --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
   --avenlo-gradient-primary-soft: rgba(48, 148, 255, 0.14);
+  --avenlo-gradient-bubble: var(--dsw-specific-bubble);
+  --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #3094FF 100%);
+  --avenlo-gradient-effort-max: linear-gradient(90deg, #38BDF8 0%, #0A84FF 100%);
 
   color-scheme: dark;
 }

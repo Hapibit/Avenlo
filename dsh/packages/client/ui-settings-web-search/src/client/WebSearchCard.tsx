@@ -7,7 +7,7 @@
  * settings here shows no panel.
  */
 
-import { useCallback, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import {
   IconChevronDownOutlineRegular, Menu, type MenuRetry, useRetryMenu, SettingsForm, SettingsSecretField, SettingsValueField, Tag,
@@ -73,18 +73,20 @@ export function WebSearchCard(props: WebSearchCardProps) {
     return description === undefined ? undefined : props.resolveText(description) || undefined
   }
   // Automatic Search selection names no provider, so the page states which provider the Host runs.
-  const searchAuto = search.auto && search.selected === AUTO_ID
+  // When every search provider is disabled (no registered options and no read failure), show an unavailable state instead.
+  const searchNoProviders = !state.providersFailed && !state.providersRetrying && search.options.every(option => option.missing)
+  const searchAuto = !searchNoProviders && search.auto && search.selected === AUTO_ID
   return (
     <SettingsForm flushStart labels={formLabels(t)} state={state} onSave={props.save} onDiscard={props.discard}>
       <section className={styles.section} aria-labelledby="plugin-config-web-search-section">
         <h4 id="plugin-config-web-search-section" className={styles.sectionTitle}>{t('searchSection')}</h4>
         <ProviderSelect id="plugin-config-web-search-provider" labelledBy="plugin-config-web-search-section" t={t}
-          section={search} disabled={menuDisabled} field="searchProvider" onSelect={props.selectProvider}
+          section={search} disabled={menuDisabled || (searchNoProviders && search.selected === AUTO_ID)}
+          field="searchProvider" onSelect={props.selectProvider}
           providersFailed={state.providersFailed} providersRetrying={state.providersRetrying} onRetry={props.retryProviders}
-          description={searchAuto ? t('searchAutoHint') : describe(search)}
-          hint={search.kind === 'deepseek' || searchAuto
-            ? <a className={styles.link} href={t('searchGuideUrl')} target="_blank" rel="noopener noreferrer">{t('searchGuide')}</a>
-            : search.kind === 'plugin' ? t('pluginProviderHint') : undefined} />
+          unavailableLabel={searchNoProviders && search.selected === AUTO_ID ? t('searchUnavailable') : undefined}
+          description={searchNoProviders ? t('searchUnavailableHint') : searchAuto ? t('searchAutoHint') : describe(search)}
+          hint={search.kind === 'plugin' ? t('pluginProviderHint') : undefined} />
         {search.kind === 'deepseek' && (
           <div className={styles.panel}>
             <SettingsValueField id="plugin-config-web-search-count" label={t('count')} hint={t('countHint')} numeric
@@ -272,7 +274,9 @@ function ProviderSelect(props: {
   /** The selected provider's registered description in the active language, or the page's line for automatic selection, if any. */
   description: string | undefined
   /** The page's own line about the selected provider, after its description, if it has one. */
-  hint: ReactNode
+  hint: string | undefined
+  /** Label shown on the menu trigger when no providers are available for this capability. */
+  unavailableLabel?: string | undefined
   /** Whether the latest provider list read failed. */
   providersFailed: boolean
   providersRetrying: boolean
@@ -290,7 +294,7 @@ function ProviderSelect(props: {
   return (
     <div className={styles.field}>
       <Dropdown id={props.id} labelledBy={props.labelledBy} items={items} selectedId={section.selected}
-        valueLabel={current === undefined ? t('providerAuto') : providerLabel(t, current)} disabled={props.disabled}
+        valueLabel={props.unavailableLabel ?? (current === undefined ? t('providerAuto') : providerLabel(t, current))} disabled={props.disabled}
         onSelect={selectProvider} retry={{
           failed: props.providersFailed, loading: props.providersRetrying, onRetry: props.onRetry,
           message: t('providersFailed'), retryLabel: t('retry'), loadingLabel: t('providersLoading'),

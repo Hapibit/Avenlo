@@ -161,8 +161,10 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
   })
 
   it('renders Help modal with shortcut when bound, omits shortcut when unbound, and restores focus on close', () => {
+    const openSettings = vi.fn()
     const openOnboarding = vi.fn()
     renderMenu({
+      openSettings,
       openOnboarding,
       settingsShortcut: { keys: ['⌘', ','], aria: 'Meta+Comma' },
     })
@@ -184,8 +186,10 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: zh.help }))
     fireEvent.click(screen.getByRole('button', { name: zh.apiKey }))
-    expect(openOnboarding).toHaveBeenCalledWith('models')
+    expect(openSettings).toHaveBeenCalledExactlyOnceWith('models')
+    expect(openOnboarding).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
 
     cleanup()
     renderMenu({

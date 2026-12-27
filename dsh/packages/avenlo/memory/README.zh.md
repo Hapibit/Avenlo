@@ -47,7 +47,7 @@ remember/correct 对文字等价事实去重，取代明确目标或有限识别
 
 Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合格输入或多轮对话本轮只有唯一合格输入时可省；同回合存在多条需消歧输入时，缺参错误返回最近最多8条会话来源（`source_refs`）供模型明确指定后重试，不静默猜测。直接授权还要求 owner 标记、当前工具所属回合及本地安全门禁校验：owner user-rpc 标记或带有 `voice-final` 的最终语音转写（及受控核验的 Omni ASR 原文）；内部语音交接仍为 `avenlo-voice`（只读兼容历史 `dsh-livevoice`），不具直接授权资格。运行时 context、继承或外会话序号拒绝。没有入口标记的 user 消息（包括 /plan）不能证明真人授权，须确认；SDK/ACP 同受此限。否定保存也不能写成草稿。基础人设、含糊删除和升为 global 继续走官方 userQuestions；模型自报 approved 无效。
 
-用户侧 avenloMemory Remote 通过[记忆簿](../../client/ui-avenlo-memory/README.zh.md)操作同一 Store：手动记下、更正、忘记、改范围、撤销演化、读取脱敏摘要与谨慎开关，并在对话内提供一键撤销芯片作为人类兜底；已核验的桌宠输入统一进入主 `Session`（通过 `avenloPetPresence` 核验 `avenlo-pet` 来源），历史隔离线索键 `avenlo-pet:<petId>` 仍独立存放且绝不占用主会话序号空间。可选草稿处理每条一道单选；跳过或仅文字保留草稿。
+用户侧 avenloMemory Remote 通过[记忆簿](../../client/ui-avenlo-memory/README.zh.md)操作同一 Store：手动记下、更正、忘记、改范围、撤销演化、读取脱敏摘要与谨慎开关，并在对话内提供一键撤销芯片作为人类兜底；已核验的桌宠输入统一进入主 `Session`（通过 `avenloPetPresence` 核验 `avenlo-pet` 来源），历史隔离线索键 `avenlo-pet:<petId>` 仍独立存放且绝不占用主会话序号空间。会话侧与 Owner 全局备份导入分别采用强类型边界契约 `MemoryBackupImportInput`（`importMemory`）与 `MemoryOwnerBackupImportInput`（`importOwnerMemory`），在 Host 严格边界校验下完整保留元数据（`domain`、`kind`、`topic`、`tags`、`pinned`、`expiresAt`），且 Owner 导入要求显式合法作用域而不静默升格为 `global`。可选草稿处理每条一道单选；跳过或仅文字保留草稿。
 
 记住、更正、草稿和近期工具在守住密钥/证件、拒写手势、问句/假言、陌生注入词、未知技术实体/姓名编造与同主题极性反转等硬安全红线的前提下，允许云端模型进行合理的自然语义归纳、跨语种总结与自然更正；同时保留精确子句、否定词与 C++ 等技术标识的快速通道。「请记住，」「记住：」可用；「取消这次」「取消吧」等整行手势及后续输入会阻止保存；「刚才那条」只定位本 Session 自有输入形成的唯一最近事实，不能指向其他会话更新的全局条目。海马体 0-Token 环形线索缓冲（`memory_cues` 表）在手动整理、压缩提示或睡前做梦时复用当前会话模型单飞提取，并保持未通过校验或失败线索不被误标记。
 

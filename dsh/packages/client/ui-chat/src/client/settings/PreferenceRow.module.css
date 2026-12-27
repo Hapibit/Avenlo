@@ -21,7 +21,7 @@
    across a wide row and only squeezes the label here. */
 @media (max-width: 767px) {
   :global(html:not([data-windows-titlebar]):not([data-platform='darwin'])) .rowText {
-    padding-right: 16px;
+    padding-right: 4px;
   }
 }
 
@@ -40,18 +40,21 @@
 }
 
 .selector {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 12px;
   height: 36px;
   padding: 0 14px;
-  border: none;
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-module-platform);
+  background: var(--dsw-alias-settings-input-fill);
   font: inherit;
   font-size: 14px;
   line-height: 22px;
   color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
   cursor: pointer;
 }
 

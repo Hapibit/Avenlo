@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { installModelSelection, type AgentRequestConfig } from '@deepseek-ai/dsh-agent'
+import {
+  installModelSelection,
+  type ModelSelection,
+  type PreStepDecision,
+  type PreStepEffortDecision,
+  type StepEffortOverride,
+} from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   createAssistantMessage,
@@ -8,13 +14,13 @@ import {
   LlmAdapter,
   ReasoningEffortId,
   type GenerateOptions,
-  type LlmCallConfig,
   type LlmModelReasoningInfo,
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { LiveCallRegistry } from '../src/controller.ts'
+import { resolveCallReasoningDowngrade } from '../src/controller-reasoning.ts'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
 import { createTestAgent, installMockVoiceEphemeralLlm } from './test-doubles.ts'
 
@@ -160,14 +166,34 @@ describe('asr-tts voice low-reasoning alignment', () => {
     const targetAgent = await loop.create(SessionId('voice-target'), { provider: 'mock', model: 'm1' })
     const peerAgent = await loop.create(SessionId('voice-peer'), { provider: 'mock', model: 'm1' })
 
-    const dispatchRequest = async (
+    const dispatchPreStep = async (
       subject: typeof targetAgent,
-      proposed: LlmCallConfig = { provider: 'mock', model: 'm1', reasoningEffort: ReasoningEffortId('high') },
-    ): Promise<AgentRequestConfig> => {
+      modelSelection: Readonly<ModelSelection> = { provider: 'mock', model: 'm1', reasoningEffort: ReasoningEffortId('high') },
+      upstream: PreStepDecision | PreStepEffortDecision = { kind: 'enter', messages: [] },
+    ): Promise<PreStepDecision | PreStepEffortDecision> => {
       const dispatch = Reflect.get(subject, 'dispatch') as {
-        waterfall(event: 'agent/request', payload: { turn: number; step: number; signal: AbortSignal }, fallback: () => Promise<AgentRequestConfig>): Promise<AgentRequestConfig>
+        waterfall(
+          event: 'agent/pre-step',
+          payload: {
+            messages: ReturnType<typeof createUserMessage>[]
+            turn: number
+            step: number
+            signal: AbortSignal
+            modelSelection: Readonly<ModelSelection>
+          },
+          fallback: () => Promise<PreStepDecision>,
+        ): Promise<PreStepDecision>
       }
-      return dispatch.waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal }, () => Promise.resolve(proposed))
+      return dispatch.waterfall(
+        'agent/pre-step',
+        { messages: [], turn: 1, step: 1, signal: new AbortController().signal, modelSelection },
+        () => Promise.resolve(upstream),
+      )
+    }
+
+    const readOverride = (decision: PreStepDecision | PreStepEffortDecision): StepEffortOverride | undefined => {
+      if (decision.kind !== 'enter' || !('ephemeralEffort' in decision)) return undefined
+      return typeof decision.ephemeralEffort === 'function' ? undefined : decision.ephemeralEffort
     }
 
     const { provider } = createProvider(true)
@@ -176,18 +202,18 @@ describe('asr-tts voice low-reasoning alignment', () => {
       ctx,
     })
 
-    // Before call: normal config
-    expect(await dispatchRequest(targetAgent)).toEqual({
-      provider: 'mock',
-      model: 'm1',
-      reasoningEffort: ReasoningEffortId('high'),
-    })
+    // Before call: normal pre-step decision with no ephemeral override
+    expect(readOverride(await dispatchPreStep(targetAgent))).toBeUndefined()
 
     const call = await registry.start({ sessionId: 'voice-target' })
 
-    // 1. Prefers 'low' over 'minimal' / 'off' / 'none' via Wave 1 ephemeralReasoningEffort (baseline untouched)
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBe(ReasoningEffortId('low'))
-    expect((await dispatchRequest(targetAgent, { provider: 'mock', model: 'm1' })).ephemeralReasoningEffort).toBe(ReasoningEffortId('low'))
+    // 1. Prefers 'low' over 'minimal' / 'off' / 'none' via non-deprecated agent/pre-step ephemeralEffort
+    expect(readOverride(await dispatchPreStep(targetAgent))).toEqual({
+      effort: ReasoningEffortId('low'),
+      reason: 'voice-call-low-latency',
+      preserveExplicitEffort: false,
+    })
+    expect(readOverride(await dispatchPreStep(targetAgent, { provider: 'mock', model: 'm1' }))?.effort).toBe(ReasoningEffortId('low'))
 
     // 2. Falls back along ['low', 'minimal', 'off', 'none']
     activeReasoning = {
@@ -197,7 +223,7 @@ describe('asr-tts voice low-reasoning alignment', () => {
         { id: ReasoningEffortId('high'), name: 'High' },
       ],
     }
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBe(ReasoningEffortId('minimal'))
+    expect(readOverride(await dispatchPreStep(targetAgent))?.effort).toBe(ReasoningEffortId('minimal'))
 
     activeReasoning = {
       efforts: [
@@ -206,7 +232,7 @@ describe('asr-tts voice low-reasoning alignment', () => {
         { id: ReasoningEffortId('high'), name: 'High' },
       ],
     }
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBe(ReasoningEffortId('off'))
+    expect(readOverride(await dispatchPreStep(targetAgent))?.effort).toBe(ReasoningEffortId('off'))
 
     // 3. Preserves already-low/minimal/off/none effort (never raises 'off' to 'low')
     activeReasoning = {
@@ -217,25 +243,25 @@ describe('asr-tts voice low-reasoning alignment', () => {
       ],
       defaultEffort: ReasoningEffortId('off'),
     }
-    expect((await dispatchRequest(targetAgent, { provider: 'mock', model: 'm1' })).ephemeralReasoningEffort).toBeUndefined()
-    expect((await dispatchRequest(targetAgent, { provider: 'mock', model: 'm1', reasoningEffort: ReasoningEffortId('off') })).ephemeralReasoningEffort)
+    expect(readOverride(await dispatchPreStep(targetAgent, { provider: 'mock', model: 'm1' }))).toBeUndefined()
+    expect(readOverride(await dispatchPreStep(targetAgent, { provider: 'mock', model: 'm1', reasoningEffort: ReasoningEffortId('off') })))
       .toBeUndefined()
 
-    // 4. Models without efforts and resolveModelInfo errors leave config untouched
+    // 4. Models without efforts and resolveModelInfo errors leave decision untouched
     activeReasoning = undefined
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBeUndefined()
+    expect(readOverride(await dispatchPreStep(targetAgent))).toBeUndefined()
 
     activeReasoning = { efforts: [{ id: ReasoningEffortId('low'), name: 'Low' }, { id: ReasoningEffortId('high'), name: 'High' }] }
     resolveThrows = true
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBeUndefined()
+    expect(readOverride(await dispatchPreStep(targetAgent))).toBeUndefined()
     resolveThrows = false
 
     // 5. Scoped strictly to active call's agent/sessionId
-    expect((await dispatchRequest(peerAgent)).ephemeralReasoningEffort).toBeUndefined()
+    expect(readOverride(await dispatchPreStep(peerAgent))).toBeUndefined()
 
     // 6. Hangup unregisters cleanly and restores normal behavior
     await call.close()
-    expect((await dispatchRequest(targetAgent)).ephemeralReasoningEffort).toBeUndefined()
+    expect(readOverride(await dispatchPreStep(targetAgent))).toBeUndefined()
   })
 
   it('leaves reasoningEffort untouched for non-sessionOwned (Omni) calls and restores normal effort across turns with installModelSelection', async () => {
@@ -405,5 +431,214 @@ describe('asr-tts voice low-reasoning alignment', () => {
       await agent.whenIdle()
       expect(adapter.requests[2]?.reasoningEffort).toBe(ReasoningEffortId('high'))
     }
+
+    // 3. Single-step downgrade to 'off' via CoreFix-1 pre-step ephemeralEffort without rewriting durable header
+    {
+      const ctx = new Context()
+      cleanups.push(async () => { await ctx.fiber.dispose() })
+      await mountAgentLoopTestDependencies(ctx, {
+        systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+      })
+      const adapter = new ReasoningTestAdapter({
+        efforts: [
+          { id: ReasoningEffortId('off'), name: 'Off' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+        defaultEffort: ReasoningEffortId('high'),
+      })
+      ctx.llm.registerAdapter(['deepseek'], adapter)
+      const loop = await mountAgentLoopTestHarness(ctx)
+      const agent = await loop.create(SessionId('voice-off-downgrade'), { provider: 'deepseek', model: 'deepseek-reasoner' })
+      const controller = installConsumingSelection(ctx, agent, {
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+        reasoningEffort: ReasoningEffortId('high'),
+      })
+      cleanups.push(async () => { controller.dispose() })
+
+      const { provider } = createProvider(true)
+      const registry = new LiveCallRegistry(() => agent, { aliyun: provider, ctx })
+      const call = await registry.start({ sessionId: 'voice-off-downgrade' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'voice off step' }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+      expect(adapter.requests[0]?.reasoningEffort).toBe(ReasoningEffortId('off'))
+      expect(agent.session.requestHeader()?.config.reasoningEffort).toBe(ReasoningEffortId('high'))
+
+      await call.close()
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'post off step' }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+      expect(adapter.requests[1]?.reasoningEffort).toBe(ReasoningEffortId('high'))
+    }
+  })
+
+  it('downgrades upstream pre-step ephemeralEffort="xhigh" (object or resolver) during live voice and Skydive calls even on low-baseline models', async () => {
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    const adapter = new ReasoningTestAdapter({
+      efforts: [
+        { id: ReasoningEffortId('off'), name: 'Off' },
+        { id: ReasoningEffortId('minimal'), name: 'Minimal' },
+        { id: ReasoningEffortId('low'), name: 'Low' },
+        { id: ReasoningEffortId('high'), name: 'High' },
+        { id: ReasoningEffortId('xhigh'), name: 'Extra High' },
+      ],
+      defaultEffort: ReasoningEffortId('low'),
+    })
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('voice-low-baseline-xhigh'), { provider: 'mock', model: 'm-low-default' })
+
+    const baseArgs = {
+      hostCtx: ctx,
+      agent,
+      sessionId: agent.session.id,
+      isClosed: () => false,
+      turn: 1,
+      step: 1,
+      modelSelection: { provider: 'mock', model: 'm-low-default' },
+      signal: new AbortController().signal,
+      decision: {
+        kind: 'enter' as const,
+        messages: [],
+        ephemeralEffort: {
+          effort: ReasoningEffortId('xhigh'),
+          reason: 'adaptive-heavy',
+          preserveExplicitEffort: true,
+        },
+      },
+    }
+
+    const voiceDowngraded = await resolveCallReasoningDowngrade({ ...baseArgs, skydive: false })
+    expect(voiceDowngraded.kind === 'enter' ? voiceDowngraded.ephemeralEffort : undefined).toEqual({
+      effort: ReasoningEffortId('low'),
+      reason: 'voice-call-low-latency',
+      preserveExplicitEffort: false,
+    })
+
+    const skydiveDowngraded = await resolveCallReasoningDowngrade({ ...baseArgs, skydive: true })
+    expect(skydiveDowngraded.kind === 'enter' ? skydiveDowngraded.ephemeralEffort : undefined).toEqual({
+      effort: ReasoningEffortId('minimal'),
+      reason: 'skydive-low-latency',
+      preserveExplicitEffort: false,
+    })
+
+    // Lazy upstream StepEffortResolver is evaluated once and clamped to voice low-latency target.
+    let resolverCalls = 0
+    const resolverDowngraded = await resolveCallReasoningDowngrade({
+      ...baseArgs,
+      skydive: false,
+      decision: {
+        kind: 'enter',
+        messages: [],
+        ephemeralEffort: () => {
+          resolverCalls += 1
+          return { effort: ReasoningEffortId('xhigh'), reason: 'lazy-adaptive', preserveExplicitEffort: true }
+        },
+      },
+    })
+    expect(resolverCalls).toBe(1)
+    expect(resolverDowngraded.kind === 'enter' ? resolverDowngraded.ephemeralEffort : undefined).toEqual({
+      effort: ReasoningEffortId('low'),
+      reason: 'voice-call-low-latency',
+      preserveExplicitEffort: false,
+    })
+
+    // Rejected pre-step decisions pass through untouched.
+    const rejected: PreStepDecision = { kind: 'reject' }
+    expect(await resolveCallReasoningDowngrade({ ...baseArgs, skydive: false, decision: rejected })).toBe(rejected)
+
+    // Without an elevated ephemeral override, a low-baseline model stays untouched on voice calls.
+    const alreadyLow = await resolveCallReasoningDowngrade({
+      ...baseArgs,
+      skydive: false,
+      decision: { kind: 'enter', messages: [] },
+    })
+    expect(alreadyLow.kind === 'enter' ? alreadyLow.ephemeralEffort : undefined).toBeUndefined()
+  })
+
+  it('keeps Skydive reasoning untouched when effective effort is already off or none', async () => {
+    const ctx = new Context()
+    cleanups.push(async () => { await ctx.fiber.dispose() })
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    let defaultEffort: ReasoningEffortId | undefined = ReasoningEffortId('off')
+    const adapter = new (class extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: 8192 },
+          reasoning: {
+            efforts: [
+              { id: ReasoningEffortId('none'), name: 'None' },
+              { id: ReasoningEffortId('off'), name: 'Off' },
+              { id: ReasoningEffortId('minimal'), name: 'Minimal' },
+              { id: ReasoningEffortId('low'), name: 'Low' },
+              { id: ReasoningEffortId('high'), name: 'High' },
+            ],
+            ...(defaultEffort === undefined ? {} : { defaultEffort }),
+          },
+        })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    })()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('skydive-off-preserved'), { provider: 'mock', model: 'm-off' })
+
+    const runSkydive = (
+      modelSelection: Readonly<ModelSelection>,
+      decision: PreStepDecision | PreStepEffortDecision = { kind: 'enter', messages: [] },
+    ) => resolveCallReasoningDowngrade({
+      hostCtx: ctx,
+      agent,
+      sessionId: agent.session.id,
+      skydive: true,
+      isClosed: () => false,
+      turn: 1,
+      step: 1,
+      modelSelection,
+      signal: new AbortController().signal,
+      decision,
+    })
+
+    // Default effort 'off' must never be elevated to 'minimal' on Skydive.
+    const defaultOffSelection: Readonly<ModelSelection> = { provider: 'mock', model: 'm-off' }
+    const defaultOffDecision: PreStepEffortDecision = { kind: 'enter', messages: [] }
+    expect(await runSkydive(defaultOffSelection, defaultOffDecision)).toBe(defaultOffDecision)
+
+    // Elevated upstream override on an 'off' baseline is stripped rather than raising thinking from off to on.
+    const strippedUpstream = await runSkydive(defaultOffSelection, {
+      kind: 'enter',
+      messages: [],
+      ephemeralEffort: { effort: ReasoningEffortId('xhigh'), reason: 'upstream', preserveExplicitEffort: false },
+    })
+    expect(strippedUpstream.kind === 'enter' ? strippedUpstream.ephemeralEffort : undefined).toBeUndefined()
+
+    // Default effort 'none' must never be elevated to 'minimal' on Skydive.
+    defaultEffort = ReasoningEffortId('none')
+    expect(await runSkydive(defaultOffSelection, defaultOffDecision)).toBe(defaultOffDecision)
+
+    // Explicit reasoningEffort 'off' or 'none' stays untouched even when model default is 'high'.
+    defaultEffort = ReasoningEffortId('high')
+    const explicitOffSelection: Readonly<ModelSelection> = {
+      provider: 'mock',
+      model: 'm-off',
+      reasoningEffort: ReasoningEffortId('off'),
+    }
+    const explicitNoneSelection: Readonly<ModelSelection> = {
+      provider: 'mock',
+      model: 'm-off',
+      reasoningEffort: ReasoningEffortId('none'),
+    }
+    expect(await runSkydive(explicitOffSelection, defaultOffDecision)).toBe(defaultOffDecision)
+    expect(await runSkydive(explicitNoneSelection, defaultOffDecision)).toBe(defaultOffDecision)
   })
 })

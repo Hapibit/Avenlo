@@ -19,7 +19,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './KnowledgeSettingsPage.module.css'
-import type { KnowledgeUiKey, NS } from './locales.ts'
+import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
 import { useDisabledSaveButtonHint } from './save-button-hint.ts'
 
@@ -50,13 +50,15 @@ const FAILURE_REASON_LABEL: Record<NonNullable<KnowledgeOcrInspectionResult['fai
   engine_init_failed: 'ocrFailureEngineInit',
 }
 
-type OcrRuntimeAvailability = 'custom' | 'bundled' | 'lite-unbundled' | 'unknown'
+type OcrRuntimeAvailability = 'custom' | 'bundled' | 'lite-unbundled' | 'probe-failed' | 'unknown'
 
 function resolveOcrRuntimeAvailability(
   configured: boolean,
   ocrStatus: KnowledgeLocalPdfOcrStatus | null,
+  ocrStatusError: Error | null,
 ): OcrRuntimeAvailability {
   if (configured) return 'custom'
+  if (ocrStatusError !== null) return 'probe-failed'
   if (ocrStatus === null) return 'unknown'
   if (ocrStatus.bundledAvailable) return 'bundled'
   if (ocrStatus.source === 'none') return 'lite-unbundled'
@@ -119,15 +121,17 @@ export function KnowledgeOcrSettings({
     activeInspect.current = undefined
   }, [])
 
-  const { data: ocrStatus } = useAbortableResource<KnowledgeLocalPdfOcrStatus | null>(
+  const {
+    data: ocrStatus,
+    loading: ocrStatusLoading,
+    error: ocrStatusError,
+    refresh: retryOcrStatus,
+  } = useAbortableResource<KnowledgeLocalPdfOcrStatus | null>(
     signal => (fetchOcrStatus === undefined ? Promise.resolve(null) : fetchOcrStatus(signal)),
     [fetchOcrStatus, state.configured],
     {
       enabled: fetchOcrStatus !== undefined,
       initialData: null,
-      onError: (error) => {
-        console.debug('[ui-avenlo-knowledge] OCR status probe failed:', error)
-      },
     },
   )
 
@@ -141,8 +145,9 @@ export function KnowledgeOcrSettings({
 
   const runtimeTrimmed = state.runtimeDirectory.text.trim()
   const modelTrimmed = state.modelDirectory.text.trim()
-  const availability = resolveOcrRuntimeAvailability(state.configured, ocrStatus)
+  const availability = resolveOcrRuntimeAvailability(state.configured, ocrStatus, ocrStatusError)
   const bundledReady = availability === 'bundled'
+  const probeFailed = availability === 'probe-failed'
   const allowBundledDiagnose = bundledReady
     && runtimeTrimmed === ''
     && modelTrimmed === ''
@@ -172,7 +177,7 @@ export function KnowledgeOcrSettings({
       if (!controller.signal.aborted) setReport(result)
     } catch (error) {
       if (!controller.signal.aborted) {
-        setDiagnoseError(error instanceof Error ? error.message : String(error))
+        setDiagnoseError(formatKnowledgeError(error, t))
       }
     } finally {
       if (activeInspect.current === controller) {
@@ -182,13 +187,15 @@ export function KnowledgeOcrSettings({
     }
   }
 
-  const badgeTone: TagTone = state.configured || bundledReady ? 'success' : 'neutral'
-  const dotState = state.configured || bundledReady ? 'done' : 'idle'
+  const badgeTone: TagTone = state.configured || bundledReady ? 'success' : probeFailed ? 'warning' : 'neutral'
+  const dotState = state.configured || bundledReady ? 'done' : probeFailed ? 'warning' : 'idle'
   const badgeLabelKey: KnowledgeUiKey = state.configured
     ? 'ocrSettingsConfigured'
     : bundledReady
       ? 'ocrSettingsBundled'
-      : 'ocrSettingsUnconfigured'
+      : probeFailed
+        ? 'ocrSettingsProbeFailed'
+        : 'ocrSettingsUnconfigured'
 
   const handleRuntimeEdit = useCallback((text: string): void => {
     resetDiagnostics()
@@ -262,7 +269,7 @@ export function KnowledgeOcrSettings({
         </div>
       )}
       {diagnoseError !== null && (
-        <p role="alert" className={css.error}>{t('errorPrefix', { message: diagnoseError })}</p>
+        <p role="alert" className={css.error}>{diagnoseError}</p>
       )}
       {report !== null && (
         <div className={css.diagnosticBlock}>
@@ -324,6 +331,16 @@ export function KnowledgeOcrSettings({
         onDiscard={handleDiscard}
       >
         <div className={css.formStack}>
+          {ocrStatusError !== null && (
+            <div className={css.actions}>
+              <p role="alert" className={css.error}>
+                {`${t('ocrStatusProbeFailed')} ${formatKnowledgeError(ocrStatusError, t)}`}
+              </p>
+              <Button variant="outline" size="sm" disabled={ocrStatusLoading} onClick={retryOcrStatus}>
+                {t('retryStatus')}
+              </Button>
+            </div>
+          )}
           {bundledReady ? (
             <>
               <p className={css.callout}>{t('ocrBundledHint')}</p>

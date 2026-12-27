@@ -4,6 +4,7 @@
  * 保障上下文前缀 KV-Cache 100% 稳定。
  */
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
+import { safeXmlJson, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { effectiveRecordDomain } from './store-evolution.ts'
 import type { MemoryDomain, MemoryId, MemoryRecord, MemoryTopicBucketSummary } from './types.ts'
 
@@ -47,27 +48,16 @@ function isSafeForIndex(text: string, detail = ''): boolean {
   }
 }
 
-function sliceSafeUtf16(text: string, maxChars: number): string {
-  if (maxChars <= 0) return ''
-  if (text.length <= maxChars) return text
-  let end = maxChars
-  const lastCode = text.charCodeAt(end - 1)
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-    end -= 1
-  }
-  return text.slice(0, end).trimEnd()
-}
-
 function truncateWithEllipsis(text: string, maxChars: number): string {
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
-  if (maxChars === 1) return sliceSafeUtf16(text, 1)
-  const prefix = sliceSafeUtf16(text, maxChars - 1)
+  if (maxChars === 1) return sliceSafeUtf16(text, 1).trimEnd()
+  const prefix = sliceSafeUtf16(text, maxChars - 1).trimEnd()
   return prefix.length > 0 ? `${prefix}…` : ''
 }
 
 function cleanTextFragment(raw: string): string {
-  return raw.replaceAll(XML_TAG_RE, ' ').replaceAll(/\s+/gu, ' ').trim()
+  return stripUnsafeControlChars(raw).replaceAll(XML_TAG_RE, ' ').replaceAll(/\s+/gu, ' ').trim()
 }
 
 function sanitizeTopic(rawTopic?: string): string {
@@ -191,7 +181,7 @@ function buildBucketHint(
 }
 
 function wrapMemoryIndex(items: readonly MemoryIndexBlockEntry[]): string {
-  return `<memory_index>\n${JSON.stringify(items)}\n</memory_index>`
+  return `<memory_index>\n${safeXmlJson(items)}\n</memory_index>`
 }
 
 function buildOmittedSentinel(omittedBuckets: number, includeHint: boolean): MemoryIndexOmittedSentinel {

@@ -9,11 +9,15 @@
 }
 
 .undoButton {
-  padding: 1px 8px;
-  min-height: 22px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  min-height: 28px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   color: var(--dsw-alias-label-primary);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.3;
 }
 
@@ -25,7 +29,7 @@
 
 .status {
   color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .inlineActionBtn:focus-visible,
@@ -78,7 +82,7 @@
 
 .inlineActionBtn {
   box-sizing: border-box;
-  min-height: 26px;
+  min-height: 28px;
   padding: 2px 8px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   color: var(--dsw-alias-label-secondary);

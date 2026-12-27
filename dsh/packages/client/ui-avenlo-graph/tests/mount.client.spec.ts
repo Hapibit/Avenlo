@@ -307,7 +307,7 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
       const execHeaderButton = f.ctx.slots.entries('conversation.session.header.utilities')
         .find(entry => entry.component === ExecutionGraphButton)
       expect(execHeaderButton).toBeDefined()
-      expect(execHeaderButton?.options.order).toBe(-6)
+      expect(execHeaderButton?.options.order).toBe(-5)
       const execButtonInjected = Reflect.apply(execHeaderButton!.inject!, undefined, []) as { openExecutionGraph(): void }
       execButtonInjected.openExecutionGraph()
       expect(f.openTab).toHaveBeenCalledWith('avenlo-execution-graph')

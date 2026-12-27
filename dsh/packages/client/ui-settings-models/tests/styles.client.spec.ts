@@ -86,4 +86,11 @@ describe('ModelsSection theme styles', () => {
     // branch, and a literal here is a single colour for both themes.
     expect(css).not.toMatch(/var\(--dsw-[a-z0-9-]+\s*,\s*(?:#|rgb|rgba|hsl|hsla)/)
   })
+
+  it('keeps captions at least 12px and enables tabular-nums on the section', () => {
+    for (const [, rawPx] of css.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
+      expect(Number(rawPx)).toBeGreaterThanOrEqual(12)
+    }
+    expect(block('.section')).toContain('font-variant-numeric: tabular-nums')
+  })
 })

@@ -33,14 +33,11 @@ import {
   CHAT_AFFECT_GRACE_MS,
   clamp,
   clearShapeSpeechVisuals,
-  createCoalescedPetMoveDispatcher,
   createInitialPetDocumentState,
   createLocalCommand,
   el,
   findActionMeta,
   findPreferredClip,
-  IDLE_DWELL_MS,
-  isCompanionSilent,
   PET_LABELS,
   pickDefined,
   reasonCode,
@@ -51,6 +48,14 @@ import {
   type Shape,
   type WorkState,
 } from './pet-document-types.ts'
+import {
+  buildAntiRepeatSchedulerPool,
+  computeAdaptiveDwellMs,
+  createPetDocumentMotionHost,
+  createViewportMoveBridge,
+  resolveSulkingFacing,
+  syncPetLivingRigState,
+} from './pet-motion/document-wiring.ts'
 
 export type { PetDocumentOptions } from './pet-document-types.ts'
 
@@ -169,10 +174,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const native = (promise: Promise<void>, sentGeneration: number): void => {
     void promise.catch(() => { if (!state.disposed && state.generation === sentGeneration) setStatus(PET_LABELS.bridgeFailed, 6000) })
   }
-  const moveDispatcher = createCoalescedPetMoveDispatcher({
-    canSend: gen => !state.disposed && state.generation === gen,
-    sendMove: (gen, rect, transient) => api.move(gen, rect, ...(transient === true ? [{ transient: true }] : [])),
-    onError: (gen) => { if (!state.disposed && state.generation === gen) setStatus(PET_LABELS.bridgeFailed, 6000) },
+  const moveBridge = createViewportMoveBridge({
+    api, state, getLayoutCtrl: () => layoutCtrl, setStatus: (text, ttl) => { setStatus(text, ttl) },
   })
   const report = (event: PetDesktopEvent): void => { native(api.report(event), event.generation) }
   const failReminder = (): void => {
@@ -279,43 +282,10 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const heartPulse = createHeartPulseManager(document, container, dom.body, () => layoutCtrl.geometry.normalWindow, () => state.disposed)
 
   syncLivingRigState = (): void => {
-    const shape = state.current
-    const phase = affect.snapshot().phase
-    if (phase !== 'sulking') state.sulkingReportedForEpisode = false
-    const isSleeping = shape === undefined || shape.disposed || shape.sleep !== 'awake'
-    const isSulking = phase === 'sulking', isDragging = shape?.motion !== undefined
-    const isHidden = Boolean(container.hidden) || document.hidden
-    const isPanicHidden = container.dataset.panicHidden === 'true'
-    livingRig.setState({ sleeping: isSleeping, sulking: isSulking, dragging: isDragging, hidden: isHidden, panicHidden: isPanicHidden })
-    const effectiveWorkState: WorkState = shape?.work.state !== undefined && shape.work.state !== 'idle'
-      ? shape.work.state : (state.noticeThinkActive ? 'thinking' : 'idle')
-    livingRig.setBehaviorContext?.(pickDefined({
-      workState: effectiveWorkState,
-      coDrivePhase: state.coDrivePhase,
-      listening: state.listeningRigActive || !dom.composer.hidden,
-      speaking: shape?.callSpeaking === true || state.lastSpeechLevel > 0.02,
-      resting: state.companionState?.resting,
-      sleeping: isSleeping, sulking: isSulking, chatAffect: state.lastChatAffectMood,
-      mood: state.companionState?.mood, anger: state.companionState?.anger, reaction: state.lastExplainReaction,
-    }))
-    if (isSleeping || isHidden || isPanicHidden) {
-      state.lastSpeechLevel = 0; state.listeningRigActive = false
-      livingRig.setSpeechLevel(0, false); livingRig.setListening(false); stageFx.setVoicePulse(0, false)
-    } else {
-      livingRig.setListening(state.listeningRigActive || !dom.composer.hidden)
-    }
-    const wantSleepEmotes = !state.disposed && shape !== undefined && !shape.disposed
-      && (shape.sleep === 'sleeping' || shape.softSleeping) && !isHidden && !isPanicHidden && !isCompanionSilent(state.companionState)
-    if (wantSleepEmotes && state.sleepEmoteTimer === undefined) {
-      state.sleepEmoteTimer = setInterval(() => {
-        if (state.disposed || state.current === undefined || (state.current.sleep !== 'sleeping' && !state.current.softSleeping)) return
-        const metrics = layoutCtrl.getAnchorMetrics()
-        stageFx.pulseMoodEmote('zzz', metrics.centerX + metrics.width * 0.16, Math.max(18, metrics.centerY - metrics.height * 0.34))
-      }, 5500)
-    } else if (!wantSleepEmotes && state.sleepEmoteTimer !== undefined) {
-      clearInterval(state.sleepEmoteTimer); state.sleepEmoteTimer = undefined
-    }
-    syncStatusPill(); syncEdgePeekSuppression()
+    syncPetLivingRigState({
+      document, container, dom, state, phase: affect.snapshot().phase, livingRig, stageFx,
+      getAnchorMetrics: () => layoutCtrl.getAnchorMetrics(), syncStatusPill, syncEdgePeekSuppression,
+    })
   }
 
   const reportTodoCancellation = (error: unknown): void => {
@@ -446,30 +416,18 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     return result.accepted && shape.ambient === command.commandId
   }
 
-  const computeDwellMs = (shape: Shape): number => {
-    if (shape.companionState === undefined && shape.appearance.appearanceId !== 'dsh-pet-original'
-      && shape.appearance.catalog.actions.length < 16) return IDLE_DWELL_MS
-    const energy = clamp(shape.companionState?.mood?.energy ?? 0.58, 0, 1)
-    const sleepy = clamp(shape.companionState?.vitals?.sleepiness ?? affect.snapshot().sleepiness, 0, 1)
-    return Math.round(clamp(3950 - energy * 1150 + sleepy * 950 + (Math.random() - 0.5) * 760, 2500, 5200))
-  }
+  const computeDwellMs = (shape: Shape): number => (
+    computeAdaptiveDwellMs(shape, affect.snapshot().sleepiness, Math.random)
+  )
 
   const scheduleNext = (shape: Shape): void => {
     if (shape.disposed || shape !== state.current || shape.sleep !== 'awake' || shape.callSpeaking
       || shape.work.state !== 'idle' || shape.commands.size > 0 || (shape.ambient !== undefined && !shape.ambientIdle)
       || shape.motion !== undefined || dom.menu.open || !dom.composer.hidden) return
     const frequency = shape.behavior.frequency
-    const available = shape.appearance.catalog.actions.filter(action => !shape.failedLocals.has(action.name))
-    const recentSet = new Set(choreography.recentNames())
-    const hasFresh = (pool: string): boolean => available.some(item => item.pool === pool && !recentSet.has(item.name))
-    const hasFreshTurn = hasFresh('turn'), hasFreshMove = hasFresh('move')
-    const freshCategories = new Set(
-      available.filter(i => i.pool === 'category' && i.category !== undefined && !recentSet.has(i.name)).map(i => i.category),
+    const antiRepeatPool = buildAntiRepeatSchedulerPool(
+      shape.appearance.catalog.actions, shape.failedLocals, choreography.recentNames(),
     )
-    const antiRepeatPool = available.filter(a => a.pool === 'idle'
-      || (a.pool === 'turn' ? !hasFreshTurn || !recentSet.has(a.name)
-        : a.pool === 'move' ? !hasFreshMove || !recentSet.has(a.name)
-          : a.pool === 'category' ? !freshCategories.has(a.category) || !recentSet.has(a.name) : true))
     const config = modulateSchedulerConfig({
       ...shape.appearance.catalog.scheduler,
       top: { idle: frequency.idle, turn: frequency.turn, move: frequency.move },
@@ -484,7 +442,21 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       armNext(shape); return
     }
     if (decision.kind === 'move') {
-      if (playLocal(shape, decision.action, false)) motionRunner.startMove(shape, decision.movement)
+      const preferredDir: 1 | -1 = shape.facing === 'right' ? 1 : -1
+      const allowReverse = !(preferredDir === -1 && decision.action.noMirror === true)
+      const plan = motionRunner.planMove(shape, decision.movement, { allowReverse })
+      if (plan === null) {
+        if (!shape.ambientIdle) enterDwell(shape)
+        else armNext(shape)
+        return
+      }
+      const previousFacing = shape.facing
+      setShapeFacing(shape, plan.dir === 1 ? 'right' : 'left')
+      if (playLocal(shape, decision.action, false)) {
+        motionRunner.startMove(shape, decision.movement, plan, shape.ambient)
+      } else {
+        setShapeFacing(shape, previousFacing)
+      }
       return
     }
     shape.flipFacingOnEnd = decision.kind === 'turn'
@@ -493,21 +465,13 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
 
   const syncFacingWithPrimarySide = (shape: Shape | undefined): void => {
     if (shape === undefined || shape.disposed) return
-    const isSulking = affect.snapshot().phase === 'sulking'
-    const primarySide = shape.companionState?.primarySide
-    let desired: 'left' | 'right' | undefined
-    if (primarySide === 'left' || primarySide === 'right') {
-      desired = isSulking ? (primarySide === 'left' ? 'right' : 'left') : primarySide
-      state.preSulkingFacing = undefined
-    } else if (isSulking) {
-      if (state.preSulkingFacing === undefined) {
-        state.preSulkingFacing = shape.facing
-        desired = shape.facing === 'left' ? 'right' : 'left'
-      }
-    } else if (state.preSulkingFacing !== undefined) {
-      desired = state.preSulkingFacing; state.preSulkingFacing = undefined
-    }
-    if (desired !== undefined) setShapeFacing(shape, desired)
+    const rawSide = shape.companionState?.primarySide
+    const primarySide = rawSide === 'left' || rawSide === 'right' ? rawSide : undefined
+    const resolved = resolveSulkingFacing(
+      shape.facing, primarySide, affect.snapshot().phase === 'sulking', state.preSulkingFacing,
+    )
+    state.preSulkingFacing = resolved.nextPreSulkingFacing
+    if (resolved.desired !== undefined) setShapeFacing(shape, resolved.desired)
   }
 
   const reportSulkingIfEntered = (shape: Shape | undefined): void => {
@@ -660,6 +624,9 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (command.status === 'failed') {
       const isIdle = findActionMeta(shape, command.name)?.role === 'idle'
       state.pendingFollowUpAction = undefined; shape.work.local = undefined
+      if (shape.motion?.kind === 'move' && shape.motion.clipCommandId === command.commandId) {
+        motionRunner.stopMotion(shape)
+      }
       if (!isIdle) shape.failedLocals.add(command.name)
       if (shape.sleep !== 'awake') setSleepPhase(shape, 'awake')
       setStatus('动作播放失败，正在尝试恢复。', 6000)
@@ -718,6 +685,9 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const localCancelled = (shape: Shape, command: PetPlayerReceipt): void => {
     if (shape.ambient === command.commandId) { shape.ambient = undefined; shape.ambientIdle = undefined }
     if (shape.work.local === command.commandId) shape.work.local = undefined
+    if (shape.motion?.kind === 'move' && shape.motion.clipCommandId === command.commandId) {
+      motionRunner.stopMotion(shape)
+    }
     shape.flipFacingOnEnd = false; state.pendingFollowUpAction = undefined; clearTailRush(shape)
     if (shape.sleepTransition) return
     const phase = findActionMeta(shape, command.name)?.sleepPhase
@@ -789,42 +759,22 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     resumeWork(shape)
   }
 
-  const motionRunner = createPetMotionRunner<Shape>({
-    view, container, body: dom.body,
-    getCurrent: () => state.current,
-    getDisplays: () => state.displays,
-    getNormalScreen: () => layoutCtrl.geometry.normalScreen,
-    getCurrentScreen: () => ({ x: state.edgePeekWindowX ?? layoutCtrl.getAnchorScreen().x, y: layoutCtrl.getAnchorScreen().y }),
-    getNormalWindow: () => layoutCtrl.geometry.normalWindow,
-    getViewport: () => layoutCtrl.geometry.viewport,
-    setNormalScreen: (x, y) => { layoutCtrl.geometry.normalScreen.x = x; layoutCtrl.geometry.normalScreen.y = y },
-    workAreas: () => layoutCtrl.workAreas(),
+  const motionRunner = createPetMotionRunner<Shape>(createPetDocumentMotionHost({
+    view, container, body: dom.body, state, layoutCtrl, moveBridge,
     syncLivingRigState: () => { syncLivingRigState() },
-    stopAmbient: (shape) => { stopAmbient(shape) },
-    cancelHostCommands: (shape) => { cancelHostCommands(shape) },
-    playLocal: (shape, action, loop) => playLocal(shape, action, loop),
-    resumeWork: (shape) => { resumeWork(shape) },
+    stopAmbient, cancelHostCommands, playLocal, resumeWork,
     isInteractiveBubbleLock: () => bubbleTimer.isInteractiveLock(),
     setStatus: (text, ttl) => { setStatus(text, ttl) },
     onWallImpact: speed => affect.onWallImpact(speed),
     applyAffectReaction: (shape, reaction, reactionOptions) => { applyAffectReaction(shape, reaction, 0, 0, reactionOptions) },
-    playReactionClip: (shape, reaction) => {
-      if (shape.sleep !== 'awake' || shape.motion !== undefined || shape.commands.size > 0 || shape.callSpeaking) return false
-      const clip = findPreferredClip(shape, reaction.preferredActions)
-      if (clip !== undefined && playLocal(shape, clip, false)) { state.pendingFollowUpAction = reaction.followUpAction; return true }
-      return false
-    },
     onWallImpactEmote: () => {
       const m = layoutCtrl.getAnchorMetrics()
       stageFx.pulseMoodEmote('sweat', m.centerX + m.width * 0.22, Math.max(18, m.centerY - m.height * 0.28))
     },
     onBounceSound: () => { audioCtrl.playTactileSound('bounce') },
     setSlingshotLine: (inputLine) => { stageFx.setSlingshotLine(inputLine) },
-    positionAnchor: (x, y) => { layoutCtrl.positionAnchor(x, y) },
-    moveNative: (targetGen, boundsRect, transient) => { moveDispatcher.move(targetGen, boundsRect, transient) },
-    syncInput: () => { hooks.requestInputSync() },
-    onDragActivated: () => { edgePeekCtrl.onDragStarted() },
-  })
+    requestInputSync: () => { hooks.requestInputSync() },
+  }))
 
   const statusObserver = typeof view.ResizeObserver === 'function'
     ? new view.ResizeObserver(() => { hooks.requestInputSync() }) : undefined
@@ -926,7 +876,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const resetRuntimeTransient = (): void => {
-    failReminder(); closeTodo(); closeHistory(); clearLocalWhisper(); clearChatInputs(); moveDispatcher.reset()
+    layoutCtrl.clearPendingLayout()
+    failReminder(); closeTodo(); closeHistory(); clearLocalWhisper(); clearChatInputs(); moveBridge.reset()
     state.voiceTranscriptPending = false
     state.lastGestureReportedAt.clear(); state.awakeClickTimes.length = 0
     if (state.sleepEmoteTimer !== undefined) { clearInterval(state.sleepEmoteTimer); state.sleepEmoteTimer = undefined }
@@ -991,6 +942,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (receipt.status === 'playing' && shape === state.current && shape.motion?.kind !== 'drag') { layoutCtrl.updateBodyHit(); hooks.requestInputSync() }
     if (receipt.commandId.startsWith('local-')) {
       if (receipt.commandId !== shape.ambient) return
+      if (receipt.status === 'playing') motionRunner.notifyClipPlaying(shape, receipt.commandId)
       if (receipt.status === 'playing' && shape.ambientIdle === 'loading') { shape.ambientIdle = 'playing'; armNext(shape) }
       if (receipt.status === 'ended' || receipt.status === 'failed') localEnded(shape, receipt)
       else if (receipt.status === 'cancelled') localCancelled(shape, receipt)

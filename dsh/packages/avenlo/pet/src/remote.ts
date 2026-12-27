@@ -46,6 +46,12 @@ import type {
 export { readCompanionPosture }
 declare module '@deepseek-ai/cordis' { interface Context { avenloPetUi: PetUiRemote } }
 declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'avenlo-pet': { kind: 'avenlo-pet'; sessionId: SessionId; requestId: string } } }
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    /** Optimistic pet or collection revision does not match persisted state. */
+    'pet/revision-conflict': Record<string, never>
+  }
+}
 
 /** 原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。 */
 export class PetUiRemote extends TypertRemoteService {

@@ -84,7 +84,14 @@ function normalizeCompanionTriggerSql(sql: string): string {
 }
 
 function initCompanionCoreSchema(db: DatabaseSync): void {
+  const memCols = db.prepare('PRAGMA table_info(memories)').all() as { name?: unknown }[]
+  if (memCols.length > 0 && !memCols.some(col => col.name === 'fact_id')) {
+    db.exec('ALTER TABLE memories ADD COLUMN fact_id TEXT;')
+  }
   db.exec(COMPANION_CORE_SCHEMA_SQL)
+  if (db.prepare('SELECT 1 FROM memories WHERE fact_id IS NULL LIMIT 1').get() !== undefined) {
+    db.exec("UPDATE memories SET fact_id = json_extract(payload_json, '$.factId') WHERE fact_id IS NULL;")
+  }
   const rows = db.prepare(
     `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('${TRG_COMPANION_CASCADE_UPDATE_NAME}', '${TRG_COMPANION_CASCADE_DELETE_NAME}')`,
   ).all() as { name?: unknown; sql?: unknown }[]
@@ -154,6 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_commitment_tombstones_norm ON commitment_tombston
 
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
+  fact_id TEXT,
   status TEXT NOT NULL,
   category TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -168,6 +176,8 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS idx_memories_status_scope ON memories(status, scope_kind, scope_id);
 CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at);
+CREATE INDEX IF NOT EXISTS idx_memories_fact_id ON memories(fact_id);
+CREATE INDEX IF NOT EXISTS idx_memories_status_updated ON memories(status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS companion_kv (
   key TEXT PRIMARY KEY,

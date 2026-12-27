@@ -3,30 +3,33 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { EvolutionIntentKind } from './decision-decoder.ts'
-import { isPlainRecord, pickDefined } from './internal-helpers.ts'
+import { pickDefined } from './internal-helpers.ts'
 import {
   BACKGROUND_REVIEW_TIMEOUT_MS, backgroundText, MAX_BACKGROUND_REVIEW_CHARS,
 } from './remote-background-text.ts'
 import {
-  consolidateCues, isSignalAborted, MEMORY_REVIEW_INSTRUCTION, type ObserveSessionEvents,
+  assertOwnerScopeKnown, checkOwnerScopeOverlap, executeConsolidateNow, executeExplainReaction,
+  executeOwnerBackupImport, executeSessionBackupImport, parseSubagentPreviewText,
+} from './remote-backup-helpers.ts'
+import {
+  MEMORY_REVIEW_INSTRUCTION, type ObserveSessionEvents,
 } from './remote-ops.ts'
 import { verifyLocalCardEditDiffs } from './store-policy.ts'
+import { normalizeMemoryExpiryInput } from './store-lifecycle.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
 import type { CreateProspectiveTriggerInput, ProspectiveTrigger } from './prospective-memory.ts'
 import type {
-  ConflictArbitrationAction, MemoryCardEditDiff, MemoryCardScanReport, MemoryCategory, MemoryDecision,
+  ConflictArbitrationAction, MemoryBackupImportInput, MemoryCardEditDiff, MemoryCardScanReport, MemoryCategory, MemoryDecision,
   MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryKind,
-  MemoryLedgerReport, MemoryMastery, MemoryOverview, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan,
+  MemoryLedgerReport, MemoryMastery, MemoryOverview, MemoryOwnerBackupImportInput, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan,
   MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal,
   MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryScope, MemoryView, MemoryWriteResult,
   ResolveConflictResult, SessionMemoryLens, SessionMemoryPolicy,
 } from './types.ts'
 import { memoryView } from './workspace.ts'
-import { isLiveNonSubagentRoot, listLiveRootAgents } from './subagent-bridge.ts'
-import { needsSensitiveConfirmation, defaultScope, defaultScopeKind, refuseSecrets } from './evolution.ts'
-import { isPetEphemeralSession, voiceOriginSessionId } from './cues.ts'
-import { refuseDeniedWrite } from './authority.ts'
+import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
+import { needsSensitiveConfirmation, defaultScope, defaultScopeKind } from './evolution.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { avenloMemoryUi: MemoryUiRemote }
@@ -40,6 +43,7 @@ export {
   PET_CONSOLIDATE_INSTRUCTION,
   type ExtractedConsolidationCandidate,
 } from './remote-ops.ts'
+export type { MemoryBackupImportInput, MemoryOwnerBackupImportInput } from './types.ts'
 
 /** 用户记忆簿；所有查看/更正/忘记均复用原 Host 真源。 */
 export class MemoryUiRemote extends TypertRemoteService {
@@ -83,15 +87,7 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   private ownerOverlap(first: MemoryScope, second: MemoryScope): boolean {
-    const workspace = first.kind === 'workspace' ? first : second.kind === 'workspace' ? second : undefined
-    const session = first.kind === 'session' ? first : second.kind === 'session' ? second : undefined
-    const registry = this.ctx.get('workspaceRegistry')
-    if (workspace === undefined || session === undefined || registry === undefined) throw new Error('memory: 无法核对工作区成员关系。')
-    const memberships = registry.list().filter(w => w.sessionIds.includes(session.sessionId))
-    if (memberships.length > 1) throw new Error('memory: 当前会话具有多个工作区成员关系。')
-    const target = registry.list().find(w => w.id === workspace.workspaceId)
-    if (target === undefined) throw new Error('memory: 原工作区不存在，无法核对成员关系。')
-    return target.sessionIds.includes(session.sessionId)
+    return checkOwnerScopeOverlap(this.ctx, first, second)
   }
 
   private syncStaleSafely(readOnly = false): Promise<boolean> {
@@ -119,10 +115,11 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   private input(agent: Agent, text: string, category: MemoryCategory, scope: MemoryScope, expiresAt?: string): MemoryProposal {
+    const normalizedExpiresAt = normalizeMemoryExpiryInput(expiresAt)
     return {
       text, category, scope,
       source: { sessionId: agent.session.id, seqs: [], detail: '用户在记忆簿直接编辑', nature: 'reported' },
-      ...pickDefined({ expiresAt: expiresAt && expiresAt !== '' ? expiresAt : undefined }),
+      ...pickDefined({ expiresAt: normalizedExpiresAt }),
     }
   }
 
@@ -238,14 +235,7 @@ export class MemoryUiRemote extends TypertRemoteService {
     const combined = this.ownerControl(signal)
     await Promise.resolve()
     if (command.kind === 'remember' || command.kind === 'changeScope') {
-      const scope = command.scope
-      if (scope !== undefined && !this.store.ownerScopeKnown(scope)) {
-        const agents = this.ctx.get('agents')
-        const known = scope.kind === 'session'
-          ? listLiveRootAgents(agents).some(a => a.session.id === scope.sessionId && isLiveNonSubagentRoot(agents, a))
-          : scope.kind === 'workspace' && this.ctx.get('workspaceRegistry')?.list().some(w => w.id === scope.workspaceId)
-        if (!known) throw new Error('memory: 请选择已存在的真实范围。')
-      }
+      assertOwnerScopeKnown(this.ctx, this.store, command.scope)
     }
     return this.store.prepareOwner(command, combined, (first, second) => this.ownerOverlap(first, second))
   }
@@ -362,15 +352,56 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<MemoryWriteResult | { cancelled: true }> {
     this.requireOwner()
     const { combined, view } = this.control(agent, signal)
-    const cleanExpiresAt = expiresAt === '' ? undefined : expiresAt
+    const cleanExpiresAt = normalizeMemoryExpiryInput(expiresAt)
     const inferredKind = defaultScopeKind(text, cleanExpiresAt)
     const selected = scope === undefined ? defaultScope(text, view, cleanExpiresAt) : this.scope(scope, view)
     return this.host.write(
-      this.input(agent, text, category, selected, expiresAt),
+      this.input(agent, text, category, selected, cleanExpiresAt),
       view,
       { agent, signal: combined, view },
       needsSensitiveConfirmation(text) || (scope === 'global' && inferredKind !== 'global'),
     )
+  }
+
+  /**
+   * 会话侧导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。
+   * @param agent - 当前操作所属的主会话 Agent。
+   * @param item - 待导入的备份记忆条目及其结构化元数据。
+   * @param signal - 取消调用的中止信号。
+   * @returns 记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。
+   */
+  @Remote
+  async importMemory(
+    agent: Agent,
+    item: MemoryBackupImportInput,
+    signal: AbortSignal,
+  ): Promise<MemoryWriteResult | { cancelled: true }> {
+    this.requireOwner()
+    const { combined, view } = this.control(agent, signal)
+    return executeSessionBackupImport({
+      agent, item, view, combined, store: this.store, host: this.host,
+      resolveScope: (kind, targetView) => this.scope(kind, targetView),
+      buildInput: (targetAgent, text, category, scope, expiresAt) => this.input(targetAgent, text, category, scope, expiresAt),
+    })
+  }
+
+  /**
+   * Owner 全局视角导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。
+   * @param item - 待导入的备份记忆条目及其结构化元数据。
+   * @param signal - 取消调用的中止信号。
+   * @returns 记忆写入结果，或未产出写入结果时的 `{ cancelled: true }`。
+   */
+  @Remote
+  async importOwnerMemory(
+    item: MemoryOwnerBackupImportInput,
+    signal: AbortSignal,
+  ): Promise<MemoryWriteResult | { cancelled: true }> {
+    this.requireOwner()
+    const combined = this.ownerControl(signal)
+    return executeOwnerBackupImport({
+      ctx: this.ctx, store: this.store, item, combined,
+      overlap: (first, second) => this.ownerOverlap(first, second),
+    })
   }
 
   private executeCorrection(
@@ -596,32 +627,12 @@ export class MemoryUiRemote extends TypertRemoteService {
     skippedReason?: string
   }> {
     this.requireOwner()
-    const combined = this.ownerControl(signal)
-    const effectiveTrigger = trigger === 'compaction' ? 'compaction' : 'manual'
-    const runTrackedConsolidation = (targetId: string, observeFn?: ObserveSessionEvents) => {
-      const task = consolidateCues({
-        ctx: this.ctx, store: this.store, sessionId: targetId, trigger: effectiveTrigger, signal: combined,
-        ...pickDefined({ observe: observeFn, recallStrategy: this.getRecallStrategy?.(), trackBackgroundTask: this.trackBackgroundTask }),
-      })
-      return this.trackBackgroundTask === undefined ? task : this.trackBackgroundTask(task)
-    }
-    const primary = await runTrackedConsolidation(sessionId, this.observe)
-    const callerSession = sessionId.trim()
-    if (isPetEphemeralSession(callerSession) || isSignalAborted(combined)) return primary
-    const petSessionIds = this.store.listPendingPetSessionIds().filter((id) => {
-      const origin = voiceOriginSessionId(id); return origin === undefined || origin === callerSession
+    return executeConsolidateNow({
+      ctx: this.ctx, store: this.store, sessionId, combined: this.ownerControl(signal),
+      ...pickDefined({
+        trigger, observe: this.observe, getRecallStrategy: this.getRecallStrategy, trackBackgroundTask: this.trackBackgroundTask,
+      }),
     })
-    if (petSessionIds.length === 0) return primary
-    const committed = [...primary.committed], drafts = [...primary.drafts]
-    let petConsolidatedAny = false
-    for (const petSessionId of petSessionIds) {
-      if (isSignalAborted(combined)) break
-      const petResult = await runTrackedConsolidation(petSessionId)
-      if (petResult.committed.length > 0 || petResult.drafts.length > 0) {
-        petConsolidatedAny = true; committed.push(...petResult.committed); drafts.push(...petResult.drafts)
-      }
-    }
-    return petConsolidatedAny ? { committed, drafts } : primary
   }
 
   /**
@@ -645,20 +656,6 @@ export class MemoryUiRemote extends TypertRemoteService {
     this.ownerControl(signal)
     await Promise.resolve()
     return this.store.getPetDigest()
-  }
-
-  private parseSubagentPreviewText(payloadJson: string): string {
-    try {
-      const parsed: unknown = JSON.parse(payloadJson)
-      if (isPlainRecord(parsed) && typeof parsed['text'] === 'string') {
-        return parsed['text'].replaceAll(/[\x00-\x1f\x7f]/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 120)
-      }
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) {
-        this.ctx.logger.debug('memory: unexpected subagent proposal payloadJson parse failure: %s', error)
-      }
-    }
-    return ''
   }
 
   /**
@@ -835,7 +832,7 @@ export class MemoryUiRemote extends TypertRemoteService {
     this.control(agent, signal)
     await Promise.resolve()
     const pending = this.store.listPendingSubagentProposals(agent.session.id)
-    const previews = pending.slice(0, 6).map(row => ({ id: row.proposalId, text: this.parseSubagentPreviewText(row.payloadJson) }))
+    const previews = pending.slice(0, 6).map(row => ({ id: row.proposalId, text: parseSubagentPreviewText(this.ctx, row.payloadJson) }))
     return { count: pending.length, previews }
   }
 
@@ -879,26 +876,7 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }> {
     this.requireOwner()
     const { combined, view } = this.control(agent, signal)
-    const label = (payload.title ?? payload.topic ?? '').trim()
-    if (label.length === 0) return { queuedCue: false }
-    const q = label.toLocaleLowerCase()
-    const existing = this.store.listApproved(view).find(row => row.domain === 'study'
-      && (row.topic?.toLocaleLowerCase() === q || (q.length >= 3 && row.text.toLocaleLowerCase().includes(q))))
-    if (existing !== undefined) {
-      await this.store.recordStudyReview(existing.id, payload.kind === 'aha' ? 3 : 1, view, combined)
-      return { updatedRecordId: existing.id, queuedCue: false }
-    }
-    const suffix = payload.detail ? `（${payload.detail.slice(0, 60)}）` : ''
-    const text = payload.kind === 'aha' ? `已初步理解 ${label}${suffix}，待后续间隔复测巩固` : `对 ${label} 存在薄弱理解或卡点${suffix}`
-    refuseSecrets(label); refuseDeniedWrite(label)
-    if (payload.detail !== undefined) { refuseSecrets(payload.detail); refuseDeniedWrite(payload.detail) }
-    const written = await this.store.remember({
-      category: 'user_fact', text, scope: { kind: 'global' }, domain: 'study',
-      kind: payload.kind === 'confused' ? 'weak_concept' : 'template',
-      topic: label.slice(0, 48), mastery: payload.kind === 'confused' ? 'weak' : 'reviewing', trustTier: 'T1_CONFIRMED',
-      source: { sessionId: agent.session.id, seqs: [], detail: payload.kind === 'aha' ? '交互实验台顿悟反馈' : '交互实验台困惑反馈', nature: 'reported' },
-    }, view, combined, { approval: 'explain-reaction' })
-    return { ...pickDefined({ updatedRecordId: written.record?.id }), queuedCue: written.state === 'draft' }
+    return executeExplainReaction({ agent, payload, view, combined, store: this.store })
   }
 
   /**

@@ -968,8 +968,8 @@ it('validates input flags, clamps movement through the window owner and forwards
   expect(primary.webContents.send).toHaveBeenCalledWith(PET_IPC.event,
     { type: 'placement',
       generation: 1,
-      bounds: { x: 9999,
-        y: -9999,
+      bounds: { x: 1600,
+        y: -70,
         width: 320,
         height: 320 } })
   // 多屏包络：副屏（x=-1280）内的移动不再被主屏边界夹回。
@@ -1037,7 +1037,7 @@ it('fits changed configuration to the display work area before sending its layou
   window.webContents.send.mockClear()
   await invoke(PET_IPC.open, primary, { generation: 1, bounds: { x: 100, y: 200, width: 1000, height: 1800 } })
   expect(window.webContents.send).toHaveBeenCalledWith(PET_IPC.message,
-    { type: 'layout', generation: 1, layout: { bounds: { x: 100, y: 0, width: 1000, height: 1080 }, viewport: window.bounds } })
+    { type: 'layout', generation: 1, layout: { bounds: { x: 100, y: 200, width: 1000, height: 1080 }, viewport: window.bounds } })
 })
 
 it('applies a new generation’s dimensions before sending its initialization', async () => {

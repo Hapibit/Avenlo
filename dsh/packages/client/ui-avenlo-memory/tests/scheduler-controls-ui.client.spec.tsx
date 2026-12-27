@@ -137,10 +137,8 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     const saveBtn = within(settingsRegion).getByRole('button', { name: zh.lifeSaveSettings })
     expect(saveBtn).toHaveProperty('disabled', true)
 
-    // 共同里程碑时间轴卡片存在且标记默认初始里程碑
-    const milestonesRegion = screen.getByRole('region', { name: zh.lifeMilestonesTitle })
-    expect(within(milestonesRegion).getByText(zh.lifeMilestoneFirstMeetTitle)).toBeTruthy()
-    expect(within(milestonesRegion).getByText(zh.lifeMilestoneFirstDiaryTitle)).toBeTruthy()
+    // 未传服务端里程碑时不展示旧的本地 5 枚兜底里程碑
+    expect(screen.queryByRole('region', { name: zh.lifeMilestonesTitle })).toBeNull()
 
     view.unmount()
 
@@ -248,6 +246,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     // 身体页签既有控件
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort }))
     })

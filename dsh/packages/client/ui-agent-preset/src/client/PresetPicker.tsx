@@ -49,6 +49,8 @@ export interface PresetPickerProps extends PropsLocale<'settings.agentPreset'> {
   readonly triggerLabel?: string
   /** Side of the trigger the menu opens on. */
   readonly side?: 'top' | 'bottom'
+  /** Cap the scrolling menu viewport at this many row heights. */
+  readonly maxVisibleRows?: number | undefined
   /** Trigger classes. */
   readonly classes: PresetPickerClasses
   /** Content of the label span; the caller owns any animation of it. */
@@ -66,7 +68,7 @@ export interface PresetPickerProps extends PropsLocale<'settings.agentPreset'> {
  * @returns the trigger with its menu once the roster and the shown preset are known, and any pending refusal Toast.
  */
 export function PresetPicker({
-  state, developerTools, select, dismissRefusal, hint, triggerLabel, side, classes, label, notice, t,
+  state, developerTools, select, dismissRefusal, hint, triggerLabel, side, maxVisibleRows, classes, label, notice, t,
 }: PresetPickerProps) {
   const [open, setOpen] = useState(false)
   // The seq keys the banner, so picking the same broken preset twice replays
@@ -122,6 +124,7 @@ export function PresetPicker({
         onSelect={selectPreset}
         align="start"
         {...side === undefined ? {} : { side }}
+        {...maxVisibleRows === undefined ? {} : { maxVisibleRows }}
         portal
         {...classes.anchor === undefined ? {} : { className: classes.anchor }}
         anchor={(

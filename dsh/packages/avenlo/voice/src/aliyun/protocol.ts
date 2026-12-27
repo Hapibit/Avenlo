@@ -220,10 +220,25 @@ function desktopQuickActionToolDefinition(): Record<string, unknown> {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['key', 'scroll', 'open', 'click'] },
-          key: { type: 'string', enum: [...ALLOWED_SKYDIVE_QUICK_KEYS] },
-          direction: { type: 'string', enum: ['up', 'down'] },
-          name: { type: 'string', description: `Unique app or non-destructive control name (<=${String(MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS)} chars).` },
+          action: {
+            type: 'string',
+            enum: ['key', 'scroll', 'open', 'click'],
+            description: 'Quick-action kind: key (requires key), scroll (requires direction), or open/click (requires name).',
+          },
+          key: {
+            type: 'string',
+            enum: [...ALLOWED_SKYDIVE_QUICK_KEYS],
+            description: 'Required when action="key"; non-destructive navigation or Escape key name (omit otherwise).',
+          },
+          direction: {
+            type: 'string',
+            enum: ['up', 'down'],
+            description: 'Required when action="scroll"; vertical scroll direction ("up" or "down", omit otherwise).',
+          },
+          name: {
+            type: 'string',
+            description: `Required when action="open" or "click"; unique app or non-destructive control name (<=${String(MAX_SKYDIVE_STRUCTURED_TARGET_NAME_CHARS)} chars, omit otherwise).`,
+          },
         },
         required: ['action'],
       },

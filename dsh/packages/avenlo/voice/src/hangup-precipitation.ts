@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { isSessionIncognito } from './companion-context.js'
 import type { TranscriptLine } from './handoff.js'
 import { addBoundedSetEntry, asPlainRecord, pickDefined } from './host-utils.js'
 
@@ -84,7 +85,7 @@ export interface VoiceHangupPrecipitationResult {
   readonly attempted: number
   readonly submittedToMemory: number
   readonly submittedToCompanion: number
-  readonly skippedReason?: 'no-meaningful-transcript' | 'no-target-service'
+  readonly skippedReason?: 'no-meaningful-transcript' | 'no-target-service' | 'incognito-session'
 }
 
 function cleanLine(raw: string, maxChars: number): string {
@@ -257,6 +258,14 @@ export async function precipitateVoiceCallOnHangup(options: {
       submittedToMemory: 0,
       submittedToCompanion: 0,
       skippedReason: 'no-meaningful-transcript',
+    }
+  }
+  if (isSessionIncognito(options.ctx, payload.sessionId)) {
+    return {
+      attempted: 0,
+      submittedToMemory: 0,
+      submittedToCompanion: 0,
+      skippedReason: 'incognito-session',
     }
   }
 

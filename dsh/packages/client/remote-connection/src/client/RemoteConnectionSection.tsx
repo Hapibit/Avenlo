@@ -1,10 +1,31 @@
 /** Access address, QR login, and pairing approvals for browser sign-in. */
+import { useCallback, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { Button, IconWarningOutlineMedium, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import {
+  Button,
+  IconEyeOffOutlineRegular,
+  IconEyeOutlineRegular,
+  IconWarningOutlineMedium,
+  StateDot,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteConnectionContentProps } from './slots.ts'
 import { PairingRequests } from './PairingRequests.tsx'
 import css from './RemoteConnectionSection.module.css'
+
+const TOKEN_KEY_PATTERN = '(?:t|%74|%54)(?:o|%6f|%4f)(?:k|%6b|%4b)(?:e|%65|%45)(?:n|%6e|%4e)'
+const ACCESS_TOKEN_PARAM_RE = new RegExp(`([?&#;]${TOKEN_KEY_PATTERN}=)([^&#;]+)`, 'giu')
+const HAS_ACCESS_TOKEN_PARAM_RE = new RegExp(`([?&#;]${TOKEN_KEY_PATTERN}=)([^&#;]+)`, 'iu')
+
+/** Check whether an access address carries a non-empty `token=` query, matrix, or fragment parameter. */
+export function hasRemoteAccessToken(url: string): boolean {
+  return HAS_ACCESS_TOKEN_PARAM_RE.test(url)
+}
+
+/** Redact `token=` values in an access URL for on-screen preview without altering the underlying URL. */
+export function maskRemoteAccessToken(url: string): string {
+  return url.replace(ACCESS_TOKEN_PARAM_RE, '$1••••••')
+}
 
 /** Renderer-derived section data, localized copy, and actions. */
 export type RemoteConnectionSectionProps = RemoteConnectionContentProps & PropsLocale<'remoteConnection'>
@@ -104,6 +125,22 @@ function AccessAddressCard({ t, useRemoteConnection, useLoginLink, copyLink, rel
   const confirmed = deployment !== null && link.phase !== 'unverified' && link.phase !== 'loading'
   const credentialUrl = confirmed && deployment.loginUrlAllowed ? link.url : null
   const http = deployment?.url.startsWith('http:') === true
+  const rawUrl = confirmed ? credentialUrl ?? deployment.url : link.pageOrigin
+  const hasToken = confirmed && hasRemoteAccessToken(rawUrl)
+  const revealKey = hasToken ? rawUrl : null
+  const [revealState, setRevealState] = useState<{ key: string | null; visible: boolean }>({ key: revealKey, visible: false })
+  if (revealState.key !== revealKey) {
+    setRevealState({ key: revealKey, visible: false })
+  }
+  const tokenVisible = revealKey !== null && revealState.key === revealKey && revealState.visible
+  const displayedUrl = hasToken && !tokenVisible ? maskRemoteAccessToken(rawUrl) : rawUrl
+  const handleToggleToken = useCallback(() => {
+    if (revealKey === null) return
+    setRevealState(current => ({
+      key: revealKey,
+      visible: current.key === revealKey ? !current.visible : true,
+    }))
+  }, [revealKey])
   return <section className={css.card} aria-label={t('addressTitle')}>
     <header className={css.header}>
       <h3 className={css.methodTitle}>{t('addressTitle')}</h3>
@@ -114,11 +151,28 @@ function AccessAddressCard({ t, useRemoteConnection, useLoginLink, copyLink, rel
     </>}
     <div className={css.linkRow}>
       <div className={css.linkPreview}>
-        <code className={css.linkUrl}>{confirmed ? credentialUrl ?? deployment.url : link.pageOrigin}</code>
+        <code className={css.linkUrl} data-token-masked={hasToken && !tokenVisible ? 'true' : undefined}>
+          {displayedUrl}
+        </code>
       </div>
-      <Button variant="outline" size="sm" disabled={!confirmed || link.phase === 'copying'} onClick={copyLink}>
-        {t('copyLink')}
-      </Button>
+      <div className={css.linkActions}>
+        {hasToken && (
+          <Button
+            variant="outline"
+            size="sm"
+            className={css.revealButton}
+            icon={tokenVisible ? <IconEyeOffOutlineRegular /> : <IconEyeOutlineRegular />}
+            aria-pressed={tokenVisible}
+            aria-label={t(tokenVisible ? 'hideToken' : 'showToken')}
+            title={t(tokenVisible ? 'hideToken' : 'showToken')}
+            data-token-toggle=""
+            onClick={handleToggleToken}
+          />
+        )}
+        <Button variant="outline" size="sm" disabled={!confirmed || link.phase === 'copying'} onClick={copyLink}>
+          {t('copyLink')}
+        </Button>
+      </div>
     </div>
     {credentialUrl !== null && link.copied && <CredentialWarning t={t} http={http} method="link" />}
   </section>

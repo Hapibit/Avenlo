@@ -7,7 +7,7 @@ import type {
   ObservationAtomicAction,
   ObservationRiskTier,
 } from '@deepseek-ai/dsh-avenlo-observation/types'
-import { Button, Input, StateDot, Tag, type TagTone } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Tag, type TagTone } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useAbortableResource } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { NS, ObservationUiKey } from './locales.ts'
@@ -57,10 +57,10 @@ function applyPreviewParameters(
   raw: string,
   previewValues: Readonly<Record<string, string>> | undefined,
 ): string {
-  if (previewValues === undefined) return raw
-  return raw.replace(PARAM_TOKEN_RE, (full, rawName: string) => {
-    const val = previewValues[rawName.trim()]
-    return val !== undefined && val.length > 0 ? val : full
+  return raw.replace(PARAM_TOKEN_RE, (_full, rawName: string) => {
+    const name = rawName.trim()
+    const val = previewValues?.[name]
+    return val !== undefined && val.length > 0 ? val : name
   })
 }
 
@@ -121,7 +121,7 @@ const SkillParamField = memo(function SkillParamField({
 
   return (
     <label className={css.paramField}>
-      <span className={css.paramFieldName}>{`{{${param}}}`}</span>
+      <span className={css.paramFieldName}>{param}</span>
       <Input
         type="text"
         value={value}
@@ -186,7 +186,9 @@ const SkillRecipeCard = memo(function SkillRecipeCard({
             <Tag tone="outline">{t('skillsStepCount', { count: skill.steps.length })}</Tag>
           </div>
           <p className={css.recipeDesc}>
-            {skill.description.trim().length > 0 ? skill.description : t('skillsNoDescription')}
+            {skill.description.trim().length > 0
+              ? applyPreviewParameters(skill.description, skillParamDrafts)
+              : t('skillsNoDescription')}
           </p>
         </div>
         <div className={css.recipeActions}>
@@ -245,7 +247,7 @@ const SkillRecipeCard = memo(function SkillRecipeCard({
             <span className={css.paramStripLabel}>{t('skillsParametersLabel')}</span>
             {skill.parameters.map(param => (
               <Tag key={param} tone="outline">
-                <span data-avenlo-skill-param={param}>{`{{${param}}}`}</span>
+                <span data-avenlo-skill-param={param}>{param}</span>
               </Tag>
             ))}
           </div>
@@ -289,9 +291,8 @@ const SkillRecipeCard = memo(function SkillRecipeCard({
                       </span>
                     </div>
                     <Tag tone={riskMeta.tone}>
-                      <span className={css.riskBadgeInner} data-avenlo-skill-risk={step.riskTier}>
-                        {step.riskTier === 'R2' && <StateDot state="warning" />}
-                        <span>{t(riskMeta.key)}</span>
+                      <span className={css.riskBadgeText} data-avenlo-skill-risk={step.riskTier}>
+                        {t(riskMeta.key)}
                       </span>
                     </Tag>
                   </div>
@@ -460,34 +461,28 @@ export function ObservationSkillsPanel({
     }
   }, [deleteDesktopSkill, refresh, removeSkillFromUi, t])
 
-  if (skills?.length === 0 && loadError === null && actionError === null) {
-    return deleteDoneMessage === null ? null : <p role="status" className={css.notice}>{deleteDoneMessage}</p>
-  }
+  const isEmpty = skills !== null && skills.length === 0 && loadError === null && actionError === null
 
   return (
     <section className={css.panel} aria-label={t('skillsSectionTitle')} data-avenlo-skills-panel="">
-      <header className={css.panelHeader}>
-        <div className={css.headerMain}>
-          <div className={css.titleRow}>
-            <h3>{t('skillsSectionTitle')}</h3>
-            {skills !== null && (
-              <span className={css.countMeta}>{t('skillsCountBadge', { count: skills.length })}</span>
-            )}
+      {isEmpty ? (
+        <div className={css.emptyRow}>
+          <h3>{t('skillsSectionTitle')}</h3>
+          <span className={css.emptyInline} data-avenlo-skills-empty="">{t('skillsEmptyHint')}</span>
+        </div>
+      ) : (
+        <header className={css.panelHeader}>
+          <div className={css.headerMain}>
+            <div className={css.titleRow}>
+              <h3>{t('skillsSectionTitle')}</h3>
+              {skills !== null && (
+                <span className={css.countMeta}>{t('skillsCountBadge', { count: skills.length })}</span>
+              )}
+            </div>
+            <p className={css.subtitle}>{t('skillsSectionDesc')}</p>
           </div>
-          <p className={css.subtitle}>{t('skillsSectionDesc')}</p>
-        </div>
-        <div className={css.headerActions}>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={loading || deletingId !== null}
-            data-avenlo-skills-refresh=""
-            onClick={handleRefresh}
-          >
-            {t('skillsRefreshButton')}
-          </Button>
-        </div>
-      </header>
+        </header>
+      )}
 
       {loading && skills === null && (
         <p role="status" className={css.loadingNotice}>{t('skillsLoading')}</p>

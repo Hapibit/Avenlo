@@ -47,16 +47,17 @@ export interface QqChatPanelProps {
   readonly locale: QqLocale
   readonly gatewayStatus: QqGatewayStatus
   readonly isLoggedIn: boolean
+  readonly onNavigateToGateway?: (() => void) | undefined
 }
 
 /**
  * Render the 2-pane QQ Chats & Contacts workbench: contact/group sync, trust controls,
  * recent message thread with quote previews, direct message composer, and owner test push.
- * @param props - Tabpanel IDs, Remote bridge, locale, gateway status, and login flag.
+ * @param props - Tabpanel IDs, Remote bridge, locale, gateway status, login flag, and optional gateway navigation callback.
  * @returns Chats and contacts tabpanel element.
  */
 export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
-  const { panelId, tabId, remote, locale, gatewayStatus, isLoggedIn } = props
+  const { panelId, tabId, remote, locale, gatewayStatus, isLoggedIn, onNavigateToGateway } = props
   const copy = useMemo(() => createQqChatTranslator(locale), [locale])
   const searchInputId = useId()
   const composerInputId = useId()
@@ -430,6 +431,12 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   }, [])
 
   const gatewayDisconnected = gatewayStatus !== 'connected' && !isLoggedIn
+  const showDisconnectedGuide = gatewayDisconnected && conversations.length === 0 && messages.length === 0
+  const showDisconnectedBanner = gatewayDisconnected && !showDisconnectedGuide
+  const disconnectedGuideCopy = locale === 'en'
+    ? 'Scan to sign in with QQ to sync friends and groups, view recent threads, and send direct messages.'
+    : '完成 QQ 扫码登录后，即可在此同步好友与群聊、查看消息记录并直接发送。'
+  const connectQqButtonLabel = locale === 'en' ? 'Connect QQ' : '前往连接 QQ'
   let testPushText: string | null = null
   if (testPushReceipt !== null) {
     testPushText = testPushReceipt.delivered
@@ -645,7 +652,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
         {...(chatCss.chatCard ? { className: chatCss.chatCard } : {})}
         title={copy.cardTitle}
         subtitle={copy.cardSubtitle}
-        extra={(
+        extra={showDisconnectedGuide ? undefined : (
           <span className={chatCss.cardHeaderActions}>
             <span className={chatCss.railSummary}>
               {copy.syncedSummary(derivedCounts.friends, derivedCounts.groups)}
@@ -653,9 +660,9 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
           </span>
         )}
       >
-        {(gatewayDisconnected || statusBanner || errorText) && (
+        {(showDisconnectedBanner || statusBanner || errorText) && (
           <div className={chatCss.bannerArea}>
-            {gatewayDisconnected && (
+            {showDisconnectedBanner && (
               <p className={chatCss.statusStrip} data-tone="warning">
                 <span>{copy.gatewayDisconnectedBanner}</span>
               </p>
@@ -673,141 +680,161 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
           </div>
         )}
 
-        <div className={chatCss.splitPane}>
-          <div className={chatCss.contactsRail}>
-            <div className={chatCss.railToolbar}>
-              <div className={chatCss.railHeaderRow}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!remote || syncing}
-                  onClick={handleSyncContactsClick}
-                >
-                  {syncing ? copy.syncingButton : copy.syncButton}
-                </Button>
-                <span className={chatCss.railSummary}>
-                  {copy.conversationCount(conversations.length)}
-                </span>
-              </div>
-
-              <div role="search" className={chatCss.searchForm}>
-                <label htmlFor={searchInputId} className={qqCss.srOnly}>{copy.searchLabel}</label>
-                <Input
-                  id={searchInputId}
-                  type="search"
-                  className={chatCss.searchInput ?? ''}
-                  placeholder={copy.searchPlaceholder}
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  value={searchQuery}
-                  onChange={handleSearchChange}
-                />
-              </div>
-            </div>
-
-            {contactsBody}
-          </div>
-
-          <div className={chatCss.threadPane} role="region" aria-label={copy.messagesRegionLabel}>
-            <div className={chatCss.threadHeader}>
-              <div className={chatCss.threadIdentity}>
-                <h3 className={chatCss.threadTitle}>
-                  {selectedConversation ? selectedConversation.displayName : copy.messagesRegionLabel}
-                </h3>
-                {selectedConversation && (
-                  <div className={chatCss.dotMeta}>
-                    <span>
-                      {selectedConversation.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}
-                    </span>
-                    {selectedConversation.isOwner === true && (
-                      <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>
-                    )}
-                    {selectedConversation.trustStatus !== 'known' && (
-                      <span className={selectedConversation.trustStatus === 'blocked' ? chatCss.blockedInk : undefined}>
-                        {copy.trustLabel(selectedConversation.trustStatus)}
-                      </span>
-                    )}
+        {showDisconnectedGuide ? (
+          <div className={chatCss.disconnectedGuide}>
+            {loadingConversations ? (
+              <p className={chatCss.disconnectedGuideCopy}>{copy.loadingConversations}</p>
+            ) : (
+              <>
+                <h3 className={chatCss.disconnectedGuideTitle}>{copy.emptyNotConnectedTitle}</h3>
+                <p className={chatCss.disconnectedGuideCopy}>{disconnectedGuideCopy}</p>
+                {onNavigateToGateway && (
+                  <div className={chatCss.disconnectedGuideAction}>
+                    <Button variant="primary" onClick={onNavigateToGateway}>
+                      {connectQqButtonLabel}
+                    </Button>
                   </div>
                 )}
-              </div>
-
-              <div className={chatCss.threadActions}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className={chatCss.threadActionBtn}
-                  disabled={!remote || loadingConversations || loadingMessages}
-                  onClick={handleRefreshActive}
-                >
-                  {loadingMessages ? copy.refreshingButton : copy.refreshButton}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className={chatCss.threadActionBtn}
-                  disabled={!remote || testingPush}
-                  onClick={handleTestPushClick}
-                >
-                  {testingPush ? copy.testPushingButton : copy.testPushButton}
-                </Button>
-              </div>
-            </div>
-
-            {testPushText && testPushReceipt && (
-              <div className={chatCss.threadInlineNotice}>
-                <p
-                  role="status"
-                  className={chatCss.statusStrip}
-                  data-tone={testPushReceipt.delivered ? 'success' : 'warning'}
-                >
-                  <span>{testPushText}</span>
-                </p>
-              </div>
+              </>
             )}
+          </div>
+        ) : (
+          <div className={chatCss.splitPane}>
+            <div className={chatCss.contactsRail}>
+              <div className={chatCss.railToolbar}>
+                <div className={chatCss.railHeaderRow}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!remote || syncing}
+                    onClick={handleSyncContactsClick}
+                  >
+                    {syncing ? copy.syncingButton : copy.syncButton}
+                  </Button>
+                  <span className={chatCss.railSummary}>
+                    {copy.conversationCount(conversations.length)}
+                  </span>
+                </div>
 
-            {selectedConversation?.trustStatus === 'blocked' && (
-              <div className={chatCss.threadInlineNotice}>
-                <p className={chatCss.statusStrip} data-tone="warning">
-                  <span>{copy.blockedContactHint}</span>
-                </p>
-              </div>
-            )}
-
-            <div ref={messageScrollRef} className={chatCss.messageScroll}>
-              {messagesBody}
-            </div>
-
-            <div className={chatCss.composerDock}>
-              <form className={chatCss.composerForm} onSubmit={submitManualMessage}>
-                <label htmlFor={composerInputId} className={qqCss.srOnly}>{copy.composerLabel}</label>
-                <div className={chatCss.composerField}>
+                <div role="search" className={chatCss.searchForm}>
+                  <label htmlFor={searchInputId} className={qqCss.srOnly}>{copy.searchLabel}</label>
                   <Input
-                    id={composerInputId}
-                    type="text"
-                    className={chatCss.composerInput ?? ''}
-                    placeholder={copy.composerPlaceholder}
-                    enterKeyHint="send"
-                    value={composerText}
-                    disabled={!remote || !selectedConversation || sending}
-                    onCompositionStart={handleComposerCompositionStart}
-                    onCompositionEnd={handleComposerCompositionEnd}
-                    onKeyDown={onComposerKeyDown}
-                    onChange={handleComposerChange}
+                    id={searchInputId}
+                    type="search"
+                    className={chatCss.searchInput ?? ''}
+                    placeholder={copy.searchPlaceholder}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={searchQuery}
+                    onChange={handleSearchChange}
                   />
                 </div>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  className={chatCss.sendButton}
-                  disabled={!remote || !selectedConversation || sending || composerText.trim().length === 0}
-                >
-                  {sending ? copy.sendingButton : copy.sendButton}
-                </Button>
-              </form>
+              </div>
+
+              {contactsBody}
+            </div>
+
+            <div className={chatCss.threadPane} role="region" aria-label={copy.messagesRegionLabel}>
+              <div className={chatCss.threadHeader}>
+                <div className={chatCss.threadIdentity}>
+                  <h3 className={chatCss.threadTitle}>
+                    {selectedConversation ? selectedConversation.displayName : copy.messagesRegionLabel}
+                  </h3>
+                  {selectedConversation && (
+                    <div className={chatCss.dotMeta}>
+                      <span>
+                        {selectedConversation.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}
+                      </span>
+                      {selectedConversation.isOwner === true && (
+                        <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>
+                      )}
+                      {selectedConversation.trustStatus !== 'known' && (
+                        <span className={selectedConversation.trustStatus === 'blocked' ? chatCss.blockedInk : undefined}>
+                          {copy.trustLabel(selectedConversation.trustStatus)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className={chatCss.threadActions}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={chatCss.threadActionBtn}
+                    disabled={!remote || loadingConversations || loadingMessages}
+                    onClick={handleRefreshActive}
+                  >
+                    {loadingMessages ? copy.refreshingButton : copy.refreshButton}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={chatCss.threadActionBtn}
+                    disabled={!remote || testingPush}
+                    onClick={handleTestPushClick}
+                  >
+                    {testingPush ? copy.testPushingButton : copy.testPushButton}
+                  </Button>
+                </div>
+              </div>
+
+              {testPushText && testPushReceipt && (
+                <div className={chatCss.threadInlineNotice}>
+                  <p
+                    role="status"
+                    className={chatCss.statusStrip}
+                    data-tone={testPushReceipt.delivered ? 'success' : 'warning'}
+                  >
+                    <span>{testPushText}</span>
+                  </p>
+                </div>
+              )}
+
+              {selectedConversation?.trustStatus === 'blocked' && (
+                <div className={chatCss.threadInlineNotice}>
+                  <p className={chatCss.statusStrip} data-tone="warning">
+                    <span>{copy.blockedContactHint}</span>
+                  </p>
+                </div>
+              )}
+
+              <div ref={messageScrollRef} className={chatCss.messageScroll}>
+                {messagesBody}
+              </div>
+
+              <div className={chatCss.composerDock}>
+                <form className={chatCss.composerForm} onSubmit={submitManualMessage}>
+                  <label htmlFor={composerInputId} className={qqCss.srOnly}>{copy.composerLabel}</label>
+                  <div className={chatCss.composerField}>
+                    <Input
+                      id={composerInputId}
+                      type="text"
+                      className={chatCss.composerInput ?? ''}
+                      placeholder={copy.composerPlaceholder}
+                      enterKeyHint="send"
+                      value={composerText}
+                      disabled={!remote || !selectedConversation || sending}
+                      onCompositionStart={handleComposerCompositionStart}
+                      onCompositionEnd={handleComposerCompositionEnd}
+                      onKeyDown={onComposerKeyDown}
+                      onChange={handleComposerChange}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    className={chatCss.sendButton}
+                    disabled={!remote || !selectedConversation || sending || composerText.trim().length === 0}
+                  >
+                    {sending ? copy.sendingButton : copy.sendButton}
+                  </Button>
+                </form>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </HomeCard>
     </div>
   )

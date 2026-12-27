@@ -19,7 +19,7 @@ import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-
 import { memoryId } from './durable.ts'
 import { buildEmergentScenes, deriveMemoryScene, type MemorySceneSummary } from './emergent-scenes.ts'
 import { visible as inScope } from './evolution.ts'
-import { pickDefined } from './internal-helpers.ts'
+import { escapeXmlAngles, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { evaluateMemoryValue, type MemoryValueCandidateInput } from './memory-governance.ts'
 import { scopeKeyOf } from './ops-log.ts'
 import { MemoryRuntimeDb, type PersistedRippleAlertInput } from './runtime-db.ts'
@@ -129,16 +129,22 @@ function extractHistoricalSearchTerms(query: string): string {
     .replace(/(?:请问|告诉我|你还记得|我|你|吗|呢|什么|哪里|在哪|是什么|是多少|怎么|为什么)/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
-  return cleaned.length >= 2 ? cleaned.slice(0, 120) : ''
+  return cleaned.length >= 2 ? sliceSafeUtf16(cleaned, 120) : ''
 }
 
 /** 将命中的历史情景时间线事件格式化为受控提示词块。 */
 export function formatHistoricalEpisodesBlock(episodes: readonly EpisodicEventRecord[]): string {
   if (episodes.length === 0) return ''
   const lines = episodes.slice(0, 5).map((ep, idx) => {
-    const dateTag = (ep.occurredAt.slice(0, 10) || 'unknown').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-    const summary = ep.summary.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-    return `${idx + 1}. [${dateTag}][${ep.kind}] ${summary}`
+    const rawDate = sliceSafeUtf16(stripUnsafeControlChars(ep.occurredAt).replaceAll(/\s+/gu, ' ').trim(), 10) || 'unknown'
+    const dateTag = escapeXmlAngles(rawDate)
+    const kindTag = escapeXmlAngles(
+      sliceSafeUtf16(stripUnsafeControlChars(ep.kind).replaceAll(/\s+/gu, ' ').trim(), 32),
+    )
+    const summary = escapeXmlAngles(
+      sliceSafeUtf16(stripUnsafeControlChars(ep.summary).replaceAll(/\s+/gu, ' ').trim(), 240),
+    )
+    return `${idx + 1}. [${dateTag}][${kindTag}] ${summary}`
   })
   return `<episodic_timeline_history>\n以下是相关的历史情景时间线脉络（仅供参考时间顺序）：\n${lines.join('\n')}\n</episodic_timeline_history>`
 }

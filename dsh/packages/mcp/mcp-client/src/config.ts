@@ -11,6 +11,7 @@ import { DEFAULT_MAX_INSTRUCTION_BYTES, RECONNECT_DEFAULTS } from './connection.
 import type { ReconnectConfig } from './connection.ts'
 import { OAuthSchema } from './oauth-options.ts'
 import type { McpOAuthConfigInput } from './oauth-options.ts'
+import { DEFAULT_READ_CACHE_TTL_MS } from './read-cache.ts'
 import type { Config, StdioConfig, StreamableHttpConfig } from './index.ts'
 
 /** Default timeout for individual MCP tool calls and resource requests (ms). */
@@ -68,6 +69,7 @@ export const StdioSchema = z.object({
   catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
   schemaCompact: z.boolean().default(true),
   freezeToolsDuringSession: z.boolean().default(true),
+  readCacheTtlMs: z.natural().max(Number.MAX_SAFE_INTEGER).default(DEFAULT_READ_CACHE_TTL_MS),
 }) as z<StdioConfigInput, StdioConfig>
 
 /** Schema of {@link StreamableHttpConfig}. */
@@ -88,6 +90,7 @@ export const StreamableHttpSchema = z.object({
   catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
   schemaCompact: z.boolean().default(true),
   freezeToolsDuringSession: z.boolean().default(true),
+  readCacheTtlMs: z.natural().max(Number.MAX_SAFE_INTEGER).default(DEFAULT_READ_CACHE_TTL_MS),
 }) as z<StreamableHttpConfigInput, StreamableHttpConfig>
 /* jscpd:ignore-end */
 

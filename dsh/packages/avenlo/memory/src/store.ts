@@ -7,9 +7,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { getOrCreateStoreBudgetLedger, type BudgetLedger } from './budget-ledger.ts'
-import { loadCoreMemoryState } from './core-memory-dao.ts'
+import { COLD_MEMORY_STATUSES, loadCoreMemoryState, loadMemoryRecordById, loadMemoryRecordsByFactId, loadMemoryRecordsByStatuses } from './core-memory-dao.ts'
 import { CueBuffer } from './cues.ts'
-import { memoryId, type MemoryDocument, type RecentDocument } from './durable.ts'
+import { memoryId, parseScope, type MemoryDocument, type RecentDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { recordVisible, visible as inScope } from './evolution.ts'
 import type { AutonomousRecoveryDraftInput } from './experience.ts'
@@ -24,34 +24,17 @@ import type { MemoryRuntimeDb, SubagentProposalRecord } from './runtime-db.ts'
 import { buildPetDigestSnapshot, formatDueStudyContext, formatRecentContextText, renderVoiceSummaryFromRecords, validateRecentNote, type RecalledContextResult } from './store-context.ts'
 import { StoreContextCoordinator, type StoreContextDeps } from './store-cue.ts'
 import { boundedText, resolveEvolution, uniqueIds, validPreferenceUpdate } from './store-evolution.ts'
-import { executeResolveConflictPairInStore, inspectStoreHealth, listStoreDueStudyReviews, runStoreDreamHygiene, stageAutonomousRecoveryDraftInStore, SubagentSettlementCoordinator, verifyMemoryLedger } from './store-health.ts'
+import { executeResolveConflictPairInStore, flagExpiredShortTermRecordsInDocument, inspectStoreHealth, listStoreDueStudyReviews, runStoreDreamHygiene, stageAutonomousRecoveryDraftInStore, SubagentSettlementCoordinator, verifyMemoryLedger } from './store-health.ts'
 import { executeShortTermPromotionOnFeedback, executeStoreRecordMatchedUsage } from './store-usage-promotion.ts'
-import {
-  applyCausalRollbackInDocument, applyMoveOrPromoteInDocument, applyProposeInDocument, applyStudyReviewInDocument,
-  applyUndoInDocument, buildForgetDualDocPlan, type CausalRollbackOutcome, MemoryReviewRegistry, OwnerPlanRegistry,
-  registerStoreIdleTasks,
-} from './store-lifecycle.ts'
+import { applyCausalRollbackInDocument, applyMoveOrPromoteInDocument, applyProposeInDocument, applyStudyReviewInDocument, applyUndoInDocument, buildForgetDualDocPlan, type CausalRollbackOutcome, type MemoryOwnerRememberMetadata, MemoryReviewRegistry, OwnerPlanRegistry, registerStoreIdleTasks } from './store-lifecycle.ts'
 import { buildConsolidationContext, buildEmbeddingOverviewFields, buildOwnerOverview, buildSessionOverview, buildVisibleEvolutions, cachedOverviewBuild, findAffectedDerivedForDraft, rankCrossWorkspaceRecords, sortApprovedByPriority, validateOverviewParams, type CrossWorkspaceRecallHit } from './store-overview.ts'
 import { StorePersistenceEngine } from './store-persistence.ts'
 import type { MemoryV3Companion } from './v3-companion.ts'
-import {
-  ConsolidationFlightRegistry, type DreamHygieneOptions, isRecentNoteVisibleInView,
-  type MoveOrPromoteUpdate, type ProposeWriteOptions, RECENT_HARD_BYTES, type RememberWriteOptions, resolveScopedView,
-  RevisionObserverHub, SessionPolicyRegistry, validateProposalWriteInputs, WorkspaceLivenessCoordinator,
-} from './store-policy.ts'
+import { ConsolidationFlightRegistry, type DreamHygieneOptions, isRecentNoteVisibleInView, type MoveOrPromoteUpdate, type ProposeWriteOptions, RECENT_HARD_BYTES, type RememberWriteOptions, resolveScopedView, RevisionObserverHub, SessionPolicyRegistry, validateProposalWriteInputs, WorkspaceLivenessCoordinator } from './store-policy.ts'
 import { type BM25CacheStats } from './store-recall.ts'
 import { CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './store-usage.ts'
-import type {
-  ApprovalRecord, ConflictArbitrationAction, MemoryCategory, MemoryCue, MemoryCueStatus, MemoryDecision,
-  MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryEvolutionView, MemoryHealthReport, MemoryId,
-  MemoryIndexEntry, MemoryLedgerReport, MemoryLimits, MemoryOverview, MemoryOwnerCommand,
-  MemoryOwnerFilter, MemoryOwnerPlan, MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem,
-  MemoryPetDigestOptions, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome,
-  MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryReview, MemoryScope, MemoryTopicBucketSummary,
-  MemoryView, MemoryWriteResult, RecentNote, RecentNoteInput, RecentWriter, ResolveConflictResult,
-  SessionMemoryLens, SessionMemoryPolicy,
-} from './types.ts'
-import { memoryValidity } from './validity.ts'
+import type { ApprovalRecord, ConflictArbitrationAction, MemoryCategory, MemoryCue, MemoryCueStatus, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryEvolutionView, MemoryHealthReport, MemoryId, MemoryIndexEntry, MemoryLedgerReport, MemoryLimits, MemoryOverview, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan, MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryReview, MemoryScope, MemoryTopicBucketSummary, MemoryView, MemoryWriteResult, RecentNote, RecentNoteInput, RecentWriter, ResolveConflictResult, SessionMemoryLens, SessionMemoryPolicy } from './types.ts'
+import { isRecordValidAtTime, memoryValidity } from './validity.ts'
 import type { WriteGateSnapshot } from './write-gate.ts'
 
 export { computeEbbinghausScore } from './store-evolution.ts'
@@ -76,35 +59,24 @@ export class MemoryStore {
   private debugLogger?: ((message: string, ...args: unknown[]) => void) | undefined
 
   private constructor(
-    private readonly directory: string,
-    dbPath: string,
-    cardsExportDir: string,
-    coreDb: AvenloCoreDbService,
-    memories: MemoryDocument,
-    recent: RecentDocument,
-    docRev: number,
-    commitSeq: number,
-    limits: MemoryLimits,
-    private readonly resolveView?: (sessionId: SessionId) => MemoryView,
+    private readonly directory: string, dbPath: string, cardsExportDir: string, coreDb: AvenloCoreDbService,
+    memories: MemoryDocument, recent: RecentDocument, docRev: number, commitSeq: number, hasDiskOnlyColdRows: boolean,
+    limits: MemoryLimits, private readonly resolveView?: (sessionId: SessionId) => MemoryView,
     preferences: MemoryPreferencesDocument = emptyPreferences(),
-    private readonly onMemoryChanged?: (detail: {
-      readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
-      readonly affectedIds?: readonly MemoryId[]
-    }) => void,
+    private readonly onMemoryChanged?: (detail: { readonly kind: 'forget' | 'correct' | 'undo' | 'revert'; readonly affectedIds?: readonly MemoryId[] }) => void,
     private readonly onMemoryUpdated?: (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => void,
-    resolveEmbedding?: () => ResolvedMemoryEmbedding,
-    private readonly cueBuffer?: CueBuffer,
-    onCueChanged?: () => void,
+    resolveEmbedding?: () => ResolvedMemoryEmbedding, private readonly cueBuffer?: CueBuffer, onCueChanged?: () => void,
   ) {
     this.contextCoord = new StoreContextCoordinator(() => this.contextDeps())
     this.persistence = new StorePersistenceEngine({
-      dbPath, cardsExportDir, coreDb, memories, recent, preferences, docRev, commitSeq, limits,
+      dbPath, cardsExportDir, coreDb, memories, recent, preferences, docRev, commitSeq, hasDiskOnlyColdRows, limits,
       liveness: this.liveness, revisionHub: this.revisionHub,
       getSessionPolicyEpoch: () => this.sessionPolicyRegistry.currentPolicyEpoch,
       ...pickDefined({ resolveEmbedding, cueBuffer, onMemoryChanged, onMemoryUpdated, onCueChanged }),
     })
     this.budgetLedger = getOrCreateStoreBudgetLedger(dbPath)
     this.idleScheduler = new MemoryIdleScheduler({ budgetLedger: this.budgetLedger })
+    const isFactPinned = (factId: MemoryId) => this.persistence.prefByFactId.get(factId)?.pinned === true
     registerStoreIdleTasks(this.idleScheduler, {
       runCoreDbMaintenance: () => { this.persistence.coreDb.runIdleMaintenance() },
       getMemories: () => this.memories, inspectHealth: () => this.inspectHealth(), getRecord: id => this.get(id),
@@ -112,6 +84,10 @@ export class MemoryStore {
       isTombstoned: (text, scope) => this.persistence.v3.isTombstoned(text, scope),
       getCommitSeq: () => this.persistence.commitSeq, getPolicyEpoch: () => this.policyEpoch,
       mutateDraftOnly: (change, sig, gate) => this.mutateDraftOnly(change, sig, undefined, gate),
+      isFactPinned,
+      cleanupExpiredShortTermIds: (ids, sig, gate) => this.persistence.mutate(
+        doc => flagExpiredShortTermRecordsInDocument(doc, ids, isFactPinned), sig, undefined, undefined, { cloneMode: 'hot-only', ...pickDefined({ writeGate: gate }) },
+      ),
       isEmbeddingEnabled: () => this.persistence.resolveEmbeddingFn().mode !== 'lexical',
       getPendingBackfillIds: () => this.persistence.semanticIndex.getPendingBackfillIds(),
       warmVectorsAsync: (sig, maxCards) => this.warmVectorsAsync(sig, maxCards),
@@ -164,8 +140,12 @@ export class MemoryStore {
   unmuteRecordForSession(sid: SessionId, id: MemoryId): SessionMemoryPolicy { return this.sessionPolicyRegistry.unmuteRecord(sid, id) }
   /** 会话销毁时清理其临时内存记忆策略。 */
   clearSessionPolicy(sessionId: SessionId): void { this.sessionPolicyRegistry.clear(sessionId) }
-  /** 为 AI 召回与上下文投影附加当前会话临时策略。 */
-  applySessionPolicyToView(view: MemoryView): MemoryView { return this.sessionPolicyRegistry.applyToView(view) }
+  /** 为 AI 召回、工具操作与上下文投影附加当前会话临时策略（保留调用方显式值，缺省时补齐会话策略）。 */
+  applySessionPolicyToView(view: MemoryView): MemoryView {
+    const applied = this.sessionPolicyRegistry.applyToView(view)
+    if (view.lens === undefined && view.mutedIds === undefined) return applied
+    return { ...applied, ...pickDefined({ lens: view.lens, mutedIds: view.mutedIds }) }
+  }
 
   /** 热配置更新后清理缓存并通知界面订阅者刷新状态。 */
   notifyConfigChanged(): void { this.persistence.changed() }
@@ -180,17 +160,13 @@ export class MemoryStore {
   /** 同步订阅本实例修订序号变化通知。 */
   subscribeRevisions(listener: () => void): () => void { return this.revisionHub.subscribe(listener) }
   /** 读取当前生效的召回路由模式。 */
-  recallMode(): NonNullable<MemoryOverview['recallMode']> {
-    return this.persistence.resolveEmbeddingFn().mode === 'lexical' ? 'keyword' : 'hybrid-configured'
-  }
+  recallMode(): NonNullable<MemoryOverview['recallMode']> { return this.persistence.resolveEmbeddingFn().mode === 'lexical' ? 'keyword' : 'hybrid-configured' }
   /** 注册运行时可热切换的召回策略读取器。 */
   setRecallStrategyResolver(fn: () => MemoryRecallStrategy): void { this.getRecallStrategyFn = fn }
   /** 注册宿主调试日志回调，用于非中止回退的轻量可观测性。 */
   setDebugLogger(fn: (message: string, ...args: unknown[]) => void): void { this.debugLogger = fn }
   /** 注册工作区纯 Node.js 多锚定身份（供明文卡片分目录）。 */
-  registerWorkspaceAnchor(workspaceId: string, identity: WorkspaceAnchorIdentity): void {
-    this.liveness.registerAnchor(workspaceId, identity)
-  }
+  registerWorkspaceAnchor(wsId: string, identity: WorkspaceAnchorIdentity): void { this.liveness.registerAnchor(wsId, identity) }
   /** 注册工作区物理根目录（供代码锚点活性检测与技术栈清单解析）。 */
   registerWorkspaceRoot(workspaceId: WorkspaceId | string, rootPath: string): void { this.liveness.registerRoot(workspaceId, rootPath) }
   /** 注册可选的延迟工作区物理根目录解析器。 */
@@ -200,9 +176,7 @@ export class MemoryStore {
   /** 主动失效代码锚点活性与工作区技术栈清单缓存。 */
   invalidateCodeLivenessCache(workspaceRoot?: string): void { this.liveness.invalidateCache(workspaceRoot) }
   /** 检测单条记忆所锚定的工作区代码路径是否已发生物理漂移。 */
-  isRecordCodeDrifted(record: MemoryRecord, dirMtimeMemo?: Map<string, number>): boolean {
-    return this.liveness.isRecordCodeDrifted(record, dirMtimeMemo)
-  }
+  isRecordCodeDrifted(rec: MemoryRecord, memo?: Map<string, number>): boolean { return this.liveness.isRecordCodeDrifted(rec, memo) }
   /** 返回当前实时生效的嵌入路由解析结果。 */
   getResolvedEmbedding(): ResolvedMemoryEmbedding { return this.persistence.resolveEmbeddingFn() }
 
@@ -214,16 +188,10 @@ export class MemoryStore {
 
   /** 打开绑定至目录或显式 `.sqlite` 路径的唯一拥有者，从 `avenlo-core.sqlite` 恢复水印与线索环形缓冲，不覆盖损坏库。 */
   static async open(
-    dirOrDbPath: string,
-    limits: MemoryLimits = {},
-    resolveView?: (sessionId: SessionId) => MemoryView,
-    onMemoryChanged?: (detail: {
-      readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
-      readonly affectedIds?: readonly MemoryId[]
-    }) => void,
+    dirOrDbPath: string, limits: MemoryLimits = {}, resolveView?: (sessionId: SessionId) => MemoryView,
+    onMemoryChanged?: (detail: { readonly kind: 'forget' | 'correct' | 'undo' | 'revert'; readonly affectedIds?: readonly MemoryId[] }) => void,
     onMemoryUpdated?: (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => void,
-    resolveEmbedding?: () => ResolvedMemoryEmbedding,
-    onCueChanged?: () => void,
+    resolveEmbedding?: () => ResolvedMemoryEmbedding, onCueChanged?: () => void,
     options?: { readonly coreDb?: AvenloCoreDbService; readonly cardsExportDir?: string },
   ): Promise<MemoryStore> {
     const dbPath = resolveCoreDbPath(dirOrDbPath)
@@ -237,7 +205,8 @@ export class MemoryStore {
     const cueBuffer = await CueBuffer.open(dbPath, () => { instanceHolder.store?.notifyCueChanged() }, coreDb)
     const store = new MemoryStore(
       storageDir, dbPath, cardsExportDir, coreDb, loaded.memories, loaded.recent, loaded.docRev, loaded.commitSeq,
-      limits, resolveView, loaded.preferences, onMemoryChanged, onMemoryUpdated, resolveEmbedding, cueBuffer, onCueChanged,
+      loaded.hasDiskOnlyColdRows === true, limits, resolveView, loaded.preferences, onMemoryChanged, onMemoryUpdated,
+      resolveEmbedding, cueBuffer, onCueChanged,
     )
     store.persistence.hydrateWatermarks(loaded.commitSeq)
     await store.persistence.reconcileForgottenState()
@@ -362,28 +331,34 @@ export class MemoryStore {
     return this.remember(input, view, signal, options)
   }
 
-  /** 精确读取当前有效现状条目，不返回草稿、旧值或失效摘要。 */
+  /** 精确读取当前有效现状条目，不返回草稿、旧值或失效摘要（工作内存缺失且存在磁盘冷层时透明回退 SQLite 索引查询）。 */
   get(id: MemoryId, view?: MemoryView): MemoryRecord | undefined {
-    const resolvedView = this.resolveOpt(view)
-    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories)
-    const row = byId.get(id)
-    return row !== undefined && isValid(id) && (resolvedView === undefined || recordVisible(row, resolvedView))
-      ? this.usageTracker.overlayUsage(row) : undefined
+    const resolvedView = this.resolveOpt(view), nowMs = Date.now()
+    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories, nowMs), row = byId.get(id)
+    if (row !== undefined) {
+      const ok = isValid(id) && isRecordValidAtTime(row, nowMs) && (resolvedView === undefined || recordVisible(row, resolvedView))
+      return ok ? this.usageTracker.overlayUsage(row) : undefined
+    }
+    if (!this.persistence.hasDiskOnlyColdRows) return undefined
+    const cold = loadMemoryRecordById(this.persistence.coreDb, id)
+    if (cold === undefined || cold.status !== 'active' || !isRecordValidAtTime(cold, nowMs)) return undefined
+    if (cold.expiresAt !== undefined && Date.parse(cold.expiresAt) <= nowMs) return undefined
+    return resolvedView === undefined || recordVisible(cold, resolvedView) ? this.usageTracker.overlayUsage(cold) : undefined
   }
-  /** 读取当前视图可见的有效现状或被替代历史条目（排除已遗忘/删除/失效/过期/草稿）。 */
+  /** 读取当前视图可见的有效现状或被替代历史条目（支持磁盘冷层按主键索引透明回退）。 */
   getVisibleRecordIncludingHistorical(id: MemoryId, view?: MemoryView): MemoryRecord | undefined {
     const resolvedView = this.resolveOpt(view)
-    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories)
-    const row = byId.get(id)
+    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories), inRam = byId.get(id)
+    const row = inRam ?? (this.persistence.hasDiskOnlyColdRows ? loadMemoryRecordById(this.persistence.coreDb, id) : undefined)
     if (row === undefined || (resolvedView !== undefined && !recordVisible(row, resolvedView))) return undefined
-    return (isValid(id) || row.status === 'superseded') ? this.usageTracker.overlayUsage(row) : undefined
+    const liveValid = inRam !== undefined ? isValid(id) : row.status === 'active'
+    return (liveValid || row.status === 'superseded') ? this.usageTracker.overlayUsage(row) : undefined
   }
   /** 读取允许用户显式忘记/标记失效的条目（含活跃、疑似过时与待复核）。 */
   getForgettable(id: MemoryId, view?: MemoryView): MemoryRecord | undefined {
     const resolvedView = this.resolveOpt(view)
-    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories)
-    const row = byId.get(id)
-    if (row === undefined || (resolvedView !== undefined && !inScope(row.scope, resolvedView))) return undefined
+    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories), row = byId.get(id)
+    if (row === undefined || (resolvedView !== undefined && !recordVisible(row, resolvedView))) return undefined
     return (isValid(id) || row.status === 'stale_suspect' || row.status === 'needs_reverify')
       ? this.usageTracker.overlayUsage(row) : undefined
   }
@@ -391,9 +366,7 @@ export class MemoryStore {
   hasLiveMemory(rawId: string): boolean {
     const trimmed = rawId.trim()
     if (trimmed.length === 0) return false
-    const id = memoryId(trimmed)
-    const { byId, isValid } = this.recallEngine.getLiveIndex(this.memories)
-    const row = byId.get(id)
+    const id = memoryId(trimmed), { byId, isValid } = this.recallEngine.getLiveIndex(this.memories), row = byId.get(id)
     return row !== undefined && (isValid(id) || row.status === 'stale_suspect' || row.status === 'needs_reverify')
   }
 
@@ -443,10 +416,18 @@ export class MemoryStore {
     return (await this.recallDetailed(query, view, category, limit, signal)).records
   }
 
-  /** 列出当前视图可见全部历史记录（不刷用量）。 */
+  /** 列出当前视图可见全部历史记录（不刷用量；存在磁盘冷层时合并冷层行）。 */
   history(view: MemoryView): MemoryRecord[] {
     const resolvedView = this.resolve(view)
-    return this.memories.records.filter(row => inScope(row.scope, resolvedView)).map(row => this.usageTracker.overlayUsage(row))
+    let allRecords: readonly MemoryRecord[] = this.memories.records
+    if (this.persistence.hasDiskOnlyColdRows) {
+      const merged = new Map<MemoryId, MemoryRecord>(this.memories.records.map(r => [r.id, r]))
+      for (const cold of loadMemoryRecordsByStatuses(this.persistence.coreDb, COLD_MEMORY_STATUSES)) {
+        if (!merged.has(cold.id)) merged.set(cold.id, cold)
+      }
+      allRecords = [...merged.values()]
+    }
+    return allRecords.filter(row => inScope(row.scope, resolvedView)).map(row => this.usageTracker.overlayUsage(row))
   }
   /** 读取当前范围可见且关联事实有效的近期要点。 */
   recentNotes(view: MemoryView): RecentNote[] {
@@ -482,8 +463,8 @@ export class MemoryStore {
 
   /** 列出当前视图下有效长期记忆副本，按创建时间倒序并叠加派生统计。 */
   listApproved(view?: MemoryView): MemoryRecord[] {
-    const resolvedView = this.resolveOpt(view), active = memoryValidity(this.memories)
-    return this.memories.records.filter(r => active(r.id) && recordVisible(r, resolvedView))
+    const resolvedView = this.resolveOpt(view), nowMs = Date.now(), { isValid } = this.recallEngine.getLiveIndex(this.memories, nowMs)
+    return this.memories.records.filter(r => isValid(r.id) && isRecordValidAtTime(r, nowMs) && recordVisible(r, resolvedView))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
       .map(r => this.usageTracker.overlayUsage(r))
   }
@@ -514,7 +495,12 @@ export class MemoryStore {
   }
   /** 捕获用户将看到的精确草稿审阅快照（供受信 Host 问答链使用）。 */
   createReview(input: MemoryId | readonly MemoryId[], view?: MemoryView): MemoryReview {
-    return this.reviewRegistry.createReview(this.memories, input, this.resolveOpt(view))
+    const resolvedView = this.resolveOpt(view), review = this.reviewRegistry.createReview(this.memories, input, resolvedView)
+    const muted = resolvedView?.mutedIds
+    const hitsMuted = muted !== undefined && review.drafts.some(d =>
+      [d.replaces, ...(d.merge ?? []), ...(d.derivedFrom ?? [])].some(id => id !== undefined && muted.has(id)))
+    if (hitsMuted) { this.reviewRegistry.consume(review); throw new Error('memory: 草稿引用已不可见。') }
+    return review
   }
 
   async completeReview(review: MemoryReview, decision: MemoryDecision, signal?: AbortSignal): Promise<MemoryDecision> {
@@ -552,7 +538,8 @@ export class MemoryStore {
   }
   /** 检查库中是否已有此真实作用域。 */
   ownerScopeKnown(scope: MemoryScope): boolean {
-    return scope.kind === 'global' || [...this.memories.records, ...this.memories.drafts].some(r => isDeepStrictEqual(r.scope, scope))
+    const parsed = parseScope(scope)
+    return parsed.kind === 'global' || [...this.memories.records, ...this.memories.drafts].some(r => isDeepStrictEqual(r.scope, parsed))
   }
 
   ownerOverview(
@@ -591,26 +578,26 @@ export class MemoryStore {
     return this.persistence.commitOwnerPreference({
       id, update, expected, signal,
       ...pickDefined({
-        assertVisible: view === undefined
-          ? undefined
-          : (record: MemoryRecord) => { if (!inScope(record.scope, this.resolve(view))) throw new Error('memory: 事实在此会话中不可见。') },
+        assertVisible: view === undefined ? undefined : (record: MemoryRecord) => {
+          if (!inScope(record.scope, this.resolve(view))) throw new Error('memory: 事实在此会话中不可见。')
+        },
       }),
     })
   }
-
   /** 准备一次性精确 Owner 变更预览，不写文件。 */
   prepareOwner(
-    command: MemoryOwnerCommand, signal: AbortSignal, scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean,
+    command: MemoryOwnerCommand,
+    signal: AbortSignal,
+    scopeOverlap?: (first: MemoryScope, second: MemoryScope) => boolean,
+    rememberMetadata?: MemoryOwnerRememberMetadata,
   ): MemoryOwnerPlan {
     return this.ownerPlanRegistry.prepare({
       memories: this.memories, command, signal,
       effectiveUseCountOf: row => this.usageTracker.effectiveUseCountOf(row),
       effectiveLastUsedAtOf: row => this.usageTracker.effectiveLastUsedAtOf(row),
-      resolveWorkspaceRoot: wsId => this.resolveWorkspaceRoot(wsId),
-      ...pickDefined({ scopeOverlap }),
+      resolveWorkspaceRoot: wsId => this.resolveWorkspaceRoot(wsId), ...pickDefined({ scopeOverlap, rememberMetadata }),
     })
   }
-
   /** 丢弃待确认的 Owner 预览计划。 */
   cancelOwner(id: string): void { this.ownerPlanRegistry.cancel(id) }
   /** 消费并原子提交一次性 Owner 预览计划。 */
@@ -661,24 +648,20 @@ export class MemoryStore {
 
   /** 删除单条近期要点；传入视图时要求该要点对当前会话可见。 */
   async removeRecentNote(id: string, signal?: AbortSignal, view?: MemoryView): Promise<boolean> {
-    return this.mutateVisibleRecentNote(
-      id, signal, view, 'memory: 近期要点不可见，无法删除。',
-      (notes, index) => { notes.splice(index, 1); return true }, () => false,
-    )
+    return this.mutateVisibleRecentNote(id, signal, view, 'memory: 近期要点不可见，无法删除。', (n, i) => { n.splice(i, 1); return true }, () => false)
   }
   /** 撤回单条近期要点的跨会话共享，收敛回 `sharing = 'session'`。 */
   async unshareRecentNote(id: string, signal?: AbortSignal, view?: MemoryView): Promise<RecentNote> {
     return this.mutateVisibleRecentNote(
       id, signal, view, 'memory: 近期要点不可见，无法修改共享范围。',
-      (_notes, _index, target) => { target.sharing = 'session'; return structuredClone(target) },
+      (_n, _i, target) => { target.sharing = 'session'; return structuredClone(target) },
       () => { throw new Error('memory: 近期要点不存在或已被清理。') },
     )
   }
   /** 返回仅可追加近期条目的受限写入能力。 */
   recentWriter(): RecentWriter {
-    return Object.freeze({ append: (input: RecentNoteInput, signal?: AbortSignal) => this.appendRecent(input, signal) })
+    return Object.freeze({ append: (input: RecentNoteInput, sig?: AbortSignal) => this.appendRecent(input, sig) })
   }
-
   /** 持久追加近期要点并验证依赖事实与总上下文字节限制。 */
   async appendRecent(
     input: RecentNoteInput, signal?: AbortSignal, view?: MemoryView, verifiedSourceText?: string, confirmed = false,
@@ -692,18 +675,17 @@ export class MemoryStore {
     if (Buffer.byteLength(formatRecentContextText([note])) > this.persistence.maxBytes) {
       return Promise.reject(new Error('memory: recent note exceeds complete context byte limit'))
     }
-    return this.persistence.mutateRecent((document) => {
-      this.validateRecent(input, view, verifiedSourceText)
-      document.notes.push(note)
-      return note
+    return this.persistence.mutateRecent((doc) => {
+      this.validateRecent(input, view, verifiedSourceText); doc.notes.push(note); return note
     }, signal)
   }
-
   /** 校验待写入近期要点的关联长期事实与敏感内容约束。 */
   validateRecent(input: RecentNoteInput, view?: MemoryView, verifiedSourceText?: string): void {
-    validateRecentNote(this.memories, input, this.resolveOpt(view), verifiedSourceText)
+    const resolvedView = this.resolveOpt(view)
+    if (resolvedView?.lens === 'incognito') throw new Error('memory: 当前会话已开启无痕模式，禁止写入近期要点。')
+    if (resolvedView?.mutedIds !== undefined && (input.memoryIds ?? []).some(id => resolvedView.mutedIds?.has(id) === true)) throw new Error('memory: 近期引用已不在当前可见范围。')
+    validateRecentNote(this.memories, input, resolvedView, verifiedSourceText)
   }
-
   /** 为实时语音会话生成当前可见范围内的有界多行摘要。 */
   renderVoiceSummary(view: MemoryView, maxItems = 10, maxChars = 1000): string {
     return renderVoiceSummaryFromRecords(this.listApproved(view), this.preferences.items, maxItems, maxChars)
@@ -898,10 +880,7 @@ export class MemoryStore {
   /** 将指定线索标记为已完成巩固，并可选记录当日做梦日期。 */
   async markCuesConsolidated(
     cueIds: readonly string[], options?: { sessionId?: string; dreamDay?: string }, signal?: AbortSignal,
-  ): Promise<void> {
-    return this.cueBuffer?.markConsolidated(cueIds, options, signal)
-  }
-
+  ): Promise<void> { return this.cueBuffer?.markConsolidated(cueIds, options, signal) }
   /** 从已核准全局记忆及安全线索提取桌宠脱敏短摘及最早失效时刻。 */
   getPetDigestSnapshot(
     now = Date.now(), options?: MemoryPetDigestOptions,
@@ -920,7 +899,6 @@ export class MemoryStore {
     const { contentGeneration: c, prefsGeneration: p } = this.persistence
     return `${c}:${this.revisionHub.currentRevision}:${p}:${this.usageTracker.overlayRevision}:${this.cueBuffer?.getRevision() ?? 0}`
   }
-
   /** 获取当前实例最新单调提交序列号。 */
   getCommitSeq(): number { return this.persistence.commitSeq }
   /** 当前存储实例唯一标识（用于跨端领域通知防自触发）。 */
@@ -946,12 +924,24 @@ export class MemoryStore {
   /** 跨进程水位线检查并在磁盘领先时同步内存快照。 */
   async syncIfStaleOnDisk(opts?: { readonly readOnly?: boolean }): Promise<boolean> { return this.persistence.syncIfStaleOnDisk(opts) }
 
-  /** 跨 60 天版本级前向因果闭包回滚并恢复旧版本。 */
+  /** 跨 60 天版本级前向因果闭包回滚并恢复旧版本（含磁盘冷层目标与同事实演进链按需回填）。 */
   async rollbackCausalClosure(targetTxIdOrRecordId: string, view?: MemoryView, signal?: AbortSignal): Promise<CausalRollbackOutcome> {
-    const outcome = await this.persistence.mutate(document => applyCausalRollbackInDocument({
-      document, targetTxIdOrRecordId, anchorLabelForScope: scope => this.liveness.anchorLabelForScope(scope),
-      ...pickDefined({ resolvedView: this.resolveOpt(view) }),
-    }), signal, undefined, 'COMPENSATE')
+    const outcome = await this.persistence.mutate((document) => {
+      const extraRecords: MemoryRecord[] = []
+      if (this.persistence.hasDiskOnlyColdRows) {
+        const present = new Set(document.records.map(r => r.id)), targetId = memoryId(targetTxIdOrRecordId)
+        const targetRec = document.records.find(r => r.id === targetId) ?? loadMemoryRecordById(this.persistence.coreDb, targetId)
+        if (targetRec !== undefined) {
+          for (const chainRow of loadMemoryRecordsByFactId(this.persistence.coreDb, targetRec.factId)) {
+            if (!present.has(chainRow.id)) { present.add(chainRow.id); extraRecords.push(chainRow) }
+          }
+        }
+      }
+      return applyCausalRollbackInDocument({
+        document, targetTxIdOrRecordId, anchorLabelForScope: scope => this.liveness.anchorLabelForScope(scope),
+        ...pickDefined({ resolvedView: this.resolveOpt(view), extraRecords: extraRecords.length > 0 ? extraRecords : undefined }),
+      })
+    }, signal, undefined, 'COMPENSATE')
     this.persistence.syncAfterCausalRollback(outcome.contaminatedIds, outcome.restored)
     const retiredIds = [...outcome.contaminatedIds, ...outcome.needsReverifyIds]
     this.v3.recordEvolutionMutation({
@@ -1001,11 +991,11 @@ export class MemoryStore {
   async recordStudyReview(
     id: MemoryId, rating: 1 | 2 | 3 | 4, view?: MemoryView, signal?: AbortSignal, beforeCommit?: () => void,
   ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }> {
-    const out = await this.persistence.mutate(document => applyStudyReviewInDocument({
-      document, id, rating, ...pickDefined({ resolvedView: this.resolveOpt(view) }),
-    }), signal, beforeCommit, 'REVIEW')
-    this.onMemoryUpdated?.({ kind: 'remember' })
-    return out
+    const resolvedView = this.resolveOpt(view)
+    if (resolvedView?.mutedIds?.has(id) === true) throw new Error('memory: 学习条目已失效或不可见。')
+    const out = await this.persistence.mutate(doc =>
+      applyStudyReviewInDocument({ document: doc, id, rating, ...pickDefined({ resolvedView }) }), signal, beforeCommit, 'REVIEW')
+    this.onMemoryUpdated?.({ kind: 'remember' }); return out
   }
   /** 按 FSRS-6 反向紧迫度列出到期或濒临遗忘的学习域条目。 */
   listDueStudyReviews(view?: MemoryView, limit = 5, nowMs = Date.now()): { readonly record: MemoryRecord; readonly urgency: number }[] {
@@ -1057,7 +1047,8 @@ export class MemoryStore {
   /** 显式按需跨工作区只读检索。 */
   recallCrossWorkspace(query: string, view: MemoryView, limit = 5): CrossWorkspaceRecallHit[] {
     return rankCrossWorkspaceRecords({
-      memories: this.memories, query, resolvedView: this.resolve(view), tokensFor: item => this.recallEngine.tokensFor(item), limit,
+      memories: this.memories, query, resolvedView: this.resolve(this.applySessionPolicyToView(view)),
+      tokensFor: item => this.recallEngine.tokensFor(item), limit,
     })
   }
   /** 通知空闲调度器活跃轮次开始并立即抢占在途 L2/L3 后台任务。 */
@@ -1080,18 +1071,12 @@ export class MemoryStore {
     if (this.cueBuffer !== undefined) extra.unshift(this.cueBuffer.idle())
     return this.persistence.idle(extra)
   }
-  /** 异步排空 L0 脏写与空闲调度器后再关闭底层 SQLite 句柄池。 */
-  async closeAsync(): Promise<void> {
-    await this.idleScheduler.dispose()
-    this.close()
-  }
+  /** 读取当前实例最新修订号、刷新缓存或关闭句柄。 */
+  async closeAsync(): Promise<void> { await this.idleScheduler.dispose(); this.close() }
   /** 同步停止空闲调度器（中止 L1–L3 并同步执行同步 L0 刷盘）后关闭底层 SQLite 句柄池。 */
   close(): void {
-    this.idleScheduler.stopSync()
-    this.consolidationRegistry.clear()
-    this.ownerPlanRegistry.clearAll()
-    this.cueBuffer?.close()
-    this.persistence.close()
+    this.idleScheduler.stopSync(); this.consolidationRegistry.clear()
+    this.ownerPlanRegistry.clearAll(); this.cueBuffer?.close(); this.persistence.close()
   }
 }
 /** 通过受限写入能力提交有界近期要点。 */

@@ -217,7 +217,7 @@ describe('observation Carbon-Fix Worker C regressions', () => {
       stateOf: () => state,
       isPaused: () => state === 'paused',
     } as never)
-    listeners.get('agent/inbox/claimed')?.[0]?.({ agent: policyAgent, message: { source: { skydive: true } } })
+    listeners.get('agent/inbox/claimed')?.[0]?.({ agent: policyAgent, message: { source: { kind: 'avenlo-voice', skydive: true } } })
     const assemble = listeners.get('system-prompt/assemble')?.[0] as ((a: unknown, b: { agent: unknown }, next: () => Promise<{ tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }>; sections: Array<{ name: string; text: string }> }>) => Promise<{ sections: Array<{ name: string; text: string }> }>)
     const baseNext = async () => ({
       tools: [{ name: 'avenlo_observe_act', description: 'act', parameters: { properties: {} } }],

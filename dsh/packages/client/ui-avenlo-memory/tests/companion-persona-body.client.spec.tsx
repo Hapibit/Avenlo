@@ -516,6 +516,9 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(statsStrip?.textContent).toContain('相遇于 2026-11-05')
 
     // Regression (#112): when body.config.enabled is false, all quick action buttons stay honestly disabled with tooltip
+    const careToggle = within(moodCard).getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) })
+    expect(careToggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(careToggle)
     for (const label of [lifeZh.lifeComfort, lifeZh.lifeAnnoy, lifeZh.lifeCalm, lifeZh.lifeReroll] as const) {
       const btn = within(moodCard).getByRole('button', { name: label })
       expect(btn).toHaveProperty('disabled', true)
@@ -591,17 +594,17 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     fireEvent.click(notesTrigger)
     expect(screen.getByText(personaUiZh.bodyExtraPromptDailyHint)).toBeTruthy()
 
-    // Initially clean & synced; no Discard button
-    expect(screen.getByText(personaUiZh.bodySyncedState)).toBeTruthy()
+    // Initially clean & synced; no Discard button or redundant footer status text
+    expect(screen.queryByText(personaUiZh.bodySyncedState)).toBeNull()
     expect(screen.queryByRole('button', { name: personaUiZh.bodyDiscardChanges })).toBeNull()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', true)
 
-    // Edit intimacy and note -> shows dirty count and Discard button
+    // Edit intimacy and note -> shows header unsaved indicator and Discard button
     const intimacySlider = screen.getByRole<HTMLInputElement>('slider', { name: lifeZh.lifeIntimacy })
     const noteInput = screen.getByRole<HTMLInputElement>('textbox', { name: lifeZh.lifeBodyNote })
     fireEvent.change(intimacySlider, { target: { value: '240' } })
     fireEvent.change(noteInput, { target: { value: '午后精神很好' } })
-    expect(screen.getByText('有未保存的修改（2 项）')).toBeTruthy()
+    expect(screen.getByRole('img', { name: lifeZh.lifeUnsavedChanges })).toBeTruthy()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', false)
 
     // Clicking Discard resets fields cleanly without calling onBody
@@ -609,7 +612,7 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(onBody).not.toHaveBeenCalled()
     expect(intimacySlider.value).toBe('120')
     expect(noteInput.value).toBe('今天节奏很稳')
-    expect(screen.getByText(personaUiZh.bodySyncedState)).toBeTruthy()
+    expect(screen.queryByRole('img', { name: lifeZh.lifeUnsavedChanges })).toBeNull()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', true)
   })
 
@@ -632,7 +635,7 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     )
     expect(screen.getByText('Petted 2×')).toBeTruthy()
     expect(screen.getByText('Met on 2026-11-05')).toBeTruthy()
-    expect(screen.getByText(personaUiEn.bodySyncedState)).toBeTruthy()
+    expect(screen.queryByText(personaUiEn.bodySyncedState)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeEn.lifeMoreNotes) }))
     expect(screen.getByText(personaUiEn.bodyExtraPromptDailyHint)).toBeTruthy()
   })

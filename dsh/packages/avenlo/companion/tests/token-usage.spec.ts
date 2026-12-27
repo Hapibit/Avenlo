@@ -17,6 +17,10 @@ import {
   TokenUsageStore,
   TokenUsageUiRemote,
 } from '../src/token-usage.ts'
+import { AttentionArbiter } from '../src/attention-arbiter.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { CompanionGenerationBridge } from '../src/generation.ts'
+import { CompanionStore } from '../src/store.ts'
 import type { AvenloCoreDbPort } from '../src/service-contracts.ts'
 
 function createInMemoryCoreDb(): { readonly port: AvenloCoreDbPort; readonly db: DatabaseSync; readonly cleanup: () => void } {
@@ -294,5 +298,131 @@ describe('avenlo-token-usage store, backfill, and remote', () => {
     expect(computeHeatmapThresholds([10, 20, 30, 40])).toEqual([10, 20, 30])
     expect(estimateModelReferenceCost('unknown', 'local-llama', { inputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 })).toBeNull()
     await ctx.fiber.dispose()
+  })
+
+  it('never emits fake token usage on failed zero-output background calls, and records real provider/model and usage on success', async () => {
+    const fixture = createInMemoryCoreDb()
+    const companionDir = mkdtempSync(join(tmpdir(), 'avenlo-companion-usage-'))
+    const store = await CompanionStore.open(join(companionDir, 'companion.sqlite'))
+    const ctx = new Context()
+    const lifetime = new AbortController()
+    const nowMs = Date.now()
+    const arbiter = new AttentionArbiter({
+      now: () => nowMs,
+      maxDailyBackgroundCalls: 10,
+      maxDailyBackgroundTokens: 100_000,
+    })
+
+    let nextPrepareImpl: () => Promise<{
+      readonly config: Record<string, unknown>
+      stream(): AsyncIterable<Record<string, unknown>>
+    }> = async () => ({
+      config: {},
+      stream: async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNAUTHORIZED', message: 'Missing API key' } } }
+      },
+    })
+    let currentRoute = { provider: 'deepseek-official', model: 'deepseek-chat' }
+
+    ctx.provide('avenloCoreDb' as never)
+    ctx.set('avenloCoreDb' as never, fixture.port as never)
+    ctx.provide('avenloAttentionArbiter' as never)
+    ctx.set('avenloAttentionArbiter' as never, arbiter as never)
+    ctx.provide('agentDefaultModel' as never)
+    ctx.set('agentDefaultModel' as never, { currentSelection: () => currentRoute } as never)
+    ctx.provide('llm' as never)
+    ctx.set('llm' as never, {
+      available: true,
+      resolveModelInfo: async () => ({ provider: currentRoute.provider, id: currentRoute.model, name: currentRoute.model }),
+      prepareCall: async () => nextPrepareImpl(),
+    } as never)
+
+    applyTokenUsage(ctx, TokenUsageConfig({}))
+    const bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)
+    const emitted: Array<Readonly<Record<string, unknown>>> = []
+    const off = ctx.on('avenlo/token-usage-recorded', (sample) => {
+      emitted.push(sample)
+    }, { global: true })
+
+    cleanups.push(() => {
+      off()
+      bridge.dispose()
+      lifetime.abort()
+      arbiter.dispose()
+      void ctx.fiber.dispose()
+      closeAllCompanionCoreDbs()
+      fixture.cleanup()
+      rmSync(companionDir, { recursive: true, force: true })
+    })
+
+    // 1. Failed call (missing API key / 0 output / no real usage) must NOT emit token usage,
+    //    while still consuming 1 arbiter call slot (with 0 billed tokens) to prevent infinite retries.
+    await expect(
+      bridge.generateSilently('monthly', '2026-06-15', new AbortController().signal, { scheduled: true }),
+    ).rejects.toThrow(/Missing API key/u)
+    expect(emitted).toHaveLength(0)
+    expect(ctx.get('avenloTokenUsage')?.getOverview({ days: 90 }).totals.totalTokens).toBe(0)
+    expect(ctx.get('avenloTokenUsage')?.getOverview({ days: 90 }).byModel).toEqual([])
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 1, usedTokens: 0 })
+
+    // 2. Successful call with real stream usage records exact provider/model and exact token counters.
+    nextPrepareImpl = async () => ({
+      config: {},
+      stream: async function* () {
+        yield { type: 'text-delta', text: JSON.stringify({ text: '今天安静看了一会儿书。', moodLabel: '温和' }) }
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 320, cacheReadTokens: 180, outputTokens: 95, totalTokens: 595 },
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    })
+    await expect(
+      bridge.generateSilently('diary', '2026-06-15', new AbortController().signal, { scheduled: true }),
+    ).resolves.toMatchObject({ ok: true })
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]).toMatchObject({
+      source: 'companion',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      inputTokens: 320,
+      cacheReadTokens: 180,
+      outputTokens: 95,
+      totalTokens: 595,
+      callCount: 1,
+      estimated: false,
+    })
+    const overviewAfterExact = ctx.get('avenloTokenUsage')?.getOverview({ days: 90 })
+    expect(overviewAfterExact?.totals.totalTokens).toBe(595)
+    expect(overviewAfterExact?.totals.exactTokens).toBe(595)
+    expect(overviewAfterExact?.totals.estimatedTokens).toBe(0)
+    expect(overviewAfterExact?.byModel).toEqual([
+      expect.objectContaining({ provider: 'deepseek-official', model: 'deepseek-chat', totalTokens: 595, callCount: 1 }),
+    ])
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 2, usedTokens: 595 })
+
+    // 3. Successful call with real text output but no stream usage falls back to estimated tokens
+    //    while still attributing the real resolved provider/model (never fake `companion-${kind}`).
+    currentRoute = { provider: 'aliyun-bailian', model: 'qwen3-plus' }
+    nextPrepareImpl = async () => ({
+      config: {},
+      stream: async function* () {
+        yield { type: 'text-delta', text: JSON.stringify({ wakeHour: 8, sleepHour: 23, note: '规律作息' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    })
+    await expect(
+      bridge.generateSilently('schedule', '2026-06-15', new AbortController().signal),
+    ).resolves.toMatchObject({ ok: true })
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]).toMatchObject({
+      source: 'companion',
+      provider: 'aliyun-bailian',
+      model: 'qwen3-plus',
+      callCount: 1,
+      estimated: true,
+    })
+    expect(Number(emitted[1]?.['outputTokens'])).toBeGreaterThan(0)
+    expect(Number(emitted[1]?.['totalTokens'])).toBeGreaterThan(0)
   })
 })

@@ -100,7 +100,11 @@ export function HotInjectDock({
     [effectiveInboxSource],
   )
   const rawInbox = useSyncExternalStore(subscribeInbox, readInbox, readInbox)
-  const items = useMemo(() => parseInboxProjection(rawInbox), [rawInbox])
+  // Native QueueDock owns `next-turn` items; HotInjectDock renders strictly `next-step` steering items.
+  const items = useMemo(
+    () => parseInboxProjection(rawInbox).filter(item => item.lane === 'next-step'),
+    [rawInbox],
+  )
 
   const [draft, setDraft] = useState('')
   const [sendState, setSendState] = useState<HotInjectSendState>({ kind: 'idle' })

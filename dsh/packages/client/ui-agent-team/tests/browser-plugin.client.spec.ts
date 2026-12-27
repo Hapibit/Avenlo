@@ -135,11 +135,16 @@ describe('task-board browser plugin', () => {
     new TestRemote(b.ctx, { agentTeams: { setEnabled } })
     await vi.waitFor(() => { expect(entry()).toBeDefined(); expect(page()).toBeDefined(); expect(icon()).toBeDefined() })
     expect(entry()).toMatchObject({ options: { id: 'agent-team' }, locale: 'agent-team' })
-    expect(entry()!.inject).toBeUndefined()
+    expect(entry()!.inject).toBeTypeOf('function')
     expect(page()).toMatchObject({ options: { key: 'agent-team' }, locale: 'agent-team' })
+    const entryInjected = entry()!.inject as (sessionId: SessionId) => Record<string, unknown>
+    const entryMode = entryInjected(brandString<SessionId>('chosen-session')) as unknown as TeamModePaneInjected
     const injected = page()!.inject as (sessionId: SessionId) => Record<string, unknown>
     const value: object = injected(brandString<SessionId>('chosen-session'))
     const mode = value as TeamModePaneInjected
+    setEnabled.mockResolvedValueOnce({ ok: true, value: undefined })
+    await expect(entryMode.selectTeamMode(true)).resolves.toBeNull()
+    expect(setEnabled).toHaveBeenLastCalledWith('chosen-session', true)
     setEnabled.mockResolvedValueOnce({ ok: true, value: undefined })
     await expect(mode.selectTeamMode(true)).resolves.toBeNull()
     expect(setEnabled).toHaveBeenLastCalledWith('chosen-session', true)
@@ -147,13 +152,18 @@ describe('task-board browser plugin', () => {
     await expect(mode.selectTeamMode(false)).resolves.toBeNull()
     expect(setEnabled).toHaveBeenLastCalledWith('chosen-session', false)
     setEnabled.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'connection failed', {}) })
-    await expect(mode.selectTeamMode(true)).resolves.toBe('connection failed')
+    await expect(entryMode.selectTeamMode(true)).resolves.toBe('connection failed')
     const overlayEntry = () => b.ctx.slots.entries('shell.overlay').find(candidate => candidate.component === TeamDisableConfirmation)
     const overlayValue: object = overlayEntry()!.inject!()
     const overlay = overlayValue as TeamDisableConfirmationInjected
     const request = overlay.hooks.disableRequest
     expect(request.getSnapshot()).toBeNull()
     const beforeConfirmation = setEnabled.mock.calls.length
+    entryMode.requestDisableConfirmation()
+    expect(request.getSnapshot()).toEqual({ sessionId: 'chosen-session' })
+    expect(setEnabled).toHaveBeenCalledTimes(beforeConfirmation)
+    overlay.cancelDisable(brandString<SessionId>('chosen-session'))
+    expect(request.getSnapshot()).toBeNull()
     mode.requestDisableConfirmation()
     expect(request.getSnapshot()).toEqual({ sessionId: 'chosen-session' })
     expect(setEnabled).toHaveBeenCalledTimes(beforeConfirmation)

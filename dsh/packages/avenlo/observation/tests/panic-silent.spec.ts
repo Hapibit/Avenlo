@@ -69,7 +69,7 @@ it('revokes all active observe and control grants across sessions when avenlo/pa
   }
   ctx.provide('avenloObservationBackend', backend)
 
-  await ctx.plugin(observation)
+  await ctx.plugin(observation, { enableControl: true })
   const loop = await mountChatAgentLoopTestHarness(ctx)
   const s1 = SessionId('obs-panic-s1')
   const s2 = SessionId('obs-panic-s2')

@@ -134,24 +134,15 @@ export interface AudioSocket {
 }
 
 /** 语音准入向目标服务提交或撤销的票据。 */
-export interface VoiceGoalPromptTicket {
-  commit(): void
-  revoke(): void
-}
-
-interface VoiceGoalPromptAdmission {
-  stage(agent: Agent, message: UserMessage): VoiceGoalPromptTicket
-}
-
-/** 宿主 `goals` 服务暴露的语音入口准入接口。 */
+export interface VoiceGoalPromptTicket { commit(): void; revoke(): void }
+interface VoiceGoalPromptAdmission { stage(agent: Agent, message: UserMessage): VoiceGoalPromptTicket }
+/** 可选的自定义 `goals` 语音准入扩展接口（标准 `GoalService` 不提供该方法）。 */
 export interface VoiceGoalAdmissionLookup {
   openHostPromptAdmission?(channel: 'voice', sessionId: SessionId): VoiceGoalPromptAdmission | undefined
 }
-
 /** 可选读取 `goals` 服务的最小上下文。 */
-export interface VoiceGoalLookupContext {
-  get?(name: 'goals'): VoiceGoalAdmissionLookup | undefined
-}
+export interface VoiceGoalLookupContext { get?(name: 'goals'): VoiceGoalAdmissionLookup | undefined }
+const loggedMissingGoalAdmission = new WeakSet<object>()
 
 /** 可接入前置缓冲事件桥的通话会话最小控制面。 */
 export interface PendingProviderEventTarget {
@@ -785,11 +776,7 @@ export function buildVoiceDomainState(input: {
   }
 }
 
-/**
- * 通过 `goals` 准入服务暂存票据并将语音用户消息以 `steer` 或 `followup` 注入 Agent。
- * @param input - 宿主上下文、Agent、消息体、会话 ID 与路由失败回调。
- * @returns 投递成功返回 `true`，失败时已完成撤销与失败回调并返回 `false`。
- */
+/** 将语音用户消息以 `steer`/`followup` 注入 Agent；若宿主 `goals` 提供自定义 `openHostPromptAdmission` 扩展则同步暂存/提交/撤销票据。 */
 export function admitAndEnqueueVoiceMessage(input: {
   readonly hostCtx: Context | undefined
   readonly agent: Agent
@@ -798,7 +785,12 @@ export function admitAndEnqueueVoiceMessage(input: {
   readonly onError: (errorMessage: string) => void
 }): boolean {
   const goals = lookupGoals(input.hostCtx) ?? lookupGoals(input.agent.ctx)
-  const admission = goals?.openHostPromptAdmission?.('voice', brandString<SessionId>(input.sessionId))
+  const hasAdmission = goals !== undefined && typeof goals.openHostPromptAdmission === 'function'
+  if (goals !== undefined && !hasAdmission && !loggedMissingGoalAdmission.has(goals)) {
+    loggedMissingGoalAdmission.add(goals)
+    logVoiceController(input.hostCtx ?? input.agent.ctx, 'debug', '[avenlo-voice] goals service lacks openHostPromptAdmission; enqueueing voice message directly')
+  }
+  const admission = hasAdmission ? goals.openHostPromptAdmission?.('voice', brandString<SessionId>(input.sessionId)) : undefined
   let ticket: VoiceGoalPromptTicket | undefined
   let committed = false
   try {

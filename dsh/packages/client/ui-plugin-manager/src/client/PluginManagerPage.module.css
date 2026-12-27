@@ -11,7 +11,6 @@
   --plugin-page-content-max: 960px;
   --plugin-market-inset: 20px;
   --plugin-mine-row-inset: var(--dsh-sidebar-row-padding, 6px);
-  container: plugin-page / size;
   /* Every head row's top inset; the collapsed page bar narrows it. */
   --plugin-page-top-inset: 28px;
   --bundle-progress-size: 14px;
@@ -46,7 +45,6 @@
 }
 
 .pageBody > .pageBar {
-  container: plugin-page-bar / inline-size;
   align-self: flex-start;
   position: relative;
   display: flex;
@@ -108,7 +106,7 @@
   position: sticky;
   top: 0;
   z-index: 5;
-  width: calc(100cqw + 2 * var(--plugin-page-inset));
+  width: 100%;
   margin-inline: 0;
   padding-inline: var(--plugin-market-inset) 16px;
   background: var(--dsw-alias-bg-base);
@@ -244,7 +242,7 @@
 }
 
 .pageBody > .myWorkspace {
-  width: calc(100cqw + 2 * var(--plugin-page-inset));
+  width: 100%;
   max-width: none;
 }
 
@@ -2077,7 +2075,7 @@ label.registryOption {
   }
 }
 
-@container plugin-page-bar (width < 600px) {
+@media (max-width: 599px) {
   .pageBarWithTabs .pageHead {
     align-items: center;
   }

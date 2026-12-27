@@ -5,9 +5,10 @@
   box-sizing: border-box;
   width: 260px;
   max-width: calc(100vw - 16px);
-  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
   padding: 4px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
@@ -83,6 +84,7 @@
   margin-top: 4px;
   padding: 2px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
 }
@@ -122,6 +124,12 @@
   .targetButton:hover,
   .sessionRow:hover,
   .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}
+
+@media (pointer: coarse) {
+  .targetButton,
+  .sessionRow,
+  .item { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

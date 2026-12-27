@@ -243,7 +243,7 @@ describe('My Plugins workspace styles', () => {
 
   it('sizes navigation and empty details from the plugin page below the header and divider', () => {
     expect(page).toContain('--plugin-page-content-max: 960px')
-    expect(page).toContain('container: plugin-page / size;')
+    expect(page).not.toContain('container: plugin-page / size;')
     expect(page).toContain('min-height: var(--plugin-header-compact-height);')
     expect(mine).toContain('--mine-top-offset: calc(var(--plugin-header-compact-height) + 1px)')
     expect(mine).toContain('--mine-available-height: max(0px, calc(100cqh - var(--mine-top-offset)))')

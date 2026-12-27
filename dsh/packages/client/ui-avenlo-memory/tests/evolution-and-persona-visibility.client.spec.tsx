@@ -558,12 +558,13 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-    expect((await screen.findByRole('tab', { name: `${zh.evolutionTab} 0` })).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: zh.evolutionTab })).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoZh.growthHubRegionAria })
-    // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text
-    expect(hub.textContent).toContain('当前已演化 2 条印象与规律')
-    expect(hub.textContent).toContain('自动演化已开启 · 每聊 30 轮评估 · 当前 12 / 30')
+    // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text or noisy turn counter
+    expect(hub.textContent).toContain('已整理 2 条印象')
+    expect(hub.textContent).not.toContain('每聊 30 轮评估')
+    expect(hub.textContent).not.toContain('与下方的记忆整理日志分开记录')
     expect(hub.textContent).toContain('2026-12-24 09:30')
     expect(hub.textContent).toContain('已综合 QQ 与电脑端 12 轮对话整理出 1 条规律')
     expect(within(hub).getByText(realEvolved.text)).toBeTruthy()
@@ -573,9 +574,13 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
     expect(within(hub).getByText(growthEvoZh.growthEvidenceGroundedBadge)).toBeTruthy()
     expect(within(hub).queryByText(legacyPreset.text)).toBeNull()
 
-    // Memory maintenance log below remains clearly separated
-    expect(screen.getByRole('region', { name: growthEvoZh.growthHubLogDividerHeading })).toBeTruthy()
-    expect(screen.getByText(zh.evolutionsEmpty)).toBeTruthy()
+    // With 0 memory maintenance logs, no empty audit card is shown; raw maintenance tools stay collapsed inside details
+    expect(screen.queryByRole('region', { name: growthEvoZh.growthHubLogDividerHeading })).toBeNull()
+    expect(screen.queryByText(zh.evolutionsEmpty)).toBeNull()
+    expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
+    const maintenanceFold = document.querySelector('[data-avenlo-evolution-maintenance]') as HTMLDetailsElement | null
+    expect(maintenanceFold).not.toBeNull()
+    expect(maintenanceFold?.open).toBe(false)
 
     // Clicking global evolve succeeds WITHOUT actionSessionId!
     const evolveBtn = within(hub).getByRole('button', { name: growthEvoZh.growthHubEvolveGlobalBtn })
@@ -585,7 +590,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
     expect(evolveGrowthGlobal).toHaveBeenCalledWith(expect.any(AbortSignal))
     expect(within(hub).getByRole('status').textContent).toContain(zh.growthEvolved.replace('{count}', '1'))
 
-    // Clicking "管理成长与自动演化" navigates straight to Companion -> Growth Appendix
+    // Clicking "演化设置" navigates straight to Companion -> Growth Appendix
     fireEvent.click(within(hub).getByRole('button', { name: growthEvoZh.growthHubManageBtn }))
     const growthTab = await screen.findByRole('tab', { name: zh.companionSectionGrowth })
     expect(growthTab.getAttribute('aria-selected')).toBe('true')
@@ -622,11 +627,11 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.trigger) }))
     fireEvent.click(screen.getByRole('tab', { name: en.historyTab }))
-    expect((await screen.findByRole('tab', { name: `${en.evolutionTab} 0` })).getAttribute('aria-selected')).toBe('true')
+    expect((await screen.findByRole('tab', { name: en.evolutionTab })).getAttribute('aria-selected')).toBe('true')
 
     const hub = screen.getByRole('region', { name: growthEvoEn.growthHubRegionAria })
     expect(hub.getAttribute('data-compact')).toBe('true')
-    expect(hub.textContent).toContain('Auto-evolution paused · 7 / 40 turns since last check')
+    expect(hub.textContent).not.toContain('7 / 40')
     expect(hub.textContent).toContain(growthEvoEn.growthHubPreviewEmpty)
     await act(async () => {
       fireEvent.click(within(hub).getByRole('button', { name: growthEvoEn.growthHubEvolveGlobalBtn }))

@@ -79,7 +79,6 @@ import {
   ADDRESS_SCENE_LABELS,
   COMPANION_ARCHETYPE_PRESETS,
   type CompanionArchetypePreset,
-  EditorBar,
   normalizeAddressList,
   normalizePlayfulness,
   normalizeProactivity,
@@ -229,16 +228,6 @@ export function CompanionSettings({
     }
     return { ...previous, style: { expected: committed, value: structuredClone(committed.style), words: value } }
   }) }, [committed, setDrafts])
-  const cancelIdentity = useCallback(() => {
-    setDrafts(previous => ({ ...previous, identity: null }))
-    setError(null)
-    setConfirm(null)
-  }, [setDrafts])
-  const cancelStyle = useCallback(() => {
-    setDrafts(previous => ({ ...previous, style: null }))
-    setError(null)
-    setConfirm(null)
-  }, [setDrafts])
   const discardAll = useCallback(() => {
     setDrafts(previous => ({ ...previous, identity: null, style: null }))
     setImportedCardName(null)
@@ -714,7 +703,6 @@ export function CompanionSettings({
   const showSummaryPosture = (current.posture?.label.trim().length ?? 0) > 0
   const showRightSummary = showSummaryTelemetry || showSummaryPosture || !summaryHidePersona || !summaryHideGrowth
   const hasRightRail = showSilentCard || showRightSummary
-  const hasPersonaDraft = identityDraft !== null || styleDraft !== null
   const canEditPersona = actions?.savePersona !== undefined
   const canEditGrowth = actions?.addGrowth !== undefined
   const sectionTabs = [
@@ -1008,12 +996,11 @@ export function CompanionSettings({
                   </details>
                 )}
               </div>
-              <EditorBar t={t} dirty={identityDirty} disabled={!available || identityDraft === null} saveDisabled={!available || !identityDirty || !identity.name.trim()} saveLabel={t('savePersona')}
-                draftHint={actions.savePersonaBaseline !== undefined && hasPersonaDraft ? t('baselineDraftHint') : undefined}
-                onCancel={cancelIdentity} onSave={requestIdentitySave} />
             </HomeCard>
-            <CompanionRhythmCard active={activeSection === 'identity'} ready={available} locale={locale}
-              getUserRhythmSummary={actions.getUserRhythmSummary} clearUserRhythm={actions.clearUserRhythm} />
+            {(actions.getUserRhythmSummary !== undefined || actions.clearUserRhythm !== undefined) && (
+              <CompanionRhythmCard active={activeSection === 'identity'} ready={available} locale={locale}
+                getUserRhythmSummary={actions.getUserRhythmSummary} clearUserRhythm={actions.clearUserRhythm} />
+            )}
           </div>
         )}
 
@@ -1202,8 +1189,6 @@ export function CompanionSettings({
                   && samePersonaBase(trialPreview.base, committed)
                   && <blockquote className={settings.trialQuote} role="status">{trialPreview.text}</blockquote>}
               </div>
-              <EditorBar t={t} dirty={styleDirty} disabled={!available || styleDraft === null} saveDisabled={!available || !styleDirty} saveLabel={t('homeSaveStyle')}
-                onCancel={cancelStyle} onSave={requestStyleSave} />
             </HomeCard>
           </div>
         )}
@@ -1277,9 +1262,9 @@ export function CompanionSettings({
             {...changeGrowth === undefined ? {} : { onGrowthEnabled: changeGrowth }}
             hideTelemetry hidePosture hideMood={hideMood} hideVitals={hideVitals} />
         )}
-        {!canEditPersona && (
+        {!canEditPersona && (actions?.getUserRhythmSummary !== undefined || actions?.clearUserRhythm !== undefined) && (
           <CompanionRhythmCard ready={available} locale={locale}
-            getUserRhythmSummary={actions?.getUserRhythmSummary} clearUserRhythm={actions?.clearUserRhythm} />
+            getUserRhythmSummary={actions.getUserRhythmSummary} clearUserRhythm={actions.clearUserRhythm} />
         )}
       </div>
 
@@ -1290,40 +1275,22 @@ export function CompanionSettings({
               <strong>{t('silentTitle')}</strong>
               <small>{t('silentHint')}</small>
             </div>
-            <Switch
-              checked={isSilent}
-              label={t('silentTitle')}
-              disabled={!available}
-              onChange={handleSilentChange}
-            />
+            <Switch checked={isSilent} label={t('silentTitle')} disabled={!available} onChange={handleSilentChange} />
           </div>
         </section>}
         {showRightSummary && <CompanionSummary persona={persona} current={current} t={t} ready={available}
           {...changeGrowth === undefined ? {} : { onGrowthEnabled: changeGrowth }}
-          hideTelemetry={hideMood && hideVitals}
-          hidePersona={summaryHidePersona}
-          hideGrowth={summaryHideGrowth}
-          hideMood={hideMood}
-          hideVitals={hideVitals}
-          hideName />}
+          hideTelemetry={hideMood && hideVitals} hidePersona={summaryHidePersona} hideGrowth={summaryHideGrowth}
+          hideMood={hideMood} hideVitals={hideVitals} hideName />}
       </aside>}
     </div>
 
     {showFloatingBar && (
       <CompanionFloatingSaveBar
-        t={t}
-        hasRightRail={hasRightRail}
-        error={error}
-        dirtySummaryKey={dirtySummaryKey}
-        dirtyChangeCount={dirtyChangeCount}
-        activeSection={activeSection}
-        identityDirty={identityDirty}
-        styleDirty={styleDirty}
-        available={available}
-        saveAllDisabled={saveAllDisabled}
-        onSelectSection={selectSection}
-        onDiscardAll={discardAll}
-        onSaveAll={requestSaveAll}
+        t={t} hasRightRail={hasRightRail} error={error} dirtySummaryKey={dirtySummaryKey}
+        dirtyChangeCount={dirtyChangeCount} activeSection={activeSection} identityDirty={identityDirty}
+        styleDirty={styleDirty} available={available} saveAllDisabled={saveAllDisabled}
+        onSelectSection={selectSection} onDiscardAll={discardAll} onSaveAll={requestSaveAll}
       />
     )}
 

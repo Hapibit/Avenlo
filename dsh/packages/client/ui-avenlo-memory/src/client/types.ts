@@ -1,7 +1,8 @@
 /** JSON-compatible data and callbacks owned by the memory entry. */
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
+import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { ConflictArbitrationAction, MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult, ResolveConflictResult } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { ConflictArbitrationAction, MemoryDomain, MemoryId, MemoryKind, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult, ResolveConflictResult } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type {
   CompanionHeroLatestDiary, CompanionLifeSchedulerReason, CompanionLifeSchedulerStatus, CompanionPetAction,
   CompanionSnapshot, CompanionStyle, CompanionUserRhythmSummary, GrowthEvolutionResult, GrowthEvolutionScope,
@@ -14,6 +15,7 @@ import type { CompanionConsolidateResult, CompanionProactiveBudget, CompanionVib
 import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import type { MemoryEmbeddingMode, MemoryEmbeddingSettingsState } from './embedding-settings.ts'
 import type { GrowthAutoEvolutionMeta, PersonaRecordWithGrowthMeta } from './growth-evolution-helpers.ts'
+import type { ImportedMemoryCandidate } from './memory-export.ts'
 
 export type {
   CompanionHeroLatestDiary,
@@ -389,6 +391,19 @@ export interface CreateProspectiveTriggerPayload {
   readonly cadence?: 'once' | 'recurring' | 'until_resolved'
 }
 
+/** Owner-scoped backup import payload forwarded to Host `importOwnerMemory`. */
+export interface MemoryOwnerBackupImportPayload {
+  readonly text: string
+  readonly category: MemoryCategory
+  readonly scope?: MemoryScope | undefined
+  readonly domain?: MemoryDomain | undefined
+  readonly kind?: MemoryKind | undefined
+  readonly topic?: string | undefined
+  readonly tags?: readonly string[] | undefined
+  readonly pinned?: boolean | undefined
+  readonly expiresAt?: string | undefined
+}
+
 /** The selected Session supplies question routing; writes stay in the Host. */
 export interface MemoryEntryInjected {
   subscribeChanges?: MemoryChangeSubscription
@@ -400,6 +415,7 @@ export interface MemoryEntryInjected {
   sessionId: SessionId
   review: (ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult>
   remember: (text: string, category: MemoryCategory, scope: MemoryScope['kind'] | undefined, expiresAt: string | undefined, signal: AbortSignal) => Promise<EntryActionResult>
+  importBackupItem?: (item: ImportedMemoryCandidate, scopeKind: MemoryScope['kind'], signal: AbortSignal) => Promise<EntryActionResult>
   correct: (id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal) => Promise<EntryActionResult>
   correctWithIntent?: (
     id: MemoryId,
@@ -505,6 +521,7 @@ export interface MemoryOwnerInjected {
   prepareMemory: (command: MemoryOwnerCommand, signal: AbortSignal) => Promise<MemoryOwnerPlan>
   commitMemory: (planId: string, signal: AbortSignal) => Promise<MemoryOwnerResult>
   cancelMemory: (planId: string, signal: AbortSignal) => Promise<void>
+  importOwnerMemory?: (item: MemoryOwnerBackupImportPayload, signal: AbortSignal) => Promise<EntryActionResult>
   removeRecent?: (id: string, signal: AbortSignal) => Promise<void>
   unshareRecent?: (id: string, signal: AbortSignal) => Promise<void>
   listProspectiveTriggers?: MemoryEntryInjected['listProspectiveTriggers']
@@ -522,11 +539,20 @@ export interface MemorySettingsInjected {
   readonly hooks: {
     readonly embeddingSettings: SnapshotStore<MemoryEmbeddingSettingsState>
   }
+  /** Re-fetch the live Host settings configuration (e.g. after loading timeout). */
+  readonly retryConfig?: (() => void | Promise<void>) | undefined
   /** Read the live resolved local directory where memory files are stored on disk. */
   readonly readStorageDir?: ((signal?: AbortSignal) => Promise<string | undefined>) | undefined
   /** Trigger incremental non-blocking background vector index warmup. */
   readonly warmVectors?: ((signal?: AbortSignal) => Promise<{ readonly warmed: number; readonly skipped: boolean }>) | undefined
 }
+/** Framework locale observable injected alongside slot faces so UI copy uses the active locale directly. */
+export interface MemoryLocaleHookFace {
+  readonly hooks: {
+    readonly locale: ObservableSnapshot<LocaleSnapshot>
+  }
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface ResourceProtocolMap { avenlomemory: MemoryPageView; avenloowner: MemoryPageView; avenlolifestyle: CompanionLifestyleView }
 }

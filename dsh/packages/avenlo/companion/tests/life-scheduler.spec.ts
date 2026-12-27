@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -16,6 +17,7 @@ import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import * as companion from '../src/index.ts'
 import { defaultLifeSettings, normalizeAutoScheduleSettings } from '../src/life.ts'
+import { inspectSilentModelAvailability } from '../src/life-scheduler-probes.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
 import { CompanionStore } from '../src/store.ts'
 import { readKvSnapshot } from './fixtures/sqlite-test-helpers.ts'
@@ -1748,4 +1750,147 @@ it('defers wakeup to nextLocalMidnight on pre-check modelCheck.issue and awaits 
   finishDream()
   await disposePromise
   expect(disposeDone).toBe(true)
+})
+
+it('resolves AuxiliaryModel slots for silent model probes and dream permit instead of blocking on a reasoning primary model', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  await h.ctx.plugin(AuxiliaryModel)
+  const auxSvc = h.ctx.get('auxiliaryModel')
+  if (auxSvc === undefined) throw new Error('expected auxiliaryModel service')
+  const offLife = auxSvc.registerPreference('avenlo-companion-life', () => ({
+    model: { provider: 'mock', model: 'fast-aux' },
+  }))
+  const offDream = auxSvc.registerPreference('avenlo-memory', () => ({
+    model: { provider: 'mock', model: 'fast-aux' },
+  }))
+
+  let dreamCalls = 0
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'opaque-reasoning-model' }),
+    }])
+    Reflect.apply(provideFn, h.ctx, ['avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async () => {
+        dreamCalls += 1
+        return { committed: [], drafts: [], usedTokens: 180 }
+      },
+    }])
+  }
+  Reflect.set(h.rootA.options, 'provider', 'mock')
+  Reflect.set(h.rootA.options, 'model', 'opaque-reasoning-model')
+
+  const resolveSpy = vi.spyOn(h.ctx.llm, 'resolveModelInfo').mockImplementation((async (_provider: string, model: string) => {
+    if (model === 'opaque-reasoning-model') {
+      return { id: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }
+    }
+    return { id: model }
+  }) as never)
+
+  // 1. Silent availability probe checks the resolved AuxiliaryModel slot (`mock/fast-aux`), not the primary reasoning model
+  const probe = await inspectSilentModelAvailability(h.ctx, h.rootA)
+  expect(probe.available).toBe(true)
+  expect(resolveSpy).toHaveBeenCalledWith('mock', 'fast-aux', undefined)
+
+  // 2. Dream consolidation permit checks `avenlo-memory` auxiliary slot (`mock/fast-aux`) and succeeds despite reasoning primary
+  const nowMs = new Date(2026, 11, 8, 23, 15, 0).getTime()
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    offLife()
+    offDream()
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  const maybeConsolidate = Reflect.get(scheduler, 'maybeConsolidateDream') as (sid: string, now?: number) => Promise<boolean>
+  expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, nowMs)).toBe(true)
+  expect(dreamCalls).toBe(1)
+
+  // 3. Removing auxiliary override falls back to mandatory-reasoning primary and blocks fail-closed next day
+  offDream()
+  const nextDay = new Date(2026, 11, 9, 23, 15, 0).getTime()
+  expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, nextDay)).toBe(false)
+  expect(dreamCalls).toBe(1)
+})
+
+it('[R4 P1-4] includes AuxiliarySlot route in modelKey so fixing only the auxiliary model clears suppressedConfigError and unblocks silent generation', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  await h.ctx.plugin(AuxiliaryModel)
+  const auxSvc = h.ctx.get('auxiliaryModel')
+  if (auxSvc === undefined) throw new Error('expected auxiliaryModel service')
+
+  let auxRoute = { provider: 'mock', model: 'bad-aux' }
+  const offLife = auxSvc.registerPreference('avenlo-companion-life', () => ({ model: auxRoute }))
+
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'primary-model' }),
+    }])
+  }
+  Reflect.set(h.rootA.options, 'provider', 'mock')
+  Reflect.set(h.rootA.options, 'model', 'primary-model')
+
+  const resolveSpy = vi.spyOn(h.ctx.llm, 'resolveModelInfo').mockImplementation((async (_provider: string, model: string) => {
+    if (model === 'bad-aux') {
+      const err = new Error('missing api key for bad-aux') as Error & { code: string }
+      err.code = 'MISSING_CREDENTIAL'
+      throw err
+    }
+    return { id: model }
+  }) as never)
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 22 } },
+    { human: true },
+    signal(),
+  )
+  const nowMs = new Date(2026, 11, 10, 22, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const genSpy = vi.spyOn(bridge, 'generateSilently').mockResolvedValue({
+    ok: true,
+    command: { kind: 'diary', date: '2026-12-10', text: '辅助模型恢复后的日记', moodLabel: '平实' },
+  } as never)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    offLife()
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  // 1. Broken auxiliary route sets suppressedConfigError with auxiliary route embedded in modelKey
+  const probeBroken = await inspectSilentModelAvailability(h.ctx, h.rootA)
+  expect(probeBroken.available).toBe(false)
+  expect(probeBroken.modelKey).toContain('|aux:mock:bad-aux')
+
+  resolveSpy.mockClear()
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(genSpy).not.toHaveBeenCalled()
+  const probesAfterFirstFail = resolveSpy.mock.calls.length
+
+  // 2. Re-running with the same broken auxiliary route stays short-circuited
+  await scheduler.runSilentBackgroundCheck(nowMs + 30_000)
+  expect(resolveSpy.mock.calls.length).toBe(probesAfterFirstFail)
+  expect(genSpy).not.toHaveBeenCalled()
+
+  // 3. Fixing ONLY the auxiliary model (primary model untouched) changes modelKey, clears suppression, and generates
+  auxRoute = { provider: 'mock', model: 'good-aux' }
+  await scheduler.runSilentBackgroundCheck(nowMs + 60_000)
+  expect(resolveSpy).toHaveBeenCalledWith('mock', 'good-aux', expect.anything())
+  expect(genSpy).toHaveBeenCalledTimes(1)
 })

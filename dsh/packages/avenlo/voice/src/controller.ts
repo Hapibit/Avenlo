@@ -1,5 +1,5 @@
 import type WebSocket from 'ws'
-import type { Agent, AgentRequestConfig, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { Duplex } from 'node:stream'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { presentRecognizedTranscript } from './conversation.js'
@@ -49,13 +49,9 @@ import {
 } from './controller-helpers.js'
 import { SpokenPlaybackCoordinator } from './controller-spoken.js'; import { VoiceTokenUsageTracker } from './voice-usage-emitter.js'
 import {
-  matchesBaselineHeader,
-  pendingReasoningRestores,
-  readRequestHeader,
   resolveCallReasoningDowngrade,
   resolveSkydiveOmniModelSelection,
   trackCallReasoningSessionEvent,
-  type DowngradedReasoningBaseline,
 } from './controller-reasoning.js'
 import { isLikelySkydiveNoiseTranscript } from './transcript-filter.js'
 import { addBoundedSetEntry, BoundedAsyncQueue, briefErrorMessage, pickDefined, setBoundedMapEntry } from './host-utils.js'
@@ -153,7 +149,6 @@ class LiveCallSession implements LiveCallSessionControl {
   private readonly hangup: VoiceHangupCoordinator
   private readonly omniBrain: SkydiveOmniBrain
   private readonly ownedTurn: OwnedTurnCoordinator
-  private downgradedReasoningBaseline: DowngradedReasoningBaseline | undefined
   private skydiveModelBaseline: ModelSelection | undefined
   private switchingSkydiveModel = false
   private userChangedModelSelectionDuringCall = false
@@ -162,6 +157,7 @@ class LiveCallSession implements LiveCallSessionControl {
     this.cfg = options
     this.callToken = options.callToken; this.callId = options.callId; this.initialAnswer = options.answer
     this.transport = options.transport; this.voice = options.voice; this.sessionId = options.sessionId
+    this.usageTracker.bindProvider(options.provider, options.hostCtx)
     this.sendQueue = new BoundedAsyncQueue({
       isClosed: () => this.closed, send: message => this.cfg.provider.send(message),
       onError: (error) => { this.fail(briefErrorMessage(error)) },
@@ -235,9 +231,9 @@ class LiveCallSession implements LiveCallSessionControl {
       sessionTurnsWithTools: this.sessionTurnsWithTools, attachedWatchMessageIds: this.attachedWatchMessageIds,
       isTerminated: () => this.isTerminated(), isInputInactive: isInactive, syncSilentState: () => this.syncSilentState(),
       hasActiveDelegations: () => this.delegations.active, hasActivePlaybackOrDrain: () => this.hasActivePlaybackOrDrain(),
-      getDowngradedReasoningBaseline: () => this.downgradedReasoningBaseline,
+      getDowngradedReasoningBaseline: () => undefined,
       onUserChangedModelSelection: () => { if (!this.switchingSkydiveModel) this.userChangedModelSelectionDuringCall = true },
-      clearDowngradedReasoningBaseline: () => { this.downgradedReasoningBaseline = undefined },
+      clearDowngradedReasoningBaseline: () => {},
       recordToolTurnEvent: (turn) => { this.recordToolTurnEvent(turn) }, nextOwnedUserTurn: () => ++this.ownedUserTurn,
       setLastTranscript: (t, reset) => { this.lastTranscript = t; if (reset) this.lastReplyTextOnly = false },
       recordSpoken: (role, text, emitted, transcriptId) => { this.recordSpoken(role, text, emitted, transcriptId) },
@@ -257,15 +253,6 @@ class LiveCallSession implements LiveCallSessionControl {
     })
     this.syncSilentState()
     this.syncVoiceDomain()
-    if (this.cfg.provider.sessionOwned || this.cfg.skydive === true) {
-      const inherited = pendingReasoningRestores.get(this.cfg.agent)
-      if (inherited !== undefined) {
-        inherited.dispose()
-        if (matchesBaselineHeader(readRequestHeader(this.cfg.agent), inherited.baseline)) {
-          this.downgradedReasoningBaseline = { ...inherited.baseline, headerRewritten: true }
-        }
-      }
-    }
     const ctx = this.cfg.agent.ctx
     const offs = [
       ctx.on('session/event', (session: Session, event: SessionEvent) => {
@@ -310,13 +297,10 @@ class LiveCallSession implements LiveCallSessionControl {
         }
       }),
       ...(this.cfg.provider.sessionOwned || this.cfg.skydive === true
-        ? [ctx.on('agent/request', async ({ agent, signal }, next): Promise<AgentRequestConfig> => resolveCallReasoningDowngrade({
+        ? [ctx.on('agent/pre-step', async ({ agent, turn, step, signal, modelSelection }, next): Promise<PreStepDecision> => resolveCallReasoningDowngrade({
           hostCtx: this.cfg.hostCtx, agent: this.cfg.agent, sessionId: this.sessionId, skydive: this.cfg.skydive === true,
           isClosed: () => this.isTerminated() || agent !== this.cfg.agent,
-          userChanged: () => this.userChangedModelSelectionDuringCall,
-          getBaseline: () => this.downgradedReasoningBaseline,
-          setBaseline: (nextBaseline) => { this.downgradedReasoningBaseline = nextBaseline },
-          signal, config: await next(),
+          turn, step, modelSelection, signal, decision: await next(),
         }), { prepend: true })]
         : []),
     ]
@@ -547,7 +531,7 @@ class LiveCallSession implements LiveCallSessionControl {
     if (sameOrUnspecified) this.inputBuffer.speechItem = undefined
     if (this.cfg.skydive && !this.lifecycle.requireFreshSpeech && !this.skydiveInputMuted) {
       this.router.scheduleDeferredFlush(350)
-      this.router.prefetchFrame(itemId, 800)
+      if (this.cfg.shareScreen === true) this.router.prefetchFrame(itemId, 800)
     }
     const now = Date.now()
     let utterance = this.traces.activeUtterance
@@ -725,7 +709,7 @@ class LiveCallSession implements LiveCallSessionControl {
       case 'session.started':
         if (this.cfg.skydive) {
           this.traces.clearSpeechOnsets()
-          beginSkydiveCallForVoice(this.cfg.hostCtx, this.sessionId, this.t0)
+          beginSkydiveCallForVoice(this.cfg.hostCtx, this.sessionId, this.t0, { shareScreen: this.cfg.shareScreen === true })
         }
         this.traces.mark(event.type); this.markReady(); break
       case 'session.updated':
@@ -757,7 +741,7 @@ class LiveCallSession implements LiveCallSessionControl {
           // Speech onset only prewarms perception; never freeze or interrupt desktop control on raw VAD.
           this.traces.recordSpeechOnset(event.itemId, Date.now(), readSkydiveControlEpoch(this.cfg.hostCtx, this.sessionId))
           prewarmSkydivePerceptionForVoice(this.cfg.hostCtx, this.sessionId)
-          this.router.prefetchFrame(event.itemId)
+          if (this.cfg.shareScreen === true) this.router.prefetchFrame(event.itemId)
           this.lifecycle.requireFreshSpeech = false
           this.lifecycle.pairSpeechAfterReset = false
           this.lifecycle.recordSpeechOrder(event.itemId)
@@ -806,7 +790,7 @@ class LiveCallSession implements LiveCallSessionControl {
       case 'session.usage.updated':
       case 'rate_limits.updated':
         this.lastUsage = { source: event.type, metrics: event.metrics }
-        this.usageTracker.record(this.cfg.hostCtx, event.type, event.metrics, this.transport, this.voice)
+        this.usageTracker.record(this.cfg.hostCtx, event.type, event.metrics)
         this.emit({ type: 'usage', source: event.type, metrics: event.metrics }); break
       case 'output_audio.delta': break
       case 'error': this.fail(event.message, event.code); break
@@ -943,9 +927,9 @@ class LiveCallSession implements LiveCallSessionControl {
     }
     if (this.isTerminated()) return
     if (this.cfg.skydive === true && trackCallReasoningSessionEvent(
-      event, this.downgradedReasoningBaseline,
+      event, undefined,
       () => { if (!this.switchingSkydiveModel) this.userChangedModelSelectionDuringCall = true },
-      () => { this.downgradedReasoningBaseline = undefined },
+      () => {},
     )) return
     this.syncSilentState()
     if (this.cfg.skydive) this.traces.trackSkydiveEvent(event)
@@ -1285,9 +1269,7 @@ class LiveCallSession implements LiveCallSessionControl {
 
   private restoreDowngradedReasoningIfNeeded(): void {
     const skydiveBaseline = this.skydiveModelBaseline
-    const downgradedBaseline = this.downgradedReasoningBaseline
     this.skydiveModelBaseline = undefined
-    this.downgradedReasoningBaseline = undefined
     restoreCallModelAndReasoning({
       agent: this.cfg.agent,
       ...pickDefined({
@@ -1295,7 +1277,6 @@ class LiveCallSession implements LiveCallSessionControl {
         skydive: this.cfg.skydive,
         sessionOwned: this.cfg.provider.sessionOwned,
         skydiveBaseline,
-        downgradedBaseline,
       }),
       userChangedSelection: this.userChangedModelSelectionDuringCall,
       setSwitchingSkydiveModel: (switching) => { this.switchingSkydiveModel = switching },
@@ -1402,12 +1383,9 @@ class LiveCallSession implements LiveCallSessionControl {
     this.emit({ type: 'error', message, ...(code === undefined ? {} : { code }) })
     this.terminalClose = this.close()
     void this.terminalClose.catch((error: unknown) => {
-      // The registry retains the call for an explicit retry if teardown failed.
       logVoiceController(this.cfg.hostCtx, 'warn', '[avenlo-voice] provider close remains unconfirmed', error)
     })
   }
 
-  private emit(event: LiveUiEvent): void {
-    emitUiEventSafely(this.listeners, event, this.cfg.hostCtx)
-  }
+  private emit(event: LiveUiEvent): void { emitUiEventSafely(this.listeners, event, this.cfg.hostCtx) }
 }

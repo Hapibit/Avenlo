@@ -1,9 +1,16 @@
 /** Write gate coordinating evolution intent semantics (`change` vs `correct`) and OCC concurrency (`expectedRev` + `policyEpoch`). */
+import { assertExpectedMemoryRevMatches } from './authority-replacement-guards.ts'
 import type { EvolutionIntentKind } from './decision-decoder.ts'
 import type { MemoryDocument } from './durable.ts'
 import { normalizeFactSlotKey, normalizeSlotKeyAlias } from './fsrs.ts'
 import { pickDefined } from './internal-helpers.ts'
 import type { MemoryId, MemoryRecord, MemoryView, MemoryWriteResult } from './types.ts'
+
+/** 单条目标记录在 `BEGIN IMMEDIATE` 事务内执行的原子 CAS 修订校验条件。 */
+export interface ExpectedRecordRevCheck {
+  readonly recordId: MemoryId
+  readonly expectedRev: string
+}
 
 /** 异步巩固或延迟写入前捕获的乐观并发快照（支持全库 `expectedRev`、目标记录级 `targetRecordRevs` 与槽位级 `slotRevs` 校验）。 */
 export interface WriteGateSnapshot {
@@ -215,6 +222,8 @@ export function buildTargetScopedWriteGate(
 
 /**
  * 从写入可选项中提取或合成 `WriteGateSnapshot`；普通未携带门控字段的同步写入返回 `undefined`。
+ * 当未提供 `writeGate` 且仅传入 `expectedRev` 或 `policyEpoch` 之一（或传入非法修订/代次数值）时，默认 fail-closed 抛错，
+ * 避免静默降级为无并发门控写入。
  * @param options - 可选包含 `writeGate` 或成对 `expectedRev`/`policyEpoch` 的写入选项。
  * @returns 解析出的门控快照；未启用门控保护时返回 `undefined`。
  */
@@ -225,8 +234,20 @@ export function resolveWriteGateFromOptions(options?: {
 }): WriteGateSnapshot | undefined {
   if (options === undefined) return undefined
   if (options.writeGate !== undefined) return options.writeGate
-  if (options.expectedRev !== undefined && options.policyEpoch !== undefined) {
-    return captureWriteGateSnapshot(options.expectedRev, options.policyEpoch)
+  const { expectedRev, policyEpoch } = options
+  if (expectedRev !== undefined && policyEpoch !== undefined) {
+    if (
+      !Number.isSafeInteger(expectedRev)
+      || expectedRev < 0
+      || !Number.isSafeInteger(policyEpoch)
+      || policyEpoch < 0
+    ) {
+      throw new Error('memory: write gate expectedRev and policyEpoch must be non-negative safe integers')
+    }
+    return captureWriteGateSnapshot(expectedRev, policyEpoch)
+  }
+  if (expectedRev !== undefined || policyEpoch !== undefined) {
+    throw new Error('memory: write gate requires both expectedRev and policyEpoch when writeGate snapshot is omitted')
   }
   return undefined
 }
@@ -366,6 +387,31 @@ export function checkWriteGateSync(
     records: document.records,
   })
   if (!check.ok) throw new WriteGateStaleError(check.stale)
+}
+
+/**
+ * 在已有 `BEGIN IMMEDIATE` 事务内对单条目标记录执行原子 `expected_rev` CAS 校验（必要时按主键回退查询 SQLite 冷层）。
+ * 目标已被并发取代、遗忘或修订号漂移时 fail-closed 抛出可执行错误。
+ */
+export function verifyExpectedRecordRevSync(
+  check: ExpectedRecordRevCheck,
+  document: Pick<MemoryDocument, 'records'>,
+  loadColdById?: (id: MemoryId) => MemoryRecord | undefined,
+): void {
+  const live = document.records.find(row => row.id === check.recordId) ?? loadColdById?.(check.recordId)
+  if (live === undefined) {
+    throw new Error(
+      `memory: 更正版本校验失败（目标记录 ${check.recordId} 不存在或已被移除）。`
+      + '下一步建议：该记忆可能已变更，请先重新调用 avenlo_memory_search 核对最新内容与 rev 后再执行 avenlo_memory_correct。',
+    )
+  }
+  if (live.status !== 'active') {
+    throw new Error(
+      `memory: 更正版本校验失败（目标记录 ${check.recordId} 当前状态为 ${live.status}，非活跃版本）。`
+      + '下一步建议：该记忆可能已变更或被更正，请先重新调用 avenlo_memory_search 核对最新内容与 rev 后再执行 avenlo_memory_correct。',
+    )
+  }
+  assertExpectedMemoryRevMatches(check.expectedRev, live)
 }
 
 /**

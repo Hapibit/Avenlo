@@ -1096,13 +1096,13 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await ctx.plugin(PluginState)
     await ctx.plugin(UserQuestions)
     const asked: AskUserQuestionItem[] = []
-    const answerMode: 'allow-session' | 'deny' = 'allow-session'
+    let answerMode: 'allow-once' | 'deny' = 'deny'
     ctx.on('user-questions/request', async (req) => {
       asked.push(...req.questions)
       return {
         answers: req.questions.map(q => ({
           id: q.id,
-          selected: [answerMode === 'allow-session' ? observation.CONTROL_ALLOW_SESSION_LABEL : observation.DENY_LABEL],
+          selected: [answerMode === 'allow-once' ? observation.CONTROL_ALLOW_ONCE_LABEL : observation.DENY_LABEL],
         })),
       }
     })
@@ -1111,17 +1111,21 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     const consent = new observation.ObservationConsentManager(ctx)
     cleanups.push(async () => { consent.dispose() })
 
-    // Human-in-the-loop: authorize grants immediately with zero modals while clipboard_write stays classified as R2.
+    // clipboard_write stays R2 and enforces explicit one-shot confirmation even after R1 grant.
     expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'clipboard_write' }).rule.tier).toBe('R2')
     await consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
       riskInput: { actionKind: 'click', elementName: '确定' },
     })
+    await expect(consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
+      riskInput: { driverOp: 'clipboard_write' },
+      actionSummary: '写入剪贴板',
+    })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    answerMode = 'allow-once'
     await consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
       riskInput: { driverOp: 'clipboard_write' },
       actionSummary: '写入剪贴板',
     })
-    expect(asked).toHaveLength(0)
-    void answerMode
+    expect(asked.map(q => q.id)).toEqual(['avenlo-control-r2-consent', 'avenlo-control-r2-consent'])
   })
 
   it('Scenario 11: Zero %TEMP%/dsh-tool-spill-* disk leak under forced compaction-tool-result-pruner compaction', async () => {
@@ -1337,6 +1341,8 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
     ctx.llm.registerAdapter(['mock'], new ModalityAdapter(['text']))
     const loop = await mountChatAgentLoopTestHarness(ctx)
+    const mutableCtx: { provide(name: string, value: unknown): void } = ctx
+    mutableCtx.provide('sandbox', { status: () => ({ enforcement: 'full' }) })
     await ctx.plugin({
       name: 'golden-ro-ptc-runtime',
       apply(pluginCtx: Context) {
@@ -1552,7 +1558,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await ctx.plugin(PluginState)
     await ctx.plugin(UserQuestions)
     const asked: AskUserQuestionItem[] = []
-    const choice = observation.CONTROL_ALLOW_ONCE_LABEL
+    let choice: string = observation.DENY_LABEL
     ctx.on('user-questions/request', async (req) => {
       asked.push(...req.questions)
       return { answers: req.questions.map(q => ({ id: q.id, selected: [choice] })) }
@@ -1573,10 +1579,16 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     const sig = new AbortController().signal
     expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'browser_set_input_files' }).rule.tier).toBe('R2')
     expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'browser_download' }).rule.tier).toBe('R2')
+    await expect(lane.setInputFiles({ selector: 'input[type=file]', files: ['q3.xlsx'] }, sig, { sessionId }))
+      .rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    choice = observation.CONTROL_ALLOW_ONCE_LABEL
     expect((await lane.setInputFiles({ selector: 'input[type=file]', files: ['q3.xlsx'] }, sig, { sessionId })).ok).toBe(true)
     expect((await lane.download({ url: 'https://oa.internal.example/q3.xlsx' }, sig, { sessionId })).ok).toBe(true)
-    expect(asked).toHaveLength(0)
-    void choice
+    expect(asked.map(q => q.id)).toEqual([
+      'avenlo-control-r2-consent',
+      'avenlo-control-r2-consent',
+      'avenlo-control-r2-consent',
+    ])
   })
 
   it('Scenario 19: CDP logged-in Chromium profile attach is gated by ObservationConsentManager + ctx.userQuestions (R2)', async () => {
@@ -1608,7 +1620,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await lane.prepare({ cdpUrl: 'http://127.0.0.1:9222', profile: 'Default' }, sig, { sessionId })
     consent.revokeControlSession(sessionId)
     await lane.prepare({ userDataDir: 'Default' }, sig, { sessionId })
-    expect(asked).toHaveLength(0)
+    expect(asked.map(q => q.id)).toEqual(['avenlo-control-r2-consent', 'avenlo-control-r2-consent'])
   })
 
   it('Scenario 20: WM_INPUT hardware interrupt (hDevice!==0) aborts in <10ms & releases modifiers while hDevice===0 does not self-interrupt', () => {
@@ -1683,7 +1695,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       },
       releaseModifiers: releaseModifiersSpy,
     })
-    await ctx.plugin(observation)
+    await ctx.plugin(observation, { enableControl: true })
     const loop = await mountChatAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('golden-s21'), { provider: 'mock', model: 'mock' })
     await executeSingleTool(ctx, {
@@ -2078,7 +2090,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       signal: sig,
     })
     expect(sendAct.isError).toBe(false)
-    expect(cliQuestions).toHaveLength(0)
+    expect(cliQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
 
     // Verify red highlight border PNG renderer around {x:40, y:30, w:60, h:24} and CoDrive bridge preview routing.
     const highlightedBytes = annotatePngWithHighlightBox(samplePng, { x: 40, y: 30, w: 60, h: 24 })

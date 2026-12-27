@@ -88,6 +88,8 @@ export interface StdioConfig {
   schemaCompact?: boolean
   /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
   freezeToolsDuringSession?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -128,6 +130,8 @@ export interface StreamableHttpConfig {
   schemaCompact?: boolean
   /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
   freezeToolsDuringSession?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Configuration for one stdio or Streamable HTTP MCP server. */

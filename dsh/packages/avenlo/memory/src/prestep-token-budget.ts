@@ -1,8 +1,18 @@
 /** 每轮 `agent/pre-step` 动态记忆注入块的统一 token 估算与优先级预算裁剪。 */
-import { extractJsonArrayFromText } from './internal-helpers.ts'
+import { escapeXmlAngles, safeXmlJson, stripUnsafeControlChars } from './internal-helpers.ts'
 
 /** 每轮动态记忆注入块（`<memory_update>` + `<recalled_memory>` + `<study_review_due>` + v3 块）默认 token 上限。 */
 export const DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET = 2_400
+
+/** `<memory_update>` 动态增量块的规范说明头行（唯一允许保留字面 `<core_memory>` 提及的固定前缀）。 */
+export const CORE_UPDATE_HEADER =
+  '以下本会话中途新增或更正的核心记忆已生效（为保护前缀缓存未改写前文 <core_memory>）：'
+
+/** 供预算裁剪与精准送达记账使用的单条 `<memory_update>` 结构化条目。 */
+export interface CoreUpdateBudgetEntry<TId extends string = string> {
+  readonly id: TId
+  readonly line: string
+}
 
 let configuredTurnDynamicBudget: number | undefined
 
@@ -48,6 +58,7 @@ export function configureTurnDynamicTokenBudget(maxTokens: number | undefined): 
 function parseTaggedJsonItems(block: string, tagName: string): {
   readonly openTag: string
   readonly closeTag: string
+  readonly inner: string
   readonly items: readonly unknown[]
 } | undefined {
   const pattern = new RegExp(`^\\s*(<${tagName}>)([\\s\\S]*?)(<\\/${tagName}>)\\s*$`, 'u')
@@ -57,8 +68,12 @@ function parseTaggedJsonItems(block: string, tagName: string): {
   const inner = (match[2] ?? '').trim()
   const closeTag = match[3] ?? `</${tagName}>`
   if (!inner.startsWith('[')) return undefined
-  const parsed = extractJsonArrayFromText(inner)
-  return parsed === undefined ? undefined : { openTag, closeTag, items: parsed }
+  try {
+    const parsed: unknown = JSON.parse(inner)
+    return Array.isArray(parsed) ? { openTag, closeTag, inner, items: parsed } : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function trimTaggedJsonArrayToTokens(
@@ -67,13 +82,13 @@ function trimTaggedJsonArrayToTokens(
 ): { readonly block: string; readonly keptCount: number } {
   const keptItems: unknown[] = []
   for (const item of parsed.items) {
-    const candidate = `${parsed.openTag}\n${JSON.stringify([...keptItems, item])}\n${parsed.closeTag}`
+    const candidate = `${parsed.openTag}\n${safeXmlJson([...keptItems, item])}\n${parsed.closeTag}`
     if (estimateMemoryTokenCount(candidate) > tokenBudget) break
     keptItems.push(item)
   }
   if (keptItems.length === 0) return { block: '', keptCount: 0 }
   return {
-    block: `${parsed.openTag}\n${JSON.stringify(keptItems)}\n${parsed.closeTag}`,
+    block: `${parsed.openTag}\n${safeXmlJson(keptItems)}\n${parsed.closeTag}`,
     keptCount: keptItems.length,
   }
 }
@@ -227,38 +242,121 @@ function trimV3BlockToTokens(block: string, tokenBudget: number): string {
   return kept.join('\n')
 }
 
+function sanitizeCoreUpdateLine(line: string): string {
+  return escapeXmlAngles(line).replaceAll(/[\r\n]+/gu, ' ').trim()
+}
+
+function formatCoreUpdateEntriesBlock(lines: readonly string[]): string {
+  if (lines.length === 0) return ''
+  return `<memory_update>\n${CORE_UPDATE_HEADER}\n${lines.join('\n')}\n</memory_update>`
+}
+
+function extractMemoryUpdateBody(block: string): {
+  readonly hasWrapper: boolean
+  readonly body: string
+} {
+  const openMatch = /^\s*<memory_update>(?:\r?\n)?/u.exec(block)
+  if (openMatch === null) {
+    return { hasWrapper: false, body: block }
+  }
+  const withoutOpen = block.slice(openMatch[0].length)
+  const closeMatch = /(?:\r?\n)?<\/memory_update>\s*$/u.exec(withoutOpen)
+  const body = closeMatch === null
+    ? withoutOpen
+    : withoutOpen.slice(0, withoutOpen.length - closeMatch[0].length)
+  const hasCanonicalWrapper = block.startsWith('<memory_update>\n') && block.endsWith('\n</memory_update>')
+  return { hasWrapper: hasCanonicalWrapper, body }
+}
+
+function sanitizeMemoryUpdateBlock(block: string): string {
+  if (block.length === 0) return ''
+  const jsonBlock = parseTaggedJsonItems(block, 'memory_update')
+  if (jsonBlock !== undefined) {
+    if (stripUnsafeControlChars(jsonBlock.inner) === jsonBlock.inner && !/[<>&]/u.test(jsonBlock.inner)) {
+      return block
+    }
+    return `${jsonBlock.openTag}\n${safeXmlJson(jsonBlock.items)}\n${jsonBlock.closeTag}`
+  }
+  const { hasWrapper, body } = extractMemoryUpdateBody(block)
+  const safeBody = body.startsWith(CORE_UPDATE_HEADER)
+    ? `${CORE_UPDATE_HEADER}${escapeXmlAngles(body.slice(CORE_UPDATE_HEADER.length))}`
+    : escapeXmlAngles(body)
+  if (hasWrapper && safeBody === body) return block
+  if (safeBody.trim().length === 0) return ''
+  return `<memory_update>\n${safeBody}\n</memory_update>`
+}
+
+function trimCoreUpdateEntriesToTokens<TId extends string>(
+  entries: readonly CoreUpdateBudgetEntry<TId>[],
+  tokenBudget: number,
+): { readonly block: string; readonly keptIds: readonly TId[] } {
+  if (entries.length === 0 || tokenBudget <= 0) return { block: '', keptIds: [] }
+  const keptLines: string[] = []
+  const keptIds: TId[] = []
+  for (const entry of entries) {
+    const candidate = formatCoreUpdateEntriesBlock([...keptLines, entry.line])
+    if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+    keptLines.push(entry.line)
+    keptIds.push(entry.id)
+  }
+  return {
+    block: formatCoreUpdateEntriesBlock(keptLines),
+    keptIds,
+  }
+}
+
 function trimMemoryUpdateBlockToTokens(block: string, tokenBudget: number): string {
   if (block.length === 0 || tokenBudget <= 0) return ''
   if (estimateMemoryTokenCount(block) <= tokenBudget) return block
-  const lines = block.split('\n')
-  if (lines.length <= 2) return ''
-  const openLine = lines[0] ?? '<memory_update>'
-  const hasClosingTag = lines.at(-1) === '</memory_update>'
-  const closeLine = '</memory_update>'
-  const body = lines.slice(1, hasClosingTag ? -1 : lines.length).join('\n')
-  const colonIdx = body.indexOf('：')
-  if (colonIdx < 0) return ''
-  const header = body.slice(0, colonIdx + 1)
-  const items = body.slice(colonIdx + 1).split('；').filter(Boolean)
-  const keptItems: string[] = []
-  for (const item of items) {
-    const candidate = `${openLine}\n${header}${[...keptItems, item].join('；')}\n${closeLine}`
-    if (estimateMemoryTokenCount(candidate) > tokenBudget) break
-    keptItems.push(item)
+  const jsonBlock = parseTaggedJsonItems(block, 'memory_update')
+  if (jsonBlock !== undefined) {
+    return trimTaggedJsonArrayToTokens(jsonBlock, tokenBudget).block
   }
-  if (keptItems.length === 0) return ''
-  return `${openLine}\n${header}${keptItems.join('；')}\n${closeLine}`
+  const { body } = extractMemoryUpdateBody(block)
+  if (body.length === 0) return ''
+  if (body.startsWith(CORE_UPDATE_HEADER)) {
+    const tail = body.slice(CORE_UPDATE_HEADER.length)
+    if (tail.startsWith('\n') || tail.includes('\n')) {
+      const items = tail.split('\n').map(sanitizeCoreUpdateLine).filter(Boolean)
+      const keptItems: string[] = []
+      for (const item of items) {
+        const candidate = formatCoreUpdateEntriesBlock([...keptItems, item])
+        if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+        keptItems.push(item)
+      }
+      return formatCoreUpdateEntriesBlock(keptItems)
+    }
+    const legacyItems = tail.split('；').map(sanitizeCoreUpdateLine).filter(Boolean)
+    const keptLegacy: string[] = []
+    for (const item of legacyItems) {
+      const candidate = `<memory_update>\n${CORE_UPDATE_HEADER}${[...keptLegacy, item].join('；')}\n</memory_update>`
+      if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+      keptLegacy.push(item)
+    }
+    if (keptLegacy.length === 0) return ''
+    return `<memory_update>\n${CORE_UPDATE_HEADER}${keptLegacy.join('；')}\n</memory_update>`
+  }
+  const lines = body.split('\n').map(sanitizeCoreUpdateLine).filter(Boolean)
+  const keptLines: string[] = []
+  for (const line of lines) {
+    const candidate = `<memory_update>\n${[...keptLines, line].join('\n')}\n</memory_update>`
+    if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+    keptLines.push(line)
+  }
+  if (keptLines.length === 0) return ''
+  return `<memory_update>\n${keptLines.join('\n')}\n</memory_update>`
 }
 
 /**
  * 仅对 `agent/pre-step` 的动态记忆注入块执行每轮 token 预算裁剪；严禁修改 `<core_memory>` 冻结前缀。
  * 按 `coreUpdateBlock -> recalledBlock -> studyDueBlock -> v3Block` 优先级共享单轮动态预算上限，
- * 返回实际保留的召回条数与 ID 切片，确保送达/用量记账只统计保留条目。
- * @param options - 动态 `<memory_update>`、`<recalled_memory>`、`<study_review_due>`、v3 上下文块、召回 ID 与硬顶参数。
- * @returns 裁剪后的动态注入文本、`trimmed` 标记、估算 token 数及实际保留的召回计数与 ID 列表。
+ * 返回实际保留的增量核心 ID 与召回 ID 切片，确保送达/用量记账只统计保留条目。
+ * @param options - 动态 `<memory_update>`（及可选结构化条目）、`<recalled_memory>`、`<study_review_due>`、v3 上下文块、召回 ID 与硬顶参数。
+ * @returns 裁剪后的动态注入文本、`trimmed` 标记、估算 token 数及实际保留的核心增量 ID、召回计数与召回 ID 列表。
  */
 export function budgetDynamicPreStepBlocks<TId extends string = string>(options: {
   readonly coreUpdateBlock: string
+  readonly coreUpdateEntries?: readonly CoreUpdateBudgetEntry<TId>[]
   readonly recalledBlock: string
   readonly studyDueBlock?: string
   readonly v3Block?: string
@@ -271,13 +369,25 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
   readonly v3Block: string
   readonly trimmed: boolean
   readonly totalTokens: number
+  readonly keptCoreUpdateIds: readonly TId[]
   readonly keptRecalledCount: number
   readonly keptRecalledIds: readonly TId[]
 } {
   const budget = options.maxTurnTokens ?? configuredTurnDynamicBudget ?? DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET
   const rawStudyDue = options.studyDueBlock ?? ''
   const rawV3 = options.v3Block ?? ''
-  let nextCoreUpdate = options.coreUpdateBlock
+  const structuredEntries = options.coreUpdateEntries !== undefined && options.coreUpdateEntries.length > 0
+    ? options.coreUpdateEntries
+      .map(entry => ({ id: entry.id, line: sanitizeCoreUpdateLine(entry.line) }))
+      .filter(entry => entry.line.length > 0)
+    : undefined
+  const sanitizedCoreUpdate = structuredEntries !== undefined
+    ? formatCoreUpdateEntriesBlock(structuredEntries.map(entry => entry.line))
+    : sanitizeMemoryUpdateBlock(options.coreUpdateBlock)
+  let nextCoreUpdate = sanitizedCoreUpdate
+  let keptCoreUpdateIds: readonly TId[] = structuredEntries !== undefined
+    ? structuredEntries.map(entry => entry.id)
+    : []
   let nextRecalled = options.recalledBlock
   let nextStudyDue = rawStudyDue
   let nextV3 = rawV3
@@ -303,13 +413,20 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
       v3Block: nextV3,
       trimmed: false,
       totalTokens: initialTokens,
+      keptCoreUpdateIds,
       keptRecalledCount,
       keptRecalledIds,
     }
   }
   let remaining = budget
   if (nextCoreUpdate.length > 0 && estimateMemoryTokenCount(nextCoreUpdate) > remaining) {
-    nextCoreUpdate = trimMemoryUpdateBlockToTokens(nextCoreUpdate, remaining)
+    if (structuredEntries !== undefined) {
+      const trimmedCore = trimCoreUpdateEntriesToTokens(structuredEntries, remaining)
+      nextCoreUpdate = trimmedCore.block
+      keptCoreUpdateIds = trimmedCore.keptIds
+    } else {
+      nextCoreUpdate = trimMemoryUpdateBlockToTokens(nextCoreUpdate, remaining)
+    }
   }
   remaining = Math.max(0, remaining - estimateMemoryTokenCount(nextCoreUpdate))
 
@@ -346,11 +463,12 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
     studyDueBlock: nextStudyDue,
     v3Block: nextV3,
     trimmed:
-      nextCoreUpdate !== options.coreUpdateBlock
+      nextCoreUpdate !== sanitizedCoreUpdate
       || nextRecalled !== options.recalledBlock
       || nextStudyDue !== rawStudyDue
       || nextV3 !== rawV3,
     totalTokens,
+    keptCoreUpdateIds,
     keptRecalledCount,
     keptRecalledIds,
   }

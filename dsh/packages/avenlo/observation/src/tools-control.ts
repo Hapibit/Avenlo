@@ -779,6 +779,13 @@ export async function executeControlActionFlow(
     throw new ObservationError('CONTROL_DENIED', '控屏仅允许前台图形交互。')
   }
   const preliminaryTarget = preliminary.target ?? inferredTarget
+  const isScreenTarget = parseScreenScope(preliminaryTarget) !== undefined
+  if (skydive && isScreenTarget && runtime.consent.isScreenShareAllowed(sessionId) === false) {
+    throw new ObservationError(
+      'CONTROL_DENIED',
+      'observation: 当前通话未开启屏幕共享，已拒绝屏幕控制与自动赋权',
+    )
+  }
   assertSafeBrowserUriSteps(runtime, sessionId, preliminaryTarget, prelimSteps)
   for (const [idx, step] of prelimSteps.entries()) {
     const meta = preResolved.stepMeta[idx]
@@ -792,7 +799,7 @@ export async function executeControlActionFlow(
   if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
     && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
     if (runtime.capabilities.get(sessionId) === undefined) {
-      const canPrepare = parseScreenScope(preliminaryTarget) === undefined
+      const canPrepare = !isScreenTarget
         || runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')
         || runtime.consent.grantTarget(sessionId, 'control', 'screen')
       if (canPrepare) runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })

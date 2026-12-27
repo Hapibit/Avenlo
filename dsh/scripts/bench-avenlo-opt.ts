@@ -72,6 +72,7 @@ import { benchRound6 } from './bench-avenlo-opt-r6.ts'
 import { benchRound7 } from './bench-avenlo-opt-r7.ts'
 import { benchRound8 } from './bench-avenlo-opt-r8.ts'
 import { benchRound9 } from './bench-avenlo-opt-r9.ts'
+import { benchRound10 } from './bench-avenlo-opt-r10.ts'
 
 const DSH_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1144,6 +1145,9 @@ async function main(): Promise<void> {
       break
     case 9:
       metrics = benchRound9(summarize)
+      break
+    case 10:
+      metrics = await benchRound10(summarize)
       break
     default:
       throw new Error(`bench-avenlo-opt: round ${String(round)} is not wired yet`)

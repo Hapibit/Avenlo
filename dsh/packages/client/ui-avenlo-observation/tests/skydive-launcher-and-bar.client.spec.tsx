@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import observationRemote from '@deepseek-ai/dsh-avenlo-observation/remote'
 import type { ObservationSettingsView } from '@deepseek-ai/dsh-avenlo-observation/types'
+import type { ObservationSessionStatus } from '../src/client/remote.ts'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { RemoteResult, RemoteStreamHandle, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import {
+  SkydiveFloatingBar,
   SkydiveLauncher,
   zh,
   type ObservationUiKey,
@@ -484,5 +486,190 @@ describe('SkydiveLauncher & SkydiveFloatingBar', () => {
     // 20 rapid voice level frames must update the cloud CSS var without re-rendering SkydiveLauncher or SkydiveFloatingBar.
     expect(translateSpy).not.toHaveBeenCalled()
     expect(cloudEl?.style.getPropertyValue('--level')).toBe('0.8')
+  })
+
+  it('clamps SkydiveFloatingBar vertical drag from measured bar and caption height', async () => {
+    const prevHeight = window.innerHeight
+    const prevSetPointerCaptureDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'setPointerCapture')
+    const prevRaf = window.requestAnimationFrame
+    const prevCaf = window.cancelAnimationFrame
+    Object.defineProperty(window, 'innerHeight', { value: 400, configurable: true })
+    Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', { value: vi.fn(), configurable: true, writable: true })
+    window.requestAnimationFrame = (cb) => { cb(0); return 1 }
+    window.cancelAnimationFrame = () => {}
+
+    try {
+      root = createRoot(container)
+      await act(async () => {
+        root!.render(
+          <SkydiveFloatingBar
+            enabled
+            state={{
+              enabled: true,
+              sessionId: 'avenlo-skydive-drag-test',
+              voicePhase: 'listening',
+              running: false,
+              controlling: false,
+              liveVision: false,
+              questionPending: false,
+              voiceLevel: 0,
+              caption: 'hello',
+              busy: false,
+              mediaState: 'audio_only',
+            }}
+            onMicrophone={() => {}}
+            onStop={() => {}}
+            onExit={() => {}}
+            t={tZh}
+          />,
+        )
+      })
+      const pill = bar()
+      if (!pill) throw new Error('Expected floating bar')
+      const captionEl = pill.querySelector<HTMLElement>('[data-avenlo-skydive-caption]')?.parentElement
+      if (!captionEl) throw new Error('Expected caption element')
+      vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue({
+        x: 100, y: 8, left: 100, top: 8, right: 300, bottom: 128, width: 200, height: 120, toJSON: () => ({}),
+      })
+      vi.spyOn(captionEl, 'getBoundingClientRect').mockReturnValue({
+        x: 100, y: 133, left: 100, top: 133, right: 300, bottom: 173, width: 200, height: 40, toJSON: () => ({}),
+      })
+
+      // extent = 120 (bar) + 5 (gap) + 40 (caption) = 165
+      // maxDy = 400 - 8 (top) - 8 (bottom) - 165 = 219
+      const startEvent = new Event('pointerdown', { bubbles: true })
+      Object.assign(startEvent, { button: 0, clientX: 200, clientY: 20, pointerId: 1 })
+      const moveEvent = new Event('pointermove', { bubbles: true })
+      Object.assign(moveEvent, { clientX: 200, clientY: 999, pointerId: 1 })
+      await act(async () => {
+        pill.dispatchEvent(startEvent)
+        pill.dispatchEvent(moveEvent)
+      })
+      expect(pill.style.getPropertyValue('--max-dy')).toBe('219px')
+      expect(pill.style.getPropertyValue('--dy')).toBe('219px')
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { value: prevHeight, configurable: true })
+      if (prevSetPointerCaptureDesc !== undefined) {
+        Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', prevSetPointerCaptureDesc)
+      }
+      window.requestAnimationFrame = prevRaf
+      window.cancelAnimationFrame = prevCaf
+    }
+  })
+
+  it('wires mediaState and liveVision from SkydiveLauncher into SkydiveFloatingBar badge', async () => {
+    const accessStream = createPushStream<ObservationSessionStatus>()
+    await mountCall({
+      watchAccess: () => accessStream.stream,
+    })
+
+    await click('launcher')
+    const mediaBadge = () => bar()?.querySelector<HTMLElement>('[data-avenlo-skydive-media]')
+    expect(bar()?.dataset.mediaState).toBe('audio_only')
+    expect(bar()?.dataset.liveVision).toBeUndefined()
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaAudioOnly)
+
+    await act(async () => {
+      accessStream.push({
+        active: true,
+        observeTargets: ['Browser'],
+        controlTargets: [],
+        lastTarget: 'Browser',
+        updatedAt: null,
+        liveVisionActive: true,
+      })
+    })
+    expect(bar()?.dataset.mediaState).toBe('video_unavailable')
+    expect(bar()?.dataset.liveVision).toBeUndefined()
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaUnavailable)
+
+    await act(async () => {
+      accessStream.push({
+        active: true,
+        observeTargets: ['Browser'],
+        controlTargets: [],
+        lastTarget: 'Browser',
+        updatedAt: null,
+        liveVisionActive: true,
+        mediaState: 'video_unavailable',
+      })
+    })
+    expect(bar()?.dataset.mediaState).toBe('video_unavailable')
+    expect(bar()?.dataset.liveVision).toBeUndefined()
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaUnavailable)
+
+    await act(async () => {
+      accessStream.push({
+        active: true,
+        observeTargets: ['Browser'],
+        controlTargets: [],
+        lastTarget: 'Browser',
+        updatedAt: null,
+        liveVisionActive: true,
+        mediaState: 'live_video',
+      })
+    })
+    expect(bar()?.dataset.mediaState).toBe('live_video')
+    expect(bar()?.dataset.liveVision).toBe('true')
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaLiveVideo)
+
+    await act(async () => {
+      accessStream.push({
+        active: true,
+        observeTargets: ['Browser'],
+        controlTargets: [],
+        lastTarget: 'Browser',
+        updatedAt: null,
+        liveVisionActive: true,
+        mediaState: 'low_fps_video',
+      })
+    })
+    expect(bar()?.dataset.mediaState).toBe('low_fps_video')
+    expect(bar()?.dataset.liveVision).toBe('true')
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaLowFps)
+
+    await act(async () => {
+      accessStream.push({
+        active: false,
+        observeTargets: [],
+        controlTargets: [],
+        lastTarget: null,
+        updatedAt: null,
+        liveVisionActive: false,
+        mediaState: 'audio_only',
+      })
+    })
+    expect(bar()?.dataset.mediaState).toBe('audio_only')
+    expect(bar()?.dataset.liveVision).toBeUndefined()
+    expect(mediaBadge()?.textContent).toBe(zh.skydiveMediaAudioOnly)
+  })
+
+  it('renders live video badge on SkydiveFloatingBar when liveVision is true even without explicit mediaState', async () => {
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <SkydiveFloatingBar
+          enabled
+          state={{
+            enabled: true,
+            sessionId: 'avenlo-skydive-media-fallback',
+            voicePhase: 'listening',
+            running: false,
+            controlling: false,
+            liveVision: true,
+            questionPending: false,
+            voiceLevel: 0,
+            busy: false,
+          }}
+          onMicrophone={() => {}}
+          onStop={() => {}}
+          onExit={() => {}}
+          t={tZh}
+        />,
+      )
+    })
+    expect(bar()?.dataset.liveVision).toBe('true')
+    expect(bar()?.dataset.mediaState).toBe('live_video')
+    expect(bar()?.querySelector('[data-avenlo-skydive-media]')?.textContent).toBe(zh.skydiveMediaLiveVideo)
   })
 })

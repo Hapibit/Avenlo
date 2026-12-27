@@ -3,12 +3,13 @@
  * State and generation remain owned by the existing Avenlo Host and Session.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { BodyPane } from './BodyPane.tsx'
 import { LifePane } from './LifePane.tsx'
 import { SchedulePane } from './SchedulePane.tsx'
 import type { LifestylePanelsProps, Run } from './lifestyle-helpers.ts'
 import type { LifeKey } from './lifestyle-locales.ts'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './LifestylePanels.module.css'
 
 export type { LifestylePanelsProps } from './lifestyle-helpers.ts'
@@ -20,6 +21,7 @@ export type { LifestylePanelsProps } from './lifestyle-helpers.ts'
  */
 export function LifestylePanels({
   active = true,
+  locale,
   actionSessionId,
   sessionOptions,
   readDayPlan,
@@ -54,6 +56,11 @@ export function LifestylePanels({
     if (tab === 'qq') setQqMounted(true)
   }, [tab])
   useEffect(() => {
+    setFailure(null)
+    setFeedback(null)
+  }, [tab])
+  const handleDismissFailure = useCallback(() => { setFailure(null) }, [])
+  useEffect(() => {
     if (!active) { pending.current?.abort(); pending.current = null; setBusy(false) }
   }, [active])
   const run = useCallback<Run>((operation, queued = false, done, quiet = false) => {
@@ -65,7 +72,7 @@ export function LifestylePanels({
         await operation(request.signal)
         if (!request.signal.aborted) { done?.(); if (!quiet) { setFeedback(queued ? 'lifeQueued' : 'lifeSaved'); if (!queued) onRefresh() } }
       } catch (cause) {
-        if (!request.signal.aborted) setFailure(cause instanceof Error ? cause.message : t('lifeActionFailed'))
+        if (!request.signal.aborted) setFailure(formatFriendlyMemoryError(cause, t('lifeActionFailed')))
       } finally {
         if (pending.current === request) pending.current = null
         if (!request.signal.aborted) setBusy(false)
@@ -76,7 +83,20 @@ export function LifestylePanels({
   return <div className={css.root}>
     {loading && <p role="status" className={css.statusText}>{t('lifeLoading')}</p>}
     {error && <div role="alert" className={css.alertBox}><span>{t('lifeReadFailed')} {error}</span> <Button size="sm" variant="outline" onClick={onRefresh}>{t('lifeRetry')}</Button></div>}
-    {failure && <p role="alert" className={css.alertText}>{t('lifeActionFailed')} {failure}</p>}
+    {failure && (
+      <div role="alert" className={css.alertText}>
+        <span>{failure}</span>
+        <Button
+          size="sm"
+          variant="ghost"
+          className={css.alertDismiss}
+          aria-label={t('lifeClose')}
+          onClick={handleDismissFailure}
+        >
+          <IconCloseOutlineRegular size={14} />
+        </Button>
+      </div>
+    )}
     {feedback && !loading && <p role="status" className={css.feedback} data-feedback={feedback}>{t(feedback)}</p>}
     <div className={css.paneWrap} hidden={tab !== 'body'}>
       <BodyPane body={body} t={t} disabled={disabled} run={run} onBody={onBody} onBodyAction={onBodyAction} onMonthChange={onMonthChange} />
@@ -87,6 +107,7 @@ export function LifestylePanels({
         body={body}
         milestones={milestones}
         t={t}
+        {...locale === undefined ? {} : { locale }}
         disabled={disabled}
         canGenerate={canGenerate}
         active={active && tab === 'life'}

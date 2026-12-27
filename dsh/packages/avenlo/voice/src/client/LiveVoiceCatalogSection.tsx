@@ -465,18 +465,6 @@ export const LiveOmniVoiceSection = memo(function LiveOmniVoiceSection(props: Li
     </>
   )
 
-  if (props.needsApiKey && isOmniInactive && !props.omniVoiceError) {
-    return (
-      <details className={css.realtimeDrawer} data-voice-card="realtime">
-        <summary className={css.sectionTitle}>
-          <span className={css.realtimeDrawerSummaryLead}>{props.t('settings.voice.cardTitle')}</span>
-          <span className={css.realtimeDrawerMeta}>{props.t('settings.tts.separate')}</span>
-        </summary>
-        <div className={css.realtimeControls}>{controls}</div>
-      </details>
-    )
-  }
-
   return (
     <section className={css.section} data-voice-card="realtime" aria-busy={props.loading === true ? 'true' : undefined}>
       <div className={css.sectionHead}>
@@ -609,16 +597,6 @@ export const LiveTtsVoiceSection = memo(function LiveTtsVoiceSection(props: Live
           <div className={css.sectionTitle}>{props.t('settings.tts.cardTitle')}</div>
           <div className={css.sectionHint}>{props.t('settings.tts.cardHint')}</div>
         </div>
-        {props.loading !== true && props.onClearVoiceCache !== undefined && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={locked || props.clearingCache === true}
-            onClick={props.onClearVoiceCache}
-          >
-            {props.t(props.clearingCache === true ? 'settings.tts.clearingCache' : 'settings.tts.clearCache')}
-          </Button>
-        )}
       </div>
 
       {props.loading === true ? (
@@ -736,6 +714,20 @@ export const LiveTtsVoiceSection = memo(function LiveTtsVoiceSection(props: Live
           />
 
           {props.studioDrawer}
+
+          {props.onClearVoiceCache !== undefined && (
+            <div className={css.maintenanceRow} data-voice-maintenance="">
+              <span className={css.fieldHint}>{props.t('settings.tts.cacheHint')}</span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={locked || props.clearingCache === true}
+                onClick={props.onClearVoiceCache}
+              >
+                {props.t(props.clearingCache === true ? 'settings.tts.clearingCache' : 'settings.tts.clearCache')}
+              </Button>
+            </div>
+          )}
         </>
       )}
     </section>

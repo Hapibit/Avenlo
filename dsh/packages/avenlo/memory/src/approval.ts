@@ -5,8 +5,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AskUserQuestionRequest, AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type { MemoryStore } from './store.ts'
 import type { MemoryId, MemoryDecision, MemoryDraft, RecentNote, RecentNoteInput, MemoryProposal, MemoryScope, MemoryView, MemoryWriteResult } from './types.ts'
-import { contentRevision, defaultScope, needsSensitiveConfirmation, refuseSecrets, visible as inScope } from './evolution.ts'
-import { pickDefined } from './internal-helpers.ts'
+import { contentRevision, defaultScope, needsSensitiveConfirmation, recordVisible, refuseSecrets } from './evolution.ts'
+import { pickDefined, sliceSafeUtf16 } from './internal-helpers.ts'
+import type { ExpectedRecordRevCheck } from './write-gate.ts'
 
 function formatScopeLabel(scope: MemoryScope | undefined): string {
   if (scope === undefined || scope.kind === 'global') return '全局（global，所有会话可用）'
@@ -22,6 +23,8 @@ export interface ReviewContext {
   confirmRecent?: boolean
   /** 可信入口已核验的源全文，只在本次调用传递，不写入持久文档或问题卡。 */
   verifiedSourceText?: string
+  /** 针对更正目标的原子 `BEGIN IMMEDIATE` 修订 CAS 校验条件。 */
+  readonly expectedRecordRev?: ExpectedRecordRevCheck | undefined
 }
 /** 官方问答的受信回调，答案不能由模型工具参数提供。 */
 export type AskMemoryApproval = (request: AskUserQuestionRequest) => Promise<AskUserQuestionAnswer>
@@ -63,7 +66,12 @@ export class MemoryHost {
     }
     return this.store.remember(input, view, context.signal, {
       baseCommitSeq,
-      ...pickDefined({ verifiedSourceText: context.verifiedSourceText, approval, expectedTargets }),
+      ...pickDefined({
+        verifiedSourceText: context.verifiedSourceText,
+        approval,
+        expectedTargets,
+        expectedRecordRev: context.expectedRecordRev,
+      }),
       ...(approval === undefined ? {} : { confirmed: true }),
     })
   }
@@ -106,7 +114,7 @@ export class MemoryHost {
     if (ids.length === 0 || ids.length > 20 || new Set(ids).size !== ids.length) throw new Error('memory: 需要1–20个不同的记忆身份。')
     const records = ids.map((id) => {
       const record = this.store.getForgettable(id, context.view)
-      if (record === undefined || !inScope(record.scope, context.view)) throw new Error('memory: 待忘记条目已失效、不存在或不可见。')
+      if (record === undefined || !recordVisible(record, context.view)) throw new Error('memory: 待忘记条目已失效、不存在或不可见。')
       return record
     })
     const question: AskUserQuestionItem = {
@@ -197,11 +205,11 @@ export class MemoryHost {
         .filter((row): row is NonNullable<typeof row> => row !== undefined)
       const parentDisclosure = derivedParents.length === 0
         ? ''
-        : `\n派生自：${derivedParents.slice(0, 5).map(r => `[${formatScopeLabel(r.scope)}] ${r.text.slice(0, 60)}`).join('；')}`
+        : `\n派生自：${derivedParents.slice(0, 5).map(r => `[${formatScopeLabel(r.scope)}] ${sliceSafeUtf16(r.text, 60)}`).join('；')}`
       const derivedAffected = this.store.affectedDerivedForDraft(draft, context.view)
       const derivedNote = derivedAffected.length === 0
         ? ''
-        : `\n连带影响派生条目（${String(derivedAffected.length)} 条）：${derivedAffected.slice(0, 5).map(r => r.text.slice(0, 60)).join('；')}`
+        : `\n连带影响派生条目（${String(derivedAffected.length)} 条）：${derivedAffected.slice(0, 5).map(r => sliceSafeUtf16(r.text, 60)).join('；')}`
       const description = `${draft.text}\n类别：${category}\n性质：${nature}\n范围：${formatScopeLabel(draft.scope)}\n来源：${draft.source.detail}${replacement}${draft.merge === undefined ? '' : `\n合并：${draft.merge.join(', ')}`}${parentDisclosure}${derivedNote}`
       const labels = rejectOnly ? ['拒绝', '保留草稿'] : ['批准', '拒绝', '保留草稿']
       return { id: `avenlo-memory:${review.id}:${draft.id}`, header: '记忆写回',

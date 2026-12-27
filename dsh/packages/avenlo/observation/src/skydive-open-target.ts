@@ -83,6 +83,7 @@ const POSITIVE_HANDLE_RE = /^(?:0x[0-9a-f]+|[1-9]\d*)$/iu
 export interface SkydiveNamedTargetDeps {
   readonly threePlane: SkydiveThreePlaneRuntime
   readonly consent: Pick<ObservationConsentManager, 'getControlSignal' | 'hasSessionGrant' | 'grantTarget'>
+    & { readonly isScreenShareAllowed?: ObservationConsentManager['isScreenShareAllowed'] }
   readonly resolveBackend: () => ObservationBackend
   readonly trace: SkydiveTraceWriter
   readonly getCaptureStore: () => ObservationCaptureStore | undefined
@@ -372,6 +373,7 @@ export async function runSkydiveNamedTarget(
   const candidates = buildCandidates(rawName, alias)
   const controlSignal = deps.consent.getControlSignal(sessionId)
   if (callerSignal?.aborted || checkAborted(controlSignal, deps.isPaused, sessionId)) return { handled: false, reason: 'control_stopped' }
+  if (deps.consent.isScreenShareAllowed?.(sessionId) === false) return { handled: false, reason: 'no_control_consent' }
   const plan = deps.beginPlan?.(sessionId)
   const flowCtrl = new AbortController()
   const unsubscribeInterrupt = deps.subscribeInterrupt?.(sessionId, () => { flowCtrl.abort() })
@@ -446,7 +448,10 @@ export async function runSkydiveNamedTarget(
       if (isStopped()) return { handled: false, reason: 'control_stopped' }
     }
     if (!deps.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-      deps.consent.grantTarget(sessionId, 'control', 'screen')
+      if (deps.consent.isScreenShareAllowed?.(sessionId) === false
+        || !deps.consent.grantTarget(sessionId, 'control', 'screen')) {
+        return mutatedOs ? failNonDelegable() : { handled: false, reason: 'no_control_consent' }
+      }
     }
     const curGen = deps.getCaptureStore()?.perceptionGeneration(sessionId)
     let cap = deps.threePlane.capabilities.get(sessionId)

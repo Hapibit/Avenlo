@@ -8,6 +8,7 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import {
+  assertNoBlockedDeviceOrUncPrefix,
   parseGraphJson,
   prepareGraphObjectWrite,
   prepareGraphToolWrite,
@@ -67,6 +68,28 @@ function graphWorkingDirectory(agent: Agent): string | undefined {
 }
 
 const getOptionalService = (ctx: { get(name: string, strict?: boolean): unknown }, name: string): unknown => ctx.get(name)
+
+const SET_META_CLEAR_KEYS = [['name', undefined], ['graphType', 'graph_type'], ['parentGraph', 'parent_graph'], ['parentNodeId', 'parent_node_id']] as const
+
+function normalizeGraphPatchMetaOps(next: Record<string, unknown>): void {
+  if (!Array.isArray(next.ops)) return
+  next.ops = next.ops.map((rawOp: unknown) => {
+    if (!isRecord(rawOp) || rawOp.op !== 'set_meta' || (rawOp.patch !== undefined && !isRecord(rawOp.patch))) return rawOp
+    const clears = SET_META_CLEAR_KEYS.filter(([k]) => Object.hasOwn(rawOp, k) && (rawOp[k] === null || rawOp[k] === ''))
+    if (clears.length === 0) return rawOp
+    const opCopy: Record<string, unknown> = { ...rawOp }
+    const patchCopy: Record<string, unknown> = isRecord(rawOp.patch) ? { ...rawOp.patch } : {}
+    for (const [k, alias] of clears) {
+      const hasPrimary = Object.hasOwn(patchCopy, k) && patchCopy[k] !== undefined
+      const hasAlias = alias !== undefined && Object.hasOwn(patchCopy, alias) && patchCopy[alias] !== undefined
+      if (hasPrimary || hasAlias) {
+        throw new ToolArgsError([`graph_patch: set_meta 重复传入元信息字段 "${k}"（含别名或 patch 重复）。`])
+      }
+      patchCopy[k] = null; Reflect.deleteProperty(opCopy, k)
+    }
+    opCopy.patch = patchCopy; return opCopy
+  })
+}
 
 function withGraphKeyAliases(
   tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string,
@@ -185,6 +208,7 @@ function isInsideOrEqual(root: string, candidate: string): boolean {
  * @returns 通过真实路径边界校验的目标绝对路径。
  */
 export async function resolveCanonicalInside(cwd: string, rawPath: string): Promise<string> {
+  assertNoBlockedDeviceOrUncPrefix(rawPath)
   const canonicalRoot = await realpath(cwd).catch(() => resolve(cwd))
   const lexicalCwd = resolve(cwd)
   const adjustedPath = isAbsolute(rawPath) && isInsideOrEqual(lexicalCwd, resolve(rawPath))
@@ -252,6 +276,7 @@ async function assertLiveWorkspace(scope: GraphWorkspace, currentCwd: () => stri
 }
 
 function pathInCapturedWorkspace(cwd: string, path: string): string {
+  assertNoBlockedDeviceOrUncPrefix(path)
   const origin = resolve(cwd)
   return isAbsolute(path) && isInsideOrEqual(origin, resolve(path)) ? relative(origin, resolve(path)) : path
 }
@@ -730,7 +755,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       ].join(' '),
       parameters: {
         path: { type: 'string', required: true, examples: ['.avenlo/graphs/architecture.graph.json'], description: '图文件路径，相对会话工作目录（推荐 .avenlo/graphs/<readable-topic>.graph.json，严禁 session-<uuid>）。' },
-        json: { required: true, oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }], description: '完整图 JSON 字符串（亦兼容直接传图 JSON 对象，自动序列化防双重转义）。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。' },
+        json: { type: 'string', required: true, description: '完整图 JSON 字符串（亦兼容直接传图 JSON 对象，执行层自动序列化防双重转义）。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。' },
         expected_hash: { type: 'string', description: '目标 path 文件自身的 64 位小写 SHA-256（仅覆盖已有 path 时传 avenlo_graph_read(path) 返回值；新建文件或新建关联子图时必须省略，切勿传 parent_path 的 hash）。' },
         parent_path: { type: 'string', description: '可选。关联子图时传父图相对路径（须与 parent_node_id 同传），原子回写父节点 childGraph。' },
         parent_node_id: { type: 'string', description: '可选。父图中挂载该子图的节点或 frame id（须与 parent_path 同传）。' },
@@ -785,10 +810,10 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
               node: { type: 'object', additionalProperties: true, description: 'add_node 完整节点对象。' },
               patch: { type: 'object', additionalProperties: true, description: 'update_node/update_edge 待修改字段；传 null 删除可选字段。' },
               edge: { type: 'object', additionalProperties: true, description: 'add_edge 完整边对象。' },
-              name: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'set_meta 目标图名称。' },
-              graphType: { oneOf: [{ type: 'string', enum: GRAPH_TYPES }, { type: 'null' }], description: 'set_meta 目标图类别。' },
-              parentGraph: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'set_meta 父总图路径。' },
-              parentNodeId: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'set_meta 父图中关联节点 id。' },
+              name: { type: 'string', description: 'set_meta 目标图名称；传空串 "" 或在 patch 中传 null 可清除。' },
+              graphType: { type: 'string', description: `set_meta 目标图类别（${GRAPH_TYPES.join('/')}）；传空串 "" 或在 patch 中传 null 可清除。` },
+              parentGraph: { type: 'string', description: 'set_meta 父总图路径；传空串 "" 或在 patch 中传 null 可清除。' },
+              parentNodeId: { type: 'string', description: 'set_meta 父图中关联节点 id；传空串 "" 或在 patch 中传 null 可清除。' },
             },
           },
         },
@@ -817,7 +842,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         const pruned = patched.prunedEdgeCount > 0 ? `，清理 ${patched.prunedEdgeCount} 条关联边` : ''
         return { result: `已应用 ${patched.appliedCount} 步补丁到 ${written.filePath}${pruned}（现含 ${written.nodeCount} 节点、${written.edgeCount} 边）`, hash: written.sha256 }
       },
-    }), { expectedHash: 'expected_hash' }, GRAPH_PATCH_TOOL),
+    }), { expectedHash: 'expected_hash' }, GRAPH_PATCH_TOOL, normalizeGraphPatchMetaOps),
     withGraphKeyAliases(defineTool({
       name: GRAPH_READ_MATERIAL_TOOL,
       description: '只读读取当前工作区图文件内指定节点的资料内容、工作区附件摘录与关联本地源码摘录（拒绝符号链接或工作区越界路径）。',

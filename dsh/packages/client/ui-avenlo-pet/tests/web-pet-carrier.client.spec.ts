@@ -2,10 +2,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { createBrowserPetCarrier, type BrowserPetCarrier } from '../src/client/web-pet-carrier.ts'
+import { clampDraggedBounds, resolveBubblePlacement } from '../src/client/web-pet-carrier-layout.ts'
+import { WEB_PET_Z_INDEX } from '../src/client/web-pet-carrier-narrow.ts'
 import * as schedule from '../src/client/schedule.ts'
 import * as stageFxMod from '../src/client/web-pet-stage-fx.ts'
 
 describe('createBrowserPetCarrier', () => {
+  const DEFAULT_INNER_WIDTH = window.innerWidth
+  const DEFAULT_INNER_HEIGHT = window.innerHeight
   let activeCarrier: BrowserPetCarrier | undefined
 
   const makeWebPetAsset = (name: string, role: 'idle' | 'action') => ({
@@ -29,7 +33,10 @@ describe('createBrowserPetCarrier', () => {
     activeCarrier?.dispose()
     activeCarrier = undefined
     vi.useRealTimers()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: DEFAULT_INNER_WIDTH })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: DEFAULT_INNER_HEIGHT })
     window.localStorage.clear()
     document.body.innerHTML = ''
     document.getElementById('avenlo-web-pet-styles')?.remove()
@@ -1204,8 +1211,7 @@ describe('createBrowserPetCarrier', () => {
   })
 
   it('supports 2-chip interactive bubbles with hover pause, priority lock, 3-click petting reflex, and autonomous idle loop', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-11-24T14:00:00Z'))
+    vi.useFakeTimers({ now: new Date('2026-11-24T14:00:00Z') })
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
     let reducedMotion = false
     vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
@@ -2210,8 +2216,7 @@ describe('createBrowserPetCarrier', () => {
   })
 
   it('escalates 6 rapid clicks to L3 tail-slap screen shatter, enters L4 sulking, coaxes via watermelon or head-pat, tracks cursor gaze, and cleans up FX on dispose', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'))
+    vi.useFakeTimers({ now: new Date('2026-12-03T12:00:00Z') })
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
     vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('zh-CN')
     vi.stubGlobal('matchMedia', vi.fn(() => ({
@@ -2234,7 +2239,6 @@ describe('createBrowserPetCarrier', () => {
     let audioCtxClosed = false
     const audioCtxResume = vi.fn(() => Promise.resolve())
     const prevAudioContext = globalThis.AudioContext
-    const prevMatchMedia = globalThis.matchMedia
     class ShatterFakeAudioContext {
       state: AudioContextState = 'suspended'
       currentTime = 0
@@ -2362,7 +2366,7 @@ describe('createBrowserPetCarrier', () => {
 
       // Cursor-follow gaze updates stage CSS custom properties on window pointermove
       window.dispatchEvent(new PointerEvent('pointermove', { clientX: 600, clientY: 500 }))
-      vi.advanceTimersByTime(30)
+      vi.advanceTimersByTime(32)
       expect(stage.style.getPropertyValue('--pet-gaze-x')).not.toBe('')
       expect(stage.style.getPropertyValue('--pet-gaze-rot')).not.toBe('')
 
@@ -2441,13 +2445,11 @@ describe('createBrowserPetCarrier', () => {
     } finally {
       Object.defineProperty(globalThis, 'AudioContext', { configurable: true, writable: true, value: prevAudioContext })
       Object.defineProperty(globalThis, 'Audio', { configurable: true, writable: true, value: prevAudio })
-      Object.defineProperty(globalThis, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia })
     }
   })
 
   it('triggers fallback 220ms shatter timing without screen-slap clip and coaxes sulking via gentle head-pat', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-03T12:30:00Z'))
+    vi.useFakeTimers({ now: new Date('2026-12-03T12:30:00Z') })
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
     vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('zh-CN')
     const prevMatchMedia = globalThis.matchMedia
@@ -2538,8 +2540,7 @@ describe('createBrowserPetCarrier', () => {
   })
 
   it('places shatter FX layer below pet root, shifts shatter epicenter left, separates landscape bubble, tightens dark alpha anti-fringe, and renders realistic tapered tempered glass', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-03T13:00:00Z'))
+    vi.useFakeTimers({ now: new Date('2026-12-03T13:00:00Z') })
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
     vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('zh-CN')
     const prevMatchMedia = globalThis.matchMedia
@@ -2579,8 +2580,10 @@ describe('createBrowserPetCarrier', () => {
 
       // CSS & dark alpha cutout filter assertions
       const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
-      expect(styleSheet).toMatch(/\.avenlo-web-pet-root\s*\{[^}]*z-index:\s*860;/u)
-      expect(styleSheet).toMatch(/\.avenlo-web-pet-fx-layer\s*\{[^}]*z-index:\s*855;/u)
+      expect(styleSheet).toMatch(new RegExp(`\\.avenlo-web-pet-root\\s*\\{[^}]*z-index:\\s*${WEB_PET_Z_INDEX.root};`, 'u'))
+      expect(styleSheet).toMatch(new RegExp(`\\.avenlo-web-pet-fx-layer\\s*\\{[^}]*z-index:\\s*${WEB_PET_Z_INDEX.fxLayer};`, 'u'))
+      expect(WEB_PET_Z_INDEX.root).toBeLessThan(70)
+      expect(WEB_PET_Z_INDEX.menu).toBeLessThan(70)
       expect(styleSheet).toMatch(/\.avenlo-web-pet-bubble\s*\{[^}]*position:\s*absolute;[^}]*bottom:\s*calc\(100%\s*\+\s*10px\);/u)
       expect(styleSheet).toMatch(
         /\.avenlo-web-pet-root\[data-landscape-stage="true"\]\s+\.avenlo-web-pet-bubble\s*\{\s*bottom:\s*calc\(100%\s*\+\s*10px\);\s*\}/u,
@@ -3085,5 +3088,938 @@ describe('createBrowserPetCarrier', () => {
     expect(menuActions).not.toBeNull()
     menuActions!.click()
     expect(picker.hidden).toBe(false)
+  })
+
+  it('avoids desktop composer+dock area for both pet body and bubble, clamps 390px without right-edge overflow, restores dragged x on resize, and collapses <768px to expandable badge', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    composer.getBoundingClientRect = () => ({
+      x: 320, y: 610, left: 320, top: 610, right: 1120, bottom: 730, width: 800, height: 120, toJSON: () => ({}),
+    })
+    const composerDock = document.createElement('div')
+    composerDock.setAttribute('data-composer-dock', '')
+    composerDock.getBoundingClientRect = () => ({
+      x: 320, y: 730, left: 320, top: 730, right: 1120, bottom: 774, width: 800, height: 44, toJSON: () => ({}),
+    })
+    document.body.append(composer, composerDock)
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      const expandBadge = root.querySelector<HTMLButtonElement>('[data-pet-expand-badge]')!
+      const collapseBtn = root.querySelector<HTMLButtonElement>('[data-pet-collapse-badge]')!
+
+      // Desktop >=768px: expanded by default and clears composer + dock vertically
+      expect(root.dataset.narrowCollapsed).toBeUndefined()
+      expect(Number.parseInt(root.style.bottom, 10)).toBeGreaterThanOrEqual(800 - 610 + 52)
+
+      // Bubble placement expands away from composer even near top edge when below would overlap composer
+      const bubbleResolved = resolveBubblePlacement({
+        rootRect: { x: 980, y: 80, left: 980, top: 80, right: 1240, bottom: 260, width: 260, height: 180, toJSON: () => ({}) },
+        spriteRect: { x: 1030, y: 90, left: 1030, top: 90, right: 1190, bottom: 250, width: 160, height: 160, toJSON: () => ({}) },
+        composerRect: { x: 320, y: 270, left: 320, top: 270, right: 1160, bottom: 420, width: 840, height: 150, toJSON: () => ({}) },
+        bubbleWidth: 240,
+        bubbleHeight: 96,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+      })
+      expect(bubbleResolved.placement).toBe('side-left')
+
+      // Drag to right side on desktop (x ~ 960), shrink to 390px, verify clamped inside 390px and collapsed
+      stage.setPointerCapture = vi.fn()
+      stage.getBoundingClientRect = () => ({
+        x: 960, y: 200, left: 960, top: 200, right: 1120, bottom: 360, width: 160, height: 160, toJSON: () => ({}),
+      })
+      stage.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 1020, clientY: 260 }))
+      stage.dispatchEvent(new MouseEvent('pointermove', { clientX: 980, clientY: 260 }))
+      stage.dispatchEvent(new MouseEvent('pointerup', { clientX: 980, clientY: 260 }))
+      const desktopLeft = Number.parseInt(root.style.left, 10)
+      expect(desktopLeft).toBeGreaterThan(800)
+
+      window.innerWidth = 390
+      window.innerHeight = 760
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.narrowCollapsed).toBe('true')
+      expect(expandBadge.getAttribute('aria-expanded')).toBe('false')
+      const narrowLeft = Number.parseInt(root.style.left, 10)
+      expect(narrowLeft).toBeGreaterThanOrEqual(12)
+      expect(narrowLeft).toBeLessThanOrEqual(390 - 76 - 12)
+      const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
+      expect(styleSheet).toContain('position: absolute;')
+      expect(styleSheet).toContain('[data-narrow-collapsed="true"]')
+
+      // Click expand badge -> expands; click collapse button -> re-collapses
+      expandBadge.click()
+      expect(root.dataset.narrowCollapsed).toBe('false')
+      expect(expandBadge.getAttribute('aria-expanded')).toBe('true')
+      collapseBtn.click()
+      expect(root.dataset.narrowCollapsed).toBe('true')
+
+      // Resize back to 1280px -> auto-expands and restores desktop dragged x (not stranded on left!)
+      window.innerWidth = 1280
+      window.innerHeight = 800
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.narrowCollapsed).toBeUndefined()
+      expect(Number.parseInt(root.style.left, 10)).toBe(desktopLeft)
+    } finally {
+      composer.remove()
+      composerDock.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('collapses bubble when expanded rect would cover composer, clamps 390px badge above composer, re-runs resize on 390->1440, and collapses on wide Token Usage pages', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 760 })
+
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    composer.getBoundingClientRect = () => mkRect(12, 560, 366, 170)
+    document.body.appendChild(composer)
+
+    try {
+      const blocked = resolveBubblePlacement({
+        rootRect: mkRect(290, 440, 76, 40),
+        spriteRect: mkRect(290, 440, 76, 40),
+        composerRect: mkRect(12, 360, 366, 200),
+        bubbleRect: mkRect(120, 260, 240, 170),
+        bubbleWidth: 180,
+        bubbleHeight: 80,
+        viewportWidth: 390,
+        viewportHeight: 620,
+      })
+      expect(blocked.collapsed).toBe(true)
+
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({ petId: 'avenlo-pet', generation: 1, visible: true, ownerToken })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      expect(root.dataset.narrowCollapsed).toBe('true')
+      expect(Number.parseInt(root.style.bottom, 10)).toBeGreaterThanOrEqual(760 - 560 + 12)
+
+      // Dragged badge inside composer region on 390px is clamped safely above composer
+      let fakeNow = 1000
+      vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+      stage.setPointerCapture = vi.fn()
+      stage.getBoundingClientRect = () => mkRect(280, 490, 40, 40)
+      stage.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 300, clientY: 510 }))
+      fakeNow = 1400
+      stage.dispatchEvent(new MouseEvent('pointermove', { clientX: 300, clientY: 620 }))
+      fakeNow = 1900
+      stage.dispatchEvent(new MouseEvent('pointerup', { clientX: 300, clientY: 620 }))
+      expect(Number.parseInt(root.style.top, 10) + 40).toBeLessThanOrEqual(560 - 12)
+
+      // Resize 390px -> 1440px re-runs avoidance & expands badge
+      window.innerWidth = 1440
+      window.innerHeight = 900
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.narrowCollapsed).toBeUndefined()
+      expect(Number.parseInt(root.style.left, 10)).toBeLessThanOrEqual(1440 - 260 - 12)
+
+      // Token Usage wide content page sets widePanelCollapsed and stylesheet hides carrier
+      const usagePage = document.createElement('div')
+      usagePage.setAttribute('data-avenlo-token-usage-page', '')
+      document.body.appendChild(usagePage)
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.widePanelCollapsed).toBe('true')
+      const styleSheet = document.getElementById('avenlo-web-pet-styles')?.textContent ?? ''
+      expect(styleSheet).toContain('data-avenlo-token-usage-page')
+      expect(styleSheet).toContain('data-global-panel')
+      expect(styleSheet).toContain('data-composer-blocked="true"')
+      usagePage.remove()
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.widePanelCollapsed).toBeUndefined()
+    } finally {
+      composer.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('keeps undragged pet clear of Hero headline and composer on 1000x800 and 1440x900 viewports', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const overlaps = (
+      a: { left: number; top: number; right: number; bottom: number },
+      b: DOMRect,
+    ): boolean => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+
+    const hero = document.createElement('div')
+    hero.setAttribute('data-content-phase', 'hero')
+    const headline = document.createElement('h1')
+    headline.textContent = '一起想，一起做'
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    hero.append(headline, composer)
+    document.body.appendChild(hero)
+
+    const measureStageBox = (root: HTMLElement, vw: number, vh: number) => {
+      const size = Number.parseInt(root.style.getPropertyValue('--avenlo-pet-size'), 10) || 108
+      const right = Number.parseInt(root.style.right, 10)
+      const bottom = Number.parseInt(root.style.bottom, 10)
+      return { left: vw - right - size, right: vw - right, top: vh - bottom - size, bottom: vh - bottom }
+    }
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+
+      // 1000x800 standard Hero: right-anchored pet clears both centered composer and headline.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1000 })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+      let headlineRect = mkRect(360, 320, 280, 48)
+      let composerRect = mkRect(180, 400, 680, 150)
+      headline.getBoundingClientRect = () => headlineRect
+      composer.getBoundingClientRect = () => composerRect
+
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      expect(root.dataset.heroSafe).toBe('true')
+      let box = measureStageBox(root, 1000, 800)
+      expect(overlaps(box, composerRect)).toBe(false)
+      expect(overlaps(box, headlineRect)).toBe(false)
+
+      // 1000x800 tall Hero composer with wide headline where kicking above composer would hit headline.
+      headlineRect = mkRect(260, 430, 680, 56)
+      composerRect = mkRect(220, 510, 740, 220)
+      window.dispatchEvent(new Event('resize'))
+      box = measureStageBox(root, 1000, 800)
+      expect(overlaps(box, composerRect)).toBe(false)
+      expect(overlaps(box, headlineRect)).toBe(false)
+
+      // 1280x800 Hero: stays clear of centered headline and composer.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+      headlineRect = mkRect(500, 320, 280, 48)
+      composerRect = mkRect(280, 400, 720, 150)
+      window.dispatchEvent(new Event('resize'))
+      box = measureStageBox(root, 1280, 800)
+      expect(overlaps(box, composerRect)).toBe(false)
+      expect(overlaps(box, headlineRect)).toBe(false)
+      expect(root.style.bottom).toBe('44px')
+
+      // 1440x900 Hero: stays safely in bottom-right corner clear of headline and composer.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 900 })
+      headlineRect = mkRect(560, 340, 320, 50)
+      composerRect = mkRect(340, 430, 760, 160)
+      window.dispatchEvent(new Event('resize'))
+      box = measureStageBox(root, 1440, 900)
+      expect(overlaps(box, composerRect)).toBe(false)
+      expect(overlaps(box, headlineRect)).toBe(false)
+      expect(root.style.bottom).toBe('44px')
+    } finally {
+      hero.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('keeps Hero below-composer bubbles aligned within composerRect.left across side-left, side-right, below, and centered placements', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const heroRect = mkRect(620, 240, 280, 48)
+    const composerRect = mkRect(460, 340, 680, 160) // bottom = 500
+
+    // 1. Pet sits below Hero composer past viewport midline: natural side-left protrudes left of composerRect.left (460),
+    //    while side-right fits cleanly inside the viewport -> flip to side-right.
+    const flippedRight = resolveBubblePlacement({
+      rootRect: mkRect(560, 560, 200, 180),
+      spriteRect: mkRect(590, 570, 140, 160),
+      composerRect,
+      heroRect,
+      bubbleWidth: 280,
+      bubbleHeight: 96,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    })
+    expect(flippedRight.placement).toBe('side-right')
+    expect(560 + (flippedRight.sideLeftPx ?? 0)).toBeGreaterThanOrEqual(composerRect.left)
+
+    // 2. Pet sits near bottom-right below Hero composer (side-right and below both overflow viewport):
+    //    side-left clamps sideRightPx so bubble left edge stays flush at >= composerRect.left (420).
+    const tighterComposer = mkRect(420, 380, 540, 160) // bottom = 540
+    const clampedSideLeft = resolveBubblePlacement({
+      rootRect: mkRect(660, 600, 200, 156),
+      spriteRect: mkRect(680, 610, 160, 136),
+      composerRect: tighterComposer,
+      heroRect: mkRect(540, 300, 280, 48),
+      bubbleWidth: 280,
+      bubbleHeight: 96,
+      viewportWidth: 1000,
+      viewportHeight: 800,
+    })
+    expect(clampedSideLeft.placement).toBe('side-left')
+    expect(clampedSideLeft.sideRightPx).toBe(160)
+    expect(860 - (clampedSideLeft.sideRightPx ?? 0) - 280).toBe(tighterComposer.left)
+
+    // 3. When side-left would protrude left and side-right overflows right, prefer below if below fits cleanly >= composerRect.left.
+    const placedBelow = resolveBubblePlacement({
+      rootRect: mkRect(680, 500, 200, 180),
+      spriteRect: mkRect(700, 510, 160, 160),
+      composerRect: mkRect(420, 300, 540, 180),
+      heroRect: mkRect(560, 220, 260, 48),
+      bubbleWidth: 280,
+      bubbleHeight: 96,
+      viewportWidth: 1000,
+      viewportHeight: 800,
+    })
+    expect(placedBelow.placement).toBe('below')
+
+    // 4. Centered above bubble below Hero composer would protrude left of composerRect.left -> align left to rootRect.left.
+    const alignedAbove = resolveBubblePlacement({
+      rootRect: mkRect(470, 630, 160, 130),
+      spriteRect: mkRect(490, 640, 120, 110),
+      composerRect,
+      heroRect,
+      bubbleWidth: 280,
+      bubbleHeight: 96,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    })
+    expect(alignedAbove.placement).toBeUndefined()
+    expect(alignedAbove.align).toBe('left')
+
+    // 5. Real DOM Hero detection: bubbleCtrl.syncPlacement() picks up getHeroHeadlineRect() without explicit heroRect param.
+    const hero = document.createElement('div')
+    hero.setAttribute('data-content-phase', 'hero')
+    const headline = document.createElement('h1')
+    headline.textContent = '一起想，一起做'
+    headline.getBoundingClientRect = () => mkRect(540, 300, 280, 48)
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    composer.getBoundingClientRect = () => tighterComposer
+    hero.append(headline, composer)
+    document.body.appendChild(hero)
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1000 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({ petId: 'avenlo-pet', generation: 1, visible: true, ownerToken })
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const hitbox = root.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')!
+      const bubble = root.querySelector<HTMLElement>('.avenlo-web-pet-bubble')!
+      root.getBoundingClientRect = () => mkRect(660, 600, 200, 156)
+      hitbox.getBoundingClientRect = () => mkRect(680, 610, 160, 136)
+      bubble.getBoundingClientRect = () => mkRect(386, 612, 280, 96)
+      await carrier.notice({ petId: 'avenlo-pet', generation: 1, text: '正在朗读这段内容～', ownerToken })
+      expect(bubble.dataset.placement).toBe('side-left')
+      expect(bubble.style.getPropertyValue('--avenlo-bubble-side-right')).toBe('160px')
+    } finally {
+      hero.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('uses 40px collapsed badge height on 700px narrow viewports (641-767px) for anchor avoidance and drag clamping', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 700 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 760 })
+
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    // Composer bottom at 660 leaves 100px below: fits 40px badge cleanly (100 - 40 - 12 = 48 >= 16),
+    // whereas full 108px stage height would not fit below and would kick far above the composer.
+    composer.getBoundingClientRect = () => mkRect(40, 520, 620, 140)
+    document.body.appendChild(composer)
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      expect(root.dataset.narrowCollapsed).toBe('true')
+      expect(Number.parseInt(root.style.bottom, 10)).toBe(44)
+
+      // Dragged badge into composer at 700px clamps using 40px badge height (520 - 40 - 16 = 464), not 108px stage height (396).
+      let fakeNow = 1000
+      vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+      stage.setPointerCapture = vi.fn()
+      stage.getBoundingClientRect = () => mkRect(560, 440, 40, 40)
+      stage.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 580, clientY: 460 }))
+      fakeNow = 1400
+      stage.dispatchEvent(new MouseEvent('pointermove', { clientX: 580, clientY: 540 }))
+      fakeNow = 1900
+      stage.dispatchEvent(new MouseEvent('pointerup', { clientX: 580, clientY: 540 }))
+      const clampedTop = Number.parseInt(root.style.top, 10)
+      expect(clampedTop + 40).toBeLessThanOrEqual(520 - 16)
+      expect(clampedTop).toBe(464)
+    } finally {
+      composer.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('clampDraggedBounds and drag release keep pets clear of Hero headline and composer across 1000x800, 1280x800, and 1440x900', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const overlapsWith = (
+      bounds: { x: number; y: number; width: number; height: number },
+      rect: DOMRect,
+      footprintW = 260,
+    ): boolean => (
+      bounds.x < rect.right
+      && bounds.x + footprintW > rect.left
+      && bounds.y < rect.bottom
+      && bounds.y + bounds.height > rect.top
+    )
+
+    const cases = [
+      {
+        name: '1000x800 standard Hero',
+        vw: 1000,
+        vh: 800,
+        hero: mkRect(360, 320, 280, 48),
+        composer: mkRect(180, 400, 680, 150),
+      },
+      {
+        name: '1000x800 tall Hero (no room below composer)',
+        vw: 1000,
+        vh: 800,
+        hero: mkRect(260, 430, 680, 56),
+        composer: mkRect(220, 510, 740, 220),
+      },
+      {
+        name: '1280x800 Hero',
+        vw: 1280,
+        vh: 800,
+        hero: mkRect(500, 320, 280, 48),
+        composer: mkRect(260, 400, 760, 150),
+      },
+      {
+        name: '1440x900 Hero',
+        vw: 1440,
+        vh: 900,
+        hero: mkRect(560, 340, 320, 50),
+        composer: mkRect(340, 430, 760, 160),
+      },
+    ] as const
+
+    const hero = document.createElement('div')
+    hero.setAttribute('data-content-phase', 'hero')
+    const headline = document.createElement('h1')
+    headline.textContent = '一起想，一起做'
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    hero.append(headline, composer)
+    document.body.appendChild(hero)
+
+    try {
+      for (const scenario of cases) {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: scenario.vw })
+        Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: scenario.vh })
+        const onHeadline = clampDraggedBounds(108, scenario.hero.left + 20, scenario.hero.top, scenario.composer, undefined, scenario.hero)
+        expect(overlapsWith(onHeadline, scenario.hero), `${scenario.name} headline drop hits hero`).toBe(false)
+        expect(overlapsWith(onHeadline, scenario.composer), `${scenario.name} headline drop hits composer`).toBe(false)
+
+        const onComposer = clampDraggedBounds(
+          108,
+          scenario.composer.left + 80,
+          scenario.composer.top + 20,
+          scenario.composer,
+          undefined,
+          scenario.hero,
+        )
+        expect(overlapsWith(onComposer, scenario.hero), `${scenario.name} composer drop hits hero`).toBe(false)
+        expect(overlapsWith(onComposer, scenario.composer), `${scenario.name} composer drop hits composer`).toBe(false)
+      }
+
+      // Wide-screen manual drag release onto Hero headline/composer immediately nudges clear
+      // without leaving the pet parked over the composer, and remains clear across resize reflow.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+      const headlineRect = mkRect(500, 320, 280, 48)
+      const composerRect = mkRect(260, 400, 760, 150)
+      headline.getBoundingClientRect = () => headlineRect
+      composer.getBoundingClientRect = () => composerRect
+
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      let fakeNow = 1000
+      vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+      stage.setPointerCapture = vi.fn()
+      root.getBoundingClientRect = () => mkRect(1148, 648, 108, 108)
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 21, clientX: 1180, clientY: 680 }))
+      fakeNow = 1400
+      stage.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 21, clientX: 560, clientY: 340 }))
+      fakeNow = 2000
+      stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 21, clientX: 560, clientY: 340 }))
+
+      const dropped = {
+        x: Number.parseInt(root.style.left, 10),
+        y: Number.parseInt(root.style.top, 10),
+        width: 108,
+        height: 108,
+      }
+      expect(overlapsWith(dropped, headlineRect)).toBe(false)
+      expect(overlapsWith(dropped, composerRect)).toBe(false)
+
+      window.dispatchEvent(new Event('resize'))
+      const settled = {
+        x: Number.parseInt(root.style.left, 10),
+        y: Number.parseInt(root.style.top, 10),
+        width: 108,
+        height: 108,
+      }
+      expect(overlapsWith(settled, headlineRect)).toBe(false)
+      expect(overlapsWith(settled, composerRect)).toBe(false)
+    } finally {
+      hero.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('intercepts autonomous Hero walks that overlap the headline band or sweep through the composer', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:hero-walk-${String(Math.random())}`)
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const hero = document.createElement('div')
+    hero.setAttribute('data-content-phase', 'hero')
+    const headline = document.createElement('h1')
+    headline.textContent = '一起想，一起做'
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    hero.append(headline, composer)
+    document.body.appendChild(hero)
+
+    const walkMovement = { minDist: 360, maxDist: 420, leadSec: 0, tailSec: 0, margin: 24 }
+    const walkAction = { name: '漫步', role: 'action' as const, pool: 'move' as const, movement: walkMovement }
+    const chooseNextSpy = vi.spyOn(schedule, 'chooseNext').mockReturnValue({
+      kind: 'move',
+      action: walkAction,
+      movement: walkMovement,
+    })
+
+    try {
+      let headlineRect = mkRect(500, 300, 280, 48)
+      let composerRect = mkRect(260, 400, 760, 150)
+      headline.getBoundingClientRect = () => headlineRect
+      composer.getBoundingClientRect = () => composerRect
+
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+      await carrier.present({
+        petId: 'avenlo-pet',
+        generation: 1,
+        ownerToken,
+        requestId: 'walk-pack',
+        appearanceId: 'dsh-pet-original',
+        appearanceVersion: 'c253868-1',
+        appearanceRevision: 1,
+        assets: [
+          makeWebPetAsset('待机', 'idle'),
+          makeWebPetAsset('漫步', 'action'),
+        ],
+        catalog: {
+          actions: [
+            { name: '待机', role: 'idle', pool: 'idle' },
+            walkAction,
+          ],
+          scheduler: { top: { idle: 0, turn: 0, move: 100 }, categories: {} },
+        },
+      })
+      await carrier.activate({ petId: 'avenlo-pet', generation: 1, ownerToken, requestId: 'walk-pack', appearanceRevision: 1 })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      stage.setPointerCapture = vi.fn()
+
+      // 1. Place pet in the Hero headline horizontal band (far right of headline): walk must be intercepted in place.
+      let fakeNow = 1000
+      vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+      root.getBoundingClientRect = () => mkRect(1148, 648, 108, 108)
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 31, clientX: 1180, clientY: 680 }))
+      fakeNow = 1400
+      stage.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 31, clientX: 1000, clientY: 320 }))
+      fakeNow = 2000
+      stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 31, clientX: 1000, clientY: 320 }))
+      const leftInHeroBand = root.style.left
+      chooseNextSpy.mockClear()
+      vi.advanceTimersByTime(35_000)
+      expect(chooseNextSpy).toHaveBeenCalled()
+      expect(root.dataset.petMotion).not.toBe('move')
+      expect(root.style.left).toBe(leftInHeroBand)
+
+      // 2. Place pet to the right of composer in the composer's vertical band: leftward walk toward composer must be intercepted.
+      composerRect = mkRect(260, 420, 680, 150)
+      headlineRect = mkRect(500, 260, 280, 48)
+      root.getBoundingClientRect = () => mkRect(1000, 320, 108, 108)
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 32, clientX: 1040, clientY: 350 }))
+      fakeNow = 2400
+      stage.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 32, clientX: 1040, clientY: 460 }))
+      fakeNow = 3000
+      stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 32, clientX: 1040, clientY: 460 }))
+      const leftBesideComposer = root.style.left
+      chooseNextSpy.mockClear()
+      vi.advanceTimersByTime(35_000)
+      expect(chooseNextSpy).toHaveBeenCalled()
+      expect(root.dataset.petMotion).not.toBe('move')
+      expect(root.style.left).toBe(leftBesideComposer)
+
+      // 3. Place pet in the open bottom corridor below composer: autonomous walk is permitted and translates horizontally.
+      root.getBoundingClientRect = () => mkRect(1000, 460, 108, 108)
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 33, clientX: 1040, clientY: 490 }))
+      fakeNow = 3400
+      stage.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 33, clientX: 1040, clientY: 640 }))
+      fakeNow = 4000
+      stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 33, clientX: 1040, clientY: 640 }))
+      const leftInOpenCorridor = root.style.left
+      chooseNextSpy.mockClear()
+      vi.advanceTimersByTime(35_000)
+      expect(chooseNextSpy).toHaveBeenCalled()
+      expect(root.style.left).not.toBe(leftInOpenCorridor)
+      expect(Number.parseInt(root.style.top, 10)).toBeGreaterThanOrEqual(composerRect.bottom + 16)
+    } finally {
+      hero.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('starts autonomous walk from measured rect without lead-frame jump, preserves tail animation and sidebar re-anchoring, clears splitCompact on free drag, and handles walk-to with deferred resize sync', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:walk-fix-${String(Math.random())}`)
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 })
+
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    let nextRafId = 0
+    let fakeNow = 10_000
+    vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      const id = ++nextRafId
+      rafCallbacks.set(id, cb)
+      return id
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id: number) => {
+      rafCallbacks.delete(id)
+    })
+    const stepNextRaf = (dtMs: number): void => {
+      const entry = rafCallbacks.entries().next().value
+      if (entry === undefined) throw new Error('expected queued rAF callback')
+      rafCallbacks.delete(entry[0])
+      fakeNow += dtMs
+      entry[1](fakeNow)
+    }
+
+    const walkMovement = { minDist: 260, maxDist: 260, leadSec: 0.6, tailSec: 0.7, margin: 24 }
+    const walkAction = { name: '漫步', role: 'action' as const, pool: 'move' as const, movement: walkMovement }
+    vi.spyOn(schedule, 'chooseNext').mockReturnValue({
+      kind: 'move',
+      action: walkAction,
+      movement: walkMovement,
+    })
+
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+      await carrier.present({
+        petId: 'avenlo-pet',
+        generation: 1,
+        ownerToken,
+        requestId: 'walk-fix-pack',
+        appearanceId: 'dsh-pet-original',
+        appearanceVersion: 'c253868-1',
+        appearanceRevision: 1,
+        assets: [
+          makeWebPetAsset('待机', 'idle'),
+          makeWebPetAsset('漫步', 'action'),
+        ],
+        catalog: {
+          actions: [
+            { name: '待机', role: 'idle', pool: 'idle' },
+            walkAction,
+          ],
+          scheduler: { top: { idle: 0, turn: 0, move: 100 }, categories: {} },
+        },
+      })
+      await carrier.activate({ petId: 'avenlo-pet', generation: 1, ownerToken, requestId: 'walk-fix-pack', appearanceRevision: 1 })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      const video = root.querySelector<HTMLVideoElement>('.avenlo-web-pet-video')!
+      root.getBoundingClientRect = () => mkRect(1120, 612, 120, 108)
+      stage.getBoundingClientRect = () => mkRect(1120, 612, 120, 108)
+
+      // Video duration (1.2s) <= leadSec + tailSec (1.3s): guardrail prevents 1ms teleport and keeps tail animation alive.
+      let mockCurrentTime = 0
+      let mockEnded = false
+      Object.defineProperties(video, {
+        duration: { configurable: true, get: () => 1.2 },
+        readyState: { configurable: true, get: () => 4 },
+        paused: { configurable: true, get: () => false },
+        ended: { configurable: true, get: () => mockEnded },
+        currentTime: { configurable: true, get: () => mockCurrentTime },
+      })
+
+      // Trigger autonomous walk via idle loop.
+      vi.advanceTimersByTime(33_000)
+      expect(root.dataset.petMotion).toBe('move')
+      expect(root.dataset.anchorY).toBe('bottom')
+
+      // During lead phase (progress === 0), anchor attributes stay intact (no 0-frame jump).
+      mockCurrentTime = 0.1
+      stepNextRaf(100)
+      expect(root.dataset.anchorY).toBe('bottom')
+      expect(root.style.left).toBe('auto')
+
+      // Mid-travel: moves smoothly from measured rect (1120, 612), never teleports in 1 frame.
+      mockCurrentTime = 0.55
+      stepNextRaf(450)
+      expect(root.style.top).toBe('612px')
+      const midLeft = Number.parseInt(root.style.left, 10)
+      expect(midLeft).toBeLessThan(1120)
+
+      // Resize mid-walk is deferred (does NOT yank back to right-anchored CSS while walking).
+      window.dispatchEvent(new Event('resize'))
+      expect(root.dataset.petMotion).toBe('move')
+      expect(root.style.left).toBe(`${String(midLeft)}px`)
+
+      // Reached target (progress === 1): stays in 'move' for tailSec until video ended (does not chop tail).
+      mockCurrentTime = 0.9
+      stepNextRaf(350)
+      expect(root.dataset.petMotion).toBe('move')
+
+      // Video ends -> finishes walk, flushes deferred resize, and re-anchors because userDragged stayed false!
+      mockEnded = true
+      video.onended?.(new Event('ended'))
+      expect(root.dataset.petMotion).toBe('idle')
+      expect(root.style.right).toBe('24px')
+      expect(root.style.left).toBe('auto')
+
+      // Clear splitCompact when moving freely via walk-to command.
+      root.dataset.splitCompact = 'true'
+      mockCurrentTime = 0.6
+      mockEnded = false
+      await carrier.command({
+        kind: 'walk-to',
+        petId: 'avenlo-pet',
+        generation: 1,
+        ownerToken,
+        x: 640,
+        y: 500,
+      })
+      expect(root.dataset.petMotion).toBe('move')
+      stepNextRaf(16)
+      expect(root.dataset.splitCompact).toBeUndefined()
+      mockEnded = true
+      video.onended?.(new Event('ended'))
+      expect(root.dataset.petMotion).toBe('idle')
+      expect(Number.parseInt(root.style.left, 10)).toBe(640)
+      expect(Number.parseInt(root.style.top, 10)).toBe(500)
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
+  })
+
+  it('gently nudges free-drag drops clear of Hero composer without crossing left sidebar or right edge, clears splitCompact, and syncs bubble placement', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    const prevInnerWidth = window.innerWidth
+    const prevInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 900 })
+
+    const mkRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+      x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON: () => ({}),
+    })
+    const leftSidebar = document.createElement('div')
+    leftSidebar.setAttribute('data-sidebar-col', '')
+    leftSidebar.getBoundingClientRect = () => mkRect(0, 0, 260, 900)
+
+    const hero = document.createElement('div')
+    hero.setAttribute('data-content-phase', 'hero')
+    const headline = document.createElement('h1')
+    headline.textContent = '一起想，一起做'
+    const headlineRect = mkRect(680, 260, 340, 56)
+    headline.getBoundingClientRect = () => headlineRect
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    const composerRect = mkRect(340, 360, 740, 160)
+    composer.getBoundingClientRect = () => composerRect
+    hero.append(headline, composer)
+    document.body.append(leftSidebar, hero)
+
+    try {
+      const carrier = createBrowserPetCarrier()
+      activeCarrier = carrier
+      if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+      const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+      await carrier.open({
+        petId: 'avenlo-pet',
+        generation: 1,
+        visible: true,
+        ownerToken,
+        home: { anchor: 'bottom-right', offsetX: 24, offsetY: 44 },
+      })
+
+      const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+      const stage = root.querySelector<HTMLElement>('.avenlo-web-pet-stage')!
+      const hitbox = root.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')!
+      const bubble = root.querySelector<HTMLElement>('.avenlo-web-pet-bubble')!
+      await carrier.notice({ petId: 'avenlo-pet', generation: 1, text: '我会躲开输入框哦～', ownerToken })
+      expect(bubble.dataset.visible).toBe('true')
+
+      // Drag toward left-center of composer (near left sidebar) with splitCompact set.
+      root.dataset.splitCompact = 'true'
+      let fakeNow = 1000
+      vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+      stage.setPointerCapture = vi.fn()
+      const liveRect = () => {
+        const left = Number.parseInt(root.style.left, 10)
+        const top = Number.parseInt(root.style.top, 10)
+        return Number.isFinite(left) && Number.isFinite(top)
+          ? mkRect(left, top, 260, 108)
+          : mkRect(1148, 648, 260, 108)
+      }
+      root.getBoundingClientRect = liveRect
+      hitbox.getBoundingClientRect = liveRect
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 41, clientX: 1180, clientY: 680 }))
+      fakeNow = 1400
+      stage.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 41, clientX: 412, clientY: 492 }))
+      fakeNow = 2000
+      stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 41, clientX: 412, clientY: 492 }))
+
+      const left = Number.parseInt(root.style.left, 10)
+      const top = Number.parseInt(root.style.top, 10)
+      expect(root.dataset.splitCompact).toBeUndefined()
+      // Never crosses left sidebar (260 + 16 = 276) or right viewport edge (1440 - 260 - 12 = 1168)
+      expect(left).toBeGreaterThanOrEqual(276)
+      expect(left + 260).toBeLessThanOrEqual(1440 - 12)
+      // Clears both composer and Hero headline
+      const hitsComposer = left < composerRect.right && left + 260 > composerRect.left
+        && top < composerRect.bottom && top + 108 > composerRect.top
+      const hitsHeadline = left < headlineRect.right && left + 260 > headlineRect.left
+        && top < headlineRect.bottom && top + 108 > headlineRect.top
+      expect(hitsComposer).toBe(false)
+      expect(hitsHeadline).toBe(false)
+      // Bubble placement synced immediately after settling below composer (side placement avoids composer above)
+      expect(bubble.dataset.composerBlocked).toBeUndefined()
+      expect(bubble.dataset.placement).toBe('side-right')
+    } finally {
+      leftSidebar.remove()
+      hero.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight })
+    }
   })
 })

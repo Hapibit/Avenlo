@@ -281,16 +281,95 @@ const BILINGUAL_ALLERGY_RE = new RegExp([
   String.raw`(?:过敏|忌口|过敏原|不能吃|`,
   String.raw`\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|cannot\s+eat|can't\s+eat|dietary\s+restriction)\b)`,
 ].join(''), 'iu')
+
+const CANONICAL_ALLERGEN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['peanut', /(?:花生|\bpeanuts?\b)/iu],
+  ['penicillin', /(?:青霉素|\bpenicillin\b)/iu],
+  ['nut', /(?:坚果|\b(?:tree\s+)?nuts?\b)/iu],
+  ['seafood', /(?:海鲜|\bseafood\b)/iu],
+  ['shellfish', /(?:贝壳|\bshellfish\b)/iu],
+  ['shrimp', /(?:虾蟹|虾|螃蟹|\bshrimps?\b|\bprawns?\b)/iu],
+  ['milk', /(?:牛奶|乳糖|\b(?:milk|dairy|lactose)\b)/iu],
+  ['gluten', /(?:麸质|小麦|\b(?:gluten|wheat)\b)/iu],
+  ['soy', /(?:大豆|\bsoy(?:beans?)?\b)/iu],
+  ['sesame', /(?:芝麻|\bsesame\b)/iu],
+  ['egg', /(?:鸡蛋|\beggs?\b)/iu],
+  ['mango', /(?:芒果|\bmang(?:o|oes|os)\b)/iu],
+  ['strawberry', /(?:草莓|\bstrawberr(?:y|ies)\b)/iu],
+  ['aspirin', /(?:阿司匹林|\baspirin\b)/iu],
+  ['cephalosporin', /(?:头孢|\bcephalosporins?\b)/iu],
+  ['sulfa', /(?:磺胺|\bsulfa(?:drugs?)?\b)/iu],
+  ['pollen', /(?:花粉|\bpollen\b)/iu],
+  ['dust-mite', /(?:尘螨|\bdust[\s-]?mites?\b)/iu],
+  ['pet-dander', /(?:猫毛|狗毛|\bpet[\s-]?dander\b)/iu],
+  ['alcohol', /(?:酒精|\balcohol\b)/iu],
+]
+
+function extractCanonicalAllergySlot(norm: string): string | undefined {
+  let matched: string | undefined
+  for (const [canonical, pattern] of CANONICAL_ALLERGEN_PATTERNS) {
+    if (!pattern.test(norm)) continue
+    if (matched !== undefined && matched !== canonical) return undefined
+    matched = canonical
+  }
+  return matched === undefined ? undefined : `user::allergy:${matched}`
+}
+
 const BILINGUAL_TIMEZONE_RE = new RegExp([
   String.raw`(?:时区|北京时间|太平洋时间|美东时间|东京时间|`,
   String.raw`\b(?:time\s*zone|tz)\b|\b(?:utc|gmt)[+-]\d{1,2}\b|`,
   String.raw`\b(?:asia|america|europe|pacific|australia)\/[a-z_]+\b|\b(?:pst|pdt|est|edt|cst|cet|jst)\b)`,
 ].join(''), 'iu')
-const BILINGUAL_LOCATION_RE = new RegExp([
-  String.raw`(?:居住在?|常驻|住在|定居|搬(?:去|到)|迁(?:往|到)|所在地|老家在|生活在|`,
-  String.raw`\b(?:live|lives|living|based|located|reside|resides|moved|relocated)\s+(?:in|to)\b|`,
-  String.raw`\bmy\s+(?:city|location|hometown)\s+is\b)`,
+const NON_GEO_LOCATION_CONTEXT_RE = new RegExp([
+  String.raw`\b(?:config(?:uration)?|file|files|folder|directory|path|repo|repository|code(?:base)?|`,
+  String.raw`server|service|package|packages|module|branch|test|tests|vitest|jest|playwright|`,
+  String.raw`github|gitlab|bitbucket|docker|kubernetes|k8s|pnpm|npm|yarn|bun|vite|webpack|`,
+  String.raw`postgres(?:ql)?|mysql|sqlite|mongodb|redis|react|vue|next\.?js|angular|svelte|`,
+  String.raw`typescript|javascript|python|rust|golang|java|kotlin|swift|aws|gcp|azure|vercel|cloudflare|`,
+  String.raw`drizzle|prisma|graphql|grpc)\b`,
+  String.raw`|(?:^|[\s"'\x60(])(?:src|packages|apps|lib|dist|config)\/`,
+  String.raw`|(?:仓库|项目|代码|文件|目录|路径|配置|服务|数据库|框架|测试|构建|脚本)`,
+  String.raw`|迁(?:移|往)?到\s*(?:pnpm|npm|yarn|bun|vite|vitest|jest|postgres(?:ql)?|mysql|sqlite|github|gitlab|docker|react|vue|next\.?js)`,
 ].join(''), 'iu')
+const ZH_RESIDENCE_LOCATION_RE = new RegExp([
+  String.raw`(?:居住在?|常驻(?!核心|全局|偏好|记忆|规则|内存|进程|后台|服务|任务|状态|窗口|卡片|索引|列表|缓存|目录|模块|字段|配置|提示|面板|条目|记录|连接|线程|实例|工作区|会话|摘要|置顶|长期)|`,
+  String.raw`住在|定居|搬(?:去|到)|迁(?:往|到)|所在地|老家在|生活在)`,
+].join(''), 'iu')
+const EN_UNAMBIGUOUS_LOCATION_RE = /(?:\b(?:live|lives|living|reside|resides)\s+(?:in|at)\b|\bmy\s+(?:city|location|hometown)\s+is\b)/iu
+const EN_AMBIGUOUS_LOCATION_RE = /\b(?:based|located|moved|relocated)\s+(?:in|to)\b/iu
+const EN_PERSONAL_RESIDENCE_FRAMING_RE = /\b(?:i|i'm|i\s+am|user|my\s+(?:home|family|city|office|hometown))\b/iu
+const EN_WE_RESIDENCE_FRAMING_RE = /\b(?:we|we're|we\s+are)\b/iu
+const RECOGNIZED_GEO_PLACE_RE = new RegExp([
+  String.raw`\b(?:beijing|shanghai|shenzhen|guangzhou|hangzhou|chengdu|wuhan|nanjing|xian|suzhou|chongqing|tianjin|`,
+  String.raw`tokyo|osaka|kyoto|singapore|london|paris|berlin|amsterdam|dublin|zurich|`,
+  String.raw`new\s+york|san\s+francisco|seattle|los\s+angeles|boston|chicago|austin|denver|`,
+  String.raw`toronto|vancouver|sydney|melbourne|hong\s*kong|taipei|seoul|`,
+  String.raw`china|japan|uk|usa|canada|australia|germany|france|europe|california|texas)\b`,
+].join(''), 'iu')
+
+const ZH_EXPLICIT_RESIDENCE_LOCATION_RE = new RegExp([
+  String.raw`(?:(?:我|用户|本人|全家|目前|现在|长期|平时|一直)住在|`,
+  String.raw`(?:^|[，,。；;！!？?\s])住在|居住在?|定居|老家在|生活在)`,
+].join(''), 'iu')
+const EN_EXPLICIT_PERSONAL_RESIDENCE_RE = new RegExp([
+  String.raw`(?:\b(?:i(?:'m|\s+am)?|user|we(?:'re|\s+are)?)\s+`,
+  String.raw`(?:currently\s+|now\s+|permanently\s+)?(?:live|lives|living|reside|resides|residing)\s+(?:in|at)\b|`,
+  String.raw`\bmy\s+(?:city|location|hometown|residence)\s+is\b)`,
+].join(''), 'iu')
+
+function isGeographicLocationFact(positiveNorm: string): boolean {
+  if (ZH_EXPLICIT_RESIDENCE_LOCATION_RE.test(positiveNorm) || EN_EXPLICIT_PERSONAL_RESIDENCE_RE.test(positiveNorm)) {
+    return true
+  }
+  if (NON_GEO_LOCATION_CONTEXT_RE.test(positiveNorm)) return false
+  if (ZH_RESIDENCE_LOCATION_RE.test(positiveNorm) || EN_UNAMBIGUOUS_LOCATION_RE.test(positiveNorm)) {
+    return true
+  }
+  if (!EN_AMBIGUOUS_LOCATION_RE.test(positiveNorm)) return false
+  if (RECOGNIZED_GEO_PLACE_RE.test(positiveNorm)) return true
+  if (EN_PERSONAL_RESIDENCE_FRAMING_RE.test(positiveNorm)) return true
+  return EN_WE_RESIDENCE_FRAMING_RE.test(positiveNorm) && /\b(?:home|family|city|office|hometown|apartment|house)\b/iu.test(positiveNorm)
+}
 const BILINGUAL_JS_RUNTIME_RE = new RegExp([
   String.raw`(?<![a-z0-9_-])(node(?:\.js)?|bun|deno)(?![a-z0-9_-])\s*(?:运行时|runtime|环境|version|版本|\d+\.\d+|\d+\s*(?:运行时|runtime))|`,
   String.raw`(?:运行时|runtime)\s*(?:是|为|用|改为|改用|切换(?:到|为)|is|uses?|switched\s+to)\s*(?:node(?:\.js)?|bun|deno)(?![a-z0-9_-])`,
@@ -438,7 +517,8 @@ export function normalizeFactSlotKey(
   options: { readonly domain?: string; readonly kind?: string; readonly slotKey?: string } = {},
 ): string | undefined {
   if (options.slotKey !== undefined && options.slotKey.trim().length > 0) {
-    return normalizeSlotKeyAlias(options.slotKey)
+    const aliased = normalizeSlotKeyAlias(options.slotKey)
+    if (aliased !== 'user::allergy') return aliased
   }
   if (options.domain === 'study') return undefined
   if (options.kind === 'mistake' || options.kind === 'weak_concept' || options.kind === 'reference' || options.kind === 'pitfall') {
@@ -446,8 +526,8 @@ export function normalizeFactSlotKey(
   }
   const norm = text.normalize('NFKC').toLowerCase()
   if (SLOT_TROUBLESHOOTING_RE.test(norm)) return undefined
-  // 过敏/忌口语句本身常含“不能吃/avoid”，先于否定剥离直接归槽。
-  if (BILINGUAL_ALLERGY_RE.test(norm)) return 'user::allergy'
+  // 过敏属于可叠加生命安全事实，仅按单一规范过敏原分槽（多过敏原或未识别过敏原返回 undefined，严禁互相覆盖）。
+  if (BILINGUAL_ALLERGY_RE.test(norm)) return extractCanonicalAllergySlot(norm)
 
   const positiveNorm = stripNegatedSlotClauses(norm)
   if (positiveNorm.length === 0) return undefined
@@ -467,7 +547,7 @@ export function normalizeFactSlotKey(
   if (BILINGUAL_SPOKEN_LANG_RE.test(positiveNorm)) return 'user::language'
   if (BILINGUAL_PROG_LANG_RE.test(positiveNorm)) return 'project::language'
   if (BILINGUAL_TIMEZONE_RE.test(positiveNorm)) return 'user::timezone'
-  if (BILINGUAL_LOCATION_RE.test(positiveNorm)) return 'user::location'
+  if (isGeographicLocationFact(positiveNorm)) return 'user::location'
   return undefined
 }
 

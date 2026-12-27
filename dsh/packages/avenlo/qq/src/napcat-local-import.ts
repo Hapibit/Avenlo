@@ -8,17 +8,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import {
-  closeSync,
-  copyFileSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from 'node:fs'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { copyFile, lstat, mkdir, readdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { extractZip, listZipEntries, type RunExecFn } from './napcat-installer.ts'
 import {
@@ -51,6 +42,7 @@ export { inspectZipCentralDirectory, verifyExtractedTreeSafe } from './napcat-zi
 
 const WINDOWS_DEVICE_OR_UNC_PREFIX_RE = /^(?:[\\/]{2}|[\\/][?]{2}[\\/]|[\\/][?][\\/])/u
 const MAX_LOCAL_ZIP_BYTES = 512 * 1024 * 1024
+const LOCAL_COPY_CONCURRENCY = 8
 
 /** Input options for `runNapcatLocalImport`. */
 export interface NapCatLocalImportInput {
@@ -62,6 +54,7 @@ export interface NapCatLocalImportInput {
   readonly now: () => number
   readonly webuiPortStart?: number | undefined
   readonly onebotPortStart?: number | undefined
+  readonly signal?: AbortSignal | undefined
 }
 
 /** Result metadata emitted after a local NapCat package or directory import succeeds. */
@@ -153,61 +146,133 @@ export function validateLocalZipMagicStrict(filePath: string): void {
   }
 }
 
-function copyDirectorySafely(srcDir: string, destDir: string, destRoot: string): void {
+function assertNotAborted(signal?: AbortSignal, targetDir?: string): void {
+  if (signal?.aborted) {
+    throw new NapCatInstallError('用户取消了安装', {
+      stage: 'extract',
+      code: 'INSTALL_CANCELLED',
+      targetDir,
+      cause: signal.reason,
+    })
+  }
+}
+
+function assertSafeLocalEntryName(name: string, curSrc: string): void {
+  if (
+    !name || name === '.' || name === '..'
+    || name.includes(':') || /[. ]$/u.test(name)
+    || WINDOWS_RESERVED_DEVICE_RE.test(name)
+  ) {
+    throw new NapCatInstallError(`本地目录包含非法文件名：${name}`, {
+      stage: 'extract',
+      code: 'LOCAL_PATH_UNSAFE',
+      targetDir: curSrc,
+    })
+  }
+}
+
+async function copyDirectorySafely(
+  srcDir: string,
+  destDir: string,
+  destRoot: string,
+  signal?: AbortSignal,
+): Promise<void> {
   let copiedFiles = 0
   let copiedBytes = 0
-  const walk = (curSrc: string, curDest: string, depth: number): void => {
-    if (depth > MAX_LOCAL_COPY_DEPTH) {
+  const filesToCopy: Array<{ readonly src: string; readonly dest: string }> = []
+  const dirQueue: Array<{ readonly src: string; readonly dest: string; readonly depth: number }> = [
+    { src: srcDir, dest: destDir, depth: 0 },
+  ]
+
+  while (dirQueue.length > 0) {
+    const cur = dirQueue.shift()
+    if (!cur) break
+    assertNotAborted(signal, cur.src)
+    if (cur.depth > MAX_LOCAL_COPY_DEPTH) {
       throw new NapCatInstallError('本地目录层级过深，拒绝导入', {
         stage: 'extract',
         code: 'ZIP_BOMB_LIMIT',
-        targetDir: curSrc,
+        targetDir: cur.src,
       })
     }
-    assertInside(destRoot, curDest)
-    mkdirSync(curDest, { recursive: true })
-    const entries = readdirSync(curSrc, { withFileTypes: true })
-    for (const entry of entries) {
-      const name = entry.name
-      if (
-        !name || name === '.' || name === '..'
-        || name.includes(':') || /[. ]$/u.test(name)
-        || WINDOWS_RESERVED_DEVICE_RE.test(name)
-      ) {
-        throw new NapCatInstallError(`本地目录包含非法文件名：${name}`, {
-          stage: 'extract',
-          code: 'LOCAL_PATH_UNSAFE',
-          targetDir: curSrc,
-        })
-      }
-      const nextSrc = join(curSrc, name)
-      const nextDest = join(curDest, name)
-      assertInside(destRoot, nextDest)
-      const lst = lstatSync(nextSrc)
-      if (lst.isSymbolicLink()) {
-        throw new NapCatInstallError(`本地目录包含符号链接，出于安全原因拒绝导入：${name}`, {
-          stage: 'extract',
-          code: 'UNSAFE_SYMLINK',
-          targetDir: nextSrc,
-        })
-      }
-      if (lst.isDirectory()) {
-        walk(nextSrc, nextDest, depth + 1)
-      } else if (lst.isFile()) {
-        copiedFiles += 1
-        copiedBytes += lst.size
-        if (copiedFiles > MAX_LOCAL_COPY_FILES || copiedBytes > MAX_LOCAL_UNCOMPRESSED_BYTES) {
-          throw new NapCatInstallError('本地目录文件数量或体积超出安全上限，拒绝导入', {
+    assertInside(destRoot, cur.dest)
+    await mkdir(cur.dest, { recursive: true })
+    const entries = await readdir(cur.src, { withFileTypes: true })
+    for (let i = 0; i < entries.length; i += LOCAL_COPY_CONCURRENCY) {
+      assertNotAborted(signal, cur.src)
+      const chunk = entries.slice(i, i + LOCAL_COPY_CONCURRENCY)
+      const prepared = chunk.map((entry) => {
+        const name = entry.name
+        assertSafeLocalEntryName(name, cur.src)
+        const nextSrc = join(cur.src, name)
+        const nextDest = join(cur.dest, name)
+        assertInside(destRoot, nextDest)
+        return { name, nextSrc, nextDest }
+      })
+      const stats = await Promise.all(prepared.map(item => lstat(item.nextSrc)))
+      for (let j = 0; j < prepared.length; j += 1) {
+        const item = prepared[j]
+        const lst = stats[j]
+        if (!item || !lst) continue
+        if (lst.isSymbolicLink()) {
+          throw new NapCatInstallError(`本地目录包含符号链接，出于安全原因拒绝导入：${item.name}`, {
             stage: 'extract',
-            code: 'ZIP_BOMB_LIMIT',
-            targetDir: curSrc,
+            code: 'UNSAFE_SYMLINK',
+            targetDir: item.nextSrc,
           })
         }
-        copyFileSync(nextSrc, nextDest)
+        if (lst.isDirectory()) {
+          dirQueue.push({ src: item.nextSrc, dest: item.nextDest, depth: cur.depth + 1 })
+        } else if (lst.isFile()) {
+          copiedFiles += 1
+          copiedBytes += lst.size
+          if (copiedFiles > MAX_LOCAL_COPY_FILES || copiedBytes > MAX_LOCAL_UNCOMPRESSED_BYTES) {
+            throw new NapCatInstallError('本地目录文件数量或体积超出安全上限，拒绝导入', {
+              stage: 'extract',
+              code: 'ZIP_BOMB_LIMIT',
+              targetDir: cur.src,
+            })
+          }
+          filesToCopy.push({ src: item.nextSrc, dest: item.nextDest })
+        }
       }
     }
   }
-  walk(srcDir, destDir, 0)
+
+  if (filesToCopy.length === 0) return
+  let nextIdx = 0
+  const copyState: { firstError: Error | null } = { firstError: null }
+  const recordError = (err: unknown): void => {
+    if (copyState.firstError === null) {
+      copyState.firstError = err instanceof Error ? err : new Error(String(err))
+    }
+  }
+  const worker = async (): Promise<void> => {
+    while (copyState.firstError === null) {
+      if (signal?.aborted) {
+        recordError(new NapCatInstallError('用户取消了安装', {
+          stage: 'extract',
+          code: 'INSTALL_CANCELLED',
+          targetDir: destDir,
+          cause: signal.reason,
+        }))
+        return
+      }
+      const idx = nextIdx
+      if (idx >= filesToCopy.length) return
+      nextIdx += 1
+      const file = filesToCopy[idx]
+      if (!file) return
+      try {
+        await copyFile(file.src, file.dest)
+      } catch (err) {
+        recordError(err)
+        return
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(LOCAL_COPY_CONCURRENCY, filesToCopy.length) }, () => worker()))
+  if (copyState.firstError !== null) throw copyState.firstError
 }
 
 /**
@@ -218,10 +283,11 @@ function copyDirectorySafely(srcDir: string, destDir: string, destRoot: string):
  * @returns Imported installation metadata.
  */
 export async function runNapcatLocalImport(input: NapCatLocalImportInput): Promise<NapCatLocalImportResult> {
+  assertNotAborted(input.signal, input.sourcePath)
   const resolvedSource = validateLocalNapCatSourcePath(input.sourcePath)
   let sourceStat
   try {
-    sourceStat = lstatSync(resolvedSource)
+    sourceStat = await lstat(resolvedSource)
   } catch (err) {
     throw new NapCatInstallError(`未找到指定的本地文件或目录：${resolvedSource}`, {
       stage: 'prepare',
@@ -278,10 +344,11 @@ export async function runNapcatLocalImport(input: NapCatLocalImportInput): Promi
     }
   }
 
-  mkdirSync(input.managedRoot, { recursive: true })
-  mkdirSync(versionDir, { recursive: true })
+  await mkdir(input.managedRoot, { recursive: true })
+  await mkdir(versionDir, { recursive: true })
 
   try {
+    assertNotAborted(input.signal, versionDir)
     if (sourceKind === 'zip') {
       const entries = await listZipEntries(input.runExec, input.platform, resolvedSource)
       if (entries === null) {
@@ -292,12 +359,14 @@ export async function runNapcatLocalImport(input: NapCatLocalImportInput): Promi
         })
       }
       assertSafeZipEntriesStrict(entries, versionDir)
+      assertNotAborted(input.signal, versionDir)
       await extractZip(input.runExec, input.platform, resolvedSource, versionDir)
       verifyExtractedTreeSafe(versionDir)
     } else {
-      copyDirectorySafely(preLocatedSourceDir, versionDir, versionDir)
+      await copyDirectorySafely(preLocatedSourceDir, versionDir, versionDir, input.signal)
     }
 
+    assertNotAborted(input.signal, versionDir)
     const installDir = locateNapcatDir(versionDir)
     if (!installDir) {
       throw new NapCatInstallError('导入内容中未找到有效的 NapCat 启动文件（如 launcher-user.bat / napcat.mjs）', {
@@ -306,7 +375,7 @@ export async function runNapcatLocalImport(input: NapCatLocalImportInput): Promi
         targetDir: versionDir,
       })
     }
-    assertInside(realpathSync(versionDir), realpathSync(installDir))
+    assertInside(await realpath(versionDir), await realpath(installDir))
 
     const tokens = await ensureNapcatTokens(installDir, {
       webuiPortStart: input.webuiPortStart,

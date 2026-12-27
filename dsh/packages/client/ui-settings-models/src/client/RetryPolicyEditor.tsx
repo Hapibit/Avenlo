@@ -294,8 +294,6 @@ export function RetryPolicyEditor(props: RetryPolicyEditorProps): ReactNode {
   // Raw text keeps partial input such as `0.` visible while it is typed.
   const [texts, setTexts] = useState<Record<string, string>>({})
   const [added, setAdded] = useState<Record<string, readonly string[]>>({})
-  // A nested fold starts open only when the draft already customizes it.
-  const [openFolds] = useState(() => new Set(Object.keys(current).filter(key => isRecord(current[key]))))
   const label = (key: string): string => {
     const labelKey = LABELS.get(key)
     return labelKey === undefined ? key : t(labelKey)
@@ -413,10 +411,10 @@ export function RetryPolicyEditor(props: RetryPolicyEditorProps): ReactNode {
     if (node.type === 'array') return codesField(root, path, node)
     if (node.type === 'object') {
       return (
-        <details key={key} className={styles['retryFold']} open={openFolds.has(key)}>
-          <summary className={styles['customizedSummary']}>{label(key)}</summary>
+        <div key={key} className={styles['retryGroup']}>
+          <span className={styles['modelFieldLabel']}>{label(key)}</span>
           <div className={styles['retryBackoff']}>{fields(root, node, path)}</div>
-        </details>
+        </div>
       )
     }
     return null

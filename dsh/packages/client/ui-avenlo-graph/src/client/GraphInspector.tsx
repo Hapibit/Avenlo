@@ -16,6 +16,7 @@ import {
 } from './graph.ts'
 import type { GraphKey } from './locales.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 import { SequenceEditor } from './SequenceEditor.tsx'
 import css from './GraphTab.module.css'
 
@@ -126,7 +127,8 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
         await clipboard.writeText(text)
         copied = true
       }
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('inspectorCopySource', error)
       copied = false
     }
     if (!mountedRef.current) return

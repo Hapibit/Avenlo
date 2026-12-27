@@ -22,16 +22,39 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
     if (caller !== agent || !isLiveRootAgent(owner.get('agents'), agent)) throw new Error('pet: live root agent required')
     return combined
   }
-  const target = (petId: string | undefined): PetId => {
-    if (petId !== undefined) return parsePetId(petId)
-    let pets: ReturnType<PetStore['collectionView']>['pets']
-    try { pets = store.collectionView().pets }
+  const formatAvailablePets = (pets: ReturnType<PetStore['collectionView']>['pets']): string => (
+    pets.length === 0
+      ? '无可用桌宠'
+      : pets.map(p => (p.name.length > 0 ? `${p.petId}(${p.name})` : p.petId)).join(', ')
+  )
+  const tryReadAvailablePets = (): ReturnType<PetStore['collectionView']>['pets'] | undefined => {
+    try { return store.collectionView().pets }
     catch (error) {
-      if (error instanceof Error && error.message === 'pet: external collection state stale; refresh pending') throw new Error('pet: 桌宠列表正在同步，请指定 pet_id 或稍后重试', { cause: error })
+      if (error instanceof Error && error.message === 'pet: external collection state stale; refresh pending') return undefined
       throw error
     }
+  }
+  const target = (petId: string | undefined): PetId => {
+    if (petId !== undefined) {
+      let parsed: PetId
+      try { parsed = parsePetId(petId) }
+      catch {
+        const available = tryReadAvailablePets()
+        const suffix = available !== undefined ? `（当前可用 pet_id：${formatAvailablePets(available)}）` : ''
+        throw new ToolArgsError([`pet: 无效的 pet_id "${petId}"${suffix}`])
+      }
+      const available = tryReadAvailablePets()
+      if (available !== undefined && !available.some(p => p.petId === parsed)) {
+        throw new ToolArgsError([`pet: 未找到桌宠 "${parsed}"（当前可用 pet_id：${formatAvailablePets(available)}）`])
+      }
+      return parsed
+    }
+    const pets = tryReadAvailablePets()
+    if (pets === undefined) throw new Error('pet: 桌宠列表正在同步，请指定 pet_id 或稍后重试')
     if (pets.length === 1 && pets[0]?.petId === LEGACY_PET_ID) return LEGACY_PET_ID
-    throw new Error('pet: 存在多个桌宠或原桌宠已删除，请指定 pet_id')
+    throw new ToolArgsError([
+      `pet: 存在多个桌宠或原桌宠已删除，请指定 pet_id（当前可用：${formatAvailablePets(pets)}）`,
+    ])
   }
   const assertPetKeys = (
     raw: Record<string, unknown>,
@@ -143,9 +166,22 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         assertNotInPlanMode(owner, agent, 'avenlo_pet_grow')
         assertPetKeys({ ...args }, ['pet_id', 'target_stage_id', 'event_id', 'expected_revision'], ['pet_id', 'target_stage_id', 'event_id', 'expected_revision'], 'avenlo_pet_grow')
         const petIdArg = args.pet_id, petId = target(petIdArg)
-        const view = await store.growFor(
-          petId, agent.session.id, args.target_stage_id, args.event_id, args.expected_revision, signal, petIdArg === undefined,
-        )
+        let view: Awaited<ReturnType<PetStore['growFor']>>
+        try {
+          view = await store.growFor(
+            petId, agent.session.id, args.target_stage_id, args.event_id, args.expected_revision, signal, petIdArg === undefined,
+          )
+        } catch (error) {
+          if (error instanceof Error && (
+            error.message === 'pet: 存在多个桌宠或原桌宠已删除，请指定 pet_id'
+            || error.message === 'pet: unknown or removed pet'
+          )) {
+            const available = tryReadAvailablePets()
+            const suffix = available !== undefined ? `（当前可用：${formatAvailablePets(available)}）` : ''
+            throw new ToolArgsError([`${error.message}${suffix}`])
+          }
+          throw error
+        }
         return { result: JSON.stringify({ petId, ...view }) }
       } }), {
       petId: 'pet_id',

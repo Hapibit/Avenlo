@@ -673,6 +673,18 @@ describe('M4-wire Integration Wiring Pass', () => {
       expect(turn1Names).toContain(staticName)
     }
 
+    const superAgent = await loop.create(SessionId('m4-wire-super-agent'), { provider: 'mock', model: 'mock' }, { agentPreset: 'super-agent' })
+    const superNames = ctx.tools.getAll(superAgent).map(s => s.name)
+    for (const staticName of [
+      'avenlo_observe_windows',
+      'avenlo_observe_screen',
+      'avenlo_observe_act',
+      'avenlo_browser_act',
+      'avenlo_observe_ptc',
+    ]) {
+      expect(superNames).toContain(staticName)
+    }
+
     const standardAgent = await loop.create(SessionId('m4-wire-standard'), { provider: 'mock', model: 'mock' }, { agentPreset: 'standard' })
     const standardNames = ctx.tools.getAll(standardAgent).map(s => s.name)
     for (const staticName of [
@@ -695,7 +707,7 @@ describe('M4-wire Integration Wiring Pass', () => {
     })
     expect(browserRes.isError).toBe(false)
     expect(browserCalls).toEqual(['browser_set_input_files'])
-    expect(askedIds).toHaveLength(0)
+    expect(askedIds).toEqual(['avenlo-control-r2-consent'])
 
     // 4. Skill save rejects when denied, succeeds when user confirms, and replay enforces R2 hard stop.
     const deniedSave = await executeSingleTool(ctx, {

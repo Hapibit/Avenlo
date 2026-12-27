@@ -335,6 +335,7 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
       warmCache,
       now: () => clock,
     }
+    consent.grantTarget(sid, 'observe', 'screen')
     const fresh = await captureSkydiveInitialFrame(deps, sid)
     expect(fresh?.capturedAtMs).toBe(10_000)
     const callsAfterFresh = inspectScreen.mock.calls.length

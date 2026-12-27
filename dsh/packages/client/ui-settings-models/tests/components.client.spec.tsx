@@ -600,7 +600,7 @@ describe('Auxiliary models', () => {
     act(() => { source.set({ status: 'ready', error: null, value: { ...options, auxiliaryAutomatic: 'primary' } }) })
     expect(available()).toEqual(['Default', 'High'])
     act(() => { source.set({ status: 'ready', error: null, value: { ...options, auxiliaryAutomatic: null } }) })
-    expect(field('Title · Reasoning levels').disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Title · Reasoning levels' })).toBeNull()
     expect(field('Review · Reasoning levels').disabled).toBe(false)
   })
 
@@ -834,7 +834,7 @@ describe('Auxiliary models', () => {
     expect(error.textContent).toContain('network')
     fireEvent.click(within(error).getByRole('button', { name: en.retry }))
     await waitFor(() => { expect(screen.getAllByText(/Some models are unavailable.*Account/)).toHaveLength(3) })
-    expect(field('Title · Reasoning levels').disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Title · Reasoning levels' })).toBeNull()
     expect(field('Review · Reasoning levels').disabled).toBe(false)
   })
 })
@@ -1187,7 +1187,7 @@ describe('ModelsSection', () => {
     ]))
     await mountFace(scripted)
     expect(screen.getByRole('alert').textContent).toBe(failure)
-    expect(screen.getByRole('link', { name: en.modelsGuide }).getAttribute('href')).toBe(en.modelsGuideUrl)
+    expect(screen.queryByRole('link')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: openaiCopy(en.editProvider) }))
     expect(await screen.findByRole('button', { name: en.keyReplace })).toBeTruthy()
     expect(screen.getByRole('button', { name: en.add })).toBeTruthy()
@@ -1302,10 +1302,10 @@ describe('ModelsSection', () => {
     expect(configured.getAttribute('title')).toBe(en.credentialConfigured)
     expect(configured.className).toContain('credentialDotConfigured')
     expect(configured.closest('li')?.textContent).toContain('openai')
-    // A missing key is worded beside its dot; the dot alone carries no name.
+    // A missing key is worded inline without a redundant decorative dot.
     const missing = screen.getByText(en.credentialMissing)
     expect(missing.closest('li')?.textContent).toContain('DeepSeek')
-    expect(missing.querySelector('[aria-hidden="true"]')?.className).toContain('credentialDotMissing')
+    expect(missing.querySelector('[aria-hidden="true"]')).toBeNull()
     expect(screen.queryByRole('img', { name: en.credentialMissing })).toBeNull()
     // The card is still one click away.
     fireEvent.click(screen.getByRole('button', { name: deepSeekCopy(en.editProvider) }))
@@ -1329,7 +1329,7 @@ describe('ModelsSection', () => {
     />)
 
     const missing = screen.getByText(en.credentialMissing)
-    expect(missing.querySelector('[aria-hidden="true"]')?.className).toContain('credentialDotMissing')
+    expect(missing.querySelector('[aria-hidden="true"]')).toBeNull()
     expect(missing.closest('li')?.textContent).toContain('openai')
     expect(screen.queryByRole('img', { name: en.credentialConfigured })).toBeNull()
     const unmarked = screen.getByText('zombie').closest('li')
@@ -2317,8 +2317,7 @@ describe('ModelsSection', () => {
     fireEvent.change(screen.getByLabelText<HTMLInputElement>(en.baseUrl), { target: { value: 'https://mine' } })
     fireEvent.click(screen.getByText(en.apply))
     await screen.findByText(en.conflict)
-    // The guide explains a refused profile, not a concurrent edit.
-    expect(screen.queryByRole('link', { name: en.modelsGuide })).toBeNull()
+    expect(screen.queryByRole('link')).toBeNull()
     expect(set).not.toHaveBeenCalled()
   })
 
@@ -2331,12 +2330,10 @@ describe('ModelsSection', () => {
     expect(document.querySelector('[data-footer-note]')).toBeNull()
     fireEvent.click(screen.getByText(en.apply))
     await screen.findByText('the host refused')
-    const guide = screen.getByRole('link', { name: en.modelsGuide })
-    expect(guide.getAttribute('href')).toBe(en.modelsGuideUrl)
-    expect(guide.getAttribute('target')).toBe('_blank')
+    expect(screen.queryByRole('link')).toBeNull()
     // The card names the state its stylesheet reads to keep a focused field
     // clear of the taller footer.
-    expect(guide.closest('[data-footer-note]')).not.toBeNull()
+    expect(screen.getByText('the host refused').closest('[data-footer-note]')).not.toBeNull()
     // Not stuck in `applying…`: the finally cleared busy, so Apply is live again.
     expect(screen.getByText(en.apply)).toBeTruthy()
   })

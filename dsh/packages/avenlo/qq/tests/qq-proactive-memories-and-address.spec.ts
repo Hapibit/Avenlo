@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as mediaGuard from '../src/media-guard.ts'
+import { createQqMemoryCurator } from '../src/qq-memory-curator.ts'
+import { askVisionModel } from '../src/vision-router.ts'
 import {
   asQqGroupId,
   asQqUserId,
@@ -409,8 +411,8 @@ describe('Wave 3.2: QQ proactive owner reachout (settings, quiet hours, tension 
       expect(manualRes.value.status.lastSentAtMs).toBe(nowMs)
     }
     expect(capturedSystemPrompts.length).toBeGreaterThan(0)
-    expect(capturedSystemPrompts.every(p => !p.includes('阿明'))).toBe(true)
-    expect(capturedUserPrompts.some(p => p.includes('current_address_hint: 阿明'))).toBe(true)
+    expect(capturedSystemPrompts.every(p => !p.includes('current_address_hint') && !p.includes('proactive_reachout_mode'))).toBe(true)
+    expect(capturedUserPrompts.some(p => p.includes('current_address_hint: 阿明') && p.includes('proactive_reachout_mode: true'))).toBe(true)
     const msgRes = rt2.chat.listMessages({ scopeKey: 'owner_main', limit: 5 })
     expect(msgRes.ok && msgRes.value.some(m => m.direction === 'out' && m.text.includes('活动一下肩颈'))).toBe(true)
 
@@ -1269,6 +1271,136 @@ describe('Wave 3 review round-3 P1 & risk regressions', () => {
     expect(manualRes.reason).toBe('sent')
     expect(sendSpy).toHaveBeenCalledTimes(1)
 
+    ctrl.dispose()
+    client.dispose()
+    raw.close()
+  })
+
+  it('emits avenlo/token-usage-recorded for QQ proactive reachout, memory curation, and vision calls while skipping failed/empty calls safely', async () => {
+    clearVisionRouteCache()
+    const raw = new DatabaseSync(':memory:')
+    const memory = new QqMemoryAdapter(raw)
+    const ownerQq = asQqUserId('10001')
+    memory.bindVerifiedOwner(ownerQq, 'Owner', 1_000)
+
+    const emitted: Array<{ readonly event: string; readonly payload: Record<string, unknown> }> = []
+    let throwOnEmit = false
+    const makeHostCtx = () => ({
+      emit(event: string, payload: Record<string, unknown>) {
+        if (throwOnEmit) throw new Error('event bus down')
+        emitted.push({ event, payload })
+      },
+    })
+
+    const harness = createFakeSocketHarness()
+    const client = new QqOneBotClient({
+      wsUrl: 'ws://127.0.0.1:3001',
+      selfQqId: '123456',
+      createSocket: async () => harness.socket,
+    })
+    await client.connect()
+
+    const clock = localTimestamp(2026, 6, 1, 15, 0)
+    const rateLimiter = new QqOutboundRateLimiter({ minGapMs: 0, maxPerMinute: 50, maxPerHour: 200, nowMs: () => clock })
+    const chat = new QqChatService({
+      sql: raw,
+      memory,
+      rateLimiter,
+      getClient: () => client,
+      getBotQq: () => '123456',
+      isSilent: () => false,
+      nowMs: () => clock,
+    })
+    chat.recordMessage({
+      scopeKey: 'owner_main', direction: 'in', senderId: ownerQq, senderName: 'Owner',
+      text: '最近喜欢喝乌龙茶', createdAt: clock - 10_000,
+    })
+
+    // 1. Proactive reachout emits real usage via llm.ctx.emit (and survives emitter failure)
+    let failReachout = false
+    const reachoutLlm = Object.assign({
+      stream: () => (async function* () {
+        if (failReachout) throw new Error('network error')
+        yield { type: 'text-delta', text: '下午好，记得喝口水呀' }
+        yield { type: 'usage', usage: { inputTokens: 110, outputTokens: 25, totalTokens: 135 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })(),
+    } satisfies DshLlmServiceLike, { ctx: makeHostCtx() })
+    const ctrl = createQqProactiveReachoutController({
+      sql: raw,
+      memory,
+      chat,
+      rateLimiter,
+      getConfig: () => ({ enabled: true, minIntervalMinutes: 60, quietStartHour: 23, quietEndHour: 8, threshold: 80, ratePerMin: 1 }),
+      getClient: () => client,
+      getLlm: () => reachoutLlm,
+      getModelSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }),
+      getBotQq: () => '123456',
+      isSilent: () => false,
+      isDisposed: () => false,
+      nowMs: () => clock,
+    })
+    expect((await ctrl.runTick({ manual: true })).sent).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]).toMatchObject({
+      event: 'avenlo/token-usage-recorded',
+      payload: { source: 'qq', provider: 'deepseek-official', model: 'deepseek-flash', inputTokens: 110, outputTokens: 25, totalTokens: 135, estimated: false },
+    })
+
+    // Failed call does NOT emit fabricated usage
+    failReachout = true
+    expect((await ctrl.runTick({ manual: true })).sent).toBe(false)
+    expect(emitted).toHaveLength(1)
+
+    // Emitter exception MUST NOT block reachout send
+    failReachout = false
+    throwOnEmit = true
+    expect((await ctrl.runTick({ manual: true })).sent).toBe(true)
+    throwOnEmit = false
+
+    // 2. Memory curator emits real usage on extraction
+    const curatorLlm = Object.assign({
+      stream: () => (async function* () {
+        yield { type: 'text-delta', text: '["喜欢喝乌龙茶"]' }
+        yield { type: 'usage', usage: { inputTokens: 210, outputTokens: 30, totalTokens: 240 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })(),
+    } satisfies DshLlmServiceLike, { ctx: makeHostCtx() })
+    const curator = createQqMemoryCurator({
+      sql: raw,
+      memory,
+      chat,
+      getLlm: () => curatorLlm,
+      getModelSelection: () => ({ provider: 'bailian', model: 'qwen-plus' }),
+      nowMs: () => clock,
+    })
+    const ext = await curator.extractQqMemoriesNow({ scopeKey: 'owner_main' })
+    expect(ext.ok && ext.value.extracted).toBe(1)
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]?.payload).toMatchObject({
+      source: 'qq', provider: 'bailian', model: 'qwen-plus', inputTokens: 210, outputTokens: 30, totalTokens: 240, estimated: false,
+    })
+
+    // 3. Vision router emits real usage on successful image description and skips empty/failed calls
+    const visionLlm = Object.assign({
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      stream: () => (async function* () {
+        yield { type: 'text-delta', text: '一杯乌龙茶的照片' }
+        yield { type: 'usage', usage: { inputTokens: 450, outputTokens: 40, totalTokens: 490 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })(),
+    } satisfies DshLlmServiceLike, { ctx: makeHostCtx() })
+    const ans = await askVisionModel(
+      { llm: visionLlm, attachments: { admitPromptContent: async c => c }, nowMs: () => clock },
+      { preferred: { provider: 'bailian', model: 'qwen-vl-max' }, content: [{ type: 'text', text: '描述图片' }] },
+    )
+    expect(ans.text).toBe('一杯乌龙茶的照片')
+    expect(emitted).toHaveLength(3)
+    expect(emitted[2]?.payload).toMatchObject({
+      source: 'qq', provider: 'bailian', model: 'qwen-vl-max', inputTokens: 450, outputTokens: 40, totalTokens: 490, estimated: false,
+    })
+
+    curator.dispose()
     ctrl.dispose()
     client.dispose()
     raw.close()

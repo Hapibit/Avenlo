@@ -506,7 +506,7 @@ describe('ExecutionGraphTab and HotInjectDock UI components & regressions', () =
     vi.useRealTimers()
   })
 
-  it('enforces semantic tokens, >=12px typography, >=40px coarse targets, inset:0 pulse ring, corner-shape, and narrow dock wrapping', () => {
+  it('enforces semantic tokens, >=12px typography, >=44px coarse targets, inset:0 pulse ring, corner-shape, and narrow dock wrapping', () => {
     const execCss = readFileSync(resolve(import.meta.dirname, '../src/client/ExecutionGraphTab.module.css'), 'utf8')
     const dockCss = readFileSync(resolve(import.meta.dirname, '../src/client/HotInjectDock.module.css'), 'utf8')
 
@@ -518,7 +518,7 @@ describe('ExecutionGraphTab and HotInjectDock UI components & regressions', () =
       expect(cssText).toContain('forced-colors: active')
       expect(cssText).toContain(':focus-visible')
       expect(cssText).toContain('corner-shape: round')
-      expect(cssText).toContain('min-block-size: 40px')
+      expect(cssText).toContain('min-block-size: 44px')
       // Every declared pixel font-size stays >= 12px for CJK legibility.
       for (const match of cssText.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/gu)) {
         expect(Number(match[1])).toBeGreaterThanOrEqual(12)
@@ -718,7 +718,7 @@ describe('ExecutionGraphTab and HotInjectDock UI components & regressions', () =
       await Promise.resolve()
     })
     expect(promptMock).toHaveBeenCalledWith([{ type: 'text', text: 'Skip docs and fix the failing test' }], 'steer')
-    expect(container.querySelector('[data-hot-inject-ack]')?.textContent).toContain('已注入下一 step 队列')
+    expect(container.querySelector('[data-hot-inject-ack]')?.textContent).toContain(executionGraphZh.hotInjectSent)
 
     // Failed steer preserves user draft and surfaces host error.
     promptMock.mockResolvedValueOnce({
@@ -734,16 +734,22 @@ describe('ExecutionGraphTab and HotInjectDock UI components & regressions', () =
     expect(container.querySelector('[data-hot-inject-ack]')?.textContent).toContain('Turn already ending')
 
     // Host inbox items + honest non-optimistic revoke.
+    // F1-G: HotInjectDock renders strictly `next-step` steering items; `next-turn` is owned by native QueueDock.
     const steerId = 'msg-steer-1' as HotInjectQueueItemId
+    const steerId2 = 'msg-steer-2' as HotInjectQueueItemId
     const queueId = 'msg-queue-2' as HotInjectQueueItemId
     act(() => {
       inboxObs.set({
-        'next-step': [{ id: steerId, content: [{ type: 'text', text: 'Steer msg' }] }],
+        'next-step': [
+          { id: steerId, content: [{ type: 'text', text: 'Steer msg' }] },
+          { id: steerId2, content: [{ type: 'text', text: 'Second steer msg' }] },
+        ],
         'next-turn': [{ id: queueId, content: [{ type: 'text', text: 'Queued msg' }] }],
       })
     })
     expect(container.querySelector(`[data-hot-inject-item="${steerId}"]`)?.getAttribute('data-inbox-status')).toBe('steering')
-    expect(container.querySelector(`[data-hot-inject-item="${queueId}"]`)?.getAttribute('data-inbox-status')).toBe('pending')
+    expect(container.querySelector(`[data-hot-inject-item="${steerId2}"]`)?.getAttribute('data-inbox-status')).toBe('steering')
+    expect(container.querySelector(`[data-hot-inject-item="${queueId}"]`)).toBeNull()
 
     const revokeSteerBtn = container.querySelector(`[data-hot-inject-revoke="${steerId}"]`) as HTMLButtonElement
     act(() => { revokeSteerBtn.click() })
@@ -759,27 +765,37 @@ describe('ExecutionGraphTab and HotInjectDock UI components & regressions', () =
     expect(container.querySelector(`[data-hot-inject-item="${steerId}"]`)).not.toBeNull()
 
     act(() => {
-      inboxObs.set({ 'next-step': [], 'next-turn': [{ id: queueId, content: [{ type: 'text', text: 'Queued msg' }] }] })
+      inboxObs.set({
+        'next-step': [{ id: steerId2, content: [{ type: 'text', text: 'Second steer msg' }] }],
+        'next-turn': [{ id: queueId, content: [{ type: 'text', text: 'Queued msg' }] }],
+      })
     })
     expect(container.querySelector(`[data-hot-inject-item="${steerId}"]`)).toBeNull()
+    expect(container.querySelector(`[data-hot-inject-item="${queueId}"]`)).toBeNull()
 
     updateQueueMock.mockResolvedValueOnce({
       ok: false,
       error: {
         isDSHRemoteError: true, name: 'RemoteError', code: 'session/queue-item-not-found',
-        message: 'Queue item not found', details: { itemId: queueId },
+        message: 'Queue item not found', details: { itemId: steerId2 },
       },
     })
     await act(async () => {
-      (container.querySelector(`[data-hot-inject-revoke="${queueId}"]`) as HTMLButtonElement).click()
+      (container.querySelector(`[data-hot-inject-revoke="${steerId2}"]`) as HTMLButtonElement).click()
       await Promise.resolve()
     })
-    expect(container.querySelector(`[data-hot-inject-revoke-error="${queueId}"]`)?.textContent).toBe('该指令已被执行，无法撤回')
+    expect(container.querySelector(`[data-hot-inject-revoke-error="${steerId2}"]`)?.textContent).toBe('该指令已被执行，无法撤回')
 
     act(() => { sessionObs.set(makeSessionSnapshot(sid, { running: false })) })
     renderDock()
     expect(container.querySelector('[data-avenlo-hot-inject-dock]')).not.toBeNull()
-    act(() => { inboxObs.set({ 'next-step': [], 'next-turn': [] }) })
+    // Clearing `next-step` hides HotInjectDock when idle even if `next-turn` still has items for QueueDock.
+    act(() => {
+      inboxObs.set({
+        'next-step': [],
+        'next-turn': [{ id: queueId, content: [{ type: 'text', text: 'Queued msg' }] }],
+      })
+    })
     expect(container.querySelector('[data-avenlo-hot-inject-dock]')).toBeNull()
   })
 

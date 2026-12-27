@@ -1,9 +1,9 @@
 /** 搭子日程面板：展示今日/明日日程、作息与时段编辑、最近七天历史日程及手动日程编辑。 */
 import type React from 'react'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Button, Checkbox, Input, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { DayPlan, DayPlanItem, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { HomeCard, SettingsSection } from './HomeCard.tsx'
+import { HomeCard } from './HomeCard.tsx'
 import {
   emotionTone,
   formatScheduleHour,
@@ -24,6 +24,13 @@ type PlanItemDraft = { id: string; item: DayPlanItem }
 type PlanDraft = { expected: DayPlan | null; date: string; title: string; mood: string; items: PlanItemDraft[] }
 type BlockRowDraft = { id: string; startText: string; endText: string; text: string }
 const PLAN_PREVIEW_SIZE = 4
+const BUILTIN_TEMPLATE_HINT_RE = /^内置.+作息模板/u
+
+function normalizePlanHint(raw: string, t: Translate): string {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return ''
+  return BUILTIN_TEMPLATE_HINT_RE.test(trimmed) ? t('lifeDefaultPlanHint') : trimmed
+}
 
 function ScheduleBlockRow({
   index,
@@ -183,8 +190,8 @@ function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, ru
   const visibleItems = expanded ? items : items.slice(start, start + PLAN_PREVIEW_SIZE)
   const showDetails = expanded || !canExpand
   const badge = day
-    ? (day.dayType ? <Tag className={css.dayType} tone="info">{day.dayType}</Tag> : undefined)
-    : <Tag tone="neutral">{t('lifeNotSet')}</Tag>
+    ? (day.dayType ? <span className={css.inlineStatusReadout}>{day.dayType}</span> : undefined)
+    : <span className={css.inlineStatusReadout}>{t('lifeNotSet')}</span>
   return <HomeCard title={title} {...(badge === undefined ? {} : { extra: badge })}>
     {day ? <>
       <div className={css.planHead}>
@@ -213,12 +220,12 @@ function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, ru
         )
       })}</ol>
     </> : <div className={css.planEmpty}><p className={css.emptyTitle}>{t('lifeDayplanEmpty')}</p></div>}
-    {(canExpand || onGenerate) && <div className={css.planFooter}>
+    {(canExpand || (kind === 'tomorrow' && onGenerate !== undefined)) && <div className={css.planFooter}>
       {canExpand && <Button variant="ghost" className={css.jumpLink} aria-controls={timelineId} aria-expanded={expanded} onClick={handleToggleExpand}>
         {expanded ? t('lifeCollapsePlan') : t('lifeExpandPlan').replace('{count}', String(items.length))}
       </Button>}
-      {onGenerate && <Button variant={day ? 'outline' : 'primary'} disabled={disabled || !canGenerate || !date} onClick={handleGenerateClick}>
-        {t(day ? (kind === 'tomorrow' ? 'lifeReplanTomorrow' : 'lifeReplanToday') : kind === 'tomorrow' ? 'lifeGenerateTomorrow' : 'lifeGenerateToday')}
+      {kind === 'tomorrow' && onGenerate !== undefined && <Button variant={day ? 'outline' : 'primary'} disabled={disabled || !canGenerate || !date} onClick={handleGenerateClick}>
+        {t(day ? 'lifeReplanTomorrow' : 'lifeGenerateTomorrow')}
       </Button>}
     </div>}
   </HomeCard>
@@ -473,8 +480,8 @@ export function SchedulePane({
   const tomorrow = shiftDay(today, 1)
   const todayPlan = life.today?.date === today ? life.today : null
   const tomorrowPlan = life.tomorrow?.date === tomorrow ? life.tomorrow : null
-  const todayHint = todayPlan?.hint.trim() ?? ''
-  const tomorrowHint = tomorrowPlan?.hint.trim() ?? ''
+  const todayHint = normalizePlanHint(todayPlan?.hint ?? '', t)
+  const tomorrowHint = normalizePlanHint(tomorrowPlan?.hint ?? '', t)
   const commonHint = todayHint === tomorrowHint ? todayHint : ''
   const settings = { ...life.settings, ...settingsDraft }
   const sortedTimeEntries = [...validTimeEntries].sort((a, b) => a.start - b.start || a.end - b.end)
@@ -503,17 +510,29 @@ export function SchedulePane({
   const saveRoutineDisabled = disabled
     || !anyRoutineDirty
     || (scheduleDirty && (invalidTimeBlocks || hasIncompleteText))
+  const rawRoutineTitle = t('lifeRoutine')
+  const routineCardTitle = rawRoutineTitle === '作息'
+    ? '作息时间'
+    : rawRoutineTitle === 'Routine'
+      ? 'Routine schedule'
+      : rawRoutineTitle
   return <div className={css.pane}>
     {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
     <div className={css.planOverview}>
-      <PlanCard minute={today === localDay(now) ? now.getHours() * 60 + now.getMinutes() : undefined} title={t('lifeToday')} day={todayPlan} hint={commonHint ? '' : todayHint} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
+      <PlanCard minute={today === localDay(now) ? now.getHours() * 60 + now.getMinutes() : undefined} title={t('lifeToday')} day={todayPlan} hint={commonHint ? '' : todayHint} date={today} kind="dayplan" t={t} disabled={disabled} canGenerate={false} run={run} onGenerate={undefined} />
       <PlanCard title={t('lifeTomorrow')} day={tomorrowPlan} hint={commonHint ? '' : tomorrowHint} date={tomorrow} kind="tomorrow" t={t} disabled={disabled} canGenerate={canGenerate && settings.dayplanEnabled} run={run} onGenerate={onGenerate} />
     </div>
     {commonHint && <p className={css.planHint}>{commonHint}</p>}
-    <SettingsSection
-      title={t('lifeRoutine')}
-      unsaved={anyRoutineDirty ? t('lifeUnsavedChanges') : undefined}
-      status={<Tag tone={autoActive ? 'success' : 'neutral'}>{t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}</Tag>}
+    <HomeCard
+      title={routineCardTitle}
+      extra={
+        <>
+          {anyRoutineDirty && <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} />}
+          <span className={css.inlineStatusReadout} data-status={autoActive ? 'active' : 'manual'}>
+            {t(autoActive ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
+          </span>
+        </>
+      }
     >
       <div className={css.toggleRow}>
         <Checkbox label={t('lifeScheduleEnabled')} checked={settings.scheduleEnabled} disabled={disabled} onChange={handleScheduleEnabledChange} />
@@ -611,8 +630,13 @@ export function SchedulePane({
         </Button>
         {onGenerate && <Button variant="outline" disabled={disabled || !canGenerate || !settings.scheduleEnabled} onClick={handleThinkSchedule}>{t('lifeThink')}</Button>}
       </div>
-    </SettingsSection>
-    <HomeCard title={t('lifeRecentDays')}>
+    </HomeCard>
+    <HomeCard
+      title={t('lifeRecentDays')}
+      {...(life.history.length === 0 && css.compactEmptyCard !== undefined
+        ? { className: css.compactEmptyCard }
+        : {})}
+    >
       {life.history.length === 0
         ? <p className={css.emptyLine}>{t('lifeHistoryEmpty')}</p>
         : <ol className={css.historyList}>{[...life.history].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7).map(day => <li
@@ -620,7 +644,10 @@ export function SchedulePane({
           <time className={css.historyDate}>{day.date}</time><span className={css.historyTitle}>{day.title}{day.mood && `（${day.mood}）`}</span><small className={css.historyCount}>{day.items.length} {t('lifeSegments')}</small>
         </li>)}</ol>}
     </HomeCard>
-    <HomeCard title={t('lifeManualPlan')}>
+    <HomeCard
+      title={t('lifeManualPlan')}
+      extra={plan ? <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} /> : undefined}
+    >
       <div className={css.toolbarRow}>
         <div className={css.planDate}><TextField label={t('lifePlanDate')} type="date" value={date} disabled={disabled} onChange={setDate} /></div>
         <div className={css.toolbarActions}>

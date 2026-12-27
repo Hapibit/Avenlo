@@ -102,10 +102,13 @@ describe('ObservationSkillsPanel', () => {
 
     await act(async () => { retryBtn.click() })
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-avenlo-skills-panel]')).toBeNull()
+      expect(container.querySelector('[data-avenlo-skills-empty]')).not.toBeNull()
     })
     expect(listDesktopSkills).toHaveBeenCalledTimes(2)
-    expect(container.textContent).toBe('')
+    expect(container.querySelector('[data-avenlo-skills-panel]')).not.toBeNull()
+    expect(container.querySelector('[data-avenlo-skills-empty]')?.textContent).toBe(zh.skillsEmptyHint)
+    expect(container.querySelector('[data-avenlo-skills-refresh]')).toBeNull()
+    expect(container.querySelector('header')).toBeNull()
   })
 
   it('renders step timeline cards, risk tier badges, interactive parameter preview, and confirmed delete', async () => {
@@ -133,17 +136,20 @@ describe('ObservationSkillsPanel', () => {
     const card = container.querySelector('[data-avenlo-skill-card="wechat-send-note"]')
     assert(card)
     expect(card.textContent).toContain('发送微信工作通知')
+    expect(card.textContent).not.toContain('{{')
+    expect(card.textContent).not.toMatch(/\bR[012]\b/u)
     expect(card.getAttribute('data-avenlo-skill-card')).toBe('wechat-send-note')
-    expect(card.querySelector('[data-avenlo-skill-param="recipient"]')?.textContent).toBe('{{recipient}}')
-    expect(card.querySelector('[data-avenlo-skill-param="message"]')?.textContent).toBe('{{message}}')
+    expect(card.querySelector('[data-avenlo-skill-param="recipient"]')?.textContent).toBe('recipient')
+    expect(card.querySelector('[data-avenlo-skill-param="message"]')?.textContent).toBe('message')
 
-    // Step timeline & risk tier badges render clearly without black-box hiding.
+    // Step timeline & risk tier badges render clearly without exposing raw R0/R1/R2 codes or {{param}} templates.
     const steps = card.querySelectorAll('[data-avenlo-skill-step]')
     expect(steps).toHaveLength(3)
     expect(steps[0]?.textContent).toContain(zh.skillsActionClick)
-    expect(steps[0]?.querySelector('[data-avenlo-skill-risk="R1"]')?.textContent).toContain(zh.skillsRiskR1)
-    expect(steps[1]?.textContent).toContain('{{message}}')
-    expect(steps[2]?.querySelector('[data-avenlo-skill-risk="R2"]')?.textContent).toContain(zh.skillsRiskR2)
+    expect(steps[0]?.querySelector('[data-avenlo-skill-risk="R1"]')?.textContent).toBe(zh.skillsRiskR1)
+    expect(steps[1]?.textContent).toContain('message')
+    expect(steps[1]?.textContent).not.toContain('{{message}}')
+    expect(steps[2]?.querySelector('[data-avenlo-skill-risk="R2"]')?.textContent).toBe(zh.skillsRiskR2)
 
     // Typing preview values updates step timeline target/input previews locally.
     const recipientInput = card.querySelector<HTMLInputElement>('[data-avenlo-skill-param-input="wechat-send-note:recipient"]')
@@ -189,13 +195,21 @@ describe('ObservationSkillsPanel', () => {
 
     expect(deleteDesktopSkill).toHaveBeenCalledWith('wechat-send-note', expect.any(AbortSignal))
     expect(container.querySelector('[data-avenlo-skill-card="wechat-send-note"]')).toBeNull()
-    expect(container.querySelector('[data-avenlo-skills-panel]')).toBeNull()
+    expect(container.querySelector('[data-avenlo-skills-panel]')).not.toBeNull()
+    expect(container.querySelector('[data-avenlo-skills-empty]')?.textContent).toBe(zh.skillsEmptyHint)
     expect(container.querySelector('[role="status"]')?.textContent).toContain('发送微信工作通知')
   })
 
   it('removes ghost cards on null inspect result and surfaces inspect errors and false delete receipts cleanly', async () => {
     let inspectMode: 'null' | 'reject' | 'abort' = 'null'
     let listCalls = 0
+    let triggerReset: (() => void) | undefined
+    const subscribeReset = (listener: () => void): (() => void) => {
+      triggerReset = listener
+      return () => {
+        if (triggerReset === listener) triggerReset = undefined
+      }
+    }
     const listDesktopSkills = vi.fn(async () => {
       listCalls += 1
       return listCalls === 1 ? [...SAMPLE_SKILLS] : [SAMPLE_SKILLS[0]!]
@@ -215,6 +229,7 @@ describe('ObservationSkillsPanel', () => {
           listDesktopSkills={listDesktopSkills}
           getDesktopSkill={getDesktopSkill}
           deleteDesktopSkill={deleteDesktopSkill}
+          subscribeReset={subscribeReset}
         />,
       )
     })
@@ -238,8 +253,8 @@ describe('ObservationSkillsPanel', () => {
     inspectMode = 'abort'
     await act(async () => { toggleBtn.click() })
 
-    // 2. Refresh, collapse, expand with null -> evicts ghost card and shows missing feedback.
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-skills-refresh]')?.click() })
+    // 2. Reconnect reset, collapse, expand with null -> evicts ghost card and shows missing feedback.
+    await act(async () => { triggerReset?.() })
     await vi.waitFor(() => { expect(container.querySelector('[data-avenlo-skill-card="wechat-send-note"]')).not.toBeNull() })
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-skill-toggle="wechat-send-note"]')?.click() })
     inspectMode = 'null'
@@ -251,8 +266,8 @@ describe('ObservationSkillsPanel', () => {
       formatZh('skillsInspectMissing', { name: '发送微信工作通知' }),
     )
 
-    // 3. Refresh so card returns, confirm delete returning deleted: false -> shows alert & refreshes list.
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-skills-refresh]')?.click() })
+    // 3. Reconnect reset so card returns, confirm delete returning deleted: false -> shows alert & refreshes list.
+    await act(async () => { triggerReset?.() })
     await vi.waitFor(() => { expect(container.querySelector('[data-avenlo-skill-card="wechat-send-note"]')).not.toBeNull() })
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-skill-delete="wechat-send-note"]')?.click() })
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-skill-delete-confirm="wechat-send-note"]')?.click() })

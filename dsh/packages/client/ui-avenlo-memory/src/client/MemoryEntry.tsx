@@ -1,9 +1,10 @@
 /** The Session-header human entry; resource and review actions are supplied by the framework. */
+import type { LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type React from 'react'
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { IconRightUpOutlineRegular, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isImeComposing, useAbortableResource, useAnchoredPosition } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -27,9 +28,11 @@ import type {
   CompanionSettingsSectionRequest,
   EntryActionResult,
   MemoryEntryInjected,
+  MemoryLocaleHookFace,
   MemoryPageView,
 } from './types.ts'
 import { memoryAddress, ownerMemoryAddress } from './resource.ts'
+import { normalizeMemoryExpiryInput } from './memory-export.ts'
 import { NS } from './locales.ts'
 import { buildEvolutionRecordLookup } from './MemoryEvolutionCard.tsx'
 import { pendingDraftReasonKey } from './ui-helpers.ts'
@@ -56,6 +59,7 @@ export type MemoryEntryProps = Pick<PropsRuntime<'conversation.session.header.ut
     verifyLedger?: (signal: AbortSignal) => Promise<MemoryLedgerReport>
     capsuleRuntime?: CompanionCapsuleRuntime | undefined
   }
+  & Partial<InjectFace<MemoryLocaleHookFace>>
   & (
     | (InjectFace<MemoryEntryInjected> & { view?: 'session' })
     | (InjectFace<Omit<MemoryEntryInjected, 'sessionId'>> & {
@@ -65,10 +69,34 @@ export type MemoryEntryProps = Pick<PropsRuntime<'conversation.session.header.ut
   )
 
 const HIDDEN_POPOVER_STYLE: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
+const POPOVER_REOPEN_GUARD_MS = 180
+const FALLBACK_LOCALE_SNAPSHOT: LocaleSnapshot = { active: 'zh', locales: [], revision: 0 }
+const NOOP_LOCALE_SUBSCRIBE = (): (() => void) => () => {}
+
+const useFallbackLocale: NonNullable<MemoryEntryProps['useLocale']> = selector =>
+  useSyncExternalStore(
+    NOOP_LOCALE_SUBSCRIBE,
+    () => selector(FALLBACK_LOCALE_SNAPSHOT),
+    () => selector(FALLBACK_LOCALE_SNAPSHOT),
+  )
+
+interface OpenMemoryEntryEventDetail {
+  readonly sessionId?: unknown
+  readonly open?: unknown
+  readonly mode?: unknown
+  readonly anchorRect?: { readonly top?: number; readonly left?: number }
+}
+
+declare global {
+  interface WindowEventMap {
+    'avenlo:open-memory-entry': CustomEvent<OpenMemoryEntryEventDetail | undefined>
+  }
+}
 
 export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const {
-    t, useResource, review, remember, correct, correctWithIntent, forget, changeScope, undo, promoteToGlobal, reverifyRecord,
+    t, useResource, useLocale, review, remember, importBackupItem, correct, correctWithIntent,
+    forget, changeScope, undo, promoteToGlobal, reverifyRecord,
     listDueStudyReviews, recordStudyReview, listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
     rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
     removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations,
@@ -77,6 +105,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     presentation = 'popover',
   } = props
 
+  const readLocale = useLocale ?? useFallbackLocale
+  const activeLocale = readLocale(snapshot => snapshot.active)
   const mergedHeroActions = useMemo(
     () => ({ ...companionActions, ...props.heroActions }),
     [companionActions, props.heroActions],
@@ -103,9 +133,12 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   tRef.current = t
   const mountedRef = useRef(true)
 
+  const hasQq = page && owner && companionActions?.qqPane !== undefined
   const [requestedTab, setTab] = useState<BookTab>(page ? 'companion' : 'current')
   const [tabNavDir, setTabNavDir] = useState<'none' | 'forward' | 'backward'>('none')
-  const tabOrder = page && owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER
+  const tabOrder = page && owner
+    ? OWNER_TAB_ORDER.filter(key => hasQq || key !== 'qq')
+    : SESSION_TAB_ORDER
   const prevTabIndexRef = useRef(tabOrder.indexOf(page ? 'companion' : 'current'))
   const selectTab = useCallback((next: BookTab): void => {
     const nextIdx = tabOrder.indexOf(next)
@@ -124,6 +157,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [companionSectionRequest, setCompanionSectionRequest] = useState<CompanionSettingsSectionRequest | undefined>(undefined)
   const tabId = useId()
   const [newText, setNewText] = useState('')
+  const [newExpiry, setNewExpiry] = useState('')
   const [newCategory, setNewCategory] = useState<MemoryCategory>('user_fact')
   const [searchText, setSearchText] = useState('')
   const [debouncedSearchText, setDebouncedSearchText] = useState('')
@@ -142,8 +176,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
-  const [refreshSpin, setRefreshSpin] = useState(false)
-  const refreshTimer = useRef<number | null>(null)
   const [externalPosition, setExternalPosition] = useState<CSSProperties | null>(null)
   const [memoryOnlyPopover, setMemoryOnlyPopover] = useState(false)
   const lastDismissedAt = useRef(0)
@@ -153,29 +185,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
     }
-  }, [])
-
-  useEffect(() => {
-    if (!page || requestedTab !== 'current') return
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || !searchInputRef.current) return
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        searchInputRef.current.focus()
-        searchInputRef.current.select()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => { window.removeEventListener('keydown', onKeyDown) }
-  }, [page, requestedTab])
-
-  const triggerRefresh = useCallback((): void => {
-    setRevision(value => value + 1)
-    setRefreshSpin(true)
-    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
-    refreshTimer.current = window.setTimeout(() => { setRefreshSpin(false); refreshTimer.current = null }, 540)
   }, [])
 
   useEffect(() => {
@@ -213,11 +223,36 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   }
   const data = resource.value ?? (resource.status === 'loading' ? lastLiveResourceRef.current?.value : undefined)
   const hasCompanion = data?.persona !== undefined && data.current !== undefined
-  const tab = !hasCompanion && (requestedTab === 'companion' || requestedTab === 'lifestyle') ? 'current' : requestedTab
+  const tab = (!hasCompanion && (requestedTab === 'companion' || (!owner && requestedTab === 'lifestyle')))
+    || (!hasQq && requestedTab === 'qq')
+    ? 'current'
+    : requestedTab
   const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<BookTab>>(() => new Set())
   useEffect(() => {
-    if (tab === 'lifestyle' || tab === 'todo') setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)))
+    if (tab === 'lifestyle' || tab === 'todo' || tab === 'qq') setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)))
   }, [tab])
+
+  useEffect(() => {
+    if (!page || tab !== 'current') return
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof Element)) return false
+      if (el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') !== null) {
+        return true
+      }
+      return el instanceof HTMLElement && el.isContentEditable
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing || event.key === 'Process' || event.repeat || !searchInputRef.current) return
+      if (event.metaKey || event.ctrlKey || event.altKey || event.key !== '/') return
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      if (isEditableElement(event.target) || isEditableElement(active)) return
+      event.preventDefault()
+      searchInputRef.current.focus()
+      searchInputRef.current.select()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [page, tab])
 
   const exportableRecords = useMemo(
     () => (data === undefined ? [] : data.approved.filter(record => record.status === 'active')),
@@ -246,7 +281,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
 
   const backup = useMemoryBackupActions({
     data, exportableRecords, t, tRef, owner, ready, busy: actions.busy, memoryFiltered, mountedRef,
-    loadGraphRecords, remember, performStable: actions.performStable,
+    actionWorkspaceId: props.actionWorkspaceId,
+    actionSessionId: reviewSessionId,
+    loadGraphRecords, remember, importBackupItem, performStable: actions.performStable,
     setActionFailed: actions.setActionFailed, setFeedback: actions.setFeedback,
   })
   clearImportReceiptRef.current = backup.clearImportReceipt
@@ -295,18 +332,13 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
 
   useEffect(() => {
     if (page || owner || typeof window === 'undefined') return
-    const onOpenMemory = (event: Event): void => {
-      const detail = (event as CustomEvent<{
-        readonly sessionId?: unknown
-        readonly open?: unknown
-        readonly mode?: unknown
-        readonly anchorRect?: { readonly top?: number; readonly left?: number }
-      } | undefined>).detail
+    const onOpenMemory = (event: WindowEventMap['avenlo:open-memory-entry']): void => {
+      const detail = event.detail
       if (typeof detail?.sessionId === 'string' && detail.sessionId !== reviewSessionId) return
       if (detail?.open === false) {
         setRequestedOpen(false); setExternalPosition(null); setMemoryOnlyPopover(false); return
       }
-      if (detail?.open === undefined && Date.now() - lastDismissedAt.current < 180) return
+      if (detail?.open === undefined && Date.now() - lastDismissedAt.current < POPOVER_REOPEN_GUARD_MS) return
       const anchor = detail?.anchorRect
       const left = anchor?.left
       const top = anchor?.top
@@ -423,21 +455,43 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const setActionFailed = actions.setActionFailed
   const clearImportReceipt = backup.clearImportReceipt
   const navigateWithScrollTop = useCallback((nextTab: BookTab): void => {
+    setSettingsOpen(false)
+    setCompanionSectionRequest(undefined)
     selectTab(nextTab); setActionFailed(null); setFeedback(null); clearImportReceipt(); scrollToTop()
   }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback])
   const openLifestyleTab = useCallback((targetTab: CompanionLifestyleTab): void => {
+    if (targetTab === 'qq' && hasQq) {
+      navigateWithScrollTop('qq')
+      return
+    }
     navigateWithScrollTop('lifestyle')
     setLifestyleRequest(previous => ({ tab: targetTab, token: (previous?.token ?? 0) + 1 }))
-  }, [navigateWithScrollTop])
+  }, [hasQq, navigateWithScrollTop])
+  const handleOpenQqTab = useCallback((): void => {
+    if (hasQq) navigateWithScrollTop('qq')
+  }, [hasQq, navigateWithScrollTop])
   const openDiary = useCallback((): void => { openLifestyleTab('life') }, [openLifestyleTab])
   const openCompanionGrowth = useCallback((): void => {
-    navigateWithScrollTop('companion'); setSettingsOpen(true)
+    selectTab('companion'); setActionFailed(null); setFeedback(null); clearImportReceipt(); scrollToTop()
+    setSettingsOpen(true)
     setCompanionSectionRequest(previous => ({ section: 'growth', token: (previous?.token ?? 0) + 1 }))
-  }, [navigateWithScrollTop])
+  }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback])
   const bumpRevision = useCallback(() => { setRevision(value => value + 1) }, [])
   const handleToggleSettings = useCallback(() => {
-    setSettingsOpen(prev => !prev); setCompanionSectionRequest(undefined); scrollToTop()
-  }, [scrollToTop])
+    if (settingsOpen) {
+      setSettingsOpen(false)
+    } else {
+      if (tab !== 'companion') {
+        selectTab('companion')
+        setActionFailed(null)
+        setFeedback(null)
+        clearImportReceipt()
+      }
+      setSettingsOpen(true)
+    }
+    setCompanionSectionRequest(undefined)
+    scrollToTop()
+  }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback, settingsOpen, tab])
   const handleClosePopover = useCallback(() => {
     setRequestedOpen(false); setMemoryOnlyPopover(false); triggerRef.current?.focus()
   }, [])
@@ -471,15 +525,16 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const handleSubmitManualForm = useCallback((event: React.SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!ready || newText.trim() === '') return
-    const confirms = !owner && (needsSensitiveConfirmation(newText) || (newScope === 'global' && defaultScopeKind(newText) !== 'global'))
+    const normalizedExpiry = normalizeMemoryExpiryInput(newExpiry)
+    const confirms = !owner && (needsSensitiveConfirmation(newText) || (newScope === 'global' && defaultScopeKind(newText, normalizedExpiry) !== 'global'))
     void actions.performStable(
-      signal => remember(newText, newCategory, newScope === 'auto' ? undefined : newScope, undefined, signal),
+      signal => remember(newText, newCategory, newScope === 'auto' ? undefined : newScope, normalizedExpiry, signal),
       'remembered',
       confirms,
     ).then((result) => {
-      if (result !== undefined && !result.cancelled) { setNewText(''); setManualOpen(false) }
+      if (result !== undefined && !result.cancelled) { setNewText(''); setNewExpiry(''); setManualOpen(false) }
     })
-  }, [actions, newCategory, newScope, newText, owner, ready, remember])
+  }, [actions, newCategory, newExpiry, newScope, newText, owner, ready, remember])
   const handleHistorySectionChange = useCallback((value: 'changes' | 'evolutions') => {
     setHistorySection(value)
     if (value === 'evolutions' && historyStatusFilter !== 'all') {
@@ -500,10 +555,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
 
   const panelBody = open ? (
     <MemoryEntryPanelBody
-      t={t} useResource={useResource} page={page} owner={owner} ready={ready}
+      t={t} activeLocale={activeLocale} useResource={useResource} page={page} owner={owner} ready={ready}
       tab={tab} tabId={tabId} tabNavDir={tabNavDir} visitedTabs={visitedTabs}
-      hasCompanion={hasCompanion} settingsOpen={settingsOpen} memoryOnlyPopover={memoryOnlyPopover}
-      heading={heading} revision={revision} resourceStatus={resource.status} refreshSpin={refreshSpin}
+      hasCompanion={hasCompanion} hasQq={hasQq} settingsOpen={settingsOpen} memoryOnlyPopover={memoryOnlyPopover}
+      heading={heading} revision={revision} resourceStatus={resource.status}
       data={data} emptyLibrary={emptyLibrary} reviewSessionId={reviewSessionId}
       currentSessionId={props.view === 'owner' ? undefined : props.sessionId}
       actionSessionId={props.actionSessionId} actionWorkspaceId={props.actionWorkspaceId}
@@ -527,7 +582,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         onSelectHistoryStatus: handleSelectHistoryStatus, onHistorySectionChange: handleHistorySectionChange,
       }}
       manual={{
-        manualOpen, manualTextRef, newText, setNewText, newCategory, setNewCategory,
+        manualOpen, manualTextRef, newText, setNewText, newExpiry, setNewExpiry, newCategory, setNewCategory,
         newScope, setNewScope, onToggleManualOpen: handleToggleManualOpen, onSubmitManualForm: handleSubmitManualForm,
       }}
       pagination={{ recentPage, setRecentPage, setPendingPage, setApprovedPage, setHistoryPage, setEvolutionPage }}
@@ -546,9 +601,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         promoteToGlobal, recordStudyReview, listProspectiveTriggers, addProspectiveTrigger,
         resolveProspectiveTrigger, snoozeProspectiveTrigger, removeProspectiveTrigger,
       }}
-      onClearActionFailed={handleClearActionFailed} onTriggerRefresh={triggerRefresh}
+      onClearActionFailed={handleClearActionFailed}
       onBumpRevision={bumpRevision} onToggleSettings={handleToggleSettings}
-      onOpenDiary={openDiary} onOpenLifestyleTab={openLifestyleTab}
+      onOpenDiary={openDiary} onOpenLifestyleTab={openLifestyleTab} onOpenQqTab={handleOpenQqTab}
       onOpenCompanionGrowth={openCompanionGrowth} onNavigateWithScrollTop={navigateWithScrollTop}
       onClosePopover={handleClosePopover} onCompactTabChange={handleCompactTabChange}
       onTogglePendingUpdates={handleTogglePendingUpdates} onOpenMemoryTab={handleOpenMemoryTab}

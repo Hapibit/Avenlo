@@ -31,6 +31,8 @@ function bundle(name: string): { dir: string; patches: ReturnType<typeof loadOve
   return { dir: entry.dir, patches: bundlePatchPaths(entry.dir, entry.manifest.dsh.bundle).flatMap(path => loadOverlayPatches('test', path)) }
 }
 
+const CUA_LOCKED_BUNDLE = '@deepseek-ai/dsh-office-frame-forwarding-bundle'
+
 const lightweight = [
   '@deepseek-ai/dsh-experimental-session-search',
   '@deepseek-ai/dsh-experimental-terminal-bundle',
@@ -112,7 +114,9 @@ describe('optional bundles', () => {
       .toContainEqual(expect.objectContaining({ id: 'timeline-experimental', name }))
   })
 
-  it.each(OPTIONAL_BUNDLES)('%s composes over the Web profile without a skipped patch', (name) => {
+  const activeOptionalBundles = OPTIONAL_BUNDLES.filter(name => name !== CUA_LOCKED_BUNDLE)
+
+  it.each(activeOptionalBundles)('%s composes over the Web profile without a skipped patch', (name) => {
     const { patches } = bundle(name)
     const warnings: string[] = []
     const composed = composeEntries([...shipped, patches], message => warnings.push(message))
@@ -137,6 +141,30 @@ describe('optional bundles', () => {
       expect(matches).toHaveLength(1)
       expect(matches[0]?.name).toBe(flattenRows(shippedComposed).find(entry => entry.id === patch.id)?.name)
     }
+  })
+
+  it(`keeps upstream CUA frame-forwarding stripped when composing ${CUA_LOCKED_BUNDLE}`, () => {
+    expect(OPTIONAL_BUNDLES).toContain(CUA_LOCKED_BUNDLE)
+    const shippedComposed = composeEntries(shipped)
+    expect(shippedComposed.find(entry => entry.id === 'ui-cua')?.disabled).toBe(true)
+    expect(shippedComposed.find(entry => entry.id === 'cua-runtime')).toMatchObject({ disabled: true, config: [] })
+    expect(flattenRows(shippedComposed).some(entry => entry.id === 'frame-forwarding')).toBe(false)
+
+    const { patches } = bundle(CUA_LOCKED_BUNDLE)
+    const warnings: string[] = []
+    const composed = composeEntries([...shipped, patches], message => warnings.push(message))
+    expect(warnings).toEqual(['patch: entry "frame-forwarding" not found'])
+    expect(flattenRows(composed).some(entry => entry.id === 'frame-forwarding')).toBe(false)
+
+    const ids = new Set(flattenRows(composed).map(entry => entry.id))
+    for (const patch of patches) {
+      for (const row of patch.insert ?? []) {
+        expect(typeof row.id).toBe('string')
+        expect(ids.has(row.id)).toBe(true)
+      }
+    }
+    const topLevelIds = composed.flatMap(entry => typeof entry.id === 'string' ? [entry.id] : [])
+    expect(topLevelIds).toHaveLength(new Set(topLevelIds).size)
   })
 
   it('retains the standalone worktree bundle for explicit profiles', () => {
@@ -293,9 +321,9 @@ describe('optional bundles', () => {
 })
 
 describe('Desktop remote configuration delivery', () => {
-  it('enables the private row by default and omits it from the Web profile', () => {
+  it('keeps the private row disabled by default on Desktop and omits it from the Web profile', () => {
     expect(composeEntries(profileLayers('desktop')).find(row => row.id === 'remote-config'))
-      .toMatchObject({ name: '@deepseek-ai/dsh-remote-config', disabled: false })
+      .toMatchObject({ name: '@deepseek-ai/dsh-remote-config', disabled: true })
     expect(composeEntries(profileLayers('web')).some(row => row.id === 'remote-config')).toBe(false)
   })
   it('allows a profile override to disable retrieval', () => {

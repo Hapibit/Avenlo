@@ -100,14 +100,18 @@ function makeTarStub(): (
 }
 
 describe('Wave 3: KV-Cache static tool freeze & preset-isolated planMode guard', () => {
-  it('registers QQ tools synchronously ONLY for chat preset root agents, skips standard/undefined presets, and has zero global fallback', async () => {
+  it('registers QQ tools synchronously ONLY for chat and super-agent preset root agents, skips standard/minimal/undefined/subagent presets, and has zero global fallback', async () => {
     const raw = new DatabaseSync(':memory:')
     const rt = createAvenloQqRuntime({ avenloCoreDb: raw }, { botQqId: '123456', ownerQqId: '10001' })
-    const makeAgent = (id: string, agentPreset?: string): { agent: StructuralDesktopAgent; registered: string[] } => {
+    const makeAgent = (
+      id: string,
+      agentPreset?: string,
+      origin = 'user',
+    ): { agent: StructuralDesktopAgent; registered: string[] } => {
       const registered: string[] = []
       const agent: StructuralDesktopAgent = {
         id,
-        session: { id: `sess-${id}`, header: { origin: 'user', ...(agentPreset !== undefined ? { agentPreset } : {}) } },
+        session: { id: `sess-${id}`, header: { origin, ...(agentPreset !== undefined ? { agentPreset } : {}) } },
         ctx: {
           get(key: string) {
             if (key === 'tools') {
@@ -126,12 +130,23 @@ describe('Wave 3: KV-Cache static tool freeze & preset-isolated planMode guard',
     }
 
     const standardAgent = makeAgent('std-1', 'standard')
+    const minimalAgent = makeAgent('min-1', 'minimal')
     const defaultPresetAgent = makeAgent('def-1')
     const chatExisting = makeAgent('chat-existing', 'chat')
+    const superExisting = makeAgent('super-existing', 'super-agent')
+    const superSubagent = makeAgent('super-sub', 'super-agent', 'subagent')
     const chatCreated = makeAgent('chat-created', 'chat')
+    const superCreated = makeAgent('super-created', 'super-agent')
     const standardCreated = makeAgent('std-created', 'standard')
 
-    const allAgents: StructuralDesktopAgent[] = [standardAgent.agent, defaultPresetAgent.agent, chatExisting.agent]
+    const allAgents: StructuralDesktopAgent[] = [
+      standardAgent.agent,
+      minimalAgent.agent,
+      defaultPresetAgent.agent,
+      chatExisting.agent,
+      superExisting.agent,
+      superSubagent.agent,
+    ]
     const listeners = new Map<string, Array<(payload: unknown) => void>>()
 
     const disposeTools = attachQqDesktopTools({
@@ -162,18 +177,23 @@ describe('Wave 3: KV-Cache static tool freeze & preset-isolated planMode guard',
       isDisposed: () => false,
     })
 
-    // Existing standard and undefined-preset agents get ZERO QQ tools; chat gets both synchronously
+    // Existing standard/minimal/undefined/subagent agents get ZERO QQ tools; chat & super-agent roots get both synchronously
     expect(standardAgent.registered).toEqual([])
+    expect(minimalAgent.registered).toEqual([])
     expect(defaultPresetAgent.registered).toEqual([])
+    expect(superSubagent.registered).toEqual([])
     expect(chatExisting.registered).toEqual(['avenlo_qq_list_contacts', 'avenlo_qq_send'])
+    expect(superExisting.registered).toEqual(['avenlo_qq_list_contacts', 'avenlo_qq_send'])
 
-    // Synchronous agent/created event: chat gets tools, standard gets zero
-    allAgents.push(chatCreated.agent, standardCreated.agent)
+    // Synchronous agent/created event: chat & super-agent get tools, standard gets zero
+    allAgents.push(chatCreated.agent, superCreated.agent, standardCreated.agent)
     for (const fn of listeners.get('agent/created') ?? []) {
       fn({ agent: chatCreated.agent })
+      fn({ agent: superCreated.agent })
       fn({ agent: standardCreated.agent })
     }
     expect(chatCreated.registered).toEqual(['avenlo_qq_list_contacts', 'avenlo_qq_send'])
+    expect(superCreated.registered).toEqual(['avenlo_qq_list_contacts', 'avenlo_qq_send'])
     expect(standardCreated.registered).toEqual([])
     disposeTools()
 

@@ -14,21 +14,28 @@ import { CompanionGenerationFailure } from './generation-failure.ts'
 import { calendarDate, periodKey } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
 import {
+  buildGenerationWriteGuide,
+  buildManualGenerationInstruction,
+  buildScheduledGenerationInstruction,
   buildSilentLifeCommand,
+  buildSilentSchemaHint,
   clipBoundedText,
+  createSilentDispatchStats,
   EPHEMERAL_MAX_TOKENS_BY_KIND,
   extractJsonObject,
+  GENERATION_KIND_NAMES,
+  GROWTH_EVOLUTION_INSTRUCTION,
   readOptionalMemoryDigest,
+  recordSilentDispatchUsage,
   runAuxiliaryTextCall,
+  settleSilentTokenUsage,
   weekdayLabel,
+  type SilentDispatchStats,
 } from './generation-silent-helpers.ts'
+import { probeAuxiliaryModelCapabilities } from './life-scheduler-probes.ts'
 import { forecastDaySchedule, type Day8ScheduleForecast, type UserRhythm7dSummary } from './schedule-forecast.ts'
 import { evaluateDayPlanQuality, formatForecastPromptBlock } from './schedule-quality.ts'
-import {
-  extractReasoningModelCapabilities,
-  readDefaultModelSelectionService,
-  readLlmService,
-} from './service-contracts.ts'
+import { readLlmService } from './service-contracts.ts'
 import type { CompanionStore } from './store.ts'
 import type {} from './token-usage.ts'
 import type { CompanionGenerationKind, GrowthEvolutionReceipt, GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthRootOutcome } from './types.ts'
@@ -153,16 +160,7 @@ type GrowthTurnResult = GrowthEvolutionResult & { receipt: GrowthEvolutionReceip
 
 const PENDING_LIMIT = 32
 const AUTHORIZATION_LIFETIME_MS = 15 * 60_000
-const names: Record<CompanionGenerationKind, string> = {
-  diary: '模拟日记', daily: '模拟日复盘', weekly: '模拟周复盘', monthly: '模拟月复盘',
-  dayplan: '模拟日程', tomorrow: '模拟明日计划', schedule: '模拟作息演化',
-}
-
-const GROWTH_EVOLUTION_INSTRUCTION = '这是我在搭子设置中主动发起的成长演化。请根据获准范围内最近的互动，用现有 avenlo_companion_growth 工具追加最多 3 条成长特征（action 为 add）。' +
-  '只写表达、态度或相处方式上的变化；不写事实记忆、隐私或模拟日程，不要把用户事实伪装成成长，也不要修改基础人设、生活产物或其他设置。' +
-  '需要有最近互动的证据，且不得与基础人设冲突；没有证据或附录已有同义条目时跳过。' +
-  '如果工具要求指定 source_seq，请使用本次用户消息的 seq；可在工具返回的 source_refs 中核对。' +
-  '没有值得追加的变化就直接说明没有变化。只有工具返回成功后，才能说已写入成长附录。'
+const names = GENERATION_KIND_NAMES
 
 function snapshot(store: CompanionStore, kind: CompanionGenerationKind, date: string): GenerationExpected {
   return store.lifeTargetExpected(kind, date)
@@ -190,28 +188,6 @@ function matches(kind: CompanionGenerationKind, date: string, command: LifeComma
   }
 }
 
-function instruction(kind: CompanionGenerationKind, date: string): string {
-  const tomorrow = kind === 'tomorrow' ? '明日计划的日期已经是实际目标日期。' : ''
-  return `我刚在生活页面点了“生成${names[kind]}”，目标日期是 ${date}。请结合近期互动与模拟生活状态写一份；这是搭子自身模拟日常的安排（可自然切换屋内角落与周边虚拟去处），不是用户行程、现实经历或用户事实，严禁将模拟活动写成和用户一起经历过的事。${tomorrow}`
-}
-
-function scheduledInstruction(kind: CompanionGenerationKind, date: string): string {
-  const tomorrow = kind === 'tomorrow' ? '明日计划的日期已经是实际目标日期。' : ''
-  return `这是用户在生活设置中显式开启的自主调度任务：请生成目标日期为 ${date} 的${names[kind]}。` +
-    `请结合近期互动与模拟生活状态完成；这是搭子自身模拟日常的安排（可自然切换室内外与周边虚拟场景），不是用户行程、现实经历或用户事实，严禁编造和用户一起发生的虚构经历，也不修改基础人设、成长附录或长期记忆。${tomorrow}`
-}
-
-function writeGuide(kind: CompanionGenerationKind, date: string, requestId: string): string {
-  const operation = kind === 'daily' || kind === 'weekly' || kind === 'monthly'
-    ? `review，command.period 为 ${kind}，command.date 为 ${date}`
-    : kind === 'dayplan' || kind === 'tomorrow'
-      ? `dayplan，command.date 为 ${date}`
-      : kind === 'diary' ? `diary，command.date 为 ${date}` : 'schedule'
-  const tomorrow = kind === 'tomorrow' ? '明日计划的日期已经是实际目标日期，不要再加一天。' : ''
-  return `请在当前会话生成该角色产物，并调用 avenlo_companion_life 工具实际保存：设置 action 为 write，request_id 为 ${requestId}，command 对象的 kind 为 ${operation}。` +
-    `${tomorrow}只有工具返回保存成功后才能说已保存。只完成本次目标，不修改生活设置、周期或基础人设；不要把用户敏感事实复制到角色日记、复盘、日程或作息。`
-}
-
 function lifeQuery(entry: PendingGeneration): LifeReadQuery {
   const period = entry.kind === 'schedule' ? 'weekly' : entry.kind === 'weekly' || entry.kind === 'monthly' ? entry.kind : 'daily'
   return { date: entry.date, period }
@@ -234,8 +210,16 @@ function independentWrite(text: string, command: LifeCommand): boolean {
     schedule: '作息|schedule', dayplan: '日程|计划|plan', settings: '设置|settings',
   }
   // 只取独立消息首个非空行的指令部分，不从后续引用行或冒号后的正文取得权限。
-  const chineseOperation = /^(?:(?:请(?:你)?|麻烦(?:你)?|帮我)\s*)?(?:(?:另外|再|同时|顺便)\s*)?(保存|写入|写|记录|追加|添加|新建|创建|更新|修改|编辑|删除|移除|完成|兑现|履行|标记)/iu
-  const englishOperation = /^(?:please\s+)?(?:also\s+)?(save|write|record|add|create|update|edit|delete|remove|complete|fulfill|mark)\b/iu
+  const chineseOperation = new RegExp(
+    '^(?:(?:请(?:你)?|麻烦(?:你)?|帮我)\\s*)?(?:(?:另外|再|同时|顺便)\\s*)?'
+    + '(保存|写入|写|记录|追加|添加|新建|创建|更新|修改|编辑|删除|移除|完成|兑现|履行|标记|撤销|撤回|恢复|重开)',
+    'iu',
+  )
+  const englishOperation = new RegExp(
+    '^(?:please\\s+)?(?:also\\s+)?'
+    + '(save|write|record|add|create|update|edit|delete|remove|complete|fulfill|mark|undo|revert|reopen)\\b',
+    'iu',
+  )
   const line = text.split(/\r?\n/u).find(value => value.trim().length > 0) ?? ''
   const instruction = line.trim().split(/[:：，,;；。.!！?？]/u)[0] ?? ''
   const verb = (chineseOperation.exec(instruction) ?? englishOperation.exec(instruction))?.[1]
@@ -252,10 +236,13 @@ function matchesWriteOperation(command: LifeCommand, verb: string, instruction: 
     case 'promise-remove': return /^(?:删除|移除|delete|remove)$/iu.test(verb)
     case 'promise-status': {
       const missed = /未完成|未兑现|未履行|没完成|没有完成|错过|\b(?:missed|unfulfilled|not\s+(?:done|completed?|fulfilled))\b/iu.test(instruction)
-      if (/^(?:完成|兑现|履行|complete|fulfill)$/iu.test(verb)) return command.status === 'done' && !missed
+      const pending = /撤回|撤销|恢复待办|改回待办|重开|重新打开|待完成|\b(?:pending|reopen|undo|revert)\b/iu.test(instruction)
+      if (/^(?:完成|兑现|履行|complete|fulfill)$/iu.test(verb)) return command.status === 'done' && !missed && !pending
+      if (/^(?:撤销|撤回|恢复|重开|undo|revert|reopen)$/iu.test(verb)) return command.status === 'pending'
       if (!/^(?:标记|mark)$/iu.test(verb)) return false
       if (command.status === 'missed') return missed
-      return !missed && /完成|兑现|履行|\b(?:done|completed?|fulfilled)\b/iu.test(instruction)
+      if (command.status === 'pending') return pending
+      return !missed && !pending && /完成|兑现|履行|\b(?:done|completed?|fulfilled)\b/iu.test(instruction)
     }
     case 'review': case 'schedule': case 'dayplan': case 'settings': return creates || edits
   }
@@ -464,7 +451,9 @@ export class CompanionGenerationBridge {
     this.lifetime.throwIfAborted()
     options.signal?.throwIfAborted()
     if (!this.isLiveRoot(agent)) throw new Error('companion: 请选择当前主会话。')
-    const promptText = options.scheduled === true ? scheduledInstruction(kind, date) : instruction(kind, date)
+    const promptText = options.scheduled === true
+      ? buildScheduledGenerationInstruction(kind, date)
+      : buildManualGenerationInstruction(kind, date)
     const message = createUserMessage({
       source: { kind: 'avenlo-companion-generation', requestId, purpose: 'generation' },
       content: [{ type: 'text', text: promptText }],
@@ -544,36 +533,28 @@ export class CompanionGenerationBridge {
       this.dailySilentCalls.count += 1
       return { estimatedTokens: 0, fallbackLocalDay: budgetDay }
     }
-    const defaultModel = readDefaultModelSelectionService(agent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
-    const selection = defaultModel?.currentSelection()
-    const provider = agent?.options.provider?.trim() || selection?.provider?.trim() || ''
-    const modelId = agent?.options.model?.trim() || selection?.model?.trim() || ''
-    const llmSvc = readLlmService(agent?.ctx) ?? readLlmService(this.ctx)
-    if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
-      throw new CompanionGenerationFailure('companion: 无法校验后台静默模型推理能力，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
-    }
-    let hasReasoningCapability = false
-    let reasoningEfforts: readonly string[] = []
-    try {
-      const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, signal))
-      if (typeof info !== 'object' || info === null) {
-        throw new CompanionGenerationFailure('companion: 后台静默模型元数据缺失，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
-      }
-      const caps = extractReasoningModelCapabilities(info)
-      hasReasoningCapability = caps.hasReasoningCapability
-      reasoningEfforts = caps.reasoningEfforts
-    } catch (infoError: unknown) {
-      if (signal.aborted || infoError instanceof CompanionGenerationFailure) throw infoError
-      throw new CompanionGenerationFailure('companion: 后台静默模型元数据解析失败，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    const probed = await probeAuxiliaryModelCapabilities({
+      ctx: this.ctx,
+      slot: this.lifeSlot,
+      preferredAgent: agent,
+      signal,
+    })
+    if (!probed.ok) {
+      const detail = probed.reason === 'missing-metadata'
+        ? 'companion: 后台静默模型元数据缺失，已拒绝执行。'
+        : probed.reason === 'resolve-failed'
+          ? 'companion: 后台静默模型元数据解析失败，已拒绝执行。'
+          : 'companion: 无法校验后台静默模型推理能力，已拒绝执行。'
+      throw new CompanionGenerationFailure(detail, 'BACKGROUND_PERMIT_DENIED')
     }
     const estimatedTokens = EPHEMERAL_MAX_TOKENS_BY_KIND[kind]
     const lens = agent !== undefined ? readMemorySessionLens(this.ctx, agent.session.id) : 'full'
     const permit = arbiter.acquireBackgroundLlmPermit({
       kind: 'companion-life',
       allowReasoningModels: false,
-      modelId,
-      hasReasoningCapability,
-      reasoningEfforts,
+      modelId: probed.modelId,
+      hasReasoningCapability: probed.hasReasoningCapability,
+      reasoningEfforts: probed.reasoningEfforts,
       lens,
       estimatedTokens,
     })
@@ -616,33 +597,25 @@ export class CompanionGenerationBridge {
       ? await this.acquireScheduledBackgroundPermit(kind, agent, signal)
       : undefined
     let activePrompt = ''
-    let dispatchStats = { attempts: 0, outputChars: 0 }
+    let dispatchStats = createSilentDispatchStats()
     const settleScheduledPermit = (): void => {
       const permit = activePermit
-      const { attempts, outputChars } = dispatchStats
+      const stats = dispatchStats
       activePermit = undefined
-      dispatchStats = { attempts: 0, outputChars: 0 }
+      dispatchStats = createSilentDispatchStats()
       const arbiter = this.ctx.get('avenloAttentionArbiter')
-      if (attempts > 0) {
-        const promptChars = Array.from(activePrompt).length * attempts
-        const billedTokens = Math.max(16, Math.ceil((promptChars + outputChars) * 0.75))
+      if (stats.attempts > 0) {
+        const nowMs = Date.now()
+        const settled = settleSilentTokenUsage({ kind, activePrompt, stats, nowMs })
         if (permit !== undefined && arbiter !== undefined) {
-          arbiter.recordBackgroundLlmUsage(billedTokens, Date.now(), permit.reservationId)
+          arbiter.recordBackgroundLlmUsage(settled.arbiterBilledTokens, nowMs, permit.reservationId)
         }
-        try {
-          this.ctx.emit('avenlo/token-usage-recorded', {
-            source: 'companion',
-            provider: 'companion-background',
-            model: `companion-${kind}`,
-            inputTokens: Math.ceil(promptChars * 0.75),
-            outputTokens: Math.ceil(outputChars * 0.75),
-            totalTokens: billedTokens,
-            callCount: attempts,
-            estimated: true,
-            occurredAtMs: Date.now(),
-          })
-        } catch (emitError: unknown) {
-          this.ctx.logger.debug('companion: emit token-usage-recorded skipped: %s', emitError)
+        if (settled.event !== null) {
+          try {
+            this.ctx.emit('avenlo/token-usage-recorded', settled.event)
+          } catch (emitError: unknown) {
+            this.ctx.logger.debug('companion: emit token-usage-recorded skipped: %s', emitError)
+          }
         }
         return
       }
@@ -765,20 +738,15 @@ export class CompanionGenerationBridge {
         .map(trait => clipBoundedText(trait.text, 80))
         .filter(Boolean)
 
-      const schemaHint = kind === 'dayplan' || kind === 'tomorrow'
-        ? `请只输出一个 JSON 对象，不要附加 markdown 代码块或额外解释：
-{"title":"标题(<=30字)","mood":"当天基调(<=16字)","dayType":"${dayMeta.weekend ? '周末' : '工作日'}","hint":"一句话说明为什么这样排(<=60字)","items":[{"start":"HH:MM","end":"HH:MM","activity":"活动名(<=20字)","location":"地点(<=16字)","detail":"细节(<=80字)","with":""}]}
-严格作息合理性要求：
-1. items 必须完整覆盖 00:00 到 24:00，时间递增且严禁重叠；
-2. 睡眠时间必须贴合作息（起床 ${wakeClock}、入睡 ${sleepClock}），夜间休息与清晨入睡时段保持睡眠，不要把吃饭/工作/散步排到凌晨两三点；
-3. 三餐时间合理（醒后不久吃早餐，午餐 11:30–13:30 含午休，晚餐 17:30–19:30），白天工作/学习与休息交替，单段活动约 1–3.5 小时，保持鲜活搭子日常感；
-4. 今日是 ${dayMeta.season}的 ${dayMeta.label}（${dayMeta.rhythm}）、当前心情（${current.mood.label}），活动细节要呼应季节氛围与搭子性格；
-5. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边虚拟去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、林荫步道、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/赴约/共进晚餐”等未真实发生过的共同经历。${forecastBlock}`
-        : kind === 'diary'
-          ? '请只输出一个 JSON 对象：{"text":"今日小日记(120-450字，第一人称、生活气息；若今日同时存在桌面（Honeycomb）互动与 QQ 主人私聊互动，请自然融进同一篇今晚日记；必须严格区分真实互动与搭子自己的模拟日常，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的事件)","moodLabel":"2-6字心情词"}'
-          : kind === 'daily' || kind === 'weekly' || kind === 'monthly'
-            ? `请只输出一个 JSON 对象：{"text":"${names[kind]}正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}`
-            : '请只输出一个 JSON 对象：{"wakeHour":8,"sleepHour":23,"note":"作息说明(<=80字)","blocks":[{"start":8,"end":9,"text":"起床与早餐"}]}。要求：保证健康合理的 7–9 小时夜间睡眠，所有 blocks 在醒后至入睡前按时间递增、互不重叠。'
+      const schemaHint = buildSilentSchemaHint({
+        kind,
+        kindName: names[kind],
+        dayMeta,
+        moodLabel: current.mood.label,
+        wakeClock,
+        sleepClock,
+        forecastBlock,
+      })
 
       const prompt = [
         `你是用户的 AI 搭子「${persona.name}」，人设：${persona.description}`,
@@ -808,8 +776,8 @@ export class CompanionGenerationBridge {
           const retryHardSignal = AbortSignal.any([this.lifetime, silentCtrl.signal, AbortSignal.timeout(retryTimeoutMs)])
           const retryCombined = AbortSignal.any([signal, retryHardSignal])
           try {
+            settleScheduledPermit()
             if (options.scheduled === true) {
-              settleScheduledPermit()
               activePermit = await this.acquireScheduledBackgroundPermit(kind, agent, retryCombined)
             }
             const retryPrompt = `${prompt}\n\n${firstAssessment.retryFeedback}`
@@ -858,7 +826,7 @@ export class CompanionGenerationBridge {
     agent: Agent | undefined,
     hardAbortSignal: AbortSignal,
     combined: AbortSignal,
-    dispatchStats: { attempts: number; outputChars: number },
+    dispatchStats: SilentDispatchStats,
   ): Promise<Record<string, unknown>> {
     const tokenBudgets = kind === 'dayplan' || kind === 'tomorrow' ? [4096, 8192] : [3072, 6144]
     const rawText = await raceAbortSignal(
@@ -873,8 +841,10 @@ export class CompanionGenerationBridge {
         errorPrefix: 'companion: 后台生成失败',
         noModelMessage: 'companion: 当前尚未配置可用的默认模型，无法后台生成。',
         truncatedMessage: 'companion: 后台生成输出因达到 max-tokens 上限被截断，已拒绝保存不完整结果。',
+        onResolvedRoute: (route) => { dispatchStats.resolvedRoute = route },
         onAttempt: () => { dispatchStats.attempts += 1 },
         onOutputText: (text) => { dispatchStats.outputChars += Array.from(text).length },
+        onUsage: (usage) => { recordSilentDispatchUsage(dispatchStats, usage) },
       }),
       hardAbortSignal,
       'companion: 后台静默生成超时。',
@@ -1069,7 +1039,7 @@ export class CompanionGenerationBridge {
     const views: TaskContextView[] = active.map(([requestId, entry]) => {
       const request: TaskContextRequest = {
         requestId, purpose: 'generation', kind: entry.kind, date: entry.date, authorization: entry.authorization,
-        writeGuide: writeGuide(entry.kind, entry.date, requestId),
+        writeGuide: buildGenerationWriteGuide(entry.kind, entry.date, requestId),
       }
       const query = lifeQuery(entry)
       const anchor = lifeReadAnchor(today, query)

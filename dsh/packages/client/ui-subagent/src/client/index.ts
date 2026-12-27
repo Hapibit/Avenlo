@@ -124,6 +124,63 @@ export function apply(ctx: ClientContext): void {
       preferNewPane: true,
     })
   }
+  ctx.effect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' || typeof window.removeEventListener !== 'function') return () => {}
+    const readAddress = (event: Event): SubagentAddress | null => {
+      const detail = (event as CustomEvent<{ readonly sessionId?: unknown; readonly address?: unknown } | undefined>).detail
+      const activeSessionId = ctx.uiSession.adapter.current.getSnapshot().key
+      if (
+        activeSessionId === undefined
+        || typeof detail?.sessionId !== 'string'
+        || detail.sessionId.trim().length === 0
+        || detail.sessionId !== activeSessionId
+      ) {
+        return null
+      }
+      const candidate = detail.address
+      if (typeof candidate !== 'object' || candidate === null) return null
+      const record = candidate as Record<string, unknown>
+      if (
+        typeof record.parentSessionId !== 'string'
+        || record.parentSessionId.trim().length === 0
+        || typeof record.childSessionId !== 'string'
+        || record.childSessionId.trim().length === 0
+        || record.parentSessionId !== detail.sessionId
+        || (record.mode !== 'continuable' && record.mode !== 'one-shot' && record.mode !== 'unknown')
+      ) {
+        return null
+      }
+      return {
+        parentSessionId: record.parentSessionId as SessionId,
+        childSessionId: record.childSessionId as SessionId,
+        mode: record.mode,
+      }
+    }
+    const onOpenAside = (event: Event): void => {
+      const address = readAddress(event)
+      if (address === null) return
+      try {
+        openChildAside(address)
+      } catch (error) {
+        console.warn('Subagent aside open failed:', error)
+      }
+    }
+    const onOpenMain = (event: Event): void => {
+      const address = readAddress(event)
+      if (address === null) return
+      try {
+        ctx.uiWorkspace.openSession(address)
+      } catch (error) {
+        console.warn('Subagent main open failed:', error)
+      }
+    }
+    window.addEventListener('avenlo:open-subagent-aside', onOpenAside)
+    window.addEventListener('avenlo:open-subagent-main', onOpenMain)
+    return () => {
+      window.removeEventListener('avenlo:open-subagent-aside', onOpenAside)
+      window.removeEventListener('avenlo:open-subagent-main', onOpenMain)
+    }
+  }, 'ui-subagent: aggregate card bridge')
   const catalogActions = (_parentSessionId: SessionId): SubagentCatalogInjected => ({
     openChild(address: SubagentAddress) {
       ctx.uiWorkspace.openSession(address)

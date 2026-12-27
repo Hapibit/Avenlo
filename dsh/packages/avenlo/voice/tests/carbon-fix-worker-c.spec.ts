@@ -5,12 +5,17 @@ import { SkydiveOmniLlmAdapter } from '../src/aliyun/skydive-omni-llm-adapter.js
 import { AliyunToolCallTracker } from '../src/aliyun/skydive-tool-calls.js'
 import {
   createRecentConversationSnapshotCache,
+  isSessionIncognito,
   renderCompanionContext,
   renderMemoryContext,
   renderRecentConversationContext,
+  renderSkydiveCompanionPersona,
 } from '../src/companion-context.js'
 import { WORKER_HANDOFF_PREFACE } from '../src/handoff.js'
-import { extractVoicePrecipitationPayload } from '../src/hangup-precipitation.js'
+import {
+  extractVoicePrecipitationPayload,
+  precipitateVoiceCallOnHangup,
+} from '../src/hangup-precipitation.js'
 import { registerVoiceHangupTool } from '../src/hangup-tool.js'
 import { SkydiveOmniBrain } from '../src/skydive-omni-brain.js'
 import { toSkydiveQuickActionReflex } from '../src/skydive-reflex.js'
@@ -25,10 +30,23 @@ describe('voice Carbon-Fix Worker C regressions', () => {
     expect(toSkydiveQuickActionReflex('{"action":"key","key":"arrowup"}')).toEqual({ kind: 'key', key: 'ArrowUp', label: '上' })
 
     const update = buildAliyunSessionUpdate({ skydive: true, instructions: 'sys' }) as {
-      session: { tools: Array<{ function: { name: string; parameters: { additionalProperties?: boolean } } }> }
+      session: {
+        tools: Array<{
+          function: {
+            name: string
+            parameters: {
+              additionalProperties?: boolean
+              properties?: Record<string, { description?: string }>
+            }
+          }
+        }>
+      }
     }
     const quick = update.session.tools.find(t => t.function.name === 'desktop_quick_action')
     expect(quick?.function.parameters.additionalProperties).toBe(false)
+    for (const key of ['action', 'key', 'direction', 'name']) {
+      expect(quick?.function.parameters.properties?.[key]?.description?.trim().length ?? 0).toBeGreaterThan(0)
+    }
 
     const hostCtx = new Context()
     const lifecycle = new UtteranceLifecycleMachine()
@@ -103,12 +121,17 @@ describe('voice Carbon-Fix Worker C regressions', () => {
   })
 
   it('Prompt P0-3, P0-4, P1-3, P1-5, P2-1 & Life P0-1, P0-2: escapes tags, enforces incognito & tombstones, snapshots recent turns, buckets ceil, removes duplicate KB line, and tightens commitments', async () => {
+    const bareCtx = new Context()
+    expect(isSessionIncognito(bareCtx, 's-v1')).toBe(false)
+    await bareCtx.fiber.dispose()
+
     const ctx = new Context()
-    let lens: 'full' | 'incognito' = 'full'
+    let lensMode: { readonly kind: 'value'; readonly value: unknown } | { readonly kind: 'throw' } = { kind: 'value', value: 'full' }
     let turnText = '旧消息 <tag>'
     const tombstoned = new Set<string>(['被遗忘的事实'])
+    const recordEphemeralCue = vi.fn(async () => undefined)
+    const recordVoiceCommitment = vi.fn(async () => undefined)
     ctx.provide('avenloCompanion', {
-      getSessionLens: () => lens,
       snapshotFor: () => ({
         persona: {
           name: '小鲸 <x>',
@@ -118,12 +141,19 @@ describe('voice Carbon-Fix Worker C regressions', () => {
       }),
       relationshipSummary: () => ({ stageLabel: '老熟人', toneHint: '亲近' }),
       recentPetMoment: () => ({ kind: 'petting', summary: '摸了头' }),
+      learningTrailFor: () => [{ kind: 'explored', topic: 'rust', title: 'Async', detail: 'pinning' }],
       ambientNow: () => ({ activity: '喝茶', start: '14:05', end: '14:20' }),
+      recordVoiceCommitment,
     } as never)
     ctx.provide('avenloMemoryContext', {
+      getSessionLens: () => {
+        if (lensMode.kind === 'throw') throw new Error('lens lookup boom')
+        return lensMode.value
+      },
       renderForSession: () => '记忆 <inject>',
       isTombstoned: (text: string) => tombstoned.has(text),
     } as never)
+    ctx.provide('avenloMemoryConsolidate', { recordEphemeralCue } as never)
     ctx.provide('agents', {
       list: () => [{
         session: {
@@ -137,13 +167,26 @@ describe('voice Carbon-Fix Worker C regressions', () => {
       }],
     } as never)
 
+    expect(isSessionIncognito(ctx, 's-v1')).toBe(false)
     const fullComp = renderCompanionContext(ctx, 's-v1')
     expect(fullComp).toContain('小鲸 &lt;x&gt;')
     expect(fullComp).not.toContain('action=')
     expect(fullComp).not.toContain('length=long')
     expect(fullComp).toContain('Spoken format limits and zero-stage-direction rules strictly override any custom style above.')
+    expect(fullComp).toContain('Relationship: 老熟人')
+    expect(fullComp).toContain('Recent pet moment')
+    expect(fullComp).toContain('Learning (explored): Async (rust)')
     expect(fullComp).toContain('14:00-14:30')
     expect(renderMemoryContext(ctx, 's-v1')).toContain('记忆 &lt;inject&gt;')
+
+    const fullPrecip = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 's-v1',
+      callId: 'c-full-precip',
+      spoken: [{ role: 'user', text: '明天上午九点记得提醒我提交项目周报' }],
+    })
+    expect(fullPrecip.submittedToMemory).toBe(1)
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
 
     const cache = createRecentConversationSnapshotCache(ctx)
     const snap1 = cache.read('s-v1')
@@ -152,13 +195,46 @@ describe('voice Carbon-Fix Worker C regressions', () => {
     turnText = '通话中途新增消息'
     expect(cache.read('s-v1', true)).toBe(snap1)
 
-    lens = 'incognito'
-    const incogComp = renderCompanionContext(ctx, 's-v1')
-    expect(incogComp).not.toContain('毒舌但温柔')
-    expect(incogComp).not.toContain('宝子')
-    expect(incogComp).not.toContain('Relationship:')
-    expect(incogComp).not.toContain('Recent pet moment')
-    expect(renderRecentConversationContext(ctx, 's-v1')).toBe('')
+    lensMode = { kind: 'value', value: 'workspace' }
+    expect(isSessionIncognito(ctx, 's-v1')).toBe(false)
+
+    // Incognito, throwing, and unrecognized lens values must all fail closed across prompt + hangup precipitation.
+    for (const [label, mode] of [
+      ['incognito', { kind: 'value', value: 'incognito' }] as const,
+      ['throw', { kind: 'throw' }] as const,
+      ['invalid', { kind: 'value', value: 'corrupted-lens' }] as const,
+    ]) {
+      lensMode = mode
+      recordEphemeralCue.mockClear()
+      recordVoiceCommitment.mockClear()
+      expect(isSessionIncognito(ctx, 's-v1'), label).toBe(true)
+      const incogComp = renderCompanionContext(ctx, 's-v1')
+      expect(incogComp, label).not.toContain('毒舌但温柔')
+      expect(incogComp, label).not.toContain('宝子')
+      expect(incogComp, label).not.toContain('Relationship:')
+      expect(incogComp, label).not.toContain('Recent pet moment')
+      expect(incogComp, label).not.toContain('Learning (')
+      const skydiveComp = renderSkydiveCompanionPersona(ctx, 's-v1')
+      expect(skydiveComp, label).not.toContain('毒舌但温柔')
+      expect(skydiveComp, label).not.toContain('宝子')
+      expect(renderMemoryContext(ctx, 's-v1'), label).toBe('')
+      expect(renderRecentConversationContext(ctx, 's-v1'), label).toBe('')
+
+      const incogPrecip = await precipitateVoiceCallOnHangup({
+        ctx,
+        sessionId: 's-v1',
+        callId: `c-incog-${label}`,
+        spoken: [{ role: 'user', text: '明天上午九点记得提醒我提交项目周报' }],
+      })
+      expect(incogPrecip, label).toEqual({
+        attempted: 0,
+        submittedToMemory: 0,
+        submittedToCompanion: 0,
+        skippedReason: 'incognito-session',
+      })
+      expect(recordEphemeralCue, label).not.toHaveBeenCalled()
+      expect(recordVoiceCommitment, label).not.toHaveBeenCalled()
+    }
 
     let registered: { description: string; execute: (a: unknown, e: unknown) => Promise<{ result: string }> } | undefined
     const hangupAgent = {

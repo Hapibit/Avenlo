@@ -19,6 +19,13 @@ function roundNum(value: unknown, digits = 2): string {
   return String(Math.round(value * factor) / factor)
 }
 
+function formatRatioPercent(value: unknown, digits = 1): string | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  const scaled = value <= 1 ? value * 100 : value
+  const clamped = Math.max(0, Math.min(100, scaled))
+  return `${roundNum(clamped, digits)}%`
+}
+
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
@@ -324,11 +331,15 @@ export function renderCompanionBodyOutput(args: { action?: string }, resultJson:
   if (isRecord(parsed.physical)) {
     const p = parsed.physical
     const physParts: string[] = []
-    if (typeof p.hunger === 'number') physParts.push(`hunger=${roundNum(p.hunger, 1)}%`)
-    if (typeof p.thirst === 'number') physParts.push(`thirst=${roundNum(p.thirst, 1)}%`)
-    if (typeof p.sleepiness === 'number') physParts.push(`sleepiness=${roundNum(p.sleepiness, 1)}%`)
-    if (typeof p.glucose === 'number') physParts.push(`glucose=${roundNum(p.glucose, 1)}%`)
-    if (typeof p.coreTemp === 'number') physParts.push(`temp=${roundNum(p.coreTemp, 2)}°C`)
+    const hungerPct = formatRatioPercent(p.hunger)
+    if (hungerPct !== undefined) physParts.push(`hunger=${hungerPct}`)
+    const thirstPct = formatRatioPercent(p.thirst)
+    if (thirstPct !== undefined) physParts.push(`thirst=${thirstPct}`)
+    const sleepinessPct = formatRatioPercent(p.sleepiness)
+    if (sleepinessPct !== undefined) physParts.push(`sleepiness=${sleepinessPct}`)
+    const glucosePct = formatRatioPercent(p.glucose)
+    if (glucosePct !== undefined) physParts.push(`glucose=${glucosePct}`)
+    if (typeof p.coreTemp === 'number' && Number.isFinite(p.coreTemp)) physParts.push(`temp=${roundNum(p.coreTemp, 2)}°C`)
     if (p.sleeping === true) {
       const mode = nonEmptyString(p.sleepMode)
       physParts.push(mode ? `sleeping(${mode})` : 'sleeping')

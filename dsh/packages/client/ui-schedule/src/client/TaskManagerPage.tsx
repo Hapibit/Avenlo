@@ -157,12 +157,16 @@ export function TaskManagerPage(props: TaskManagerPageProps) {
   ), [records, statusFilter])
   const rows = useMemo(() => rowIndex.search(search), [rowIndex, search])
 
+  const showControls = records.length > 0
+    || search.trim() !== ''
+    || (statusFilter !== 'active' && statusFilter !== 'all')
   const showRecommendations = status === 'ready' && rows.length === 0 && search.trim() === ''
     && (statusFilter === 'active' || statusFilter === 'all')
   const emptyTitle = search.trim() !== '' ? 'list.noMatches'
     : statusFilter === 'paused' ? 'list.emptyPaused'
       : statusFilter === 'ended' ? 'list.emptyInactive'
-        : statusFilter === 'active' ? 'list.emptyActive' : 'list.empty'
+        : records.length === 0 ? 'list.empty'
+          : statusFilter === 'active' ? 'list.emptyActive' : 'list.empty'
   // The list's frequency line omits a rule zone equal to the host's and otherwise names it.
   const systemZone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const frequencyZone: FrequencyZone = { system: systemZone, label: zone => zoneLabel(zone, t) }
@@ -238,9 +242,6 @@ export function TaskManagerPage(props: TaskManagerPageProps) {
     setCreateMenuOpen(false)
     createManually(createTriggerRef.current)
   }, [createManually])
-  const createFromEmptyState = useCallback((event: MouseEvent<HTMLButtonElement>): void => {
-    createManually(event.currentTarget)
-  }, [createManually])
   const searchChanged = useCallback((event: ChangeEvent<HTMLInputElement>): void => { setSearch(event.target.value) }, [])
   const clearSearch = useCallback((): void => { setSearch('') }, [])
   const closeClearMenu = useCallback((): void => { setClearMenu(false) }, [])
@@ -305,70 +306,71 @@ export function TaskManagerPage(props: TaskManagerPageProps) {
                 </span>
               </div>
             </div>
-            <div className={css.filters}>
-              <div className={css.filterTabs} role="group" aria-label={t('statusFilter.label')}>
-                {(['active', 'paused', 'ended', 'all'] as const).map(value => (
-                  <button
-                    key={value}
-                    type="button"
-                    className={clsx(css.filterTab, statusFilter === value && css.filterTabActive)}
-                    aria-pressed={statusFilter === value}
-                    onClick={() => { setStatusFilter(value) }}
-                  >
-                    {t(value === 'all' ? 'statusFilter.all' : `status.${value}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className={css.searchTools}>
-              <div className={css.searchField}>
-                <Input
-                  type="search"
-                  icon={<IconSearchOutlineRegular />}
-                  aria-label={t('search.label')}
-                  placeholder={t('search.placeholder')}
-                  value={search}
-                  onChange={searchChanged}
-                />
-                {search !== '' && <Button size="sm" className={css.searchClear} aria-label={t('search.clear')} onClick={clearSearch}>
-                  <IconCloseOutlineRegular />
-                </Button>}
-              </div>
-              {statusFilter !== 'active' && endedCount > 0 && <Menu
-                open={clearMenu}
-                onClose={closeClearMenu}
-                align="end"
-                portal
-                items={[{
-                  id: 'clear-inactive', label: t(clearing ? 'clear.pending' : 'clear.action'),
-                  icon: <IconTrashOutlineRegular />, danger: true,
-                  disabled: clearing || status !== 'ready',
-                }]}
-                onSelect={openClearConfirm}
-                anchor={<Tooltip label={t('list.more')} side="bottom" portal disabled={clearMenu}>
-                  <Button
-                    ref={clearTriggerRef}
-                    variant="outline"
-                    className={css.catalogMore}
-                    aria-label={t('list.more')}
-                    aria-haspopup="menu"
-                    aria-expanded={clearMenu}
-                    aria-busy={clearing}
-                    onClick={toggleClearMenu}
-                  >
-                    <IconEllipsisOutlineRegular />
-                  </Button>
-                </Tooltip>}
-              />}
-            </div>
+            {showControls && (
+              <>
+                <div className={css.filters}>
+                  <div className={css.filterTabs} role="group" aria-label={t('statusFilter.label')}>
+                    {(['active', 'paused', 'ended', 'all'] as const).map(value => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={clsx(css.filterTab, statusFilter === value && css.filterTabActive)}
+                        aria-pressed={statusFilter === value}
+                        onClick={() => { setStatusFilter(value) }}
+                      >
+                        {t(value === 'all' ? 'statusFilter.all' : `status.${value}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className={css.searchTools}>
+                  <div className={css.searchField}>
+                    <Input
+                      type="search"
+                      icon={<IconSearchOutlineRegular />}
+                      aria-label={t('search.label')}
+                      placeholder={t('search.placeholder')}
+                      value={search}
+                      onChange={searchChanged}
+                    />
+                    {search !== '' && <Button size="sm" className={css.searchClear} aria-label={t('search.clear')} onClick={clearSearch}>
+                      <IconCloseOutlineRegular />
+                    </Button>}
+                  </div>
+                  {statusFilter !== 'active' && endedCount > 0 && <Menu
+                    open={clearMenu}
+                    onClose={closeClearMenu}
+                    align="end"
+                    portal
+                    items={[{
+                      id: 'clear-inactive', label: t(clearing ? 'clear.pending' : 'clear.action'),
+                      icon: <IconTrashOutlineRegular />, danger: true,
+                      disabled: clearing || status !== 'ready',
+                    }]}
+                    onSelect={openClearConfirm}
+                    anchor={<Tooltip label={t('list.more')} side="bottom" portal disabled={clearMenu}>
+                      <Button
+                        ref={clearTriggerRef}
+                        variant="outline"
+                        className={css.catalogMore}
+                        aria-label={t('list.more')}
+                        aria-haspopup="menu"
+                        aria-expanded={clearMenu}
+                        aria-busy={clearing}
+                        onClick={toggleClearMenu}
+                      >
+                        <IconEllipsisOutlineRegular />
+                      </Button>
+                    </Tooltip>}
+                  />}
+                </div>
+              </>
+            )}
             <div className={clsx(css.list, showRecommendations && css.listWithRecommendations)}>
               {selected === undefined && <CatalogFeedback status={status} populated={rows.length > 0} onRetry={onRetry} t={t} />}
               {status === 'ready' && rows.length === 0 && <div className={css.empty} role="status">
                 <ScheduleEmptyIllustration className={css.emptyIllustration} />
                 <h2>{t(emptyTitle)}</h2>
-                <Button variant="outline" className={css.emptyAction} onClick={createFromEmptyState}>
-                  {t('empty.action')}
-                </Button>
               </div>}
               {showRecommendations && <ScheduleRecommendations t={t} onUse={onUseRecommendation} />}
               <ul className={css.listRows} aria-label={t('list.label')} aria-busy={status === 'loading'}>

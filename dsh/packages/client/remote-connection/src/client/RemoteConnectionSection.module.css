@@ -41,8 +41,8 @@
 
 .title {
   margin: 0;
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 18px;
+  line-height: 28px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
 }
@@ -137,7 +137,7 @@
 }
 
 .cardActions > button,
-.linkRow > button,
+.linkActions > button,
 .actions > button {
   flex: none;
   white-space: nowrap;
@@ -148,6 +148,18 @@
   align-items: center;
   gap: 12px;
   min-width: 0;
+}
+
+.linkActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.revealButton {
+  min-width: 28px;
+  padding-inline: 6px;
 }
 
 .linkPreview {
@@ -169,9 +181,9 @@
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 13px;
   line-height: 20px;
-  mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) 55%, transparent 98%);
 }
 
 .qrDetails {
@@ -286,5 +298,14 @@
 
   .linkPreview {
     flex: auto;
+  }
+
+  .linkActions {
+    display: flex;
+    width: 100%;
+  }
+
+  .linkActions > button:last-child {
+    flex: 1;
   }
 }

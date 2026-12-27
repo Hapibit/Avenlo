@@ -45,7 +45,10 @@ async function bench() {
   ctx.provide('remote:commands', commandsRemote)
   await ctx.plugin(SlotRegistry).await()
   ctx.slots.register({
-    name: 'root', children: { 'conversation.input.overlay': { kind: 'list', scope: 'session' } },
+    name: 'root', children: {
+      'conversation.input.overlay': { kind: 'list', scope: 'session' },
+      'shell.overlay': { kind: 'list', scope: 'root' },
+    },
   } as never, (() => null) as never)
   ctx.provide('locale', new LocaleRuntime(ctx))
   const fiber = ctx.plugin({ inject: [...inject], apply })
@@ -73,9 +76,11 @@ describe('apply', () => {
     expect(typeof contract.popupFor).toBe('function')
     expect([...sources.keys()]).toEqual(['/ command'])
     expect(slots.entries('conversation.input.overlay').map(entry => entry.options.id)).toEqual(['command-popup'])
+    expect(slots.entries('shell.overlay').map(entry => entry.options.id)).toEqual(['command-palette'])
     await fiber.dispose()
     expect(sources.size).toBe(0)
     expect(slots.entries('conversation.input.overlay')).toHaveLength(0)
+    expect(slots.entries('shell.overlay')).toHaveLength(0)
   })
 
   it('provides no File action without its composer owner', async () => {

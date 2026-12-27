@@ -410,6 +410,46 @@ describe('P1-1: NapCat local .zip & directory import escape hatch', () => {
     raw.close()
   })
 
+  it('copies multi-file NapCat directories asynchronously with bounded concurrency and honors AbortSignal cancellation', async () => {
+    const dir = makeTempDir('avenlo-qq-local-async-copy-')
+    const sourceDir = join(dir, 'NapCat-v4.20.1')
+    mkdirSync(join(sourceDir, 'assets', 'nested'), { recursive: true })
+    writeFileSync(join(sourceDir, 'launcher-user.bat'), '@echo off\r\n', 'utf8')
+    writeFileSync(join(sourceDir, 'napcat.mjs'), 'export {}\n', 'utf8')
+    for (let i = 0; i < 16; i += 1) {
+      writeFileSync(join(sourceDir, 'assets', 'nested', `chunk-${String(i)}.txt`), `payload-${String(i)}`, 'utf8')
+    }
+
+    const managedRoot = join(dir, 'managed')
+    const manifestPath = join(dir, 'napcat.json')
+    const res = await runNapcatLocalImport({
+      sourcePath: sourceDir,
+      managedRoot,
+      manifestPath,
+      platform: 'linux',
+      now: () => 1_700_000_002_000,
+      runExec: async () => ({ error: new Error('unused'), stdout: '', stderr: '' }),
+    })
+    expect(res.sourceKind).toBe('directory')
+    for (let i = 0; i < 16; i += 1) {
+      expect(readFileSync(join(res.installDir, 'assets', 'nested', `chunk-${String(i)}.txt`), 'utf8')).toBe(`payload-${String(i)}`)
+    }
+
+    const abortedManifest = join(dir, 'napcat-aborted.json')
+    const abortCtrl = new AbortController()
+    abortCtrl.abort(new Error('user-cancelled'))
+    await expect(runNapcatLocalImport({
+      sourcePath: sourceDir,
+      managedRoot,
+      manifestPath: abortedManifest,
+      platform: 'linux',
+      now: () => 1_700_000_002_500,
+      signal: abortCtrl.signal,
+      runExec: async () => ({ error: new Error('unused'), stdout: '', stderr: '' }),
+    })).rejects.toMatchObject({ code: 'INSTALL_CANCELLED' })
+    expect(existsSync(abortedManifest)).toBe(false)
+  })
+
   it('prevents an aborted background online install from clobbering installJob or racing after importLocalNapCat succeeds (installEpoch)', async () => {
     const dir = makeTempDir('avenlo-qq-install-epoch-')
     const stateDir = join(dir, 'state')

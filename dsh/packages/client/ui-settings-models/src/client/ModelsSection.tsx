@@ -19,7 +19,6 @@ import type { ModelsSettingsStore, ProviderRow } from './store.ts'
 import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 import { ProviderEditor, type ProviderEditorProps } from './ProviderEditor.tsx'
-import { ModelsGuideLink } from './ModelsGuideLink.tsx'
 import type { en } from './locales.ts'
 import styles from './ModelsSection.module.css'
 
@@ -480,7 +479,6 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
             : (
               <div className={styles['failure']}>
                 <p role="alert" className={styles['error']}>{row.entry.error}</p>
-                <ModelsGuideLink t={t} />
               </div>
             )
           if (needsSetup(row, anyUsable) && !dismissedSetup.has(row.entry.provider)) {
@@ -531,7 +529,6 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                   {row.entry.provider === 'deepseek-account'
                     ? (
                       <span className={styles['accountStatus']}>
-                        <span className={`${styles['credentialDot']} ${styles['credentialDotConfigured']}`} aria-hidden="true" />
                         {t('accountSignedIn')}
                       </span>
                     )
@@ -549,7 +546,6 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                       ? (
                         // A missing key is the one state the reader must act on, so it is worded.
                         <span className={styles['credentialMissing']}>
-                          <span className={`${styles['credentialDot']} ${styles['credentialDotMissing']}`} aria-hidden="true" />
                           {t('credentialMissing')}
                         </span>
                       )

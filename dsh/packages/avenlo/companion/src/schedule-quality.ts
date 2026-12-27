@@ -111,6 +111,7 @@ export function formatForecastPromptBlock(
   if (forecast.exemptWeeklyHabits.length > 0) {
     diversityBits.push(`周期习惯豁免：上周同星期特征（${forecast.exemptWeeklyHabits.join('、')}）允许以新细节温和延续，不必机械回避。`)
   }
+  diversityBits.push('鲜活细节约束：外出、逛街、探店与餐饮时段必须写出具体街区/店名及打算买或吃喝的咖啡、甜点、菜品或小物，拒绝「出门散步」「买点东西」等空泛敷衍表述。')
   if (diversityBits.length > 0) {
     lines.push(`多样性与需求平衡（血肉活、防复读）：\n- ${diversityBits.join('\n- ')}`)
   }
@@ -222,8 +223,8 @@ export function evaluateDayPlanQuality(
       '【质检打回 · 请重写一次】上一版日程未通过多样性与 7 天贴合度核验：',
       ...issues.map((issue, idx) => `${idx + 1}. ${issue}`),
       forecast.deficitDomains.length > 0
-        ? `请优先补足今日稀缺维度（${forecast.deficitDomains.map(activityDomainLabel).join('、')}），换新活动名与场景组合，同时守住 00:00-24:00 连续覆盖与不编造共同经历底线，只输出修正后的合法 JSON。`
-        : '请换新活动名与场景组合，同时守住 00:00-24:00 连续覆盖与不编造共同经历底线，只输出修正后的合法 JSON。',
+        ? `请优先补足今日稀缺维度（${forecast.deficitDomains.map(activityDomainLabel).join('、')}），换新活动名与具体街区/店铺/饮食细节，同时守住 00:00-24:00 连续覆盖与不编造共同经历底线，只输出修正后的合法 JSON。`
+        : '请换新活动名与具体街区/店铺/饮食细节，同时守住 00:00-24:00 连续覆盖与不编造共同经历底线，只输出修正后的合法 JSON。',
     ].join('\n')
 
   return {

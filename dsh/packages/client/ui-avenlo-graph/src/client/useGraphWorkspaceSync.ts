@@ -186,10 +186,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       try {
         const outcome = await store.saveToWorkspace({ remote: selection, signal })
         if (isAborted(signal)) return
-        if (outcome.status === 'saved') {
-          if (!store.getState().dirty) {
-            store.setStatus({ key: 'autoSaveSaved' })
-          }
+        if (outcome.status === 'saved' && !store.getState().dirty) {
+          store.setStatus({ key: 'autoSaveSaved' })
         }
       } catch (error: unknown) {
         if (isAborted(signal)) return
@@ -229,9 +227,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
               } else if (outcome === 'merged' || outcome === 'adopted') {
                 resolvedViaStore = true
               }
-            } catch {
+            } catch (error: unknown) {
               if (isAborted(signal)) return
-              // Fall back to externalConflict status below when disk read fails.
+              reportOptionalGraphError('autoSaveConflictRead', error, signal)
             }
           }
           if (!resolvedViaStore) {
@@ -321,8 +319,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
     if (selection?.listGraphSummaries !== undefined) {
       void selectionResult(selection.listGraphSummaries(sessionId, signal))
         .then((items) => { if (!signal.aborted && mountedRef.current) setGraphSummaries([...items]) })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (signal.aborted) return
+          reportOptionalGraphError('listGraphSummaries', error, signal)
           const fallbackRequest = selection.listFiles?.(sessionId, signal)
           if (fallbackRequest === undefined) {
             if (mountedRef.current) setGraphSummaries([])
@@ -331,7 +330,10 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
           void fallbackRequest.then((paths) => {
             if (signal.aborted || !mountedRef.current) return
             setGraphSummaries(paths.map(filePath => ({ filePath, nodeCount: 0, edgeCount: 0, updatedAt: 0 })))
-          }).catch(() => { if (!signal.aborted && mountedRef.current) setGraphSummaries([]) })
+          }).catch((fallbackError: unknown) => {
+            reportOptionalGraphError('listWorkspaceFiles', fallbackError, signal)
+            if (!signal.aborted && mountedRef.current) setGraphSummaries([])
+          })
         })
       return
     }
@@ -339,7 +341,10 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
     void request?.then((paths) => {
       if (signal.aborted || !mountedRef.current) return
       setGraphSummaries(paths.map(filePath => ({ filePath, nodeCount: 0, edgeCount: 0, updatedAt: 0 })))
-    }).catch(() => { if (!signal.aborted && mountedRef.current) setGraphSummaries([]) })
+    }).catch((error: unknown) => {
+      reportOptionalGraphError('listWorkspaceFiles', error, signal)
+      if (!signal.aborted && mountedRef.current) setGraphSummaries([])
+    })
   }, [rpcSignal, selection, sessionId])
 
   useEffect(() => {
@@ -387,7 +392,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       } else if (navigation === 'switch') {
         setTrail([])
       }
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('openLinkedGraph', error, request.signal)
       if (!request.signal.aborted) store.setStatus({ key: 'openFailed' })
     } finally {
       if (linkRequest.current === request) linkRequest.current = undefined
@@ -442,7 +448,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
         onClearReader()
         listWorkspaceGraphs()
         store.setStatus({ key: 'childGraphCreated' })
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('createChildGraph', error, signal)
         if (!isAborted(signal)) store.setStatus({ key: 'saveFailed' })
       }
     } finally {
@@ -544,7 +551,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       }
       listWorkspaceGraphs()
       setRenameTarget(undefined)
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('submitRenameDialog', error, signal)
       if (!signal.aborted) store.setStatus({ key: 'renameFailed' })
     } finally {
       setRenaming(false)
@@ -579,14 +587,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
           selection === undefined ? { signal } : { remote: selection, signal },
         )
         if (signal.aborted) return
-        if (workspaceOutcome.status === 'saved') {
-          return
-        }
-        if (workspaceOutcome.status === 'conflict') {
-          return
-        }
+        if (workspaceOutcome.status === 'saved' || workspaceOutcome.status === 'conflict') return
       } catch (workspaceError) {
-        if (signal.aborted || (workspaceError instanceof DOMException && workspaceError.name === 'AbortError')) return
+        reportOptionalGraphError('workspaceSave', workspaceError, signal)
         return
       }
     }
@@ -656,7 +659,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       try {
         writeBlob(text, current.fileName)
         store.setStatus({ key: 'saveFailedDownloaded' })
-      } catch {
+      } catch (fallbackError: unknown) {
+        reportOptionalGraphError('saveFallbackDownload', fallbackError)
         store.setStatus({ key: 'saveFailed' })
       }
     }
@@ -688,7 +692,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       guardReplace(() => {
         store.loadSynchronizedText(text, file.name, { fileHandle: undefined, workspaceFilePath: undefined })
       })
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('uploadFile', error)
       store.setStatus({ key: 'openFailed' })
     }
   }, [guardReplace, store])
@@ -709,11 +714,7 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
         const disk = await selectionResult(selection.readGraph(sessionId, targetPath, signal))
         if (signal.aborted) return
         const latest = store.getState()
-        if (
-          latest.workspaceFilePath !== targetPath
-          || latest.workspaceId !== targetWorkspace
-          || latest.syncGeneration !== startGen
-        ) {
+        if (latest.workspaceFilePath !== targetPath || latest.workspaceId !== targetWorkspace || latest.syncGeneration !== startGen) {
           return
         }
         const loaded = store.loadSynchronizedText(disk.text, latest.fileName, {
@@ -725,14 +726,11 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
         if (!loaded) {
           store.setStatus({ key: 'openFailed' })
         }
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('loadExternal', error, signal)
         if (signal.aborted) return
         const latest = store.getState()
-        if (
-          latest.workspaceFilePath === targetPath
-          && latest.workspaceId === targetWorkspace
-          && latest.syncGeneration === startGen
-        ) {
+        if (latest.workspaceFilePath === targetPath && latest.workspaceId === targetWorkspace && latest.syncGeneration === startGen) {
           store.setStatus({ key: 'openFailed' })
         }
       }
@@ -841,14 +839,11 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
           return
         }
         store.commitSavedSnapshot(written, writeSnap)
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('keepLocal', error, signal)
         if (isAborted(signal)) return
         const latest = store.getState()
-        if (
-          latest.workspaceFilePath === startPath
-          && latest.workspaceId === startWorkspace
-          && latest.syncGeneration === activeGen
-        ) {
+        if (latest.workspaceFilePath === startPath && latest.workspaceId === startWorkspace && latest.syncGeneration === activeGen) {
           store.setStatus({ key: 'saveFailed' })
         }
       } finally {

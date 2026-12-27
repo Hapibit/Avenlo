@@ -229,15 +229,17 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  padding: 2px 4px;
-  border-radius: var(--dsw-radius-xs);
-  color: var(--dsw-alias-link);
+  padding: 3px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
 .surfExternalLink:focus-visible {
@@ -302,8 +304,8 @@
 
   .surfExternalLink:hover {
     background: var(--dsw-alias-interactive-bg-hover);
-    text-decoration: underline;
-    text-underline-offset: 2px;
+    border-color: var(--dsw-alias-border-l3);
+    color: var(--dsw-alias-label-primary);
   }
 }
 

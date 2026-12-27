@@ -108,9 +108,12 @@ it('loads one global companion with separate root posture and cleans all owned d
     const json = /<current_plugin_state>\n([\s\S]*?)\n<\/current_plugin_state>/.exec(text)?.[1]
     expect(json).toBeDefined()
     const plane = JSON.parse(json!) as { domain: string; value: unknown }[]
-    expect(plane.find((entry: { domain: string }) => entry.domain === 'avenlo-companion')).toMatchObject({
-      domain: 'avenlo-companion', scope: { kind: 'global' }, value: { mood: { label: '专注', lastSource: { sessionId: 's1', eventNo: 1 } } },
+    const projectedCompanion = plane.find((entry: { domain: string }) => entry.domain === 'avenlo-companion')
+    expect(projectedCompanion).toMatchObject({
+      domain: 'avenlo-companion', scope: { kind: 'global' }, value: { mood: { label: '专注' } },
     })
+    expect('lastSource' in (projectedCompanion!.value as CompanionSnapshot).mood).toBe(false)
+    expect(ctx.avenloCompanion.snapshot().mood.lastSource).toEqual({ sessionId: 's1', eventNo: 1 })
     expect(plane.find((entry: { domain: string }) => entry.domain === 'avenlo-companion-posture')).toMatchObject({ scope: { kind: 'session', id: 's2' }, value: { label: '自然' } })
     const system = JSON.stringify(adapter.requests.at(-1)!.messages.filter(message => message.role === 'system'))
     expect(system).not.toContain('一起探索的小鱼')
@@ -172,8 +175,11 @@ it('refreshes decayed global mood during two attempts of the same step after rea
     expect('current' in retryBody).toBe(false)
     expect(retryBody.hints.length).toBeGreaterThan(firstBody.hints.length)
     expect(ctx.avenloCompanion.snapshot().vitals!.current.hunger).toBeGreaterThan(0.4)
-    expect(firstBody.updatedAt).toBe(start); expect(retryBody.updatedAt).toBe(start)
-    expect(firstBody.lastSource).toBeNull()
-    expect(retryBody.lastSource).toEqual({ sessionId: 'overflow-root', eventNo: 2 })
+    expect('updatedAt' in firstBody).toBe(false)
+    expect('updatedAt' in retryBody).toBe(false)
+    expect('lastSource' in firstBody).toBe(false)
+    expect('lastSource' in retryBody).toBe(false)
+    expect(ctx.avenloCompanion.snapshot().vitals!.updatedAt).toBe(start)
+    expect(ctx.avenloCompanion.snapshot().vitals!.lastSource).toEqual({ sessionId: 'overflow-root', eventNo: 2 })
   } finally { await ctx.fiber.dispose(); vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) }
 })

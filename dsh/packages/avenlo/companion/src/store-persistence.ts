@@ -15,7 +15,7 @@ import { HomeLifeStore } from './life-store.ts'
 import { writeKvJson } from './life-store-sqlite.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
-  MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyMoodEvent, applyVitalsEvent, createCircadianVitals,
+  MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyVitalsEvent, createCircadianVitals,
   createMood, createVitals, decayMood, isUserAddressScene, mergeStyle, parseStyle,
   pruneGrowth, settleVitals, styleOf, visibleGrowth,
 } from './model.ts'
@@ -32,7 +32,6 @@ import type {
   GrowthId,
   GrowthInput,
   GrowthTrait,
-  MoodChange,
   MoodState,
   PersonaBaseline,
   PersonaRecord,
@@ -145,7 +144,7 @@ export function applyBase(next: PersonaRecord, update: PersonaUpdate): void {
   if (update.style !== undefined) next.style = mergeStyle(next.style, update.style)
 }
 
-function bounded(text: string, bytes: number, field: string, empty = false): void {
+export function bounded(text: string, bytes: number, field: string, empty = false): void {
   if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) {
     throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
   }
@@ -664,39 +663,6 @@ export function restoreBaselineRecord(
   } catch (error: unknown) {
     return Promise.reject(error instanceof Error ? error : new Error(String(error)))
   }
-}
-
-export function commitMoodRecord(input: {
-  readonly db: CompanionCoreDb
-  readonly session: SessionId | undefined
-  readonly change: MoodChange
-  readonly isSessionAttached: (session: SessionId) => boolean
-  readonly moodEnabled: () => boolean
-  readonly nextEventNumber: (persisted?: number) => number
-  readonly assertBudget: (next: MoodState) => void
-  readonly signal?: AbortSignal | undefined
-  readonly checkLive?: (() => void) | undefined
-}): Promise<{ mood: MoodState; eventNo: number }> {
-  const { db, session, change, isSessionAttached, moodEnabled, nextEventNumber, assertBudget, signal, checkLive } = input
-  signal?.throwIfAborted()
-  const result = db.withImmediateTx((_db, prepare) => {
-    if (session !== undefined && !isSessionAttached(session)) throw new Error('companion: root Session is not attached')
-    if (!moodEnabled()) throw new Error('companion: mood is disabled')
-    const current = readMoodInTx(prepare)
-    if (current === undefined) throw new Error('companion: mood record disappeared')
-    const now = Date.now()
-    const next = applyMoodEvent(decayMood(current, now), change, now)
-    const eventNo = nextEventNumber(current.lastSource?.eventNo)
-    next.lastSource = session === undefined ? null : { sessionId: session, eventNo }
-    bounded(next.label, 128, 'mood label'); bounded(next.reason, 256, 'mood reason')
-    if (Object.values(change.deltas ?? {}).some(value => !Number.isFinite(value))) throw new Error('companion: invalid mood delta')
-    assertBudget(next)
-    signal?.throwIfAborted()
-    checkLive?.()
-    writeMoodInTx(prepare, next, now)
-    return { mood: next, eventNo }
-  })
-  return Promise.resolve(result)
 }
 
 export function commitVitalsRecord(input: {

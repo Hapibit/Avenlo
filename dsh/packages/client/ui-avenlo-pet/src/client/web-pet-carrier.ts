@@ -58,7 +58,14 @@ import {
   stopActiveMotion,
 } from './web-pet-carrier-motion.ts'
 import { createPetPanelController } from './web-pet-carrier-panel.ts'
+import { attachNarrowCollapseControls, detectDocumentColorScheme, type NarrowCollapseHandle } from './web-pet-carrier-narrow.ts'
 import { ensureStyles } from './web-pet-carrier-styles.ts'
+import {
+  bindCarrierThemeWatcher,
+  bindCarrierWindowBridge,
+  mergeCompanionStateCommand,
+  pickRandomStationaryAction,
+} from './web-pet-drag-guard.ts'
 import { DEFAULT_WEB_PHYSICS } from './web-pet-physics.ts'
 import {
   createWebPetReactionHelper,
@@ -81,17 +88,6 @@ export interface BrowserPetCarrierOptions {
   readonly subscribeTheme?: (listener: (scheme: 'light' | 'dark') => void) => () => void
 }
 
-function detectDocumentColorScheme(): 'light' | 'dark' {
-  if (typeof document !== 'undefined') {
-    const scheme = document.documentElement.style.colorScheme
-    if (scheme === 'dark' || scheme === 'light') return scheme
-  }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  }
-  return 'light'
-}
-
 /**
  * Create an in-page Web `PetDesktopApi` when running in a real browser without Electron preload.
  * Returns `undefined` in Node or jsdom unit test environments so headless tests stay untouched.
@@ -109,6 +105,8 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
   let currentColorScheme: 'light' | 'dark' = options?.getColorScheme?.() ?? detectDocumentColorScheme()
   const listeners = new Set<(event: PetDesktopEvent) => void>()
   const slots = new Map<string, PetSlot>()
+  const narrowHandles = new Map<string, NarrowCollapseHandle>()
+  const pendingLayoutSync = new Map<string, number | undefined>()
   const copy = pickCopy()
 
   const applyColorScheme = (scheme: 'light' | 'dark'): void => {
@@ -118,24 +116,12 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       slot.root.dataset.petTheme = scheme
     }
   }
-  const unsubscribeTheme = options?.subscribeTheme?.((scheme) => {
-    if (!disposed) applyColorScheme(scheme)
+  const disposeThemeWatcher = bindCarrierThemeWatcher({
+    isDisposed: () => disposed,
+    getScheme: () => options?.getColorScheme?.() ?? detectDocumentColorScheme(),
+    subscribeTheme: options?.subscribeTheme,
+    onSchemeChange: applyColorScheme,
   })
-  let rootStyleObserver: MutationObserver | undefined
-  if (typeof MutationObserver === 'function') {
-    rootStyleObserver = new MutationObserver(() => {
-      if (disposed) return
-      applyColorScheme(options?.getColorScheme?.() ?? detectDocumentColorScheme())
-    })
-    rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] })
-  }
-  const darkMediaQuery = typeof window.matchMedia === 'function'
-    ? window.matchMedia('(prefers-color-scheme: dark)')
-    : undefined
-  const onMediaSchemeChange = (): void => {
-    if (!disposed) applyColorScheme(options?.getColorScheme?.() ?? detectDocumentColorScheme())
-  }
-  darkMediaQuery?.addEventListener('change', onMediaSchemeChange)
 
   const isAuthorized = (providedToken: unknown): boolean => {
     if (ownerClaimMode) {
@@ -199,12 +185,34 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
     }
   }
 
+  const syncSlotLayoutOrDefer = (slot: PetSlot, size?: number): void => {
+    if (!slot.dragging && slot.motionKind === 'idle') {
+      pendingLayoutSync.delete(slot.petId)
+      layout.syncSlotLayout(slot, size)
+      return
+    }
+    pendingLayoutSync.set(slot.petId, size)
+  }
+
+  const flushPendingLayoutSync = (slotState: PetSlotState): void => {
+    if (disposed || slotState.dragging || slotState.motionKind !== 'idle') return
+    const fullSlot = slots.get(slotState.petId)
+    if (fullSlot === undefined) return
+    if (pendingLayoutSync.has(slotState.petId)) {
+      const deferredSize = pendingLayoutSync.get(slotState.petId)
+      pendingLayoutSync.delete(slotState.petId)
+      narrowHandles.get(fullSlot.petId)?.sync()
+      layout.syncSlotLayout(fullSlot, deferredSize)
+    }
+    if (fullSlot.bubbleCtrl.element.dataset.visible === 'true') fullSlot.bubbleCtrl.syncPlacement()
+  }
+
   const layout = createWebPetLayoutController(
     () => disposed,
     () => {
       if (disposed) return
       for (const slot of slots.values()) {
-        if (!slot.dragging && slot.motionKind === 'idle') layout.syncSlotLayout(slot)
+        syncSlotLayoutOrDefer(slot)
         if (slot.bubbleCtrl.element.dataset.visible === 'true') slot.bubbleCtrl.syncPlacement()
       }
     },
@@ -218,6 +226,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
     getSlot: petId => slots.get(petId),
     getAllSlots: () => slots.values(),
     cancelActiveHostCommand,
+    onMotionIdle: flushPendingLayoutSync,
   })
 
   const setAffectPhase = (slot: PetSlotState, phase: WebPetAffectPhase): void => {
@@ -267,56 +276,41 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
     }
   }
 
-  const onPanicHidePet = (event: Event): void => {
-    const detail = (event as CustomEvent<{ hidden?: unknown } | null | undefined>).detail
-    if (detail !== null && detail !== undefined && typeof detail === 'object' && typeof detail.hidden === 'boolean') {
-      panicHidden = detail.hidden
+  const disposeWindowBridge = bindCarrierWindowBridge({
+    isDisposed: () => disposed,
+    defaultPetKey: DEFAULT_PET_KEY,
+    onPanicHide: (hidden) => {
+      panicHidden = hidden
       for (const slot of slots.values()) setSlotPanicHidden(slot, panicHidden)
-    }
-  }
-  window.addEventListener('avenlo:panic-hide-pet', onPanicHidePet)
-
-  const onSpeechPhase = (event: Event): void => {
-    if (disposed) return
-    const raw: unknown = (event as CustomEvent<unknown>).detail
-    if (typeof raw !== 'object' || raw === null) return
-    const detail = raw as {
-      petId?: unknown
-      generation?: unknown
-      phase?: unknown
-      text?: unknown
-      canReplay?: unknown
-    }
-    const phase = detail.phase
-    if (phase !== 'preparing' && phase !== 'speaking' && phase !== 'idle') return
-    const targetPetId = typeof detail.petId === 'string' && detail.petId.length > 0 ? detail.petId : DEFAULT_PET_KEY
-    const slot = slots.get(targetPetId)
-    if (slot === undefined) return
-    if (typeof detail.generation === 'number' && detail.generation !== slot.generation) return
-    slot.bubbleCtrl.setSpeechPhase(
-      phase,
-      typeof detail.text === 'string' ? detail.text : undefined,
-      detail.canReplay === true,
-    )
-  }
-  window.addEventListener('avenlo:pet-speech-phase', onSpeechPhase)
-
-  const onWindowResize = (): void => {
-    layout.syncRightbarObservers()
-    if (!disposed) {
+    },
+    onSpeechPhase: ({ petId, generation, phase, text, canReplay }) => {
+      const slot = slots.get(petId)
+      if (slot === undefined) return
+      if (generation !== undefined && generation !== slot.generation) return
+      slot.bubbleCtrl.setSpeechPhase(phase, text, canReplay)
+    },
+    onResize: () => {
+      layout.syncRightbarObservers()
+      if (disposed) return
       for (const slot of slots.values()) {
-        layout.syncSlotLayout(slot)
+        if (!slot.dragging && slot.motionKind === 'idle') {
+          narrowHandles.get(slot.petId)?.sync()
+          syncSlotLayoutOrDefer(slot)
+        } else {
+          pendingLayoutSync.set(slot.petId, undefined)
+        }
         if (slot.bubbleCtrl.element.dataset.visible === 'true') slot.bubbleCtrl.syncPlacement()
       }
-    }
-  }
-  window.addEventListener('resize', onWindowResize)
+    },
+  })
 
   const retireAllSlots = (): void => {
+    pendingLayoutSync.clear()
     for (const slot of slots.values()) {
       stopActiveMotion(slot)
       clearIdleLoop(slot); clearImpactTimers(slot); resetStageGaze(slot)
       slot.stageFx.dispose(); slot.voicePack.dispose(); slot.panelCtrl.hide(); slot.panelCtrl.clearChatInputs(); slot.bubbleCtrl.dispose()
+      narrowHandles.get(slot.petId)?.dispose(); narrowHandles.delete(slot.petId)
       slot.preparing?.controller.abort(); delete slot.preparing
       clearVideoSource(slot); slot.assetCache.revokeAll(); slot.root.remove()
     }
@@ -526,37 +520,19 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
 
   const playRandomAction = (slot: PetSlot): string | undefined => {
     if (!slot.visible || slot.sleeping || slot.active === undefined) return undefined
-    const actions = slot.active.catalog.actions
-    const stationary = actions.filter(
-      action => action.role === 'action'
-        && action.pool !== 'sleep'
-        && action.pool !== 'drag'
-        && action.pool !== 'move'
-        && action.pool !== 'turn'
-        && slot.active?.assets.has(action.name) === true,
-    )
-    const mirrorSafe = stationary.filter(action => slot.facing === 'left' || action.noMirror !== true)
-    const candidates = mirrorSafe.length > 0 ? mirrorSafe : stationary
-    if (candidates.length === 0) {
-      const names = slot.active.actionNames
-      if (names.length === 0) return undefined
-      const fallbackName = names[Math.floor(Math.random() * names.length)]
-      if (fallbackName !== undefined) {
-        cancelActiveHostCommand(slot)
-        clearIdleLoop(slot)
-        slot.bubbleCtrl.showIfUnlocked(slot.reactions.describeActionLine(fallbackName), 3000, 'action')
-        playClip(slot, fallbackName, false, () => { playBaseLoop(slot); motion.armIdleLoop(slot) })
-        return fallbackName
-      }
-      return undefined
-    }
-    const recent = new Set(slot.recentActionNames)
-    const filtered = candidates.filter(action => !recent.has(action.name))
-    const pool = filtered.length > 0 ? filtered : candidates
-    const picked = pool[Math.floor(Math.random() * pool.length)]
+    const active = slot.active
+    const picked = pickRandomStationaryAction({
+      actions: active.catalog.actions,
+      actionNames: active.actionNames,
+      hasAsset: name => active.assets.has(name),
+      facing: slot.facing,
+      recentActionNames: slot.recentActionNames,
+    })
     if (picked === undefined) return undefined
-    slot.recentActionNames.push(picked.name)
-    if (slot.recentActionNames.length > 6) slot.recentActionNames.shift()
+    if (picked.trackRecent) {
+      slot.recentActionNames.push(picked.name)
+      if (slot.recentActionNames.length > 6) slot.recentActionNames.shift()
+    }
     cancelActiveHostCommand(slot)
     clearIdleLoop(slot)
     slot.bubbleCtrl.showIfUnlocked(slot.reactions.describeActionLine(picked.name), 3000, 'action')
@@ -634,13 +610,29 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         }
       }
     })
+    let holdReleaseSeq = 0
     const releaseHold = (): void => {
-      if (holdCanvas.dataset.holding === 'true') {
-        delete holdCanvas.dataset.holding
+      if (holdCanvas.dataset.holding !== 'true' || video.readyState < 2) return
+      const seq = ++holdReleaseSeq
+      const expectedSrc = video.src
+      const commit = (): void => {
+        if (disposed || seq !== holdReleaseSeq || video.src !== expectedSrc || video.readyState < 2) return
+        if (holdCanvas.dataset.holding === 'true') {
+          delete holdCanvas.dataset.holding
+        }
+      }
+      const videoWithRvfc = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (callback: () => void) => number
+      }
+      if (typeof videoWithRvfc.requestVideoFrameCallback === 'function') {
+        videoWithRvfc.requestVideoFrameCallback(commit)
+      } else if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(commit)
+      } else {
+        commit()
       }
     }
     video.addEventListener('loadeddata', releaseHold)
-    video.addEventListener('playing', releaseHold)
     const hitbox = document.createElement('div')
     hitbox.className = 'avenlo-web-pet-hitbox'
     hitbox.tabIndex = 0
@@ -751,6 +743,8 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       openDock: () => { panelCtrl.openDock() },
       scheduleCloseDock: (delayMs) => { panelCtrl.scheduleCloseDock(delayMs) },
       playClipAndReturnToBase: (clipName) => { playClip(state, clipName, false, () => { playBaseLoop(state) }) },
+      getLeftSidebarWidth: () => layout.getLeftSidebarAvoidanceWidth(),
+      getRightbarWidth: () => layout.getRightbarAvoidanceWidth(),
       onStopSpeech: () => {
         emitWithOwner(state, { type: 'bubble-action', generation: state.generation, actionId: 'stop-speech' })
       },
@@ -769,6 +763,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       playRandomAction: () => playRandomAction(slot),
       playNamedAction: actionName => playNamedAction(slot, actionName),
       resetPosition: () => {
+        pendingLayoutSync.delete(state.petId)
         stopActiveMotion(slot, true)
         state.userDragged = false
         clearSavedDraggedPosition(state.petId)
@@ -817,6 +812,10 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
     panelCtrl.bindSurfaceEvents([stage, hitbox], stage)
 
     root.append(bubbleCtrl.element, stage, panelCtrl.dock, panelCtrl.callBar, panelCtrl.chatBar, panelCtrl.menu, panelCtrl.actionPicker)
+    narrowHandles.set(petId, attachNarrowCollapseControls(root, copy, () => {
+      syncSlotLayoutOrDefer(slot)
+      if (bubbleCtrl.element.dataset.visible === 'true') bubbleCtrl.syncPlacement()
+    }))
     if (panicHidden) root.dataset.panicHidden = 'true'
     const savedPos = readSavedDraggedPosition(petId)
     if (savedPos !== undefined) {
@@ -854,22 +853,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         for (const activeSlot of slots.values()) setSlotPanicHidden(activeSlot, cmd.hidden)
         return
       case 'companion-state': {
-        const prev = slot.companionState
-        const next: Record<string, unknown> = {
-          ...(prev ?? {}),
-          ...(cmd.petName !== undefined ? { petName: cmd.petName } : {}),
-          ...(cmd.mood !== undefined ? { mood: { ...cmd.mood } } : {}),
-          ...(cmd.vitals !== undefined ? { vitals: { ...cmd.vitals } } : {}),
-          ...(cmd.moodLabel !== undefined ? { moodLabel: cmd.moodLabel } : {}),
-          ...(cmd.anger !== undefined ? { anger: cmd.anger } : {}),
-          ...(cmd.activity !== undefined ? { activity: cmd.activity } : {}),
-          ...(cmd.primarySide !== undefined ? { primarySide: cmd.primarySide } : {}),
-          ...(cmd.vibePreset !== undefined ? { vibePreset: cmd.vibePreset } : {}),
-          ...(cmd.fullscreenSuppressed !== undefined ? { fullscreenSuppressed: cmd.fullscreenSuppressed } : {}),
-          ...(cmd.silent !== undefined ? { silent: cmd.silent } : {}),
-          ...(cmd.voiceCallActive !== undefined ? { voiceCallActive: cmd.voiceCallActive } : {}),
-          ...(cmd.resting !== undefined ? { resting: cmd.resting } : {}),
-        }
+        const next = mergeCompanionStateCommand(slot.companionState, cmd)
         slot.companionState = next
         if (next.voiceCallActive === true) slot.voicePack.stop()
         motion.armIdleLoop(slot)
@@ -902,7 +886,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         if (slot.fixed && slot.motionKind !== 'idle') stopActiveMotion(slot, true)
         if (cmd.home) {
           updateSlotHome(slot, cmd.home)
-          layout.syncSlotLayout(slot)
+          syncSlotLayoutOrDefer(slot)
         }
         motion.armIdleLoop(slot)
         return
@@ -995,7 +979,15 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         }
         return
       }
-      case 'walk-to':
+      case 'walk-to': {
+        motion.startWalkTo(slot, {
+          x: cmd.x,
+          y: cmd.y,
+          ...(cmd.clip === undefined ? {} : { clip: cmd.clip }),
+          ...(cmd.returnAfterMs === undefined ? {} : { returnAfterMs: cmd.returnAfterMs }),
+        })
+        return
+      }
       case 'edge-peek':
       case 'window-supervisor':
         return
@@ -1062,7 +1054,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       if (request.bounds?.width !== undefined) slot.requestedWidth = request.bounds.width
       const size = clampWebSize(slot.requestedWidth)
       if (request.home !== undefined) updateSlotHome(slot, request.home)
-      layout.syncSlotLayout(slot, size)
+      syncSlotLayoutOrDefer(slot, size)
       if (slot.visible && slot.active !== undefined && slot.currentObjectUrl === undefined) {
         playBaseLoop(slot)
         motion.armIdleLoop(slot)
@@ -1167,13 +1159,9 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
     dispose() {
       if (disposed) return
       disposed = true
-      unsubscribeTheme?.()
-      rootStyleObserver?.disconnect()
-      darkMediaQuery?.removeEventListener('change', onMediaSchemeChange)
+      disposeThemeWatcher()
       motion.dispose()
-      window.removeEventListener('avenlo:panic-hide-pet', onPanicHidePet)
-      window.removeEventListener('avenlo:pet-speech-phase', onSpeechPhase)
-      window.removeEventListener('resize', onWindowResize)
+      disposeWindowBridge()
       layout.dispose()
       retireAllSlots()
       listeners.clear()

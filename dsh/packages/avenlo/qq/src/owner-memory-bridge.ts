@@ -304,9 +304,15 @@ export function invalidateCoreMemoryByIdInTx(
   prepare: SqlPrepareFn,
   coreMemoryId: string,
   nowMs: number,
+  options?: {
+    readonly recordTombstones?: boolean | undefined
+    readonly bumpDocRev?: boolean | undefined
+  },
 ): boolean {
   const cleanId = coreMemoryId.trim()
   if (!cleanId || !hasCoreMemoriesSchema(prepare)) return false
+  const recordTombstones = options?.recordTombstones !== false
+  const bumpDocRev = options?.bumpDocRev !== false
   const nowIso = new Date(nowMs).toISOString()
   const selectRow = prepare(
     'SELECT id, status, category, scope_kind, scope_id, text, payload_json FROM memories WHERE id = ?',
@@ -333,11 +339,11 @@ export function invalidateCoreMemoryByIdInTx(
       const nextPayloadJson = buildInvalidatedPayloadJson(row.payload_json, nowIso)
       updateMem.run(nowIso, nowIso, nextPayloadJson, currentId)
       invalidatedActive = true
-      if (text) toTombstone.push({ id: currentId, text, scopeKey, category })
+      if (recordTombstones && text) toTombstone.push({ id: currentId, text, scopeKey, category })
       break
     }
     if (status === 'superseded') {
-      if (text) toTombstone.push({ id: currentId, text, scopeKey, category })
+      if (recordTombstones && text) toTombstone.push({ id: currentId, text, scopeKey, category })
       let nextSupersededBy: string | null = null
       try {
         const parsed: unknown = JSON.parse(row.payload_json)
@@ -356,18 +362,18 @@ export function invalidateCoreMemoryByIdInTx(
   if (toTombstone.length > 0) {
     recordCoreTombstonesInTx(prepare, toTombstone, 'qq_delete_memory', nowIso)
   }
-  if (invalidatedActive || toTombstone.length > 0) {
+  if (bumpDocRev && (invalidatedActive || toTombstone.length > 0)) {
     bumpCoreMemoryDocRevInTx(prepare)
   }
   return invalidatedActive
 }
 
-/** Invalidate bridged `memories` rows belonging to any prior owner or epoch during owner QQ rebind.
+/** Invalidate bridged `memories` rows (and any `supersededBy` successors) belonging to any prior owner or epoch during owner QQ rebind.
  * @param prepare - Statement factory inside the active write transaction.
  * @param activeOwnerQqId - Newly bound owner QQ id.
  * @param activeEpoch - Newly active owner epoch.
  * @param nowMs - Rebind timestamp in milliseconds.
- * @returns Number of bridged core memory rows invalidated.
+ * @returns Number of active bridged or evolved core memory rows invalidated.
  */
 export function invalidatePriorOwnerBridgedMemoriesInTx(
   prepare: SqlPrepareFn,
@@ -379,34 +385,14 @@ export function invalidatePriorOwnerBridgedMemoriesInTx(
     'SELECT qq_memory_id, core_memory_id FROM qq_core_memory_bridge WHERE owner_qq_id != ? OR owner_epoch != ?',
   ).all(activeOwnerQqId, activeEpoch)
   if (staleRows.length === 0) return 0
-  const nowIso = new Date(nowMs).toISOString()
   let invalidated = 0
   if (hasCoreMemoriesSchema(prepare)) {
-    const selectMem = prepare('SELECT payload_json FROM memories WHERE id = ? AND status = \'active\'')
-    const updateMem = prepare(
-      'UPDATE memories SET status = \'invalidated\', valid_to = ?, updated_at = ?, payload_json = ? WHERE id = ?',
-    )
     for (const row of staleRows) {
       const coreId = asSqlString(row.core_memory_id)
       if (!coreId) continue
-      const existing = selectMem.get(coreId)
-      if (!existing || typeof existing.payload_json !== 'string') continue
-      let nextPayloadJson = existing.payload_json
-      try {
-        const parsed: unknown = JSON.parse(existing.payload_json)
-        if (isRecord(parsed)) {
-          nextPayloadJson = JSON.stringify({
-            ...parsed,
-            status: 'invalidated',
-            validTo: nowIso,
-            lastUsedAt: nowIso,
-          })
-        }
-      } catch (err) {
-        if (!(err instanceof SyntaxError)) throw err
+      if (invalidateCoreMemoryByIdInTx(prepare, coreId, nowMs, { recordTombstones: false, bumpDocRev: false })) {
+        invalidated += 1
       }
-      updateMem.run(nowIso, nowIso, nextPayloadJson, coreId)
-      invalidated += 1
     }
     if (invalidated > 0) bumpCoreMemoryDocRevInTx(prepare)
   }

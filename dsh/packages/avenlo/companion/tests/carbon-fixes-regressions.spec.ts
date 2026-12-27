@@ -10,6 +10,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
 import { createChatRootAgent, executeSingleTool } from './fixtures/test-helpers.ts'
@@ -80,6 +81,21 @@ function localMs(year: number, month: number, day: number, hour = 12, minute = 0
   return new Date(year, month - 1, day, hour, minute, 0, 0).getTime()
 }
 
+function asOwnerUi(ctx: Context) {
+  const sig = new AbortController().signal
+  const principal: Principal = { kind: 'owner' }
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'applyLife', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'carbon-owner-peer' as PeerId, ctx, principal, interactions: 'none', signal: sig, dispose: async () => {} },
+    signal: sig,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  return ctx.extend({ invocation }).avenloCompanionUi
+}
+
 describe('Carbon-Fix companion regressions', () => {
   it('captures 把 promises, parses weekday anchors, exposes avenlo-voice globally, keeps undated targetDate empty, and emits promise-fulfilled once', async () => {
     expect(extractExplicitOwnerPromise('今晚一定把周报写完')).toBe('今晚一定把周报写完')
@@ -132,24 +148,24 @@ describe('Carbon-Fix companion regressions', () => {
     expect(ambientItem?.dueAt).toBe(0)
     expect(ambientItem?.targetDate).toBeUndefined()
 
-    // Non-human root fulfills global voice promise via live tool and emits avenlo/promise-fulfilled exactly once
-    const done1 = await executeSingleTool(ctx, {
+    // AI tool cannot settle promises; human owner UI fulfills global voice promise once and emits companion-updated('life')
+    const aiAttempt = await executeSingleTool(ctx, {
       name: 'avenlo_companion_life',
-      callId: ToolCallId('fulfill-1'),
+      callId: ToolCallId('fulfill-ai-blocked'),
       arguments: { action: 'write', command: { kind: 'promise-status', id: voicePromise.id, status: 'done' } },
       agent: rootAgent,
       signal: sig,
     })
-    expect(done1.isError).not.toBe(true)
-    const done2 = await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('fulfill-2'),
-      arguments: { action: 'write', command: { kind: 'promise-status', id: voicePromise.id, status: 'done' } },
-      agent: rootAgent,
-      signal: sig,
-    })
-    expect(done2.isError).not.toBe(true)
+    expect(aiAttempt.isError).toBe(true)
+    expect(fulfilled).toHaveLength(0)
+
+    const updatedKinds: string[] = []
+    ctx.on('avenlo/companion-updated', (detail) => { updatedKinds.push(detail.kind) }, { global: true })
+    const ownerUi = asOwnerUi(ctx)
+    await ownerUi.applyLife({ kind: 'promise-status', id: voicePromise.id, status: 'done' }, sig)
+    await ownerUi.applyLife({ kind: 'promise-status', id: voicePromise.id, status: 'done' }, sig)
     expect(fulfilled.map(item => item.id)).toEqual([voicePromise.id])
+    expect(updatedKinds).toContain('life')
     // Isolated session cannot create global voice promise
     const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([['ws-voice', 'workspace']])
     ctx.provide('avenloMemoryContext', { getSessionLens: (id: string) => lenses.get(id) ?? 'full' })
@@ -278,8 +294,10 @@ describe('Carbon-Fix companion regressions', () => {
 
     expect(readCrossSurfaceRelationshipMetrics(coreDb)).toEqual({
       activeInteractionDays: 0,
+      desktopChatTurns: 0,
       qqInteractionCount: 0,
       voiceInteractionCount: 0,
+      sharedMemoryCount: 0,
     })
     const baseline = store.relationshipSummary(localMs(2026, 11, 13, 12, 0))
 
@@ -305,7 +323,7 @@ describe('Carbon-Fix companion regressions', () => {
     store.refreshFromCoreDb('qq')
     const metrics = readCrossSurfaceRelationshipMetrics(coreDb)
     expect(metrics.qqInteractionCount).toBe(5)
-    expect(metrics.activeInteractionDays).toBe(7)
+    expect(metrics.activeInteractionDays).toBe(9)
     expect(metrics.voiceInteractionCount).toBe(2)
     const progressed = store.relationshipSummary(localMs(2026, 11, 13, 12, 0))
     expect(progressed.score).toBeGreaterThan(baseline.score)
@@ -346,6 +364,7 @@ describe('Carbon-Fix companion regressions', () => {
       'concise-direct',
     )
     expect(tutoring).toContain('优先级说明：以下用户教学风格偏好覆盖默认类比/分步讲解措辞')
+    expect(tutoring).not.toContain('teaching:policy')
     expect(tutoring).toContain('\\u003c/recent_learning_signal\\u003e')
 
     const dir = await makeTempDir('avenlo-carbon-tools-')

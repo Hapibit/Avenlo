@@ -85,7 +85,8 @@ const EXPLICIT_PROMISE_RE = new RegExp(
   [
     '我答应你?|(?<![他她它谁])答应你|答应你的|我保证|我发誓|我承诺|说好了|一言为定|拉钩(?:上吊)?',
     `|(?<!上)${PROMISE_TIME_ANCHOR}(?:我)?(?:一定|肯定)(?:会|要)?(?:陪|帮|带|去|给|做|看|买|办|联系|发|处理|写完|改完|写|改|把|在|早睡|按时|记得|完成|提交|整理|复查)`,
-    `|我(?<!上)${PROMISE_TIME_ANCHOR}(?:一定|肯定|会|要|准备)?(?:把|去|给|在|完成|写完|改完|提交|整理|复查|买|办|联系|发|处理|早睡|按时|陪|帮|改|写)`,
+    `|我(?<!上)${PROMISE_TIME_ANCHOR}(?:一定|肯定|会|要|准备)?(?:把|去(?!了|过)|给|在|完成|写完|改完|提交|整理|复查|买(?!了|过)|办(?!了|过)|联系|发(?!了|过)|处理|早睡|按时|陪|帮|改|写)`,
+    '|(?<!上)(?:今晚|今夜|明天|明早|明晨|明晚|明日|后天|大后天|周末|下周|下礼拜)(?:早上|上午|中午|下午|晚上|夜里)?(?:一定|肯定|会|要|准备)?(?:早睡|按时(?:吃饭|吃早饭|休息|睡觉)|去(?!了|过)[\\p{L}\\p{N}]{2,})',
     '|一定(?:会)?(?:陪你|帮你|带你|给你|记得|早睡|按时吃饭)',
     '|\\bi\\s+promise\\s+to\\s+\\S+',
     '|\\bi\\s+promise\\s+(?:i\\s+will|i[\'’]ll|we[\'’]ll)\\s+\\S+',
@@ -93,7 +94,54 @@ const EXPLICIT_PROMISE_RE = new RegExp(
   'iu',
 )
 
-const CLAUSE_SPLIT_RE = /[，,；;。！!？?\r\n]+/u
+const ASSISTANT_PROMISE_RE = new RegExp(
+  [
+    '我答应你?|(?<![你他她它谁])答应你了|(?<![你他她它谁])答应你的|一言为定|拉钩(?:上吊|盖章)?|我(?:向你)?保证(?:会|一定)?',
+    '|(?<!上)(?:我)?(?:明天|明早|明晨|明晚|今晚|今夜|今天|后天|大后天|周末|下周|下礼拜|这周|本周|周一|周二|周三|周四|周五|周六|周日|周天|到点|到时候|回头|待会|一会儿|等会|下次)(?:早上|上午|中午|下午|晚上|夜里)?(?:我)?(?:一定|肯定|会|准时|记得)?(?:提醒你|叫你|喊你|督促你|催你|帮你记(?:着|住|下)?|陪你)',
+    '|(?:我)?(?:回头|待会|等会|明天|今晚|到点|到时候)(?:一定|会)?帮你(?:记住|记着|记下|盯着|看着|提醒)',
+    '|我(?:一定|肯定)(?:会)?(?:提醒你|帮你记住|帮你记着|记在心里|记下来)',
+  ].join(''),
+  'iu',
+)
+
+const CLAUSE_SEGMENT_RE = /[^，,；;。！!？?\r\n]+[？?]?/gu
+const TAG_QUESTION_CLAUSE_RE = /^(?:好不好|行不行|可不可以|可以吗|行吗|好吗|成不成|成吗|对不对|对吗|是不是|能行吗|可以不|行不|好不|ok吗?|okay|deal|right)[？?\s]*$/iu
+const THIRD_PARTY_SUBJECT_CLAUSE_RE = new RegExp(
+  '(?:^|[\\s，,；;]|其实|听说|刚才|刚刚)(?:[他她它]们?|别人|人家)(?:也|都|已经|刚|才|还)?'
+  + '(?:答应你?|保证|承诺|发誓|说|准备|要|会|一定|肯定|明天|今晚|今夜|明早|明晚|后天|周末|下周|这周|今天)',
+  'u',
+)
+const FIRST_PERSON_SUBJECT_PROMISE_RE = new RegExp(
+  '(?:^|[\\s，,；;]|但|可是|不过|然而)我(?:也|都|会|要|一定|肯定|准备|向你)?'
+  + '(?:答应|保证|承诺|发誓|去|陪|帮|带|给|做|买|写|改|把|早睡|按时|记得|完成|提交|整理|复查'
+  + '|提醒|叫|喊|督促|催|明天|今晚|今夜|明早|明晚|后天|周末|下周|这周|今天)',
+  'u',
+)
+
+function splitClausesWithQuestionMark(stripped: string): string[] {
+  const matches = stripped.match(CLAUSE_SEGMENT_RE)
+  if (matches === null) return []
+  return matches.map(c => c.replace(/\s+/gu, ' ').trim()).filter(c => c.length > 0)
+}
+
+function isQuestionClause(clause: string): boolean {
+  const norm = clause.normalize('NFKC')
+  return QUESTION_RE.test(clause) || QUESTION_RE.test(norm)
+}
+
+function isNegatedClause(clause: string): boolean {
+  const norm = clause.normalize('NFKC')
+  return NEGATION_RE.test(clause) || NEGATION_RE.test(norm)
+}
+
+function isTagQuestionClause(clause: string | undefined): boolean {
+  if (clause === undefined) return false
+  return TAG_QUESTION_CLAUSE_RE.test(clause.normalize('NFKC'))
+}
+
+function meaningfulCharCount(text: string): number {
+  return (text.normalize('NFKC').match(/[\p{L}\p{N}]/gu) ?? []).length
+}
 
 function looksLikeCodeOrMarkupDump(raw: string): boolean {
   if (raw.includes('```')) return true
@@ -145,22 +193,66 @@ export function extractExplicitOwnerPromise(text: string): string | null {
   const normalized = cleaned.normalize('NFKC')
   if (looksLikeSecretCredential(cleaned)) return null
   if (RETENTION_REFUSAL_RE.test(cleaned) || RETENTION_REFUSAL_RE.test(normalized)) return null
-  if (QUESTION_RE.test(cleaned) || QUESTION_RE.test(normalized)) return null
-  const clauses = stripped.split(CLAUSE_SPLIT_RE).map(c => c.replace(/\s+/gu, ' ').trim()).filter(c => c.length > 0)
-  const hasNegatedClause = clauses.some(clause => NEGATION_RE.test(clause) || NEGATION_RE.test(clause.normalize('NFKC')))
-  if (hasNegatedClause) {
-    const matchedClause = clauses.find((clause) => {
+  const clauses = splitClausesWithQuestionMark(stripped)
+  const hasNegatedOrQuestionClause = clauses.some(clause => isNegatedClause(clause) || isQuestionClause(clause) || THIRD_PARTY_SUBJECT_CLAUSE_RE.test(clause.normalize('NFKC')))
+  if (hasNegatedOrQuestionClause) {
+    for (let idx = 0; idx < clauses.length; idx += 1) {
+      const clause = clauses[idx]
+      if (clause === undefined) continue
+      if (isQuestionClause(clause) || isNegatedClause(clause)) continue
+      if (isTagQuestionClause(clauses[idx + 1])) continue
+      if (meaningfulCharCount(clause) < MIN_PROMISE_MEANINGFUL_CHARS) continue
       const normClause = clause.normalize('NFKC')
-      if (NEGATION_RE.test(clause) || NEGATION_RE.test(normClause)) return false
-      if ((normClause.match(/[\p{L}\p{N}]/gu) ?? []).length < MIN_PROMISE_MEANINGFUL_CHARS) return false
-      return EXPLICIT_PROMISE_RE.test(clause) || EXPLICIT_PROMISE_RE.test(normClause)
-    })
-    return matchedClause === undefined ? null : sliceCodePointsSafe(matchedClause, MAX_PROMISE_CHARS)
+      if (THIRD_PARTY_SUBJECT_CLAUSE_RE.test(normClause) && !FIRST_PERSON_SUBJECT_PROMISE_RE.test(normClause)) continue
+      if (EXPLICIT_PROMISE_RE.test(clause) || EXPLICIT_PROMISE_RE.test(normClause)) {
+        return sliceCodePointsSafe(clause, MAX_PROMISE_CHARS)
+      }
+    }
+    return null
   }
-  const meaningfulCount = (normalized.match(/[\p{L}\p{N}]/gu) ?? []).length
-  if (meaningfulCount < MIN_PROMISE_MEANINGFUL_CHARS) return null
+  if (meaningfulCharCount(normalized) < MIN_PROMISE_MEANINGFUL_CHARS) return null
   if (!EXPLICIT_PROMISE_RE.test(cleaned) && !EXPLICIT_PROMISE_RE.test(normalized)) return null
   return sliceCodePointsSafe(cleaned, MAX_PROMISE_CHARS)
+}
+
+/**
+ * 从搭子回复原文中提取她明确答应主人的高置信度承诺（严格防噪）。
+ * 仅匹配显式立约或明确提醒/代记承诺句式，过滤问句、否定句、凭据/密钥、代码块与过短感叹词，
+ * 优先返回命中的承诺分句以避免将长篇回复整段写入承诺单。
+ * @param text - 搭子回复原文。
+ * @returns 规整后的承诺文本（`<= 280` 字符），未命中高置信度承诺或被安全门控拦截时返回 `null`。
+ */
+export function extractAssistantPromise(text: string): string | null {
+  if (typeof text !== 'string' || text.length === 0) return null
+  const stripped = text.replace(INVISIBLE_CTRL_RE, '').replace(NON_NEWLINE_CTRL_RE, ' ').trim()
+  if (stripped.length === 0) return null
+  if (looksLikeCodeOrMarkupDump(stripped)) return null
+  const cleaned = stripped.replace(/\s+/gu, ' ').trim()
+  if (cleaned.length === 0) return null
+  const normalized = cleaned.normalize('NFKC')
+  if (looksLikeSecretCredential(cleaned)) return null
+  if (RETENTION_REFUSAL_RE.test(cleaned) || RETENTION_REFUSAL_RE.test(normalized)) return null
+  const clauses = splitClausesWithQuestionMark(stripped)
+  for (let idx = 0; idx < clauses.length; idx += 1) {
+    const clause = clauses[idx]
+    if (clause === undefined) continue
+    if (isQuestionClause(clause) || isNegatedClause(clause)) continue
+    if (isTagQuestionClause(clauses[idx + 1])) continue
+    const normClause = clause.normalize('NFKC')
+    if (THIRD_PARTY_SUBJECT_CLAUSE_RE.test(normClause) && !FIRST_PERSON_SUBJECT_PROMISE_RE.test(normClause)) continue
+    if (!ASSISTANT_PROMISE_RE.test(clause) && !ASSISTANT_PROMISE_RE.test(normClause)) continue
+    if (meaningfulCharCount(clause) >= MIN_PROMISE_MEANINGFUL_CHARS) {
+      return sliceCodePointsSafe(clause, MAX_PROMISE_CHARS)
+    }
+    const nextClause = clauses[idx + 1]
+    if (nextClause !== undefined && !isQuestionClause(nextClause) && !isNegatedClause(nextClause)) {
+      const combined = `${clause}，${nextClause}`
+      if (meaningfulCharCount(combined) >= MIN_PROMISE_MEANINGFUL_CHARS) {
+        return sliceCodePointsSafe(combined, MAX_PROMISE_CHARS)
+      }
+    }
+  }
+  return null
 }
 
 const WEEKDAY_ISO_MAP: Readonly<Record<string, number>> = {
@@ -292,6 +384,10 @@ export function inferPromiseDueAt(text: string, nowMs: number): number {
     const nowMinutes = now.getHours() * 60 + now.getMinutes()
     if (nowMinutes > 22 * 60 + 30) return Math.trunc(nowMs + 2 * 3_600_000)
     return makeLocal(0, 23, 0)
+  }
+
+  if (/今天|今儿/u.test(norm)) {
+    return resolveWithClock(0, 21)
   }
 
   const weekdayMatch = /(?<!上|下)(?:本|这)?(?:周|星期|礼拜)(一(?!定)|[二三四五六日天])/u.exec(norm)

@@ -1,11 +1,11 @@
 /** 搭子身体面板：展示当前身心状态、相处互动统计、可选周期设置、高级提示折叠区与就地互动反馈。 */
 import type React from 'react'
 import { useCallback, useState, type CSSProperties } from 'react'
-import { Button, Checkbox, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { BodyOverview, BodyUpdate, HomeBodyConfig } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { BodyActionFeedback, type BodyActionFeedbackState } from './BodyActionFeedback.tsx'
-import { HomeCard, HomeField, SettingsSection } from './HomeCard.tsx'
+import { HomeCard, HomeField } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { detectLocaleFromCopy, tp, type PersonaUiLocale } from './companion-persona-locales.ts'
 import {
@@ -22,13 +22,37 @@ import {
   type Run,
   type Translate,
 } from './lifestyle-helpers.ts'
-import { Meter, NumberField, TextArea, TextField } from './LifestyleFields.tsx'
+import { Meter, NumberField, TextArea, TextField, type MeterAlertLevel } from './LifestyleFields.tsx'
+import bodyCss from './BodyPane.module.css'
 import css from './LifestylePanels.module.css'
 import homeCss from './MemoryEntry.module.css'
 import insights from './CompanionPersonaInsights.module.css'
 
+function positiveAlertLevel(value: number): MeterAlertLevel | undefined {
+  if (!Number.isFinite(value) || value >= 20) return undefined
+  return value < 10 ? 'error' : 'warn'
+}
+
+function stressAlertLevel(value: number): MeterAlertLevel | undefined {
+  if (!Number.isFinite(value) || value < 70) return undefined
+  return value >= 85 ? 'error' : 'warn'
+}
+
+function derivedAlertLevel(key: string, value: number): MeterAlertLevel | undefined {
+  if (key === 'energy' || key === 'valence') return positiveAlertLevel(value)
+  if (key === 'irritability' || key === 'loneliness') return stressAlertLevel(value)
+  return undefined
+}
+
+const BUILTIN_DEFAULT_BODY_NOTE_RE =
+  /^平时状态平稳[，,]精神和身体感受随休息[、,]活动与(?:作息节律|模拟周期)自然变化[。.]?$/u
+
 function sanitizeLegacyBodyNote(note: string): string {
   return note.replace(/模拟周期/gu, '作息节律')
+}
+
+function isBuiltinDefaultBodyNote(note: string): boolean {
+  return BUILTIN_DEFAULT_BODY_NOTE_RE.test(note.trim())
 }
 
 function formatLocalDate(timestampMs: number): string {
@@ -54,7 +78,7 @@ function formatBodyInteractionStats(config: HomeBodyConfig, locale: PersonaUiLoc
   return parts
 }
 
-function buildEffectiveBodyDraft(draft: BodyUpdate, base: HomeBodyConfig, displayNote: string): BodyUpdate {
+function buildEffectiveBodyDraft(draft: BodyUpdate, base: HomeBodyConfig, editableNote: string): BodyUpdate {
   const next: BodyUpdate = {}
   if (draft.enabled !== undefined && draft.enabled !== base.enabled) next.enabled = draft.enabled
   if (draft.cycleStart !== undefined && draft.cycleStart !== base.cycleStart) next.cycleStart = draft.cycleStart
@@ -62,7 +86,7 @@ function buildEffectiveBodyDraft(draft: BodyUpdate, base: HomeBodyConfig, displa
   if (draft.periodDays !== undefined && draft.periodDays !== base.periodDays) next.periodDays = draft.periodDays
   if (draft.jitter !== undefined && draft.jitter !== base.jitter) next.jitter = draft.jitter
   if (draft.intimacy !== undefined && draft.intimacy !== base.intimacy) next.intimacy = draft.intimacy
-  if (draft.note !== undefined && draft.note !== displayNote && draft.note !== base.note) {
+  if (draft.note !== undefined && draft.note !== editableNote && draft.note !== base.note) {
     next.note = draft.note
   }
   if (draft.alwaysPrompt !== undefined && draft.alwaysPrompt !== base.alwaysPrompt) next.alwaysPrompt = draft.alwaysPrompt
@@ -88,6 +112,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const [cycleOpen, setCycleOpen] = useState(false)
   const [notesOpen, setNotesOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const [careOpen, setCareOpen] = useState(false)
   const [intimacyDragging, setIntimacyDragging] = useState(false)
   const [bodyFeedback, setBodyFeedback] = useState<BodyActionFeedbackState | null>(null)
   const edit = useCallback(<K extends keyof BodyUpdate>(key: K, value: BodyUpdate[K]) => {
@@ -119,7 +144,8 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   }, [onBodyAction, run])
   const handleDiscardDraft = useCallback(() => { setDraft({}) }, [])
   const displayNote = body ? sanitizeLegacyBodyNote(body.config.note) : ''
-  const effectiveDraft = body ? buildEffectiveBodyDraft(draft, body.config, displayNote) : {}
+  const editableNote = isBuiltinDefaultBodyNote(displayNote) ? '' : displayNote
+  const effectiveDraft = body ? buildEffectiveBodyDraft(draft, body.config, editableNote) : {}
   const handleSaveBody = useCallback(() => {
     run(signal => onBody(effectiveDraft, signal), false, () => { setDraft({}) })
   }, [effectiveDraft, onBody, run])
@@ -166,7 +192,8 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const satietyPercent = vitalReservePercent(body.physical.hunger)
   const hydrationPercent = vitalReservePercent(body.physical.thirst)
   const vitalEnergyPercent = vitalReservePercent(body.physical.sleepiness)
-  return <div className={css.stack}>
+  const vitalMeterClass = `${bodyCss.meterRow ?? ''} ${bodyCss.vitalMeter ?? ''}`.trim()
+  return <div className={`${css.stack ?? ''} ${bodyCss.bodyRoot ?? ''}`.trim()}>
     {moodCardVisible && <HomeCard title={t('lifeBodyCardTitle')}>
       <div className={css.currentState}>
         <div className={css.emotionTags}>{(
@@ -180,7 +207,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         <div className={css.bodyMetaStrip}>
           <span className={css.statusPill} data-sleeping={body.physical.sleeping ? 'true' : 'false'}>
             <time dateTime={body.day}>{body.day}</time>
-            {t(body.physical.sleeping ? 'lifeSleeping' : 'lifeAwake')}
+            {!body.physical.sleeping && t('lifeAwake')}
           </span>
           <span className={css.tempPill}>
             <span>{t('lifeTemperature')}</span>
@@ -198,70 +225,166 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </span>
         </div>
       )}
-      <div className={css.bodyVitalsGrid}>
-        {body.derived.length > 0 && <div className={css.vitalZone}>
-          <h3>{t('lifeDerivedGroup')}</h3>
-          {body.derived.map((metric) => {
-            const label = stateLabels[metric.key]
-            let tone: MeterTone | undefined
-            let alert = false
-            if (metric.key === 'energy') {
-              tone = energyTone(metric.value)
-              alert = tone === 'rose'
-            } else if (metric.key === 'irritability' || metric.key === 'loneliness') {
-              tone = stressTone(metric.value)
-              alert = metric.value > 70
-            } else if (metric.key === 'valence' || metric.key === 'clinginess') {
-              tone = 'pink'
-            } else if (metric.key === 'dominance') {
-              tone = 'violet'
-            } else {
-              tone = metricTones[metric.key]
-            }
-            return <Meter key={metric.key} metricKey={metric.key} label={label === undefined ? metric.label : t(label)}
-              value={metric.value} tone={tone} alert={alert} />
-          })}
-        </div>}
-        <div className={css.bodyRightCol}>
-          <div className={css.vitalZone}>
-            <h3>{t('lifePhysicalGroup')}</h3>
-            <Meter vital="satiety" label={t('lifeHunger')} value={satietyPercent} />
-            <Meter vital="hydration" label={t('lifeThirst')} value={hydrationPercent} />
-            <Meter vital="energy" label={t('lifeSleepiness')} value={vitalEnergyPercent} />
-          </div>
-          <div className={`${css.vitalZone} ${css.bodyActionsZone}`}>
-            <h3>{t('lifeBodyActions')}</h3>
-            <fieldset className={css.bodyCareGrid} aria-label={t('lifeBodyActions')}>
-              {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => {
-                const bodyActionsPaused = !body.config.enabled
-                const rerollNeedsCycle = action === 'reroll' && !hasCycleStart
-                const actionDisabled = disabled || bodyActionsPaused || rerollNeedsCycle
-                const actionTitle = bodyActionsPaused
-                  ? tp(locale, 'bodyActionsNeedEnabled')
-                  : rerollNeedsCycle
-                    ? tp(locale, 'bodyRerollNeedsCycle')
-                    : undefined
-                return (
-                  <Button
-                    key={action}
-                    variant="outline"
-                    className={css.careBtn}
-                    disabled={actionDisabled}
-                    title={actionTitle}
-                    data-body-action={action}
-                    onClick={handleBodyActionClick}
-                  >
-                    {t(label)}
-                  </Button>
-                )
-              })}
-            </fieldset>
-          </div>
+      <div className={bodyCss.sectionZone}>
+        <h3 className={bodyCss.sectionHeading}>{t('lifePhysicalGroup')}</h3>
+        <div className={bodyCss.physicalVitalsGrid}>
+          <Meter
+            vital="satiety"
+            label={t('lifeHunger')}
+            value={satietyPercent}
+            percent
+            alertLevel={positiveAlertLevel(satietyPercent)}
+            className={vitalMeterClass}
+          />
+          <Meter
+            vital="hydration"
+            label={t('lifeThirst')}
+            value={hydrationPercent}
+            percent
+            alertLevel={positiveAlertLevel(hydrationPercent)}
+            className={vitalMeterClass}
+          />
+          <Meter
+            vital="energy"
+            label={t('lifeSleepiness')}
+            value={vitalEnergyPercent}
+            percent
+            alertLevel={positiveAlertLevel(vitalEnergyPercent)}
+            className={vitalMeterClass}
+          />
         </div>
       </div>
+      {body.derived.length > 0 && (
+        <div className={bodyCss.sectionZone}>
+          <h3 className={bodyCss.sectionHeading}>{t('lifeDerivedGroup')}</h3>
+          <div className={bodyCss.derivedGrid}>
+            {body.derived.map((metric) => {
+              const label = stateLabels[metric.key]
+              let tone: MeterTone | undefined
+              let alert = false
+              if (metric.key === 'energy') {
+                tone = energyTone(metric.value)
+                alert = tone === 'rose'
+              } else if (metric.key === 'irritability' || metric.key === 'loneliness') {
+                tone = stressTone(metric.value)
+                alert = metric.value > 70
+              } else if (metric.key === 'valence' || metric.key === 'clinginess') {
+                tone = 'pink'
+              } else if (metric.key === 'dominance') {
+                tone = 'violet'
+              } else {
+                tone = metricTones[metric.key]
+              }
+              return (
+                <Meter
+                  key={metric.key}
+                  metricKey={metric.key}
+                  label={label === undefined ? metric.label : t(label)}
+                  value={metric.value}
+                  tone={tone}
+                  alert={alert}
+                  alertLevel={derivedAlertLevel(metric.key, metric.value)}
+                  className={bodyCss.meterRow}
+                />
+              )
+            })}
+          </div>
+        </div>
+      )}
+      <div className={bodyCss.actionsZone}>
+        <AnimatedDisclosure
+          label={t('lifeBodyActions')}
+          summaryClassName={bodyCss.disclosureTrigger ?? ''}
+          open={careOpen}
+          onOpenChange={setCareOpen}
+          contentClassName={css.detailContent ?? ''}
+        >
+          <fieldset className={`${css.bodyCareGrid ?? ''} ${bodyCss.careGrid ?? ''}`.trim()} aria-label={t('lifeBodyActions')}>
+            {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => {
+              const bodyActionsPaused = !body.config.enabled
+              const rerollNeedsCycle = action === 'reroll' && !hasCycleStart
+              const actionDisabled = disabled || bodyActionsPaused || rerollNeedsCycle
+              const actionTitle = bodyActionsPaused
+                ? tp(locale, 'bodyActionsNeedEnabled')
+                : rerollNeedsCycle
+                  ? tp(locale, 'bodyRerollNeedsCycle')
+                  : undefined
+              return (
+                <Button
+                  key={action}
+                  variant="outline"
+                  className={css.careBtn}
+                  disabled={actionDisabled}
+                  title={actionTitle}
+                  data-body-action={action}
+                  onClick={handleBodyActionClick}
+                >
+                  {t(label)}
+                </Button>
+              )
+            })}
+          </fieldset>
+        </AnimatedDisclosure>
+      </div>
       <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.bodyActionFeedback} />
+      {detailMetricCount > 0 && (
+        <section className={bodyCss.detailsFooter} aria-label={t('lifeStateDetails')}>
+          <AnimatedDisclosure
+            label={t('lifeViewMetrics')}
+            summaryClassName={bodyCss.detailsTrigger ?? ''}
+            summaryExtra={String(detailMetricCount)}
+            open={detailsOpen}
+            onOpenChange={setDetailsOpen}
+            contentClassName={bodyCss.detailsContent ?? ''}
+          >
+            <div className={bodyCss.detailsGrid}>
+              <div className={bodyCss.detailsCol}>
+                <div>
+                  <h3 className={bodyCss.detailsGroupTitle}>{t('lifeNeuroGroup')}</h3>
+                  {body.neurotransmitters.map(metric => (
+                    <Meter
+                      key={metric.key}
+                      metricKey={metric.key}
+                      label={metric.label}
+                      value={metric.value}
+                      tone={metricTones[metric.key]}
+                      className={bodyCss.meterRow}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className={bodyCss.detailsCol}>
+                <div>
+                  <h3 className={bodyCss.detailsGroupTitle}>{t('lifeEmotionDetails')}</h3>
+                  {body.state.map(metric => (
+                    <Meter
+                      key={metric.key}
+                      metricKey={metric.key}
+                      label={metric.label}
+                      value={metric.value}
+                      tone={metricTones[metric.key]}
+                      className={bodyCss.meterRow}
+                    />
+                  ))}
+                </div>
+                {body.hormones && (
+                  <div className={bodyCss.hormoneSubGroup}>
+                    <h3 className={bodyCss.detailsGroupTitle}>{t('lifeHormones')}</h3>
+                    <Meter tone="pink" label={t('lifeEstrogen')} value={body.hormones.estrogen} className={bodyCss.meterRow} />
+                    <Meter label={t('lifeProgesterone')} value={body.hormones.progesterone} tone="amber" className={bodyCss.meterRow} />
+                    <Meter label={t('lifeLh')} value={body.hormones.lh} tone="green" className={bodyCss.meterRow} />
+                  </div>
+                )}
+              </div>
+            </div>
+          </AnimatedDisclosure>
+        </section>
+      )}
     </HomeCard>}
-    <SettingsSection title={t('lifeBodySettings')} unsaved={isDirty ? t('lifeUnsavedChanges') : undefined}>
+    <HomeCard
+      title={t('lifeBodySettings')}
+      extra={isDirty ? <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} /> : undefined}
+    >
       <div className={css.intimacyField} data-dragging={intimacyDragging ? 'true' : undefined}>
         <HomeField label={t('lifeIntimacy')}><input className={css.intimacyRange} type="range" aria-label={t('lifeIntimacy')} min={0} max={400} step={1} value={config.intimacy} disabled={disabled}
           style={{ '--intimacy-fill': `${config.intimacy / 4}%` } as CSSProperties}
@@ -272,11 +395,22 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           onChange={(event) => { edit('intimacy', Number(event.currentTarget.value)) }} /></HomeField>
         <span className={css.intimacyValue} aria-hidden="true">{config.intimacy}</span>
       </div>
-      <TextField label={t('lifeBodyNote')} value={draft.note ?? displayNote} disabled={disabled} maxLength={120} onChange={handleNoteChange} />
-      <Checkbox label={t('lifeBodyEnabled')} checked={config.enabled} disabled={disabled} onChange={handleEnabledChange} />
+      <TextField
+        label={t('lifeBodyNote')}
+        placeholder={locale === 'zh' ? '例如：今天有点困、刚运动完或想安静待会儿' : 'e.g. Sleepy today, just worked out, or preferring quiet'}
+        value={draft.note ?? editableNote}
+        disabled={disabled}
+        maxLength={120}
+        onChange={handleNoteChange}
+      />
+      <div className={css.bodySwitchRow}>
+        <span className={css.bodySwitchLabel}>{t('lifeBodyEnabled')}</span>
+        <Switch label={t('lifeBodyEnabled')} checked={config.enabled} disabled={disabled} onChange={handleEnabledChange} />
+      </div>
       <div className={css.groupDivider} aria-hidden="true" />
       <AnimatedDisclosure
         label={t('lifeMoreNotes')}
+        summaryClassName={bodyCss.disclosureTrigger ?? ''}
         summaryExtra={tp(locale, 'bodyAdvancedPromptsExtra')}
         open={notesOpen}
         onOpenChange={setNotesOpen}
@@ -293,6 +427,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       <div className={css.groupDivider} aria-hidden="true" />
       <AnimatedDisclosure
         label={t('lifeCycleDetails')}
+        summaryClassName={bodyCss.disclosureTrigger ?? ''}
         summaryExtra={body.phase ? t(phaseKeys[body.phase]) : t('lifeNotSet')}
         open={cycleOpen}
         onOpenChange={setCycleOpen}
@@ -301,9 +436,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         {cycleContent}
       </AnimatedDisclosure>
       <div className={insights.bodySaveBar} data-dirty={isDirty ? 'true' : 'false'}>
-        <span className={insights.bodyDirtyStatus} data-dirty={isDirty ? 'true' : undefined}>
-          {isDirty ? tp(locale, 'bodyUnsavedState', { count: dirtyCount }) : tp(locale, 'bodySyncedState')}
-        </span>
         <div className={insights.bodySaveActions}>
           {isDirty && (
             <Button
@@ -324,28 +456,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </Button>
         </div>
       </div>
-    </SettingsSection>
-    {moodCardVisible && detailMetricCount > 0 && <section className={homeCss.settingsSection} aria-label={t('lifeStateDetails')}>
-      <AnimatedDisclosure
-        label={t('lifeViewMetrics')}
-        summaryClassName={css.detailToggle ?? ''}
-        summaryExtra={String(detailMetricCount)}
-        open={detailsOpen}
-        onOpenChange={setDetailsOpen}
-      >
-        <div className={css.metricGrid}>
-          <div><h3>{t('lifeNeuroGroup')}</h3>{body.neurotransmitters.map(metric => <Meter key={metric.key} metricKey={metric.key} label={metric.label} value={metric.value} tone={metricTones[metric.key]} />)}</div>
-          <div className={css.rightMetricCol}>
-            <div><h3>{t('lifeEmotionDetails')}</h3>{body.state.map(metric => <Meter key={metric.key} metricKey={metric.key} label={metric.label} value={metric.value} tone={metricTones[metric.key]} />)}</div>
-            {body.hormones && <div className={css.hormoneGroup}>
-              <h3>{t('lifeHormones')}</h3>
-              <Meter tone="pink" label={t('lifeEstrogen')} value={body.hormones.estrogen} />
-              <Meter label={t('lifeProgesterone')} value={body.hormones.progesterone} tone="amber" />
-              <Meter label={t('lifeLh')} value={body.hormones.lh} tone="green" />
-            </div>}
-          </div>
-        </div>
-      </AnimatedDisclosure>
-    </section>}
+    </HomeCard>
   </div>
 }

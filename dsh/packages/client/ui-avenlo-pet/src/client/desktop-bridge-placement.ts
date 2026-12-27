@@ -4,7 +4,34 @@
  */
 import type { PetDesktopApi, PetDesktopBounds, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { BridgeProjection, PetBridgeRemote } from './desktop-bridge-types.ts'
+
+const PET_REVISION_CONFLICT_CODE = 'pet/revision-conflict'
+
+function hasRevisionConflictCode(value: unknown): boolean | undefined {
+  const remote = remoteErrorOf(value)
+  if (remote !== undefined) return remote.code === PET_REVISION_CONFLICT_CODE
+  if (typeof value === 'object' && value !== null && 'code' in value && typeof value.code === 'string') {
+    return value.code === PET_REVISION_CONFLICT_CODE
+  }
+  return undefined
+}
+
+function isStructuredRevisionConflict(error: unknown): boolean {
+  const direct = hasRevisionConflictCode(error)
+  if (direct !== undefined) return direct
+  if (typeof error === 'object' && error !== null && 'cause' in error) {
+    const caused = hasRevisionConflictCode(error.cause)
+    if (caused !== undefined) return caused
+  }
+  return false
+}
+
+function isRevisionConflictMessage(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return message.includes('revision conflict')
+}
 
 /** Host dependencies supplied to the desktop pet placement controller. */
 export interface PetBridgePlacementHost {
@@ -41,6 +68,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
   const { desktop, remote, lifetimeSignal, cancelled, getView, getProjection, isCurrentProjection, fail } = host
 
   let placementPending: { generation: number; bounds: PetDesktopBounds } | undefined
+  let placementInFlightKey: string | undefined
   let placementWriting = false
   let placementRevision = 0
   let nativePlacement: { key: string; revision?: number } | undefined
@@ -67,21 +95,63 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
   const homeKey = (frame: PetView): string => JSON.stringify([frame.profile.anchor, frame.profile.offsetX, frame.profile.offsetY])
   const requestedKey = (frame: PetView): string => JSON.stringify([requestedBounds(frame), frame.profile.sizePercent, homeKey(frame)])
 
+  const readPendingPlacement = (): { generation: number; bounds: PetDesktopBounds } | undefined => placementPending
+
   const flushPlacement = async (): Promise<void> => {
     if (placementWriting) return
     placementWriting = true
     let failed = false
     let failedOriginKey: string | undefined
+    let conflictRetriedKey: string | undefined
     try {
-      while (!cancelled() && placementPending !== undefined) {
-        const pending = placementPending
+      while (!cancelled()) {
+        const pending = readPendingPlacement()
+        if (pending === undefined) break
         placementPending = undefined
+        const pendingKey = placementKey(pending.bounds)
+        placementInFlightKey = pendingKey
         const view = getView()
         if (view === undefined || pending.generation !== view.renderer.generation) continue
         failedOriginKey = requestedKey(view)
-        const result = await remote.configure({ placement: pending.bounds }, Math.max(view.revision, placementRevision), lifetimeSignal)
-        placementRevision = Math.max(placementRevision, result.revision)
-        if (nativePlacement?.key === placementKey(pending.bounds)) nativePlacement.revision = result.revision
+        const expectedRevision = Math.max(view.revision, placementRevision)
+        try {
+          const result = await remote.configure({ placement: pending.bounds }, expectedRevision, lifetimeSignal)
+          conflictRetriedKey = undefined
+          placementRevision = Math.max(placementRevision, result.revision)
+          const queuedDuringWrite = readPendingPlacement()
+          if (
+            queuedDuringWrite !== undefined
+            && queuedDuringWrite.generation === pending.generation
+            && placementKey(queuedDuringWrite.bounds) === pendingKey
+          ) {
+            placementPending = undefined
+          }
+          if (nativePlacement?.key === pendingKey) nativePlacement.revision = result.revision
+        } catch (error) {
+          const structuredConflict = isStructuredRevisionConflict(error)
+          let latestView = getView()
+          let latestRevision = latestView === undefined
+            ? placementRevision
+            : Math.max(latestView.revision, placementRevision)
+          if (structuredConflict && latestRevision <= expectedRevision && !cancelled()) {
+            await Promise.resolve()
+            latestView = getView()
+            latestRevision = latestView === undefined
+              ? placementRevision
+              : Math.max(latestView.revision, placementRevision)
+          }
+          const canRetryConflict = !cancelled()
+            && conflictRetriedKey !== pendingKey
+            && (structuredConflict || (isRevisionConflictMessage(error) && latestRevision > expectedRevision))
+          if (canRetryConflict) {
+            conflictRetriedKey = pendingKey
+            if (readPendingPlacement() === undefined) {
+              placementPending = pending
+            }
+            continue
+          }
+          throw error
+        }
       }
     } catch (error) {
       failed = true
@@ -90,6 +160,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
       placementPending = undefined
       fail(error)
     } finally {
+      placementInFlightKey = undefined
       placementWriting = false
       if (!failed) syncPlacement()
     }
@@ -166,11 +237,18 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
     void flushNativePlacement()
   }
 
+  const currentTargetKey = (frame: PetView): string => {
+    if (placementPending !== undefined) return placementKey(placementPending.bounds)
+    if (placementInFlightKey !== undefined) return placementInFlightKey
+    if (nativePlacement !== undefined) return nativePlacement.key
+    return placementKey(frame.placement)
+  }
+
   const handleNativePlacement = async (event: Extract<PetDesktopEvent, { type: 'placement' }>): Promise<void> => {
     const frame = getView()
     if (frame === undefined) return
     const key = placementKey(event.bounds)
-    if (key === placementKey(frame.placement) || key === nativePlacement?.key) return
+    if (key === currentTargetKey(frame)) return
     appliedPlacementKey = requestedKey({ ...frame, placement: event.bounds })
     preservedDragOriginKey = undefined
     queuedOpen = undefined
@@ -182,6 +260,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
   const reset = (): void => {
     appliedPlacementKey = ''
     openingPlacementKey = ''
+    placementInFlightKey = undefined
     queuedOpen = undefined
     nativePlacement = undefined
     preservedDragOriginKey = undefined

@@ -510,6 +510,14 @@ function configureTestAuthPopup(allow: boolean): void {
   writeFileSync(join(directory, 'settings.json'), JSON.stringify({ updates: { allowTestAuthPopupWindow: allow } }))
 }
 
+function enablePackagedUpdateSource(): void {
+  const resources = mkdtempSync(join(tmpdir(), 'dsh-main-update-source-'))
+  onTestFinished(() => { rmSync(resources, { recursive: true, force: true }) })
+  writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://updates.example.com\n')
+  vi.stubGlobal('process', { ...process, resourcesPath: resources })
+  vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
+}
+
 function invoke(channel: string, origin = channel === DESKTOP_IPC.boot ? 'app' : 'shell', ...args: unknown[]): unknown {
   const handler = harness.handlers.get(channel)
   if (handler === undefined) throw new Error(`missing handler ${channel}`)
@@ -963,8 +971,8 @@ describe('desktop main startup', () => {
     const menu = applicationMenuItems()
     const visible = menu.filter(item => item.visible !== false)
     expect(visible.map(item => item.role === 'quit' ? 'quit' : item.label ?? item.type)).toEqual([
-      messages.aboutMenu, 'separator', messages.settingsMenu, 'separator', messages.checkUpdatesMenu,
-      ...platform === 'linux' ? [] : [messages.cliCommandMenu],
+      messages.aboutMenu, 'separator', messages.settingsMenu,
+      ...platform === 'linux' ? [] : ['separator', messages.cliCommandMenu],
       'separator', ...packaged ? [] : [messages.reloadPageMenu, messages.restartAppHostMenu],
       messages.toggleDevToolsMenu, 'separator',
       ...platform === 'darwin' ? [messages.hideApplication, messages.hideOtherApplications, messages.showAllApplications, 'separator'] : [],
@@ -1025,7 +1033,7 @@ describe('desktop main startup', () => {
     await vi.advanceTimersByTimeAsync(0)
     const zh = locale === 'zh-CN'
     expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({
-      type: 'info', title: zh ? '关于 DeepSeek Harness' : 'About DeepSeek Harness', message: 'DeepSeek Harness',
+      type: 'info', title: zh ? '关于 Avenlo' : 'About Avenlo', message: 'Avenlo',
       detail: zh ? '版本 V1.0.0' : 'Version V1.0.0', buttons: [zh ? '确定' : 'OK'], cancelId: 0,
     }))
     // A dialog that cannot open is logged, not surfaced as an unhandled rejection.
@@ -1067,7 +1075,7 @@ describe('desktop main startup', () => {
   })
 
   it('checks updates from the application menu without offering disabled test authentication', async () => {
-    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
+    enablePackagedUpdateSource()
     configureTestAuthPopup(false)
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
       allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'] }
@@ -1260,6 +1268,7 @@ describe('desktop main startup', () => {
   it('persists opt-in update evidence from the real main entry without private diagnostics', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'dsh-main-update-journal-'))
     try {
+      enablePackagedUpdateSource()
       vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', directory)
       await readyForUpdate()
       harness.publishUpdate({ phase: 'error', failedOperation: 'download', version: '1.2.3', message: 'ENOSPC secret-url' })
@@ -1554,8 +1563,8 @@ describe('desktop main startup', () => {
     expect(() => handler(event, 'application', NaN, 34)).toThrow('invalid popup request')
     const application = handler(event, 'application', 48, 34)
     expect(harness.menu.buildFromTemplate.mock.lastCall![0].map(item => item.label ?? item.type)).toEqual([
-      '关于 DeepSeek Harness', 'separator', '设置…', 'separator', '检查更新…', ...platform === 'win32' ? ['管理 dsh 命令…'] : [],
-      'separator', zh.toggleDevToolsMenu, 'separator', platform === 'win32' ? '退出' : '退出 DeepSeek Harness',
+      '关于 Avenlo', 'separator', '设置…', ...platform === 'win32' ? ['separator', '管理 dsh 命令…'] : [],
+      'separator', zh.toggleDevToolsMenu, 'separator', platform === 'win32' ? '退出' : '退出 Avenlo',
     ])
     expect(harness.popup.mock.lastCall![0]).toMatchObject({ window, x: 48, y: 34 })
     expect(harness.popup.mock.lastCall![0].callback).toBeTypeOf('function')
@@ -1618,7 +1627,7 @@ describe('desktop main startup', () => {
       [en.substitutionsMenu, [['showSubstitutions'], ['separator'], ['toggleSmartQuotes'], ['toggleSmartDashes'], ['toggleTextReplacement']]],
       [en.speechMenu, [['startSpeaking'], ['stopSpeaking']]]])
     const application = template[0]!.submenu as MenuItemConstructorOptions[]
-    expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit'])
+    expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(['about', 'separator', en.settingsMenu, 'separator', en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit'])
     expect(harness.menu.setApplicationMenu).toHaveBeenCalledOnce()
   })
 
@@ -2552,6 +2561,7 @@ describe('desktop main startup', () => {
   })
 
   it('keeps one checking dialog open until the manual check settles, then reports the current version', async () => {
+    enablePackagedUpdateSource()
     await readyForUpdate()
     const checked = Promise.withResolvers<DesktopUpdateState>()
     const checking = Promise.withResolvers<AbortSignal>()
@@ -2588,6 +2598,7 @@ describe('desktop main startup', () => {
     { phase: 'idle' },
     { phase: 'error', failedOperation: 'check', message: 'Old feed unavailable' },
   ] satisfies DesktopUpdateState[])('discards a manual check result after switching channel: $phase', async (result) => {
+    enablePackagedUpdateSource()
     await readyForUpdate()
     const checked = Promise.withResolvers<DesktopUpdateState>()
     const requested = Promise.withResolvers<undefined>()
@@ -2661,7 +2672,7 @@ describe('desktop main startup', () => {
   })
 
   it('lets a confirmed mandatory policy preempt an ordinary result dialog', async () => {
-    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
+    enablePackagedUpdateSource()
     harness.embeddedPolicy = { origin: 'https://policy.example.com',
       allowedPageOrigins: ['https://downloads.example.com'] }
     const policy = Promise.withResolvers<Response>()
@@ -2729,6 +2740,7 @@ describe('desktop main startup', () => {
   })
 
   it('downloads on the first click and opens installation confirmation only after readiness', async () => {
+    enablePackagedUpdateSource()
     await readyForUpdate()
     harness.updateState = { phase: 'available', version: '1.0.1-nightly.1' }
     const downloading = Promise.withResolvers<DesktopUpdateState>()
@@ -2768,6 +2780,7 @@ describe('desktop main startup', () => {
   })
 
   it.each(['downloading', 'verifying'] as const)('explains %s when checking from the menu without another update operation', async (phase) => {
+    enablePackagedUpdateSource()
     await readyForUpdate()
     harness.updateState = { phase, version: '1.0.1-nightly.1', percent: 21 }
     const checks = harness.updateCheck.mock.calls.length

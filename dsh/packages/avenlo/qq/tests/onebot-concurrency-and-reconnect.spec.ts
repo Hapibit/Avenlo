@@ -14,7 +14,10 @@ interface ControllableSocket {
   readonly socket: WebSocketLike
   readonly sent: Array<{ readonly action: string; readonly params: Record<string, unknown>; readonly echo: string }>
   readonly pingCount: () => number
+  readonly closeCount: () => number
+  readonly terminateCount: () => number
   readonly emitOpen: () => void
+  readonly emitPong: () => void
   readonly emitMessage: (raw: string | Buffer) => void
   readonly emitClose: (code?: number, reason?: string) => void
   readonly emitError: (err: Error) => void
@@ -33,10 +36,14 @@ function mustAt<T>(items: readonly T[], index: number): T {
 function createControllableSocket(opts: {
   readonly initialReadyState?: number
   readonly withPing?: boolean
+  readonly autoPong?: boolean
+  readonly withTerminate?: boolean
   readonly onSend?: (frame: { action: string; params: Record<string, unknown>; echo: string }) => void
 } = {}): ControllableSocket {
   let readyState = opts.initialReadyState ?? 1
   let pings = 0
+  let closes = 0
+  let terminates = 0
   const sent: Array<{ readonly action: string; readonly params: Record<string, unknown>; readonly echo: string }> = []
   const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
 
@@ -56,11 +63,19 @@ function createControllableSocket(opts: {
       opts.onSend?.(frame)
     },
     close() {
+      closes += 1
       readyState = 3
     },
+    ...(opts.withTerminate ? {
+      terminate() {
+        terminates += 1
+        readyState = 3
+      },
+    } : {}),
     ...(opts.withPing ? {
       ping() {
         pings += 1
+        if (opts.autoPong) emit('pong')
       },
     } : {}),
     on(event, listener) {
@@ -74,9 +89,14 @@ function createControllableSocket(opts: {
     socket,
     sent,
     pingCount: () => pings,
+    closeCount: () => closes,
+    terminateCount: () => terminates,
     emitOpen: () => {
       readyState = 1
       emit('open')
+    },
+    emitPong: () => {
+      emit('pong')
     },
     emitMessage: (raw) => {
       emit('message', raw)
@@ -650,21 +670,35 @@ describe('QqOneBotClient reconnect self-healing (stability window, jitter, and o
     exactClient.dispose()
   })
 
-  it('keeps heartbeat disabled by default and fires ping() only when heartbeatIntervalMs > 0 and socket supports ping', async () => {
+  it('enables 30s default heartbeat keepalive, honors explicit heartbeatIntervalMs: 0, and clears timers on close/dispose', async () => {
     vi.useFakeTimers()
 
-    const defaultSocket = createControllableSocket({ withPing: true })
+    const defaultSocket = createControllableSocket({ withPing: true, autoPong: true })
     const defaultClient = new QqOneBotClient({
       wsUrl: 'ws://127.0.0.1:3001',
       selfQqId: '123456',
       createSocket: async () => defaultSocket.socket,
     })
     await defaultClient.connect()
-    await vi.advanceTimersByTimeAsync(30_000)
-    expect(defaultSocket.pingCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(defaultSocket.pingCount()).toBe(2)
     defaultClient.dispose()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(defaultSocket.pingCount()).toBe(2)
 
-    const hbSocket = createControllableSocket({ withPing: true })
+    const disabledSocket = createControllableSocket({ withPing: true })
+    const disabledClient = new QqOneBotClient({
+      wsUrl: 'ws://127.0.0.1:3001',
+      selfQqId: '123456',
+      heartbeatIntervalMs: 0,
+      createSocket: async () => disabledSocket.socket,
+    })
+    await disabledClient.connect()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(disabledSocket.pingCount()).toBe(0)
+    disabledClient.dispose()
+
+    const hbSocket = createControllableSocket({ withPing: true, autoPong: true })
     const hbClient = new QqOneBotClient({
       wsUrl: 'ws://127.0.0.1:3001',
       selfQqId: '123456',
@@ -679,6 +713,84 @@ describe('QqOneBotClient reconnect self-healing (stability window, jitter, and o
     await vi.advanceTimersByTimeAsync(5_000)
     expect(hbSocket.pingCount()).toBe(3)
     hbClient.dispose()
+  })
+
+  it('detects half-open dead sockets via pong watchdog, terminates to reconnect, resets on pong/message, and cleans timers on close/dispose', async () => {
+    vi.useFakeTimers()
+
+    // 1. Half-open dead link: no pong & no inbound frame -> terminate + reject pending RPC + reconnect
+    const sockets: ControllableSocket[] = []
+    const client = new QqOneBotClient({
+      wsUrl: 'ws://127.0.0.1:3001',
+      selfQqId: '123456',
+      heartbeatIntervalMs: 1_000,
+      heartbeatTimeoutMs: 400,
+      reconnectDelayMs: 500,
+      createSocket: async () => {
+        const s = createControllableSocket({ withPing: true, withTerminate: sockets.length === 0 })
+        sockets.push(s)
+        return s.socket
+      },
+    })
+    await client.connect()
+    expect(sockets).toHaveLength(1)
+    const first = mustAt(sockets, 0)
+    const inflight = client.callAction('get_status', {}, 10_000)
+    const inflightReject = expect(inflight).rejects.toThrow('OneBot heartbeat timeout')
+
+    // At 1_000ms ping fires; at 1_399ms still waiting
+    await vi.advanceTimersByTimeAsync(1_399)
+    expect(first.pingCount()).toBe(1)
+    expect(first.terminateCount()).toBe(0)
+    expect(client.status).toBe('connected')
+
+    // At 1_400ms watchdog triggers terminate(), rejects pending RPC, and schedules reconnect
+    await vi.advanceTimersByTimeAsync(1)
+    await inflightReject
+    expect(first.terminateCount()).toBe(1)
+    expect(client.status).toBe('reconnecting')
+
+    // Late close event from terminated socket must be idempotent (no duplicate reconnect)
+    first.emitClose(1006, 'terminated')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(sockets).toHaveLength(2)
+    expect(client.status).toBe('connected')
+
+    // 2. Inbound message frame (even without pong) cancels watchdog and keeps second socket alive
+    const second = mustAt(sockets, 1)
+    await vi.advanceTimersByTimeAsync(1_200)
+    expect(second.pingCount()).toBe(1)
+    second.emitMessage(JSON.stringify({ post_type: 'meta_event', meta_event_type: 'heartbeat' }))
+    await vi.advanceTimersByTimeAsync(300)
+    expect(second.closeCount()).toBe(0)
+    expect(client.status).toBe('connected')
+
+    // 3. Explicit pong cancels watchdog too
+    await vi.advanceTimersByTimeAsync(700)
+    expect(second.pingCount()).toBe(2)
+    second.emitPong()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(second.closeCount()).toBe(0)
+    expect(client.status).toBe('connected')
+
+    // 4. Socket without terminate() falls back to close() when half-open watchdog expires
+    await vi.advanceTimersByTimeAsync(900)
+    expect(second.pingCount()).toBe(3)
+    expect(second.closeCount()).toBe(1)
+    expect(client.status).toBe('reconnecting')
+
+    // 5. dispose() while watchdog timer is armed clears all timers and never reconnects
+    await vi.advanceTimersByTimeAsync(500)
+    expect(sockets).toHaveLength(3)
+    const third = mustAt(sockets, 2)
+    await vi.advanceTimersByTimeAsync(1_100)
+    expect(third.pingCount()).toBe(1)
+    client.dispose()
+    const closesAtDispose = third.closeCount()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(third.closeCount()).toBe(closesAtDispose)
+    expect(sockets).toHaveLength(3)
+    expect(client.status).toBe('disconnected')
   })
 
   it('ignores socket error events from stale or disposed sockets while honoring active socket auth errors', async () => {

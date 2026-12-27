@@ -47,23 +47,22 @@ const itemSchema = { type: 'object', additionalProperties: false, properties: {
   with: { type: 'string', description: '可选同行人（<=40 字符，默认留空 ""）。' },
 } } as const
 const commandSchema = { type: 'object', additionalProperties: true,
-  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText（改日期/心情时分别必传 expectedDate/expectedMoodLabel）；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour（note 可省）；dayplan 需 date/items（title/mood 可省；结束时间允许 "24:00" 表示午夜）。',
+  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText（改日期/心情时分别必传 expectedDate/expectedMoodLabel）；review 需 period/date/text；promise 需 text（承诺的完成状态变更与删除仅限用户在界面点击确认，AI 仅负责记录与提醒）；schedule 需 wakeHour/sleepHour（note 可省）；dayplan 需 date/items（title/mood 可省；结束时间允许 "24:00" 表示午夜）。',
   properties: {
-    kind: { type: 'string', required: true, enum: ['diary', 'diary-edit', 'review', 'promise', 'promise-status', 'promise-remove', 'schedule', 'dayplan'] },
+    kind: { type: 'string', required: true, enum: ['diary', 'diary-edit', 'review', 'promise', 'schedule', 'dayplan'] },
     date: { type: 'string', examples: ['2026-11-13'] as string[], description: '角色产物日期 YYYY-MM-DD。' },
     text: { type: 'string', description: '模拟角色文本（diary <=2000 字，review <=4000 字，promise <=300 字），不是用户事实、真实经历或凭据。' },
     moodLabel: { type: 'string', description: '日记的模拟心情（<=128 字），可省略。' },
-    id: { type: 'string', description: '已有日记或承诺的稳定身份（<=256 字）。' },
+    id: { type: 'string', description: '已有日记的稳定身份（<=256 字）。' },
     expectedText: { type: 'string', description: 'diary-edit 必填：编辑日记前已读取的原文；变化时拒绝。' },
     expectedDate: { type: 'string', description: 'diary-edit 修改日期时必填：编辑前原日期 YYYY-MM-DD。' },
     expectedMoodLabel: { type: 'string', description: 'diary-edit 修改心情时必填：编辑前原心情标签。' },
     period: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: 'review 必填：复盘周期（daily 日复盘 / weekly 周复盘 / monthly 月复盘）。' },
     dueAt: {
-      oneOf: [{ type: 'number' }, { type: 'string' }],
-      examples: [1763114400000, '2026-12-25T23:00:00+08:00'] as (number | string)[],
-      description: `promise 可选到期时刻：${DUE_AT_FORMAT_EXAMPLE}；不设置可省略。`,
+      type: 'string',
+      examples: ['2026-12-25T23:00:00+08:00'] as string[],
+      description: `promise 可选到期时刻：${DUE_AT_FORMAT_EXAMPLE}（字符串亦支持纯数字 Unix 毫秒如 "1763114400000"）；不设置可省略。`,
     },
-    status: { type: 'string', enum: ['done', 'missed'], description: 'promise-status 必填：约定结算状态（done 已做到 / missed 未做到）。' },
     wakeHour: { type: 'number', description: '模拟起床小时，0 至小于 24。' },
     sleepHour: { type: 'number', description: '模拟入睡小时，0 至 24。' },
     note: { type: 'string', description: '模拟作息说明（<=200 字），可省略（默认空串）。' },
@@ -98,7 +97,7 @@ type ModelDayPlanItem = {
 }
 
 type ModelCommand = {
-  kind: Exclude<LifeCommand['kind'], 'settings'>
+  kind: Exclude<LifeCommand['kind'], 'settings' | 'promise-status' | 'promise-remove'>
   date?: string | undefined
   text?: string | undefined
   moodLabel?: string | undefined
@@ -108,7 +107,6 @@ type ModelCommand = {
   expectedMoodLabel?: string | undefined
   period?: 'daily' | 'weekly' | 'monthly' | undefined
   dueAt?: number | undefined
-  status?: 'done' | 'missed' | undefined
   wakeHour?: number | undefined
   sleepHour?: number | undefined
   note?: string | undefined
@@ -125,13 +123,12 @@ type RawModelCommand = Omit<ModelCommand, 'dueAt'> & {
 }
 
 const COMMAND_FIELD_HINTS: Readonly<Record<string, string>> = {
-  command: '需传入带 kind（diary / diary-edit / review / promise / promise-status / promise-remove / schedule / dayplan）的对象',
+  command: '需传入带 kind（diary / diary-edit / review / promise / schedule / dayplan）的对象',
   date: '格式 YYYY-MM-DD，例如 "2026-12-25"',
   text: '非空模拟角色正文',
   id: '请先调用 avenlo_companion_life({ action: "get" }) 获取目标条目 id',
   expectedText: '请先调用 action="get" 读取编辑前的日记原文',
   period: '允许值：daily / weekly / monthly',
-  status: '允许值：done / missed',
   wakeHour: '0 至小于 24 的小时数值，例如 8 或 7.5',
   sleepHour: '0 至 24 的小时数值，例如 23 或 23.5',
   items: '非空日程数组，每项含 start/end（如 "09:00"）与 activity',
@@ -211,9 +208,22 @@ function optEnum<const T extends readonly string[]>(
   return matched
 }
 
+function coerceLifeDueAtArgs(rawArgs: unknown): unknown {
+  if (!isRecord(rawArgs) || !isRecord(rawArgs['command'])) return rawArgs
+  const cmd = rawArgs['command']
+  if (typeof cmd['dueAt'] !== 'number') return rawArgs
+  const value = cmd['dueAt']
+  const coerced = Number.isFinite(value) && value >= 0 && Number.isFinite(new Date(value).getTime())
+    ? new Date(Math.trunc(value)).toISOString()
+    : String(value)
+  return { ...rawArgs, command: { ...cmd, dueAt: coerced } }
+}
+
 function optDueAt(record: Record<string, unknown>, key: string, prefix: string): number | undefined {
   if (!Object.hasOwn(record, key)) return undefined
-  const parsed = parseDueAtMs(record[key])
+  const raw = record[key]
+  const candidate = typeof raw === 'string' && /^\d{1,16}$/u.test(raw.trim()) ? Number(raw.trim()) : raw
+  const parsed = parseDueAtMs(candidate)
   if (parsed === null) {
     throw new ToolArgsError([`companion life: ${prefix}${key} 必须为${DUE_AT_FORMAT_EXAMPLE}`])
   }
@@ -323,13 +333,17 @@ function assertScheduleBounds(
 }
 
 /** Disallow fields for a different operation even though the shared schema describes all operations. */
-function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kind: 'settings' }> {
+function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kind: 'settings' | 'promise-status' | 'promise-remove' }> {
   const normalized = normalizeModelCommandKeys(rawInput)
+  const rawKind: unknown = normalized['kind']
+  if (rawKind === 'promise-status' || rawKind === 'promise-remove') {
+    throw new ToolArgsError(['companion life: 承诺的完成状态只能由用户在界面点击确认，AI 仅负责记录与提醒'])
+  }
   const allowed: Record<ModelCommand['kind'], readonly string[]> = {
     diary: ['kind', 'date', 'text', 'moodLabel'],
     'diary-edit': ['kind', 'id', 'date', 'text', 'expectedText', 'expectedDate', 'expectedMoodLabel', 'moodLabel'],
-    review: ['kind', 'period', 'date', 'text'], promise: ['kind', 'text', 'dueAt'],
-    'promise-status': ['kind', 'id', 'status'], 'promise-remove': ['kind', 'id'],
+    review: ['kind', 'period', 'date', 'text'],
+    promise: ['kind', 'text', 'dueAt'],
     schedule: ['kind', 'wakeHour', 'sleepHour', 'note', 'blocks'],
     dayplan: ['kind', 'date', 'title', 'mood', 'items', 'dayType', 'hint'],
   }
@@ -356,7 +370,6 @@ function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kin
       expectedMoodLabel: optString(normalized, 'expectedMoodLabel', 'command.'),
       period: optEnum(normalized, 'period', ['daily', 'weekly', 'monthly'] as const, 'command.'),
       dueAt: optDueAt(normalized, 'dueAt', 'command.'),
-      status: optEnum(normalized, 'status', ['done', 'missed'] as const, 'command.'),
       wakeHour: optNumber(normalized, 'wakeHour', 'command.'),
       sleepHour: optNumber(normalized, 'sleepHour', 'command.'),
       note: optString(normalized, 'note', 'command.'),
@@ -395,14 +408,6 @@ function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kin
       const text = assertLifeText(required(input.text, 'text', input.kind), 300, 'text')
       return { kind: input.kind, text, ...pickDefined({ dueAt: input.dueAt }) }
     }
-    case 'promise-status': {
-      const id = assertLifeText(required(input.id, 'id', input.kind), 256, 'id')
-      return { kind: input.kind, id, status: required(input.status, 'status', input.kind) }
-    }
-    case 'promise-remove': {
-      const id = assertLifeText(required(input.id, 'id', input.kind), 256, 'id')
-      return { kind: input.kind, id }
-    }
     case 'schedule': {
       const wakeHour = required(input.wakeHour, 'wakeHour', input.kind)
       const sleepHour = required(input.sleepHour, 'sleepHour', input.kind)
@@ -429,11 +434,11 @@ function commandFromModel(rawInput: RawModelCommand): Exclude<LifeCommand, { kin
   }
 }
 
-function isEnabled(command: Exclude<LifeCommand, { kind: 'settings' }>, settings: LifeOverview['settings']): boolean {
+function isEnabled(command: Exclude<LifeCommand, { kind: 'settings' | 'promise-status' | 'promise-remove' }>, settings: LifeOverview['settings']): boolean {
   switch (command.kind) {
     case 'diary': case 'diary-edit': return settings.diaryEnabled
     case 'review': return settings.reviewEnabled
-    case 'promise': case 'promise-status': case 'promise-remove': return settings.promiseEnabled
+    case 'promise': return settings.promiseEnabled
     case 'schedule': return settings.scheduleEnabled
     case 'dayplan': return settings.dayplanEnabled
   }
@@ -500,7 +505,9 @@ export function registerLifestyleTools(
     timeoutMs: 30_000,
     description: '读取本会话和主人界面可见的有界角色生活资料，或显式保存模拟日记、复盘、承诺、作息和日程（仅用于搭子模拟生活；口头承诺用 promise；需到点闹钟提醒的日常待办用 avenlo_companion_todo，勿用 todo_write；用户长期偏好与事实请用 avenlo_memory_remember）。get 可选日期、日/周/月周期及分页；不传日期和周期时读取近期资料。角色内容是模拟、自述，不是用户事实或真实经历；不会改变生活设置。request_id 仅由生活页面的真实生成请求提供。',
     parameters: {
-      action: { type: 'string', required: true, enum: ['get', 'write'] }, request_id: { type: 'string' }, command: commandSchema,
+      action: { type: 'string', required: true, enum: ['get', 'write'], description: '操作类型：get 读取生活资料（配合可选 date/period/offset/limit）；write 写入记录（仅传 command，勿在顶层传 date）。' },
+      request_id: { type: 'string', description: '仅由生活页面真实生成请求提供，普通对话写入请省略。' },
+      command: commandSchema,
       date: { type: 'string', examples: ['2026-11-13'], description: '仅读取：目标日期 YYYY-MM-DD；提供日期但未提供周期时按日读取。' },
       period: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: '仅读取：按日、ISO 周或自然月选择；未给日期时以当前日期定位。' },
       offset: { type: 'integer', description: '仅读取：分页偏移量，从 0 开始。' },
@@ -572,6 +579,12 @@ export function registerLifestyleTools(
         return evidence
       })
       const approval = requestId === undefined ? {} : required(generation, 'generation bridge').authorize(agent, requestId, command, signal, source.turn)
+      const beforeDiaryIds = command.kind === 'diary'
+        ? new Set(store.lifeOverview(command.date).diary.map(entry => entry.id))
+        : undefined
+      const beforePromiseIds = command.kind === 'promise'
+        ? new Set(store.lifeOverview(day).promises.map(entry => entry.id))
+        : undefined
       try {
         await store.applyLife(command, {
           human: false,
@@ -590,19 +603,50 @@ export function registerLifestyleTools(
         }
         throw error
       }
+      let savedId: string | undefined
+      if (command.kind === 'diary-edit') {
+        savedId = command.id
+      } else if (command.kind === 'diary' && beforeDiaryIds !== undefined) {
+        const trimmedText = command.text.trim()
+        const entries = store.lifeOverview(command.date).diary
+        savedId = (
+          entries.find(entry => !beforeDiaryIds.has(entry.id) && entry.date === command.date && entry.text === trimmedText)
+          ?? entries.find(entry => !beforeDiaryIds.has(entry.id) && entry.date === command.date)
+        )?.id
+      } else if (command.kind === 'promise' && beforePromiseIds !== undefined) {
+        const trimmedText = command.text.trim()
+        const entries = store.lifeOverview(day).promises
+        savedId = (
+          entries.findLast(entry => !beforePromiseIds.has(entry.id) && entry.text === trimmedText)
+          ?? entries.findLast(entry => !beforePromiseIds.has(entry.id))
+          ?? entries.findLast(entry =>
+            entry.status === 'pending'
+            && entry.text === trimmedText
+            && (isIsolated ? entry.conversation === sessionId : (entry.conversation === '' || entry.source === sessionId)))
+        )?.id
+      }
       publish()
       if (requestId !== undefined) {
         generation?.notifyScheduledCommit(requestId, agent.session.id, command.kind)
       }
-      return { result: JSON.stringify({ saved: true, simulated: true, nature: 'role-self-report', truth: 'simulation_not_user_fact_or_real_experience', kind: command.kind }) }
+      return {
+        result: JSON.stringify({
+          saved: true,
+          simulated: true,
+          nature: 'role-self-report',
+          truth: 'simulation_not_user_fact_or_real_experience',
+          kind: command.kind,
+          ...pickDefined({ id: savedId }),
+        }),
+      }
     },
   })
   const body = defineTool({
     name: 'avenlo_companion_body',
     isConcurrencySafe: args => args.action === 'get',
     timeoutMs: 15_000,
-    description: '读取或显式操作搭子的模拟身体；状态不代表用户健康、真实经历或事实。只支持读取、安抚、惹怒、平复、重抽，不接受自定义增量或身体配置。',
-    parameters: { action: { type: 'string', required: true, enum: ['get', 'comfort', 'annoy', 'calm', 'reroll'] } }, output: bodyOutput,
+    description: '读取或显式操作搭子的模拟身体；状态不代表用户健康、真实经历或事实。边界：查看或互动模拟身体/周期/递质状态（get/comfort/annoy/calm/reroll）用本工具；记录搭子自己吃饭/喝水/睡眠/熬夜的生理节律事件改用 avenlo_companion_vitals。只支持读取、安抚、惹怒、平复、重抽，不接受自定义增量或身体配置。',
+    parameters: { action: { type: 'string', required: true, enum: ['get', 'comfort', 'annoy', 'calm', 'reroll'], description: '操作类型：get 查看状态 / comfort 安抚 / annoy 惹怒 / calm 平复 / reroll 重抽模拟症状。' } }, output: bodyOutput,
     async execute(args, exec) {
       const signal = control(exec.agent, exec.signal)
       const rawBody: Record<string, unknown> = { ...args }
@@ -635,7 +679,14 @@ export function registerLifestyleTools(
       }
     },
   })
-  const removeLife = owner.tools.register(life)
+  const lifeTool = {
+    ...life,
+    ...(life.isConcurrencySafe === undefined
+      ? {}
+      : { isConcurrencySafe: (args: unknown) => life.isConcurrencySafe?.(coerceLifeDueAtArgs(args)) ?? false }),
+    execute: (rawArgs: unknown, exec: Parameters<typeof life.execute>[1]) => life.execute(coerceLifeDueAtArgs(rawArgs), exec),
+  }
+  const removeLife = owner.tools.register(lifeTool)
   let removeBody: () => void
   try { removeBody = owner.tools.register(body) } catch (error) { removeLife(); throw error }
   return () => { removeBody(); removeLife() }

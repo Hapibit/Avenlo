@@ -23,9 +23,7 @@
   overflow: visible;
 }
 
-/* figma 34:10411: fish + title, gap 10, centered; 26/32 wt500. The preview
-   badge is a product addition outside that source: a mono superscript pill
-   riding the title's top-right. */
+/* figma 34:10411: fish + title, gap 10, centered; 28/36 display weight. */
 .headline {
   display: flex;
   /* Overflow-driven: the fish and the title group are two wrap units sharing
@@ -38,41 +36,47 @@
   row-gap: 12px;
   align-items: center;
   justify-content: center;
-  font-size: 26px;
-  line-height: 32px;
-  font-weight: 500;
+  margin-bottom: 18px;
+  font-size: 28px;
+  line-height: 36px;
+  font-weight: 600;
+  letter-spacing: var(--dsw-tracking-display, -0.028em);
+  text-wrap: balance;
   color: var(--dsw-alias-label-primary);
+  animation: hero-headline-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
-/* Title text + badge as one wrap unit so the title never breaks mid-text with
-   the badge stranded beside a fragment. When the badge no longer fits beside
-   the title it wraps to its own centered line below; while both fit, the group
-   is content-sized and centering is a no-op, keeping the superscript snug. */
+@keyframes hero-headline-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes hero-reduced-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* Title wrap unit so the headline centers cleanly when constrained. */
 .titleGroup {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   align-items: center;
-  /* Superscript sits 7 from the title. */
   column-gap: 7px;
   row-gap: 4px;
   min-width: 0;
-}
-
-.previewBadge {
-  align-self: flex-start;
-  margin-top: 2px;
-  padding: 1px 7px 0;
-  border: 0.5px solid var(--dsw-alias-interactive-bg-hover);
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-state-business-tertiary);
-  color: var(--dsw-alias-label-primary-bluish);
-  font-family: var(--ds-font-family-code);
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 /* Keep hover detection on a stationary box while the fallback mark moves
@@ -154,7 +158,7 @@
   align-items: center;
   gap: 4px;
   max-width: min(100%, 360px);
-  min-height: 28px;
+  min-height: 32px;
   padding: 0 8px;
   border: none;
   border-radius: var(--dsw-radius-sm);
@@ -164,6 +168,18 @@
   line-height: 20px;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color var(--ds-transition-duration) var(--ds-ease-in-out),
+    transform var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.workspace:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+.workspace:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .workspace[aria-expanded='true'] {
@@ -234,6 +250,11 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.modalInput:focus-visible {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 var(--dsw-focus-ring-width, 2px) var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
 .modalInput::placeholder {
   color: var(--dsw-alias-label-caption);
 }
@@ -251,4 +272,24 @@
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-state-error-primary);
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .workspace {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .headline {
+    animation: hero-reduced-fade 120ms ease;
+  }
+
+  .workspace {
+    transition: background-color 120ms ease, opacity 120ms ease;
+  }
+
+  .workspace:not(:disabled):active {
+    transform: none;
+  }
 }

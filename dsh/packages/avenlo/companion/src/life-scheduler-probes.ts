@@ -1,14 +1,17 @@
 /** 自主生活调度器的模型探测、语音通话与免打扰守卫、凭据异常归类与退避辅助（强类型服务守卫）。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import AuxiliaryModel, { AuxiliaryModelError, type AuxiliarySlot } from '@deepseek-ai/dsh-auxiliary-model'
 import { isAgentModelAvailable } from './generation.ts'
 import type { LifeSettings } from './life.ts'
 import type { CompanionScheduleSlot } from './life-scheduler.ts'
 import {
+  extractReasoningModelCapabilities,
   readDefaultModelSelectionService,
   readDesktopPulseService,
   readLlmService,
   readVoiceProbeService,
+  type MemoryConsolidateServicePort,
   type VoicePresenceProbePort,
 } from './service-contracts.ts'
 import { isRecord, localDay, pickDefined } from './shared.ts'
@@ -142,48 +145,250 @@ export function readSilentModelKey(ctx: Context, preferredAgent?: Agent): string
   return `default:none:${availableFlag}`
 }
 
-/** 检查当前后台静默生成是否具备可用的模型适配器与凭据。 */
+const LIFE_AUXILIARY_TASK = {
+  id: 'avenlo-companion-life',
+  defaultModel: 'auxiliary' as const,
+  defaultEffort: 'lowest' as const,
+  label: {
+    en: 'Companion life generation',
+    zh: '搭子生活与日记生成',
+    ja: 'コンパニオン日常生成',
+    de: 'Begleiter-Alltagsgenerierung',
+    es: 'Generación de vida del compañero',
+    fr: 'Génération du quotidien du compagnon',
+    pt: 'Geração de rotina do companheiro',
+    ru: 'Генерация повседневности компаньона',
+  },
+} as const
+
+const MEMORY_AUXILIARY_TASK = {
+  id: 'avenlo-memory',
+  defaultModel: 'auxiliary' as const,
+  defaultEffort: 'lowest' as const,
+  label: {
+    en: 'Memory consolidation & recall',
+    zh: '记忆巩固与召回',
+    ja: 'メモリ統合と想起',
+    de: 'Speicherkonsolidierung & Abruf',
+    es: 'Consolidación y recuperación de memoria',
+    fr: 'Consolidation et rappel de mémoire',
+    pt: 'Consolidação e recuperação de memória',
+    ru: 'Консолидация и вызов памяти',
+  },
+} as const
+
+const lifeSlotsByCtx = new WeakMap<object, AuxiliarySlot>()
+const dreamSlotsByCtx = new WeakMap<object, AuxiliarySlot>()
+
+function bindCachedAuxiliarySlot(
+  cache: WeakMap<object, AuxiliarySlot>,
+  ctx: Context,
+  task: typeof LIFE_AUXILIARY_TASK | typeof MEMORY_AUXILIARY_TASK,
+): AuxiliarySlot | undefined {
+  const cached = cache.get(ctx)
+  if (cached !== undefined) return cached
+  const fiber: unknown = Reflect.get(ctx, 'fiber')
+  if (fiber === undefined || typeof ctx.inject !== 'function') return undefined
+  const slot = AuxiliaryModel.bindSlot(ctx, task, 'builtin')
+  cache.set(ctx, slot)
+  return slot
+}
+
+/** 为指定上下文复用 `avenlo-companion-life` 辅助模型槽位。 */
+export function bindLifeAuxiliarySlot(ctx: Context): AuxiliarySlot | undefined {
+  return bindCachedAuxiliarySlot(lifeSlotsByCtx, ctx, LIFE_AUXILIARY_TASK)
+}
+
+/** 为指定上下文复用 `avenlo-memory` 辅助模型槽位（睡前巩固门控与真实调用对齐）。 */
+export function bindDreamAuxiliarySlot(ctx: Context): AuxiliarySlot | undefined {
+  return bindCachedAuxiliarySlot(dreamSlotsByCtx, ctx, MEMORY_AUXILIARY_TASK)
+}
+
+function readPrimaryRoute(
+  ctx: Context,
+  preferredAgent?: Agent,
+): { readonly route?: { readonly provider: string; readonly model: string }; readonly selectionError?: unknown } {
+  if (preferredAgent !== undefined) {
+    const opts: unknown = preferredAgent.options
+    if (isRecord(opts)) {
+      const p = typeof opts['provider'] === 'string' ? opts['provider'].trim() : ''
+      const m = typeof opts['model'] === 'string' ? opts['model'].trim() : ''
+      if (p && m) return { route: { provider: p, model: m } }
+    }
+  }
+  const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx)
+    ?? readDefaultModelSelectionService(ctx)
+  if (defaultModel === undefined) return {}
+  try {
+    const sel = defaultModel.currentSelection()
+    if (!isRecord(sel)) return {}
+    const p = typeof sel['provider'] === 'string' ? sel['provider'].trim() : ''
+    const m = typeof sel['model'] === 'string' ? sel['model'].trim() : ''
+    return p && m ? { route: { provider: p, model: m } } : {}
+  } catch (selectionError: unknown) {
+    return { selectionError }
+  }
+}
+
+/** 优先按给定 `AuxiliarySlot` 解析后台任务真实执行的 `(provider, model)` 路由；未配辅助模型时再落回主模型。 */
+export async function resolveAuxiliarySlotRoute(params: {
+  readonly ctx: Context
+  readonly slot: AuxiliarySlot | undefined
+  readonly preferredAgent?: Agent | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<{
+  readonly route?: { readonly provider: string; readonly model: string; readonly fromAuxiliary: boolean }
+  readonly selectionError?: unknown
+}> {
+  const { ctx, slot, preferredAgent, signal } = params
+  const primary = readPrimaryRoute(ctx, preferredAgent)
+  if (slot === undefined) {
+    return primary.route !== undefined
+      ? { route: { ...primary.route, fromAuxiliary: false } }
+      : pickDefined({ selectionError: primary.selectionError })
+  }
+  try {
+    const resolved = await slot.resolve(primary.route, signal)
+    const provider = resolved.route.provider.trim()
+    const model = resolved.route.model.trim()
+    if (provider && model) {
+      const fromAuxiliary = primary.route === undefined
+        || provider !== primary.route.provider
+        || model !== primary.route.model
+      return { route: { provider, model, fromAuxiliary } }
+    }
+    return pickDefined({ selectionError: primary.selectionError })
+  } catch (error: unknown) {
+    if (signal?.aborted) throw error
+    if (error instanceof AuxiliaryModelError && error.code === 'AUXILIARY_MODEL_UNAVAILABLE') {
+      return pickDefined({ selectionError: primary.selectionError })
+    }
+    return { selectionError: primary.selectionError ?? error }
+  }
+}
+
+/** 校验后台任务实际解析出的 `AuxiliarySlot` 模型推理能力，供 `AttentionArbiter` 精确门控。 */
+export async function probeAuxiliaryModelCapabilities(params: {
+  readonly ctx: Context
+  readonly slot: AuxiliarySlot | undefined
+  readonly preferredAgent?: Agent | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<
+  | {
+    readonly ok: true
+    readonly provider: string
+    readonly modelId: string
+    readonly hasReasoningCapability: boolean
+    readonly reasoningEfforts: readonly string[]
+  }
+  | { readonly ok: false; readonly reason: 'unavailable' | 'missing-metadata' | 'resolve-failed'; readonly error?: unknown }
+> {
+  const { ctx, slot, preferredAgent, signal } = params
+  const llmSvc = readLlmService(preferredAgent?.ctx) ?? readLlmService(ctx)
+  if (llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
+    return { ok: false, reason: 'unavailable' }
+  }
+  const resolved = await resolveAuxiliarySlotRoute({ ctx, slot, preferredAgent, signal })
+  if (resolved.route === undefined) return { ok: false, reason: 'unavailable' }
+  const { provider, model: modelId } = resolved.route
+  try {
+    const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, signal))
+    if (typeof info !== 'object' || info === null) return { ok: false, reason: 'missing-metadata' }
+    const caps = extractReasoningModelCapabilities(info)
+    return {
+      ok: true,
+      provider,
+      modelId,
+      hasReasoningCapability: caps.hasReasoningCapability,
+      reasoningEfforts: caps.reasoningEfforts,
+    }
+  } catch (error: unknown) {
+    if (signal?.aborted) throw error
+    return { ok: false, reason: 'resolve-failed', error }
+  }
+}
+
+const AUX_MODEL_KEY_MARKER = '|aux:'
+
+/** 将解析出的 `AuxiliarySlot` 路由拼接至基础模型键，供配置错误去重与修正辅助模型后自动解封。 */
+export function formatSilentModelKeyWithAuxiliary(
+  baseModelKey: string,
+  resolvedRoute?: { readonly provider: string; readonly model: string; readonly fromAuxiliary: boolean },
+): string {
+  if (resolvedRoute === undefined || !resolvedRoute.fromAuxiliary) return baseModelKey
+  return `${baseModelKey}${AUX_MODEL_KEY_MARKER}${resolvedRoute.provider}:${resolvedRoute.model}`
+}
+
+/** 提取含 `AuxiliarySlot` 路由键的基础主模型键前缀（用于同步根会话生命周期比对）。 */
+export function stripAuxiliaryFromSilentModelKey(modelKey: string): string {
+  const idx = modelKey.indexOf(AUX_MODEL_KEY_MARKER)
+  return idx < 0 ? modelKey : modelKey.slice(0, idx)
+}
+
+/** 异步解析包含 `AuxiliarySlot` 路由在内的完整静默生成模型键。 */
+export async function resolveSilentModelKey(
+  ctx: Context,
+  preferredAgent?: Agent,
+  signal?: AbortSignal,
+): Promise<string> {
+  const baseModelKey = readSilentModelKey(ctx, preferredAgent)
+  const resolved = await resolveAuxiliarySlotRoute({
+    ctx,
+    slot: bindLifeAuxiliarySlot(ctx),
+    preferredAgent,
+    signal,
+  })
+  return formatSilentModelKeyWithAuxiliary(baseModelKey, resolved.route)
+}
+
+/** 检查当前后台静默生成是否具备可用的模型适配器与凭据（优先校验实际解析出的 `AuxiliaryModel` 槽位）。 */
 export async function inspectSilentModelAvailability(
   ctx: Context,
   preferredAgent?: Agent,
   signal?: AbortSignal,
 ): Promise<SilentModelInspection> {
-  const modelKey = readSilentModelKey(ctx, preferredAgent)
-  if (preferredAgent !== undefined && await isAgentModelAvailable(ctx, preferredAgent, signal)) {
-    return { available: true, modelKey }
-  }
-  const llm = readLlmService(ctx)
+  const baseModelKey = readSilentModelKey(ctx, preferredAgent)
+  const llm = readLlmService(preferredAgent?.ctx) ?? readLlmService(ctx)
   if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function') {
-    return { available: false, modelKey }
+    if (preferredAgent !== undefined && await isAgentModelAvailable(ctx, preferredAgent, signal)) {
+      return { available: true, modelKey: baseModelKey }
+    }
+    return { available: false, modelKey: baseModelKey }
   }
-  const defaultModel = readDefaultModelSelectionService(ctx)
-  if (defaultModel === undefined) {
-    if (preferredAgent !== undefined) {
-      const opts: unknown = preferredAgent.options
-      if (isRecord(opts)) {
-        const p = typeof opts['provider'] === 'string' ? opts['provider'].trim() : ''
-        if (p && typeof llm.hasAdapter === 'function' && llm.hasAdapter(p) === false) {
-          return {
-            available: false,
-            modelKey,
-            issue: { signature: `NO_ADAPTER:${p}`, message: `no adapter registered for provider "${p}"` },
+  const resolved = await resolveAuxiliarySlotRoute({
+    ctx,
+    slot: bindLifeAuxiliarySlot(ctx),
+    preferredAgent,
+    signal,
+  })
+  const modelKey = formatSilentModelKeyWithAuxiliary(baseModelKey, resolved.route)
+  if (resolved.route === undefined) {
+    if (resolved.selectionError !== undefined) {
+      return { available: false, modelKey, ...pickDefined({ issue: extractConfigCredentialError(resolved.selectionError) }) }
+    }
+    if (readDefaultModelSelectionService(preferredAgent?.ctx) === undefined && readDefaultModelSelectionService(ctx) === undefined) {
+      if (preferredAgent !== undefined) {
+        const opts: unknown = preferredAgent.options
+        if (isRecord(opts)) {
+          const p = typeof opts['provider'] === 'string' ? opts['provider'].trim() : ''
+          if (p && typeof llm.hasAdapter === 'function' && llm.hasAdapter(p) === false) {
+            return {
+              available: false,
+              modelKey,
+              issue: { signature: `NO_ADAPTER:${p}`, message: `no adapter registered for provider "${p}"` },
+            }
           }
         }
       }
+      return { available: false, modelKey }
     }
-    return { available: false, modelKey }
+    return {
+      available: false,
+      modelKey,
+      issue: { signature: 'NO_DEFAULT_MODEL', message: 'companion: 当前尚未配置可用的默认模型，无法后台生成。' },
+    }
   }
-  let selection: unknown
-  try {
-    selection = defaultModel.currentSelection()
-  } catch (selectionError: unknown) {
-    return { available: false, modelKey, ...pickDefined({ issue: extractConfigCredentialError(selectionError) }) }
-  }
-  const noModelIssue = { signature: 'NO_DEFAULT_MODEL', message: 'companion: 当前尚未配置可用的默认模型，无法后台生成。' }
-  if (!isRecord(selection)) return { available: false, modelKey, issue: noModelIssue }
-  const provider = typeof selection['provider'] === 'string' ? selection['provider'].trim() : ''
-  const model = typeof selection['model'] === 'string' ? selection['model'].trim() : ''
-  if (!provider || !model) return { available: false, modelKey, issue: noModelIssue }
+  const { provider, model } = resolved.route
   if (typeof llm.hasAdapter === 'function' && llm.hasAdapter(provider) === false) {
     return { available: false, modelKey, issue: { signature: `NO_ADAPTER:${provider}`, message: `no adapter registered for provider "${provider}"` } }
   }
@@ -312,6 +517,57 @@ function isVoiceServiceActive(
 export function isVoiceCallActive(ctx: Context, sessionId?: string): boolean {
   return isVoiceServiceActive(readVoiceProbeService(ctx, 'avenloVoicePresence'), sessionId, ctx.logger)
     || isVoiceServiceActive(readVoiceProbeService(ctx, 'avenloVoice'), sessionId, ctx.logger)
+}
+
+/** 汇总检查指定会话、首选根代理或全局是否存在任一活跃语音通话。 */
+export function isAnyVoiceCallActive(
+  ctx: Context,
+  sessionId: string | null | undefined,
+  agent?: Agent,
+): boolean {
+  return isVoiceCallActive(ctx, sessionId ?? undefined)
+    || (agent !== undefined && isVoiceCallActive(ctx, agent.session.id))
+    || isVoiceCallActive(ctx)
+}
+
+/** 预检睡前巩固服务是否存在未巩固线索或待卫生巩固内容；探测不可用时保守放行。 */
+export function hasPendingDreamConsolidationWork(
+  memoryConsolidate: MemoryConsolidateServicePort,
+  targetSessionId: string,
+  logger: Context['logger'],
+): boolean {
+  if (typeof memoryConsolidate.hasUnconsolidatedCues !== 'function') return true
+  try {
+    const hasCues: unknown = memoryConsolidate.hasUnconsolidatedCues(targetSessionId)
+    if (hasCues !== false) return true
+    if (typeof memoryConsolidate.needsHygieneConsolidation !== 'function') return false
+    try {
+      return memoryConsolidate.needsHygieneConsolidation(targetSessionId) === true
+    } catch (hygieneProbeError) {
+      logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
+      return false
+    }
+  } catch (probeError) {
+    logger.debug('companion: dream precheck probe skipped: %s', probeError)
+    return true
+  }
+}
+
+/** 安全读取待执行睡前巩固的桌宠临时会话 ID 列表。 */
+export function listPendingPetDreamSessionIds(
+  memoryConsolidate: MemoryConsolidateServicePort | undefined,
+  logger: Context['logger'],
+): readonly unknown[] {
+  if (memoryConsolidate === undefined || typeof memoryConsolidate.listPendingPetSessionIds !== 'function') {
+    return []
+  }
+  try {
+    const rawPetIds: unknown = memoryConsolidate.listPendingPetSessionIds()
+    return Array.isArray(rawPetIds) ? rawPetIds : []
+  } catch (error) {
+    logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error)
+    return []
+  }
 }
 
 /** 检查可选 `avenloDesktopPulse` 是否处于全屏免打扰或会议暂停状态。 */

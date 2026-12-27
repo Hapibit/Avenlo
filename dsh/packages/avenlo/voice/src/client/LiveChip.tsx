@@ -122,10 +122,10 @@ export function LiveChip({
   const retryingSessionRef = useRef<LiveChipSession | null>(null)
   const startingSessionRef = useRef<LiveChipSession | null>(null)
 
-  const active = state.phase !== 'idle'
+  const active = state.phase !== 'idle' && state.phase !== 'error'
   const isSkydiveSessionCall = active && !isConversationCallOwner(live.callOwner)
   const skydiveLocked = isSkydiveSessionCall || (!active && globalSkydiveActive)
-  const errorVisible = state.errorOwner === undefined || isConversationCallOwner(state.errorOwner)
+  const errorVisible = isConversationCallOwner(state.errorOwner ?? live.callOwner)
   const label = t(active ? 'chip.ariaActive' : 'chip.aria')
   const baseError = !isSkydiveSessionCall && errorVisible && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
   const error = retryStopError ?? baseError
@@ -336,7 +336,13 @@ function IdleGlyph(): React.JSX.Element {
   return (
     <svg className={css.icon} viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="12" cy="12" r="12" fill="currentColor" />
-      <path d="M6.9 10.5v3M10.3 7.5v9M13.7 9v6M17.1 11v2" fill="none" stroke="white" strokeWidth="1.4" strokeLinecap="round" />
+      <path
+        d="M6.9 10.5v3M10.3 7.5v9M13.7 9v6M17.1 11v2"
+        fill="none"
+        stroke="var(--live-idle-glyph-stroke, var(--dsw-alias-label-on-color))"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
     </svg>
   )
 }

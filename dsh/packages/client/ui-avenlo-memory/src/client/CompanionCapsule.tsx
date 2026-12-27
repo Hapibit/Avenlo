@@ -466,7 +466,6 @@ export function CompanionCapsuleDeck({
   hidePendingInDigest = false,
   runtime,
   onDataMutated,
-  onOpenStudioFallback,
   onClosePopover,
   onModalOpenChange,
 }: CompanionCapsuleDeckProps): React.JSX.Element {
@@ -667,15 +666,6 @@ export function CompanionCapsuleDeck({
     }, true)
   }
 
-  const handleStudioClick = (): void => {
-    const navigated = runtime?.openStudio?.() ?? false
-    if (navigated) {
-      onClosePopover?.()
-      return
-    }
-    onOpenStudioFallback?.()
-  }
-
   const selectTeachingStyle = useCallback((nextStyle: CompanionTeachingStyle): void => {
     const opController = unmountControllerRef.current
     if (pendingTeachingOpRef.current || opController === null || opController.signal.aborted || !mountedRef.current) return
@@ -797,14 +787,6 @@ export function CompanionCapsuleDeck({
             {t('capsuleStatusHeadline', { name: resolvedName, mood: resolvedMood })}
           </span>
         </div>
-        <button
-          type="button"
-          className={css.studioBtn}
-          title={t('capsuleOpenStudioHint')}
-          onClick={handleStudioClick}
-        >
-          {t('capsuleOpenStudio')}
-        </button>
       </div>
 
       <CompanionSegmentedFieldset

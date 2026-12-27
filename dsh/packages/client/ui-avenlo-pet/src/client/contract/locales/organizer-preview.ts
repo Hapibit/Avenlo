@@ -1,22 +1,22 @@
 /** Symmetric zh/en copy for the R1 reversible file organizer preview & apply card. */
 
 export const organizerPreviewZh = {
-  organizerPreviewR1Title: '预览确认后再整理（R1 可精确撤销）',
-  organizerPreviewR1Badge: 'R1 精确可撤销',
+  organizerPreviewR1Title: '确认后再整理（随时可撤回）',
+  organizerPreviewR1Badge: '随时可撤回',
   organizerPreviewGroupCount: '{count} 项',
   organizerPreviewConflictBadge: '同名避让',
   organizerPreviewConflictCount: '，含 {count} 处同名避让',
   organizerPreviewApply: '确认整理（{count}）',
-  organizerPreviewApplying: '正在归档…',
+  organizerPreviewApplying: '正在整理…',
   organizerPreviewCancel: '取消',
   organizerPreviewUndoAll: '一键撤销',
   organizerPreviewUndoing: '正在撤销…',
-  organizerPreviewAppliedStatus: '已安全整理 {moved} 个文件（跳过或失败 {failed} 个），支持一键精确撤销',
-  organizerPreviewUndoneStatus: '已精确撤销 {undone} 个文件至原位置（失败 {failed} 个）',
+  organizerPreviewAppliedStatus: '已整理 {moved} 个文件（跳过或失败 {failed} 个），随时可一键放回原处',
+  organizerPreviewUndoneStatus: '已将 {undone} 个文件放回原位置（失败 {failed} 个）',
   organizerPreviewApplyFailed: '执行文件整理失败',
   organizerPreviewFailedListTitle: '部分文件整理失败明细',
   organizerPreviewUndoFailed: '一键撤销整理失败',
-  organizerPreviewSkippedGroup: '安全策略与规则跳过',
+  organizerPreviewSkippedGroup: '已自动跳过的文件',
 } as const
 
 export const organizerPreviewEn: Record<keyof typeof organizerPreviewZh, string> = {

@@ -56,3 +56,14 @@
 .card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot] > [data-slot-error]:where(:not(:has(~ [data-slot-error], ~ [data-slot-item] > *))) {
   border-bottom: none;
 }
+
+@media (max-width: 688px) {
+  .section {
+    gap: 20px;
+    padding: 4px 0;
+  }
+
+  .title {
+    display: none;
+  }
+}

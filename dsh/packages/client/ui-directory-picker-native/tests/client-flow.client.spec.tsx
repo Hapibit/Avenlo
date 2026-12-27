@@ -106,18 +106,25 @@ describe('directory-picker-native client half', () => {
     vi.resetModules()
     vi.stubGlobal('location', new URL('dsh-app://app/'))
     vi.stubGlobal('navigation', new EventTarget())
-    // Desktop's preload is typechecked by its own compiler program.
-    const preload = '../../../../apps/desktop/src/preload-app.ts'
-    await import(/* @vite-ignore */ preload)
-    desktopIpc.invoke.mockResolvedValue('/desktop/workspace')
-    const { runtime, pickDirectory } = await runtimeBench()
-    await runtime.mount({ inject: [...inject], apply })
-    await runtime.root.declare({}, () => null)
-    runtime.renderRoot()
-    const injected = (runtime.factoryOf('directory.browser.native').inject as () => { pick: () => Promise<string | null> })()
-    await expect(injected.pick()).resolves.toBe('/desktop/workspace')
-    expect(desktopIpc.invoke).toHaveBeenCalledExactlyOnceWith('dsh-desktop:directory-pick')
-    expect(pickDirectory).not.toHaveBeenCalled()
+    const previousMainFrame = Object.getOwnPropertyDescriptor(process, 'isMainFrame')
+    Object.defineProperty(process, 'isMainFrame', { value: true, configurable: true })
+    try {
+      // Desktop's preload is typechecked by its own compiler program.
+      const preload = '../../../../apps/desktop/src/preload-app.ts'
+      await import(/* @vite-ignore */ preload)
+      desktopIpc.invoke.mockResolvedValue('/desktop/workspace')
+      const { runtime, pickDirectory } = await runtimeBench()
+      await runtime.mount({ inject: [...inject], apply })
+      await runtime.root.declare({}, () => null)
+      runtime.renderRoot()
+      const injected = (runtime.factoryOf('directory.browser.native').inject as () => { pick: () => Promise<string | null> })()
+      await expect(injected.pick()).resolves.toBe('/desktop/workspace')
+      expect(desktopIpc.invoke).toHaveBeenCalledExactlyOnceWith('dsh-desktop:directory-pick')
+      expect(pickDirectory).not.toHaveBeenCalled()
+    } finally {
+      if (previousMainFrame) Object.defineProperty(process, 'isMainFrame', previousMainFrame)
+      else Reflect.deleteProperty(process, 'isMainFrame')
+    }
   })
 
   it('uses the desktop bridge without calling the Host and preserves cancellation and errors', async () => {

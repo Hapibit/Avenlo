@@ -341,6 +341,7 @@ describe('Skydive P0/P1 blind-audit TDD regressions', () => {
       const pulse = ctx.get('avenloDesktopPulse')!
 
       // Capture speech-end initial frame before Turn 1 starts!
+      pulse.beginSkydiveCall?.(agent.session.id, Date.now(), { shareScreen: true })
       const initial = await pulse.captureSkydiveInitialFrame?.(agent.session.id)
       expect(initial).toBeDefined()
       // Let background UIA security scan finish before Turn-1 action fires.

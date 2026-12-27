@@ -8,10 +8,12 @@ import {
   disposeKnowledgeWorker,
   runSqliteWorkerTask,
 } from '../src/shared/sqlite-worker.ts'
+import { buildSnippet } from '../src/bm25.ts'
 import { createLocalEmbeddingProvider } from '../src/local-embedding.ts'
 import { RagflowWorkspaceStore } from '../src/ragflow/store.ts'
 import { verifyCitationSpans } from '../src/raglite/citation-span-check.ts'
-import { resolveLinkedDiskFile, validateLinkedFolderPath } from '../src/raglite/folder-validation.ts'
+import { documentPreviewCitation } from '../src/raglite/citations.ts'
+import { normalizePathKey, resolveLinkedDiskFile, validateLinkedFolderPath } from '../src/raglite/folder-validation.ts'
 import { assertKnowledgeUploadName, publishKnowledgeOriginal } from '../src/upload.ts'
 
 const cleanupDirs: string[] = []
@@ -210,18 +212,68 @@ describe('knowledge backend hardening regressions', () => {
     expect(verifyCitationSpans('𠮷：99ms。', extBHanEvidence).verified).toBe(false)
   })
 
-  it('rejects Windows volume/GLOBALROOT device paths, NT \\??\\UNC paths, and NTFS ADS streams before disk probes', async () => {
+  it('rejects Windows volume/GLOBALROOT device paths, \\\\?\\ drive prefixes, NT \\??\\ paths, and NTFS ADS streams before disk probes', async () => {
+    await expect(validateLinkedFolderPath('\\\\?\\C:\\Users\\Alice\\Docs')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('//?/C:/Users/Alice/Docs')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\?\\C:\\Windows')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\??\\UNC\\evil\\share')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('//??/UNC/evil/share')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('/??/UNC/evil/share')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\??\\C:\\Users\\Alice\\Docs')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('/??/C:/Users/Alice/Docs')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\??\\C:\\Windows')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\??')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\\\.\\PhysicalDrive0')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\.\\C:\\Users\\Alice\\Docs')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('\\??\\UNC\\attacker.example\\share')).rejects.toThrow(/UNC|设备路径/u)
     await expect(validateLinkedFolderPath('C:\\Users\\Alice\\Docs:hidden')).rejects.toThrow(/UNC|设备路径/u)
+    expect(normalizePathKey('C:\\Work\\Docs\\')).toBe(normalizePathKey('c:/work/docs'))
+  })
+
+  it('truncates citations and BM25 snippets without splitting UTF-16 surrogate pairs', () => {
+    const hasLoneSurrogate = (text: string): boolean => {
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i)
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+          if (next < 0xdc00 || next > 0xdfff) return true
+          i += 1
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true
+        }
+      }
+      return false
+    }
+
+    const quoteWithBoundaryEmoji = `${'a'.repeat(279)}😀tail`
+    const preview = documentPreviewCitation(
+      'ws-utf16',
+      {
+        path: 'notes.md',
+        format: 'text',
+        stale: false,
+        currentSha256: 'a'.repeat(64),
+        content: quoteWithBoundaryEmoji,
+      },
+      'a'.repeat(64),
+      quoteWithBoundaryEmoji,
+    )
+    expect(preview).toBeDefined()
+    expect(preview?.quote.length).toBe(279)
+    expect(hasLoneSurrogate(preview?.quote ?? '')).toBe(false)
+
+    const headEmojiText = `${'b'.repeat(239)}😀${'c'.repeat(40)}`
+    const headSnippet = buildSnippet(headEmojiText, 'unmatched-term')
+    expect(hasLoneSurrogate(headSnippet)).toBe(false)
+    expect(headSnippet).toBe(`${'b'.repeat(239)}...`)
+
+    const centeredEmojiText = `${'😀'.repeat(70)}xTARGETx${'𠮷'.repeat(70)}`
+    const centeredSnippet = buildSnippet(centeredEmojiText, 'xTARGETx')
+    expect(hasLoneSurrogate(centeredSnippet)).toBe(false)
+    expect(centeredSnippet).toContain('xTARGETx')
   })
 
   it('returns undefined for prototype-chain keys in resolveLinkedDiskFile', async () => {

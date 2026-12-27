@@ -28,6 +28,7 @@ import {
   preserveSelectionOnNodes,
   readStoredGraph,
   readStoredMeta,
+  reportOptionalGraphError,
   WRITE_READ_RETRY_MS,
   writeCursorOf,
   type GraphHistoryEntry,
@@ -734,7 +735,8 @@ export async function applyHostWriteToSession(
       let payload: GraphWorkspaceFilePayload
       try {
         payload = await selectionResult(remote.readGraph(host.sessionId, filePath, signal))
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('applyHostWriteBgRead', error, signal)
         const delay = WRITE_READ_RETRY_MS[bgRetries++]
         if (delay === undefined || !await waitForRetry(delay, signal)) return
         continue
@@ -767,7 +769,8 @@ export async function applyHostWriteToSession(
     }
     let payload: GraphWorkspaceFilePayload
     try { payload = await selectionResult(remote.readGraph(host.sessionId, filePath, signal)) }
-    catch {
+    catch (error: unknown) {
+      reportOptionalGraphError('applyHostWriteRead', error, signal)
       const delay = WRITE_READ_RETRY_MS[retries++]
       if (delay === undefined || !await waitForRetry(delay, signal)) return
       continue

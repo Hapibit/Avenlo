@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { lstat, open } from 'node:fs/promises'
 import type { WorkspaceKnowledgeAccess } from '../access.ts'
 import { DEFAULT_MAX_FILE_BYTES } from '../access.ts'
+import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import {
   detectKnowledgeFormat,
   extractCsvLines,
@@ -206,6 +207,7 @@ async function extractQuoteSpanFromBytes(
       return { span, startLine: span.startLine, endLine: span.endLine }
     }
     case 'pdf': {
+      let cachedFallback: { readonly span: CitationQuoteSpanMatch; readonly page: number } | undefined
       if (requestedPage !== undefined && readStorePage !== undefined) {
         const cachedPage = await readStorePage(requestedPage)
         if (cachedPage !== undefined) {
@@ -213,9 +215,53 @@ async function extractQuoteSpanFromBytes(
           if (!hasQuote || span.found) {
             return { span, page: requestedPage, startLine: span.startLine, endLine: span.endLine }
           }
+          if (cachedPage.trim().length > 0) {
+            cachedFallback = { span, page: requestedPage }
+          }
         }
       }
-      const { pages } = await extractPdfPages(bytes, { signal })
+      let targetFallback: { readonly span: CitationQuoteSpanMatch; readonly page: number } | undefined
+      if (requestedPage !== undefined) {
+        try {
+          const targetExtracted = await extractPdfPages(bytes, { signal, targetPage: requestedPage })
+          if (targetExtracted.pages.length > 0) {
+            const targetText = targetExtracted.pages[0] ?? ''
+            const targetSpan = locateCitationQuoteSpan(targetText, quote)
+            if (!hasQuote || targetSpan.found) {
+              return {
+                span: targetSpan,
+                page: requestedPage,
+                startLine: targetSpan.startLine,
+                endLine: targetSpan.endLine,
+              }
+            }
+            if (targetText.trim().length > 0) {
+              targetFallback = { span: targetSpan, page: requestedPage }
+            }
+          }
+        } catch (error) {
+          signal.throwIfAborted()
+          reportKnowledgeUnexpectedFallback('citation-preview-pdf-target-page', error)
+          if (cachedFallback !== undefined) {
+            return {
+              span: cachedFallback.span,
+              page: cachedFallback.page,
+              startLine: cachedFallback.span.startLine,
+              endLine: cachedFallback.span.endLine,
+            }
+          }
+          const emptySpan = locateCitationQuoteSpan('', quote)
+          return { span: emptySpan, page: requestedPage, startLine: emptySpan.startLine, endLine: emptySpan.endLine }
+        }
+      }
+      let pages: readonly string[] = []
+      try {
+        const extracted = await extractPdfPages(bytes, { signal })
+        pages = extracted.pages
+      } catch (error) {
+        signal.throwIfAborted()
+        reportKnowledgeUnexpectedFallback('citation-preview-pdf-extract', error)
+      }
       const candidateOrder: number[] = []
       if (requestedPage !== undefined && requestedPage >= 1 && requestedPage <= pages.length) {
         candidateOrder.push(requestedPage)
@@ -230,11 +276,20 @@ async function extractQuoteSpanFromBytes(
           if (span.found) return { span, page: p, startLine: span.startLine, endLine: span.endLine }
         }
       }
+      const preserved = cachedFallback ?? targetFallback
+      if (preserved !== undefined) {
+        return {
+          span: preserved.span,
+          page: preserved.page,
+          startLine: preserved.span.startLine,
+          endLine: preserved.span.endLine,
+        }
+      }
       const fallbackPage = candidateOrder[0] ?? 1
       const fallbackSpan = locateCitationQuoteSpan(pages[fallbackPage - 1] ?? '', quote)
       return {
         span: fallbackSpan,
-        ...(pages.length > 0 ? { page: fallbackPage } : {}),
+        ...(pages.length > 0 ? { page: fallbackPage } : requestedPage !== undefined ? { page: requestedPage } : {}),
         startLine: fallbackSpan.startLine,
         endLine: fallbackSpan.endLine,
       }
@@ -440,8 +495,11 @@ export async function readCitationPreview(
             )
             return sliced !== undefined && !sliced.stale ? sliced.content : undefined
           } catch (error) {
-            if (error instanceof UnavailableOriginalError) return undefined
-            throw error
+            signal.throwIfAborted()
+            if (!(error instanceof UnavailableOriginalError)) {
+              reportKnowledgeUnexpectedFallback('citation-preview-store-page', error)
+            }
+            return undefined
           }
         }
         : undefined,
@@ -488,7 +546,10 @@ export async function readCitationPreview(
         stale,
       }
     } catch (error) {
-      if (!(error instanceof UnavailableOriginalError)) throw error
+      signal.throwIfAborted()
+      if (!(error instanceof UnavailableOriginalError)) {
+        reportKnowledgeUnexpectedFallback('citation-preview-store-read', error)
+      }
     }
   }
 

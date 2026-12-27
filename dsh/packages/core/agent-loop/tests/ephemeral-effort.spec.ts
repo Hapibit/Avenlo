@@ -4,7 +4,9 @@
  * - Zero `request/header` rewrite storm across alternating ephemeral steps
  * - DeepSeek-like adapter effort clamping (`xhigh` -> `max`) without `UNSUPPORTED_REASONING_EFFORT`
  * - Zero `INVALID_PREPARED_CALL` errors when live calls use `preparedCall.config`
- * - Hard rejections for route mutation, `off <-> on` thinking flips, and explicit effort locks
+ * - Hard rejections for route mutation, `off -> on` thinking flips, and explicit user effort locks
+ * - Single-step `on -> off` downgrade support (e.g. real-time voice fallback), `effortSource` semantics,
+ *   and non-deprecated `PreStepEffortDecision.ephemeralEffort` / `SourcedAgentOptions.resolveStepEffort`
  */
 
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
@@ -23,7 +25,13 @@ import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import AgentRegistry, { type Agent, type AgentRequestConfig } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, {
+  type Agent,
+  type AgentRequestConfig,
+  type PreStepEffortDecision,
+  type SourcedAgentOptions,
+  type SourcedModelSelection,
+} from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { MockAdapter, textResponse } from './mock-adapter.ts'
 
@@ -401,7 +409,7 @@ describe('ephemeral reasoning effort channel', () => {
       })
     })
 
-    it('forbids off <-> on thinking flips in both directions and on non-reasoning adapters', async () => {
+    it('forbids off -> on flips and non-reasoning overrides, while allowing single-step on -> off downgrade when supported', async () => {
       // 1) Baseline thinking is 'off' -> ephemeral 'low' must NOT flip thinking ON
       const offBaselineAdapter = new MockAdapter([textResponse('stays-off')], {
         efforts: DEEPSEEK_LIKE_REASONING.efforts,
@@ -421,24 +429,25 @@ describe('ephemeral reasoning effort channel', () => {
       expect(offBaselineAdapter.requests[0]?.reasoningEffort).toBe(effort('off'))
       expect(agentOff.session.snapshotEvents().filter(event => event.type === 'request/effort-override')).toHaveLength(0)
 
-      // 2) Adapter has no reasoning support -> ephemeral 'low' must be ignored
-      const plainAdapter = new MockAdapter([textResponse('no-reasoning')])
+      // 2) Adapter has no reasoning support -> ephemeral 'low' and 'off' must be ignored
+      const plainAdapter = new MockAdapter([textResponse('no-reasoning-1'), textResponse('no-reasoning-2')])
       const ctxPlain = await createHarness(plainAdapter)
       const agentPlain = await ctxPlain.agentLoop.create(brandString<SessionId>('no-reasoning'), {
         provider: 'mock',
         model: 'mock',
       })
-      ctxPlain.on('agent/request', async (_payload, next): Promise<AgentRequestConfig> => ({
+      ctxPlain.on('agent/request', async ({ turn }, next): Promise<AgentRequestConfig> => ({
         ...await next(),
-        ephemeralReasoningEffort: effort('low'),
+        ephemeralReasoningEffort: turn === 1 ? effort('low') : effort('off'),
       }))
-      await runTurn(agentPlain, 'plain model')
-      expect(plainAdapter.requests[0]?.reasoningEffort).toBeUndefined()
+      await runTurn(agentPlain, 'plain model low')
+      await runTurn(agentPlain, 'plain model off')
+      expect(plainAdapter.requests.map(request => request.reasoningEffort)).toEqual([undefined, undefined])
       expect(agentPlain.session.snapshotEvents().filter(event => event.type === 'request/effort-override')).toHaveLength(0)
 
-      // 3) Baseline thinking is ON ('high') -> ephemeral 'off' or 'none' must NOT flip thinking OFF
+      // 3) Baseline thinking is ON ('high') -> ephemeral 'off' or 'none' disables thinking for that step only
       const onBaselineAdapter = new MockAdapter(
-        [textResponse('stays-on-1'), textResponse('stays-on-2')],
+        [textResponse('voice-off-1'), textResponse('voice-none-2'), textResponse('resumed-high-3')],
         DEEPSEEK_LIKE_REASONING,
       )
       const ctxOn = await createHarness(onBaselineAdapter)
@@ -446,17 +455,48 @@ describe('ephemeral reasoning effort channel', () => {
         provider: 'mock',
         model: 'mock',
       })
-      ctxOn.on('agent/request', async ({ turn }, next): Promise<AgentRequestConfig> => ({
-        ...await next(),
-        ephemeralReasoningEffort: turn === 1 ? effort('off') : effort('none'),
-      }))
-      await runTurn(agentOn, 'keep thinking on (off)')
-      await runTurn(agentOn, 'keep thinking on (none)')
+      ctxOn.on('agent/request', async ({ turn }, next): Promise<AgentRequestConfig> => {
+        const config = await next()
+        if (turn === 1) {
+          return { ...config, ephemeralReasoningEffort: effort('off'), ephemeralReasoningReason: 'voice-fallback-off' }
+        }
+        if (turn === 2) {
+          return { ...config, ephemeralReasoningEffort: effort('none'), ephemeralReasoningReason: 'voice-fallback-none' }
+        }
+        return config
+      })
+      await runTurn(agentOn, 'voice fallback (off)')
+      await runTurn(agentOn, 'voice fallback (none)')
+      await runTurn(agentOn, 'normal turn resumes baseline')
       expect(onBaselineAdapter.requests.map(request => request.reasoningEffort)).toEqual([
-        effort('high'),
+        effort('off'),
+        effort('off'),
         effort('high'),
       ])
-      expect(agentOn.session.snapshotEvents().filter(event => event.type === 'request/effort-override')).toHaveLength(0)
+      const onEvents = agentOn.session.snapshotEvents()
+      expect(onEvents.filter(event => event.type === 'request/effort-override').map(event => event.data)).toEqual([
+        { turn: 1, step: 1, effort: effort('off'), reason: 'voice-fallback-off' },
+        { turn: 2, step: 1, effort: effort('off'), reason: 'voice-fallback-none' },
+      ])
+      expect(agentOn.model.current()).toEqual({ provider: 'mock', model: 'mock' })
+
+      // 4) Adapter without an off effort ignores ephemeral 'off' without UNSUPPORTED_REASONING_EFFORT
+      const alwaysOnAdapter = new MockAdapter([textResponse('always-on')], {
+        efforts: [{ id: effort('low'), name: 'Low' }, { id: effort('high'), name: 'High' }],
+        defaultEffort: effort('high'),
+      })
+      const ctxAlwaysOn = await createHarness(alwaysOnAdapter)
+      const agentAlwaysOn = await ctxAlwaysOn.agentLoop.create(brandString<SessionId>('always-on-off-ignored'), {
+        provider: 'mock',
+        model: 'mock',
+      })
+      ctxAlwaysOn.on('agent/request', async (_payload, next): Promise<AgentRequestConfig> => ({
+        ...await next(),
+        ephemeralReasoningEffort: effort('off'),
+      }))
+      await runTurn(agentAlwaysOn, 'off unsupported')
+      expect(alwaysOnAdapter.requests[0]?.reasoningEffort).toBe(effort('high'))
+      expect(agentAlwaysOn.session.snapshotEvents().filter(event => event.type === 'request/effort-override')).toHaveLength(0)
     })
 
     it('respects explicit user effort lock by default and only overrides non-off locks when preserveExplicitEffort is false', async () => {
@@ -526,6 +566,90 @@ describe('ephemeral reasoning effort channel', () => {
       expect(Object.hasOwn(observed ?? {}, 'ephemeralReasoningEffort')).toBe(false)
       expect(Object.hasOwn(observed ?? {}, 'ephemeralReasoningReason')).toBe(false)
       expect(agent.session.snapshotEvents().filter(event => event.type === 'request/effort-override')).toHaveLength(0)
+    })
+
+    it('supports non-deprecated PreStepEffortDecision, SourcedAgentOptions.resolveStepEffort, and effortSource lock semantics', async () => {
+      const adapter = new MockAdapter(
+        [textResponse('pre-step-static'), textResponse('pre-step-async'), textResponse('default-source-allowed'), textResponse('user-source-locked'), textResponse('voice-off-override')],
+        DEEPSEEK_LIKE_REASONING,
+      )
+      const ctx = await createHarness(adapter)
+      const options: SourcedAgentOptions = {
+        provider: 'mock',
+        model: 'mock',
+        resolveStepEffort: ({ turn }) => turn === 3
+          ? { effort: effort('low'), reason: 'options-resolver-default-source' }
+          : undefined,
+      }
+      const agent = await ctx.agentLoop.create(brandString<SessionId>('non-deprecated-effort'), options)
+
+      ctx.on('agent/pre-step', async ({ turn }, next): Promise<PreStepEffortDecision> => {
+        const decision = await next()
+        if (decision.kind === 'reject') throw new Error('unexpected reject')
+        if (turn === 1) {
+          return { ...decision, ephemeralEffort: { effort: effort('low'), reason: 'pre-step-static' } }
+        }
+        if (turn === 2) {
+          return {
+            ...decision,
+            ephemeralEffort: async ({ modelSelection }) => ({
+              effort: modelSelection.model === 'mock' ? effort('off') : effort('high'),
+              reason: 'pre-step-async-off',
+            }),
+          }
+        }
+        if (turn === 4) {
+          return { ...decision, ephemeralEffort: { effort: effort('low'), reason: 'blocked-by-user-lock' } }
+        }
+        if (turn === 5) {
+          return {
+            ...decision,
+            ephemeralEffort: { effort: effort('off'), reason: 'voice-force-off', preserveExplicitEffort: false },
+          }
+        }
+        return decision
+      })
+
+      // Turn 1: static PreStepEffortDecision override without touching deprecated agent/request
+      await runTurn(agent, 't1')
+      // Turn 2: async StepEffortResolver returning 'off'
+      await runTurn(agent, 't2')
+      // Turn 3: effortSource: 'default' allows preserveExplicitEffort: true override via SourcedAgentOptions.resolveStepEffort
+      const defaultSel: SourcedModelSelection = {
+        provider: 'mock',
+        model: 'mock',
+        reasoningEffort: effort('high'),
+        effortSource: 'default',
+      }
+      agent.model.select(defaultSel)
+      await runTurn(agent, 't3')
+      // Turn 4: effortSource: 'user' locks against preserveExplicitEffort: true
+      const userSel: SourcedModelSelection = {
+        provider: 'mock',
+        model: 'mock',
+        reasoningEffort: effort('high'),
+        effortSource: 'user',
+      }
+      agent.model.select(userSel)
+      await runTurn(agent, 't4')
+      // Turn 5: preserveExplicitEffort: false still allows single-step 'off' downgrade without mutating durable user lock
+      await runTurn(agent, 't5')
+
+      expect(adapter.requests.map(request => request.reasoningEffort)).toEqual([
+        effort('low'),
+        effort('off'),
+        effort('low'),
+        effort('high'),
+        effort('off'),
+      ])
+      expect(adapter.requests.every(request => !Object.hasOwn(request, 'effortSource'))).toBe(true)
+      expect(agent.model.current()).toEqual(userSel)
+      expect(agent.session.snapshotEvents().filter(event => event.type === 'request/effort-override').map(event => event.data)).toEqual([
+        { turn: 1, step: 1, effort: effort('low'), reason: 'pre-step-static' },
+        { turn: 2, step: 1, effort: effort('off'), reason: 'pre-step-async-off' },
+        { turn: 3, step: 1, effort: effort('low'), reason: 'options-resolver-default-source' },
+        { turn: 5, step: 1, effort: effort('off'), reason: 'voice-force-off' },
+      ])
     })
   })
 })

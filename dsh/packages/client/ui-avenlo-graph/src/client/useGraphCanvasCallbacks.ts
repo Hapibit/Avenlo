@@ -142,6 +142,7 @@ export function buildGraphToolbarOverlaysProps(params: {
     onSaveAs: () => { void workspaceSync.save(true) },
     onImportClipboard: () => { void params.importFromClipboard() },
     onCopyForAi: () => { void sessionActions.copyForAi() },
+    onOpenShapeMenu: (x, y) => { ui.setShapeMenu({ x, y }) },
     onAddFrame: params.addFrame,
     onAutoLayout: params.autoLayout,
     onApplyQuickTemplate: params.applyQuickTemplate,
@@ -213,6 +214,7 @@ export interface UseGraphCanvasCallbacksOptions {
   readonly sendGraphToSession: (intent: SendIntent) => Promise<void>
   readonly duplicateNodes: (nodes: AnyGraphNode[]) => void
   readonly undo: () => void
+  readonly onDismissGuide?: (() => void) | undefined
 }
 
 export function useGraphCanvasCallbacks({
@@ -267,6 +269,7 @@ export function useGraphCanvasCallbacks({
   sendGraphToSession,
   duplicateNodes,
   undo,
+  onDismissGuide,
 }: UseGraphCanvasCallbacksOptions) {
   const renameNode = useCallback((id: string) => {
     selectOnly(id)
@@ -299,14 +302,16 @@ export function useGraphCanvasCallbacks({
 
   const handleEdgeContextMenu = useCallback((e: ReactMouseEvent, edge: GraphEdge) => {
     e.preventDefault()
+    onDismissGuide?.()
     edgeLabelHistoryRef.current = false
     setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id })
-  }, [edgeLabelHistoryRef, setEdgeMenu])
+  }, [edgeLabelHistoryRef, onDismissGuide, setEdgeMenu])
 
   const handleNodeContextMenu = useCallback((e: ReactMouseEvent, n: AnyGraphNode) => {
     e.preventDefault()
+    onDismissGuide?.()
     setMenu({ x: e.clientX, y: e.clientY, nodeId: n.id })
-  }, [setMenu])
+  }, [onDismissGuide, setMenu])
 
   const handleNodeDoubleClick = useCallback((_: ReactMouseEvent, node: AnyGraphNode) => {
     if (isMaterialNode(node)) { setReaderId(node.id); return }
@@ -345,18 +350,21 @@ export function useGraphCanvasCallbacks({
   const handleDownloadAttachmentClick = useCallback(() => { void downloadAttachment() }, [downloadAttachment])
   const handleToggleGraphMenu = useCallback((x: number, y: number) => {
     if (graphMenu === undefined) {
+      onDismissGuide?.()
       listWorkspaceGraphs()
       setGraphMenu({ x, y })
     } else {
       setGraphMenu(undefined)
     }
-  }, [graphMenu, listWorkspaceGraphs, setGraphMenu])
+  }, [graphMenu, listWorkspaceGraphs, onDismissGuide, setGraphMenu])
   const handleToggleShapeMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setShapeMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setShapeMenu])
+  }, [onDismissGuide, setShapeMenu])
   const handleToggleTemplateMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setTemplateMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setTemplateMenu])
+  }, [onDismissGuide, setTemplateMenu])
   const handleOpenLinkedGraphNav = useCallback(
     (path: string, nav: 'down' | 'back' | 'switch', parentIdx?: number, focusId?: string) => {
       void openLinkedGraph(path, nav, parentIdx, focusId)
@@ -366,22 +374,26 @@ export function useGraphCanvasCallbacks({
   const handleCreateChildGraphClick = useCallback(() => { void createChildGraphForSelected() }, [createChildGraphForSelected])
   const handleAutoLayoutClick = useCallback(() => { autoLayout('auto') }, [autoLayout])
   const handleToggleLayoutMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setLayoutMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setLayoutMenu])
+  }, [onDismissGuide, setLayoutMenu])
   const handleOpenOrCloseSearch = useCallback(() => {
     if (searchOpen) closeSearch()
     else setSearchOpen(true)
   }, [closeSearch, searchOpen, setSearchOpen])
   const handleSaveClick = useCallback(() => { void save(false) }, [save])
   const handleToggleExportMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setExportMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setExportMenu])
+  }, [onDismissGuide, setExportMenu])
   const handleToggleSendMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setSendMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setSendMenu])
+  }, [onDismissGuide, setSendMenu])
   const handleToggleMoreMenu = useCallback((x: number, y: number) => {
+    onDismissGuide?.()
     setMoreMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [setMoreMenu])
+  }, [onDismissGuide, setMoreMenu])
   const handleSearchQueryChange = useCallback((value: string) => { setQuery(value); setHitIndex(0) }, [setHitIndex, setQuery])
   const handleNextHit = useCallback(() => { stepHit(1) }, [stepHit])
   const handlePreviousHit = useCallback(() => { stepHit(-1) }, [stepHit])

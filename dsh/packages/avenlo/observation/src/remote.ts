@@ -50,6 +50,16 @@ declare module '@deepseek-ai/cordis' {
 
 export type { ObservationUiRemoteOptions } from './remote-helpers.ts'
 
+/** Fresh frame age ceiling matching `packages/avenlo/voice/src/realtime-frame.ts` (`MAX_FRAME_AGE_MS`). */
+const LIVE_VIDEO_MAX_FRAME_AGE_MS = 2_000
+/** Degraded low-FPS frame age ceiling before reporting `video_unavailable`. */
+const LOW_FPS_VIDEO_MAX_FRAME_AGE_MS = 6_000
+
+type ObservationMediaState = 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+type ObservationUiStatusWithMedia = ObservationUiStatus & {
+  readonly mediaState?: ObservationMediaState
+}
+
 /**
  * Exposes live session consent status, change stream, global observation/control settings,
  * L0 ambient sense toggle, and immediate revocation to the owner's header capsule and settings page.
@@ -297,7 +307,37 @@ export class ObservationUiRemote extends TypertRemoteService {
     }
   }
 
-  private buildStatus(rawSessionId: string): ObservationUiStatus {
+  private resolveMediaState(
+    id: SessionId,
+    active: boolean,
+    liveVisionActive: boolean | undefined,
+  ): ObservationMediaState {
+    const pulse = this.ctx.get('avenloDesktopPulse') ?? this.ambient
+    const liveActive = liveVisionActive ?? pulse?.isLiveVisionActive?.(id) ?? false
+    if (!liveActive) {
+      return active ? 'video_unavailable' : 'audio_only'
+    }
+    const frame = pulse?.peekLiveFrame?.(id, undefined, { allowScreenTarget: true })
+    if (frame === undefined || frame.pngBytes.byteLength === 0) {
+      return 'video_unavailable'
+    }
+    if (
+      pulse?.isLiveFrameCurrent !== undefined
+      && !pulse.isLiveFrameCurrent(id, frame.capturedAt, frame.target, { allowScreenTarget: true })
+    ) {
+      return 'video_unavailable'
+    }
+    const ageMs = Date.now() - frame.capturedAt
+    if (ageMs >= 0 && ageMs < LIVE_VIDEO_MAX_FRAME_AGE_MS) {
+      return 'live_video'
+    }
+    if (ageMs >= LIVE_VIDEO_MAX_FRAME_AGE_MS && ageMs < LOW_FPS_VIDEO_MAX_FRAME_AGE_MS) {
+      return 'low_fps_video'
+    }
+    return 'video_unavailable'
+  }
+
+  private buildStatus(rawSessionId: string): ObservationUiStatusWithMedia {
     const id = this.requireSessionId(rawSessionId)
     const observeTargets = this.consent.activeTargets(id, 'observe')
     const controlTargets = this.consent.activeTargets(id, 'control')
@@ -308,6 +348,7 @@ export class ObservationUiRemote extends TypertRemoteService {
       : null
     const liveVisionActive = this.options.isLiveVisionActive?.(id)
     const inFlightControl = this.options.isInFlightControl?.(id)
+    const mediaState = this.resolveMediaState(id, active, liveVisionActive)
     return {
       active,
       observeTargets,
@@ -315,7 +356,7 @@ export class ObservationUiRemote extends TypertRemoteService {
       lastTarget,
       updatedAt: active ? (snapshot?.observedAt ?? null) : null,
       ...this.ambientFields(),
-      ...pickDefined({ liveVisionActive, inFlightControl }),
+      ...pickDefined({ liveVisionActive, inFlightControl, mediaState }),
     }
   }
 
@@ -325,7 +366,9 @@ export class ObservationUiRemote extends TypertRemoteService {
    * @returns Current {@link ObservationUiStatus} snapshot.
    */
   @Remote
-  status(sessionId: string, signal: AbortSignal): ObservationUiStatus {
+  status(sessionId: string, signal: AbortSignal): ObservationUiStatus & {
+    readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+  } {
     this.control(signal)
     return this.buildStatus(sessionId)
   }
@@ -336,14 +379,16 @@ export class ObservationUiRemote extends TypertRemoteService {
    * @returns Async iterable of distinct {@link ObservationUiStatus} snapshots.
    */
   @Remote({ mode: 'stream' })
-  watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus> {
+  watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus & {
+    readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+  }> {
     const combined = this.control(signal)
     const id = this.requireSessionId(sessionId)
 
     return streamObservationChanges(
       combined,
       () => this.buildStatus(id),
-      sameObservationStatus,
+      (left, right) => sameObservationStatus(left, right) && left.mediaState === right.mediaState,
       (wake) => {
         let runtimeListeners = this.sessionStatusListeners.get(id)
         if (runtimeListeners === undefined) {
@@ -467,7 +512,9 @@ export class ObservationUiRemote extends TypertRemoteService {
    * @returns Updated global/ambient privacy status summary.
    */
   @Remote
-  async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus> {
+  async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus & {
+    readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+  }> {
     const combined = this.control(signal)
     await this.toggleBooleanSetting({
       enabled,
@@ -494,6 +541,7 @@ export class ObservationUiRemote extends TypertRemoteService {
       controlTargets: [],
       lastTarget: null,
       updatedAt: null,
+      mediaState: 'audio_only',
       ...this.ambientFields(),
     }
   }
@@ -570,7 +618,9 @@ export class ObservationUiRemote extends TypertRemoteService {
    * @returns Updated {@link ObservationUiStatus} after revocation.
    */
   @Remote
-  async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus> {
+  async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus & {
+    readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+  }> {
     await this.controlReady(signal)
     const id = this.requireSessionId(sessionId)
     this.consent.revokeSession(id)

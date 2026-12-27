@@ -33,7 +33,7 @@ import { QqAgentWorkSection } from './QqAgentWorkSection.tsx'
 import { QqBehaviorSection } from './QqBehaviorSection.tsx'
 import { QqChatPanel } from './QqChatPanel.tsx'
 import qqCss from './QqCompanionPane.module.css'
-import { OwnerQqCallout, QqSubTabs } from './QqGatewayParts.tsx'
+import { OwnerQqCallout, QqSubTabs, type QqSubTabItem } from './QqGatewayParts.tsx'
 import { QqLedgerPanel } from './QqLedgerPanel.tsx'
 import { NapcatAdvancedControls, QqLoginCard } from './QqLoginCard.tsx'
 import { QqProactiveSection } from './QqProactiveSection.tsx'
@@ -114,10 +114,10 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
     }
   }, [active, state.subTab, state.auditionAudioBase64])
 
-  useEffect(() => {
-    if (!active) return
+  const loadWorkspace = useCallback((): (() => void) => {
     let cancelled = false
     const seq = ++overviewSyncSeq.current
+    dispatch({ type: 'LOAD_START' })
     void loadQqWorkspaceSnapshot(remote).then(
       (action) => {
         if (cancelled || !mountedRef.current) return
@@ -129,12 +129,22 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       },
       (err: unknown) => {
         if (!cancelled && mountedRef.current && seq === overviewSyncSeq.current) {
-          dispatch({ type: 'LOAD_UNAVAILABLE', reason: err instanceof Error ? err.message : 'qq.err.load_failed' })
+          const reason = err instanceof Error && err.message.trim() ? err.message : 'qq.err.load_failed'
+          dispatch({ type: 'LOAD_UNAVAILABLE', reason })
         }
       },
     )
     return () => { cancelled = true }
-  }, [remote, active])
+  }, [remote])
+
+  useEffect(() => {
+    if (!active) return
+    return loadWorkspace()
+  }, [active, loadWorkspace])
+
+  const handleRetryLoad = useCallback((): void => {
+    loadWorkspace()
+  }, [loadWorkspace])
 
   useEffect(() => {
     if (!active || !remote || typeof window === 'undefined') return
@@ -311,7 +321,14 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const loginSession = useQqLoginSession(remote, active, syncOverviewAfterLogin)
 
   const phase = computeSettingsFormPhase(state)
-  const phaseLabel = phase === 'unavailable' ? t.phaseUnavailable : phase === 'draft' ? t.phaseDraft : t.phaseSaved
+  const isReady = phase === 'draft' || phase === 'saved'
+  const phaseLabel = phase === 'loading'
+    ? t.loadingCardTitle
+    : phase === 'unavailable'
+      ? t.phaseUnavailable
+      : phase === 'draft'
+        ? t.phaseDraft
+        : t.phaseSaved
   const draft = state.draft
   const ov = state.overview
   const ownerAgentRunning = ov?.ownerAgentTask?.status === 'running'
@@ -490,6 +507,9 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const handleSubTabChange = useCallback((subTab: typeof state.subTab) => {
     dispatch({ type: 'SET_SUBTAB', subTab })
   }, [])
+  const handleNavigateToGateway = useCallback(() => {
+    dispatch({ type: 'SET_SUBTAB', subTab: 'gateway' })
+  }, [])
   const handleOwnerQqChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
     patchDraft({ ownerQq: event.currentTarget.value })
   }, [patchDraft])
@@ -596,7 +616,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
     })
   }, [dispatchCatchError, dispatchRpcError, remote, runScopeAction])
 
-  const biliSnap = loginSession.snapshot?.bili
   const surfControls = resolveSurfControlsView({
     surfStatus: ov?.surfStatus,
     silentLatchActive: ov?.silentLatchActive === true,
@@ -606,6 +625,23 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
     t,
   })
   const isQqConnected = ov?.gatewayStatus === 'connected' || loginSession.snapshot?.login.isLogin === true
+  const prefsLocked = !isQqConnected
+  const prefsDisabled = state.saving || prefsLocked
+  const showPrefsBody = isQqConnected || phase === 'draft'
+  const showSaveFooter = isQqConnected || phase === 'draft'
+  const showStickersTab = isQqConnected || state.stickers.length > 0
+  const showLedgerTab = isQqConnected || state.peerProfiles.length > 0
+  const subTabItems: readonly [QqSubTabItem, ...QqSubTabItem[]] = [
+    { value: 'gateway', label: t.tabGateway, id: `${navId}-gw`, panelId: `${navId}-gw-p`, dirty: phase === 'draft' },
+    { value: 'chat', label: chatT.tabChat, id: `${navId}-ch`, panelId: `${navId}-ch-p` },
+    ...(showStickersTab
+      ? [{ value: 'stickers' as const, label: t.tabStickers(state.stickers.length), id: `${navId}-st`, panelId: `${navId}-st-p` }]
+      : []),
+    ...(showLedgerTab
+      ? [{ value: 'ledger' as const, label: t.tabLedger(state.peerProfiles.length), id: `${navId}-lg`, panelId: `${navId}-lg-p` }]
+      : []),
+  ]
+  const activeSubTab = subTabItems.some(item => item.value === state.subTab) ? state.subTab : 'gateway'
   const gatewayExtra = ov?.silentLatchActive
     ? (
       <span className={qqCss.statusReadout} data-tone="warning">
@@ -621,7 +657,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       : undefined
 
   return (
-    <div className={lifeCss.stack}>
+    <div className={`${lifeCss.stack} ${qqCss.paneRoot}`}>
       {noticeOut && <p role="status" className={lifeCss.feedback}>{noticeOut}</p>}
       {state.conflictRevision !== null && (
         <div className={qqCss.conflictBar}>
@@ -632,29 +668,46 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
         </div>
       )}
 
-      {phase !== 'unavailable' && (
+      {isReady && (
         <QqSubTabs
           label={t.navAria}
-          value={state.subTab}
+          value={activeSubTab}
           onChange={handleSubTabChange}
-          items={[
-            { value: 'gateway', label: t.tabGateway, id: `${navId}-gw`, panelId: `${navId}-gw-p`, dirty: phase === 'draft' },
-            { value: 'chat', label: chatT.tabChat, id: `${navId}-ch`, panelId: `${navId}-ch-p` },
-            { value: 'stickers', label: t.tabStickers(state.stickers.length), id: `${navId}-st`, panelId: `${navId}-st-p` },
-            { value: 'ledger', label: t.tabLedger(state.peerProfiles.length), id: `${navId}-lg`, panelId: `${navId}-lg-p` },
-          ]}
+          items={subTabItems}
         />
+      )}
+
+      {phase === 'loading' && (
+        <HomeCard title={t.loadingCardTitle}>
+          <div className={qqCss.loadingPanel} role="status" aria-live="polite" aria-busy="true">
+            <div className={qqCss.loadingRow}>
+              <span className={qqCss.loadingSpinner} aria-hidden="true" />
+              <span className={lifeCss.note}>{t.loadingCardSubtitle}</span>
+            </div>
+            <div className={qqCss.skeletonStack} aria-hidden="true">
+              <span className={qqCss.skeletonLine} />
+              <span className={`${qqCss.skeletonLine} ${qqCss.skeletonLineShort}`} />
+            </div>
+          </div>
+        </HomeCard>
       )}
 
       {phase === 'unavailable' && (
         <HomeCard title={t.unavailableCardTitle} subtitle={t.unavailableCardSubtitle}>
-          <p className={lifeCss.note}>
-            {state.unavailableReason ? translateQqErrorCode(state.unavailableReason, locale) : t.unavailableFallbackNote}
-          </p>
+          <div className={qqCss.unavailableBody}>
+            <p className={lifeCss.note} role="alert">
+              {state.unavailableReason ? translateQqErrorCode(state.unavailableReason, locale) : t.unavailableFallbackNote}
+            </p>
+            <div className={lifeCss.actions}>
+              <Button size="sm" variant="outline" disabled={state.loading} onClick={handleRetryLoad}>
+                {t.retryLoadButton}
+              </Button>
+            </div>
+          </div>
         </HomeCard>
       )}
 
-      {phase !== 'unavailable' && draft && state.subTab === 'gateway' && (
+      {isReady && draft && activeSubTab === 'gateway' && (
         <div id={`${navId}-gw-p`} role="tabpanel" aria-labelledby={`${navId}-gw`} className={lifeCss.stack}>
           {remote && <QqLoginCard session={loginSession} locale={locale} t={t} />}
           {isQqConnected && !draft.ownerQq.trim() && (
@@ -663,128 +716,114 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
 
           <HomeCard
             title={t.gatewayCardTitle}
-            subtitle={t.gatewayCardSubtitle}
             extra={gatewayExtra}
           >
-            <div className={`${qqCss.sectionGroup} ${qqCss.deliveryGrid}`} role="group" aria-labelledby={deliveryHeadingId}>
-              <span id={deliveryHeadingId} className={qqCss.srOnly}>{t.deliverySectionTitle}</span>
-              <div className={qqCss.singleField}>
-                <HomeField label={t.ownerQqField}>
-                  <Input
-                    ref={ownerQqInputRef}
-                    className={homeCss.homeInput ?? ''}
-                    type="text"
-                    placeholder={t.ownerQqPlaceholder}
-                    aria-label={t.ownerQqField}
-                    value={draft.ownerQq}
-                    disabled={state.saving}
-                    onChange={handleOwnerQqChange}
-                  />
-                </HomeField>
-              </div>
-              <HomeChoices<QqDeliveryTarget>
-                label={t.deliveryGroupTitle}
-                value={draft.activeDeliveryTarget}
-                items={DELIVERY_TARGETS.map(value => ({ value, label: t.deliveryChoice(value) }))}
-                disabled={state.saving}
-                onChange={handleDeliveryTargetChange}
-              />
-              <div className={qqCss.surfToggleRow}>
-                <span className={lifeCss.note}>{gatewayCopy.surfGatewayManagedNote}</span>
-                {remote && (
-                  <div className={qqCss.inlineMetaRow}>
-                    <span className={qqCss.statusReadout} data-tone={surfControls.pillMeta.tone}>
-                      {surfControls.pillMeta.label}
-                    </span>
-                    {biliSnap && (
-                      <span className={qqCss.statusReadout} data-tone={biliSnap.loggedIn ? 'success' : 'neutral'}>
-                        {t.login.biliInlineStatus(biliSnap.loggedIn, biliSnap.uname)}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className={qqCss.inlineLink}
-                      onClick={() => { dispatch({ type: 'SET_SUBTAB', subTab: 'ledger' }) }}
-                    >
-                      {t.login.manageBiliLink}
-                    </button>
+            {prefsLocked && (
+              <p className={qqCss.prefsLockedNotice} role="status">
+                {gatewayCopy.prefsLockedNotice}
+              </p>
+            )}
+            {showPrefsBody && (
+              <div
+                className={qqCss.prefsBody}
+                data-locked={prefsLocked ? 'true' : undefined}
+                aria-disabled={prefsLocked ? 'true' : undefined}
+              >
+                <div className={`${qqCss.sectionGroup} ${qqCss.deliveryGrid}`} role="group" aria-labelledby={deliveryHeadingId}>
+                  <span id={deliveryHeadingId} className={qqCss.srOnly}>{t.deliverySectionTitle}</span>
+                  <div className={qqCss.singleField}>
+                    <HomeField label={t.ownerQqField}>
+                      <Input
+                        ref={ownerQqInputRef}
+                        className={homeCss.homeInput ?? ''}
+                        type="text"
+                        placeholder={t.ownerQqPlaceholder}
+                        aria-label={t.ownerQqField}
+                        value={draft.ownerQq}
+                        disabled={prefsDisabled}
+                        onChange={handleOwnerQqChange}
+                      />
+                    </HomeField>
                   </div>
-                )}
+                  <HomeChoices<QqDeliveryTarget>
+                    label={t.deliveryGroupTitle}
+                    value={draft.activeDeliveryTarget}
+                    items={DELIVERY_TARGETS.map(value => ({ value, label: t.deliveryChoice(value) }))}
+                    disabled={prefsDisabled}
+                    onChange={handleDeliveryTargetChange}
+                  />
+                  {primaryErrorEntries.map(([k, code]) => (
+                    <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
+                  ))}
+                </div>
+
+                <QqBehaviorSection
+                  locale={locale}
+                  draft={draft}
+                  disabled={prefsDisabled}
+                  disconnected={prefsLocked}
+                  onPatch={patchDraft}
+                />
+
+                <QqAgentWorkSection
+                  locale={locale}
+                  remote={remote}
+                  draft={draft}
+                  task={ov?.ownerAgentTask}
+                  availableSessions={ov?.availableAgentSessions ?? []}
+                  disabled={prefsDisabled}
+                  fieldErrors={agentWorkErrorEntries}
+                  onPatch={patchDraft}
+                  onTaskUpdated={handleTaskUpdated}
+                />
+
+                <QqProactiveSection
+                  locale={locale}
+                  remote={remote}
+                  draft={draft}
+                  status={ov?.proactiveStatus}
+                  disabled={prefsDisabled}
+                  disconnected={prefsLocked}
+                  fieldErrors={proactiveErrorEntries}
+                  onPatch={patchDraft}
+                  onStatusUpdated={handleProactiveStatusUpdated}
+                />
+
+                <QqVoiceSection
+                  locale={locale}
+                  t={t}
+                  draft={draft}
+                  disabled={prefsDisabled}
+                  auditioning={auditioning}
+                  auditionDisabled={prefsDisabled || auditioning || hasErrors}
+                  nativeSilkAvailable={ov?.ttsConfig.nativeSilkAvailable}
+                  hasSavedApiKey={ov?.ttsConfig.hasApiKey === true}
+                  voiceErrorEntries={voiceErrorEntries}
+                  auditionAudioBase64={state.auditionAudioBase64}
+                  audioRef={audioRef}
+                  onAudition={runAudition}
+                  onPatch={patchDraft}
+                />
               </div>
-              {primaryErrorEntries.map(([k, code]) => (
-                <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
-              ))}
-            </div>
+            )}
 
-            <QqBehaviorSection
-              locale={locale}
-              draft={draft}
-              disabled={state.saving}
-              onPatch={patchDraft}
-            />
-
-            <QqAgentWorkSection
-              locale={locale}
-              remote={remote}
-              draft={draft}
-              task={ov?.ownerAgentTask}
-              availableSessions={ov?.availableAgentSessions ?? []}
-              disabled={state.saving}
-              fieldErrors={agentWorkErrorEntries}
-              onPatch={patchDraft}
-              onTaskUpdated={handleTaskUpdated}
-            />
-
-            <QqProactiveSection
-              locale={locale}
-              remote={remote}
-              draft={draft}
-              status={ov?.proactiveStatus}
-              disabled={state.saving}
-              fieldErrors={proactiveErrorEntries}
-              onPatch={patchDraft}
-              onStatusUpdated={handleProactiveStatusUpdated}
-            />
-
-            <QqVoiceSection
-              locale={locale}
-              t={t}
-              draft={draft}
-              disabled={state.saving}
-              auditioning={auditioning}
-              auditionDisabled={state.saving || auditioning || hasErrors}
-              nativeSilkAvailable={ov?.ttsConfig.nativeSilkAvailable}
-              hasSavedApiKey={ov?.ttsConfig.hasApiKey === true}
-              voiceErrorEntries={voiceErrorEntries}
-              auditionAudioBase64={state.auditionAudioBase64}
-              audioRef={audioRef}
-              onAudition={runAudition}
-              onPatch={patchDraft}
-            />
-
-            <div className={qqCss.saveFooter}>
-              <span className={qqCss.statusReadout} data-tone={phase === 'draft' ? 'warning' : 'success'}>
-                {phaseLabel}
-              </span>
-              <div className={lifeCss.actions}>
-                <Button
-                  variant="outline"
-                  disabled={state.saving || phase !== 'draft'}
-                  onClick={handleDiscardDraft}
-                >
-                  {t.discardDraftButton}
-                </Button>
-                <Button variant={saveDisabled ? 'outline' : 'primary'} disabled={saveDisabled} onClick={saveDraft}>
-                  {t.saveSettingsButton}
-                </Button>
+            {showSaveFooter && (
+              <div className={qqCss.saveFooter}>
+                <span className={qqCss.statusReadout} data-tone={phase === 'draft' ? 'warning' : 'success'}>
+                  {phaseLabel}
+                </span>
+                <div className={lifeCss.actions}>
+                  <Button variant="outline" disabled={state.saving || phase !== 'draft'} onClick={handleDiscardDraft}>
+                    {t.discardDraftButton}
+                  </Button>
+                  <Button variant={saveDisabled ? 'outline' : 'primary'} disabled={saveDisabled} onClick={saveDraft}>
+                    {t.saveSettingsButton}
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
 
-            <details
-              className={qqCss.disclosure}
-              open={advancedOpen}
-              onToggle={(e) => { setAdvancedOpen(e.currentTarget.open) }}
-            >
+            <details className={qqCss.disclosure} open={advancedOpen} onToggle={(e) => { setAdvancedOpen(e.currentTarget.open) }}>
               <summary>{t.advancedSettingsSummary(loginSession.snapshot?.mode ?? 'managed')}</summary>
               <div className={qqCss.disclosureBody}>
                 <div className={qqCss.subHeader}>
@@ -792,25 +831,9 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                   <p className={lifeCss.note}>{t.advancedGatewayHint}</p>
                 </div>
                 <div className={qqCss.formGrid}>
-                  <TextField
-                    label={t.wsUrlField}
-                    value={draft.wsUrl}
-                    disabled={state.saving}
-                    onChange={handleWsUrlChange}
-                  />
-                  <TextField
-                    label={t.botQqField}
-                    value={draft.botQq}
-                    disabled={state.saving}
-                    onChange={handleBotQqChange}
-                  />
-                  <TextField
-                    label={t.oneBotTokenField}
-                    type="password"
-                    value={draft.oneBotTokenInput}
-                    disabled={state.saving}
-                    onChange={handleOneBotTokenChange}
-                  />
+                  <TextField label={t.wsUrlField} value={draft.wsUrl} disabled={state.saving} onChange={handleWsUrlChange} />
+                  <TextField label={t.botQqField} value={draft.botQq} disabled={state.saving} onChange={handleBotQqChange} />
+                  <TextField label={t.oneBotTokenField} type="password" value={draft.oneBotTokenInput} disabled={state.saving} onChange={handleOneBotTokenChange} />
                 </div>
                 {ov?.hasOneBotToken && (
                   <Checkbox
@@ -823,7 +846,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                 {advancedErrorEntries.map(([k, code]) => (
                   <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
                 ))}
-
                 {remote && <NapcatAdvancedControls session={loginSession} locale={locale} t={t} />}
               </div>
             </details>
@@ -831,64 +853,37 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
         </div>
       )}
 
-      {phase !== 'unavailable' && state.subTab === 'chat' && (
+      {isReady && activeSubTab === 'chat' && (
         <QqChatPanel
-          panelId={`${navId}-ch-p`}
-          tabId={`${navId}-ch`}
-          remote={remote}
-          locale={locale}
-          gatewayStatus={ov?.gatewayStatus ?? 'disconnected'}
-          isLoggedIn={isQqConnected}
+          panelId={`${navId}-ch-p`} tabId={`${navId}-ch`} remote={remote} locale={locale}
+          gatewayStatus={ov?.gatewayStatus ?? 'disconnected'} isLoggedIn={isQqConnected}
+          onNavigateToGateway={handleNavigateToGateway}
         />
       )}
 
-      {phase !== 'unavailable' && state.subTab === 'stickers' && (
+      {isReady && activeSubTab === 'stickers' && (
         <QqStickersPanel
-          panelId={`${navId}-st-p`}
-          tabId={`${navId}-st`}
-          remote={remote}
-          locale={locale}
-          t={t}
-          stickers={state.stickers}
-          stickersTotal={ov?.counts.stickersTotal ?? state.stickers.length}
-          stickerFilter={state.stickerFilter}
-          busyStickerIds={busyStickerIds}
-          onSelectFilterTag={handleSelectFilterTag}
-          onTogglePin={handleToggleStickerPin}
-          onToggleNoRandom={handleToggleStickerNoRandom}
-          onDeleteSticker={handleDeleteSticker}
-          onStickerUpdated={handleUpsertSticker}
-          onStickerUploaded={handleUpsertSticker}
+          panelId={`${navId}-st-p`} tabId={`${navId}-st`} remote={remote} locale={locale} t={t}
+          stickers={state.stickers} stickersTotal={ov?.counts.stickersTotal ?? state.stickers.length}
+          stickerFilter={state.stickerFilter} busyStickerIds={busyStickerIds}
+          onSelectFilterTag={handleSelectFilterTag} onTogglePin={handleToggleStickerPin}
+          onToggleNoRandom={handleToggleStickerNoRandom} onDeleteSticker={handleDeleteSticker}
+          onStickerUpdated={handleUpsertSticker} onStickerUploaded={handleUpsertSticker}
           onUploadBatchComplete={handleUploadBatchComplete}
         />
       )}
 
-      {phase !== 'unavailable' && state.subTab === 'ledger' && (
+      {isReady && activeSubTab === 'ledger' && (
         <QqLedgerPanel
-          panelId={`${navId}-lg-p`}
-          tabId={`${navId}-lg`}
-          remote={remote}
-          locale={locale}
-          t={t}
-          loginSession={loginSession}
-          overview={ov}
-          surfItems={state.surfItems}
-          peerProfiles={state.peerProfiles}
-          surfPillMeta={surfControls.pillMeta}
-          surfSkipReason={surfControls.skipReason}
-          savingSurf={state.saving}
-          triggeringPlatform={triggeringSurfPlatform}
-          biliTriggerDisabled={surfControls.biliDisabled}
-          biliTriggerTitle={surfControls.biliTitle}
-          douyinTriggerDisabled={surfControls.douyinDisabled}
-          douyinTriggerTitle={surfControls.douyinTitle}
-          busyScopeKeys={busyScopeKeys}
-          refreshingLedger={refreshingLedger}
-          onRefreshLedger={refreshLedger}
-          onToggleSurfEnabled={handleToggleSurfEnabled}
-          onChangeSurfFrameCount={handleChangeSurfFrameCount}
-          onTriggerSurfNow={runTriggerSurfNow}
-          onClearSocialScope={handleClearSocialScope}
+          panelId={`${navId}-lg-p`} tabId={`${navId}-lg`} remote={remote} locale={locale} t={t}
+          loginSession={loginSession} overview={ov} surfItems={state.surfItems} peerProfiles={state.peerProfiles}
+          surfPillMeta={surfControls.pillMeta} surfSkipReason={surfControls.skipReason} savingSurf={state.saving}
+          triggeringPlatform={triggeringSurfPlatform} biliTriggerDisabled={surfControls.biliDisabled}
+          biliTriggerTitle={surfControls.biliTitle} douyinTriggerDisabled={surfControls.douyinDisabled}
+          douyinTriggerTitle={surfControls.douyinTitle} busyScopeKeys={busyScopeKeys}
+          refreshingLedger={refreshingLedger} onRefreshLedger={refreshLedger}
+          onToggleSurfEnabled={handleToggleSurfEnabled} onChangeSurfFrameCount={handleChangeSurfFrameCount}
+          onTriggerSurfNow={runTriggerSurfNow} onClearSocialScope={handleClearSocialScope}
         />
       )}
     </div>

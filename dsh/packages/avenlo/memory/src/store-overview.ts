@@ -16,7 +16,7 @@ import type {
   MemoryOwnerFilter, MemoryOwnerQuery, MemoryPreference, MemoryProposal,
   MemoryRecallStrategy, MemoryRecord, MemoryScope, MemoryView, RecentNote,
 } from './types.ts'
-import { factDependency, memoryValidity } from './validity.ts'
+import { factDependency, isRecordValidBiTemporal, memoryValidity } from './validity.ts'
 
 /** 跨工作区按需检索返回的单条命中结果。 */
 export interface CrossWorkspaceRecallHit {
@@ -830,13 +830,18 @@ export function rankCrossWorkspaceRecords(params: {
   readonly resolvedView: MemoryView
   readonly tokensFor: (item: MemoryRecord) => readonly WeightedToken[]
   readonly limit: number
+  readonly nowMs?: number
 }): CrossWorkspaceRecallHit[] {
-  const { memories, query, resolvedView, tokensFor, limit } = params
+  const { memories, query, resolvedView, tokensFor, limit, nowMs = Date.now() } = params
+  if (resolvedView.lens === 'incognito' || resolvedView.lens === 'workspace') return []
   const trimmed = query.trim()
   if (trimmed.length === 0) return []
+  const nowIso = new Date(nowMs).toISOString()
   const active = memoryValidity(memories)
   const foreign = memories.records.filter(row =>
     active(row.id)
+    && isRecordValidBiTemporal(row, {}, nowIso)
+    && resolvedView.mutedIds?.has(row.id) !== true
     && row.scope.kind === 'workspace'
     && row.scope.workspaceId !== resolvedView.workspaceId
     && row.mastery !== 'mastered'

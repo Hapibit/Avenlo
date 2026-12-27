@@ -148,7 +148,7 @@ describe('Memory 3.0 Consumer UI (MemScenesBar + MemoryProspectivePanel + Symmet
     fireEvent.change(screen.getByPlaceholderText('触发条件（如：写周报、发布上线）'), { target: { value: '上线发布' } })
     fireEvent.change(screen.getByPlaceholderText('触发后提醒我做什么（如：附上性能指标）'), { target: { value: '核对数据库备份' } })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '添加前瞻提醒' }))
+      fireEvent.click(screen.getByRole('button', { name: '添加提醒' }))
     })
 
     await waitFor(() => {
@@ -173,5 +173,21 @@ describe('Memory 3.0 Consumer UI (MemScenesBar + MemoryProspectivePanel + Symmet
     await waitFor(() => {
       expect(removeTrigger).toHaveBeenCalledWith('pm-2', expect.any(AbortSignal))
     })
+  })
+
+  it('hides MemoryProspectivePanel when hideWhenEmpty is set and there are no reminders', async () => {
+    const listTriggers = vi.fn(async () => [])
+    const view = render(
+      <MemoryProspectivePanel
+        t={t}
+        hideWhenEmpty
+        listTriggers={listTriggers}
+        addTrigger={vi.fn()}
+        resolveTrigger={vi.fn()}
+        removeTrigger={vi.fn()}
+      />,
+    )
+    await waitFor(() => { expect(listTriggers).toHaveBeenCalledTimes(1) })
+    expect(view.container.querySelector('[data-avenlo-prospective-panel]')).toBeNull()
   })
 })

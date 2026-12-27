@@ -6,12 +6,16 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { AssembleContext, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { bucketDesktopPulseMinutes, type ExpressionContextOptions } from './context.ts'
+import { CompanionCoreDb } from './core-db-client.ts'
 import { extractSessionBlockText, isGenuineDesktopHumanUserSource } from './cross-surface-growth-material.ts'
-import { extractExplicitOwnerPromise } from './owner-promise-extract.ts'
+import { extractAssistantPromise, extractExplicitOwnerPromise } from './owner-promise-extract.ts'
+import { countActiveSharedMemories, recordDesktopChatTurn } from './relationship-metrics.ts'
 import {
+  isAvenloCoreDbPort,
+  readCoreDbPort,
+  readCoreDbReadOnlyPort,
   readDesktopPulseService,
   readMemoryContextService,
-  readMemoryDigestService,
   readVoiceProbeService,
 } from './service-contracts.ts'
 import {
@@ -29,11 +33,11 @@ import type { CompanionOwnerChatPromiseInput, CompanionSnapshot } from './types.
 
 export { isPersonalHistoryIsolatedLens, readMemorySessionLens, type CompanionMemoryLens }
 
-/** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点与易变 `updatedAt` 时间戳，杜绝 KV-Cache 漂移）。 */
-export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current' | 'updatedAt'>
+/** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点、易变 `updatedAt` 时间戳与 `lastSource`，杜绝 KV-Cache 漂移）。 */
+export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current' | 'updatedAt' | 'lastSource'>
 
-/** 投射至全局 `pluginState` 的离散模拟生理载荷（剥离连续 `current` 浮点，保留离散标签与体感提示）。 */
-export type CompanionPluginStateVitals = Omit<NonNullable<CompanionSnapshot['vitals']>, 'current'>
+/** 投射至全局 `pluginState` 的离散模拟生理载荷（剥离连续 `current` 浮点、易变 `updatedAt` 时间戳与 `lastSource`，保留离散标签与体感提示）。 */
+export type CompanionPluginStateVitals = Omit<NonNullable<CompanionSnapshot['vitals']>, 'current' | 'updatedAt' | 'lastSource'>
 
 /** 投射至全局 `pluginState` 的离散搭子快照（不改动原始 `CompanionSnapshot` 精确数值）。 */
 export type CompanionPluginStateSnapshot = Omit<CompanionSnapshot, 'mood' | 'vitals'> & {
@@ -132,14 +136,17 @@ export function readSanitizedDesktopPulse(ctx: Context): ExpressionContextOption
 
 const SHARED_MEMORY_COUNT_TTL_MS = 60_000
 
-/** 创建带 60s TTL 与变更订阅自动失效的跨会话脱敏记忆条数只读读取器。 */
-export function createSharedMemoryCountReader(ctx: Context): {
+/** 创建带 60s TTL 与变更订阅自动失效的长期活跃共享记忆总数读取器（直接查 `avenlo-core.sqlite` `memories` 表，无 12 条 / 7 天窗截断）。 */
+export function createSharedMemoryCountReader(
+  ctx: Context,
+  fallbackCoreDb?: CompanionCoreDb,
+): {
   read(now?: number): number
   invalidate(): void
   dispose(): void
 } {
-  let cached: { count: number; fetchedAt: number; serviceRef: unknown } | undefined
-  let subscribedService: unknown
+  let cached: { count: number; fetchedAt: number; dbRef: unknown; version: string } | undefined
+  let subscribedDb: unknown
   let unsubscribe: (() => void) | undefined
 
   const clearSubscription = (): void => {
@@ -151,7 +158,7 @@ export function createSharedMemoryCountReader(ctx: Context): {
       }
       unsubscribe = undefined
     }
-    subscribedService = undefined
+    subscribedDb = undefined
   }
 
   const invalidate = (): void => {
@@ -161,44 +168,45 @@ export function createSharedMemoryCountReader(ctx: Context): {
   return {
     read(now = Date.now()): number {
       const safeNow = Number.isFinite(now) ? now : Date.now()
-      const service = readMemoryDigestService(ctx)
-      if (service === undefined) {
+      const db = readCoreDbPort(ctx) ?? readCoreDbReadOnlyPort(ctx) ?? fallbackCoreDb
+      if (db === undefined) {
         clearSubscription()
         cached = undefined
         return 0
       }
-      if (service !== subscribedService) {
+      if (db !== subscribedDb) {
         clearSubscription()
         cached = undefined
-        subscribedService = service
-        if (typeof service.subscribe === 'function') {
+        subscribedDb = db
+        if (isAvenloCoreDbPort(db)) {
           try {
-            const unsub: unknown = service.subscribe(invalidate)
-            if (typeof unsub === 'function') {
-              unsubscribe = () => { (unsub as () => void)() }
-            }
+            unsubscribe = db.subscribeDomainChanged((event) => {
+              if (event.domain === 'memory') invalidate()
+            })
           } catch (subErr) {
-            ctx.logger.debug('companion: shared memory digest subscribe skipped: %s', subErr)
+            ctx.logger.debug('companion: shared memory domain subscribe skipped: %s', subErr)
           }
         }
       }
+      const version = db instanceof CompanionCoreDb
+        ? db.getChangeStamp()
+        : isAvenloCoreDbPort(db)
+          ? String(db.getSqliteDataVersion())
+          : ''
       if (
         cached !== undefined
-        && cached.serviceRef === service
+        && cached.dbRef === db
+        && cached.version === version
         && safeNow >= cached.fetchedAt
         && safeNow - cached.fetchedAt < SHARED_MEMORY_COUNT_TTL_MS
       ) {
         return cached.count
       }
-      try {
-        const items: unknown = service.getPetDigest(safeNow, { maxItems: 12 })
-        const count = Array.isArray(items) ? items.length : 0
-        cached = { count, fetchedAt: safeNow, serviceRef: service }
-        return count
-      } catch (memoryErr) {
-        ctx.logger.debug('companion: shared memory digest read degraded: %s', memoryErr)
-        return cached?.serviceRef === service ? cached.count : 0
-      }
+      const count = countActiveSharedMemories(db, (memoryErr) => {
+        ctx.logger.debug('companion: shared memory count read degraded: %s', memoryErr)
+      })
+      cached = { count, fetchedAt: safeNow, dbRef: db, version }
+      return count
     },
     invalidate,
     dispose(): void {
@@ -206,6 +214,39 @@ export function createSharedMemoryCountReader(ctx: Context): {
       cached = undefined
     },
   }
+}
+
+/**
+ * 监听桌面根会话真实人类聊天消息，单调递增关系成长中的电脑聊天轮次与活跃日期。
+ * 跳过子代理、QQ 桥接、语音转写（`voice-final`）、Skydive 续步、静默模式及无痕/工作区隔离会话。
+ */
+export function maybeRecordDesktopChatTurn(params: {
+  readonly ctx: Context
+  readonly store: CompanionStore
+  readonly session: { readonly id: string; readonly header: { readonly origin?: string } }
+  readonly event: SessionEvent
+  readonly signal: AbortSignal
+  readonly onRecorded: () => void
+}): void {
+  const { ctx, store, session, event, signal, onRecorded } = params
+  if (signal.aborted || session.header.origin === 'subagent') return
+  if (event.type !== 'user/message') return
+  const agents = ctx.get('agents')
+  if (agents !== undefined && !listLiveRootAgents(ctx).some(root => root.session.id === session.id)) return
+  const source = event.data.source
+  if (!isGenuineDesktopHumanUserSource(source)) return
+  if ('form' in source && source.form === 'voice-final') return
+  if (store.silent()) return
+  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
+  if (extractSessionBlockText(event.data.content).length === 0) return
+  const recorded = recordDesktopChatTurn(
+    store.coreDb(),
+    event.time > 0 ? event.time : Date.now(),
+    (error) => {
+      ctx.logger.debug('companion: desktop chat turn count skipped: %s', error)
+    },
+  )
+  if (recorded) onRecorded()
 }
 
 /** 探测当前是否存在进行中的实时语音通话。 */
@@ -351,23 +392,33 @@ export function zeroCompanionContinuousFloats(payload: CompanionPluginStatePaylo
 }
 
 /**
- * 将投射至 `pluginState` 的模拟心情与生理快照剥离连续 `current` 浮点与易变 `mood.updatedAt`，并过滤已由 `<companion_expression>` 独立投影的
- * `subjective_insight` 避免双写，不改动原始 Store 精确快照。
+ * 将投射至 `pluginState` 的模拟心情与生理快照剥离连续 `current` 浮点、易变 `updatedAt` 时间戳与 `lastSource`，
+ * 并过滤已由 `<companion_expression>` 独立投影的 `subjective_insight` 避免双写，不改动原始 Store 精确快照。
  * @param snapshot - `CompanionStore.snapshot()` 返回的已结算全局快照。
- * @returns 不含连续 `current` 浮点与 `mood.updatedAt` 的离散全局快照副本。
+ * @returns 不含连续 `current` 浮点、`updatedAt` 与 `lastSource` 的离散全局快照副本。
  */
 export function quantizeCompanionSnapshotForPluginState(snapshot: CompanionSnapshot): CompanionPluginStateSnapshot {
   const dedupedGrowth = snapshot.growth.filter(item => item.stream !== 'subjective_insight')
-  const { current: _moodCurrent, updatedAt: _moodUpdatedAt, ...moodWithoutCurrent } = snapshot.mood
+  const {
+    current: _moodCurrent,
+    updatedAt: _moodUpdatedAt,
+    lastSource: _moodLastSource,
+    ...moodStable
+  } = snapshot.mood
   if (snapshot.vitals === undefined) {
-    return { ...snapshot, growth: dedupedGrowth, mood: moodWithoutCurrent }
+    return { ...snapshot, growth: dedupedGrowth, mood: moodStable }
   }
-  const { current: _vitalsCurrent, ...vitalsWithoutCurrent } = snapshot.vitals
+  const {
+    current: _vitalsCurrent,
+    updatedAt: _vitalsUpdatedAt,
+    lastSource: _vitalsLastSource,
+    ...vitalsStable
+  } = snapshot.vitals
   return {
     ...snapshot,
     growth: dedupedGrowth,
-    mood: moodWithoutCurrent,
-    vitals: vitalsWithoutCurrent,
+    mood: moodStable,
+    vitals: vitalsStable,
   }
 }
 
@@ -426,6 +477,53 @@ export async function reconcileStartupMemoryEvidence(params: {
  * 静默模式、主动度为 0、`promiseEnabled: false` 与无痕/工作区隔离会话。
  * @param params - 宿主上下文、搭子存储、会话元数据、会话事件、生命周期取消信号与成功落盘通知回调。
  */
+/** 判断会话事件是否属于桌面非语音真实人类对话消息（用于界定搭子回复承诺归属）。 */
+export function isDesktopPromiseHumanUserEvent(event: SessionEvent): boolean {
+  if (event.type !== 'user/message') return false
+  const source = event.data.source
+  if (!isGenuineDesktopHumanUserSource(source)) return false
+  return !('form' in source && source.form === 'voice-final')
+}
+
+/**
+ * 监听桌面根会话真实人类对话后的搭子回复，自动捕获她明确答应主人的高置信度承诺。
+ */
+export function maybeCaptureDesktopAssistantPromise(params: {
+  readonly ctx: Context
+  readonly store: CompanionStore
+  readonly session: { readonly id: string; readonly header: { readonly origin?: string } }
+  readonly event: SessionEvent
+  readonly signal: AbortSignal
+  readonly onRecorded: () => void
+}): void {
+  const { ctx, store, session, event, signal, onRecorded } = params
+  if (signal.aborted || session.header.origin === 'subagent') return
+  if (event.type !== 'assistant/message') return
+  const agents = ctx.get('agents')
+  if (agents !== undefined && !listLiveRootAgents(ctx).some(root => root.session.id === session.id)) return
+  if (store.silent() || store.proactivity() === 0 || !store.lifeSettings().promiseEnabled) return
+  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
+  const text = extractSessionBlockText(event.data.message.content)
+  if (text.length === 0) return
+  const extracted = extractAssistantPromise(text)
+  if (extracted === null) return
+  const callId = `desktop:assistant:${session.id}:${String(event.seq)}`
+  const isAborted = (): boolean => signal.aborted
+  void store.recordVoiceCommitment({
+    sessionId: session.id,
+    text: extracted,
+    callId,
+    at: Date.now(),
+    source: DESKTOP_OWNER_PROMISE_SOURCE,
+  }, signal).then((recorded) => {
+    if (recorded && !isAborted()) onRecorded()
+  }).catch((error: unknown) => {
+    if (!isAborted()) {
+      ctx.logger.warn('companion: desktop assistant promise capture failed: %s', error)
+    }
+  })
+}
+
 export function maybeCaptureDesktopOwnerPromise(params: {
   readonly ctx: Context
   readonly store: CompanionStore
@@ -488,7 +586,9 @@ export async function recordOwnerChatPromiseThroughStore(params: {
   }
   const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
   if (sessionId.length > 0 && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, sessionId))) return false
-  const extracted = extractExplicitOwnerPromise(input.text)
+  const extracted = input.role === 'assistant'
+    ? extractAssistantPromise(input.text)
+    : extractExplicitOwnerPromise(input.text)
   if (extracted === null) return false
   const source = typeof input.source === 'string' && input.source.trim().length > 0
     ? input.source.trim()

@@ -19,18 +19,16 @@ interface TokenUsageRemoteClient {
     input?: TokenUsageOverviewQuery,
     signal?: AbortSignal,
   ): Promise<RemoteResult<TokenUsageOverview>>
-  getDayDetail(
+  getDayDetail?(
     day: string,
     signal?: AbortSignal,
   ): Promise<RemoteResult<TokenUsageDayDetail>>
-  watchChanges(signal?: AbortSignal): AsyncIterable<number>
+  watchChanges?(signal?: AbortSignal): AsyncIterable<number>
 }
 
 function isTokenUsageRemoteClient(value: unknown): value is TokenUsageRemoteClient {
   if (typeof value !== 'object' || value === null) return false
   return typeof Reflect.get(value, 'getOverview') === 'function'
-    && typeof Reflect.get(value, 'getDayDetail') === 'function'
-    && typeof Reflect.get(value, 'watchChanges') === 'function'
 }
 
 function optionalTokenUsageRemote(ctx: Context): TokenUsageRemoteClient | undefined {
@@ -39,10 +37,24 @@ function optionalTokenUsageRemote(ctx: Context): TokenUsageRemoteClient | undefi
 }
 
 function unwrapRemoteResult<T>(reply: RemoteResult<T>): T {
-  if (!reply.ok) {
-    throw new Error(reply.error.message || 'Token usage remote request failed')
+  const raw: unknown = reply
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('Token usage remote returned an invalid response')
   }
-  return reply.value
+  const ok: unknown = Reflect.get(raw, 'ok')
+  if (typeof ok !== 'boolean') {
+    throw new Error('Token usage remote returned an invalid response')
+  }
+  if (!ok) {
+    const errorObj: unknown = Reflect.get(raw, 'error')
+    const message: unknown = typeof errorObj === 'object' && errorObj !== null ? Reflect.get(errorObj, 'message') : undefined
+    throw new Error(typeof message === 'string' && message.length > 0 ? message : 'Token usage remote request failed')
+  }
+  const value: unknown = Reflect.get(raw, 'value')
+  if (value === undefined || value === null) {
+    throw new Error('Token usage remote returned an empty response')
+  }
+  return value as T
 }
 
 function createTokenUsageInjected(ctx: Context): TokenUsagePageInjected {
@@ -57,7 +69,9 @@ function createTokenUsageInjected(ctx: Context): TokenUsagePageInjected {
     },
     loadDayDetail: async (day, signal) => {
       const remote = optionalTokenUsageRemote(ctx)
-      if (remote === undefined) throw new Error('avenloTokenUsage remote unavailable')
+      if (remote === undefined || typeof remote.getDayDetail !== 'function') {
+        throw new Error('avenloTokenUsage.getDayDetail remote unavailable')
+      }
       return unwrapRemoteResult(await remote.getDayDetail(day, signal))
     },
     subscribeChanges: (onChanged, signal) => {
@@ -66,12 +80,13 @@ function createTokenUsageInjected(ctx: Context): TokenUsagePageInjected {
         attempt?.abort()
         if (signal.aborted) return
         const remote = optionalTokenUsageRemote(ctx)
-        if (remote === undefined) return
+        if (remote === undefined || typeof remote.watchChanges !== 'function') return
+        const watchChanges = remote.watchChanges.bind(remote)
         attempt = new AbortController()
         const combined = AbortSignal.any([signal, attempt.signal])
         void (async () => {
           try {
-            for await (const _rev of remote.watchChanges(combined)) {
+            for await (const _rev of watchChanges(combined)) {
               if (combined.aborted) return
               onChanged()
             }

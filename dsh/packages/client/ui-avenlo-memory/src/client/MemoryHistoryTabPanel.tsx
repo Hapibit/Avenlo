@@ -29,8 +29,13 @@ import {
 import type { CompanionSettingsActions, MemoryPageView } from './types.ts'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
+import evo from './GrowthEvolution.module.css'
 
 type TranslateFn = PropsLocale<typeof NS>['t']
+
+function formatTabLabel(label: string, count: number): string {
+  return count > 0 ? `${label} ${count}` : label
+}
 
 /** Props for {@link MemoryHistoryTabPanel}. */
 export interface MemoryHistoryTabPanelProps {
@@ -143,6 +148,70 @@ export function MemoryHistoryTabPanel({
     </div>
   ) : null
 
+  const maintenanceButtons = (
+    <>
+      <Tooltip
+        label={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
+        side="bottom"
+        portal
+        openOnClick={reviewSessionId === undefined}
+      >
+        <span tabIndex={reviewSessionId === undefined ? 0 : undefined}>
+          <Button
+            size="sm"
+            variant="outline"
+            className={css.reviewButton}
+            title={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
+            disabled={!ready || !hasRequestReview || reviewSessionId === undefined}
+            onClick={onRequestReviewClick}
+          >
+            {t('memoryReviewAction')}
+          </Button>
+        </span>
+      </Tooltip>
+      <Button
+        size="sm"
+        variant="outline"
+        className={css.reviewButton}
+        title={t('ledgerHint')}
+        disabled={!ready || !hasVerifyLedger}
+        onClick={onVerifyLedgerClick}
+      >
+        {t('ledgerAction')}
+      </Button>
+    </>
+  )
+
+  const maintenanceReports = (
+    <>
+      {ledgerReport !== null && (
+        <section className={css.reviewResult} aria-label={t('ledgerTitle')}>
+          <header>
+            <strong>{t('ledgerTitle')}</strong>
+            <button type="button" className={css.inlineActionButton} onClick={onCloseLedgerReport}>
+              {t('memoryReviewClose')}
+            </button>
+          </header>
+          {ledgerReport.ok
+            ? <p>{t('ledgerOk', { records: ledgerReport.records, drafts: ledgerReport.drafts, evolutions: ledgerReport.evolutions })}</p>
+            : <><p>{t('ledgerIssues', { count: ledgerReport.issues.length })}</p><ul>{ledgerReport.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></>}
+        </section>
+      )}
+      {reviewResult !== null && (
+        <section className={css.reviewResult} aria-label={t('memoryReviewTitle')}>
+          <header>
+            <strong>{t('memoryReviewTitle')}</strong>
+            <button type="button" className={css.inlineActionButton} onClick={onCloseReviewResult}>
+              {t('memoryReviewClose')}
+            </button>
+          </header>
+          <small className={css.muted}>{t('memoryReviewScopeNote')}</small>
+          {reviewResult === '' ? <p>{t('memoryReviewEmpty')}</p> : <pre>{reviewResult}</pre>}
+        </section>
+      )}
+    </>
+  )
+
   const historyTools = (
     <>
       {owner && (
@@ -160,79 +229,25 @@ export function MemoryHistoryTabPanel({
                 onChange={onSearchInputChange}
               />
             </div>
-            <Tooltip
-              label={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
-              side="bottom"
-              portal
-              openOnClick={reviewSessionId === undefined}
-            >
-              <span tabIndex={reviewSessionId === undefined ? 0 : undefined}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className={css.reviewButton}
-                  title={reviewSessionId === undefined ? t('memoryReviewNeedSession') : t('memoryReviewHint')}
-                  disabled={!ready || !hasRequestReview || reviewSessionId === undefined}
-                  onClick={onRequestReviewClick}
-                >
-                  {t('memoryReviewAction')}
-                </Button>
-              </span>
-            </Tooltip>
-            <Button
-              size="sm"
-              variant="outline"
-              className={css.reviewButton}
-              title={t('ledgerHint')}
-              disabled={!ready || !hasVerifyLedger}
-              onClick={onVerifyLedgerClick}
-            >
-              {t('ledgerAction')}
-            </Button>
+            {maintenanceButtons}
           </div>
-          {ledgerReport !== null && (
-            <section className={css.reviewResult} aria-label={t('ledgerTitle')}>
-              <header>
-                <strong>{t('ledgerTitle')}</strong>
-                <button type="button" className={css.inlineActionButton} onClick={onCloseLedgerReport}>
-                  {t('memoryReviewClose')}
+          {maintenanceReports}
+          <div className={css.filterRow}>
+            <span className={css.filterLabel}>{t('historyStatus')}</span>
+            <fieldset className={management.statusFilterGroup} aria-label={t('historyStatus')}>
+              {HISTORY_STATUS_FILTERS.map(status => (
+                <button
+                  key={status}
+                  type="button"
+                  className={management.statusFilterChip}
+                  aria-pressed={historyStatusFilter === status}
+                  onClick={() => { onSelectHistoryStatus(status) }}
+                >
+                  {t(HISTORY_STATUS_LABELS[status])}
                 </button>
-              </header>
-              {ledgerReport.ok
-                ? <p>{t('ledgerOk', { records: ledgerReport.records, drafts: ledgerReport.drafts, evolutions: ledgerReport.evolutions })}</p>
-                : <><p>{t('ledgerIssues', { count: ledgerReport.issues.length })}</p><ul>{ledgerReport.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></>}
-            </section>
-          )}
-          {reviewResult !== null && (
-            <section className={css.reviewResult} aria-label={t('memoryReviewTitle')}>
-              <header>
-                <strong>{t('memoryReviewTitle')}</strong>
-                <button type="button" className={css.inlineActionButton} onClick={onCloseReviewResult}>
-                  {t('memoryReviewClose')}
-                </button>
-              </header>
-              <small className={css.muted}>{t('memoryReviewScopeNote')}</small>
-              {reviewResult === '' ? <p>{t('memoryReviewEmpty')}</p> : <pre>{reviewResult}</pre>}
-            </section>
-          )}
-          {historySection === 'changes' && (
-            <div className={css.filterRow}>
-              <span className={css.filterLabel}>{t('historyStatus')}</span>
-              <fieldset className={css.segmentedGroup} aria-label={t('historyStatus')}>
-                {HISTORY_STATUS_FILTERS.map(status => (
-                  <button
-                    key={status}
-                    type="button"
-                    className={css.filterChip}
-                    aria-pressed={historyStatusFilter === status}
-                    onClick={() => { onSelectHistoryStatus(status) }}
-                  >
-                    {t(HISTORY_STATUS_LABELS[status])}
-                  </button>
-                ))}
-              </fieldset>
-            </div>
-          )}
+              ))}
+            </fieldset>
+          </div>
           {filterMeta}
         </div>
       )}
@@ -240,80 +255,103 @@ export function MemoryHistoryTabPanel({
     </>
   )
 
+  const evolutionMaintenanceTools = owner ? (
+    <div className={css.memoryTools}>
+      <div className={css.homeSearch}>{maintenanceButtons}</div>
+      {maintenanceReports}
+    </div>
+  ) : null
+
+  const isChangesTrulyEmpty = data.historyTotal === 0 && !historyFiltered
+  const maintenanceOpen = ledgerReport !== null || reviewResult !== null
+
   return (
     <div className={css.historyGroups}>
       <SegmentedControl
         id={tabId}
         label={t('historyTab')}
+        className={management.historySegmented}
         value={historySection}
         onChange={onHistorySectionChange}
         options={[
-          { value: 'changes', label: `${t('changesTab')} ${data.historyTotal}` },
-          { value: 'evolutions', label: `${t('evolutionTab')} ${data.evolutionTotal}` },
+          { value: 'changes', label: formatTabLabel(t('changesTab'), data.historyTotal) },
+          { value: 'evolutions', label: formatTabLabel(t('evolutionTab'), data.evolutionTotal) },
         ]}
       />
-      {historySection === 'changes' && historyTools}
+      {historySection === 'changes' && !isChangesTrulyEmpty && historyTools}
       {historySection === 'changes'
         ? (
-          <section role="tabpanel" id={`${tabId}-changes-panel`} aria-labelledby={`${tabId}-changes`} className={`${css.memorySection} ${page ? css.sheetSection : ''}`}>
-            <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('history')}</h3></div>
-            {data.history.length === 0 ? (historyFiltered
-              ? <FilteredEmpty t={t} onClear={onClearFilters} />
-              : (
-                <div className={css.historyEmpty}>
-                  <IconClockOutlineRegular size={26} />
-                  <p className={management.emptyTitle}>{t('historyEmpty')}</p>
-                  <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
-                </div>
-              )) : (
-              <ul className={`${css.list} ${management.timeline}`}>
-                {data.history.map(record => (
-                  <li key={record.id} className={management.timelineItem} data-status={record.status}>
-                    <p className={management.timelineText}>{record.text}</p>
-                    <div className={management.historyMeta}>
-                      <Tag>{t(record.category)}</Tag>
-                      {record.proceduralSkill !== undefined && (
-                        <Tag tone={record.proceduralSkill.outcome === 'failure_recovery' ? 'warning' : 'success'}>
-                          {t(record.proceduralSkill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess')}
-                        </Tag>
-                      )}
-                      <span>{t(record.status)}</span>
-                      <span>{t(record.scope.kind)}</span>
-                      <span>{formatMemoryTime(record.createdAt)}</span>
-                      {record.validFrom !== undefined && <span>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</span>}
-                      {record.validTo !== undefined && <span>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</span>}
-                      <span>{t('useCount', { count: record.useCount })}</span>
-                    </div>
-                    <p className={management.source}>{t('source', { source: record.source.detail })}</p>
-                    {(record.status === 'stale_suspect' || record.status === 'needs_reverify') && (
-                      <div className={management.rowActions}>
-                        {hasReverifyRecord && confirmingObsoleteId !== record.id && (
-                          <Button size="sm" variant="primary" disabled={!ready} data-record-id={record.id} onClick={onReverifyHistoryClick}>
-                            {t('confirmStillValid')}
-                          </Button>
+          <div role="tabpanel" id={`${tabId}-changes-panel`} aria-labelledby={`${tabId}-changes`} className={evo.evolutionsStack}>
+            <section className={`${css.memorySection} ${page ? css.sheetSection : ''}`}>
+              <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('history')}</h3></div>
+              {data.history.length === 0 ? (historyFiltered
+                ? <FilteredEmpty t={t} onClear={onClearFilters} />
+                : (
+                  <div className={css.historyEmpty}>
+                    <IconClockOutlineRegular size={26} />
+                    <p className={management.emptyTitle}>{t('historyEmpty')}</p>
+                    <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
+                  </div>
+                )) : (
+                <ul className={`${css.list} ${management.timeline}`}>
+                  {data.history.map(record => (
+                    <li key={record.id} className={management.timelineItem} data-status={record.status}>
+                      <p className={management.timelineText}>{record.text}</p>
+                      <div className={management.historyMeta}>
+                        <Tag>{t(record.category)}</Tag>
+                        {record.proceduralSkill !== undefined && (
+                          <Tag tone={record.proceduralSkill.outcome === 'failure_recovery' ? 'warning' : 'success'}>
+                            {t(record.proceduralSkill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess')}
+                          </Tag>
                         )}
-                        {confirmingObsoleteId === record.id ? (
-                          <>
-                            <Button size="sm" variant="primary" disabled={!ready} data-record-id={record.id} onClick={onConfirmObsoleteClick}>
-                              {t('confirmMarkObsolete')}
-                            </Button>
-                            <Button size="sm" variant="outline" disabled={!ready} onClick={onCancelObsoleteClick}>
-                              {t('cancelSettings')}
-                            </Button>
-                          </>
-                        ) : (
-                          <Button size="sm" variant="outline" disabled={!ready} data-record-id={record.id} onClick={onRequestObsoleteClick}>
-                            {t('markObsolete')}
-                          </Button>
-                        )}
+                        <span>{t(record.status)}</span>
+                        <span>{t(record.scope.kind)}</span>
+                        <span>{formatMemoryTime(record.createdAt)}</span>
+                        {record.validFrom !== undefined && <span>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</span>}
+                        {record.validTo !== undefined && <span>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</span>}
+                        <span>{t('useCount', { count: record.useCount })}</span>
                       </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
+                      <p className={management.source}>{t('source', { source: record.source.detail })}</p>
+                      {(record.status === 'stale_suspect' || record.status === 'needs_reverify') && (
+                        <div className={management.rowActions}>
+                          {hasReverifyRecord && confirmingObsoleteId !== record.id && (
+                            <Button size="sm" variant="primary" disabled={!ready} data-record-id={record.id} onClick={onReverifyHistoryClick}>
+                              {t('confirmStillValid')}
+                            </Button>
+                          )}
+                          {confirmingObsoleteId === record.id ? (
+                            <>
+                              <Button size="sm" variant="primary" disabled={!ready} data-record-id={record.id} onClick={onConfirmObsoleteClick}>
+                                {t('confirmMarkObsolete')}
+                              </Button>
+                              <Button size="sm" variant="outline" disabled={!ready} onClick={onCancelObsoleteClick}>
+                                {t('cancelSettings')}
+                              </Button>
+                            </>
+                          ) : (
+                            <Button size="sm" variant="outline" disabled={!ready} data-record-id={record.id} onClick={onRequestObsoleteClick}>
+                              {t('markObsolete')}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <Pagination label={t('history')} page={data.historyPage} pages={data.historyPages} onPage={onHistoryPage} t={t} />
+            </section>
+            {isChangesTrulyEmpty && evolutionMaintenanceTools !== null && (
+              <details
+                className={evo.maintenanceFold}
+                open={maintenanceOpen || undefined}
+                data-avenlo-changes-maintenance=""
+              >
+                <summary className={evo.maintenanceSummary}>{t('growthHubMaintenanceSummary')}</summary>
+                <div className={evo.maintenanceBody}>{evolutionMaintenanceTools}</div>
+              </details>
             )}
-            <Pagination label={t('history')} page={data.historyPage} pages={data.historyPages} onPage={onHistoryPage} t={t} />
-          </section>
+          </div>
         )
         : (
           <MemoryEvolutionsTabPanel
@@ -338,7 +376,9 @@ export function MemoryHistoryTabPanel({
             {...(reviewSessionId === undefined ? {} : { sessionId: reviewSessionId })}
             onEvolved={onEvolved}
             {...(canManageGrowth ? { onManageGrowth } : {})}
-            toolbar={historyTools}
+            filterMeta={filterMeta}
+            maintenanceTools={evolutionMaintenanceTools}
+            maintenanceOpen={maintenanceOpen}
           />
         )}
     </div>

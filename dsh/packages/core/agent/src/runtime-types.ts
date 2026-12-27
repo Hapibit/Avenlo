@@ -157,10 +157,108 @@ export type PreStepDecision =
  */
 export type RequestFinishAction = { kind: 'retry'; beforeResend?: () => Promise<void> } | undefined
 
+/** Attribution of how a model selection's reasoning effort was chosen. */
+export type ReasoningEffortSource = 'user' | 'default' | 'auto'
+
+/**
+ * Extended {@link ModelSelection} carrying optional {@link ReasoningEffortSource}
+ * attribution (`'user'` for explicit user switches, `'default'` for default-seeded
+ * effort, `'auto'` for automatic selection). Structurally compatible with
+ * {@link ModelSelection}.
+ */
+export interface SourcedModelSelection extends ModelSelection {
+  /** Optional attribution for how {@link reasoningEffort} was selected. */
+  effortSource?: ReasoningEffortSource
+}
+
+/**
+ * Single-step ephemeral reasoning-effort override applied to one prepared model
+ * call without rewriting durable `request/header` or `model/selection` state.
+ */
+export interface StepEffortOverride {
+  /** Target reasoning effort for this single call, clamped to adapter capabilities. */
+  readonly effort: ReasoningEffortId
+  /** Optional diagnostic attribution recorded in `request/effort-override`. */
+  readonly reason?: string
+  /**
+   * Whether an explicit user reasoning-effort lock must be preserved untouched.
+   * Defaults to `true`.
+   */
+  readonly preserveExplicitEffort?: boolean
+}
+
+/** Context supplied to a non-deprecated {@link StepEffortResolver} before `prepareCall()`. */
+export interface StepEffortResolutionContext {
+  /** The agent preparing the model call. */
+  readonly agent: Agent
+  /** The open turn number. */
+  readonly turn: number
+  /** The step whose request is being prepared. */
+  readonly step: number
+  /** Fixed step selection, including optional {@link ReasoningEffortSource} attribution. */
+  readonly modelSelection: Readonly<SourcedModelSelection>
+  /** The current turn's explicit abort signal. */
+  readonly signal: AbortSignal
+}
+
+/**
+ * Non-deprecated per-step ephemeral reasoning-effort resolver callback.
+ * Return a {@link StepEffortOverride} to adjust only the upcoming request's
+ * effort, or `undefined` to keep the step's baseline selection.
+ */
+export type StepEffortResolver = (
+  context: StepEffortResolutionContext,
+) => StepEffortOverride | undefined | Promise<StepEffortOverride | undefined>
+
+/**
+ * Extended {@link AgentOptions} supporting optional {@link ReasoningEffortSource}
+ * attribution and a non-deprecated per-step {@link StepEffortResolver} hook.
+ */
+export interface SourcedAgentOptions extends AgentOptions {
+  /** Optional attribution for {@link AgentOptions.reasoningEffort} fallback choices. */
+  effortSource?: ReasoningEffortSource | undefined
+  /** Optional non-deprecated callback resolving a single-step ephemeral effort override. */
+  resolveStepEffort?: StepEffortResolver | undefined
+}
+
+/**
+ * Non-deprecated extension of the `'enter'` branch of {@link PreStepDecision}
+ * allowing `agent/pre-step` waterfall listeners to attach an optional
+ * single-step {@link StepEffortOverride} or {@link StepEffortResolver} without
+ * subscribing to the deprecated `agent/request` event.
+ */
+export type PreStepEffortDecision = Extract<PreStepDecision, { kind: 'enter' }> & {
+  /** Optional single-step ephemeral reasoning-effort override or lazy resolver. */
+  ephemeralEffort?: StepEffortOverride | StepEffortResolver
+}
+
+/** High-level classification of a `user/message` source. */
+export type UserMessageSourceCategory = 'human' | 'auxiliary' | 'other'
+
+/** Minimal structural shape accepted by user-message source classifiers. */
+export interface UserMessageSourceLike {
+  /** Producer-owned source discriminator (`MessageSource['kind']`). */
+  readonly kind: string
+  /** Optional {@link ContextFormed} presentation form. */
+  readonly form?: unknown
+}
+
+/** Normalized classification metadata for a `user/message` source. */
+export interface UserMessageSourceClassification {
+  /** Whether the message is direct human input, auxiliary injected context, or another external source. */
+  readonly category: UserMessageSourceCategory
+  /** The inspected `source.kind` discriminator. */
+  readonly kind: string
+  /** Recognized auxiliary `ContextFormed` form when present. */
+  readonly form?: string
+}
+
 /**
  * Call configuration returned by an `agent/request` waterfall listener.
  * Extends {@link LlmCallConfig} with optional single-step ephemeral reasoning
  * effort controls that are stripped before `request/header` persistence.
+ * New listeners may prefer {@link PreStepEffortDecision.ephemeralEffort} on
+ * `agent/pre-step` or {@link SourcedAgentOptions.resolveStepEffort}.
  */
 export interface AgentRequestConfig extends LlmCallConfig {
   /**
@@ -448,10 +546,11 @@ declare module '@deepseek-ai/cordis' {
      * `prepareCall()` resolution commits neither. The prepared call capability
      * governs prompt admission. Model-visible content must use logged channels;
      * this waterfall cannot mutate messages.
-     * @deprecated Retained for existing listeners; do not add new listeners.
-     * Use agent.model.select() before step preparation for model and reasoning
-     * choices, and AgentOptions.maxTokens for the output cap. Other per-request
-     * control overrides have no replacement API.
+     * @deprecated Retained for existing listeners; do not add new listeners for
+     * durable request controls. Use agent.model.select() before step preparation
+     * for durable model and reasoning choices, PreStepEffortDecision.ephemeralEffort
+     * on agent/pre-step (or SourcedAgentOptions.resolveStepEffort) for single-step
+     * ephemeral reasoning-effort overrides, and AgentOptions.maxTokens for the output cap.
      * @param payload.agent - the agent making the model call.
      * @param payload.turn - the open turn number.
      * @param payload.step - the step whose request this is.

@@ -1,6 +1,7 @@
 // Adapted from dsh-aurabot-qq/src/features/stickers.js (MIT); fixes #500 (16 MiB cap) and #420 (add_custom_face base64://).
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { WINDOWS_DEVICE_PREFIX_RE } from './qq-shared-utils.ts'
 import { asSqlString, resolveSqlRunner, sliceUtf16Safe, type AvenloSqlSource, type SqlPrepareFn, type SqlRunner } from './types.ts'
@@ -102,6 +103,14 @@ const INJECTION_RE = new RegExp(
   'giu',
 )
 
+const isEnoent = (err: unknown): boolean => err instanceof Error && 'code' in err && err.code === 'ENOENT'
+
+const isRasterPreviewMime = (mime: string): boolean => (
+  mime === 'image/png' || mime === 'image/gif' || mime === 'image/webp' || mime === 'image/jpeg'
+)
+
+const DEFAULT_PREVIEW_READ_CONCURRENCY = 8
+
 function mimeToExt(mimeType: DetectedStickerFormat['mimeType']): '.png' | '.gif' | '.webp' | '.jpg' {
   switch (mimeType) {
     case 'image/gif': return '.gif'
@@ -111,11 +120,7 @@ function mimeToExt(mimeType: DetectedStickerFormat['mimeType']): '.png' | '.gif'
   }
 }
 
-/** Resolve a content-addressed sticker blob filename strictly contained inside `blobDir`.
- * @param blobDir - Trusted root directory for sticker blobs.
- * @param relPath - Safe `<sha256>.<ext>` filename.
- * @returns Absolute contained file path, or `null` when unsafe.
- */
+/** Resolve a content-addressed sticker blob filename strictly contained inside `blobDir`. */
 export function resolveContainedStickerBlobPath(blobDir: string, relPath: string): string | null {
   const cleanDir = blobDir.trim()
   const cleanRel = relPath.trim()
@@ -153,11 +158,7 @@ function mapStickerRow(r: Record<string, unknown> | undefined, extraScopes?: rea
   }
 }
 
-/** Check whether a sticker row may be selected and sent in `scopeKey` without leaking across private chats.
- * @param row - Candidate sticker row.
- * @param scopeKey - Active turn scope key (`owner_main`, `social_dm:*`, `social_group:*`).
- * @returns `true` only when shared or explicitly scoped to `scopeKey`.
- */
+/** Check whether a sticker row may be selected and sent in `scopeKey` without leaking across private chats. */
 export function isStickerVisibleInScope(
   row: Pick<StickerRow, 'visibility' | 'scope_key' | 'extra_scope_keys'>,
   scopeKey?: string,
@@ -221,50 +222,29 @@ export function archiveOwnerMainStickersInTx(
   return changes
 }
 
-/**
- * Format a human-readable error message when a sticker exceeds `MAX_STICKER_BYTES` (16.00 MB).
- * @param byteSize - Actual payload byte size.
- * @returns Diagnostic size-exceeded message.
- */
+/** Format a human-readable error message when a sticker exceeds `MAX_STICKER_BYTES` (16.00 MB). */
 export function formatStickerSizeError(byteSize: number): string {
   return `Sticker too large: ${(byteSize / 1048576).toFixed(2)} MB / ${(MAX_STICKER_BYTES / 1048576).toFixed(2)} MB`
 }
 
-/**
- * Assert that a sticker payload is positive and within `MAX_STICKER_BYTES` (16 MiB).
- * @param byteSize - Payload byte size.
- */
+/** Assert that a sticker payload is positive and within `MAX_STICKER_BYTES` (16 MiB). */
 export function assertStickerByteLimit(byteSize: number): void {
   if (!Number.isFinite(byteSize) || byteSize <= 0) throw new Error('Sticker byte size must be positive')
   if (byteSize > MAX_STICKER_BYTES) throw new Error(formatStickerSizeError(byteSize))
 }
 
-/**
- * Validate that harvested sticker dimensions fall within `[0.25, 4.0]` aspect ratio bounds.
- * @param width - Pixel width.
- * @param height - Pixel height.
- * @returns `true` when dimensions are positive and balanced.
- */
+/** Validate that harvested sticker dimensions fall within `[0.25, 4.0]` aspect ratio bounds. */
 export function isValidStickerAspectRatio(width: number, height: number): boolean {
   return width > 0 && height > 0 && width / height >= 0.25 && width / height <= 4.0
 }
 
-/**
- * Check whether automatic harvesting is within `MAX_HARVEST_PER_HOUR` over the trailing hour.
- * @param recentHarvestMs - Recent harvest timestamps in milliseconds.
- * @param nowMs - Current timestamp in milliseconds.
- * @returns `true` when another sticker may be auto-harvested.
- */
+/** Check whether automatic harvesting is within `MAX_HARVEST_PER_HOUR` over the trailing hour. */
 export function canHarvestWithinHourlyCap(recentHarvestMs: readonly number[], nowMs: number): boolean {
   const cutoff = nowMs - 3_600_000
   return recentHarvestMs.filter(ts => ts > cutoff && ts <= nowMs).length < MAX_HARVEST_PER_HOUR
 }
 
-/**
- * Sniff PNG/APNG, GIF, WebP, or JPEG magic bytes, animation flags, and pixel dimensions with chunk-length bounds checks.
- * @param raw - Raw image bytes.
- * @returns Detected format descriptor or `null` if unsupported.
- */
+/** Sniff PNG/APNG, GIF, WebP, or JPEG magic bytes, animation flags, and pixel dimensions with bounds checks. */
 export function detectStickerFormat(raw: Uint8Array): DetectedStickerFormat | null {
   const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
   if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
@@ -375,20 +355,12 @@ export function detectStickerFormat(raw: Uint8Array): DetectedStickerFormat | nu
 
 const stripClean = (s: string): string => s.replace(/<[^>]*>/gu, ' ').replace(/[\x00-\x1f\x7f]/gu, ' ')
 
-/**
- * Strip HTML tags, control bytes, and prompt-injection patterns from a sticker caption.
- * @param raw - Raw caption text.
- * @returns Sanitized caption capped at 48 UTF-16 code units.
- */
+/** Strip HTML tags, control bytes, and prompt-injection patterns from a sticker caption (capped at 48 UTF-16 units). */
 export function sanitizeStickerCaption(raw: string): string {
   return sliceUtf16Safe(stripClean(raw).replace(INJECTION_RE, ' ').replace(/\s+/gu, ' ').trim(), 48)
 }
 
-/**
- * Normalize up to 6 unique sticker tags and detect the `不随机` lock tag.
- * @param rawTags - Candidate tag strings.
- * @returns Cleaned tag array and `noRandom` flag.
- */
+/** Normalize up to 6 unique sticker tags and detect the `不随机` lock tag. */
 export function sanitizeStickerTags(rawTags: readonly string[]): { tags: string[]; noRandom: boolean } {
   const tags: string[] = []; let noRandom = false
   for (const raw of rawTags) {
@@ -401,11 +373,7 @@ export function sanitizeStickerTags(rawTags: readonly string[]): { tags: string[
   return { tags, noRandom }
 }
 
-/**
- * Parse a persisted `tags_json` column safely into a string array.
- * @param tagsJson - Stored JSON string.
- * @returns Parsed string array (empty on malformed JSON).
- */
+/** Parse a persisted `tags_json` column safely into a string array (empty on malformed JSON). */
 export function parseStickerTagsJson(tagsJson: string): string[] {
   try {
     const p: unknown = JSON.parse(tagsJson)
@@ -416,12 +384,7 @@ export function parseStickerTagsJson(tagsJson: string): string[] {
   }
 }
 
-/**
- * Rank stored stickers by tag and caption relevance to `query`.
- * @param rows - Candidate sticker rows.
- * @param query - Tag or caption search term.
- * @returns Matching rows sorted by score and usage count.
- */
+/** Rank stored stickers by tag and caption relevance to `query`. */
 export function matchSticker(rows: readonly StickerRow[], query: string): StickerRow[] {
   const q = query.trim().toLowerCase()
   if (!q) return []
@@ -436,13 +399,7 @@ export function matchSticker(rows: readonly StickerRow[], query: string): Sticke
     .map(x => x.row)
 }
 
-/**
- * Pick an eligible sticker for an outbound reply, strictly enforcing scope visibility and `no_random` locks.
- * Private-scope stickers from other chats are NEVER eligible even on random fallback.
- * @param rows - Candidate sticker rows.
- * @param opts - Optional query keyword, active `scopeKey`, and deterministic PRNG seed.
- * @returns Chosen sticker row or `null`.
- */
+/** Pick an eligible sticker for an outbound reply, enforcing scope visibility and `no_random` locks. */
 export function pickForReply(
   rows: readonly StickerRow[],
   opts: {
@@ -468,12 +425,7 @@ export function pickForReply(
   return cands[Math.floor(unit * cands.length) % cands.length] ?? null
 }
 
-/**
- * Render a stored sticker as a native 4-field `mface` segment or borderless `sub_type: 1` `image` segment.
- * @param sticker - Sticker row carrying optional `mface_json`.
- * @param base64Data - Fallback raw base64 or `base64://` image payload.
- * @returns Outbound OneBot v11 sticker segment.
- */
+/** Render a stored sticker as a native 4-field `mface` segment or borderless `sub_type: 1` `image` segment. */
 export function toOutboundOneBotSticker(sticker: Pick<StickerRow, 'mface_json'>, base64Data?: string): OutboundOneBotStickerSegment {
   if (sticker.mface_json) {
     try {
@@ -494,12 +446,7 @@ export function toOutboundOneBotSticker(sticker: Pick<StickerRow, 'mface_json'>,
   return { type: 'image', data: { file, sub_type: 1 } }
 }
 
-/**
- * Build a NapCat `add_custom_face` payload using `base64://` transport (fixing dsh-aurabot-qq#420).
- * @param base64Data - Raw base64 or `base64://` URI.
- * @param opts - Optional sticker summary label.
- * @returns OneBot `add_custom_face` parameter object.
- */
+/** Build a NapCat `add_custom_face` payload using `base64://` transport (fixing dsh-aurabot-qq#420). */
 export function buildAddCustomFacePayload(
   base64Data: string,
   opts: { readonly summary?: string | undefined } = {},
@@ -508,21 +455,77 @@ export function buildAddCustomFacePayload(
   return opts.summary ? { file, summary: sanitizeStickerCaption(opts.summary) } : { file }
 }
 
-/** Construction options for `QqStickerVault`. */
-export interface QqStickerVaultOptions {
-  /** Optional directory for durable content-addressed sticker blob persistence across restarts. */
-  readonly blobDir?: string | undefined
+/** Input payload for admitting a sticker into `QqStickerVault`. */
+export interface StickerAdmitInput {
+  readonly bytes: Uint8Array
+  readonly sourceKind: StickerSourceKind
+  readonly caption: string
+  readonly tags: readonly string[]
+  readonly noRandom?: boolean | undefined
+  readonly scopeKey?: string | undefined
+  readonly visibility?: StickerVisibility | undefined
+  readonly width?: number | undefined
+  readonly height?: number | undefined
+  readonly mface?: MfaceDescriptor | undefined
+  readonly blobRelPath?: string | undefined
+  readonly nowMs?: number | undefined
 }
+
+const KEEP_OWNER_MAIN = "qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '')"
+const ARCHIVED_PRIV = "qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope'"
+const ADMIT_UPSERT_SQL = `INSERT INTO qq_stickers (
+  sha256, mime_type, width, height, byte_size, is_animated, source_kind,
+  no_random, caption, tags_json, mface_json, blob_rel_path, scope_key, visibility,
+  use_count, created_at_ms, last_used_at_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+ON CONFLICT(sha256) DO UPDATE SET
+  caption = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.caption WHEN ${ARCHIVED_PRIV} THEN excluded.caption
+    WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.caption != '' THEN qq_stickers.caption
+    WHEN excluded.caption != '' THEN excluded.caption ELSE qq_stickers.caption END,
+  tags_json = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.tags_json WHEN ${ARCHIVED_PRIV} THEN excluded.tags_json
+    WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.tags_json != '[]' THEN qq_stickers.tags_json
+    WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE qq_stickers.tags_json END,
+  source_kind = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.source_kind WHEN excluded.source_kind = 'manual' THEN 'manual' ELSE qq_stickers.source_kind END,
+  no_random = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.no_random WHEN ${ARCHIVED_PRIV} THEN excluded.no_random ELSE MAX(qq_stickers.no_random, excluded.no_random) END,
+  blob_rel_path = COALESCE(qq_stickers.blob_rel_path, excluded.blob_rel_path),
+  scope_key = CASE WHEN qq_stickers.scope_key = '' OR qq_stickers.scope_key LIKE 'archived_owner:%' THEN excluded.scope_key ELSE qq_stickers.scope_key END,
+  visibility = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.visibility WHEN ${ARCHIVED_PRIV} THEN excluded.visibility
+    WHEN excluded.visibility = 'shared' THEN 'shared' ELSE qq_stickers.visibility END,
+  last_used_at_ms = CASE WHEN ${KEEP_OWNER_MAIN} THEN qq_stickers.last_used_at_ms ELSE excluded.last_used_at_ms END`
+
+function prepareStickerAdmission(input: StickerAdmitInput) {
+  assertStickerByteLimit(input.bytes.byteLength)
+  const fmt = detectStickerFormat(input.bytes)
+  if (!fmt) throw new Error('Unsupported sticker magic bytes')
+  const w = input.width ?? fmt.width ?? 256
+  const h = input.height ?? fmt.height ?? 256
+  if (input.sourceKind === 'harvested' && !isValidStickerAspectRatio(w, h)) {
+    throw new Error(`Sticker aspect ratio out of bounds: ${String(w)}x${String(h)}`)
+  }
+  const sha256 = createHash('sha256').update(input.bytes).digest('hex')
+  const sanitizedCaption = sanitizeStickerCaption(input.caption)
+  const { tags, noRandom: tagNoRandom } = sanitizeStickerTags(input.tags)
+  const defaultVisibility: StickerVisibility = input.sourceKind === 'harvested' ? 'private_scope' : 'shared'
+  return {
+    fmt, w, h, byteSize: input.bytes.byteLength, sha256, sanitizedCaption, tags,
+    noRandom: input.noRandom === true || tagNoRandom,
+    now: input.nowMs ?? Date.now(),
+    scopeKey: (input.scopeKey ?? '').trim(),
+    visibility: input.visibility ?? defaultVisibility,
+    sourceKind: input.sourceKind,
+    mface: input.mface,
+  }
+}
+
+/** Construction options for `QqStickerVault`. */
+export interface QqStickerVaultOptions { readonly blobDir?: string | undefined }
 
 /** SQLite-backed QQ sticker vault with SHA-256 deduplication, scope isolation, durable disk blobs, and manual pin protection. */
 export class QqStickerVault {
   readonly #sql: SqlRunner
   readonly #blobDir: string | null
 
-  /** Create a SQLite-backed QQ sticker vault and run safe additive schema migrations.
-   * @param source - Host `AvenloCoreDbPort` or standalone `SqlDatabaseLike`.
-   * @param options - Optional durable disk blob storage directory.
-   */
+  /** Create a SQLite-backed QQ sticker vault and run safe additive schema migrations. */
   constructor(source: AvenloSqlSource, options?: QqStickerVaultOptions) {
     this.#sql = resolveSqlRunner(source)
     const dir = options?.blobDir?.trim() ?? ''
@@ -547,197 +550,188 @@ export class QqStickerVault {
     })
   }
 
-  #persistBlobToDisk(sha256: string, mimeType: DetectedStickerFormat['mimeType'], bytes: Uint8Array): string | null {
+  #prepareBlobTarget(sha256: string, mimeType: DetectedStickerFormat['mimeType']): { relPath: string; target: string; tmpPath: string } | null {
     if (!this.#blobDir) return null
     const relPath = `${sha256}${mimeToExt(mimeType)}`
     const target = resolveContainedStickerBlobPath(this.#blobDir, relPath)
     if (!target) return null
+    return { relPath, target, tmpPath: `${target}.tmp-${process.pid}-${randomBytes(6).toString('hex')}` }
+  }
+
+  #persistBlobToDisk(sha256: string, mimeType: DetectedStickerFormat['mimeType'], bytes: Uint8Array): string | null {
+    const plan = this.#prepareBlobTarget(sha256, mimeType)
+    if (!plan || !this.#blobDir) return null
     mkdirSync(this.#blobDir, { recursive: true, mode: 0o700 })
-    if (existsSync(target)) {
-      try {
-        const st = statSync(target)
-        if (st.isFile() && st.size === bytes.byteLength) return relPath
-      } catch (err) {
-        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err
-      }
-    }
-    const tmpPath = `${target}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
     try {
-      writeFileSync(tmpPath, bytes, { mode: 0o600 })
-      renameSync(tmpPath, target)
-      return relPath
+      const st = statSync(plan.target)
+      if (st.isFile() && st.size === bytes.byteLength) return plan.relPath
+    } catch (err) {
+      if (!isEnoent(err)) throw err
+    }
+    try {
+      writeFileSync(plan.tmpPath, bytes, { mode: 0o600 })
+      renameSync(plan.tmpPath, plan.target)
+      return plan.relPath
     } catch (err) {
       try {
-        unlinkSync(tmpPath)
+        unlinkSync(plan.tmpPath)
       } catch (unlinkErr) {
-        if (!(unlinkErr instanceof Error && 'code' in unlinkErr && unlinkErr.code === 'ENOENT')) {
-          console.warn('[avenlo-qq] sticker tmp cleanup warning:', unlinkErr)
-        }
+        if (!isEnoent(unlinkErr)) console.warn('[avenlo-qq] sticker tmp cleanup warning:', unlinkErr)
       }
       throw err
     }
   }
 
-  /**
-   * Read persisted sticker image bytes from durable disk storage as raw base64.
-   * @param sticker - Sticker row carrying `blob_rel_path`.
-   * @param maxBytes - Optional upper byte limit (clamped to `MAX_STICKER_BYTES`).
-   * @returns Raw base64 payload or `null` when unavailable, oversized, or unconfigured.
-   */
-  readStickerBase64(sticker: Pick<StickerRow, 'blob_rel_path'>, maxBytes = MAX_STICKER_BYTES): string | null {
+  async #persistBlobToDiskAsync(sha256: string, mimeType: DetectedStickerFormat['mimeType'], bytes: Uint8Array): Promise<string | null> {
+    const plan = this.#prepareBlobTarget(sha256, mimeType)
+    if (!plan || !this.#blobDir) return null
+    await mkdir(this.#blobDir, { recursive: true, mode: 0o700 })
+    try {
+      const st = await stat(plan.target)
+      if (st.isFile() && st.size === bytes.byteLength) return plan.relPath
+    } catch (err) {
+      if (!isEnoent(err)) throw err
+    }
+    try {
+      await writeFile(plan.tmpPath, bytes, { mode: 0o600 })
+      await rename(plan.tmpPath, plan.target)
+      return plan.relPath
+    } catch (err) {
+      try {
+        await unlink(plan.tmpPath)
+      } catch (unlinkErr) {
+        if (!isEnoent(unlinkErr)) console.warn('[avenlo-qq] sticker tmp cleanup warning:', unlinkErr)
+      }
+      throw err
+    }
+  }
+
+  #resolveReadTarget(sticker: Pick<StickerRow, 'blob_rel_path'>, maxBytes: number): { full: string; limit: number } | null {
     if (!this.#blobDir || !sticker.blob_rel_path) return null
     const full = resolveContainedStickerBlobPath(this.#blobDir, sticker.blob_rel_path)
     if (!full) return null
     const limit = Number.isFinite(maxBytes) ? Math.min(MAX_STICKER_BYTES, Math.max(1, Math.trunc(maxBytes))) : MAX_STICKER_BYTES
+    return { full, limit }
+  }
+
+  /** Read persisted sticker image bytes from durable disk storage synchronously as raw base64. */
+  readStickerBase64(sticker: Pick<StickerRow, 'blob_rel_path'>, maxBytes = MAX_STICKER_BYTES): string | null {
+    const target = this.#resolveReadTarget(sticker, maxBytes)
+    if (!target) return null
     try {
-      const st = statSync(full)
-      if (!st.isFile() || st.size <= 0 || st.size > limit) return null
-      return readFileSync(full).toString('base64')
+      const st = statSync(target.full)
+      if (!st.isFile() || st.size <= 0 || st.size > target.limit) return null
+      return readFileSync(target.full).toString('base64')
     } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return null
+      if (isEnoent(err)) return null
       throw err
     }
   }
 
-  /**
-   * Validate, deduplicate by SHA-256, persist durable bytes if `blobDir` is set, and admit a sticker into `qq_stickers`.
-   * @param input - Raw image bytes, origin kind, scope/visibility, caption, tags, and optional metadata.
-   * @returns Persisted `StickerRow`.
-   */
-  admitSticker(input: {
-    readonly bytes: Uint8Array
-    readonly sourceKind: StickerSourceKind
-    readonly caption: string
-    readonly tags: readonly string[]
-    readonly noRandom?: boolean | undefined
-    readonly scopeKey?: string | undefined
-    readonly visibility?: StickerVisibility | undefined
-    readonly width?: number | undefined
-    readonly height?: number | undefined
-    readonly mface?: MfaceDescriptor | undefined
-    readonly blobRelPath?: string | undefined
-    readonly nowMs?: number | undefined
-  }): StickerRow {
-    assertStickerByteLimit(input.bytes.byteLength)
-    const fmt = detectStickerFormat(input.bytes)
-    if (!fmt) throw new Error('Unsupported sticker magic bytes')
-    const w = input.width ?? fmt.width ?? 256
-    const h = input.height ?? fmt.height ?? 256
-    if (input.sourceKind === 'harvested' && !isValidStickerAspectRatio(w, h)) {
-      throw new Error(`Sticker aspect ratio out of bounds: ${String(w)}x${String(h)}`)
+  /** Read persisted sticker image bytes from durable disk storage asynchronously as raw base64. */
+  async readStickerBase64Async(sticker: Pick<StickerRow, 'blob_rel_path'>, maxBytes = MAX_STICKER_BYTES): Promise<string | null> {
+    const target = this.#resolveReadTarget(sticker, maxBytes)
+    if (!target) return null
+    try {
+      const st = await stat(target.full)
+      if (!st.isFile() || st.size <= 0 || st.size > target.limit) return null
+      return (await readFile(target.full)).toString('base64')
+    } catch (err) {
+      if (isEnoent(err)) return null
+      throw err
     }
-    const sha256 = createHash('sha256').update(input.bytes).digest('hex')
-    const sanitizedCaption = sanitizeStickerCaption(input.caption)
-    const { tags, noRandom: tagNoRandom } = sanitizeStickerTags(input.tags)
-    const noRandom = input.noRandom === true || tagNoRandom
-    const now = input.nowMs ?? Date.now()
-    const scopeKey = (input.scopeKey ?? '').trim()
-    const defaultVisibility: StickerVisibility = input.sourceKind === 'harvested' ? 'private_scope' : 'shared'
-    const visibility: StickerVisibility = input.visibility ?? defaultVisibility
-    const persistedRelPath = this.#persistBlobToDisk(sha256, fmt.mimeType, input.bytes)
-    const blobRelPath = persistedRelPath ?? input.blobRelPath ?? null
-    const isManualUiUpgrade = input.sourceKind === 'manual' && scopeKey === ''
+  }
+
+  /** Read preview base64 payloads for a batch of stickers asynchronously with bounded concurrency. */
+  async readStickerBase64BatchAsync(
+    rows: readonly Pick<StickerRow, 'blob_rel_path' | 'byte_size' | 'mime_type'>[],
+    maxBytes = MAX_STICKER_PREVIEW_BYTES,
+    concurrency = DEFAULT_PREVIEW_READ_CONCURRENCY,
+  ): Promise<Array<string | null>> {
+    const out: Array<string | null> = rows.map(() => null)
+    if (!this.#blobDir || rows.length === 0) return out
+    const limit = Number.isFinite(maxBytes) ? Math.min(MAX_STICKER_BYTES, Math.max(1, Math.trunc(maxBytes))) : MAX_STICKER_PREVIEW_BYTES
+    const cap = Math.max(1, Math.min(32, Math.trunc(concurrency) || DEFAULT_PREVIEW_READ_CONCURRENCY))
+    const pending: number[] = []
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]
+      if (row?.blob_rel_path && isRasterPreviewMime(row.mime_type)
+        && Number.isFinite(row.byte_size) && row.byte_size >= 0 && row.byte_size <= limit) {
+        pending.push(i)
+      }
+    }
+    if (pending.length === 0) return out
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      while (cursor < pending.length) {
+        const slot = pending[cursor]
+        cursor += 1
+        if (slot === undefined) return
+        const row = rows[slot]
+        if (!row) continue
+        try {
+          out[slot] = await this.readStickerBase64Async(row, limit)
+        } catch (err) {
+          console.warn(`[avenlo-qq] sticker preview read failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(cap, pending.length) }, () => worker()))
+    return out
+  }
+
+  #commitAdmission(p: ReturnType<typeof prepareStickerAdmission>, blobRelPath: string | null): StickerRow {
+    const isManualUiUpgrade = p.sourceKind === 'manual' && p.scopeKey === ''
     return this.#sql.writeTx((prepare) => {
-      const existing = mapStickerRow(prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(sha256))
+      const existing = mapStickerRow(prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(p.sha256))
       if (existing && existing.visibility === 'private_scope' && !isManualUiUpgrade) {
         const existingScopes = prepare('SELECT scope_key FROM qq_sticker_scopes WHERE sticker_id = ?')
-          .all(existing.id)
-          .map(r => asSqlString(r.scope_key))
-          .filter(Boolean)
+          .all(existing.id).map(r => asSqlString(r.scope_key)).filter(Boolean)
         const isOwnerPrivateRow = existing.scope_key === 'owner_main' || existingScopes.includes('owner_main')
-        const isExistingScope = scopeKey !== '' && (existing.scope_key === scopeKey || existingScopes.includes(scopeKey))
-        if (isOwnerPrivateRow && scopeKey !== 'owner_main' && !isExistingScope) {
+        const isExistingScope = p.scopeKey !== '' && (existing.scope_key === p.scopeKey || existingScopes.includes(p.scopeKey))
+        if (isOwnerPrivateRow && p.scopeKey !== 'owner_main' && !isExistingScope) {
           if (!existing.blob_rel_path && blobRelPath) {
-            prepare('UPDATE qq_stickers SET blob_rel_path = COALESCE(blob_rel_path, ?) WHERE id = ?')
-              .run(blobRelPath, existing.id)
+            prepare('UPDATE qq_stickers SET blob_rel_path = COALESCE(blob_rel_path, ?) WHERE id = ?').run(blobRelPath, existing.id)
           }
           return {
-            id: 0,
-            sha256,
-            mime_type: fmt.mimeType,
-            width: w,
-            height: h,
-            byte_size: input.bytes.byteLength,
-            is_animated: fmt.isAnimated ? 1 : 0,
-            source_kind: input.sourceKind,
-            no_random: noRandom ? 1 : 0,
-            caption: sanitizedCaption,
-            tags_json: JSON.stringify(tags),
-            mface_json: input.mface ? JSON.stringify(input.mface) : null,
-            blob_rel_path: blobRelPath,
-            scope_key: '',
-            visibility: 'private_scope',
-            use_count: 0,
-            created_at_ms: now,
-            last_used_at_ms: now,
+            id: 0, sha256: p.sha256, mime_type: p.fmt.mimeType, width: p.w, height: p.h, byte_size: p.byteSize,
+            is_animated: p.fmt.isAnimated ? 1 : 0, source_kind: p.sourceKind, no_random: p.noRandom ? 1 : 0,
+            caption: p.sanitizedCaption, tags_json: JSON.stringify(p.tags),
+            mface_json: p.mface ? JSON.stringify(p.mface) : null, blob_rel_path: blobRelPath,
+            scope_key: '', visibility: 'private_scope', use_count: 0, created_at_ms: p.now, last_used_at_ms: p.now,
           }
         }
       }
-      prepare(
-        `INSERT INTO qq_stickers (
-           sha256, mime_type, width, height, byte_size, is_animated, source_kind,
-           no_random, caption, tags_json, mface_json, blob_rel_path, scope_key, visibility,
-           use_count, created_at_ms, last_used_at_ms
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-         ON CONFLICT(sha256) DO UPDATE SET
-           caption = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.caption
-             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.caption
-             WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.caption != '' THEN qq_stickers.caption
-             WHEN excluded.caption != '' THEN excluded.caption
-             ELSE qq_stickers.caption
-           END,
-           tags_json = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.tags_json
-             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.tags_json
-             WHEN qq_stickers.source_kind = 'manual' AND excluded.source_kind = 'harvested' AND qq_stickers.tags_json != '[]' THEN qq_stickers.tags_json
-             WHEN excluded.tags_json != '[]' THEN excluded.tags_json
-             ELSE qq_stickers.tags_json
-           END,
-           source_kind = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.source_kind
-             WHEN excluded.source_kind = 'manual' THEN 'manual'
-             ELSE qq_stickers.source_kind
-           END,
-           no_random = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.no_random
-             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.no_random
-             ELSE MAX(qq_stickers.no_random, excluded.no_random)
-           END,
-           blob_rel_path = COALESCE(qq_stickers.blob_rel_path, excluded.blob_rel_path),
-           scope_key = CASE
-             WHEN qq_stickers.scope_key = '' OR qq_stickers.scope_key LIKE 'archived_owner:%' THEN excluded.scope_key
-             ELSE qq_stickers.scope_key
-           END,
-           visibility = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.visibility
-             WHEN qq_stickers.scope_key LIKE 'archived_owner:%' AND qq_stickers.visibility = 'private_scope' THEN excluded.visibility
-             WHEN excluded.visibility = 'shared' THEN 'shared'
-             ELSE qq_stickers.visibility
-           END,
-           last_used_at_ms = CASE
-             WHEN qq_stickers.scope_key = 'owner_main' AND excluded.scope_key != 'owner_main' AND NOT (excluded.source_kind = 'manual' AND excluded.scope_key = '') THEN qq_stickers.last_used_at_ms
-             ELSE excluded.last_used_at_ms
-           END`,
-      ).run(
-        sha256, fmt.mimeType, w, h, input.bytes.byteLength, fmt.isAnimated ? 1 : 0, input.sourceKind,
-        noRandom ? 1 : 0, sanitizedCaption, JSON.stringify(tags),
-        input.mface ? JSON.stringify(input.mface) : null, blobRelPath, scopeKey, visibility, now, now,
+      prepare(ADMIT_UPSERT_SQL).run(
+        p.sha256, p.fmt.mimeType, p.w, p.h, p.byteSize, p.fmt.isAnimated ? 1 : 0, p.sourceKind,
+        p.noRandom ? 1 : 0, p.sanitizedCaption, JSON.stringify(p.tags),
+        p.mface ? JSON.stringify(p.mface) : null, blobRelPath, p.scopeKey, p.visibility, p.now, p.now,
       )
-      const rawRow = prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(sha256)
+      const rawRow = prepare('SELECT * FROM qq_stickers WHERE sha256 = ?').get(p.sha256)
       const row = mapStickerRow(rawRow)
       if (!row) throw new Error('Failed to load admitted sticker row')
-      if (scopeKey && !(row.scope_key === 'owner_main' && scopeKey !== 'owner_main')) {
+      if (p.scopeKey && !(row.scope_key === 'owner_main' && p.scopeKey !== 'owner_main')) {
         prepare('INSERT OR IGNORE INTO qq_sticker_scopes (sticker_id, scope_key, created_at_ms) VALUES (?, ?, ?)')
-          .run(row.id, scopeKey, now)
+          .run(row.id, p.scopeKey, p.now)
       }
       const extraScopes = prepare('SELECT scope_key FROM qq_sticker_scopes WHERE sticker_id = ?')
-        .all(row.id)
-        .map(r => asSqlString(r.scope_key))
-        .filter(Boolean)
+        .all(row.id).map(r => asSqlString(r.scope_key)).filter(Boolean)
       return mapStickerRow(rawRow, extraScopes) ?? row
     }, 'qq_stickers')
+  }
+
+  /** Validate, deduplicate by SHA-256, persist durable bytes synchronously if `blobDir` is set, and admit a sticker. */
+  admitSticker(input: StickerAdmitInput): StickerRow {
+    const prep = prepareStickerAdmission(input)
+    const persistedRelPath = this.#persistBlobToDisk(prep.sha256, prep.fmt.mimeType, input.bytes)
+    return this.#commitAdmission(prep, persistedRelPath ?? input.blobRelPath ?? null)
+  }
+
+  /** Validate, deduplicate by SHA-256, persist durable bytes asynchronously if `blobDir` is set, and admit a sticker. */
+  async admitStickerAsync(input: StickerAdmitInput): Promise<StickerRow> {
+    const prep = prepareStickerAdmission(input)
+    const persistedRelPath = await this.#persistBlobToDiskAsync(prep.sha256, prep.fmt.mimeType, input.bytes)
+    return this.#commitAdmission(prep, persistedRelPath ?? input.blobRelPath ?? null)
   }
 
   /** Fetch a single sticker row by primary key along with its scope memberships. */
@@ -761,10 +755,7 @@ export class QqStickerVault {
     )
   }
 
-  /**
-   * List all admitted stickers ordered by last usage timestamp descending.
-   * @returns All stored sticker rows.
-   */
+  /** List all admitted stickers ordered by last usage timestamp descending. */
   listAll(): StickerRow[] {
     return this.#sql.read((prepare) => {
       const scopeRows = prepare('SELECT sticker_id, scope_key FROM qq_sticker_scopes').all()
@@ -784,11 +775,7 @@ export class QqStickerVault {
     }, [])
   }
 
-  /**
-   * List only stickers permitted inside `scopeKey` (`shared` stickers plus stickers harvested in `scopeKey`).
-   * @param scopeKey - Active turn scope key.
-   * @returns Scope-isolated sticker rows.
-   */
+  /** List only stickers permitted inside `scopeKey` (`shared` plus stickers harvested in `scopeKey`). */
   listForScope(scopeKey: string): StickerRow[] {
     const cleanScope = scopeKey.trim()
     if (!cleanScope) return []
@@ -805,11 +792,7 @@ export class QqStickerVault {
       .filter((r): r is StickerRow => r !== null), [])
   }
 
-  /**
-   * Increment usage counter and update last-used timestamp for a sent sticker.
-   * @param id - Numeric sticker row id.
-   * @param nowMs - Usage timestamp in milliseconds.
-   */
+  /** Increment usage counter and update last-used timestamp for a sent sticker. */
   recordUsage(id: number, nowMs = Date.now()): void {
     this.#sql.writeTx((prepare) => {
       prepare('UPDATE qq_stickers SET use_count = use_count + 1, last_used_at_ms = ? WHERE id = ?')
@@ -817,14 +800,7 @@ export class QqStickerVault {
     }, 'qq_stickers')
   }
 
-  /**
-   * Update caption, tags, `no_random`, `visibility`, or manual pin protection on an existing sticker.
-   * Pinning a sticker (`pinManual: true`) promotes its visibility to `'shared'` unless `visibility` is explicitly overridden.
-   * @param id - Numeric sticker row id.
-   * @param patch - Fields to modify.
-   * @param nowMs - Update timestamp in milliseconds.
-   * @returns Updated row or `null` if not found.
-   */
+  /** Update caption, tags, `no_random`, `visibility`, or manual pin protection on an existing sticker. */
   updateById(
     id: number,
     patch: {
@@ -864,12 +840,7 @@ export class QqStickerVault {
     }, 'qq_stickers')
   }
 
-  /**
-   * Delete a sticker row by primary key along with its scope mappings and durable disk blob.
-   * @param id - Numeric sticker row id.
-   * @returns `true` when deleted.
-   */
-  deleteById(id: number): boolean {
+  #deleteRowTx(id: number): { deleted: boolean; blobPath: string | null } {
     const removed = this.#sql.writeTx((prepare) => {
       const existing = prepare('SELECT blob_rel_path FROM qq_stickers WHERE id = ?').get(id)
       const blobRelPath = typeof existing?.blob_rel_path === 'string' ? existing.blob_rel_path : null
@@ -877,18 +848,35 @@ export class QqStickerVault {
       const deleted = Number(prepare('DELETE FROM qq_stickers WHERE id = ?').run(id).changes) > 0
       return { deleted, blobRelPath }
     }, 'qq_stickers')
-    if (removed.deleted && this.#blobDir && removed.blobRelPath) {
-      const full = resolveContainedStickerBlobPath(this.#blobDir, removed.blobRelPath)
-      if (full) {
-        try {
-          unlinkSync(full)
-        } catch (err) {
-          if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-            console.warn('[avenlo-qq] sticker blob delete warning:', err)
-          }
-        }
+    const blobPath = removed.deleted && this.#blobDir && removed.blobRelPath
+      ? resolveContainedStickerBlobPath(this.#blobDir, removed.blobRelPath)
+      : null
+    return { deleted: removed.deleted, blobPath }
+  }
+
+  /** Delete a sticker row by primary key along with its scope mappings and durable disk blob synchronously. */
+  deleteById(id: number): boolean {
+    const { deleted, blobPath } = this.#deleteRowTx(id)
+    if (blobPath) {
+      try {
+        unlinkSync(blobPath)
+      } catch (err) {
+        if (!isEnoent(err)) console.warn('[avenlo-qq] sticker blob delete warning:', err)
       }
     }
-    return removed.deleted
+    return deleted
+  }
+
+  /** Delete a sticker row by primary key along with its scope mappings and durable disk blob asynchronously. */
+  async deleteByIdAsync(id: number): Promise<boolean> {
+    const { deleted, blobPath } = this.#deleteRowTx(id)
+    if (blobPath) {
+      try {
+        await unlink(blobPath)
+      } catch (err) {
+        if (!isEnoent(err)) console.warn('[avenlo-qq] sticker blob delete warning:', err)
+      }
+    }
+    return deleted
   }
 }

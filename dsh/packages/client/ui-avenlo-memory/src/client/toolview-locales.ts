@@ -4,6 +4,8 @@ import {
   extractFirstTextContent,
   isPlainRecord,
   parseToolJsonObject,
+  resolveAvenloToolStatus,
+  stripOpaqueIds,
   truncateInline,
   type AvenloToolStatus,
   type ToolTextContentBlock,
@@ -556,11 +558,7 @@ export function resolveBaseToolStatus(
   phase: 'preparing' | 'start' | 'result',
   block: ToolBlockLike,
 ): AvenloToolStatus {
-  if (phase === 'preparing') return 'preparing'
-  if (phase === 'start') return 'running'
-  if (block.error?.code === 'interrupted') return 'stopped'
-  if (block.isError === true) return 'error'
-  return 'done'
+  return resolveAvenloToolStatus(phase, block)
 }
 
 /**
@@ -664,13 +662,8 @@ export function collectToolArgsRecord(block: ToolBlockLike): Record<string, unkn
   return record
 }
 
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu
-const HEX64_RE = /\b[0-9a-f]{64}\b/giu
-
 function sanitizeErrorText(raw: string, fallback: string): string {
-  const cleaned = raw
-    .replace(UUID_RE, '')
-    .replace(HEX64_RE, '')
+  const cleaned = stripOpaqueIds(raw)
     .replace(/\s+/gu, ' ')
     .trim()
   if (cleaned.length === 0) return fallback

@@ -40,7 +40,7 @@ export function createLiveVisionDesktopPulse(deps: {
   readonly releaseSkydiveLease?: (sessionId: SessionId) => void
   readonly setWebRtcViewport?: (sessionId: SessionId, viewport: WebRtcStreamViewport | null) => void
   readonly currentSkydiveControlEpoch?: (sessionId: SessionId) => number
-  readonly beginSkydiveCall?: (sessionId: SessionId, startedAtMs?: number) => void
+  readonly beginSkydiveCall?: (sessionId: SessionId, startedAtMs?: number, options?: { readonly shareScreen?: boolean }) => void
   readonly prewarmSkydivePerception?: (sessionId: SessionId) => void
   readonly isSkydiveTerseSpeechActive?: (sessionId: SessionId) => boolean
   readonly captureSkydiveInitialFrame?: (
@@ -113,8 +113,8 @@ export function createLiveVisionDesktopPulse(deps: {
       currentSkydiveControlEpoch: id => id.trim() ? currentSkydiveControlEpoch(SessionId(id.trim())) : 0,
     }),
     ...(beginSkydiveCall && {
-      beginSkydiveCall: (id, startedAtMs) => {
-        if (id.trim()) beginSkydiveCall(SessionId(id.trim()), startedAtMs)
+      beginSkydiveCall: (id, startedAtMs, options) => {
+        if (id.trim()) beginSkydiveCall(SessionId(id.trim()), startedAtMs, options)
       },
     }),
     ...(prewarmSkydivePerception && {

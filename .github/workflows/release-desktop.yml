@@ -23,12 +23,12 @@ on:
         default: msi
         required: true
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v1.0.0) to attach the built installer and SHA256SUMS'
+        description: 'Optional GitHub Release tag (e.g. v2.0.0) to attach the built installer and SHA256SUMS'
         type: string
         default: ''
         required: false
       asset_name:
-        description: 'Optional clean installer filename for Release upload (e.g. Avenlo-1.0.0-win-x64.msi)'
+        description: 'Optional clean installer filename for Release upload (e.g. Avenlo-2.0.0-win-x64.msi)'
         type: string
         default: ''
         required: false
@@ -63,7 +63,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
           cache: 'pnpm'
           cache-dependency-path: dsh/pnpm-lock.yaml
 
@@ -88,7 +88,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             pnpm run control-avenlo -- doctor --quick
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            pnpm exec vitest run scripts/verify-avenlo-invariants.spec.ts scripts/control-avenlo.spec.ts scripts/run-gates.spec.ts apps/desktop/tests
+            pnpm exec vitest run scripts/verify-avenlo-invariants.spec.ts scripts/control-avenlo.spec.ts scripts/run-gates.spec.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pnpm exec vitest run apps/desktop/tests
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force $tmpHome -ErrorAction SilentlyContinue
@@ -115,7 +117,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
           cache: 'pnpm'
           cache-dependency-path: dsh/pnpm-lock.yaml
 
@@ -150,6 +152,9 @@ jobs:
           INPUT_OCR_MODE: ${{ inputs.ocr_mode || 'full' }}
           INPUT_WIN_FORMAT: ${{ inputs.win_format || 'msi' }}
           INPUT_ASSET_NAME: ${{ inputs.asset_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
           DSH_DESKTOP_BUILD_ROOT: C:\b
         run: |
           $artifactDir = Join-Path $env:DSH_DESKTOP_BUILD_ROOT 'targets\win-x64\unsigned-artifacts'
@@ -158,6 +163,20 @@ jobs:
           $winFormat = if ($env:INPUT_WIN_FORMAT) { $env:INPUT_WIN_FORMAT } else { 'msi' }
           $installerExt = if ($winFormat -eq 'msi') { 'msi' } else { 'exe' }
           $assetName = if ($env:INPUT_ASSET_NAME) { $env:INPUT_ASSET_NAME.Trim() } else { '' }
+          if ($assetName -eq '') {
+            $tagName = if ($env:EVENT_NAME -eq 'push') {
+              if ($env:REF_NAME) { $env:REF_NAME.Trim() } else { '' }
+            } elseif ($env:INPUT_RELEASE_TAG) {
+              $env:INPUT_RELEASE_TAG.Trim()
+            } else {
+              ''
+            }
+            if ($tagName -match '^v([A-Za-z0-9._-]+)$') {
+              $tagVersion = $Matches[1]
+              $liteSuffix = if ($ocrMode -eq 'lite') { '-lite' } else { '' }
+              $assetName = "Avenlo-$tagVersion-win-x64$liteSuffix.$installerExt"
+            }
+          }
           if ($assetName -ne '' -and ($assetName -notmatch '^[A-Za-z0-9._-]+\.(?:exe|msi)$' -or -not $assetName.EndsWith(".$installerExt"))) {
             throw "Invalid asset_name '$assetName' for format '$winFormat'"
           }

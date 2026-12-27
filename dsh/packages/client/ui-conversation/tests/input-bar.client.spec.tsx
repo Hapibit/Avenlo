@@ -119,6 +119,10 @@ interface BenchOptions {
   addFiles?: (files: readonly File[], directories?: ReadonlySet<File>) => string | null
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
+  voiceActive?: boolean
+  voiceAvailable?: boolean
+  voiceHasError?: boolean
+  hangUpVoice?: () => Promise<void>
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
   /** The page's `useMobile` answer (absent = a desktop device). */
   mobile?: boolean
@@ -238,7 +242,11 @@ function bench(over?: BenchOptions) {
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
+    useVoiceActive: bindSnapshotSelector(createSnapshotStore(over?.voiceActive ?? false)),
+    useVoiceAvailable: bindSnapshotSelector(createSnapshotStore(over?.voiceAvailable ?? false)),
+    useVoiceHasError: bindSnapshotSelector(createSnapshotStore(over?.voiceHasError ?? false)),
     stop,
+    hangUpVoice: over?.hangUpVoice,
     // Mirrors the real lookup chain (conversation namespace, then common).
     t: over?.t ?? makeTranslate(zh, commonZh),
     renderSlot,
@@ -975,9 +983,9 @@ describe('Enter semantics', () => {
   })
 
   it('keeps the owning placeholder or ordinary guidance when whole-queue steering is unavailable', () => {
-    expect(bench({ running: true }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
-    expect(bench({ queue: [row('q-1')] }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
-    expect(bench({ running: true, queue: [row('q-1')], draft: '消息' }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    expect(bench({ running: true }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    expect(bench({ queue: [row('q-1')] }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    expect(bench({ running: true, queue: [row('q-1')], draft: '消息' }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
     expect(bench({
       running: true,
       queue: [row('q-1')],
@@ -989,7 +997,7 @@ describe('Enter semantics', () => {
       running: true,
       queue: [row('q-1')],
       commandMenuOpen: true,
-    }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
     // The steer hint intentionally outranks the plan placeholder: while it
     // shows, the whole-queue gesture is genuinely available in plan mode.
     expect(bench({
@@ -1885,7 +1893,7 @@ describe('running and lock semantics', () => {
   it('disabled state shows the unavailable placeholder; custom placeholder wins', () => {
     expect(bench({ disabled: true }).placeholder).toBe('会话不可用')
     const live = bench()
-    expect(live.placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    expect(live.placeholder).toBe('发消息，或输入 / 指令、@ 引用')
     const custom = bench({ placeholder: 'Custom placeholder' })
     expect(custom.placeholder).toBe('Custom placeholder')
   })
@@ -1932,7 +1940,7 @@ describe('running and lock semantics', () => {
     expect(entering.placeholder).toBe('描述你的任务以生成计划')
     // Pending exit: target is default again.
     const leaving = bench({ plan: { active: true, pending: true } })
-    expect(leaving.placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    expect(leaving.placeholder).toBe('发消息，或输入 / 指令、@ 引用')
     // Owner placeholder outranks the plan swap.
     const custom = bench({ plan: { active: true, pending: false }, placeholder: 'Custom placeholder' })
     expect(custom.placeholder).toBe('Custom placeholder')
@@ -2276,7 +2284,7 @@ describe('command launcher chrome and control seats', () => {
     expect([...new Set(slotCalls.map(c => c.key))]).toEqual([
       'conversation.input.overlay', 'conversation.input.attachments',
       'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
-      'conversation.input.right', 'conversation.input.model', 'conversation.input.activity',
+      'conversation.input.model', 'conversation.input.activity', 'conversation.input.right',
       'conversation.composer.dock',
     ])
     expect(view.queryByLabelText('Plan mode')).toBeNull()
@@ -2392,4 +2400,132 @@ it('places context usage below the composer and hides it until the activity clos
   fireEvent.click(view.getByRole('button', { name: '上下文已用 25%' }))
   expect(view.getByRole('dialog', { name: '上下文已用' })).toBeTruthy()
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+})
+
+describe('voice seat state machine', () => {
+  const voiceBench = (over?: Omit<BenchOptions, 'voiceAvailable' | 'hangUpVoice'> & { hangUpVoice?: () => Promise<void> }) => bench({
+    voiceAvailable: true,
+    hangUpVoice: over?.hangUpVoice ?? vi.fn(() => Promise.resolve()),
+    modelEntry: <button type="button">model</button>,
+    rightItems: (
+      <div data-live-voice-chip="">
+        <button type="button" aria-label="开始语音通话">voice</button>
+      </div>
+    ),
+    ...over,
+  })
+
+  it('orders model before right slot and replaces disabled send when idle and empty', () => {
+    const { view } = voiceBench()
+    const model = view.getByRole('button', { name: 'model' })
+    const voice = view.getByRole('button', { name: '开始语音通话' })
+    expect(model.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(view.queryByRole('button', { name: '发送消息' })).toBeNull()
+  })
+
+  it('hides idle voice button when draft is non-empty, continuing, or sending', () => {
+    const drafted = voiceBench({ draft: 'hello' })
+    expect(drafted.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect((drafted.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
+    cleanup()
+
+    const continuing = voiceBench({ retryableFailure: 3 as SessionSeq })
+    expect(continuing.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(continuing.view.getByRole('button', { name: '继续生成' })).toBeTruthy()
+    cleanup()
+
+    const sending = voiceBench({ draft: 'hi' })
+    act(() => {
+      sending.shell.submit('queue')
+    })
+    expect(sending.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(sending.view.getByRole('button', { name: '正在发送消息' })).toBeTruthy()
+  })
+
+  it('hides voice button while a task is running without an active call', () => {
+    const idleDraftRunning = voiceBench({ running: true })
+    expect(idleDraftRunning.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(idleDraftRunning.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
+    cleanup()
+
+    const draftedRunning = voiceBench({ running: true, draft: 'follow up' })
+    expect(draftedRunning.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(draftedRunning.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
+  })
+
+  it('keeps voice controls visible during an active call alongside hang-up, stop, and send', () => {
+    const idleCall = voiceBench({ voiceActive: true })
+    expect(idleCall.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(idleCall.view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+    cleanup()
+
+    const runningCall = voiceBench({ voiceActive: true, running: true })
+    expect(runningCall.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(runningCall.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
+    expect(runningCall.view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+    cleanup()
+
+    const runningDraftCall = voiceBench({ voiceActive: true, running: true, draft: 'note' })
+    expect(runningDraftCall.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(runningDraftCall.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
+    expect(runningDraftCall.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
+  })
+
+  it('hides voice seat when disabled, blocked, denied, or dictation activity expands', () => {
+    for (const opts of [
+      { disabled: true },
+      { blocked: { reason: 'select model' } },
+      { deniedEndpoints: ['session/prompt'] },
+    ]) {
+      const { view } = voiceBench(opts)
+      expect(view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+      cleanup()
+    }
+
+    const withActivity = voiceBench({
+      activityEntry: owner => (
+        <button type="button" onClick={() => { owner.onActiveChange(true) }}>dictate</button>
+      ),
+    })
+    fireEvent.click(withActivity.view.getByRole('button', { name: 'dictate' }))
+    expect(withActivity.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(withActivity.view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+  })
+
+  it('keeps voice error popover visible without showing hang-up while idle, drafting, or running', () => {
+    const errorRightItems = (
+      <div data-live-voice-chip="">
+        <button type="button" aria-label="开始语音通话">voice</button>
+        <div data-live-voice-error-popover="" role="alert">语音连接失败</div>
+      </div>
+    )
+    const idleError = voiceBench({ voiceActive: false, voiceHasError: true, rightItems: errorRightItems })
+    expect(idleError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    expect(idleError.view.getByRole('alert').textContent).toBe('语音连接失败')
+    expect(idleError.view.getByRole('alert').closest('[hidden]')).toBeNull()
+    cleanup()
+
+    const draftedError = voiceBench({ voiceActive: false, voiceHasError: true, draft: 'hello', rightItems: errorRightItems })
+    expect(draftedError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    expect((draftedError.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(draftedError.view.getByRole('alert').closest('[hidden]')).toBeNull()
+    cleanup()
+
+    const runningError = voiceBench({ voiceActive: false, voiceHasError: true, running: true, rightItems: errorRightItems })
+    expect(runningError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    expect(runningError.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
+    expect(runningError.view.getByRole('alert').closest('[hidden]')).toBeNull()
+  })
+
+  it('keeps legacy voice slot and disabled send button together when voiceAvailable is false', () => {
+    const { view } = bench({
+      voiceAvailable: false,
+      modelEntry: <button type="button">model</button>,
+      rightItems: <button type="button" aria-label="开始语音通话">voice</button>,
+    })
+    const model = view.getByRole('button', { name: 'model' })
+    const voice = view.getByRole('button', { name: '开始语音通话' })
+    expect(model.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
+  })
 })

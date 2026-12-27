@@ -423,13 +423,37 @@ function validateAndPrepareGraphValue(
   return { graph, text: originalText !== undefined && !normalized ? originalText : `${JSON.stringify(value)}\n` }
 }
 
+const WINDOWS_NT_DEVICE_PREFIX_RE = /^[\\/]{1,2}\?{1,2}(?:[\\/]|$)/u
+const WINDOWS_DEVICE_OR_UNC_PREFIX_RE = /^[\\/]{2}/u
+
 /**
- * 将用户传入路径解析到会话工作目录之内；越界时抛出异常。
+ * 显式拒绝空字节、Windows NT/Win32 设备前缀（`\??\*`、`/??/*`、`\\?\`、`\\.\`）与 UNC 网络路径，
+ * 避免在工作目录为盘符根（如 `D:\`）时被 `path.resolve` 误解析为盘内路径。
+ * @param candidatePath - 调用方提供的原始路径。
+ */
+export function assertNoBlockedDeviceOrUncPrefix(candidatePath: string): void {
+  if (candidatePath.includes('\0')) {
+    throw new Error(`路径包含非法空字符：${candidatePath}`)
+  }
+  const trimmed = candidatePath.trim()
+  if (
+    WINDOWS_NT_DEVICE_PREFIX_RE.test(candidatePath)
+    || WINDOWS_DEVICE_OR_UNC_PREFIX_RE.test(candidatePath)
+    || WINDOWS_NT_DEVICE_PREFIX_RE.test(trimmed)
+    || WINDOWS_DEVICE_OR_UNC_PREFIX_RE.test(trimmed)
+  ) {
+    throw new Error(`拒绝 Windows 设备路径或 UNC 网络路径：${candidatePath}`)
+  }
+}
+
+/**
+ * 将用户传入路径解析到会话工作目录之内；越界或命中设备/UNC 前缀时抛出异常。
  * @param cwd - 当前会话工作目录。
  * @param path - 相对或绝对路径。
  * @returns 解析后的会话目录内绝对路径。
  */
 export function resolveInside(cwd: string, path: string): string {
+  assertNoBlockedDeviceOrUncPrefix(path)
   const root = resolve(cwd)
   const target = resolve(root, path)
   const rel = relative(root, target)

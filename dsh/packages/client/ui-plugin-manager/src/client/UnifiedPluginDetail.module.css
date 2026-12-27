@@ -1,10 +1,10 @@
 /* Unified detail layout: hero header, segmented Settings/Overview tabs, and responsive version/source rail. */
+/* Omit container-type on .detail so layout containment never hides CSS anchors of portaled menus/tooltips inside the hero or rail. */
 .detail {
   width: 100%;
   min-width: 0;
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
-  container: plugin-detail / inline-size;
 }
 
 .hero {
@@ -406,6 +406,7 @@
   margin-top: 56px;
   border-top: 0.5px solid var(--dsw-alias-border-l3);
   padding-top: 32px;
+  container: plugin-detail-facts / inline-size;
 }
 
 .shellFacts {
@@ -462,12 +463,12 @@
   font-size: inherit;
 }
 
-@container plugin-detail (max-width: 740px) {
-  .hero {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 24px;
-  }
+.detail:has(> .columns[data-compact='true']) > .hero {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+}
 
+@container plugin-detail-facts (max-width: 740px) {
   .shellFacts {
     width: 100%;
   }
@@ -477,6 +478,10 @@
   .hero {
     grid-template-columns: minmax(0, 1fr);
     gap: 24px;
+  }
+
+  .shellFacts {
+    width: 100%;
   }
 
   .headingRow h3 {

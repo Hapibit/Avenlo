@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type {
   TokenUsageDayDetail,
   TokenUsageHeatmapCell,
   TokenUsageOverview,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { zh, type TokenUsageKey } from '../src/client/usage/token-usage-locales.ts'
+import { en, zh, type TokenUsageKey } from '../src/client/usage/token-usage-locales.ts'
 import { TokenUsagePage, type TokenUsagePageProps } from '../src/client/usage/TokenUsagePage.tsx'
 
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
   window.localStorage.clear()
 })
@@ -241,7 +242,7 @@ function makeBaseProps(overrides: Partial<TokenUsagePageProps> = {}): TokenUsage
 }
 
 describe('TokenUsagePage & TokenHeatmapGrid', () => {
-  it('renders KPIs, 5-tier heatmap cells, keyboard spatial navigation, click day drill-down, breakdown tabs, and cost toggle', async () => {
+  it('renders aligned KPIs, simplified controls/copy, 5-tier heatmap keyboard navigation, day drill-down, and breakdown tabs', async () => {
     const loadOverview = vi.fn(async () => makeSampleOverview())
     const loadDayDetail = vi.fn(async (day: string): Promise<TokenUsageDayDetail> => ({
       day,
@@ -254,13 +255,49 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     await waitFor(() => {
       expect(screen.getByText('185.0K')).toBeTruthy()
     })
+    expect(document.querySelectorAll('h1')).toHaveLength(1)
+    expect(screen.queryByRole('switch')).toBeNull()
+    expect(screen.queryByRole('button', { name: '刷新' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '近 90 天' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '近 180 天' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '近 365 天' })).toBeNull()
+    expect(screen.queryByText('少')).toBeNull()
+    expect(screen.queryByText('多')).toBeNull()
+    expect(screen.queryByText('一')).toBeNull()
+    expect(screen.queryByText('三')).toBeNull()
+    expect(screen.queryByText('五')).toBeNull()
+    expect(screen.queryByText('计量口径')).toBeNull()
+    expect(screen.queryByText('点击任意日期查看当日模型与场景明细')).toBeNull()
+    expect(screen.getByRole('heading', { name: 'Token 活动' })).toBeTruthy()
+    expect(screen.queryByText(/最长 .* 天，活跃 .* 天/u)).toBeNull()
+    expect(screen.getByRole('tab', { name: '每天' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByRole('tab', { name: '每周' }).getAttribute('aria-selected')).toBe('false')
+    expect(screen.getByRole('tab', { name: '累计总量' }).getAttribute('aria-selected')).toBe('false')
+    expect(screen.getByRole('columnheader', { name: '模型 / 任务' })).toBeTruthy()
+    expect(loadOverview).toHaveBeenCalledWith(
+      expect.objectContaining({ days: 365, source: 'all' }),
+      expect.any(AbortSignal),
+    )
+    expect(screen.getByRole('button', { name: 'QQ' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '语音通话' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '后台陪伴' })).toBeTruthy()
+    expect(document.querySelector('[data-cols="4"]')).not.toBeNull()
     expect(screen.getByText('78.6%')).toBeTruthy()
     expect(screen.getByText('连续 3 天')).toBeTruthy()
     expect(screen.getByText('deepseek-chat')).toBeTruthy()
     expect(screen.getByText('¥0.30')).toBeTruthy()
 
-    // Click peak day cell -> loads and displays day drill-down panel with cache write breakdown.
+    // Hovering a daily cell shows the two-line dark tooltip and never renders a duplicate bottom preview line.
     const peakCell = screen.getByRole('button', { name: /2026-12-23/u })
+    fireEvent.mouseEnter(peakCell)
+    const dailyTooltip = screen.getByRole('tooltip')
+    expect(dailyTooltip.textContent).toContain('12月23日')
+    expect(dailyTooltip.textContent).toContain('128,000 个 Token')
+    expect(screen.queryByText(/预览 2026-12-23/u)).toBeNull()
+    fireEvent.mouseLeave(peakCell)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    // Click peak day cell -> loads and displays day drill-down panel with cache write breakdown.
     fireEvent.click(peakCell)
     await waitFor(() => {
       expect(loadDayDetail).toHaveBeenCalledWith('2026-12-23', expect.any(AbortSignal))
@@ -278,19 +315,195 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     fireEvent.click(screen.getByRole('tab', { name: '按场景' }))
     expect(screen.getAllByText('桌面对话').length).toBeGreaterThanOrEqual(2)
     expect(screen.getAllByText('视频冲浪').length).toBeGreaterThanOrEqual(2)
+  })
 
-    // Toggle Estimated Cost off -> switches 4th KPI to active daily average and hides cost column.
-    fireEvent.click(screen.getByRole('switch', { name: '参考费用估算' }))
-    expect(screen.getByText('活跃日均消耗')).toBeTruthy()
-
-    // Switch range to 90 days triggers query with days: 90.
-    fireEvent.click(screen.getByRole('tab', { name: '近 90 天' }))
-    await waitFor(() => {
-      expect(loadOverview).toHaveBeenCalledWith(
-        expect.objectContaining({ days: 90, source: 'all' }),
-        expect.any(AbortSignal),
-      )
+  it('switches across Daily / Weekly / Cumulative dot matrix modes with bottom-up stacking, column highlight, two-line tooltips, and empty composition track', async () => {
+    // 3 full Monday-to-Sunday weeks: week 1 = 0, week 2 = 20_000, week 3 = 100_000
+    const startUtc = Date.UTC(2026, 9, 12) // 2026-10-12 is a Monday
+    const cells: TokenUsageHeatmapCell[] = Array.from({ length: 21 }, (_, i) => {
+      const date = new Date(startUtc + i * 86_400_000)
+      const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
+      const tokens = i === 7 ? 20_000 : i === 14 ? 100_000 : 0
+      return {
+        day,
+        totalTokens: tokens,
+        inputTokens: tokens,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        callCount: tokens > 0 ? 1 : 0,
+        estimatedTokens: 0,
+        level: i === 7 ? 1 : i === 14 ? 4 : 0,
+      }
     })
+    const overview = makeSampleOverview({ heatmap: cells })
+    const zeroVoiceOverview = makeSampleOverview({
+      sourceFilter: 'voice',
+      heatmap: cells.map(c => ({ ...c, totalTokens: 0, inputTokens: 0, callCount: 0, level: 0 })),
+      totals: {
+        ...makeSampleOverview().totals,
+        totalTokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        callCount: 0,
+        exactTokens: 0,
+        estimatedTokens: 0,
+      },
+      byModel: [],
+    })
+    const loadOverview = vi.fn<TokenUsagePageProps['loadOverview']>(async query => (
+      query.source === 'voice' ? zeroVoiceOverview : overview
+    ))
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview })} />)
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Token 活动' })).toBeTruthy()
+    })
+
+    // Month label sits as the last child of the week column containing Nov 1 (below the 7 dot rows).
+    const weekRows = Array.from(document.querySelectorAll('[role="row"]'))
+    expect(weekRows[2]?.lastElementChild?.textContent).toBe('11月')
+
+    // Switch to Weekly mode: week totals are 0, 20k (1 dot), 100k (7 dots), bottom-up stacked.
+    fireEvent.click(screen.getByRole('tab', { name: '每周' }))
+    expect(screen.getByRole('grid').getAttribute('data-activity-mode')).toBe('weekly')
+    const weeklyBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-week-start]'))
+    expect(weeklyBtns.map(btn => btn.getAttribute('data-filled-dots'))).toEqual(['0', '1', '7'])
+
+    // Bottom-up verification: 1 filled dot fills only the last (7th) dot.
+    const secondWeekDots = Array.from(weeklyBtns[1]!.querySelectorAll('[data-filled]'))
+    expect(secondWeekDots.map(el => el.getAttribute('data-filled'))).toEqual([
+      'false', 'false', 'false', 'false', 'false', 'false', 'true',
+    ])
+
+    // Hovering a weekly bar activates full-column highlight and shows weekly two-line tooltip.
+    fireEvent.mouseEnter(weeklyBtns[2]!)
+    expect(weeklyBtns[2]!.closest('[role="row"]')?.getAttribute('data-col-active')).toBe('true')
+    const weeklyTooltip = screen.getByRole('tooltip')
+    expect(weeklyTooltip.textContent).toContain('2026年10月26日起的一周')
+    expect(weeklyTooltip.textContent).toContain('100,000 个 Token')
+    fireEvent.mouseLeave(weeklyBtns[2]!)
+    expect(weeklyBtns[2]!.closest('[role="row"]')?.getAttribute('data-col-active')).toBeNull()
+
+    // Switch to Cumulative mode: prefix sums 0 (0 dots), 20k (1 dot), 120k (7 dots).
+    fireEvent.click(screen.getByRole('tab', { name: '累计总量' }))
+    expect(screen.getByRole('grid').getAttribute('data-activity-mode')).toBe('cumulative')
+    const cumBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-week-start]'))
+    expect(cumBtns.map(btn => btn.getAttribute('data-filled-dots'))).toEqual(['0', '1', '7'])
+    fireEvent.focus(cumBtns[2]!)
+    const cumTooltip = screen.getByRole('tooltip')
+    expect(cumTooltip.textContent).toContain('累计至 2026年10月26日起的一周')
+    expect(cumTooltip.textContent).toContain('120,000 个 Token')
+
+    // Switch to a 0-token surface filter: composition bar renders neutral empty track with 0 segments.
+    fireEvent.click(screen.getByRole('button', { name: '语音通话' }))
+    await waitFor(() => {
+      const emptyBar = document.querySelector('[data-empty="true"]')
+      expect(emptyBar).not.toBeNull()
+      expect(emptyBar?.children).toHaveLength(0)
+    })
+
+    // Bilingual English key parity check for the new activity labels & tooltip templates.
+    expect(en.heatmapHeading).toBe('Token activity')
+    expect(en.activityModeDaily).toBe('Daily')
+    expect(en.activityModeWeekly).toBe('Weekly')
+    expect(en.activityModeCumulative).toBe('Cumulative')
+    expect(en.tooltipWeeklyDate).toBe('Week of {month} {day}, {year}')
+    expect(en.tooltipCumulativeDate).toBe('Cumulative through week of {month} {day}, {year}')
+  })
+
+  it('distinguishes companion background model kinds, hides empty cost KPI/column, and trims dangling empty Sunday', async () => {
+    const startUtc = Date.UTC(2026, 10, 29) // 2026-11-29 is a Sunday
+    const cells: TokenUsageHeatmapCell[] = Array.from({ length: 28 }, (_, i) => {
+      const date = new Date(startUtc + i * 86_400_000)
+      const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
+      return {
+        day,
+        totalTokens: i === 27 ? 2000 : 0,
+        inputTokens: i === 27 ? 1200 : 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: i === 27 ? 800 : 0,
+        reasoningTokens: 0,
+        callCount: i === 27 ? 2 : 0,
+        estimatedTokens: i === 27 ? 2000 : 0,
+        level: i === 27 ? 2 : 0,
+      }
+    })
+    const overview = makeSampleOverview({
+      heatmap: cells,
+      totals: {
+        ...makeSampleOverview().totals,
+        cost: { usd: 0, cny: 0, cacheSavedUsd: 0, cacheSavedCny: 0, pricedCoverage: 0 },
+      },
+      byModel: [
+        {
+          provider: 'companion-background',
+          model: 'companion-diary',
+          totalTokens: 1200,
+          inputTokens: 800,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 400,
+          reasoningTokens: 0,
+          callCount: 1,
+          exactTokens: 0,
+          estimatedTokens: 1200,
+          cacheHitRate: 0,
+          estimatedUsd: null,
+          estimatedCny: null,
+        },
+        {
+          provider: 'companion-background',
+          model: 'companion-dayplan',
+          totalTokens: 800,
+          inputTokens: 400,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 400,
+          reasoningTokens: 0,
+          callCount: 1,
+          exactTokens: 0,
+          estimatedTokens: 800,
+          cacheHitRate: 0,
+          estimatedUsd: null,
+          estimatedCny: null,
+        },
+        {
+          provider: 'surf-bilibili',
+          model: 'video-surf',
+          totalTokens: 500,
+          inputTokens: 300,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 200,
+          reasoningTokens: 0,
+          callCount: 1,
+          exactTokens: 0,
+          estimatedTokens: 500,
+          cacheHitRate: 0,
+          estimatedUsd: null,
+          estimatedCny: null,
+        },
+      ],
+    })
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview: async () => overview })} />)
+
+    await waitFor(() => {
+      expect(screen.getByText('陪伴日记')).toBeTruthy()
+      expect(screen.getByText('今日日程')).toBeTruthy()
+      expect(screen.getByText('bilibili')).toBeTruthy()
+    })
+    expect(screen.getAllByText(zh.companionTaskEstimate)).toHaveLength(2)
+    expect(document.querySelector('[data-cols="3"]')).not.toBeNull()
+    expect(screen.queryByText('参考费用')).toBeNull()
+    expect(screen.queryByText('参考费用估算')).toBeNull()
+    expect(screen.queryByRole('button', { name: /2026-11-29/u })).toBeNull()
+    expect(screen.getByRole('button', { name: /2026-11-30/u })).toBeTruthy()
   })
 
   it('renders unavailable, empty, and error-with-retry states cleanly', async () => {
@@ -301,6 +514,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     rerender(<TokenUsagePage {...makeBaseProps({ available: true, loadOverview: failingLoad })} />)
     await waitFor(() => {
       expect(screen.getByText('暂时无法读取 Token 统计')).toBeTruthy()
+      expect(screen.getByText('boom')).toBeTruthy()
     })
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(failingLoad).toHaveBeenCalledTimes(2)
@@ -319,5 +533,85 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     await waitFor(() => {
       expect(screen.getByText('还没有本地 Token 记录')).toBeTruthy()
     })
+  })
+
+  it('preserves error details in the refresh failure banner and day detail panel', async () => {
+    const loadOverview = vi.fn<TokenUsagePageProps['loadOverview']>()
+      .mockResolvedValueOnce(makeSampleOverview())
+      .mockRejectedValueOnce(new Error('network reset'))
+    const loadDayDetail = vi.fn<TokenUsagePageProps['loadDayDetail']>()
+      .mockRejectedValueOnce(new Error('sqlite busy'))
+    let notifyChanged: (() => void) | undefined
+    const subscribeChanges = vi.fn((onChanged: () => void) => { notifyChanged = onChanged })
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview, loadDayDetail, subscribeChanges })} />)
+
+    await waitFor(() => {
+      expect(screen.getByText('185.0K')).toBeTruthy()
+    })
+    act(() => { notifyChanged?.() })
+    await waitFor(() => {
+      expect(screen.getByText(/network reset/u)).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /2026-12-23/u }))
+    await waitFor(() => {
+      expect(screen.getByText(/sqlite busy/u)).toBeTruthy()
+    })
+  })
+
+  it('handles sync-thrown missing remote methods, malformed replies, and AbortError without blanking', async () => {
+    const syncThrow = vi.fn(() => { throw new Error('getOverview is not a function') })
+    const syncSubscribeThrow = vi.fn(() => { throw new Error('watchChanges is not a function') })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { rerender } = render(
+        <TokenUsagePage {...makeBaseProps({ loadOverview: syncThrow, subscribeChanges: syncSubscribeThrow })} />,
+      )
+      await waitFor(() => {
+        expect(screen.getByText('暂时无法读取 Token 统计')).toBeTruthy()
+        expect(screen.getByText('getOverview is not a function')).toBeTruthy()
+      })
+
+      const malformed = vi.fn(async () => JSON.parse('null') as TokenUsageOverview)
+      rerender(<TokenUsagePage {...makeBaseProps({ loadOverview: malformed })} />)
+      await waitFor(() => {
+        expect(screen.getByText('暂时无法读取 Token 统计')).toBeTruthy()
+        expect(screen.getByText(zh.errorFallback)).toBeTruthy()
+      })
+
+      const aborted = vi.fn(async () => { throw new DOMException('Aborted', 'AbortError') })
+      rerender(<TokenUsagePage {...makeBaseProps({ loadOverview: aborted })} />)
+      await waitFor(() => {
+        expect(screen.getByText('暂时无法读取 Token 统计')).toBeTruthy()
+        expect(screen.getByText(zh.errorAborted)).toBeTruthy()
+      })
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('transitions a permanently pending load to the timeout hint with retry and never blanks on available flip', async () => {
+    vi.useFakeTimers()
+    const loadOverview = vi.fn<TokenUsagePageProps['loadOverview']>()
+      .mockImplementationOnce(() => new Promise<TokenUsageOverview>(() => {}))
+      .mockResolvedValueOnce(makeSampleOverview())
+
+    const { rerender } = render(<TokenUsagePage {...makeBaseProps({ available: false, loadOverview })} />)
+    expect(screen.getByText(zh.unavailableTitle)).toBeTruthy()
+
+    rerender(<TokenUsagePage {...makeBaseProps({ available: true, loadOverview })} />)
+    expect(screen.getByText(zh.loadingTitle)).toBeTruthy()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(screen.getByText(zh.pendingTimeoutTitle)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: zh.retry }))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByText('185.0K')).toBeTruthy()
+    expect(loadOverview).toHaveBeenCalledTimes(2)
   })
 })

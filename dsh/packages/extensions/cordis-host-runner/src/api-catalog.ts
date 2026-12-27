@@ -1183,9 +1183,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Current monotonic Skydive control revocation epoch counter.',
       },
       {
-        signature: 'beginSkydiveCall?(sessionId: string, startedAtMs?: number): void',
-        description: 'Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects.',
-        parameters: [{ name: 'sessionId', description: 'Root session identifier starting a live Skydive call.' }, { name: 'startedAtMs', description: 'Optional call start epoch timestamp in milliseconds used to guard against stale revokes.' }],
+        signature: 'beginSkydiveCall?(sessionId: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }): void',
+        description: 'Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects. Grants `control:screen` ONLY when `options?.shareScreen === true`; omitted or `false` stays fail-closed.',
+        parameters: [{ name: 'sessionId', description: 'Root session identifier starting a live Skydive call.' }, { name: 'startedAtMs', description: 'Optional call start epoch timestamp in milliseconds used to guard against stale revokes.' }, { name: 'options', description: 'Optional screen-share consent flag from the active call intent.' }],
       },
       {
         signature: 'prewarmSkydivePerception?(sessionId: string): void',
@@ -1587,6 +1587,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: '用户手动保存长期记忆（敏感内容或跨范围提升全局先弹窗确认）。',
         parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'text', description: '待保存的记忆陈述文本。' }, { name: 'category', description: '记忆分类（用户事实或共同经历）。' }, { name: 'scope', description: '目标作用域类型；省略时按内容自动推断。' }, { name: 'expiresAt', description: '可选 ISO 过期时间字符串。' }, { name: 'signal', description: '取消调用的中止信号。' }],
         returns: '记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote async importMemory( agent: Agent, item: MemoryBackupImportInput, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: '会话侧导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。',
+        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'item', description: '待导入的备份记忆条目及其结构化元数据。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。',
+      },
+      {
+        signature: '@Remote async importOwnerMemory( item: MemoryOwnerBackupImportInput, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
+        description: 'Owner 全局视角导入单条备份记忆，在边界严格校验并完整保留 `domain`/`kind`/`topic`/`tags`/`pinned`/`expiresAt` 元数据。',
+        parameters: [{ name: 'item', description: '待导入的备份记忆条目及其结构化元数据。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '记忆写入结果，或未产出写入结果时的 `{ cancelled: true }`。',
       },
       {
         signature: '@Remote correct( agent: Agent, id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>',
@@ -2017,13 +2029,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'sessionId', description: 'Root session identifier whose CoDrive session is ending.' }],
       },
       {
-        signature: '@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus',
+        signature: '@Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus & { readonly mediaState?: \'live_video\' | \'low_fps_video\' | \'audio_only\' | \'video_unavailable\' }',
         description: 'Read the current `observe` and `control` privacy status for a Session.',
         parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Current {@link ObservationUiStatus} snapshot.',
       },
       {
-        signature: '@Remote({ mode: \'stream\' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus>',
+        signature: '@Remote({ mode: \'stream\' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus & { readonly mediaState?: \'live_video\' | \'low_fps_video\' | \'audio_only\' | \'video_unavailable\' }>',
         description: 'Stream real-time `observe` and `control` privacy status updates for a Session.',
         parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Stream cancellation signal.' }],
         returns: 'Async iterable of distinct {@link ObservationUiStatus} snapshots.',
@@ -2053,7 +2065,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Updated pulse snapshot from the underlying ambient monitor, or `undefined` when unmounted.',
       },
       {
-        signature: '@Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus>',
+        signature: '@Remote async setAmbientEnabled(enabled: boolean, signal: AbortSignal): Promise<ObservationUiStatus & { readonly mediaState?: \'live_video\' | \'low_fps_video\' | \'audio_only\' | \'video_unavailable\' }>',
         description: 'Enable or disable L0 zero-token ambient foreground rhythm sensing (`avenloDesktopPulse`) and persist `ambientEnabled` to `$DSH_HOME/avenlo/observation/settings.json`.',
         parameters: [{ name: 'enabled', description: 'Desired L0 ambient sensing state (`false` immediately halts polling and zeroes watch RAM).' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Updated global/ambient privacy status summary.',
@@ -2071,7 +2083,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Updated {@link ObservationSettingsView}.',
       },
       {
-        signature: '@Remote async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus>',
+        signature: '@Remote async revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus & { readonly mediaState?: \'live_video\' | \'low_fps_video\' | \'audio_only\' | \'video_unavailable\' }>',
         description: 'Immediately revoke all `observe` and `control` grants for a Session and clear its `pluginState`.',
         parameters: [{ name: 'sessionId', description: 'Target root session identifier.' }, { name: 'signal', description: 'Request cancellation signal.' }],
         returns: 'Updated {@link ObservationUiStatus} after revocation.',
@@ -13557,7 +13569,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LifeCommand',
-    declaration: 'export type LifeCommand = {\n    kind: \'settings\';\n    settings: Partial<LifeSettings>;\n} | {\n    kind: \'diary\';\n    date: string;\n    text: string;\n    moodLabel?: string;\n} | {\n    kind: \'diary-edit\';\n    id: string;\n    date: string;\n    text: string;\n    moodLabel?: string;\n    expectedText: string;\n    expectedDate?: string;\n    expectedMoodLabel?: string;\n} | {\n    kind: \'review\';\n    period: Review[\'kind\'];\n    date: string;\n    text: string;\n} | {\n    kind: \'promise\';\n    text: string;\n    dueAt?: number;\n} | {\n    kind: \'promise-status\';\n    id: string;\n    status: \'done\' | \'missed\';\n} | {\n    kind: \'promise-remove\';\n    id: string;\n} | {\n    kind: \'schedule\';\n    wakeHour: number;\n    sleepHour: number;\n    note: string;\n    blocks?: HomeSchedule[\'blocks\'];\n    expectedBlocks?: HomeSchedule[\'blocks\'];\n} | {\n    kind: \'dayplan\';\n    date: string;\n    title: string;\n    mood: string;\n    items: DayPlanItem[];\n    dayType?: string;\n    hint?: string;\n    expected?: DayPlan | null;\n};',
+    declaration: 'export type LifeCommand = {\n    kind: \'settings\';\n    settings: Partial<LifeSettings>;\n} | {\n    kind: \'diary\';\n    date: string;\n    text: string;\n    moodLabel?: string;\n} | {\n    kind: \'diary-edit\';\n    id: string;\n    date: string;\n    text: string;\n    moodLabel?: string;\n    expectedText: string;\n    expectedDate?: string;\n    expectedMoodLabel?: string;\n} | {\n    kind: \'review\';\n    period: Review[\'kind\'];\n    date: string;\n    text: string;\n} | {\n    kind: \'promise\';\n    text: string;\n    dueAt?: number;\n} | {\n    kind: \'promise-status\';\n    id: string;\n    status: \'pending\' | \'done\' | \'missed\';\n} | {\n    kind: \'promise-remove\';\n    id: string;\n} | {\n    kind: \'schedule\';\n    wakeHour: number;\n    sleepHour: number;\n    note: string;\n    blocks?: HomeSchedule[\'blocks\'];\n    expectedBlocks?: HomeSchedule[\'blocks\'];\n} | {\n    kind: \'dayplan\';\n    date: string;\n    title: string;\n    mood: string;\n    items: DayPlanItem[];\n    dayType?: string;\n    hint?: string;\n    expected?: DayPlan | null;\n};',
   },
   {
     name: 'LifeHistoryTarget',
@@ -13944,6 +13956,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface MemoryAttentionItem {\n    readonly id: MemoryId;\n    readonly status: \'stale_suspect\' | \'needs_reverify\';\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly createdAt: string;\n}',
   },
   {
+    name: 'MemoryBackupImportInput',
+    declaration: 'export interface MemoryBackupImportInput {\n    readonly text: string;\n    readonly category: MemoryCategory;\n    readonly scopeKind?: MemoryScope[\'kind\'] | undefined;\n    readonly domain?: MemoryDomain | undefined;\n    readonly kind?: MemoryKind | undefined;\n    readonly topic?: string | undefined;\n    readonly tags?: readonly string[] | undefined;\n    readonly pinned?: boolean | undefined;\n    readonly expiresAt?: string | undefined;\n}',
+  },
+  {
     name: 'MemoryBeliefState',
     declaration: 'export interface MemoryBeliefState {\n    readonly confidence: number;\n    readonly supportingEvidence: number;\n    readonly refutingEvidence: number;\n    readonly conditions?: readonly string[];\n    readonly updatedAt?: string;\n}',
   },
@@ -14050,6 +14066,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'MemoryOverview',
     declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    emergentScenes?: readonly MemorySceneSummary[];\n    rippleAlerts?: readonly CausalRippleAlert[];\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n}',
+  },
+  {
+    name: 'MemoryOwnerBackupImportInput',
+    declaration: 'export interface MemoryOwnerBackupImportInput {\n    readonly text: string;\n    readonly category: MemoryCategory;\n    readonly scope?: MemoryScope | undefined;\n    readonly domain?: MemoryDomain | undefined;\n    readonly kind?: MemoryKind | undefined;\n    readonly topic?: string | undefined;\n    readonly tags?: readonly string[] | undefined;\n    readonly pinned?: boolean | undefined;\n    readonly expiresAt?: string | undefined;\n}',
   },
   {
     name: 'MemoryOwnerCommand',
@@ -17309,7 +17329,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'StreamableHttpConfig',
-    declaration: 'export interface StreamableHttpConfig {\n    oauth?: McpOAuthConfig;\n    transport: \'streamable-http\';\n    serverName: string;\n    url: string;\n    headers: Record<string, string>;\n    toolCallTimeoutMs: number;\n    startupTimeoutMs?: number;\n    closeTimeoutMs: number;\n    expandTemplates: boolean;\n    failOnStartupError: boolean;\n    maxInstructionBytes?: number;\n    reconnect?: ReconnectConfig;\n    toolLoading: \'eager\' | \'on-demand\';\n    catalogDescriptionMaxLength: number;\n    schemaCompact?: boolean;\n    freezeToolsDuringSession?: boolean;\n}',
+    declaration: 'export interface StreamableHttpConfig {\n    oauth?: McpOAuthConfig;\n    transport: \'streamable-http\';\n    serverName: string;\n    url: string;\n    headers: Record<string, string>;\n    toolCallTimeoutMs: number;\n    startupTimeoutMs?: number;\n    closeTimeoutMs: number;\n    expandTemplates: boolean;\n    failOnStartupError: boolean;\n    maxInstructionBytes?: number;\n    reconnect?: ReconnectConfig;\n    toolLoading: \'eager\' | \'on-demand\';\n    catalogDescriptionMaxLength: number;\n    schemaCompact?: boolean;\n    freezeToolsDuringSession?: boolean;\n    readCacheTtlMs?: number;\n}',
   },
   {
     name: 'StreamChunk',

@@ -6,6 +6,7 @@ export type QqMemoryScopeFilter = 'all' | 'owner_main' | 'social_dm' | 'social_g
 /** Typed localized copy seat consumed by `QqProactiveSection`. */
 export interface QqProactiveCopy {
   readonly sectionTitle: string
+  readonly sectionSubtitle: string
   readonly statusEnabled: string
   readonly statusDisabled: string
   readonly statusQuietHours: string
@@ -88,8 +89,8 @@ const PROACTIVE_REASONS: Readonly<Record<QqLocale, Readonly<Record<string, strin
     llm_unavailable: '当前对话模型暂不可用，未能生成主动问候',
     min_interval_not_met: '距离上次主动找你还没过最短间隔',
     min_interval_active: '距离上次主动找你还没过最短间隔',
-    below_tension_threshold: '当前想念值尚未达到触发阈值',
-    below_threshold: '当前想念值尚未达到触发阈值',
+    below_tension_threshold: '还没到主动找你的时机',
+    below_threshold: '还没到主动找你的时机',
     reachout_disabled: 'QQ 定时主动找我尚未开启',
     disabled: 'QQ 定时主动找我尚未开启',
     proactive_disabled: 'QQ 定时主动找我尚未开启',
@@ -227,14 +228,15 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
   if (locale === 'en') {
     return {
       sectionTitle: 'When She Reaches Out Proactively',
+      sectionSubtitle: 'Sends a gentle check-in when you have been away for a while.',
       statusEnabled: 'Active',
       statusDisabled: 'Off',
       statusQuietHours: 'Quiet hours',
       tensionProgressAria: 'Proactive longing tension progress',
       enableCheck: 'Enable scheduled proactive QQ check-ins',
-      thresholdLabel: 'Trigger threshold',
+      thresholdLabel: 'Proactive check-in frequency',
       thresholdHint: 'Lower values make her reach out more readily (50–99).',
-      rateLabel: 'Longing pace (per min)',
+      rateLabel: 'Longing pace when away',
       rateHint: 'How fast longing builds while you are away (0.2–2.5/min).',
       minIntervalLabel: 'Minimum interval (minutes)',
       minIntervalHint: 'At least 15–720 minutes between proactive messages.',
@@ -258,15 +260,16 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
   }
   return {
     sectionTitle: '她什么时候会主动找我',
+    sectionSubtitle: '长时间没聊天时，会在合适的时间主动给你发一条消息。',
     statusEnabled: '已开启',
     statusDisabled: '已关闭',
     statusQuietHours: '安静时段中',
-    tensionProgressAria: '想念值与主动触发阈值进度',
+    tensionProgressAria: '想念与主动找你聊的进度',
     enableCheck: '开启 QQ 定时主动找我',
-    thresholdLabel: '主动触发阈值',
+    thresholdLabel: '主动找你聊的频率',
     thresholdHint: '数值越低越容易主动找你（50–99，默认 85）',
-    rateLabel: '想念涨速（每分钟）',
-    rateHint: '离开时想念值累积速度（0.2–2.5/分，默认 0.75/分）',
+    rateLabel: '久未联系的想念速度',
+    rateHint: '离开后想念累积速度（0.2–2.5/分，默认 0.75/分）',
     minIntervalLabel: '最短间隔（分钟）',
     minIntervalHint: '两次主动找你之间的最短冷却时间（15–720 分钟）',
     quietHoursLabel: '安静免打扰时段',
@@ -280,7 +283,7 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
     triggeringNowButton: '正在让她找你…',
     ownerAddressSyncNote: '填好「你的 QQ 号」后，她在 QQ 回复、主动找你和分享视频时都会自动沿用「搭子 → 对我的称呼」设置。',
     tensionReadout: (tension, threshold) => `${Math.round(tension)} / ${Math.round(threshold)}`,
-    tensionProgressText: (tension, threshold) => `当前想念值 ${Math.round(tension)} / 阈值 ${Math.round(threshold)}`,
+    tensionProgressText: (tension, threshold) => `当前想念 ${Math.round(tension)} / 目标 ${Math.round(threshold)}`,
     rateValueText: rate => `${rate.toFixed(2)}/分`,
     hourOptionLabel: hour => `${hour} 时`,
     sentReceipt: text => (text ? `已主动发给你：「${text}」` : '已发送一条主动问候到你的 QQ。'),

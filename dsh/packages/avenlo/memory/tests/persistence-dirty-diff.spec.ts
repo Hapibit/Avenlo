@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,9 +7,13 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { afterEach, describe, expect, it } from 'vitest'
 import { closeCoreDb, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
+import { initAvenloCoreSchema } from '../src/core-db-schema.ts'
 import {
   bumpMemoryDocRevInTx,
+  COLD_MEMORY_RAM_WINDOW,
   commitMemoryDocumentDiffInTx,
+  DEFAULT_MAX_MEMORY_APPROVALS,
+  DEFAULT_MAX_MEMORY_EVOLUTIONS,
   loadCoreMemoryState,
   loadMemoryRecordById,
   loadMemoryRecordsByFactId,
@@ -21,6 +26,7 @@ import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { MAX_INDEX_BUCKETS, renderMemoryIndexBlock } from '../src/memory-index-dir.ts'
 import { emptyPreferences } from '../src/preferences.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
+import { planSubagentSettlement } from '../src/store-lifecycle.ts'
 import { StorePersistenceEngine } from '../src/store-persistence.ts'
 import { emptyRecent, RevisionObserverHub, WorkspaceLivenessCoordinator } from '../src/store-policy.ts'
 import { MemoryStore } from '../src/store.ts'
@@ -494,6 +500,262 @@ describe('Opt R4 explicit dirty-ID SQLite diffing, audit pruning, cold lookups, 
       expect(store.getVisibleRecordIncludingHistorical(oldId, view)?.status).toBe('superseded')
       if (forgottenId !== undefined) expect(store.getVisibleRecordIncludingHistorical(forgottenId, view)).toBeUndefined()
       expect(store.getVisibleRecordIncludingHistorical(draft.id, view)).toBeUndefined()
+    } finally {
+      store.close()
+    }
+  })
+
+  it('bounds cold rows in working RAM, preserves disk-only cold rows across mutations, and queries cold rows via indexed fact_id', async () => {
+    const dir = await makeTempDir('avenlo-hot-cold-tier-')
+    const dbPath = resolveCoreDbPath(dir)
+    const coreDb = openCoreDb(dbPath)
+    const totalCold = COLD_MEMORY_RAM_WINDOW + 500
+    const totalActive = 50
+    const oldestColdId = memoryId('rec_cold_disk_only_0000')
+    const oldestColdFactId = memoryId('fact_cold_disk_only_0000')
+    const baseMs = Date.UTC(2025, 0, 1, 0, 0, 0)
+
+    coreDb.withImmediateTx((_db, prepare) => {
+      for (let i = 0; i < totalCold; i += 1) {
+        const ts = new Date(baseMs + i * 60_000).toISOString()
+        const status: MemoryRecord['status'] = i === 0
+          ? 'superseded'
+          : (['superseded', 'deleted', 'expired', 'invalidated'] as const)[i % 4] ?? 'superseded'
+        const rec = makeRecord(i, {
+          id: i === 0 ? oldestColdId : memoryId(`rec_cold_${String(i).padStart(4, '0')}`),
+          factId: i === 0 ? oldestColdFactId : memoryId(`fact_cold_${String(i).padStart(4, '0')}`),
+          status,
+          createdAt: ts,
+          lastUsedAt: ts,
+          validFrom: ts,
+          validTo: ts,
+          text: `Archived cold history entry #${String(i)}`,
+        })
+        upsertMemoryRecordInTx(prepare, rec)
+      }
+      for (let i = 0; i < totalActive; i += 1) {
+        const ts = new Date(baseMs + (totalCold + i) * 60_000).toISOString()
+        const rec = makeRecord(totalCold + i, {
+          id: memoryId(`rec_hot_${String(i).padStart(4, '0')}`),
+          factId: memoryId(`fact_hot_${String(i).padStart(4, '0')}`),
+          status: 'active',
+          createdAt: ts,
+          lastUsedAt: ts,
+          validFrom: ts,
+          text: `Active hot record #${String(i)} in working RAM`,
+        })
+        upsertMemoryRecordInTx(prepare, rec)
+      }
+      prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('commit_seq', ?)").run(String(totalCold + totalActive))
+      bumpMemoryDocRevInTx(prepare)
+    })
+
+    // (a) Working RAM stays bounded to hot + COLD_MEMORY_RAM_WINDOW (does NOT load all 1,500 cold rows)
+    const loaded = loadCoreMemoryState(coreDb)
+    expect(loaded.hasDiskOnlyColdRows).toBe(true)
+    expect(loaded.memories.records).toHaveLength(totalActive + COLD_MEMORY_RAM_WINDOW)
+    expect(loaded.memories.records.some(r => r.id === oldestColdId)).toBe(false)
+
+    // Verify EXPLAIN QUERY PLAN uses idx_memories_fact_id (O(log N), zero full-table scan)
+    const planDetails = coreDb.withRead((_db, prepare) =>
+      (prepare('EXPLAIN QUERY PLAN SELECT rowid, payload_json FROM memories WHERE fact_id = ? ORDER BY rowid ASC')
+        .all(oldestColdFactId) as { detail?: string }[]).map(row => row.detail ?? ''), [])
+    expect(planDetails.some(detail => detail.includes('idx_memories_fact_id'))).toBe(true)
+    expect(planDetails.some(detail => detail.startsWith('SCAN memories'))).toBe(false)
+
+    // Verify per-status cold-window query uses idx_memories_status_updated with zero full-table SCAN
+    const coldPlanDetails = coreDb.withRead((_db, prepare) =>
+      (prepare('EXPLAIN QUERY PLAN SELECT rowid, updated_at, payload_json FROM memories WHERE status = ? ORDER BY updated_at DESC LIMIT ?')
+        .all('superseded', COLD_MEMORY_RAM_WINDOW + 1) as { detail?: string }[]).map(row => row.detail ?? ''), [])
+    expect(coldPlanDetails.some(detail => detail.includes('SEARCH memories USING INDEX idx_memories_status_updated'))).toBe(true)
+    expect(coldPlanDetails.some(detail => detail.startsWith('SCAN memories'))).toBe(false)
+
+    // (b) Mutating active records in MemoryStore NEVER deletes disk-only cold rows in SQLite
+    const store = await MemoryStore.open(dir)
+    const view: MemoryView = { sessionId: TEST_SESSION, workspaceId: TEST_WORKSPACE }
+    try {
+      expect(store.listApproved(view)).toHaveLength(totalActive)
+      const added = await store.remember({
+        scope: { kind: 'workspace', workspaceId: TEST_WORKSPACE },
+        category: 'user_fact',
+        kind: 'decision',
+        text: 'New hot record appended while 500 cold rows stay disk-only.',
+        source: { sessionId: TEST_SESSION, seqs: [9001], detail: 'hot-cold', nature: 'reported' },
+      }, view)
+      expect(added.state).toBe('active')
+
+      const diskCount = coreDb.withRead((_db, prepare) =>
+        (prepare('SELECT COUNT(*) AS cnt FROM memories').get() as { cnt?: number } | undefined)?.cnt ?? 0, 0)
+      expect(diskCount).toBe(totalCold + totalActive + 1)
+
+      // (c) Transparent indexed SQLite lookup retrieves disk-only cold rows
+      expect(store.get(oldestColdId, view)).toBeUndefined()
+      expect(store.getVisibleRecordIncludingHistorical(oldestColdId, view)?.id).toBe(oldestColdId)
+      expect(loadMemoryRecordById(coreDb, oldestColdId)?.status).toBe('superseded')
+      expect(loadMemoryRecordsByFactId(coreDb, oldestColdFactId).map(r => r.id)).toEqual([oldestColdId])
+      expect(store.history(view).some(r => r.id === oldestColdId)).toBe(true)
+    } finally {
+      store.close()
+    }
+
+    // Legacy DB without fact_id column upgrades idempotently and backfills fact_id
+    const legacyDir = await makeTempDir('avenlo-legacy-factid-')
+    const legacyPath = resolveCoreDbPath(legacyDir)
+    const legacyDb = new DatabaseSync(legacyPath)
+    const legacyRec = makeRecord(7, { id: memoryId('rec_leg_1'), factId: memoryId('fact_leg_1') })
+    legacyDb.exec(`
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY, status TEXT NOT NULL, category TEXT NOT NULL, kind TEXT NOT NULL,
+        scope_kind TEXT NOT NULL, scope_id TEXT, text TEXT NOT NULL, serial_no INTEGER,
+        valid_from TEXT, valid_to TEXT, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
+      );
+    `)
+    legacyDb.prepare(
+      'INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(legacyRec.id, legacyRec.status, legacyRec.category, legacyRec.kind ?? 'decision', 'workspace', String(TEST_WORKSPACE), legacyRec.text, 1, null, null, legacyRec.createdAt, JSON.stringify(legacyRec))
+    initAvenloCoreSchema(legacyDb)
+    const backfilled = legacyDb.prepare('SELECT fact_id FROM memories WHERE id = ?').get(legacyRec.id) as { fact_id?: string } | undefined
+    expect(backfilled?.fact_id).toBe(legacyRec.factId)
+    legacyDb.close()
+  })
+
+  it('bounds memory_evolutions and memory_approvals in both SQLite and in-memory document parity', async () => {
+    const dir = await makeTempDir('avenlo-audit-evo-cap-')
+    const dbPath = resolveCoreDbPath(dir)
+    const coreDb = openCoreDb(dbPath)
+    const overEvoCount = DEFAULT_MAX_MEMORY_EVOLUTIONS + 25
+    const overAppCount = DEFAULT_MAX_MEMORY_APPROVALS + 20
+
+    const beforeDoc: MemoryDocument = { format: 2, cautious: false, drafts: [], records: [], approvals: [], evolutions: [] }
+    const nextDoc: MemoryDocument = {
+      format: 2,
+      cautious: false,
+      drafts: [],
+      records: [],
+      approvals: Array.from({ length: overAppCount }, (_, i) => ({
+        id: `app_${String(i).padStart(4, '0')}`,
+        at: `2026-07-01T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
+        drafts: [],
+        approve: [],
+        reject: [],
+      })),
+      evolutions: Array.from({ length: overEvoCount }, (_, i) => ({
+        id: `evo_${String(i).padStart(4, '0')}`,
+        kind: 'replace' as const,
+        at: `2026-07-01T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
+        oldIds: [],
+        newIds: [],
+        before: [],
+        guards: [],
+        summary: `evo-${String(i)}`,
+      })),
+    }
+
+    coreDb.withImmediateTx((_db, prepare) => commitMemoryDocumentDiffInTx(prepare, beforeDoc, nextDoc, { dirtyRecordIds: new Set() }))
+    expect(nextDoc.evolutions).toHaveLength(DEFAULT_MAX_MEMORY_EVOLUTIONS)
+    expect(nextDoc.approvals).toHaveLength(DEFAULT_MAX_MEMORY_APPROVALS)
+    expect(nextDoc.evolutions[0]?.id).toBe('evo_0025')
+    expect(nextDoc.approvals[0]?.id).toBe('app_0020')
+
+    const reloaded = loadCoreMemoryState(coreDb)
+    expect(reloaded.memories.evolutions).toHaveLength(DEFAULT_MAX_MEMORY_EVOLUTIONS)
+    expect(reloaded.memories.approvals).toHaveLength(DEFAULT_MAX_MEMORY_APPROVALS)
+    expect(reloaded.memories.evolutions[0]?.id).toBe('evo_0025')
+    expect(reloaded.memories.approvals[0]?.id).toBe('app_0020')
+
+    const customPruned = coreDb.withImmediateTx((_db, prepare) =>
+      pruneBoundedAuditTablesInTx(prepare, { maxMemoryEvolutions: 10, maxMemoryApprovals: 8 }),
+    )
+    expect(customPruned.prunedMemoryEvolutions).toBe(DEFAULT_MAX_MEMORY_EVOLUTIONS - 10)
+    expect(customPruned.prunedMemoryApprovals).toBe(DEFAULT_MAX_MEMORY_APPROVALS - 8)
+  })
+
+  it('detects bilingual sibling conflicts in planSubagentSettlement and runs cooperative idle short-term expiration', async () => {
+    const view: MemoryView = { sessionId: TEST_SESSION, workspaceId: TEST_WORKSPACE }
+    const plan = planSubagentSettlement([
+      {
+        proposalId: 'sp_zh_city',
+        rootSessionId: TEST_SESSION,
+        subagentSessionId: 'sub-zh',
+        workspaceId: TEST_WORKSPACE,
+        baseCommitSeq: 1,
+        trustTier: 'T2_CONSOLIDATED',
+        tainted: false,
+        status: 'pending',
+        payloadJson: JSON.stringify({ text: '我住在上海', category: 'user_fact', domain: 'daily', kind: 'profile', evidenceRefs: ['a.md'] }),
+        createdAt: '2026-07-01T00:00:00.000Z',
+      },
+      {
+        proposalId: 'sp_en_city',
+        rootSessionId: TEST_SESSION,
+        subagentSessionId: 'sub-en',
+        workspaceId: TEST_WORKSPACE,
+        baseCommitSeq: 1,
+        trustTier: 'T2_CONSOLIDATED',
+        tainted: false,
+        status: 'pending',
+        payloadJson: JSON.stringify({ text: 'I live in Beijing', category: 'user_fact', domain: 'daily', kind: 'profile', evidenceRefs: ['b.md'] }),
+        createdAt: '2026-07-01T00:00:01.000Z',
+      },
+    ], TEST_SESSION, view)
+
+    expect(plan.rejectedIds).toEqual([])
+    expect(plan.entries).toHaveLength(2)
+    expect(plan.entries.every(entry => entry.isSiblingConflict && entry.requiresReview && entry.draftReason === 'concurrent-conflict')).toBe(true)
+
+    // Cooperative idle expiration flags stale zero-reuse short_term records while preserving T0_OWNER records
+    const dir = await makeTempDir('avenlo-idle-expire-')
+    const dbPath = resolveCoreDbPath(dir)
+    const coreDb = openCoreDb(dbPath)
+    const oldTs = '2025-01-01T00:00:00.000Z'
+    const expirableId = memoryId('rec_short_expired')
+    const ownerImmortalId = memoryId('rec_owner_immortal')
+    coreDb.withImmediateTx((_db, prepare) => {
+      upsertMemoryRecordInTx(prepare, {
+        ...makeRecord(1, {
+          id: expirableId,
+          status: 'active',
+          domain: 'daily',
+          kind: 'profile',
+          useCount: 0,
+          createdAt: oldTs,
+          lastUsedAt: oldTs,
+          validFrom: oldTs,
+          text: '临时今天下午去取快递',
+        }),
+        tier: 'short_term',
+        reusableKind: 'ephemeral',
+        trustTier: 'T2_CONSOLIDATED',
+        reuseCount: 0,
+      })
+      upsertMemoryRecordInTx(prepare, {
+        ...makeRecord(2, {
+          id: ownerImmortalId,
+          status: 'active',
+          domain: 'daily',
+          kind: 'profile',
+          useCount: 0,
+          createdAt: oldTs,
+          lastUsedAt: oldTs,
+          validFrom: oldTs,
+          text: '核心主人指令永不过期',
+        }),
+        tier: 'short_term',
+        reusableKind: 'ephemeral',
+        trustTier: 'T0_OWNER',
+        reuseCount: 0,
+      })
+      prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('commit_seq', '2')").run()
+      bumpMemoryDocRevInTx(prepare)
+    })
+
+    const store = await MemoryStore.open(dir)
+    try {
+      const summary = await store.runIdleTick({ maxL1Ms: 500 })
+      expect(summary.ranL1).toContain('short-term-expiration')
+      expect(store.get(expirableId, view)).toBeUndefined()
+      expect(store.getForgettable(expirableId, view)?.status).toBe('stale_suspect')
+      expect(store.get(ownerImmortalId, view)?.status).toBe('active')
     } finally {
       store.close()
     }

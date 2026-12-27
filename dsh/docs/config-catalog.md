@@ -1444,6 +1444,43 @@ export interface ToolResultLimits {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-basic -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-compaction-image-offload -->
+<a id="deepseek-aidsh-compaction-image-offload"></a>
+
+## `@deepseek-ai/dsh-compaction-image-offload`
+
+- `inject`: `agents` · `sessions`
+- `source`: [`packages/compaction/compaction-image-offload/src/image-offload.ts`](../packages/compaction/compaction-image-offload/src/image-offload.ts)
+
+```ts config-catalog
+/** Configuration for proactive aged-image offloading in `compaction-image-offload`. */
+export interface ImageOffloadConfig {
+  /**
+   * Maximum number of live input images retained across the session surface before
+   * proactive pre-step offloading activates (`integer >= 0`). When omitted (`undefined`),
+   * proactive pre-step offloading is disabled and only reactive error recovery runs.
+   */
+  readonly maxRetainedImages?: number
+  /**
+   * Number of most recent user-initiated turns whose images are protected from proactive
+   * offloading (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
+   */
+  readonly protectRecentUserTurns?: number
+  /**
+   * Number of most recent observation tool-result steps whose images remain protected
+   * inside the current user-turn window (`integer >= 0`). Defaults to `2` when `maxRetainedImages` is configured.
+   */
+  readonly protectRecentObservationSteps?: number
+  /**
+   * Low-watermark target image count retained after a batch proactive offload (`integer >= 0`).
+   * When omitted (`undefined`), defaults to `Math.min(protectRecentObservationSteps, maxRetainedImages)`
+   * whenever `maxRetainedImages > protectRecentObservationSteps`, evicting in batches instead of 1-by-1.
+   */
+  readonly offloadTargetImages?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-image-offload -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-compaction-tool-result-pruner -->
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
 
@@ -3978,6 +4015,8 @@ export interface StdioConfig {
   schemaCompact?: boolean
   /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
   freezeToolsDuringSession?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Config for connecting to an MCP server over Streamable HTTP (SSE). */
@@ -4018,6 +4057,8 @@ export interface StreamableHttpConfig {
   schemaCompact?: boolean
   /** Freeze registered tool definitions for the session lifetime to protect KV-cache prefix immutability (default true). */
   freezeToolsDuringSession?: boolean
+  /** Short-TTL memoization window in ms for `readOnlyHint: true` tools (`0` disables caching, default 15000). */
+  readCacheTtlMs?: number
 }
 
 /** Automatic reconnect policy for one MCP server connection. */
@@ -7156,7 +7197,6 @@ These load from a `cordis.yml` entry with no `config:` block; they declare no co
 | `@deepseek-ai/dsh-command-feedback` | `commands` | [`packages/feedback/command-feedback/src/index.ts`](../packages/feedback/command-feedback/src/index.ts) |
 | `@deepseek-ai/dsh-command-goal` | `commands` · `goals` | [`packages/goal/command-goal/src/index.ts`](../packages/goal/command-goal/src/index.ts) |
 | `@deepseek-ai/dsh-commands` | — | [`packages/interaction/commands/src/index.ts`](../packages/interaction/commands/src/index.ts) |
-| `@deepseek-ai/dsh-compaction-image-offload` | `agents` · `sessions` | [`packages/compaction/compaction-image-offload/src/index.ts`](../packages/compaction/compaction-image-offload/src/index.ts) |
 | `@deepseek-ai/dsh-computer-use` | — | [`packages/computer-use/computer-use/src/index.ts`](../packages/computer-use/computer-use/src/index.ts) |
 | `@deepseek-ai/dsh-config-editor` | `loader` · `profileContext` | [`packages/boot/config-editor/src/index.ts`](../packages/boot/config-editor/src/index.ts) |
 | `@deepseek-ai/dsh-cordis-client-runner` | — | [`packages/extensions/cordis-client-runner/src/index.ts`](../packages/extensions/cordis-client-runner/src/index.ts) |

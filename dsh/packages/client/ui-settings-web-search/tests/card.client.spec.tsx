@@ -288,15 +288,11 @@ describe('WebSearchCard', () => {
     expect(actions.resetField.mock.calls).toEqual([['count']])
   })
 
-  it('shows the DeepSeek search guide after the Search API description, and the Fetch API description', () => {
+  it('shows plain provider descriptions without external guide links', () => {
     renderPage(apis())
     expect(fetchMenu().textContent).toBe(en.providerDeepSeekFetch)
-    const guide = screen.getByRole('link', { name: en.searchGuide })
-    expect(guide).toHaveProperty('href', en.searchGuideUrl)
-    expect(guide.getAttribute('target')).toBe('_blank')
-    expect(guide.getAttribute('rel')).toBe('noopener noreferrer')
-    // The description comes first; the guide link is the page's own line after it.
-    expect(paragraphs(en.searchSection).slice(0, 2)).toEqual([DESCRIPTIONS['deepseek-search-api']!.zh, en.searchGuide])
+    expect(screen.queryByRole('link')).toBeNull()
+    expect(paragraphs(en.searchSection).slice(0, 1)).toEqual([DESCRIPTIONS['deepseek-search-api']!.zh])
   })
 
   it('shows no settings while neither provider takes them', () => {
@@ -396,12 +392,12 @@ describe('WebSearchCard', () => {
     expect(actions.selectProvider).toHaveBeenCalledTimes(1)
   })
 
-  it('explains automatic Search selection with the guide link, and shows no provider panel under it', () => {
+  it('explains automatic Search selection as plain text, and shows no provider panel under it', () => {
     const base = shipped()
     renderPage({ ...base, search: { ...base.search, selected: '', kind: 'none', auto: true } })
     expect(searchMenu().textContent).toBe(en.providerAuto)
     expect(screen.getByText(en.searchAutoHint)).toBeTruthy()
-    expect(screen.getByRole('link', { name: en.searchGuide }).getAttribute('href')).toBe(en.searchGuideUrl)
+    expect(screen.queryByRole('link')).toBeNull()
     expect(screen.queryByLabelText(en.count)).toBeNull()
   })
 
@@ -414,7 +410,7 @@ describe('WebSearchCard', () => {
     })
     expect(fetchMenu().textContent).toBe(en.providerAuto)
     expect(screen.queryByText(en.searchAutoHint)).toBeNull()
-    expect(screen.queryByRole('link', { name: en.searchGuide })).toBeNull()
+    expect(screen.queryByRole('link')).toBeNull()
   })
 
   it.each([searchMenu, fetchMenu])('keeps the provider menu open through a failed retry and recovery', (trigger) => {

@@ -10,6 +10,20 @@ import type {
 } from '../contract/slots.ts'
 import { resolveActiveView } from '../view-selection.ts'
 import { FIXED_VIEW_ID } from '../view-pins.ts'
+import {
+  countRunningSubagentsFromSlices,
+  equalSessionIds,
+  equalSessionRunningEntries,
+  selectChildByIdRunning,
+  selectSessionRunningEntries,
+  selectSubagentCatalogIds,
+} from '../session-aggregate-selectors.ts'
+import {
+  toggleSessionAggregateCard,
+  useSessionAggregateCardOpen,
+  useSidebarRightOpen,
+  useViewportWide,
+} from '../session-aggregate-ui-store.ts'
 import { DefaultConversationViews } from './DefaultConversationViews.tsx'
 import css from './ConversationRoot.module.css'
 
@@ -102,13 +116,34 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
     })
 }
 
+function AggregateCardToggleGlyph() {
+  return (
+    <svg className={css.aggregateToggleIcon} width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M10 3.25 3.25 6.75 10 10.25 16.75 6.75 10 3.25Z"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="m3.25 10 6.75 3.5 6.75-3.5M3.25 13.25 10 16.75l6.75-3.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 /**
  * Renders Session header chrome above the resident conversation scrollport.
  * @param props - Strict Session store, view ledger, navigation, render, and locale shares.
  * @returns Session navigation controls, with title and tabs after conversation starts.
  */
 export function ConversationSessionHeader({
-  sessionId, hideChrome, useSessions, useConversationViews, useStore,
+  sessionId, hideChrome, useSessions, useSessionStatus, useConversationViews, useStore,
   renderSlot, renderFactorySlot, open, useContextMenu, selectView, setPinned, t, useEntryPins, useEntryActions,
 }: ConversationSessionHeaderProps) {
   const { getTriggerProps } = useContextMenu()
@@ -116,6 +151,22 @@ export function ConversationSessionHeader({
   const selectedId = useStore(s => s.view)
   const active = resolveActiveView(tabs, selectedId)
   const ancestry = useSessions(s => deriveAncestry(s, sessionId), equalBreadcrumbs)
+  const subagentCatalogIds = useSessions(
+    s => selectSubagentCatalogIds(s.projectionsBySession[sessionId]?.values),
+    equalSessionIds,
+  )
+  const childByIdRunningIds = useSessions(
+    s => selectChildByIdRunning(s.projectionsBySession[sessionId]?.values, s.byId),
+    equalSessionIds,
+  )
+  const runningStatuses = useSessionStatus(selectSessionRunningEntries, equalSessionRunningEntries)
+  const wide = useViewportWide()
+  const sidebarRightOpen = useSidebarRightOpen(sessionId)
+  const aggregateOpen = useSessionAggregateCardOpen(sessionId, wide, sidebarRightOpen)
+  const runningSubagents = useMemo(
+    () => countRunningSubagentsFromSlices(subagentCatalogIds, childByIdRunningIds, runningStatuses),
+    [subagentCatalogIds, childByIdRunningIds, runningStatuses],
+  )
   const unpinned = useEntryPins(ids => ids)
   const hasEntryActions = useEntryActions(registered => registered)
   const showTabs = !hideChrome && tabs.length > 1
@@ -221,6 +272,28 @@ export function ConversationSessionHeader({
                 target: { kind: 'sessionHeader', value: { sessionId } },
                 label: t('header.more'), size: 'sm',
               })}
+            </div>
+            <div className={css.headerAggregateControl}>
+              <Tooltip label={t(aggregateOpen ? 'aggregate.toggleClose' : 'aggregate.toggleOpen')} side="bottom" delayMs={500} portal>
+                <button
+                  type="button"
+                  className={clsx(css.aggregateToggle, aggregateOpen && css.aggregateToggleActive)}
+                  aria-label={t(aggregateOpen ? 'aggregate.toggleClose' : 'aggregate.toggleOpen')}
+                  aria-expanded={aggregateOpen}
+                  aria-pressed={aggregateOpen}
+                  data-session-aggregate-toggle=""
+                  data-active={aggregateOpen || undefined}
+                  onClick={() => { toggleSessionAggregateCard(sessionId, wide, sidebarRightOpen) }}
+                >
+                  <AggregateCardToggleGlyph />
+                  <span className={css.aggregateToggleLabel} aria-hidden="true">
+                    {t('aggregate.toggleLabel')}
+                  </span>
+                  {!aggregateOpen && runningSubagents > 0 && (
+                    <span className={css.aggregateLiveDot} data-aggregate-running-dot="" aria-hidden="true" />
+                  )}
+                </button>
+              </Tooltip>
             </div>
           </>
         )}

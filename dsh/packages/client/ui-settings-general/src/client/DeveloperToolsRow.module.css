@@ -9,12 +9,13 @@
 
 .title {
   font-size: 14px;
-  line-height: 20px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
 }
 
 .description {
   margin-top: 4px;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
 }

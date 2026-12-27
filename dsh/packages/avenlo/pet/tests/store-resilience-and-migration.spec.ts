@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -10,12 +11,14 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { remoteErrorOf, type PeerId, type Principal, type RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import * as companion from '../../companion/src/index.ts'
+import { closeAllCoreDbs, getCoreDbPoolStats, openCoreDb } from '../../memory/src/core-db.ts'
 import { PetAssets } from '../src/assets.ts'
 import { LEGACY_PET_ID } from '../src/collection.ts'
 import { resolveLimits } from '../src/config.ts'
-import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
+import { closeAllPetCoreDbs, openPetCoreDb, PET_CORE_SCHEMA_SQL, PetCoreDb } from '../src/core-db-client.ts'
+import type { AvenloCoreDbPort } from '../src/service-contracts.ts'
 import { DesktopFileWatcher } from '../src/desktop-watcher.ts'
 import * as petPlugin from '../src/index.ts'
 import type { ProactivePulseView } from '../src/proactive-engine.ts'
@@ -61,6 +64,7 @@ afterEach(async () => {
     await cleanup().catch((error: unknown) => { console.warn('test cleanup warning:', error) })
   }
   closeAllPetCoreDbs()
+  closeAllCoreDbs()
   for (const dir of tempDirs.splice(0)) {
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-resilience-')) {
       throw new Error('unexpected cleanup path')
@@ -653,5 +657,231 @@ describe('P1-7D: silence transitions and focus-silent startup lifecycle', () => 
     watch2.abort()
     expect(firstFrame2.done).toBe(false)
     if (!firstFrame2.done) expect(firstFrame2.value.pets[0]?.enabled).toBe(true)
+  })
+
+  it('throws structured RemoteError(pet/revision-conflict) while preserving legacy diagnostic messages', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const coreDb = openPetCoreDb(dbPath)
+    cleanups.push(async () => { coreDb.close() })
+
+    const store = await PetStore.open(coreDb)
+    cleanups.push(() => store.close())
+
+    const expectConflict = (error: unknown, expectedMessage: string) => {
+      const remote = remoteErrorOf(error)
+      expect(remote?.code).toBe('pet/revision-conflict')
+      expect(remote?.message).toBe(expectedMessage)
+    }
+
+    await expect(
+      store.configure({ profile: { name: '冲突测试' } }, store.view().revision + 99, signal()),
+    ).rejects.toSatisfy((error: unknown) => {
+      expectConflict(error, 'pet: revision conflict')
+      return true
+    })
+
+    await expect(
+      store.addPet(LEGACY_PET_ID, '二号鱼', store.collectionView().revision + 99, signal()),
+    ).rejects.toSatisfy((error: unknown) => {
+      expectConflict(error, 'pet: collection revision conflict')
+      return true
+    })
+
+    let dbConflict: unknown
+    try {
+      writePetStatePayload(coreDb, 0, '{}', '{"stale":true}')
+    } catch (error) {
+      dbConflict = error
+    }
+    expectConflict(dbConflict, 'pet: collection revision conflict')
+  })
+
+  it('detects external file replacement within <50ms in shared-port mode without waiting on port data_version cache', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const replacementPath = join(dir, 'avenlo-core.replacement.sqlite')
+    await writeFile(dbPath, Buffer.alloc(4096, 1))
+
+    const getSqliteDataVersion = vi.fn(() => 1)
+    const sharedPort: AvenloCoreDbPort & { getLocalWriteSeq(): number } = {
+      dbPath,
+      withRead: (_fn, fallback) => fallback,
+      withImmediateTx: () => { throw new Error('not used in stamp test') },
+      getSqliteDataVersion,
+      getLocalWriteSeq: () => 7,
+      notifyDomainChanged: () => {},
+      subscribeDomainChanged: () => () => {},
+      close: () => {},
+    }
+
+    const petDb = new PetCoreDb(sharedPort)
+    cleanups.push(async () => { petDb.close() })
+
+    const stamp = petDb.captureVersionStamp()
+    expect(stamp?.source).toBe('port')
+    expect(stamp?.fileIdentity).toBeDefined()
+    if (stamp === undefined) throw new Error('expected port version stamp')
+
+    expect(petDb.isVersionStampCurrent(stamp)).toBe(true)
+    const callsBeforeReplace = getSqliteDataVersion.mock.calls.length
+
+    const startedAt = performance.now()
+    await writeFile(replacementPath, Buffer.alloc(8192, 2))
+    await rename(replacementPath, dbPath)
+    const stillCurrent = petDb.isVersionStampCurrent(stamp)
+    const elapsedMs = performance.now() - startedAt
+
+    expect(elapsedMs).toBeLessThan(50)
+    expect(stillCurrent).toBe(false)
+    // File identity mismatch must short-circuit before calling port.getSqliteDataVersion().
+    expect(getSqliteDataVersion).toHaveBeenCalledTimes(callsBeforeReplace)
+  })
+
+  it('returns undefined from captureVersionStamp when port fileIdentity or localSeq changes mid-capture', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const replacementPath = join(dir, 'avenlo-core.mid-race.sqlite')
+    await writeFile(dbPath, Buffer.alloc(4096, 1))
+
+    let localSeq = 10
+    let raceMode: 'replace-file' | 'bump-seq' | 'stable' = 'replace-file'
+    const sharedPort: AvenloCoreDbPort & { getLocalWriteSeq(): number } = {
+      dbPath,
+      withRead: (_fn, fallback) => fallback,
+      withImmediateTx: () => { throw new Error('not used in race test') },
+      getSqliteDataVersion: () => {
+        if (raceMode === 'replace-file') {
+          writeFileSync(replacementPath, Buffer.alloc(8192, 2))
+          renameSync(replacementPath, dbPath)
+        } else if (raceMode === 'bump-seq') {
+          localSeq += 1
+        }
+        return 3
+      },
+      getLocalWriteSeq: () => localSeq,
+      notifyDomainChanged: () => {},
+      subscribeDomainChanged: () => () => {},
+      close: () => {},
+    }
+
+    const petDb = new PetCoreDb(sharedPort)
+    cleanups.push(async () => { petDb.close() })
+
+    expect(petDb.captureVersionStamp()).toBeUndefined()
+
+    raceMode = 'bump-seq'
+    expect(petDb.captureVersionStamp()).toBeUndefined()
+
+    raceMode = 'stable'
+    const stableStamp = petDb.captureVersionStamp()
+    expect(stableStamp).toBeDefined()
+    expect(stableStamp?.dataVersion).toBe(3)
+    expect(stableStamp?.localSeq).toBe(localSeq)
+  })
+
+  it('evicts AvenloCoreDbService cached handle and stat TTL on external file replacement within <50ms without persistedStamp poisoning', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const replacementPath = join(dir, 'avenlo-core.replacement.sqlite')
+
+    const initialPet = initialState()
+    initialPet.revision = 1
+    initialPet.profile.name = '旧版初始鱼'
+    const initialPayload = JSON.stringify({ format: 2, revision: 0, pets: { [LEGACY_PET_ID]: initialPet } })
+
+    const seedDb = new DatabaseSync(dbPath)
+    try {
+      seedDb.exec('PRAGMA journal_mode = DELETE;')
+      seedDb.exec(PET_CORE_SCHEMA_SQL)
+      seedDb.prepare('INSERT INTO pet_state (singleton, revision, payload_json, updated_at) VALUES (1, ?, ?, ?)').run(0, initialPayload, Date.now())
+    } finally {
+      seedDb.close()
+    }
+
+    const replacedPet = initialState()
+    replacedPet.revision = 4
+    replacedPet.profile.name = '外部热替换新鱼'
+    const replacedPayload = JSON.stringify({ format: 2, revision: 1, pets: { [LEGACY_PET_ID]: replacedPet } })
+
+    const replacementDb = new DatabaseSync(replacementPath)
+    try {
+      replacementDb.exec('PRAGMA journal_mode = DELETE;')
+      replacementDb.exec(PET_CORE_SCHEMA_SQL)
+      replacementDb.prepare('INSERT INTO pet_state (singleton, revision, payload_json, updated_at) VALUES (1, ?, ?, ?)').run(1, replacedPayload, Date.now())
+      replacementDb.prepare('INSERT INTO core_meta (key, value) VALUES (?, ?)').run('size_padding', 'x'.repeat(16_384))
+    } finally {
+      replacementDb.close()
+    }
+
+    const replacementBytes = await readFile(replacementPath)
+    const coreDb = openCoreDb(dbPath)
+    cleanups.push(async () => { coreDb.close() })
+
+    const store = await PetStore.open(coreDb, { autoProvisionBuiltin: false })
+    cleanups.push(() => store.close())
+
+    // Warm AvenloCoreDbService pooled handle and 250ms readStatCache right before replacement.
+    const beforeView = await store.readPetView(LEGACY_PET_ID, signal())
+    expect(beforeView?.profile.name).toBe('旧版初始鱼')
+    expect(beforeView?.revision).toBe(1)
+    expect(store.view().profile.name).toBe('旧版初始鱼')
+
+    const statsBeforeReplace = getCoreDbPoolStats()
+    const startedAt = performance.now()
+    if (process.platform === 'win32') {
+      await writeFile(dbPath, replacementBytes)
+    } else {
+      await rename(replacementPath, dbPath)
+    }
+    const nextView = await store.readPetView(LEGACY_PET_ID, signal())
+    const elapsedMs = performance.now() - startedAt
+
+    expect(elapsedMs).toBeLessThan(50)
+    expect(nextView?.profile.name).toBe('外部热替换新鱼')
+    expect(nextView?.revision).toBe(4)
+    expect(store.view().profile.name).toBe('外部热替换新鱼')
+    expect(store.collectionView().revision).toBe(1)
+    expect(getCoreDbPoolStats().identityEvictions).toBeGreaterThan(statsBeforeReplace.identityEvictions)
+
+    // Subsequent reads stay consistent (zero persistedStamp poisoning).
+    const confirmedView = await store.readPetView(LEGACY_PET_ID, signal())
+    expect(confirmedView?.profile.name).toBe('外部热替换新鱼')
+    expect(confirmedView?.revision).toBe(4)
+  })
+
+  it('detects external WAL update after AvenloCoreDbService idle handle reopen when new handle reports data_version === 1', async () => {
+    const dir = await makeTempDir()
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const coreDb = openCoreDb(dbPath, { idleCloseMs: 25 })
+    cleanups.push(async () => { coreDb.close() })
+
+    const store = await PetStore.open(coreDb, { autoProvisionBuiltin: false })
+    cleanups.push(() => store.close())
+    expect((await store.readPetView(LEGACY_PET_ID, signal()))?.profile.name).toBe('大肥鱼')
+
+    // Wait for AvenloCoreDbService pooled handle to idle-evict without bumping localWriteSeq.
+    await new Promise<void>((resolveWait) => { setTimeout(resolveWait, 80) })
+
+    const updatedPet = initialState()
+    updatedPet.revision = 2
+    updatedPet.profile.name = '空闲重开后新鱼'
+    const updatedPayload = JSON.stringify({ format: 2, revision: 1, pets: { [LEGACY_PET_ID]: updatedPet } })
+
+    // Keep an external WAL connection open with wal_autocheckpoint = 0 so main .sqlite file stat stays unchanged.
+    const externalWriter = new DatabaseSync(dbPath)
+    try {
+      externalWriter.exec('PRAGMA wal_autocheckpoint = 0;')
+      externalWriter.prepare(
+        'UPDATE pet_state SET revision = ?, payload_json = ?, updated_at = ? WHERE singleton = 1',
+      ).run(1, updatedPayload, Date.now())
+
+      const refreshed = await store.readPetView(LEGACY_PET_ID, signal())
+      expect(refreshed?.profile.name).toBe('空闲重开后新鱼')
+      expect(refreshed?.revision).toBe(2)
+      expect(store.view().profile.name).toBe('空闲重开后新鱼')
+    } finally {
+      externalWriter.close()
+    }
   })
 })

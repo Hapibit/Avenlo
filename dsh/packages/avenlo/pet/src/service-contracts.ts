@@ -194,6 +194,7 @@ export interface CompanionServicePort {
       readonly messageId?: string
       readonly at?: number
       readonly source?: string
+      readonly role?: 'owner' | 'assistant'
     },
     signal?: AbortSignal,
   ): unknown

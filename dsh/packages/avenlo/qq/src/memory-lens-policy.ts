@@ -91,12 +91,21 @@ CREATE TABLE IF NOT EXISTS qq_processed_messages (
 CREATE INDEX IF NOT EXISTS idx_qq_processed_messages_time ON qq_processed_messages (received_at_ms ASC);
 ${QQ_CORE_MEMORY_BRIDGE_DDL}`.trim()
 
-/** Host and companion mutation tools physically stripped from non-owner QQ turns (tencent-connect/dsh-qqbot#111). */
+/** Explicitly allowlisted social-safe capabilities permitted during non-owner QQ turns (default-deny policy). */
+export const ALLOWED_SOCIAL_TOOLS: ReadonlySet<string> = new Set([
+  'sticker_send',
+  'voice_say',
+])
+
+/** Host, memory, and companion mutation tools physically stripped from non-owner QQ turns (tencent-connect/dsh-qqbot#111). */
 export const FORBIDDEN_SOCIAL_TOOLS: ReadonlySet<string> = new Set([
   'bash', 'pwsh', 'shell', 'write', 'edit', 'read', 'glob', 'grep', 'run_code', 'observation', 'skydive',
   'avenlo_kb_read', 'avenlo_kb_search', 'avenlo_kb_outline', 'avenlo_companion_growth',
   'avenlo_companion_mood', 'avenlo_companion_vitals', 'avenlo_companion_todo', 'avenlo_companion_life',
-  'avenlo_companion_body', 'avenlo_memory_correct', 'avenlo_qq_list_contacts', 'avenlo_qq_send',
+  'avenlo_companion_body', 'avenlo_companion_profile_set', 'avenlo_companion_posture',
+  'avenlo_memory_correct', 'avenlo_memory_index', 'avenlo_memory_search', 'avenlo_memory_draft',
+  'avenlo_memory_review', 'avenlo_memory_forget', 'avenlo_memory_propose', 'avenlo_memory_experience',
+  'avenlo_memory_study_review', 'avenlo_memory_remember', 'avenlo_qq_list_contacts', 'avenlo_qq_send',
 ])
 
 const INVISIBLE_RE = /[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\uFEFF]/gu
@@ -170,7 +179,19 @@ export function resolveQqTurnPrincipal(input: {
 }
 
 /**
- * Strip `FORBIDDEN_SOCIAL_TOOLS` whenever the batch is not `avenlo-qq-owner` + `owner_trusted`.
+ * Check whether a tool or capability name is explicitly allowlisted for non-owner social QQ turns.
+ * Fail-closed: any unlisted, host, `avenlo_memory_*`, `avenlo_companion_*`, or `avenlo_pet_*` tool is denied.
+ * @param name - Candidate tool or capability name.
+ * @returns `true` only when explicitly permitted in `ALLOWED_SOCIAL_TOOLS` and not forbidden.
+ */
+export function isSocialSafeTool(name: string): boolean {
+  const clean = name.trim()
+  if (!clean || FORBIDDEN_SOCIAL_TOOLS.has(clean)) return false
+  return ALLOWED_SOCIAL_TOOLS.has(clean)
+}
+
+/**
+ * Enforce default-deny social tool allowlisting whenever the batch is not `avenlo-qq-owner` + `owner_trusted`.
  * @param tools - Candidate tool names registered in the session.
  * @param principal - Resolved QQ turn principal.
  * @returns Permitted tool names for this turn.
@@ -178,7 +199,7 @@ export function resolveQqTurnPrincipal(input: {
 export function filterToolsForQqPrincipal(tools: readonly string[], principal: QqTurnPrincipal): string[] {
   return principal.preset === 'avenlo-qq-owner' && principal.batchTrust === 'owner_trusted'
     ? [...tools]
-    : tools.filter(name => !FORBIDDEN_SOCIAL_TOOLS.has(name))
+    : tools.filter(isSocialSafeTool)
 }
 
 /**

@@ -8,7 +8,7 @@
  */
 import { createHash } from 'node:crypto'
 import { canonicalFact } from './evolution.ts'
-import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
+import { extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
 import { pickDefined, trustRankOf } from './internal-helpers.ts'
 import { classifyReusableKind, evaluateMemoryAdmission, isSycophanticFiller } from './memory-admission.ts'
 import { computeFadeMemStrength } from './surprise-fade.ts'
@@ -189,22 +189,30 @@ export function computeReusableRecallBoost(record: Pick<MemoryRecord, 'tier' | '
   return kindBase + reuseFlywheel
 }
 
-/** 计算短期记忆的加速衰退强度及超过闲置窗口的可清理候选 ID 列表。 */
+/** 计算短期记忆的加速衰退强度及超过闲置窗口的可清理候选 ID 列表（零命中按 `maxIdleDays`，单次未晋升按 `maxIdleDays * 2`）。 */
 export function selectExpiredShortTermIds(
   records: readonly MemoryRecord[],
   nowMs: number = Date.now(),
   options: { readonly maxIdleDays?: number; readonly pinnedIds?: ReadonlySet<MemoryId> } = {},
 ): readonly MemoryId[] {
   const maxIdleDays = Math.max(1, options.maxIdleDays ?? 14)
+  const singleUseMaxIdleDays = maxIdleDays * 2
   const expired: MemoryId[] = []
   for (const rec of records) {
     if (rec.status !== 'active') continue
     if (options.pinnedIds?.has(rec.id)) continue
     if (rec.trustTier === 'T0_OWNER') continue
     if (computeEffectiveTier(rec) !== 'short_term') continue
-    if ((rec.reuseCount ?? rec.useCount) > 0) continue
+    const effectiveReuse = Math.max(rec.reuseCount ?? 0, rec.useCount)
+    if (effectiveReuse >= SHORT_TERM_PROMOTION_REUSE_THRESHOLD) continue
     const anchorMs = Date.parse(rec.lastUsedAt || rec.createdAt)
     const idleDays = Number.isFinite(anchorMs) ? Math.max(0, (nowMs - anchorMs) / 86_400_000) : 0
+    if (effectiveReuse > 0) {
+      if (idleDays >= singleUseMaxIdleDays) {
+        expired.push(rec.id)
+      }
+      continue
+    }
     const fadeStrength = computeFadeMemStrength({
       trustTier: rec.trustTier,
       createdAt: rec.createdAt,
@@ -314,8 +322,14 @@ export function resolveMemoryConflict(
 
   const incomingDomain: MemoryDomain = incoming.domain ?? (incoming.scope.kind === 'workspace' ? 'project' : 'daily')
   const existingDomain: MemoryDomain = existing.domain ?? (existing.scope.kind === 'workspace' ? 'project' : 'daily')
-  const incomingSlot = incoming.slotKey ?? extractDeterministicSlotKey(incomingText, incomingDomain, incoming.kind)
-  const existingSlot = existing.slotKey ?? extractDeterministicSlotKey(existingText, existingDomain, existing.kind)
+  const incomingSlot = normalizeFactSlotKey(incomingText, {
+    domain: incomingDomain,
+    ...pickDefined({ kind: incoming.kind, slotKey: incoming.slotKey }),
+  })
+  const existingSlot = normalizeFactSlotKey(existingText, {
+    domain: existingDomain,
+    ...pickDefined({ kind: existing.kind, slotKey: existing.slotKey }),
+  })
   const sameSlot = incomingSlot !== undefined && existingSlot !== undefined && incomingSlot === existingSlot
 
   // Hard authority guard: lower-trust sources (e.g. T2_CONSOLIDATED / T3_UNTRUSTED) cannot silently supersede

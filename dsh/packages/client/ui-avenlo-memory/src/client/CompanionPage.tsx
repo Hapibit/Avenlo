@@ -3,12 +3,13 @@
  */
 import type React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { Button, IconUserOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { MemoryId, MemoryOwnerCommand, MemoryOwnerPlan, MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { CompanionRootSessionOption, MemoryOwnerInjected, EntryActionResult } from './types.ts'
+import type { CompanionRootSessionOption, MemoryLocaleHookFace, MemoryOwnerInjected, EntryActionResult } from './types.ts'
+import type { ImportedMemoryCandidate } from './memory-export.ts'
 import { MemoryEntry } from './MemoryEntry.tsx'
 import { withOccurrenceKeys } from './ui-helpers.ts'
 import type { NS, MemoryKey } from './locales.ts'
@@ -17,9 +18,44 @@ import css from './MemoryEntry.module.css'
 /** Navigation and its main occupant share one official identity. */
 export const COMPANION_PANEL_ID = 'avenlo-companion' as MainPanelId
 /** Root hooks and human-only actions; no selected Session is required. */
-export type CompanionPageProps = PropsRuntime<'main'> & PropsLocale<typeof NS> & MemoryOwnerInjected
+export type CompanionPageProps =
+  PropsRuntime<'main'>
+  & PropsLocale<typeof NS>
+  & MemoryOwnerInjected
+  & Partial<InjectFace<MemoryLocaleHookFace>>
 const labels: Record<MemoryOwnerCommand['kind'], MemoryKey> = {
   remember: 'save', correct: 'saveCorrection', changeScope: 'scope', forget: 'forget', review: 'ownerReview', undo: 'undo', cautious: 'cautious',
+}
+
+/**
+ * Resolve the concrete owner `remember` scope without silently falling back to `global`
+ * when a `workspace` or `session` write has no bound target.
+ * @param scope - Requested scope kind (`undefined` defaults to `global` in the owner view).
+ * @param targets - Active workspace and session bindings resolved from the shell.
+ * @param t - Localized message lookup for fail-closed target errors.
+ * @returns Discriminated concrete {@link MemoryScope} or localized rejection message.
+ */
+export function resolveOwnerRememberScope(
+  scope: MemoryScope['kind'] | undefined,
+  targets: {
+    readonly actionWorkspaceId?: Extract<MemoryScope, { kind: 'workspace' }>['workspaceId'] | undefined
+    readonly actionSessionId?: Extract<MemoryScope, { kind: 'session' }>['sessionId'] | undefined
+  },
+  t: PropsLocale<typeof NS>['t'],
+): { readonly ok: true; readonly scope: MemoryScope } | { readonly ok: false; readonly message: string } {
+  if (scope === 'workspace') {
+    if (targets.actionWorkspaceId === undefined) {
+      return { ok: false, message: t('workspaceNeedsTarget') }
+    }
+    return { ok: true, scope: { kind: 'workspace', workspaceId: targets.actionWorkspaceId } }
+  }
+  if (scope === 'session') {
+    if (targets.actionSessionId === undefined) {
+      return { ok: false, message: t('sessionNeedsTarget') }
+    }
+    return { ok: true, scope: { kind: 'session', sessionId: targets.actionSessionId } }
+  }
+  return { ok: true, scope: { kind: 'global' } }
 }
 
 /**
@@ -30,6 +66,7 @@ const labels: Record<MemoryOwnerCommand['kind'], MemoryKey> = {
 export function CompanionPage({
   t,
   useResource,
+  useLocale,
   useSessions,
   useWorkspaces,
   companionActions,
@@ -61,6 +98,7 @@ export function CompanionPage({
   prepareMemory,
   commitMemory,
   cancelMemory,
+  importOwnerMemory,
   setMemoryPreference,
   removeRecent,
   unshareRecent,
@@ -184,17 +222,35 @@ export function CompanionPage({
     scope: MemoryScope['kind'] | undefined,
     expiresAt: string | undefined,
     signal: AbortSignal,
-  ) => execute({
-    kind: 'remember',
-    text,
-    category,
-    scope: scope === 'workspace' && actionWorkspaceId !== undefined
-      ? { kind: 'workspace', workspaceId: actionWorkspaceId }
-      : scope === 'session' && actionSessionId !== undefined
-        ? { kind: 'session', sessionId: actionSessionId }
-        : { kind: 'global' },
-    ...expiresAt === undefined ? {} : { expiresAt },
-  }, signal), [actionSessionId, actionWorkspaceId, execute])
+  ): Promise<EntryActionResult> => {
+    const resolved = resolveOwnerRememberScope(scope, { actionWorkspaceId, actionSessionId }, t)
+    if (!resolved.ok) return Promise.reject(new Error(resolved.message))
+    return execute({
+      kind: 'remember',
+      text,
+      category,
+      scope: resolved.scope,
+      ...expiresAt === undefined ? {} : { expiresAt },
+    }, signal)
+  }, [actionSessionId, actionWorkspaceId, execute, t])
+  const handleImportBackupItem = useMemo(() => {
+    if (importOwnerMemory === undefined) return undefined
+    return (item: ImportedMemoryCandidate, scopeKind: MemoryScope['kind'], signal: AbortSignal): Promise<EntryActionResult> => {
+      const resolved = resolveOwnerRememberScope(scopeKind, { actionWorkspaceId, actionSessionId }, t)
+      if (!resolved.ok) return Promise.reject(new Error(resolved.message))
+      return importOwnerMemory({
+        text: item.body,
+        category: item.category,
+        scope: resolved.scope,
+        domain: item.domain,
+        ...(item.kind === undefined ? {} : { kind: item.kind }),
+        ...(item.topic === undefined ? {} : { topic: item.topic }),
+        ...(item.tags === undefined ? {} : { tags: item.tags }),
+        pinned: item.pinned,
+        ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+      }, signal)
+    }
+  }, [actionSessionId, actionWorkspaceId, importOwnerMemory, t])
   const handleCorrect = useCallback((id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal) => (
     execute({ kind: 'correct', id, text, ...expiresAt === undefined ? {} : { expiresAt } }, signal)
   ), [execute])
@@ -220,6 +276,7 @@ export function CompanionPage({
   }), [getLifeHeroSnapshot, getProactiveBudget, setProactiveBudget, consolidateNow, getCueStatus, getPetDigest, getDailyBriefing])
   return <div ref={pageHostRef} className={css.pageHost}><main className={css.pageBody}>
     <MemoryEntry t={t} useResource={useResource} view="owner" presentation="page"
+      {...(useLocale === undefined ? {} : { useLocale })}
       {...Object.keys(heroActions).length === 0 ? {} : { heroActions }}
       {...companionActions === undefined ? {} : {
         companionActions,
@@ -260,6 +317,7 @@ export function CompanionPage({
       review={handleReview}
       reject={handleReject}
       remember={handleRemember}
+      {...(handleImportBackupItem === undefined ? {} : { importBackupItem: handleImportBackupItem })}
       correct={handleCorrect}
       forget={handleForget} changeScope={changeScope}
       undo={handleUndo}

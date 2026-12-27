@@ -326,7 +326,7 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
     expect(aboveFallback.sideRightPx).toBeUndefined()
   })
 
-  it('displays Desktop-only badges on desktop interaction and global notification cards in Web carrier mode', () => {
+  it('collapses desktop-only areas into one restrained summary in Web carrier mode while keeping web controls active', () => {
     const view = petFixture()
     const props = createTestPetPageProps(view, {
       desktopAvailable: true,
@@ -334,11 +334,18 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
       t: translate,
     })
     render(<PetPage {...props} />)
-    expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText(zh.webDesktopOnlyBadge)).toHaveLength(1)
+    expect(screen.getByText(zh.webDesktopOnlySummaryTitle)).toBeTruthy()
     expect(screen.getByText('px')).toBeTruthy()
-    expect(screen.getByRole('switch', { name: zh.proactiveChatFeature })).toBeTruthy()
-    expect(screen.getByRole('switch', { name: zh.proactiveVoiceEnabled })).toBeTruthy()
-    expect(screen.getByRole('switch', { name: zh.whisperFeature })).toBeTruthy()
-    expect(screen.getByRole('switch', { name: zh.voiceBroadcast })).toBeTruthy()
+    expect(screen.getByRole('switch', { name: zh.proactiveChatFeature })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('switch', { name: zh.proactiveVoiceEnabled })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('switch', { name: zh.whisperFeature })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('switch', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('switch', { name: zh.clickSound })).toHaveProperty('disabled', false)
+    expect(screen.queryByRole('switch', { name: zh.systemNotify })).toBeNull()
+    expect(screen.queryByRole('switch', { name: zh.lockScreen })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: zh.x })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: zh.y })).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.savePlacement })).toBeNull()
   })
 })

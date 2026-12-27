@@ -299,16 +299,6 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
     showTransientReceipt(outcome.status === 'copied' ? 'receiptCopySource' : 'receiptCopyFailed')
   }, [callId, createCurrentCardGuard, hasExportableHtml, sessionId, settledMeta, showTransientReceipt])
 
-  const handleSelectDevMenuItem = useCallback((id: string): void => {
-    setDevMenuOpen(false)
-    switch (id) {
-      case 'export-html': handleExportStandaloneHtml(); break
-      case 'copy-source': void handleCopyWidgetSource(); break
-      case 'source': setShowSource(open => !open); break
-      case 'inspect': inspect?.(); break
-    }
-  }, [handleCopyWidgetSource, handleExportStandaloneHtml, inspect])
-
   const handleRequestFix = useCallback((): void => {
     if (settledMeta === null) return
     notifyDistillCleared(sessionId)
@@ -342,13 +332,43 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
     followUp.clearPendingAndErrorsForReset, showTransientReceipt,
   ])
 
+  const handleSelectDevMenuItem = useCallback((id: string): void => {
+    if (id === 'reset') {
+      const confirmingNow = resetConfirming
+      handleReset()
+      if (confirmingNow) setDevMenuOpen(false)
+      return
+    }
+    clearResetConfirmTimer()
+    setResetConfirming(false)
+    setDevMenuOpen(false)
+    switch (id) {
+      case 'export-html': handleExportStandaloneHtml(); break
+      case 'copy-source': void handleCopyWidgetSource(); break
+      case 'source': setShowSource(open => !open); break
+      case 'inspect': inspect?.(); break
+    }
+  }, [clearResetConfirmTimer, handleCopyWidgetSource, handleExportStandaloneHtml, handleReset, inspect, resetConfirming])
+
   const devMenuItems = useMemo(() => buildExplainDevMenuItems({
-    t, hasExportableHtml, showSource, hasInspect: inspect !== undefined,
-  }), [t, hasExportableHtml, showSource, inspect])
+    t, hasExportableHtml, showSource, hasInspect: inspect !== undefined, resetConfirming,
+  }), [t, hasExportableHtml, showSource, inspect, resetConfirming])
 
   const companionPillLabel = t(resolveCompanionPillKey(recentReaction))
-  const toggleDevMenu = useCallback((): void => { setDevMenuOpen(open => !open) }, [])
-  const closeDevMenu = useCallback((): void => { setDevMenuOpen(false) }, [])
+  const toggleDevMenu = useCallback((): void => {
+    setDevMenuOpen((open) => {
+      if (open) {
+        clearResetConfirmTimer()
+        setResetConfirming(false)
+      }
+      return !open
+    })
+  }, [clearResetConfirmTimer])
+  const closeDevMenu = useCallback((): void => {
+    clearResetConfirmTimer()
+    setResetConfirming(false)
+    setDevMenuOpen(false)
+  }, [clearResetConfirmTimer])
   const closeSource = useCallback((): void => { setShowSource(false) }, [])
   const setLiveStateDedup = useCallback((next: string): void => { setLiveState(prev => (prev === next ? prev : next)) }, [])
   const setRecentReactionDedup = useCallback((next: ExplainReactionKind): void => {

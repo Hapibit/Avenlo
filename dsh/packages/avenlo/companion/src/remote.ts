@@ -300,6 +300,7 @@ export class CompanionUiRemote extends TypertRemoteService {
       await this.scheduler?.sync(combined)
     }
     this.publish()
+    emitCompanionUpdated(this.ctx, 'life')
   }
 
   /**

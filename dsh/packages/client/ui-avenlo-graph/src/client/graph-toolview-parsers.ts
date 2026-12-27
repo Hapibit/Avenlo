@@ -6,6 +6,7 @@ import {
   extractFirstTextContent,
   isPlainRecord,
   parseToolJsonObject,
+  resolveAvenloToolStatus,
   truncateInline,
   type AvenloToolStatus,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -172,11 +173,7 @@ export function formatCompactBytes(bytes: number): string {
  * @returns One of the five card lifecycle statuses.
  */
 export function resolveGraphToolStatus(input: GraphToolCallPhase): AvenloToolStatus {
-  if (input.phase === 'preparing') return 'preparing'
-  if (input.phase === 'start') return 'running'
-  if (input.block.error?.code === 'interrupted') return 'stopped'
-  if (input.block.isError) return 'error'
-  return 'done'
+  return resolveAvenloToolStatus(input.phase, input.phase === 'result' ? input.block : undefined)
 }
 
 /**

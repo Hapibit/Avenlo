@@ -11,6 +11,7 @@ import {
   createBoundedBase64Cache,
   createCompanionPromiseRecorder,
   createQqTurnPipeline,
+  extractAssistantQqPromise,
   extractOwnerQqPromise,
   fetchDouyinShareDigest,
   looksLikeSecretText,
@@ -499,6 +500,10 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       '以后一定早睡不熬夜啦',
       '一定会按时吃饭不让你担心',
       '我一定会早睡早起身体好',
+      '我明天去医院复查',
+      '今晚早睡绝不熬夜',
+      '周末去公园散步',
+      '我答应你今晚十一点前早睡，你今晚准备干嘛？',
       'I promise to finish the report tonight',
     ]
     for (const p of validPromises) {
@@ -509,6 +514,10 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       '你答应我明天去吃饭吗',
       '明天一定陪你去公园？',
       '周末一定去爬山呢',
+      '我答应你明天早睡，好不好？',
+      '上周我一定去交材料',
+      '上周一一定去交材料',
+      '上周末去公园散步',
       'I promise to go?',
       '我不答应你周末去加班',
       '我没答应明天去开会',
@@ -540,6 +549,7 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       capturedCommitments.push(input)
       return true
     })
+    let nextLlmReply = '拉钩盖章！'
     let llmCalls = 0
     const services = new Map<string, unknown>([
       ['avenloCompanion', { recordVoiceCommitment }],
@@ -547,12 +557,13 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       ['llm', {
         async *stream() {
           llmCalls += 1
-          yield { type: 'text-delta', text: '拉钩盖章！' }
+          yield { type: 'text-delta', text: nextLlmReply }
           yield { type: 'finish', reason: { kind: 'stop' } }
         },
       }],
     ])
 
+    let clockMs = 9_000_000
     const runtime = createAvenloQqRuntime(
       { avenloCoreDb: raw, get: name => services.get(name) },
       { botQqId: '123456', ownerQqId: ownerId, onebotWsUrl: 'ws://127.0.0.1:3001' },
@@ -561,18 +572,19 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
         sleep: async () => undefined,
         groupQuietMs: 0,
         groupMaxWaitMs: 0,
-        nowMs: () => 9_000_000,
+        nowMs: () => clockMs,
       },
     )
     await runtime.connectGateway()
 
     const sendFrameAndWait = async (frame: Record<string, unknown>) => {
+      clockMs += 5_000
       const before = llmCalls
       harness.emitFrame(frame)
       for (let i = 0; i < 40 && llmCalls === before; i += 1) {
         await new Promise(r => setTimeout(r, 10))
       }
-      await new Promise(r => setTimeout(r, 10))
+      await new Promise(r => setTimeout(r, 20))
     }
 
     // 1. Owner DM explicit promise -> captured into avenloCompanion.recordVoiceCommitment
@@ -592,8 +604,33 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
       callId: 'qq:pr_own_1',
       source: 'qq_owner_dm',
     })
+    expect(typeof capturedCommitments[0]?.dueAt).toBe('number')
+    expect((capturedCommitments[0]?.dueAt as number) > 0).toBe(true)
 
-    // 2. Social DM & Social Group promises NEVER invoke recordVoiceCommitment
+    // 1b. Assistant explicit promise in owner DM reply -> captured with dueAt & assistant callId
+    nextLlmReply = '好呀，我答应你明天早上八点准时提醒你背单词！'
+    await sendFrameAndWait({
+      post_type: 'message',
+      message_type: 'private',
+      message_id: 'pr_own_2',
+      user_id: Number(ownerId),
+      sender: { nickname: 'Owner' },
+      raw_message: '明早记得喊我背单词哦',
+      message: [{ type: 'text', data: { text: '明早记得喊我背单词哦' } }],
+    })
+    expect(capturedCommitments).toHaveLength(2)
+    expect(capturedCommitments[1]).toMatchObject({
+      sessionId: 'avenlo-qq:owner_main',
+      text: '我答应你明天早上八点准时提醒你背单词',
+      callId: 'qq:assistant:pr_own_2',
+      source: 'qq_owner_dm',
+    })
+    expect(typeof capturedCommitments[1]?.dueAt).toBe('number')
+    expect((capturedCommitments[1]?.dueAt as number) > 0).toBe(true)
+    nextLlmReply = '拉钩盖章！'
+
+    // 2. Social DM & Social Group promises (including assistant replies) NEVER invoke recordVoiceCommitment
+    nextLlmReply = '我答应你明天提醒你带伞'
     await sendFrameAndWait({
       post_type: 'message',
       message_type: 'private',
@@ -616,7 +653,7 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
         { type: 'text', data: { text: ' 我保证明天带零食来' } },
       ],
     })
-    expect(capturedCommitments).toHaveLength(1)
+    expect(capturedCommitments).toHaveLength(2)
 
     // 3. Companion rejection logs warning and NEVER blocks QQ reply
     failCompanionNext = true
@@ -746,8 +783,23 @@ describe('Wave 2: QQ owner explicit promise capture (qq-promise-capture & turn-p
 
     const publicMethod = vi.fn(async () => true)
     const recorderPublic = createCompanionPromiseRecorder(() => ({ recordVoiceCommitment: publicMethod }))
-    recorderPublic({ text: '我答应你周末带你去吃火锅', nowMs: 1_000, messageId: 'm2' })
+    recorderPublic({ text: '我答应你周末带你去吃火锅', nowMs: 1_000, dueAt: 1_760_000_000_000, messageId: 'm2' })
     expect(publicMethod).toHaveBeenCalledTimes(1)
+    expect(publicMethod).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 'avenlo-qq:owner_main',
+      text: '我答应你周末带你去吃火锅',
+      at: 1_000,
+      dueAt: 1_760_000_000_000,
+      callId: 'qq:m2',
+      source: 'qq_owner_dm',
+    }))
+
+    // extractAssistantQqPromise: accepts high-confidence assistant commitments and rejects noise
+    expect(extractAssistantQqPromise('一言为定，明天提醒你吃早饭')).toBe('一言为定，明天提醒你吃早饭')
+    expect(extractAssistantQqPromise('放心吧，回头帮你记住带钥匙。')).toBe('回头帮你记住带钥匙')
+    expect(extractAssistantQqPromise('拉钩盖章！')).toBeNull()
+    expect(extractAssistantQqPromise('我答应你明天提醒你，好不好？')).toBeNull()
+    expect(extractAssistantQqPromise('我答应你记住 token=abc123456')).toBeNull()
   })
 
   it('logs expected network/offscreen failures in fetchDouyinShareDigest and rethrows programming and abort errors', async () => {

@@ -4,9 +4,9 @@
 
 # Avenlo
 
-**An open-source AI companion that knows you, stays by your side, and never thinks in your place.**
+**An open-source, local-first AI companion that knows you, stays by your side, and thinks alongside you (Avenlo 2.0 · powered by DeepSeek Harness 0.4).**
 
-Chat, co-edited graphs, interactive explainers, a private knowledge base, and reversible long-term memory in one native workspace—every file stays on your drive, and every boundary stays under your control.
+Chat, interactive explainers, co-edited graphs & execution observability, a private knowledge base, bi-temporal memory, live voice screen assistance, and a living 2D desktop companion in one native workspace—every file stays on your drive, and every boundary stays under your control.
 
 [Download for Windows (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](dsh/docs/subsystems/avenlo-services.md)
 
@@ -29,9 +29,9 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="Interactive explainers and Practice Guard (Light)" />
+      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="Interactive explainer workbench in chat (Light)" />
       <br />
-      <sub><b>Interactive Explainers &amp; Practice Guard</b> · Tweak parameters live in chat to grasp concepts, while core code stays yours to write</sub>
+      <sub><b>Interactive Explainer Workbench</b> · Tweak parameters live and offline inside chat to explore algorithms and systems</sub>
     </td>
     <td width="50%" align="center">
       <img src="dsh/docs/assets/showcase/graph-workbench-dark.png" alt="Live graph workbench alongside chat (Dark)" />
@@ -57,17 +57,19 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 
 ## Core Features
 
-- **Interactive Explainers & Practice Guard**: When an algorithm or system gets hard to follow, Avenlo builds an offline hands-on interactive experiment right inside chat so you can tweak parameters and see how it works. Turn on Practice Guard around your core directories to combine strict anti-ghostwriting slot locks with a live 4-tier diagnostic scaffolding ladder—guiding step by step without writing your core code.
+- **5-Level Reasoning Effort, Grouped Model Cards & Dual-Theme Visual System**: Powered by `DeepSeek Harness 0.4` with five reasoning effort levels (`Off / Low / High / XHigh / Max`), grouped model cards, and a pure-white / soft-graphite dual-theme visual system with atomic single-frame theme switching and responsive mobile layouts.
 
-- **Live Graph Workbench**: Open a canvas right beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk. Click any node to keep exploring from there and untangle complex ideas together.
+- **Interactive Explainer Workbench**: When an algorithm, data structure, or system gets hard to follow, Avenlo builds a pure-offline hands-on interactive experiment right inside chat so you can tweak parameters in real time and observe behavior directly.
 
-- **Your Local Knowledge Base**: Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection, structured chunking, bilingual adaptive BM25 + vector RRF hybrid recall, and deterministic numeric/clause citation verification—every answer points straight back to the exact source page.
+- **Live Graph Workbench & Execution Graph Observability**: Open a co-edited canvas beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk, then click any node to explore further; includes live execution-graph observability for multi-step tool chains and subagent runs.
 
-- **Bi-Temporal Long-Term Memory & AI Companion**: Remembers your habits, project context, and study weak spots with bi-temporal validity windows, a P1 workspace stack firewall, persistent SQLite evolving beliefs, ACE anti-collapse merge curation, and 2-hop dependency staleness flags (`stale_suspect`). Millisecond recall across 1,000+ active memories with explicit review for sensitive updates and one-click undo. The AI companion features rotating 7-day multi-scene routines and unified personality/relationship expression across UI and prompts.
+- **Local Private Knowledge Base**: Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection for targeted reading, bundled offline scanned-PDF OCR, 100 MB-scale streaming file slicing, bilingual adaptive BM25 + vector RRF hybrid recall, concurrent search isolation, and exact page-level citation verification.
 
-- **Single-Model Skydive Screen Assistance & Live Voice**: Connects text chat and live voice via single-model `qwen3.8-omni-flash` with streaming ASR/TTS; on Windows, supports UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, secret redaction, and instant mute/stop or hangup.
+- **Bi-Temporal Long-Term Memory & AI Companion**: Combines end-to-end 3-tier `MemoryLens` privacy isolation, bi-temporal validity windows, a P1 workspace stack firewall, persistent SQLite evolving beliefs, ACE anti-collapse merge curation, and 2-hop dependency staleness flags (`stale_suspect`) for millisecond recall across 1,000+ active memories—with explicit review for sensitive updates and one-click undo. The AI companion features rotating 7-day daily routines, growth milestones, colorful status bars, and unified personality/relationship expression.
 
-- **Eager Tool Routing, Lossless Compaction, QQ Channel & Desktop Companion**: Freezes all tools statically per preset with zero runtime dynamic tool loading and static `<tool_routing>` disambiguation for maximum KV-Cache reuse. Pairs reversible spill-to-disk offloading with zero-KV-cache-miss tail task anchors for long multi-turn work, adds a cross-surface QQ companion channel (OneBot v11 + 3-tier `MemoryLens` isolation), and includes a customizable 2D desktop companion with one-click desk tidy—moving only, never deleting, with instant restore.
+- **Live Voice & Skydive Screen Assistance**: Connects text chat and low-latency streaming voice via single-model `qwen3.8-omni-flash`; supports local frame encoding and real video-state perception for live screen sharing, plus Windows UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, secret redaction, and instant mute/stop or hangup.
+
+- **Long-Context Offloading, Parallel MCP Read Cache, QQ Channel & Living 2D Desktop Companion**: Freezes static tool definitions per preset and pairs proactive hysteresis image offloading, reversible spill-to-disk micro-compaction, and zero-KV-cache-miss tail task anchors for durable long-horizon sessions. Adds parallel read-only MCP execution with a 15s read cache (including in-flight deduplication and automatic write/reconnect invalidation), lossless tool argument normalization, and visibility-scoped fuzzy tool-name correction. Bridges mobile and desktop through a cross-surface QQ companion channel (OneBot v11 + social tool allowlist + 3-tier `MemoryLens` isolation), alongside a living 2D Web/Desktop companion that smartly avoids sidebars and composers plus one-click desk tidy—moving only, never deleting, with instant restore.
 
 ---
 
@@ -85,9 +87,10 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 
 ## Build from Source
 
-Requirements: Node `^22.19.0 || >=24.0.0`, `pnpm@11.28.5`.
+Requirements: Node `^24.22.3 || >=26.13.1`, `pnpm@11.28.5`.
 
 ```bash
+cd dsh
 pnpm install --frozen-lockfile
 pnpm run control-avenlo -- doctor
 pnpm run build
@@ -100,7 +103,7 @@ See the [Avenlo Service Catalog](dsh/docs/subsystems/avenlo-services.md) and [De
 ## Acknowledgments
 
 - **Google Antigravity** — Core engineering collaboration, architecture design, and automated verification.
-- [DeepSeek Harness (`0.2.1-rc.5`)](https://github.com/deepseek-ai/deepseek-harness) (DSH) — Core native session runtime and plugin architecture foundation.
+- [DeepSeek Harness (`0.4.0-alpha.1`)](https://github.com/deepseek-ai/deepseek-harness) (DSH) — Core native session runtime and plugin architecture foundation.
 - [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) (code under MIT; bundled demo character animations under CC BY-NC-SA 4.0, original work by **溟月 / 上善无形**, character design by **ZipZipPipe**) — Reference for desktop pet playback and reminders, plus built-in demo assets.
 - [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md) (MIT, xingzhu) — Reference for companion style, mood, and daily rhythm modeling.
 - [@nagi-ovo/dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize) (BSD-3-Clause) — Reference for inline visual card design in chat.

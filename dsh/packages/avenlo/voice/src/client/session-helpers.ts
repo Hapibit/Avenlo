@@ -1,11 +1,71 @@
 import { pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { logAudioFallback } from './audio-utils.js'
-import { LiveCallError } from './api.js'
-import { isLiveFailureKind, type LiveClientErrorCode, type LiveFailureKind } from '../kinds.js'
+import { LiveCallError, type LiveCallTransport, type LiveStatus, type LiveVideoTelemetry } from './api.js'
+import { shouldGateEcho } from './levels.js'
+import type { LiveCallOwner } from './owner.js'
+import { isLiveFailureKind, type LiveClientErrorCode, type LiveFailureKind, type VoiceProviderKind } from '../kinds.js'
+import type { LivePhase, LiveUsageMetric, LiveUsageSource } from '../protocol.js'
+import { stopTrackingLiveTaskReceipts, type LiveTaskReceipt } from '../receipts.js'
 import { DEFAULT_LIVE_VOICE, resolveLiveVoice, type LiveVoice } from '../voices.js'
 
 const VOICE_KEY = 'avenlo-voice.voice'
 const LEGACY_VOICE_KEY = 'dsh-livevoice.voice'
+const AUDIO_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
+const AUDIO_RECONNECT_FLAP_WINDOW_MS = 60_000
+const AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW = 5
+const ECHO_TAIL_WINDOW_MS = 150
+const BARGE_IN_MIN_LEVEL = 0.10
+const BARGE_IN_ECHO_RATIO = 0.85
+const BARGE_IN_REQUIRED_FRAMES = 2
+
+/** 阿里云实时语音 WebSocket 音频对端公共接口。 */
+export interface LiveSessionPeer {
+  readonly localStream: MediaStream
+  readonly captureLabel: string
+  isMicrophoneUsable(): boolean
+  isPlayingOutput?(): boolean
+  getOutputLatencyMs?(): number
+  setMuted(muted: boolean): void
+  /** 清空已排队、尚未播放完的下行音频（阿里云 PCM 通道支持）。 */
+  clearPlayback?(): void
+  /** 向音频 WebSocket 发送指定响应已排空回执。 */
+  reportPlaybackDrained?(responseId: string): void
+  /** 保留麦克风与 AudioContext 并重建音频 WebSocket 连接。 */
+  reconnectSocket?(): Promise<void>
+  close(): void
+}
+
+/** 客户端实时语音会话的只读状态快照。 */
+export interface LiveClientState {
+  phase: LivePhase | 'idle'
+  stage?: string | undefined
+  dialStartedAt?: number | undefined
+  connectedAt?: number | undefined
+  muted: boolean
+  silent?: boolean | undefined
+  inputLevel: number
+  outputLevel: number
+  transcript?: { role: 'user' | 'assistant'; text: string; final: boolean } | undefined
+  replyTextOnly?: boolean | undefined
+  microphoneBlocked?: boolean | undefined
+  error?: string | undefined
+  errorKind?: LiveFailureKind | undefined
+  errorCode?: LiveClientErrorCode | undefined
+  errorOwner?: LiveCallOwner | undefined
+  mediaWarning?: string | undefined
+  usageSource?: LiveUsageSource | undefined
+  usageMetrics?: readonly LiveUsageMetric[] | undefined
+  voice: LiveVoice
+  provider?: VoiceProviderKind | undefined
+  transport?: LiveCallTransport | undefined
+  videoTelemetry?: LiveVideoTelemetry | undefined
+  status?: LiveStatus
+  capture?: string | undefined
+  receipts: readonly LiveTaskReceipt[]
+}
+
+/** 订阅实时语音客户端状态快照变更的监听回调。 */
+export type LiveClientListener = (state: LiveClientState) => void
 
 type StopEntry = {
   action: () => Promise<void>
@@ -122,4 +182,261 @@ export function saveVoice(voice: LiveVoice): void {
     // Private mode can refuse localStorage.
     logAudioFallback('saveVoice storage write fallback', error)
   }
+}
+
+/** Output meter evaluation result carrying optional state patch and echo-tail tracking metadata. */
+export interface OutputLevelEvalResult {
+  readonly nextOutputLevel?: number
+  readonly activeOutputAt?: number
+  readonly activeOutputLevel?: number
+}
+
+/**
+ * Evaluate a new playback output meter sample for UI update throttling and echo-tail tracking.
+ * @param currentOutputLevel - Current rendered output level in `LiveClientState`.
+ * @param level - Raw playback output meter sample.
+ * @param mutedWithoutStandby - Whether the session is muted outside PTT warm-standby.
+ * @param now - Current wall-clock timestamp in milliseconds.
+ * @returns Optional next output level and updated echo-tail sample metadata.
+ */
+export function evaluateOutputLevelUpdate(
+  currentOutputLevel: number,
+  level: number,
+  mutedWithoutStandby: boolean,
+  now: number,
+): OutputLevelEvalResult {
+  if (mutedWithoutStandby) {
+    return currentOutputLevel !== 0 ? { nextOutputLevel: 0 } : {}
+  }
+  const clamped = level < 0.005 ? 0 : Math.min(1, level)
+  const active = clamped > 0.015 ? { activeOutputAt: now, activeOutputLevel: clamped } : {}
+  const crossedThreshold = (currentOutputLevel > 0.01) !== (clamped > 0.01)
+  if (
+    (clamped === 0 && currentOutputLevel !== 0)
+    || crossedThreshold
+    || Math.abs(clamped - currentOutputLevel) >= 0.015
+  ) {
+    return { ...active, nextOutputLevel: clamped }
+  }
+  return active
+}
+
+/**
+ * Compute effective playback output level including the acoustic echo-tail window.
+ * @param outputLevel - Current output level in `LiveClientState`.
+ * @param lastActiveOutputAt - Timestamp of the most recent active output sample.
+ * @param lastActiveOutputLevel - Level of the most recent active output sample.
+ * @param outputLatencyMs - Peer-reported playback latency in milliseconds.
+ * @param now - Current wall-clock timestamp in milliseconds.
+ * @returns Effective output level used for barge-in and echo gating.
+ */
+export function computeEffectiveOutputLevel(
+  outputLevel: number,
+  lastActiveOutputAt: number,
+  lastActiveOutputLevel: number,
+  outputLatencyMs: number,
+  now: number,
+): number {
+  if (outputLevel > 0.015) return outputLevel
+  const echoTailWindowMs = ECHO_TAIL_WINDOW_MS + outputLatencyMs
+  if (lastActiveOutputAt > 0 && now - lastActiveOutputAt < echoTailWindowMs) {
+    return Math.max(outputLevel, lastActiveOutputLevel)
+  }
+  return outputLevel
+}
+
+/** Pure decision returned when evaluating one microphone input level sample. */
+export type InputLevelDecision =
+  | { readonly kind: 'interrupt'; readonly bargeInStreak: number }
+  | { readonly kind: 'patch'; readonly bargeInStreak: number; readonly inputLevel: number }
+  | { readonly kind: 'noop'; readonly bargeInStreak: number }
+
+/**
+ * Evaluate an unmuted microphone input meter sample for barge-in interruption, echo gating, and UI smoothing.
+ * @param params - Current session audio level, phase, and barge-in streak context.
+ * @returns Next barge-in streak and whether to interrupt, patch `inputLevel`, or ignore.
+ */
+export function evaluateInputLevelSample(params: {
+  readonly phase: LivePhase | 'idle'
+  readonly currentInputLevel: number
+  readonly level: number
+  readonly effectiveOutput: number
+  readonly bargeInStreak: number
+}): InputLevelDecision {
+  let nextStreak = 0
+  if (params.phase === 'speaking') {
+    // Barge-in requires consecutive frames above the dynamic echo floor to resist single-frame transients.
+    const threshold = Math.max(BARGE_IN_MIN_LEVEL, params.effectiveOutput * BARGE_IN_ECHO_RATIO)
+    if (params.level > threshold) {
+      nextStreak = params.bargeInStreak + 1
+      if (nextStreak >= BARGE_IN_REQUIRED_FRAMES) {
+        return { kind: 'interrupt', bargeInStreak: nextStreak }
+      }
+    }
+  }
+  if (shouldGateEcho(params.level, params.effectiveOutput)) {
+    return params.currentInputLevel !== 0
+      ? { kind: 'patch', bargeInStreak: nextStreak, inputLevel: 0 }
+      : { kind: 'noop', bargeInStreak: nextStreak }
+  }
+  if (Math.abs(params.level - params.currentInputLevel) < 0.02) {
+    return { kind: 'noop', bargeInStreak: nextStreak }
+  }
+  return { kind: 'patch', bargeInStreak: nextStreak, inputLevel: params.level }
+}
+
+/** Pure reconnect policy outcome for an active audio WebSocket close. */
+export type AudioReconnectPlan =
+  | { readonly action: 'ignore' }
+  | { readonly action: 'stop'; readonly nextTimestamps: number[] }
+  | { readonly action: 'schedule'; readonly delayMs: number; readonly nextTimestamps: number[] }
+
+/**
+ * Decide whether an audio WebSocket disconnect should be ignored, stopped for flapping/exhaustion, or retried.
+ * @param timestamps - Recent reconnect cycle timestamps recorded within the active call.
+ * @param attempt - One-based reconnect attempt index.
+ * @param alreadyReconnecting - Whether a reconnect cycle is already in progress.
+ * @param now - Current wall-clock timestamp in milliseconds.
+ * @returns Reconnect plan with updated timestamp window and retry delay when scheduled.
+ */
+export function planAudioReconnectAttempt(
+  timestamps: readonly number[],
+  attempt: number,
+  alreadyReconnecting: boolean,
+  now: number,
+): AudioReconnectPlan {
+  let nextTimestamps = [...timestamps]
+  if (attempt === 1) {
+    if (alreadyReconnecting) return { action: 'ignore' }
+    nextTimestamps = nextTimestamps.filter(ts => now - ts < AUDIO_RECONNECT_FLAP_WINDOW_MS)
+    if (nextTimestamps.length >= AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW) {
+      return { action: 'stop', nextTimestamps }
+    }
+    nextTimestamps.push(now)
+  }
+  if (attempt > AUDIO_RECONNECT_DELAYS_MS.length) {
+    return { action: 'stop', nextTimestamps }
+  }
+  return {
+    action: 'schedule',
+    delayMs: AUDIO_RECONNECT_DELAYS_MS[attempt - 1] ?? 3_000,
+    nextTimestamps,
+  }
+}
+
+/** Pure state transition emitted when processing a host `phase` SSE event. */
+export type PhaseEventTransition =
+  | { readonly kind: 'pending'; readonly pendingPhase: LivePhase }
+  | { readonly kind: 'defer-listening' }
+  | { readonly kind: 'remember-muted'; readonly phaseBeforeMute: LivePhase }
+  | { readonly kind: 'patch'; readonly patch: Partial<LiveClientState> }
+
+/**
+ * Resolve how an incoming host `phase` event updates session phase, mute memory, or deferred listening.
+ * @param params - Incoming phase and relevant local session flags.
+ * @returns Pure transition action to apply on `LiveClientSession`.
+ */
+export function resolvePhaseEventTransition(params: {
+  readonly phase: LivePhase
+  readonly starting: boolean
+  readonly muted: boolean
+  readonly pttStandby: boolean
+  readonly currentPhase: LivePhase | 'idle'
+  readonly isPlayingOutput: () => boolean
+}): PhaseEventTransition {
+  const { phase, starting, muted, pttStandby, currentPhase, isPlayingOutput } = params
+  if (starting) return { kind: 'pending', pendingPhase: phase }
+  if (muted) {
+    if (pttStandby && (phase === 'working' || phase === 'speaking')) {
+      return {
+        kind: 'patch',
+        patch: {
+          phase,
+          ...(phase === 'working' ? { outputLevel: 0 } : {}),
+          stage: undefined,
+          dialStartedAt: undefined,
+        },
+      }
+    }
+    if (pttStandby && phase === 'listening') {
+      if (currentPhase === 'speaking' && isPlayingOutput()) return { kind: 'defer-listening' }
+      return { kind: 'patch', patch: { phase: 'muted', outputLevel: 0 } }
+    }
+    // Keep the real phase so unmuting does not resurrect a finished task.
+    return { kind: 'remember-muted', phaseBeforeMute: phase }
+  }
+  if (phase === 'listening' && currentPhase === 'speaking' && isPlayingOutput()) {
+    return { kind: 'defer-listening' }
+  }
+  return {
+    kind: 'patch',
+    patch: {
+      phase,
+      ...(phase === 'listening' || phase === 'working' ? { outputLevel: 0 } : {}),
+      ...(phase === 'listening' || phase === 'speaking' || phase === 'working' || phase === 'error'
+        ? { stage: undefined, dialStartedAt: undefined }
+        : {}),
+    },
+  }
+}
+
+/**
+ * Build the state patch applied when transitioning a live voice session back to `idle`.
+ * @param state - Current session state prior to teardown.
+ * @param lastOwner - Call owner active before clearing `callIntent`.
+ * @param error - Optional error message recorded on abnormal teardown.
+ * @param kind - Optional structured failure kind accompanying `error`.
+ * @param code - Optional structured client error code accompanying `error`.
+ * @returns Partial `LiveClientState` resetting active call fields while preserving or recording errors.
+ */
+export function buildIdleResetPatch(
+  state: LiveClientState,
+  lastOwner: LiveCallOwner,
+  error?: string,
+  kind?: LiveFailureKind,
+  code?: LiveClientErrorCode,
+): Partial<LiveClientState> {
+  return {
+    phase: 'idle',
+    stage: undefined,
+    dialStartedAt: undefined,
+    connectedAt: undefined,
+    muted: false,
+    silent: undefined,
+    inputLevel: 0,
+    outputLevel: 0,
+    transport: undefined,
+    videoTelemetry: undefined,
+    capture: undefined,
+    mediaWarning: undefined,
+    replyTextOnly: undefined,
+    usageSource: undefined,
+    usageMetrics: undefined,
+    receipts: stopTrackingLiveTaskReceipts(state.receipts),
+    ...error === undefined
+      ? { error: state.error, errorKind: state.errorKind, errorCode: state.errorCode, errorOwner: state.errorOwner }
+      : { error, errorKind: kind, errorCode: code, errorOwner: lastOwner },
+  }
+}
+
+/**
+ * Construct a structured `LiveCallError` explaining why the host live-voice status is not ready for dialing.
+ * @param status - Latest status snapshot returned by the host, if reachable.
+ * @param providerKind - Resolved voice provider kind for fallback copy selection.
+ * @returns Classified `LiveCallError` with provider diagnostics.
+ */
+export function createNotReadyVoiceError(
+  status: LiveStatus | undefined,
+  providerKind: VoiceProviderKind | undefined,
+): LiveCallError {
+  return new LiveCallError(
+    status?.provider?.error ?? (status
+      ? (providerKind === 'openai-compatible'
+        ? 'OpenAI-compatible voice is not configured.'
+        : 'Aliyun realtime voice is not configured.')
+      : 'Live voice status is unavailable.'),
+    status?.provider?.errorCode === 'INVALID_BASE_URL' ? 'signaling' : 'auth',
+    undefined,
+    status?.provider?.errorCode,
+  )
 }

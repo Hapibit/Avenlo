@@ -244,9 +244,12 @@ export interface QqTranslator {
   readonly expandList: (remaining: number) => string
   readonly collapseList: string
   readonly tabGateway: string
+  readonly loadingCardTitle: string
+  readonly loadingCardSubtitle: string
   readonly unavailableCardTitle: string
   readonly unavailableCardSubtitle: string
   readonly unavailableFallbackNote: string
+  readonly retryLoadButton: string
   readonly gatewayCardTitle: string
   readonly gatewayCardSubtitle: string
   readonly latchLockedTag: string
@@ -336,7 +339,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       stepRisk: 'Confirm alt account',
       stepBridge: 'Start QQ bridge',
       stepScan: 'Scan QR on phone',
-      platformUnsupportedNote: 'Automatic setup is only supported on Windows. Expand Advanced below to connect an existing NapCat instance.',
+      platformUnsupportedNote: 'Automatic setup is only supported on Windows. Expand Advanced below to connect an existing local bridge.',
       offlineWarning: 'QQ session went offline. Refresh the QR code and scan again.',
       qqRunningTitle: 'Desktop QQ is currently open',
       qqRunningFallback: 'Close the open desktop QQ process first so the local bridge can sign in cleanly.',
@@ -351,7 +354,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       qrPlaceholderInstalling: 'Installing bridge…',
       qrPlaceholderNeedBridge: 'Click button to install',
       qrPlaceholderIdle: 'Click to get QR code',
-      phoneStepsTitle: 'How to scan',
+      phoneStepsTitle: 'Open mobile QQ, scan the QR code, and confirm login on your phone.',
       phoneStep1: '1. Open mobile QQ → tap "+" → Scan',
       phoneStep2: '2. Scan the QR code',
       phoneStep3: '3. Tap "Confirm Login" on your phone',
@@ -361,30 +364,30 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       getQrButton: 'Get QR Code',
       downloadBundledQqButton: 'Download Bundled Package',
       switchToStandaloneNodeButton: 'Switch to Standalone QR Mode',
-      switchToStandaloneNodeHint: 'A legacy desktop-QQ injection package is installed and would launch your desktop QQ. Click above to switch automatically to the standalone no-injection edition and scan with your alt QQ without touching desktop QQ.',
+      switchToStandaloneNodeHint: 'A legacy desktop-QQ package is installed and would launch your desktop QQ. Click above to switch automatically to standalone mode and scan with your alt QQ without touching desktop QQ.',
       cancelStartButton: 'Cancel Start',
       stopBridgeButton: 'Stop Bridge',
       switchAccountButton: 'Switch Account',
       quickLoginTitle: 'Recent accounts',
       quickLoginButton: 'Sign In',
       quickAccountFallback: 'Previous QQ account',
-      externalSectionHeading: 'External NapCat & Download Mirror',
-      externalHint: 'Connect an existing NapCat WebUI or specify a custom HTTPS download mirror prefix.',
-      externalWebuiUrlField: 'NapCat WebUI URL',
+      externalSectionHeading: 'External Bridge & Download Mirror',
+      externalHint: 'Connect an existing local bridge WebUI or specify a custom HTTPS download mirror prefix.',
+      externalWebuiUrlField: 'Bridge WebUI URL',
       externalWebuiUrlPlaceholder: 'http://127.0.0.1:6099',
-      externalWebuiTokenField: 'NapCat WebUI Token',
+      externalWebuiTokenField: 'Bridge WebUI Secret',
       webuiTokenSavedPlaceholder: 'Saved (leave blank to keep)',
-      clearWebuiTokenCheck: 'Clear saved WebUI token',
+      clearWebuiTokenCheck: 'Clear saved WebUI secret',
       mirrorBaseField: 'Download mirror prefix (optional)',
       mirrorBasePlaceholder: 'Leave blank for automatic mirror fallback',
-      useExternalButton: 'Use External NapCat',
+      useExternalButton: 'Use External Bridge',
       switchToManagedButton: 'Use Built-in Setup',
       saveMirrorButton: 'Save Mirror',
       resetMirrorButton: 'Use Built-in Mirrors',
-      localImportSummary: 'Network restricted? Import local NapCat package or folder',
-      localImportHint: 'Paste the absolute path to a downloaded NapCat.Shell.zip or already-extracted NapCat folder to validate, import, and start.',
+      localImportSummary: 'Network restricted? Import local bridge package or folder',
+      localImportHint: 'Paste the absolute path to a downloaded bridge .zip archive or extracted folder to validate, import, and start.',
       localImportPathLabel: 'Local .zip or folder path',
-      localImportPathPlaceholder: 'e.g. D:\\Downloads\\NapCat.Shell.zip',
+      localImportPathPlaceholder: 'e.g. D:\\Downloads\\qq-bridge.zip',
       localImportButton: 'Import & Start',
       localImportingButton: 'Importing…',
       loadingLoginState: 'Checking QQ connection…',
@@ -413,17 +416,17 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       },
       bridgeStatusSummary: (mode, running, version, onebotPort) => {
         if (!running) return 'Bridge stopped'
-        if (mode === 'external') return 'Connected via external NapCat'
-        return version ? `NapCat ${version} · local port ${onebotPort}` : `Local bridge active · port ${onebotPort}`
+        if (mode === 'external') return 'Connected via external bridge'
+        return version ? `Local bridge v${version} · port ${onebotPort}` : `Local bridge active · port ${onebotPort}`
       },
       bridgeMetaHint: (mode, installed, running, version, webuiPort, onebotPort, _qqInstalled) => {
-        if (mode === 'external') return 'Using your external NapCat instance'
+        if (mode === 'external') return 'Using your external local bridge'
         if (installed) {
-          const ver = version ? `NapCat ${version}` : 'QQ bridge'
+          const ver = version ? `Local bridge v${version}` : 'QQ bridge'
           const stateText = running ? 'running' : 'stopped'
           return `${ver} (${stateText}) · local ports ${webuiPort} / ${onebotPort}`
         }
-        return 'First-time setup downloads the standalone no-injection package (~124 MB), independent of desktop QQ.'
+        return 'First-time setup downloads the standalone runtime (~124 MB), independent of desktop QQ.'
       },
       biliPhaseText: (phase) => {
         if (phase === 'waiting') return 'Scan with the Bilibili app'
@@ -491,23 +494,26 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       expandList: remaining => `Show ${remaining} more`,
       collapseList: 'Show less',
       tabGateway: 'Connection & Settings',
+      loadingCardTitle: 'Loading QQ Companion',
+      loadingCardSubtitle: 'Fetching connection status and preferences…',
       unavailableCardTitle: 'QQ Companion Not Ready',
       unavailableCardSubtitle: 'The QQ companion service is currently offline.',
       unavailableFallbackNote: 'Try again after the service finishes starting.',
+      retryLoadButton: 'Retry',
       gatewayCardTitle: 'Preferences & Voice',
       gatewayCardSubtitle: 'Choose who she recognizes as you, where proactive messages go, and how voice replies sound.',
       latchLockedTag: 'Do Not Disturb',
       latchRoutingTag: 'Reminders active',
       deliverySectionTitle: 'Messaging & Preferences',
       deliveryGroupTitle: 'Where to reach you',
-      manualOneBotHeading: 'Manual OneBot Connection',
-      advancedGatewayHint: 'Automatically filled after QR login; only edit if you manage OneBot manually.',
-      wsUrlField: 'OneBot WebSocket URL',
+      manualOneBotHeading: 'Manual Bridge Connection',
+      advancedGatewayHint: 'Automatically filled after QR login; only edit if you run a custom local bridge.',
+      wsUrlField: 'Local WebSocket URL',
       botQqField: 'Bot QQ Number',
       ownerQqField: 'Your QQ Number',
       ownerQqPlaceholder: 'Enter your own QQ number so she recognizes you',
-      oneBotTokenField: 'Connection Token',
-      clearOneBotTokenCheck: 'Clear saved connection token on save',
+      oneBotTokenField: 'Connection Secret',
+      clearOneBotTokenCheck: 'Clear saved connection secret on save',
       surfEnableCheck: 'Browse Bilibili when idle (read-only, never comments)',
       voiceCardTitle: 'QQ Voice Messages',
       voiceReplyModeLabel: 'Text vs. Voice Replies',
@@ -546,12 +552,12 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       conflictBanner: () => 'Settings were updated elsewhere. Refresh to sync while keeping your current edits.',
       advancedSettingsSummary: mode =>
         (mode === 'external'
-          ? 'Advanced: Manual OneBot, External NapCat (active) & mirror'
-          : 'Advanced: Manual OneBot, External NapCat & download mirror'),
+          ? 'Advanced: Custom connection, external bridge (active) & mirror'
+          : 'Advanced: Custom connection, external bridge & download mirror'),
       voiceCardSubtitle: nativeSilkAvailable =>
         (nativeSilkAvailable
-          ? 'Native SILK voice messages enabled; pick a voice and preview locally (never sent to QQ).'
-          : 'Native SILK encoder is not installed; voice messages send as 24 kHz WAV via NapCat transcoding. Preview locally (never sent to QQ).'),
+          ? 'Voice messages send directly in QQ format; preview locally (never sent to QQ).'
+          : 'Voice messages are automatically converted before sending; preview locally (never sent to QQ).'),
       tabStickers: count => `Stickers (${count})`,
       tabLedger: count => `Activity & Friends (${count})`,
       deliveryChoice: target =>
@@ -576,7 +582,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
               : 'Doubao · Seed-TTS'),
       stickerChip: chip => chip.en,
       stickerMeta: (tags, bytes, uses) => `${tags.join(' · ') || 'Untagged'} · ${(bytes / 1024).toFixed(1)} KB · Used ${uses}x`,
-      surfBudget: (used, cap) => `Daily budget: ${used} / ${cap} tokens`,
+      surfBudget: (used, cap) => `Daily browsing quota: ${used} / ${cap}`,
       peerHeader: (name, masked) => `${name} (${masked})`,
       peerMeta: (scopeType, count, memo) =>
         `${scopeType === 'social_group' ? 'Group' : 'Direct chat'} · ${count} messages · ${memo || 'No notes'}`,
@@ -600,7 +606,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     stepRisk: '确认小号',
     stepBridge: '启动连接服务',
     stepScan: '手机扫码',
-    platformUnsupportedNote: '自动安装仅支持 Windows，请展开下方「高级连接设置」接入已有的 NapCat。',
+    platformUnsupportedNote: '自动安装仅支持 Windows，请展开下方「高级连接设置」接入已有的本地连接服务。',
     offlineWarning: 'QQ 已掉线，请刷新二维码重新扫码。',
     qqRunningTitle: '检测到电脑上的 QQ 正在运行',
     qqRunningFallback: '需要先关闭当前打开的桌面 QQ，再继续启动扫码登录。',
@@ -615,7 +621,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     qrPlaceholderInstalling: '正在安装连接服务…',
     qrPlaceholderNeedBridge: '点右侧按钮安装并扫码',
     qrPlaceholderIdle: '点右侧按钮获取二维码',
-    phoneStepsTitle: '手机扫码步骤',
+    phoneStepsTitle: '打开手机 QQ 扫一扫二维码，并在手机上点「确认登录」。',
     phoneStep1: '1. 打开手机 QQ，点右上角「+」→ 扫一扫',
     phoneStep2: '2. 扫描二维码',
     phoneStep3: '3. 在手机上点「确认登录」，页面会自动更新',
@@ -624,31 +630,31 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     refreshQrButton: '刷新二维码',
     getQrButton: '获取二维码',
     downloadBundledQqButton: '下载自带 QQ 完整包',
-    switchToStandaloneNodeButton: '切换免注入独立版并扫码',
-    switchToStandaloneNodeHint: '当前已装的是旧版桌面 QQ 注入包，启动会拉起你的电脑 QQ；点击上方按钮自动切换为免注入独立版，仅通过手机扫码登录专用小号，不碰桌面 QQ。',
+    switchToStandaloneNodeButton: '切换独立运行模式并扫码',
+    switchToStandaloneNodeHint: '当前为旧版桌面连接方式，启动会拉起电脑 QQ；点击上方按钮自动切换为独立运行模式，仅通过手机扫码登录专用小号，不碰桌面 QQ。',
     cancelStartButton: '取消启动',
     stopBridgeButton: '停止运行',
     switchAccountButton: '切换账号',
     quickLoginTitle: '最近登录的账号',
     quickLoginButton: '一键登录',
     quickAccountFallback: '上次登录的账号',
-    externalSectionHeading: '外部 NapCat 与下载镜像',
-    externalHint: '如果你自己部署了 NapCat，或需要指定 GitHub 下载加速镜像，可以在这里配置。',
-    externalWebuiUrlField: 'NapCat WebUI 地址',
+    externalSectionHeading: '外部连接服务与下载镜像',
+    externalHint: '如果你自己部署了本地连接服务，或需要指定下载加速镜像，可以在这里配置。',
+    externalWebuiUrlField: '外部服务管理地址',
     externalWebuiUrlPlaceholder: 'http://127.0.0.1:6099',
-    externalWebuiTokenField: 'NapCat WebUI 密钥',
+    externalWebuiTokenField: '外部服务密钥',
     webuiTokenSavedPlaceholder: '已保存（留空保持不变）',
-    clearWebuiTokenCheck: '清除已保存的 WebUI 密钥',
+    clearWebuiTokenCheck: '清除已保存的服务密钥',
     mirrorBaseField: '下载镜像地址（可选）',
     mirrorBasePlaceholder: '留空自动选择可用加速镜像',
-    useExternalButton: '使用外部 NapCat',
+    useExternalButton: '使用外部连接服务',
     switchToManagedButton: '切回自动托管',
     saveMirrorButton: '保存镜像设置',
     resetMirrorButton: '恢复默认镜像',
-    localImportSummary: '网络受限？导入本地 NapCat 安装包或目录',
-    localImportHint: '如果你已手动下载 NapCat.Shell.zip 或解压好 NapCat 目录，填入本地绝对路径即可校验导入并启动。',
+    localImportSummary: '网络受限？导入本地安装包或目录',
+    localImportHint: '如果你已手动下载离线安装包（.zip）或解压好的服务目录，填入本地绝对路径即可校验导入并启动。',
     localImportPathLabel: '本地安装包或目录路径',
-    localImportPathPlaceholder: '例如 D:\\Downloads\\NapCat.Shell.zip',
+    localImportPathPlaceholder: '例如 D:\\Downloads\\qq-bridge.zip',
     localImportButton: '导入并启动',
     localImportingButton: '正在导入…',
     loadingLoginState: '正在检查 QQ 连接状态…',
@@ -677,17 +683,17 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     },
     bridgeStatusSummary: (mode, running, version, onebotPort) => {
       if (!running) return '连接服务未启动'
-      if (mode === 'external') return '已连接外部 NapCat'
-      return version ? `NapCat ${version} · 本地端口 ${onebotPort}` : `本地连接服务运行中 · 端口 ${onebotPort}`
+      if (mode === 'external') return '已连接外部服务'
+      return version ? `本地连接服务 v${version} · 端口 ${onebotPort}` : `本地连接服务运行中 · 端口 ${onebotPort}`
     },
     bridgeMetaHint: (mode, installed, running, version, webuiPort, onebotPort, _qqInstalled) => {
-      if (mode === 'external') return '当前使用外部 NapCat 服务'
+      if (mode === 'external') return '当前使用外部连接服务'
       if (installed) {
-        const ver = version ? `NapCat ${version}` : '连接服务'
+        const ver = version ? `本地连接服务 v${version}` : '连接服务'
         const stateText = running ? '运行中' : '未启动'
         return `${ver}（${stateText}）· 本地端口 ${webuiPort} / ${onebotPort}`
       }
-      return '首次安装将下载免注入独立版（约 124 MB），不依赖也不冲突桌面 QQ。'
+      return '首次安装将下载独立运行组件（约 124 MB），不依赖也不冲突桌面 QQ。'
     },
     biliPhaseText: (phase) => {
       if (phase === 'waiting') return '请用 B 站 App 扫一扫'
@@ -755,18 +761,21 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     expandList: remaining => `展开其余 ${remaining} 条`,
     collapseList: '收起列表',
     tabGateway: '连接与设置',
+    loadingCardTitle: '正在加载 QQ 分身',
+    loadingCardSubtitle: '正在读取连接状态与偏好设置…',
     unavailableCardTitle: 'QQ 分身暂未就绪',
     unavailableCardSubtitle: '请等待本地服务启动完成后再试。',
     unavailableFallbackNote: '当前暂时无法连接本地 QQ 服务。',
+    retryLoadButton: '重试',
     gatewayCardTitle: '偏好与语音',
     gatewayCardSubtitle: '设置主人 QQ、消息提醒去向与 QQ 语音条音色。',
     latchLockedTag: '免打扰中',
     latchRoutingTag: '提醒已开启',
     deliverySectionTitle: '消息与日常',
     deliveryGroupTitle: '消息提醒方式',
-    manualOneBotHeading: '手动配置 OneBot',
-    advancedGatewayHint: '扫码登录后会自动填好，无需手动修改；仅在自建 OneBot 时填写。',
-    wsUrlField: 'OneBot 连接地址',
+    manualOneBotHeading: '手动连接配置',
+    advancedGatewayHint: '扫码登录后会自动填好，无需手动修改；仅在自建本地服务时填写。',
+    wsUrlField: '本地连接地址',
     botQqField: '小号 QQ 号',
     ownerQqField: '你的 QQ 号',
     ownerQqPlaceholder: '填写你自己的 QQ 号，用于识别主人身份',
@@ -810,12 +819,12 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     conflictBanner: () => '设置在别处被更新过，刷新后可保留你当前的修改继续保存。',
     advancedSettingsSummary: mode =>
       (mode === 'external'
-        ? '高级连接设置：手动 OneBot、外部 NapCat（当前启用）与镜像'
-        : '高级连接设置：手动 OneBot、外部 NapCat 与下载镜像'),
+        ? '高级连接设置：手动连接、外部服务（当前启用）与镜像'
+        : '高级连接设置：手动连接、外部服务与下载镜像'),
     voiceCardSubtitle: nativeSilkAvailable =>
       (nativeSilkAvailable
-        ? '支持原生 SILK 语音条发送，选一个喜欢的声音可在本地试听（不会发到 QQ）。'
-        : '未安装原生 SILK 编码器，语音条将通过 24 kHz WAV 由 NapCat 转码发送；选一个喜欢的声音可在本地试听（不会发到 QQ）。'),
+        ? '支持直发语音条，选一个喜欢的声音可在本地试听（不会发到 QQ）。'
+        : '语音条将自动转换格式后发送，选一个喜欢的声音可在本地试听（不会发到 QQ）。'),
     tabStickers: count => `表情包 (${count})`,
     tabLedger: count => `动态与群友 (${count})`,
     deliveryChoice: target =>
@@ -840,7 +849,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
             : '豆包 · Seed-TTS'),
     stickerChip: chip => chip.zh,
     stickerMeta: (tags, bytes, uses) => `${tags.join(' · ') || '未分类'} · ${(bytes / 1024).toFixed(1)} KB · 用过 ${uses} 次`,
-    surfBudget: (used, cap) => `今日已用约 ${used} / ${cap} token`,
+    surfBudget: (used, cap) => `今日浏览额度已用 ${used} / ${cap}`,
     peerHeader: (name, masked) => `${name}（${masked}）`,
     peerMeta: (scopeType, count, memo) =>
       `${scopeType === 'social_group' ? '群聊' : '私聊'} · ${count} 轮互动 · ${memo || '暂无备注'}`,

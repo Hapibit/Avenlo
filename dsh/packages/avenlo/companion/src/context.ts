@@ -35,7 +35,7 @@ const BASE_TUTORING_AFFECT_LINES = [
   '- `aha` 时 1–2 句提炼可迁移不变量；纠错与简洁要求对事不对人，不扣心情、不改 `avenlo_companion_profile_set` 或 `avenlo_companion_growth`。',
 ] as const
 
-const TEACHING_STYLE_PRECEDENCE_LINE = '- 优先级说明：以下用户教学风格偏好覆盖默认类比/分步讲解措辞（但仍不得违反系统教学策略 `teaching:policy` 或用户当前明确的新指令）。'
+const TEACHING_STYLE_PRECEDENCE_LINE = '- 优先级说明：以下用户教学风格偏好覆盖默认类比/分步讲解措辞（但仍不得违反基础探索准则或用户当前明确的新指令）。'
 
 const TEACHING_STYLE_HINTS: Readonly<Record<CompanionTeachingStyle, string>> = {
   balanced: '',

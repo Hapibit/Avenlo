@@ -69,7 +69,13 @@ import {
   type QqRemoteConfigState,
 } from './remote-helpers.ts'
 import { decodeUploadedStickerInput } from './sticker-upload.ts'
-import { isArchivedOwnerPrivateSticker, parseStickerTagsJson, type QqStickerVault } from './stickers-store.ts'
+import {
+  isArchivedOwnerPrivateSticker,
+  MAX_STICKER_PREVIEW_BYTES,
+  parseStickerTagsJson,
+  type QqStickerVault,
+  type StickerRow,
+} from './stickers-store.ts'
 import type { CompanionSurfLedger } from './video-surf.ts'
 
 export type * from './types.ts'
@@ -148,6 +154,15 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
     availableAgentSessions: deps.listAvailableAgentSessions?.(),
     nowMs: now(),
   })
+
+  const toStickerViewsAsync = async (rows: readonly StickerRow[]): Promise<QqStickerRecord[]> => {
+    const previews = await stickers.readStickerBase64BatchAsync(rows, MAX_STICKER_PREVIEW_BYTES)
+    return rows.map((row, idx) => toStickerView(row, { readStickerBase64: () => previews[idx] ?? null }))
+  }
+  const toStickerViewAsync = async (row: StickerRow): Promise<QqStickerRecord> => {
+    const [preview] = await stickers.readStickerBase64BatchAsync([row], MAX_STICKER_PREVIEW_BYTES)
+    return toStickerView(row, { readStickerBase64: () => preview ?? null })
+  }
 
   return {
     getOverview() {
@@ -281,42 +296,33 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
       const durationMs = Math.max(240, Math.min(1_200, Math.round((text.length * 60) / input.speechRate)))
       return { ok: true, value: { durationMs, mimeType: 'audio/wav', audioBase64: toneWavBase64(durationMs) } }
     },
-    listStickers(filter) {
+    async listStickers(filter) {
       const denied = checkOwner()
-      if (denied) return Promise.resolve(denied)
+      if (denied) return denied
       const q = filter?.query?.trim().toLowerCase() ?? ''
       const tag = filter?.tag?.trim() ?? ''
-      const list = stickers.listAll()
-        .filter((row) => {
-          if (isArchivedOwnerPrivateSticker(row)) return false
-          const pinManual = row.source_kind === 'manual'
-          const noRandom = row.no_random === 1
-          const tags = parseStickerTagsJson(row.tags_json)
-          return (!filter?.onlyPinned || pinManual)
-            && (!filter?.onlyNoRandom || noRandom)
-            && (!tag || tags.includes(tag))
-            && (!q || `${row.caption} ${tags.join(' ')}`.toLowerCase().includes(q))
-        })
-        .map(row => toStickerView(row, stickers))
-      return Promise.resolve({ ok: true, value: list })
+      const rows = stickers.listAll().filter((row) => {
+        if (isArchivedOwnerPrivateSticker(row)) return false
+        const tags = parseStickerTagsJson(row.tags_json)
+        return (!filter?.onlyPinned || row.source_kind === 'manual')
+          && (!filter?.onlyNoRandom || row.no_random === 1)
+          && (!tag || tags.includes(tag))
+          && (!q || `${row.caption} ${tags.join(' ')}`.toLowerCase().includes(q))
+      })
+      return { ok: true, value: await toStickerViewsAsync(rows) }
     },
-    uploadSticker(input) {
+    async uploadSticker(input) {
       const denied = checkOwner()
-      if (denied) return Promise.resolve(denied)
+      if (denied) return denied
       if (s.availability === 'unavailable') {
-        return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' })
+        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' }
       }
       const decoded = decodeUploadedStickerInput(input)
       if (!decoded.ok) {
-        return Promise.resolve({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: decoded.message,
-          fieldErrors: decoded.fieldErrors,
-        })
+        return { ok: false, code: 'VALIDATION_ERROR', message: decoded.message, fieldErrors: decoded.fieldErrors }
       }
       try {
-        const row = stickers.admitSticker({
+        const row = await stickers.admitStickerAsync({
           bytes: decoded.bytes,
           sourceKind: 'manual',
           visibility: 'shared',
@@ -326,49 +332,40 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
           noRandom: decoded.noRandom,
           nowMs: now(),
         })
-        return Promise.resolve({ ok: true, value: toStickerView(row, stickers) })
+        return { ok: true, value: await toStickerViewAsync(row) }
       } catch (err) {
-        return Promise.resolve({
-          ok: false,
-          code: 'UNAVAILABLE',
-          message: err instanceof Error ? err.message : String(err),
-        })
+        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
       }
     },
-    updateSticker(id, patch) {
+    async updateSticker(id, patch) {
       const denied = checkOwner()
-      if (denied) return Promise.resolve(denied)
+      if (denied) return denied
       const rowId = parsePositiveRowId(id)
-      if (rowId === null) return Promise.resolve({ ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
+      if (rowId === null) return { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' }
       const existing = stickers.getById(rowId)
       if (!existing || isArchivedOwnerPrivateSticker(existing)) {
-        return Promise.resolve({ ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' })
+        return { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' }
       }
       if (patch.caption !== undefined && !patch.caption.trim()) {
-        return Promise.resolve({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: 'Caption required.',
-          fieldErrors: { caption: 'Required' },
-        })
+        return { ok: false, code: 'VALIDATION_ERROR', message: 'Caption required.', fieldErrors: { caption: 'Required' } }
       }
       const updated = stickers.updateById(rowId, patch, now())
-      return Promise.resolve(
-        updated
-          ? { ok: true, value: toStickerView(updated, stickers) }
-          : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' },
-      )
+      return updated
+        ? { ok: true, value: await toStickerViewAsync(updated) }
+        : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' }
     },
-    deleteSticker(id) {
+    async deleteSticker(id) {
       const denied = checkOwner()
-      if (denied) return Promise.resolve(denied)
+      if (denied) return denied
       const rowId = parsePositiveRowId(id)
       const existing = rowId !== null ? stickers.getById(rowId) : null
-      return Promise.resolve(
-        rowId !== null && existing !== null && !isArchivedOwnerPrivateSticker(existing) && stickers.deleteById(rowId)
-          ? { ok: true, value: { deletedId: `${rowId}` } }
-          : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' },
-      )
+      const deleted = rowId !== null
+        && existing !== null
+        && !isArchivedOwnerPrivateSticker(existing)
+        && await stickers.deleteByIdAsync(rowId)
+      return deleted
+        ? { ok: true, value: { deletedId: `${rowId}` } }
+        : { ok: false, code: 'NOT_FOUND', message: 'Sticker not found.' }
     },
     listSurfAndSocialLedger() {
       const denied = checkOwner()

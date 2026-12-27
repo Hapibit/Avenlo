@@ -177,6 +177,7 @@ export class LiveCallRegistryBase {
         voice,
         sessionId: input.sessionId,
         skydive: input.skydive,
+        ...(input.skydive ? { shareScreen: input.shareScreen === true } : {}),
         agent,
         provider: providerSession,
         abort,

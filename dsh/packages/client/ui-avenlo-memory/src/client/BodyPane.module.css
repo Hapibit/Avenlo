@@ -1,0 +1,227 @@
+/* BodyPane scoped layout preserving vibrant multi-color semantic meters. */
+.bodyRoot {
+  display: block;
+}
+
+.sectionZone {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.sectionHeading {
+  margin: 0 0 10px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+/* Top 3-column horizontal micro-vital strip (satiety / hydration / energy) */
+.physicalVitalsGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 24px;
+  align-items: start;
+}
+
+/* Balanced 2x3 derived mood & interaction grid */
+.derivedGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 32px;
+  align-items: center;
+}
+
+/* Balanced meter layout preserving each metric's vibrant semantic --meter-fill highlight */
+.bodyRoot .meterRow[data-tone] {
+  grid-template-columns: min(6.5em, 36%) minmax(0, 1fr) 3.5ch;
+  gap: 12px;
+  padding-block: 6px;
+  font-size: 13px;
+}
+
+.bodyRoot .vitalMeter[data-tone] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  gap: 6px 8px;
+  padding-block: 2px 4px;
+  font-size: 13px;
+}
+
+.bodyRoot .meterRow [data-meter-part="label"] {
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.bodyRoot .vitalMeter [data-meter-part="label"] {
+  grid-column: 1;
+  grid-row: 1;
+  font-size: 12.5px;
+}
+
+.bodyRoot .meterRow [data-meter-part="track"] {
+  height: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--avenlo-meter-track);
+}
+
+.bodyRoot .vitalMeter [data-meter-part="track"] {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.bodyRoot .meterRow [data-meter-part="value"] {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.bodyRoot .vitalMeter [data-meter-part="value"] {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+/* Unified right-aligned disclosure triggers across BodyPane */
+.bodyRoot .disclosureTrigger[aria-expanded] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin-left: 0;
+  padding: 5px 4px;
+  gap: 6px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bodyRoot .disclosureTrigger[aria-expanded] > svg,
+.bodyRoot .detailsTrigger[aria-expanded] > svg {
+  order: 1;
+  margin-inline-start: auto;
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-label-tertiary);
+  transform: rotate(0deg);
+}
+
+.bodyRoot [data-open="true"] > .disclosureTrigger[aria-expanded="true"] > svg,
+.bodyRoot [data-open="true"] > .detailsTrigger[aria-expanded="true"] > svg {
+  color: var(--dsw-alias-label-secondary);
+  transform: rotate(180deg);
+}
+
+/* Actions row inside BodyPane card */
+.actionsZone {
+  padding-top: 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.bodyRoot .careGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 4px 0 2px;
+  border: 0;
+  min-inline-size: 0;
+}
+
+/* Lightweight 12px muted footer disclosure replacing the 54px bottom card */
+.detailsFooter {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.bodyRoot .detailsTrigger[aria-expanded] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 30px;
+  margin-left: 0;
+  padding: 4px 2px;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.bodyRoot [data-open="true"] > .detailsTrigger[aria-expanded="true"] {
+  color: var(--dsw-alias-label-primary);
+}
+
+.detailsContent {
+  padding-top: 10px;
+}
+
+.detailsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px 32px;
+  align-items: start;
+}
+
+.detailsCol {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.detailsGroupTitle {
+  margin: 0 0 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.hormoneSubGroup {
+  padding-top: 14px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+@container (max-width: 680px) {
+  .derivedGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .detailsGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .bodyRoot .careGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 560px) {
+  .physicalVitalsGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+@media (forced-colors: active) {
+  .bodyRoot .meterRow [data-meter-part="track"] {
+    forced-color-adjust: none;
+    background: Canvas;
+    outline: 1px solid CanvasText;
+  }
+
+  .bodyRoot .meterRow [data-meter-part="fill"] {
+    background: Highlight;
+  }
+
+  .bodyRoot .meterRow [data-meter-part="value"] {
+    color: CanvasText;
+  }
+}

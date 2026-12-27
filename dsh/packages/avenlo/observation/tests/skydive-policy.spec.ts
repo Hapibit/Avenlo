@@ -79,7 +79,7 @@ async function fixture(enableControl = true) {
   return { ctx, recorder, agent, attempted, execute, performAction }
 }
 
-it.each(['rpc', 'final', 'handoff'])('limits the very first %s step and restores normal tools in the next ordinary turn', async (kind) => {
+it.each(['final', 'handoff'])('limits the very first %s step and restores normal tools in the next ordinary turn', async (kind) => {
   const { agent, recorder, attempted, execute, performAction } = await fixture()
   const results: boolean[] = []
   recorder.beforeReply = async (call) => {
@@ -125,7 +125,7 @@ it('applies steering immediately, remains restricted after ordinary steering and
   const { recorder, agent, execute, attempted } = await fixture()
   const outcomes: boolean[] = []
   recorder.beforeReply = async (call) => {
-    if (call === 1) agent.steer(input(true))
+    if (call === 1) agent.steer(input(true, 'avenlo-voice'))
     if (call === 2) agent.steer(input(false))
     outcomes.push((await execute('shell')).isError)
   }
@@ -141,7 +141,7 @@ it('does not change the current turn for a queued request and explains when cont
   const { agent, recorder } = await fixture(false)
   const active: boolean[] = []
   recorder.beforeReply = async (call) => {
-    if (call === 1) agent.followup(input(true))
+    if (call === 1) agent.followup(input(true, 'avenlo-voice'))
     active.push(isSkydiveTurn(agent))
   }
   agent.followup(input(false))
@@ -155,7 +155,7 @@ it('does not change the current turn for a queued request and explains when cont
 it('keeps the operational constraint under a complete preset with optional context disabled', async () => {
   const { ctx, agent, recorder } = await fixture()
   ctx.systemPrompt.section({ name: 'complete-test', order: 1, complete: true, text: 'test preset' })
-  agent.followup(input(true))
+  agent.followup(input(true, 'avenlo-voice'))
   await agent.whenIdle()
   const call = recorder.calls[0]!
   expect(systemText(call)).toContain('test preset')
@@ -164,28 +164,34 @@ it('keeps the operational constraint under a complete preset with optional conte
   expect(call.tools?.some(tool => tool.name === 'avenlo_observe_act')).toBe(true)
 })
 
-it('allows rpc and voice-final skydive: true messages into Skydive with avenlo_observe_act regardless of voice presence state', async () => {
+it('rejects bare user rpc skydive: true spoofing and allows trusted avenlo-voice skydive: true regardless of voice presence state', async () => {
   const { ctx, agent, recorder, execute } = await fixture()
   const presence = ctx.get('avenloVoicePresence') as { currentSkydiveInstruction: (sid: string, msgId: string) => string | undefined }
   const origCheck = presence.currentSkydiveInstruction
   presence.currentSkydiveInstruction = () => undefined
   try {
+    let forgedTurnActive: boolean | undefined
+    recorder.beforeReply = async (call) => {
+      if (call === 1) forgedTurnActive = isSkydiveTurn(agent)
+    }
+    agent.followup(createUserMessage({ source: { kind: 'user', rpcId: 'rpc-direct', skydive: true }, content: [{ type: 'text', text: 'rpc' }] }))
+    await agent.whenIdle()
+    expect(forgedTurnActive).toBe(false)
+
     const midTurnScreenErrors: boolean[] = []
     const midTurnActErrors: boolean[] = []
     recorder.beforeReply = async (call) => {
-      if (call === 1) {
-        agent.steer(createUserMessage({ source: { kind: 'user', rpcId: 'rpc-direct', skydive: true }, content: [{ type: 'text', text: 'rpc' }] }))
-        midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
+      if (call === 2) {
         const m2 = createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'voice' }] })
         agent.steer(m2)
         midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
         midTurnActErrors.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
       }
     }
-    agent.followup(input(true, 'user', true))
+    agent.followup(input(true, 'avenlo-voice'))
     await agent.whenIdle()
-    expect(recorder.calls[0]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
-    expect(midTurnScreenErrors).toEqual([false, false])
+    expect(recorder.calls[1]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
+    expect(midTurnScreenErrors).toEqual([false])
     expect(midTurnActErrors).toEqual([false])
   } finally {
     presence.currentSkydiveInstruction = origCheck
@@ -244,7 +250,8 @@ it('purges all queued skydive inbox messages on hangup and restores kernel+conse
   const { ctx, agent, recorder, execute } = await fixture()
   const pulse = ctx.get('avenloDesktopPulse') as {
     releaseSkydiveLease: (sid: string) => void
-    beginSkydiveCall: (sid: string, startedAtMs?: number) => void
+    beginSkydiveCall: (sid: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }) => void
+    isLiveVisionActive?: (sid: string) => boolean
     handleSkydivePlayControl: (sid: string, action: 'stop') => { handled: boolean }
     dispatchSkydiveReflexKey: (
       sid: string,
@@ -268,9 +275,15 @@ it('purges all queued skydive inbox messages on hangup and restores kernel+conse
   expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
     .toEqual({ handled: false, reason: 'control_stopped' })
 
-  // Fresh Skydive call reconnect (session.started -> beginSkydiveCall) restores CALL_START + control:screen grant.
+  // Explicit shareScreen:false or omitted options MUST fail closed without granting control:screen.
+  pulse.beginSkydiveCall(sid, Date.now(), { shareScreen: false })
+  expect(pulse.isLiveVisionActive?.(sid)).toBe(false)
+  expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
+    .toEqual({ handled: false, reason: 'no_control_consent' })
+
+  // Fresh Skydive call reconnect with explicit shareScreen:true restores CALL_START + control:screen grant.
   const firstCallStartedAt = Date.now()
-  pulse.beginSkydiveCall(sid, firstCallStartedAt)
+  pulse.beginSkydiveCall(sid, firstCallStartedAt, { shareScreen: true })
   const afterReconnect = await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' })
   expect(afterReconnect.reason).not.toBe('control_stopped')
   expect(afterReconnect.reason).not.toBe('no_control_consent')
@@ -307,7 +320,7 @@ it('purges all queued skydive inbox messages on hangup and restores kernel+conse
   expect(await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' }))
     .toEqual({ handled: false, reason: 'control_stopped' })
 
-  pulse.beginSkydiveCall(sid, Date.now() + 50)
+  pulse.beginSkydiveCall(sid, Date.now() + 50, { shareScreen: true })
   const afterNewCall = await pulse.dispatchSkydiveReflexKey(sid, { kind: 'key', key: 'PageDown' })
   expect(afterNewCall.reason).not.toBe('control_stopped')
   expect(afterNewCall.reason).not.toBe('no_control_consent')
@@ -317,7 +330,7 @@ it('blocks delayed Skydive message with stale controlEpoch even when createdAtMs
   const { ctx, agent, recorder, execute } = await fixture()
   const pulse = ctx.get('avenloDesktopPulse') as {
     currentSkydiveControlEpoch: (sid: string) => number
-    beginSkydiveCall: (sid: string, startedAtMs?: number) => void
+    beginSkydiveCall: (sid: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }) => void
     handleSkydivePlayControl: (sid: string, action: 'stop') => { handled: boolean }
     dispatchSkydiveReflexKey: (
       sid: string,
@@ -325,7 +338,7 @@ it('blocks delayed Skydive message with stale controlEpoch even when createdAtMs
     ) => Promise<{ handled: boolean; reason?: string }>
   }
   const sid = String(agent.session.id)
-  pulse.beginSkydiveCall(sid, Date.now())
+  pulse.beginSkydiveCall(sid, Date.now(), { shareScreen: true })
   const epochBeforeStop = pulse.currentSkydiveControlEpoch(sid)
 
   pulse.handleSkydivePlayControl(sid, 'stop')

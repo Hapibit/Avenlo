@@ -9,12 +9,13 @@
   gap: 24px;
   max-width: 720px;
   color: var(--dsw-alias-label-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .title {
   margin: 0;
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 18px;
+  line-height: 28px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
 }
@@ -23,7 +24,7 @@
   margin: 0;
   font-size: 14px;
   line-height: 22px;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
 }
 
 .notice {
@@ -49,15 +50,60 @@
   gap: 12px;
 }
 
+@keyframes modelsRowIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modelsDialogIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modelsFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 /* Provider cards share the settings material; editors use the inset module fill. */
 .rowCard {
   border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   background: var(--dsw-alias-settings-card-fill);
-  border-radius: var(--dsw-radius-xl);
+  border-radius: var(--dsw-radius-md);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  animation: modelsRowIn 180ms ease-out backwards;
+  transition: border-color 150ms ease-out, background-color 150ms ease-out, transform 140ms ease-out;
+}
+
+@media (hover: hover) {
+  .rowCard:not(.rowCardOpen):hover {
+    border-color: var(--dsw-alias-border-l3);
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .rowCard:not(.rowCardOpen):hover {
+    transform: translateY(-1px);
+  }
 }
 
 /* A row whose editor is open is the editing surface: the module fill of the
@@ -71,8 +117,9 @@
 
 .rowHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   min-height: 28px;
 }
 
@@ -100,8 +147,8 @@
   padding: 1px 6px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-xs);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -119,18 +166,14 @@
   background: var(--dsw-alias-state-success-primary);
 }
 
-.credentialDotMissing {
-  background: var(--dsw-alias-state-error-primary);
-}
-
-/* The missing-key state in words beside its dot, at caption size like the row tag. */
+/* The missing-key state reads as clean inline semantic text without a decorative dot. */
 .credentialMissing {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
   font-size: 12px;
   line-height: 18px;
+  font-weight: 500;
   color: var(--dsw-alias-state-error-primary);
 }
 
@@ -138,9 +181,9 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
   color: var(--dsw-alias-state-success-primary);
 }
 
@@ -165,14 +208,16 @@
   height: 36px;
   padding: 0 14px;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   font: inherit;
   font-size: 14px;
   line-height: 22px;
   cursor: pointer;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
 }
 
 .primaryButton {
+  min-width: 88px;
   background: var(--dsw-alias-button-primary-fill);
   color: var(--dsw-alias-label-primary-foreground);
 }
@@ -209,13 +254,22 @@
   height: 36px;
   padding: 0 14px;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-state-error-primary);
   font: inherit;
   font-size: 14px;
   line-height: 22px;
   cursor: pointer;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.primaryButton:active:not(:disabled),
+.secondaryButton:active:not(:disabled),
+.dangerButton:active:not(:disabled),
+.addButton:active:not(:disabled),
+.addModelButton:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 @media (hover: hover) {
@@ -251,8 +305,7 @@
 .textAction:focus-visible,
 .addModelButton:focus-visible,
 .iconButton:focus-visible,
-.foldToggle:focus-visible,
-.customizedSummary:focus-visible {
+.foldToggle:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
@@ -262,7 +315,7 @@
 .editor {
   --editor-inset: 16px;
   --editor-end: 14px;
-  border-radius: var(--dsw-radius-lg);
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-module-platform);
   padding: 14px 16px;
   display: flex;
@@ -324,8 +377,9 @@
 }
 
 .helpButton {
-  width: 16px;
-  height: 16px;
+  position: relative;
+  width: 18px;
+  height: 18px;
   padding: 0;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: 50%;
@@ -333,8 +387,8 @@
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   font: inherit;
-  font-size: 11px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 16px;
   text-align: center;
   cursor: help;
 }
@@ -351,24 +405,25 @@
   }
 }
 
-/* An action that answers the state text before it: text weight, underlined,
-   so it reads as part of that line rather than as a second button. */
+/* An inline subtle button paired with status text. */
 .textAction {
-  padding: 0 2px;
-  border: none;
-  border-radius: var(--dsw-radius-xs);
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   font: inherit;
   font-size: 12px;
   line-height: 18px;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration: none;
   cursor: pointer;
 }
 
 @media (hover: hover) {
   .textAction:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
   }
 }
@@ -377,7 +432,7 @@
   margin: 0;
   font-size: 12px;
   line-height: 18px;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
 }
 
 /* Notes, then the actions. In an onboarding step the two stack; in a card they
@@ -433,7 +488,7 @@
   top: 100%;
   left: 0;
   right: 0;
-  height: 100vh;
+  height: 100dvh;
   background: inherit;
 }
 
@@ -452,8 +507,7 @@
 
 /* The card renders data-footer-note exactly when its footer holds a note. A
    note makes the stuck row taller, and the row rests above the scroll area's
-   end padding of up to 24px. This clears a 200px row: a six-line failure with
-   the guide link above actions that wrapped below it. */
+   end padding of up to 24px. */
 .editor[data-footer-note] :is(input, select, button) {
   scroll-margin-bottom: 224px;
 }
@@ -479,7 +533,7 @@
   gap: 6px;
   height: 44px;
   border: 1px dashed var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-xl);
+  border-radius: var(--dsw-radius-md);
 }
 
 /* The add card's mode switch with the one-line purpose of the chosen mode
@@ -506,7 +560,7 @@
 
 .addCard,
 .setupCard {
-  border-radius: var(--dsw-radius-xl);
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-module-platform);
   padding: 14px 16px;
   display: flex;
@@ -601,59 +655,11 @@
   display: none;
 }
 
-/* Native disclosure marker replaced by a rotating chevron: the built-in
-   triangle differs per engine and cannot take the label color. */
-.customizedSummary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: fit-content;
-  padding: 2px 4px;
-  margin-left: -4px;
-  border-radius: var(--dsw-radius-sm);
-  cursor: pointer;
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary);
-  list-style: none;
-}
-
-.customizedSummary::-webkit-details-marker {
-  display: none;
-}
-
-.customizedSummary::before {
-  content: '';
-  width: 5px;
-  height: 5px;
-  border-right: 1.5px solid currentcolor;
-  border-bottom: 1.5px solid currentcolor;
-  transform: rotate(-45deg) translate(-1px, -1px);
-  transition: transform 120ms ease;
-}
-
-.retryFold[open] > .customizedSummary::before {
-  transform: rotate(45deg) translate(-1px, -1px);
-}
-
-/* The nested fold labels a part of the retry policy, so it reads at field-label weight. */
-.retryFold > .customizedSummary {
-  font-weight: 400;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-@media (hover: hover) {
-  .customizedSummary:hover {
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
 .modelEmpty {
   margin: 0;
   padding: 12px;
   border: 1px dashed var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-lg);
+  border-radius: var(--dsw-radius-md);
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
@@ -661,6 +667,7 @@
 
 .modelList {
   --model-row-gap: 12px;
+  --model-icon-size: 28px;
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -678,12 +685,14 @@
 .modelEntry {
   container: model-row / inline-size;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px 28px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--model-icon-size, 28px) var(--model-icon-size, 28px);
   column-gap: 6px;
   position: relative;
   border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-lg);
+  border-radius: var(--dsw-radius-md);
   padding: 6px 6px 6px 12px;
+  animation: modelsRowIn 180ms ease-out backwards;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 120ms ease-out;
 }
 
 /* A row with a field the last save refused: its head aligns to the top, so the
@@ -752,7 +761,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  min-height: 32px;
+  min-height: 36px;
   padding-left: 10px;
 }
 
@@ -788,7 +797,18 @@
 @media (hover: hover) {
   .modelEntry:has(.modelSummary:hover) {
     background: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l3);
   }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .modelEntry:not([data-dragging]):has(.modelSummary:hover) {
+    transform: translateY(-1px);
+  }
+}
+
+.modelEntry:not([data-dragging]):has(.modelSummary:active) {
+  transform: scale(0.985);
 }
 
 .modelNameLabel {
@@ -797,7 +817,7 @@
 
 @container model-row (max-width: 440px) {
   .modelRow {
-    grid-template-columns: minmax(0, 1fr) 28px 28px;
+    grid-template-columns: minmax(0, 1fr) var(--model-icon-size, 28px) var(--model-icon-size, 28px);
   }
 
   .modelSummary {
@@ -892,13 +912,18 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: var(--model-icon-size, 28px);
+  height: var(--model-icon-size, 28px);
   border: none;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
+  transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
+}
+
+.iconButton:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 @media (hover: hover) {
@@ -929,7 +954,7 @@
   padding: 16px 0 6px;
 }
 
-/* Retry-policy fields under the mode select: codes and count, then the folded backoff values. */
+/* Retry-policy fields under the mode select: codes, count, and backoff settings. */
 .retryBody {
   display: flex;
   flex-direction: column;
@@ -955,6 +980,12 @@
 .retryCount {
   width: max(112px, calc((100% - 16px) / 3));
   max-width: 100%;
+}
+
+.retryGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .retryBackoff {
@@ -989,7 +1020,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 16px;
-  min-height: 32px;
+  min-height: 36px;
   align-items: center;
 }
 
@@ -1043,10 +1074,10 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 10px;
+  height: 36px;
+  padding: 0 12px;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-primary);
   font: inherit;
@@ -1054,6 +1085,7 @@
   line-height: 18px;
   cursor: pointer;
   margin-top: 4px;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
 }
 
 @media (hover: hover) {
@@ -1065,10 +1097,10 @@
 .input {
   box-sizing: border-box;
   width: 100%;
-  height: 32px;
+  height: 36px;
   padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   font: inherit;
   font-size: 14px;
   line-height: 22px;
@@ -1112,7 +1144,7 @@ select.input {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 32px;
+  min-height: 36px;
 }
 
 .keyDisplay .iconButton {
@@ -1139,10 +1171,10 @@ select.input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
+  width: 34px;
   padding: 0;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: none;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
@@ -1165,17 +1197,26 @@ select.input {
 }
 
 /* Select variant of .input: replaces the OS arrow (which sits flush against
-   the right edge) with the shared 12px chevron inset like the composer's
-   .select chips; the right pad reserves its cell. */
+   the right edge) with a token-colored chevron; the right pad reserves its cell. */
 .selectInput {
   appearance: none;
   padding-right: 32px;
-  /* Data-URI SVGs cannot resolve CSS variables; #81858C is the caption gray
-     shared by both themes. */
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image:
+    linear-gradient(
+      45deg,
+      transparent calc(50% - 0.75px),
+      var(--dsw-alias-label-tertiary) calc(50% - 0.75px) calc(50% + 0.75px),
+      transparent calc(50% + 0.75px)
+    ),
+    linear-gradient(
+      135deg,
+      transparent calc(50% - 0.75px),
+      var(--dsw-alias-label-tertiary) calc(50% - 0.75px) calc(50% + 0.75px),
+      transparent calc(50% + 0.75px)
+    );
   background-repeat: no-repeat;
-  background-position: right 12px center;
-  background-size: 12px 12px;
+  background-position: right 15.5px center, right 12px center;
+  background-size: 4px 4px, 4px 4px;
 }
 
 .error {
@@ -1185,7 +1226,7 @@ select.input {
   color: var(--dsw-alias-state-error-primary);
 }
 
-/* A stored provider failure with the guide link that follows it. */
+/* A stored provider failure message. */
 .failure {
   display: flex;
   flex-direction: column;
@@ -1193,25 +1234,15 @@ select.input {
   min-width: 0;
 }
 
-.guideNote {
-  margin: 0;
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.guideLink {
-  color: var(--dsw-alias-link);
-  text-decoration: none;
-}
-
-@media (hover: hover) {
-  .guideLink:hover {
-    text-decoration: underline;
-  }
-}
-
 .deleteDialog {
   width: min(480px, 100%);
+  border-radius: var(--dsw-radius-lg);
+  animation: modelsDialogIn 200ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+}
+
+:global([role='presentation']):has(> .deleteDialog) > [aria-hidden='true'],
+:global([role='presentation']):has(> .fetchDialog) > [aria-hidden='true'] {
+  animation: modelsFadeIn 180ms ease-out backwards;
 }
 
 .deleteConfirm:not(:disabled) {
@@ -1225,26 +1256,44 @@ select.input {
   }
 }
 
-/* Icon-button label seat: named for assistive tech and for the tests that
-   query these controls by their text. */
-.hiddenLabel {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .customizedSummary::before,
-  .switchThumb {
-    transition: none;
+  .rowCard,
+  .modelEntry,
+  .deleteDialog,
+  .fetchDialog,
+  :global([role='presentation']):has(> .deleteDialog) > [aria-hidden='true'],
+  :global([role='presentation']):has(> .fetchDialog) > [aria-hidden='true'] {
+    animation: modelsFadeIn 120ms ease-out backwards;
+  }
+
+  .rowCard,
+  .modelEntry,
+  .iconButton,
+  .preferenceTrigger,
+  .primaryButton,
+  .secondaryButton,
+  .dangerButton,
+  .addButton,
+  .addModelButton {
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
+  }
+
+  .modelEntry:not([data-dragging]):has(.modelSummary:active),
+  .iconButton:active:not(:disabled),
+  .preferenceTrigger:active:not(:disabled),
+  .primaryButton:active:not(:disabled),
+  .secondaryButton:active:not(:disabled),
+  .dangerButton:active:not(:disabled),
+  .addButton:active:not(:disabled),
+  .addModelButton:active:not(:disabled) {
+    transform: none;
   }
 }
 
 .fetchDialog {
   max-width: 520px;
+  border-radius: var(--dsw-radius-lg);
+  animation: modelsDialogIn 200ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
 
   /* The candidate list scrolls inside this dialog, an elevated surface, so the
      scrollbar indirection is rebound here rather than on the scrolling child:
@@ -1273,12 +1322,13 @@ select.input {
   max-height: 320px;
   margin: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0;
   list-style: none;
 }
 
 .candidate {
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
 }
 
 .candidateLabel {
@@ -1319,6 +1369,48 @@ select.input {
   }
 }
 
+@media (max-width: 560px), (pointer: coarse) {
+  .modelList {
+    --model-icon-size: 40px;
+  }
+
+  .rowActions .secondaryButton,
+  .rowActions .dangerButton,
+  .primaryButton,
+  .secondaryButton,
+  .dangerButton,
+  .addButton,
+  .addModelButton,
+  .foldToggle,
+  .preferenceTrigger,
+  .keyDisplay,
+  .modelSummary,
+  .candidateLabel,
+  .input {
+    min-height: 40px;
+  }
+
+  .rowActions .secondaryButton,
+  .rowActions .dangerButton {
+    height: auto;
+    padding: 6px 12px;
+  }
+
+  .keyToggle {
+    width: 40px;
+  }
+
+  .keyInputFilled {
+    padding-right: 44px;
+  }
+
+  .helpButton::after {
+    content: '';
+    position: absolute;
+    inset: -12px;
+  }
+}
+
 .auxiliary {
   container-type: inline-size;
   gap: 10px;
@@ -1336,6 +1428,10 @@ select.input {
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 22px;
+}
+
+.auxiliaryRow[data-has-effort='false'] {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
 }
 
 .menuHint {
@@ -1357,11 +1453,16 @@ select.input {
   height: 36px;
   padding: 0 14px;
   border: 0;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-primary);
   font: inherit;
   cursor: pointer;
+  transition: background-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.preferenceTrigger:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .preferenceTrigger > span {
@@ -1399,6 +1500,10 @@ select.input {
   .auxiliaryRow {
     grid-template-columns: minmax(0, 1fr) minmax(0, min(38%, 8rem));
     row-gap: 4px;
+  }
+
+  .auxiliaryRow[data-has-effort='false'] {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .auxiliaryRow > span:first-child {

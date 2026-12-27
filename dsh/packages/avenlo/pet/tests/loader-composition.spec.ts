@@ -63,9 +63,23 @@ try {
     agentOptions: { provider: 'pet-fixture-model', model: 'pet-fixture-model' },
     meta: { cwd: process.cwd(), agentPreset: 'standard' },
   })
+  const minHandle = await ctx.agents.create({
+    sessionId: 'pet-minimal-check',
+    agentOptions: { provider: 'pet-fixture-model', model: 'pet-fixture-model' },
+    meta: { cwd: process.cwd(), agentPreset: 'minimal' },
+  })
+  const superHandle = await ctx.agents.create({
+    sessionId: 'pet-super-agent-check',
+    agentOptions: { provider: 'pet-fixture-model', model: 'pet-fixture-model' },
+    meta: { cwd: process.cwd(), agentPreset: 'super-agent' },
+  })
   try {
     assert.equal(stdHandle.agent.ctx.tools.get('avenlo_pet_action', stdHandle.agent), undefined, 'standard preset must never receive pet tools')
+    assert.equal(minHandle.agent.ctx.tools.get('avenlo_pet_action', minHandle.agent), undefined, 'minimal preset must never receive pet tools')
+    assert.notEqual(superHandle.agent.ctx.tools.get('avenlo_pet_action', superHandle.agent), undefined, 'super-agent root preset must receive pet tools')
   } finally {
+    await superHandle.dispose()
+    await minHandle.dispose()
     await stdHandle.dispose()
   }
   const mainHandle = await createChatRoot('main')

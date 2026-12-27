@@ -77,6 +77,7 @@ async function fixture(failSecond = false) {
   ctx.slots.register({ name: 'root', children: {
     'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
     main: { kind: 'keyed', scope: 'root' }, 'sidebar.panellist': { kind: 'list', scope: 'root' },
+    'tool.call.toolview': { kind: 'keyed', scope: 'session' },
   } } as never, () => null)
   return {
     ctx, review, sessionPrompt, ownerPrepare, enqueueGeneration, enqueueStyleTrial,
@@ -210,8 +211,9 @@ it('opens global memory management without injecting or inventing a Session', as
     const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
     await fiber
     const page = f.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
-    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'prepareMemory'>
+    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'prepareMemory'> & { hooks?: { locale?: unknown } }
     expect(typeof injected.prepareMemory).toBe('function')
+    expect(injected.hooks?.locale).toBe(f.ctx.locale)
     const command = { kind: 'cautious', enabled: false } as const
     const signal = new AbortController().signal
     await injected.prepareMemory(command, signal)
@@ -769,6 +771,33 @@ it('treats omitted autoScheduleEnabled in getLifeHeroSnapshot as true and preser
 
     const disabledSnap = await injected.companionActions!.getLifeHeroSnapshot!(sig)
     expect(disabledSnap.autoScheduleEnabled).toBe(false)
+
+    await fiber.dispose()
+  } finally { await f.ctx.fiber.dispose() }
+})
+
+it('wires both muteMemoryForSession and unmuteMemoryForSession on MemoryToolChip tool views', async () => {
+  const f = await fixture()
+  try {
+    const muteRecordForSession = vi.fn(async () => ({ ok: true as const, value: { mutedIds: ['mem-1'] } }))
+    const unmuteRecordForSession = vi.fn(async () => ({ ok: true as const, value: { mutedIds: [] } }))
+    Object.assign(f.ctx.get('remote:avenloMemory') as object, { muteRecordForSession, unmuteRecordForSession })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    const searchEntry = f.ctx.slots.entriesOfSlot('tool.call.toolview').find(entry => entry.options.key === 'avenlo_memory_search')
+    expect(searchEntry).toBeDefined()
+    const sid = 'sess-mute-rt' as SessionId
+    const signal = new AbortController().signal
+    const injected = Reflect.apply(searchEntry!.inject!, undefined, [sid]) as {
+      muteMemoryForSession: (sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>
+      unmuteMemoryForSession: (sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>
+    }
+    await injected.muteMemoryForSession(sid, 'mem-1', signal)
+    await injected.unmuteMemoryForSession(sid, 'mem-1', signal)
+    expect(muteRecordForSession).toHaveBeenCalledWith(sid, 'mem-1', signal)
+    expect(unmuteRecordForSession).toHaveBeenCalledWith(sid, 'mem-1', signal)
 
     await fiber.dispose()
   } finally { await f.ctx.fiber.dispose() }

@@ -31,7 +31,6 @@ import {
 import type { PetCopy } from './web-pet-carrier-bubble.ts'
 import {
   computeAnchorBounds,
-  isCompactMobileViewport,
   type WebPetLayoutController,
 } from './web-pet-carrier-layout.ts'
 import {
@@ -43,9 +42,14 @@ import {
   type WebPetMotionController,
 } from './web-pet-carrier-motion.ts'
 import {
+  acquirePointerCaptureSafe,
+  clampPointToBounds,
+  createDragSelectionLock,
+  measureLiveDragBounds,
+  releasePointerCaptureSafe,
+} from './web-pet-drag-guard.ts'
+import {
   clickScore,
-  computeWebThrowBounds,
-  DEAD_ZONE_SPEED,
   DRAG_THRESHOLD,
   estimateReleaseVelocity,
   pullAngle,
@@ -124,6 +128,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
 
   let dragStart: ActiveDragGesture | null = null
   let lastHandledPointerEvent: PointerEvent | null = null
+  const dragSelectionLock = createDragSelectionLock(() => dragStart !== null)
 
   const stopDragFollow = (active: ActiveDragGesture | null): void => {
     if (active === null || active.followRafId === undefined) return
@@ -135,15 +140,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
 
   const releaseDragCapture = (active: ActiveDragGesture | null): void => {
     if (active === null || active.capturedEl === null) return
-    try {
-      if (active.capturedEl.hasPointerCapture(active.pointerId)) {
-        active.capturedEl.releasePointerCapture(active.pointerId)
-      }
-    } catch (error) {
-      if (!(error instanceof DOMException)) {
-        console.debug('[ui-avenlo-pet] drag releasePointerCapture fallback:', error)
-      }
-    }
+    releasePointerCaptureSafe(active.capturedEl, active.pointerId)
     active.capturedEl = null
   }
 
@@ -186,11 +183,26 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       active.followTicked = true
       const dt = Math.min(Math.max((frameTime - active.followLastAt) / 1000, 0.004), 1 / 30)
       active.followLastAt = frameTime
+      const liveBounds = measureLiveDragBounds(slot, layout.getLeftSidebarAvoidanceWidth())
+      const clampedTarget = clampPointToBounds(active.targetX, active.targetY, liveBounds)
+      active.targetX = clampedTarget.x
+      active.targetY = clampedTarget.y
       const power = toWebPhysicsParams(slot.physics).throwPower
       active.springVx = springStep(active.springVx, active.springX, active.targetX, dt, power)
       active.springVy = springStep(active.springVy, active.springY, active.targetY, dt, power)
-      active.springX += active.springVx * dt
-      active.springY += active.springVy * dt
+      const clampedPos = clampPointToBounds(
+        active.springX + active.springVx * dt,
+        active.springY + active.springVy * dt,
+        liveBounds,
+      )
+      active.springX = clampedPos.x
+      active.springY = clampedPos.y
+      if (Math.abs(active.targetX - active.springX) < 0.25 && Math.abs(active.targetY - active.springY) < 0.25) {
+        active.springX = active.targetX
+        active.springY = active.targetY
+        active.springVx = 0
+        active.springVy = 0
+      }
       layout.applyFreePosition(slot, active.springX, active.springY)
       updateDragVisualTilt(active, active.springVx, dt)
       updateSlingshotVisual(active)
@@ -475,6 +487,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     stopDragFollow(activeDrag)
     releaseDragCapture(activeDrag)
     detachWindowDragListeners()
+    dragSelectionLock.release()
     slot.dragging = false
     stageFx.setSlingshotLine(null)
     if (cancelled) {
@@ -488,6 +501,15 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     }
     if (!activeDrag.moved) {
       if (activeDrag.catchScoreFired) {
+        const liveBounds = measureLiveDragBounds(slot, layout.getLeftSidebarAvoidanceWidth())
+        const settled = clampPointToBounds(slot.bounds.x, slot.bounds.y, liveBounds)
+        if (slot.root.dataset.narrowCollapsed === 'true') {
+          layout.applyDraggedPosition(slot, settled.x, settled.y)
+        } else {
+          layout.applySettledDragPosition(slot, settled.x, settled.y, liveBounds)
+        }
+        bubbleCtrl.syncPlacement()
+        saveDraggedPosition(slot.petId, slot.bounds.x, slot.bounds.y)
         playBaseLoop(slot)
         motion.armIdleLoop(slot)
         return
@@ -514,12 +536,6 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       }
     } else if (slot.physics.shakeThrow) {
       launchVelocity = estimateReleaseVelocity(activeDrag.trail, nowUp, physicsParams)
-      if (launchVelocity === null && nowUp - activeDrag.lastAt < 120) {
-        const springSpeed = Math.hypot(activeDrag.springVx, activeDrag.springVy)
-        if (springSpeed >= DEAD_ZONE_SPEED) {
-          launchVelocity = { vx: activeDrag.springVx, vy: activeDrag.springVy }
-        }
-      }
     }
 
     if (launchVelocity !== null && Math.hypot(launchVelocity.vx, launchVelocity.vy) >= 1 && !prefersReducedMotion()) {
@@ -533,7 +549,14 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
 
     clearStageTilt(slot, true)
     setMotionKind(slot, 'idle')
-    layout.applyDraggedPosition(slot, activeDrag.springX, activeDrag.springY)
+    const liveBounds = measureLiveDragBounds(slot, layout.getLeftSidebarAvoidanceWidth())
+    const settled = clampPointToBounds(activeDrag.targetX, activeDrag.targetY, liveBounds)
+    if (slot.root.dataset.narrowCollapsed === 'true') {
+      layout.applyDraggedPosition(slot, settled.x, settled.y)
+    } else {
+      layout.applySettledDragPosition(slot, settled.x, settled.y, liveBounds)
+    }
+    bubbleCtrl.syncPlacement()
     saveDraggedPosition(slot.petId, slot.bounds.x, slot.bounds.y)
     startStageSquash(slot, 0.82, 'floor')
     playBaseLoop(slot)
@@ -547,15 +570,10 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     const nowMove = typeof performance !== 'undefined' ? performance.now() : Date.now()
     const dx = event.clientX - dragStart.startX
     const dy = event.clientY - dragStart.startY
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-    const stageW = slot.stage.offsetWidth > 0 ? slot.stage.offsetWidth : slot.bounds.width
-    const stageH = slot.stage.offsetHeight > 0 ? slot.stage.offsetHeight : slot.bounds.height
-    const offsetLeft = slot.stage.offsetLeft > 0 ? slot.stage.offsetLeft : 0
-    const offsetTop = slot.stage.offsetTop > 0 ? slot.stage.offsetTop : 0
-    const dragBounds = computeWebThrowBounds(stageW, stageH, vw, vh, isCompactMobileViewport(), offsetLeft, offsetTop)
-    const nextX = Math.max(dragBounds.minX, Math.min(dragBounds.maxX, dragStart.origX + dx))
-    const nextY = Math.max(dragBounds.minY, Math.min(dragBounds.maxY, dragStart.origY + dy))
+    const dragBounds = measureLiveDragBounds(slot, layout.getLeftSidebarAvoidanceWidth())
+    const nextPos = clampPointToBounds(dragStart.origX + dx, dragStart.origY + dy, dragBounds)
+    const nextX = nextPos.x
+    const nextY = nextPos.y
     if (!dragStart.moved) {
       if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) return
       dragStart.moved = true
@@ -572,25 +590,27 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
         }
       }
     }
+    if (event.cancelable) {
+      event.preventDefault()
+    }
     dragStart.trail.push({ t: nowMove, x: event.clientX, y: event.clientY })
     dragStart.trail = trimDragTrail(dragStart.trail, nowMove)
-    const dtSec = Math.max(0.008, (nowMove - dragStart.lastAt) / 1000)
-    const instVx = (nextX - dragStart.lastX) / dtSec
-    const instVy = (nextY - dragStart.lastY) / dtSec
+    const dtSec = Math.max(0.016, (nowMove - dragStart.lastAt) / 1000)
+    const visualTiltVx = (nextX - dragStart.lastX) / dtSec
     dragStart.lastX = nextX
     dragStart.lastY = nextY
     dragStart.lastAt = nowMove
     dragStart.targetX = nextX
     dragStart.targetY = nextY
 
-    // 若弹簧跟随循环尚未走帧（首帧或合成单测），直接同步响应位置与摆角，随后由过阻尼弹簧丝滑追赶。
+    // 首帧或合成单测同步落位与视觉摆角，不注入瞬时初速，避免首帧过冲与次帧反向回退。
     if (!dragStart.followTicked) {
       dragStart.springX = nextX
       dragStart.springY = nextY
-      dragStart.springVx = instVx
-      dragStart.springVy = instVy
+      dragStart.springVx = 0
+      dragStart.springVy = 0
       layout.applyFreePosition(slot, nextX, nextY)
-      updateDragVisualTilt(dragStart, instVx, dtSec)
+      updateDragVisualTilt(dragStart, visualTiltVx, dtSec)
     }
     updateSlingshotVisual(dragStart)
     ensureDragFollow(dragStart)
@@ -621,12 +641,32 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
   }
   window.addEventListener('mouseup', onWindowMouseUpFallback, true)
 
+  const preventPrimaryMouseDown = (event: MouseEvent): void => {
+    if (event.button === 0) event.preventDefault()
+  }
+  const preventNativeDragStart = (event: Event): void => {
+    event.preventDefault()
+  }
+  stage.addEventListener('mousedown', preventPrimaryMouseDown)
+  hitbox.addEventListener('mousedown', preventPrimaryMouseDown)
+  stage.addEventListener('dragstart', preventNativeDragStart)
+  hitbox.addEventListener('dragstart', preventNativeDragStart)
+
   stage.addEventListener('pointerdown', (event) => {
     if (slot.clickSound) {
       voicePack.unlock()
       stageFx.unlockAudio()
     }
     if (event.button !== 0) return
+    event.preventDefault()
+    if (dragStart !== null) {
+      stopDragFollow(dragStart)
+      releaseDragCapture(dragStart)
+      detachWindowDragListeners()
+      dragSelectionLock.release()
+      dragStart = null
+    }
+    dragSelectionLock.acquire()
     let catchScoreFired = false
     if (slot.motionKind === 'flight' && slot.flightVelocity !== null) {
       const speed = Math.hypot(slot.flightVelocity.vx, slot.flightVelocity.vy)
@@ -653,20 +693,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     const origY = hasLayoutBox ? rect.top : fallback.y
     const center = getStageCenter(slot)
     const captureTarget: HTMLElement = event.target === hitbox ? hitbox : stage
-    let capturedEl: HTMLElement | null = null
-    try {
-      captureTarget.setPointerCapture(event.pointerId)
-      capturedEl = captureTarget
-    } catch {
-      try {
-        stage.setPointerCapture(event.pointerId)
-        capturedEl = stage
-      } catch (error) {
-        if (!(error instanceof DOMException)) {
-          console.debug('[ui-avenlo-pet] drag setPointerCapture fallback to window:', error)
-        }
-      }
-    }
+    const capturedEl = acquirePointerCaptureSafe(captureTarget, stage, event.pointerId)
     dragStart = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -805,6 +832,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       stopDragFollow(dragStart)
       releaseDragCapture(dragStart)
       detachWindowDragListeners()
+      dragSelectionLock.release()
       dragStart = null
       window.removeEventListener('mouseup', onWindowMouseUpFallback, true)
     },

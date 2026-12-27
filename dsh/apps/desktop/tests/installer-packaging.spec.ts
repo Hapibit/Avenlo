@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { join, resolve } from 'node:path'
 import { readInstallerLocales } from '../scripts/installer-locales.mjs'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -139,7 +140,86 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_TARGET_ARCH: 'x64',
       DSH_DESKTOP_UNSIGNED: '1',
     }, 'win32', 'x64')
-    expect(config.artifactName).toBe('deepseek-harness-${version}-${os}-${arch}-unsigned.${ext}')
+    expect(config.artifactName).toBe('Avenlo-${version}-${os}-${arch}-unsigned.${ext}')
+  })
+
+  it('supports DSH_DESKTOP_WIN_TARGET=msi, DSH_DESKTOP_BUILD_ROOT, Avenlo branding, and OCR/pet packaging', async () => {
+    execute.mockClear()
+    write.mockClear()
+    const require = createRequire(import.meta.url)
+    const { validateConfiguration } = require('app-builder-lib/out/util/config/config.js') as {
+      validateConfiguration: (config: object, logger: { isEnabled: false }) => Promise<void>
+    }
+    const buildRoot = resolve('custom-avenlo-build-root')
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const config = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_TARGET_PLATFORM: 'win32',
+      DSH_DESKTOP_TARGET_ARCH: 'x64',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_WIN_TARGET: 'msi',
+      DSH_DESKTOP_BUILD_ROOT: buildRoot,
+    }, 'win32', 'x64')
+    expect(config.protocols).toEqual([{ name: 'Avenlo', schemes: ['dsh'] }])
+    expect(config.artifactName).toBe('Avenlo-${version}-${os}-${arch}-unsigned.${ext}')
+    expect(config.directories.output).toBe(join(buildRoot, 'targets', 'win-x64', 'unsigned-artifacts'))
+    expect(config).toMatchObject({
+      productName: 'Avenlo',
+      electronDist: join(buildRoot, 'targets', 'win-x64', 'electron'),
+      win: { target: ['msi'] },
+      msi: {
+        oneClick: false,
+        perMachine: false,
+        createDesktopShortcut: true,
+        createStartMenuShortcut: true,
+        shortcutName: 'Avenlo',
+        runAfterFinish: true,
+        warningsAsErrors: false,
+        additionalLightArgs: ['-sval'],
+      },
+    })
+    expect(config.mac.extendInfo.NSMicrophoneUsageDescription).toContain('Avenlo')
+    expect(config.files).toEqual(expect.arrayContaining([
+      'lib/operation-report-worker.js',
+      'lib/pet/**/*',
+      'lib/preload-pet.cjs',
+      'lib/preload-skydive.cjs',
+      'lib/preload-spotlight.cjs',
+      'THIRD_PARTY_NOTICES.md',
+    ]))
+    expect(config.asarUnpack).toEqual(expect.arrayContaining([
+      '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+      '**/node_modules/@trycua/cua-driver/**/*',
+      '**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*',
+    ]))
+    await expect(validateConfiguration(config, { isEnabled: false })).resolves.toBeUndefined()
+    await expect(config.beforeBuild()).resolves.toBe(true)
+    expect(execute).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+
+    const customBrand = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_WIN_TARGET: 'msi',
+      DSH_DESKTOP_PRODUCT_NAME: 'Avenlo Preview',
+    }, 'win32', 'x64')
+    expect(customBrand).toMatchObject({
+      productName: 'Avenlo Preview',
+      msi: { shortcutName: 'Avenlo Preview' },
+    })
+
+    expect(() => createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_WIN_TARGET: 'zip',
+    }, 'win32', 'x64')).toThrow(/DSH_DESKTOP_WIN_TARGET must be nsis or msi/u)
   })
 
   it('packages every preload entry point the shell loads', async () => {

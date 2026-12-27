@@ -72,7 +72,7 @@ async function createCompanionHarness() {
     agent,
     signal: new AbortController().signal,
   })
-  return { root, store, todos, call }
+  return { root, store, todos, call, ctx, agent }
 }
 
 describe('companion custom tool ergonomics regressions', () => {
@@ -124,24 +124,26 @@ describe('companion custom tool ergonomics regressions', () => {
       expect.objectContaining({ activity: '深度写作', location: '虚拟小屋', detail: '', with: '' }),
     ]))
 
-    // 2. promise accepts due_at snake_case alias (Unix ms).
+    // 2. promise accepts due_at snake_case alias (Unix ms) and returns created id.
     const promiseDue = Date.UTC(2026, 10, 14, 10, 0)
     const promiseOut = unwrapJson(await h.call('avenlo_companion_life', {
       action: 'write',
       command: { kind: 'promise', text: '周末一起复盘', due_at: promiseDue },
     }))
     expect(promiseOut).toMatchObject({ saved: true, kind: 'promise' })
+    expect(typeof promiseOut.id).toBe('string')
     expect(h.store.lifeOverview(TEST_DATE).promises).toEqual(expect.arrayContaining([
-      expect.objectContaining({ text: '周末一起复盘', dueAt: promiseDue }),
+      expect.objectContaining({ id: promiseOut.id, text: '周末一起复盘', dueAt: promiseDue }),
     ]))
 
-    // 3. diary accepts mood_label alias, then diary-edit updates date+moodLabel via expectedDate/expectedMoodLabel.
+    // 3. diary accepts mood_label alias and returns created id; diary-edit updates date+moodLabel via expectedDate/expectedMoodLabel.
     const diaryCreated = unwrapJson(await h.call('avenlo_companion_life', {
       action: 'write',
       command: { kind: 'diary', date: TEST_DATE, text: '初稿日记', mood_label: '平静' },
     }))
     expect(diaryCreated).toMatchObject({ saved: true, kind: 'diary' })
     const entry = h.store.lifeOverview(TEST_DATE).diary[0]!
+    expect(diaryCreated.id).toBe(entry.id)
     expect(entry.moodLabel).toBe('平静')
 
     const diaryEdited = unwrapJson(await h.call('avenlo_companion_life', {
@@ -157,7 +159,7 @@ describe('companion custom tool ergonomics regressions', () => {
         expectedMoodLabel: '平静',
       },
     }))
-    expect(diaryEdited).toMatchObject({ saved: true, kind: 'diary-edit' })
+    expect(diaryEdited).toMatchObject({ saved: true, kind: 'diary-edit', id: entry.id })
     const updatedDiary = h.store.lifeOverview('2026-11-14').diary.find(d => d.id === entry.id)
     expect(updatedDiary).toMatchObject({ date: '2026-11-14', text: '修订后日记', moodLabel: '轻快' })
 
@@ -244,6 +246,21 @@ describe('companion custom tool ergonomics regressions', () => {
     expect(unknownProfileKey.isError).toBe(true)
     const emptyProfileUpdate = await h.call('avenlo_companion_profile_set', {})
     expect(emptyProfileUpdate.isError).toBe(true)
+
+    // 8. Tool schemas expose clean string types (no oneOf) and clear vitals vs body boundary.
+    const lifeDef = h.agent.ctx.tools.get('avenlo_companion_life', h.agent)
+    const lifeParams = lifeDef?.parameters as {
+      properties?: { command?: { properties?: { dueAt?: Record<string, unknown> } } }
+    } | undefined
+    const lifeDueAtProp = lifeParams?.properties?.command?.properties?.dueAt
+    expect(lifeDueAtProp?.['type']).toBe('string')
+    expect(lifeDueAtProp?.['oneOf']).toBeUndefined()
+    const todoDef = h.agent.ctx.tools.get('avenlo_companion_todo', h.agent)
+    const todoDueAtProp = (todoDef?.parameters as { properties?: { due_at?: Record<string, unknown> } } | undefined)?.properties?.due_at
+    expect(todoDueAtProp?.['type']).toBe('string')
+    expect(todoDueAtProp?.['oneOf']).toBeUndefined()
+    expect(h.agent.ctx.tools.get('avenlo_companion_vitals', h.agent)?.description).toContain('avenlo_companion_body')
+    expect(h.agent.ctx.tools.get('avenlo_companion_body', h.agent)?.description).toContain('avenlo_companion_vitals')
   })
 
   it('accepts camelCase aliases matching list() output on avenlo_companion_todo', async () => {

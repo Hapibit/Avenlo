@@ -712,7 +712,7 @@ it('excludes a legacy whisper turn and its assistant output from transient recen
 it('explicitly constructs whisper system prompt with companion persona and enforces incognito privacy isolation', async () => {
   const { ctx, owner, store, create, adapter } = await routingFixture()
   const signal = new AbortController().signal, id = SessionId('whisper-persona-context-root')
-  let lens: 'full' | 'incognito' = 'full'
+  let lens: 'full' | 'workspace' | 'incognito' = 'full'
   ctx.reflect.provide('avenloMemoryContext', {
     getSessionLens: () => lens,
   })
@@ -720,12 +720,15 @@ it('explicitly constructs whisper system prompt with companion persona and enfor
     silent: () => false,
     snapshotFor: () => ({
       persona: { name: '大肥鱼', description: '个性化AI搭子' },
+      growth: [{ id: 'g-priv', text: '记住主人深夜习惯' }],
       mood: { label: '开心' },
     }),
+    relationshipSummary: () => ({ stageLabel: '亲密老友', toneHint: '私密撒娇口吻' }),
     ambientNow: () => ({
       activity: '晒太阳',
       summary: '在窗边晒太阳',
       resting: 'awake',
+      duePromises: ['今晚一起早睡'],
     }),
   })
   const agent = await create(id)
@@ -744,8 +747,26 @@ it('explicitly constructs whisper system prompt with companion persona and enfor
   expect(adapter.requests).toHaveLength(1)
   expect(adapter.requests[0]?.system).toContain('大肥鱼')
   expect(adapter.requests[0]?.system).toContain('个性化AI搭子')
+  expect(adapter.requests[0]?.system).toContain('亲密老友')
   expect(JSON.stringify(adapter.requests[0]?.messages[0])).toContain('在窗边晒太阳')
+  expect(JSON.stringify(adapter.requests[0]?.messages[0])).toContain('今晚一起早睡')
   expect(agent.session.snapshotEvents()).toEqual([])
+
+  // Switching to workspace strips private relationship/growth/duePromises while keeping neutral persona & ambient
+  lens = 'workspace'
+  await owner.requestWhisper('avenlo-pet', id, 'persona-whisper-workspace', undefined, signal)
+  await vi.waitFor(() => {
+    expect(store.whisperFor(brandString<PetId>('avenlo-pet'))).toMatchObject({
+      requestId: 'persona-whisper-workspace',
+      text: 'synthetic pet input reply',
+    })
+  })
+  expect(adapter.requests).toHaveLength(2)
+  expect(adapter.requests[1]?.system).toContain('个性化AI搭子')
+  expect(adapter.requests[1]?.system).not.toContain('亲密老友')
+  expect(adapter.requests[1]?.system).not.toContain('记住主人深夜习惯')
+  expect(JSON.stringify(adapter.requests[1]?.messages[0])).toContain('在窗边晒太阳')
+  expect(JSON.stringify(adapter.requests[1]?.messages[0])).not.toContain('今晚一起早睡')
 
   // Switching to incognito strips persona, ambient, and recent history from manual whispers
   lens = 'incognito'
@@ -756,9 +777,10 @@ it('explicitly constructs whisper system prompt with companion persona and enfor
       text: 'synthetic pet input reply',
     })
   })
-  expect(adapter.requests).toHaveLength(2)
-  expect(adapter.requests[1]?.system).not.toContain('个性化AI搭子')
-  expect(JSON.stringify(adapter.requests[1]?.messages[0])).not.toContain('在窗边晒太阳')
+  expect(adapter.requests).toHaveLength(3)
+  expect(adapter.requests[2]?.system).not.toContain('个性化AI搭子')
+  expect(adapter.requests[2]?.system).not.toContain('亲密老友')
+  expect(JSON.stringify(adapter.requests[2]?.messages[0])).not.toContain('在窗边晒太阳')
 })
 
 it('aborts an in-flight whisper generation when the session turn ends with aborted', async () => {
@@ -2140,7 +2162,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     },
   }).avenloPetUi
 
-  // 1) Normal non-synthetic turn with explicit sessionId calls recordOwnerChatPromise with an active signal
+  // 1) Normal non-synthetic turn with explicit sessionId forwards both owner prompt and assistant reply with active signals
   const res1 = await ownerCtx.sendEphemeralChat({
     text: '我答应你今晚十点前把报告发出去',
     requestId: 'req-promise-1',
@@ -2148,8 +2170,9 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
   }, life.signal)
   await Promise.resolve()
   expect(res1).toEqual({ ok: true, reply: '好呀，我记着提醒你～' })
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(1)
-  expect(recordOwnerChatPromise).toHaveBeenLastCalledWith(
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(2)
+  expect(recordOwnerChatPromise).toHaveBeenNthCalledWith(
+    1,
     expect.objectContaining({
       sessionId: String(fullSid),
       text: '我答应你今晚十点前把报告发出去',
@@ -2158,21 +2181,41 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     }),
     expect.any(AbortSignal),
   )
+  expect(recordOwnerChatPromise).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      sessionId: String(fullSid),
+      text: '好呀，我记着提醒你～',
+      messageId: 'assistant:req-promise-1',
+      source: 'pet_ephemeral_chat',
+      role: 'assistant',
+    }),
+    expect.any(AbortSignal),
+  )
   expect(observedSignals[0]?.aborted).toBe(false)
+  expect(observedSignals[1]?.aborted).toBe(false)
 
-  // 2) Normal turn without sessionId falls back to avenlo-pet:<petKey>
+  // 2) Normal turn without sessionId falls back to avenlo-pet:<petKey> for both owner and assistant records
   const res2 = await ownerCtx.sendEphemeralChat({
     text: '明天一定早起跑步',
     requestId: 'req-promise-2',
   }, life.signal)
   expect(res2.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(2)
-  const secondPayload = recordOwnerChatPromise.mock.calls[1]?.[0]
-  expect(secondPayload?.sessionId).toMatch(/^avenlo-pet:/u)
-  expect(secondPayload).toMatchObject({
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
+  const secondOwnerPayload = recordOwnerChatPromise.mock.calls[2]?.[0]
+  expect(secondOwnerPayload?.sessionId).toMatch(/^avenlo-pet:/u)
+  expect(secondOwnerPayload).toMatchObject({
     text: '明天一定早起跑步',
     messageId: 'req-promise-2',
     source: 'pet_ephemeral_chat',
+  })
+  const secondAssistantPayload = recordOwnerChatPromise.mock.calls[3]?.[0]
+  expect(secondAssistantPayload).toMatchObject({
+    sessionId: secondOwnerPayload?.sessionId,
+    text: '好呀，我记着提醒你～',
+    messageId: 'assistant:req-promise-2',
+    source: 'pet_ephemeral_chat',
+    role: 'assistant',
   })
 
   // 3) Synthetic turn does NOT call recordOwnerChatPromise
@@ -2184,7 +2227,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     displayUserText: '摸了摸头',
   }, life.signal)
   expect(res3.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(2)
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
 
   // 4) Incognito turn does NOT call recordOwnerChatPromise
   const res4 = await ownerCtx.sendEphemeralChat({
@@ -2193,7 +2236,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     sessionId: String(incogSid),
   }, life.signal)
   expect(res4.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(2)
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
 
   // 5) Workspace-isolated lens turn does NOT leak global promises
   const res5 = await ownerCtx.sendEphemeralChat({
@@ -2202,9 +2245,9 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     sessionId: String(workspaceSid),
   }, life.signal)
   expect(res5.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(2)
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
 
-  // 6) LLM unavailable turn STILL forwards real user promise before generation fails
+  // 6) LLM unavailable turn STILL forwards real user promise before generation fails (and emits no assistant record)
   generateSpy.mockResolvedValueOnce({ kind: 'unavailable' })
   const res6 = await ownerCtx.sendEphemeralChat({
     text: '就算模型断线我明天也一定交报告',
@@ -2212,7 +2255,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     sessionId: String(fullSid),
   }, life.signal)
   expect(res6.ok).toBe(false)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(3)
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(5)
   expect(recordOwnerChatPromise).toHaveBeenLastCalledWith(
     expect.objectContaining({
       sessionId: String(fullSid),
@@ -2233,7 +2276,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
     sessionId: String(fullSid),
   }, preAborted.signal)).rejects.toThrow('pre-aborted caller')
   expect(generateSpy.mock.calls.length).toBe(genCallsBeforePreAbort)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(3)
+  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(5)
 
   // 8) Synthetic flag is part of request identity for cached & in-flight deduplication
   await expect(ownerCtx.sendEphemeralChat({

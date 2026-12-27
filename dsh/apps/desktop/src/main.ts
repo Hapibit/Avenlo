@@ -7,14 +7,8 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  app,
-  type BrowserWindow,
-  nativeTheme,
-  powerMonitor,
-  protocol,
-  session,
-  shell,
-  type IpcMainInvokeEvent,
+  app, nativeTheme, powerMonitor, protocol, session, shell,
+  type BrowserWindow, type IpcMainInvokeEvent,
 } from 'electron'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DesktopBrowserGuests } from './browser-guests.ts'
@@ -374,7 +368,10 @@ async function main(): Promise<void> {
         if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
         injections = ready.injections
         welcomeBackend = connectDesktopWelcome(ready.url, cookie)
-        analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
+        analyticsEnabled = await welcomeBackend.analyticsEnabled().catch((error: unknown) => {
+          console.warn('desktop: failed to read analytics preference; defaulting to disabled', error)
+          return false
+        })
         if (process.env.VITEST === undefined || process.env.DSH_TEST_ENABLE_CODRIVE_BRIDGE === '1') {
           coDriveBridgeRef.current?.connect(ready.url, cookie)
         }

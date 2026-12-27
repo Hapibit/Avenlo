@@ -204,7 +204,7 @@
 .sourceHandle::after { content: ''; position: absolute; inset: -10px; border-radius: 9999px; corner-shape: round; }
 
 /* Diagram shapes */
-.shapeNode { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--tdag-accent) 42%, transparent); background: var(--tdag-card); }
+.shapeNode { display: flex; flex-direction: column; border: 0.5px solid color-mix(in srgb, var(--tdag-accent) 55%, var(--dsw-alias-border-l3)); background: var(--tdag-card); }
 .shapeNode.selected { border-color: var(--tdag-accent); box-shadow: 0 0 0 0.5px var(--tdag-accent), var(--tdag-shadow-hover); }
 .shapeBody { display: flex; flex: 1 1 auto; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 10px 14px; text-align: center; }
 
@@ -268,8 +268,8 @@
 .decisionDiamond,
 .decisionFill { position: absolute; inset: 0; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
 
-.decisionDiamond { background: color-mix(in srgb, var(--tdag-accent) 65%, transparent); transition: background-color 0.2s ease; }
-.decisionFill { inset: 1.5px; background: var(--tdag-card); }
+.decisionDiamond { background: var(--tdag-accent); transition: background-color 0.2s ease; }
+.decisionFill { inset: 1.5px; background: color-mix(in srgb, var(--tdag-accent) 8%, var(--tdag-card)); }
 
 .decisionBody { position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100px; padding: 18px 24px; }
 
@@ -279,6 +279,7 @@
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+  color: var(--dsw-alias-label-primary);
   text-align: center;
   font-size: 12.5px;
   font-weight: 600;
@@ -465,7 +466,7 @@
   .decisionNode:hover,
   .databaseNode:hover,
   .cloudNode:hover { transform: translateY(-1px); }
-  .decisionNode:hover .decisionDiamond { background: var(--tdag-accent); }
+  .decisionNode:hover .decisionDiamond { background: var(--tdag-accent-strong); }
   .actorNode:hover .actorFigure,
   .cloudNode:hover .cloudShape { color: var(--tdag-accent-strong); stroke: var(--tdag-accent-strong); }
   .databaseNode:hover .databaseShape { stroke: var(--tdag-accent); }

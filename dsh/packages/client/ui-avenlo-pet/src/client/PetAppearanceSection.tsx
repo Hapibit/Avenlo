@@ -236,6 +236,7 @@ export interface PetAppearanceController {
   readonly videos: File[]
   readonly setVideos: (value: File[]) => void
   readonly customAppearances: PetCustomAppearance[] | null
+  readonly libraryFailed: boolean
   readonly removeAppearance: PetCustomAppearance | null
   readonly setRemoveAppearance: (value: PetCustomAppearance | null) => void
   readonly appearanceId: string
@@ -253,7 +254,7 @@ export interface PetAppearanceController {
   readonly selectAppearanceFolder: (files: readonly File[]) => void
   readonly importSelected: () => void
   readonly quickImportStage2Folder: (selectedFiles: readonly File[]) => void
-  readonly refreshAppearanceLibrary: () => void
+  readonly refreshAppearanceLibrary: () => Promise<boolean>
   readonly confirmAppearanceRemoval: (entry: PetCustomAppearance) => void
   readonly saveStage: () => Promise<void>
   readonly removeStage: (stageId: string) => Promise<void>
@@ -315,6 +316,7 @@ export function usePetAppearanceController({
   const [manifest, setManifest] = usePetDraft<File | null>(petId, null)
   const [videos, setVideos] = usePetDraft<File[]>(petId, [])
   const [customAppearances, setCustomAppearances] = usePetDraft<PetCustomAppearance[] | null>(petId, null)
+  const [libraryFailed, setLibraryFailed] = usePetDraft(petId, false)
   const [removeAppearance, setRemoveAppearance] = usePetDraft<PetCustomAppearance | null>(petId, null)
   customByPetRef.current.set(petId, customAppearances)
   const [appearanceId, setAppearanceId] = usePetDraft(petId, '')
@@ -345,18 +347,8 @@ export function usePetAppearanceController({
       setBuiltinRequest(null); setFeedbackScope('page'); setFailureDetail(null); setFeedback('builtinUnconfirmed'); setFailed(true)
     }
   }, [
-    hasData,
-    hasPendingAppearance,
-    appearanceIdCurrent,
-    appearanceVersionCurrent,
-    appearanceRevisionCurrent,
-    pendingRequestId,
-    builtinRequest,
-    setBuiltinRequest,
-    setFeedbackScope,
-    setFailureDetail,
-    setFeedback,
-    setFailed,
+    hasData, hasPendingAppearance, appearanceIdCurrent, appearanceVersionCurrent, appearanceRevisionCurrent,
+    pendingRequestId, builtinRequest, setBuiltinRequest, setFeedbackScope, setFailureDetail, setFeedback, setFailed,
   ])
 
   useEffect(() => {
@@ -447,6 +439,35 @@ export function usePetAppearanceController({
     setVideos(matchedVideos)
   }
 
+  const libraryRequestRef = useRef<AbortController | null>(null)
+  useEffect(() => () => { libraryRequestRef.current?.abort(); libraryRequestRef.current = null }, [])
+
+  const refreshAppearanceLibrary = (): Promise<boolean> => {
+    if (listCustomAppearances === undefined) return Promise.resolve(false)
+    const targetPetId = petId
+    setRemoveAppearance(null)
+    setLibraryFailed(false)
+    libraryRequestRef.current?.abort()
+    const controller = new AbortController()
+    libraryRequestRef.current = controller
+    return listCustomAppearances(controller.signal).then((entries) => {
+      if (controller.signal.aborted || activePetIdRef.current !== targetPetId) return false
+      customByPetRef.current.set(targetPetId, entries)
+      setCustomAppearances(entries)
+      return true
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted || activePetIdRef.current !== targetPetId) return false
+      setLibraryFailed(true)
+      setFeedbackScope('page')
+      setFailed(true)
+      setFeedback('writeFailed')
+      setFailureDetail(formatPetFailureDetail(error, t?.('writeFailed') ?? 'writeFailed'))
+      return false
+    }).finally(() => {
+      if (libraryRequestRef.current === controller) libraryRequestRef.current = null
+    })
+  }
+
   const importSelected = (): void => {
     if (manifest === null || videos.length === 0 || data === undefined) {
       reportPageValidationError('importMissing')
@@ -462,6 +483,7 @@ export function usePetAppearanceController({
       reportPageValidationError(videoError)
       return
     }
+    const targetPetId = petId
     void run(async (signal) => {
       const manifestJson = await readBrowserFile(manifest, 'text', signal)
       let parsedManifest: unknown
@@ -485,7 +507,9 @@ export function usePetAppearanceController({
       signal.throwIfAborted()
       if (!hasCollection) await importAppearance(manifestJson, files, data.revision, signal)
       else await importPetAppearance(petId, manifestJson, files, data.revision, signal)
-    }, 'submitted')
+    }, 'submitted').then((ok) => {
+      if (ok && activePetIdRef.current === targetPetId) void refreshAppearanceLibrary()
+    })
   }
 
   const quickImportStage2Folder = (selectedFiles: readonly File[]): void => {
@@ -502,6 +526,7 @@ export function usePetAppearanceController({
     const synthesized = synthesizeStage2Manifest(videoEntries)
     const resolved = resolveQuickImportPaths(videoEntries)
     if (data === undefined) return
+    const targetPetId = petId
     void run(async (signal) => {
       const files: PetImportFile[] = []
       for (const [index, file] of videoEntries.entries()) {
@@ -511,20 +536,9 @@ export function usePetAppearanceController({
       signal.throwIfAborted()
       if (!hasCollection) await importAppearance(synthesized.manifestJson, files, data.revision, signal)
       else await importPetAppearance(petId, synthesized.manifestJson, files, data.revision, signal)
-    }, 'submitted')
-  }
-
-  const refreshAppearanceLibrary = (): void => {
-    if (listCustomAppearances === undefined) return
-    const targetPetId = petId
-    setRemoveAppearance(null)
-    void run(async (signal) => {
-      const entries = await listCustomAppearances(signal)
-      signal.throwIfAborted()
-      if (activePetIdRef.current !== targetPetId) return
-      customByPetRef.current.set(targetPetId, entries)
-      setCustomAppearances(entries)
-    }, 'customAppearancesLoaded')
+    }, 'submitted').then((ok) => {
+      if (ok && activePetIdRef.current === targetPetId) void refreshAppearanceLibrary()
+    })
   }
 
   const confirmAppearanceRemoval = (entry: PetCustomAppearance): void => {
@@ -576,38 +590,14 @@ export function usePetAppearanceController({
   }
 
   return {
-    isBuiltinAppearance,
-    previewKey,
-    preview,
-    previewFailed,
-    setPreviewFailed,
-    importBuiltin,
-    manifest,
-    setManifest: selectManifestFile,
-    videos,
-    setVideos: selectVideoFiles,
-    customAppearances,
-    removeAppearance,
-    setRemoveAppearance,
-    appearanceId,
-    setAppearanceId,
-    appearanceVersion,
-    setAppearanceVersion,
-    bindingStage,
-    setBindingStage,
-    stageLabel,
-    setStageLabel,
-    editingStageId,
-    setEditingStageId,
-    removingStageId,
-    setRemovingStageId,
-    selectAppearanceFolder,
-    importSelected,
-    quickImportStage2Folder,
-    refreshAppearanceLibrary,
-    confirmAppearanceRemoval,
-    saveStage,
-    removeStage,
+    isBuiltinAppearance, previewKey, preview, previewFailed, setPreviewFailed, importBuiltin,
+    manifest, setManifest: selectManifestFile, videos, setVideos: selectVideoFiles,
+    customAppearances, libraryFailed, removeAppearance, setRemoveAppearance,
+    appearanceId, setAppearanceId, appearanceVersion, setAppearanceVersion,
+    bindingStage, setBindingStage, stageLabel, setStageLabel,
+    editingStageId, setEditingStageId, removingStageId, setRemovingStageId,
+    selectAppearanceFolder, importSelected, quickImportStage2Folder,
+    refreshAppearanceLibrary, confirmAppearanceRemoval, saveStage, removeStage,
   }
 }
 
@@ -648,45 +638,32 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
   readonly removeCustomAppearance?: PetPageInjected['removeCustomAppearance']
 }): React.JSX.Element {
   const {
-    manifest, setManifest, videos, setVideos, customAppearances, removeAppearance, setRemoveAppearance,
+    manifest, setManifest, videos, setVideos, customAppearances, libraryFailed, removeAppearance, setRemoveAppearance,
     appearanceId, setAppearanceId, appearanceVersion, setAppearanceVersion, bindingStage, setBindingStage,
     stageLabel, setStageLabel, editingStageId, setEditingStageId, removingStageId, setRemovingStageId,
     selectAppearanceFolder, importSelected, quickImportStage2Folder, refreshAppearanceLibrary,
     confirmAppearanceRemoval, saveStage, removeStage,
   } = controller
 
+  const autoLoadedPetsRef = useRef(new Set<string>())
   const actionsRef = useRef({
-    data,
-    t,
-    update,
-    appearanceId,
-    appearanceVersion,
-    setBindingStage,
-    setStageLabel,
-    setEditingStageId,
-    setRemovingStageId,
-    setAppearanceId,
-    setAppearanceVersion,
-    setRemoveAppearance,
-    confirmAppearanceRemoval,
-    removeStage,
+    data, t, update, appearanceId, appearanceVersion, setBindingStage, setStageLabel,
+    setEditingStageId, setRemovingStageId, setAppearanceId, setAppearanceVersion,
+    setRemoveAppearance, confirmAppearanceRemoval, removeStage, refreshAppearanceLibrary,
   })
   actionsRef.current = {
-    data,
-    t,
-    update,
-    appearanceId,
-    appearanceVersion,
-    setBindingStage,
-    setStageLabel,
-    setEditingStageId,
-    setRemovingStageId,
-    setAppearanceId,
-    setAppearanceVersion,
-    setRemoveAppearance,
-    confirmAppearanceRemoval,
-    removeStage,
+    data, t, update, appearanceId, appearanceVersion, setBindingStage, setStageLabel,
+    setEditingStageId, setRemovingStageId, setAppearanceId, setAppearanceVersion,
+    setRemoveAppearance, confirmAppearanceRemoval, removeStage, refreshAppearanceLibrary,
   }
+  useEffect(() => {
+    if (!ready || listCustomAppearances === undefined || removeCustomAppearance === undefined) return
+    if (customAppearances !== null || libraryFailed || autoLoadedPetsRef.current.has(petId)) return
+    const targetPetId = petId
+    void actionsRef.current.refreshAppearanceLibrary().then((ok) => {
+      if (ok) autoLoadedPetsRef.current.add(targetPetId)
+    })
+  }, [ready, listCustomAppearances, removeCustomAppearance, customAppearances, libraryFailed, petId])
 
   const handlers = useMemo(() => ({
     onGrowthEnabledChange: (enabled: boolean) => {
@@ -764,25 +741,28 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
     onCancelRemoveCustomAppearance: () => {
       actionsRef.current.setRemoveAppearance(null)
     },
+    onRefreshCustomAppearances: () => {
+      void actionsRef.current.refreshAppearanceLibrary()
+    },
   }), [])
 
   return <>
-    <details className={css.detailsCard}>
-      <summary>{t('growth')}</summary>
-      <section className={css.detailsBody} aria-label={t('growth')}>
-        <div className={css.cardHead}>
-          <div className={css.cardTitleGroup}>
-            <span className={css.hint}>{t('growthHint')}</span>
-          </div>
-          <div className={css.cardActions}>
-            <Switch
-              label={t('growthEnabled')}
-              checked={data.growth.enabled}
-              disabled={!ready}
-              onChange={handlers.onGrowthEnabledChange}
-            />
-          </div>
+    <section className={css.flatSection} aria-label={t('growth')}>
+      <div className={css.cardHead}>
+        <div className={css.cardTitleGroup}>
+          <h3 className={css.sectionTitle}>{t('growth')}</h3>
+          <span className={css.hint}>{t('growthHint')}</span>
         </div>
+        <div className={css.cardActions}>
+          <Switch
+            label={t('growthEnabled')}
+            checked={data.growth.enabled}
+            disabled={!ready}
+            onChange={handlers.onGrowthEnabledChange}
+          />
+        </div>
+      </div>
+      <div className={css.sectionBody}>
         {feedbackScope === 'growth' && feedback !== null && <p role={failed ? 'alert' : 'status'} className={css.feedback}>
           {t(feedback)}{failureDetail !== null && formatPetFailureDetail(failureDetail, t(feedback)) !== null && <span data-pet-failure-detail=""> {formatPetFailureDetail(failureDetail, t(feedback))}</span>}
         </p>}
@@ -860,12 +840,14 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
             )}
           </div>
         </form>
-      </section>
-    </details>
+      </div>
+    </section>
 
-    <details className={css.detailsCard}>
-      <summary>{t('importTitle')}</summary>
-      <div className={css.detailsBody}>
+    <section className={css.flatSection} aria-label={t('importTitle')}>
+      <div className={css.sectionHeader}>
+        <h3 className={css.sectionTitle}>{t('importTitle')}</h3>
+      </div>
+      <div className={css.sectionBody}>
         <div className={css.form}>
           <div className={css.fileField}>
             <label>
@@ -990,23 +972,23 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
           >
             {t('applyAppearance')}
           </Button>
-          {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
-            <Button size="sm" variant="outline" disabled={!ready} onClick={refreshAppearanceLibrary}>
-              {t(customAppearances === null ? 'loadCustomAppearances' : 'refreshCustomAppearances')}
-            </Button>
-          )}
         </div>
-        {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
-          customAppearances !== null && (customAppearances.length === 0 ? <p className={css.hint}>{t('noCustomAppearances')}</p>
+        {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && <>
+          {(customAppearances !== null || libraryFailed) && (
+            <div className={css.toolbar}>
+              <Button size="sm" variant="outline" disabled={!ready} onClick={handlers.onRefreshCustomAppearances}>
+                {t(customAppearances === null ? 'retry' : 'refreshCustomAppearances')}
+              </Button>
+            </div>
+          )}
+          {customAppearances !== null && (customAppearances.length === 0 ? <p className={css.hint}>{t('noCustomAppearances')}</p>
             : <ul className={css.stages}>
               {customAppearances.map(entry => (
                 <PetCustomAppearanceRow
                   key={JSON.stringify([entry.id, entry.version])}
                   entry={entry}
                   isConfirmingRemove={removeAppearance?.id === entry.id && removeAppearance.version === entry.version}
-                  ready={ready}
-                  desktopAvailable={desktopAvailable}
-                  hasPendingAppearance={data.pendingAppearance !== null}
+                  ready={ready} desktopAvailable={desktopAvailable} hasPendingAppearance={data.pendingAppearance !== null}
                   t={t}
                   onUseEntry={handlers.onUseCustomAppearance}
                   onStartRemove={handlers.onStartRemoveCustomAppearance}
@@ -1014,9 +996,9 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
                   onCancelRemove={handlers.onCancelRemoveCustomAppearance}
                 />
               ))}
-            </ul>)
-        )}
+            </ul>)}
+        </>}
       </div>
-    </details>
+    </section>
   </>
 })

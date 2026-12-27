@@ -15,6 +15,21 @@ import {
   doesForegroundWindowOverlap, readNativeWindowHandle, type ForegroundWindowInfo,
 } from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
+import {
+  assertIntBounds,
+  clampBoundsToArea,
+  clampBoundsToWorkAreaUnion,
+  collectActiveWorkAreas,
+  computeCursorGaze,
+  computeEffectiveBounds,
+  computeViewportForBounds,
+  constrainPetBounds,
+  evaluateViewportKeep,
+  rectContainsPoint,
+  rectsEqualArea,
+  resolveTargetWorkArea,
+  VIEWPORT_DPI_TOLERANCE,
+} from './client/pet-motion/work-area.ts'
 
 export {
   convertPhysicalRectToDip, createWin32ForegroundProbe, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -65,6 +80,8 @@ export interface PetWindowHandle {
   configureBounds(bounds: Rectangle, sizePercent?: number, home?: PetDesktopHome): boolean
   /** 返回逻辑宠物锚点和当前原生内容区，均为屏幕 DIP。 */
   getLayout(): PetDesktopLayout
+  /** 读取主进程当前 DIP 光标屏幕坐标，供跨异 DPI 屏拖拽使用。 */
+  getCursorScreenPoint?(): { x: number; y: number }
   /** 透明区穿透；拖拽期间保留全窗输入。 */
   setInputState(state: PetWindowInputState): boolean
   /** 锁定到当前显示器工作区；关闭后允许跨屏包络。 */
@@ -92,10 +109,6 @@ const BODY_LEFT = 0.24
 const BODY_RIGHT = 0.76
 const BODY_TOP = 0.08
 const BODY_BOTTOM = 0.9
-const VIEWPORT_HORIZONTAL_MARGIN = 700
-const VIEWPORT_VERTICAL_MARGIN = 480
-/** Windows fractional DPI (125%/150%/175%) rounds physical px back to DIP with ±1–3px variance. */
-const VIEWPORT_DPI_TOLERANCE = 3
 const EXTERNAL_DRAG_MAGNET_MARGIN = 20
 const EXTERNAL_DRAG_LEASE_MS = 1000
 const POINTER_INTERVAL_MS = 60
@@ -214,114 +227,6 @@ function reconcileSharedPointerTimer(skipEntry?: ScheduledPointerWindow): void {
   sharedPointerTimer = timer
 }
 
-function assertBounds(bounds: Rectangle): void {
-  if (![bounds.x, bounds.y, bounds.width, bounds.height].every(
-    value => Number.isInteger(value) && Math.abs(value) <= 0x7fffffff,
-  ) || bounds.width <= 0 || bounds.height <= 0) {
-    throw new TypeError('Pet window bounds must be finite integer DIP coordinates with positive size')
-  }
-}
-
-const rectsIntersect = (a: Rectangle, b: Rectangle): boolean =>
-  a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
-
-function resolveTargetWorkArea(rect: Rectangle, probeSize?: { width: number; height: number }): Rectangle {
-  const probe = probeSize === undefined ? rect : { x: rect.x, y: rect.y, width: probeSize.width, height: probeSize.height }
-  const matched = screen.getDisplayMatching(probe)
-  const matchedBox = (matched as { bounds?: Rectangle }).bounds ?? matched.workArea
-  if (!rectsIntersect(probe, matchedBox)) {
-    const displays = typeof screen.getAllDisplays === 'function' ? screen.getAllDisplays() : []
-    if (displays.length > 1) {
-      const cx = probe.x + probe.width / 2
-      const cy = probe.y + probe.height / 2
-      let nearest = displays[0]
-      let bestDistSq = Infinity
-      for (const display of displays) {
-        const box = (display as { bounds?: Rectangle }).bounds ?? display.workArea
-        const dx = Math.max(box.x - cx, 0, cx - (box.x + box.width))
-        const dy = Math.max(box.y - cy, 0, cy - (box.y + box.height))
-        const distSq = dx * dx + dy * dy
-        if (distSq < bestDistSq) {
-          bestDistSq = distSq
-          nearest = display
-        }
-      }
-      if (nearest !== undefined) {
-        const box = (nearest as { bounds?: Rectangle }).bounds ?? nearest.workArea
-        return screen.getDisplayMatching({
-          x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2), width: 1, height: 1,
-        }).workArea
-      }
-    }
-  }
-  return matched.workArea
-}
-
-function effectiveBounds(bounds: Rectangle, sizePercent: number | undefined, targetArea?: Rectangle): Rectangle {
-  assertBounds(bounds)
-  if (sizePercent === undefined) return { ...bounds }
-  const area = targetArea ?? resolveTargetWorkArea(bounds)
-  assertBounds(area)
-  if (!Number.isFinite(sizePercent) || sizePercent < 1 || sizePercent > 100) {
-    throw new TypeError('invalid pet size percent')
-  }
-  const percentWidth = area.width * sizePercent / 100 / (240 / 640)
-  const scale = Math.min(1, area.width / bounds.width, percentWidth / bounds.width)
-  return {
-    ...bounds,
-    width: Math.max(1, Math.round(bounds.width * scale)),
-    height: Math.max(1, Math.min(area.height, Math.round(bounds.height * scale))),
-  }
-}
-
-function constrainBounds(requested: Rectangle, sizePercent: number | undefined, home?: PetDesktopHome, targetArea?: Rectangle): Rectangle {
-  const area = targetArea ?? resolveTargetWorkArea(requested)
-  const bounds = effectiveBounds(requested, sizePercent, area)
-  const width = Math.min(bounds.width, area.width)
-  const height = Math.min(bounds.height, area.height)
-  let { x, y } = bounds
-  if (home !== undefined) {
-    const right = home.anchor === 'top-right' || home.anchor === 'bottom-right'
-    const bottom = home.anchor === 'bottom-left' || home.anchor === 'bottom-right'
-    x = right ? area.x + area.width - width - home.offsetX : area.x + home.offsetX
-    y = bottom ? area.y + area.height - height - home.offsetY : area.y + home.offsetY
-  }
-  return {
-    x: Math.max(area.x, Math.min(x, area.x + area.width - width)),
-    y: Math.max(area.y, Math.min(y, area.y + area.height - height)),
-    width,
-    height,
-  }
-}
-
-function viewportSizeFor(bounds: Rectangle, area: Rectangle): { width: number; height: number } {
-  return {
-    width: Math.min(bounds.width + VIEWPORT_HORIZONTAL_MARGIN * 2, Math.max(area.width, bounds.width)),
-    height: Math.min(bounds.height + VIEWPORT_VERTICAL_MARGIN * 2, Math.max(area.height, bounds.height)),
-  }
-}
-
-/** 透明余量贴合目标工作区且不超出显示器尺寸，避免 Win32 顶底裁切；宠物锚点越界时同步跟随。 */
-function viewportFor(bounds: Rectangle, targetArea?: Rectangle): Rectangle {
-  assertBounds(bounds)
-  const area = targetArea ?? resolveTargetWorkArea(bounds)
-  assertBounds(area)
-  const { width, height } = viewportSizeFor(bounds, area)
-  const position = (start: number, size: number, windowSize: number, areaStart: number, areaSize: number, margin: number): number => {
-    const opposite = areaStart + areaSize - windowSize
-    const fitted = Math.max(Math.min(areaStart, opposite), Math.min(start - margin, Math.max(areaStart, opposite)))
-    return Math.max(start + size - windowSize, Math.min(fitted, start))
-  }
-  const viewport = {
-    x: position(bounds.x, bounds.width, width, area.x, area.width, VIEWPORT_HORIZONTAL_MARGIN),
-    y: position(bounds.y, bounds.height, height, area.y, area.height, VIEWPORT_VERTICAL_MARGIN),
-    width,
-    height,
-  }
-  assertBounds(viewport)
-  return viewport
-}
-
 /** 渲染端物理需要的逐屏几何，供渲染端按 workArea 反弹、按 bounds 判断屏缝。 */
 export function petDisplayLayout(): PetDesktopDisplay[] {
   return screen.getAllDisplays().map(display => ({
@@ -342,12 +247,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     throw new TypeError('Pet window preload must be an absolute local path')
   }
   let sizePercent = options.sizePercent
-  if (options.displayHint !== undefined) assertBounds(options.displayHint)
+  if (options.displayHint !== undefined) assertIntBounds(options.displayHint)
   const initialArea = options.displayHint === undefined
-    ? resolveTargetWorkArea(options.bounds)
+    ? resolveTargetWorkArea(options.bounds, screen)
     : screen.getDisplayMatching(options.displayHint).workArea
-  let bounds = constrainBounds(options.bounds, sizePercent, options.home, initialArea)
-  const initialViewport = viewportFor(bounds, initialArea)
+  let bounds = constrainPetBounds(options.bounds, sizePercent, options.home, screen, initialArea)
+  const initialViewport = computeViewportForBounds(bounds, screen, initialArea)
   let lastViewportTarget = { width: initialViewport.width, height: initialViewport.height }
   const window = new BrowserWindow({
     ...initialViewport,
@@ -377,6 +282,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let disposed = false
   let allowNativeClose = false
   let wantsVisible = true
+  let lockScreen = false
   let fullscreenSuppressed = false
   let skydivePassive = false
   let panicHidden = false
@@ -445,16 +351,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!needsFocus && window.isVisible()) reassertTopmost()
   }
 
-  const contains = (rectangle: Rectangle, x: number, y: number): boolean =>
-    x >= rectangle.x && x < rectangle.x + rectangle.width && y >= rectangle.y && y < rectangle.y + rectangle.height
-
   let overlayOutsideSince: number | undefined
   let overlayCancelled: 'none' | 'menu' | 'all' = 'none'
   let externalDragStartedAt: number | undefined
   let externalDragTimedOut = false
   let lastCursorScreen: { x: number; y: number } | undefined
   let lastEmittedGaze: { nx: number; ny: number } | undefined
-  const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
 
   const emitCursorGazeIfMoved = (cursor: { x: number; y: number }, minimized: boolean): void => {
     const onGaze = options.onCursorGaze
@@ -471,19 +373,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     }
     if (Math.hypot(cursor.x - lastCursorScreen.x, cursor.y - lastCursorScreen.y) < 3) return
     lastCursorScreen = { x: cursor.x, y: cursor.y }
-    const dx = cursor.x - (bounds.x + bounds.width / 2)
-    const dy = cursor.y - (bounds.y + bounds.height / 2)
-    const dist = Math.hypot(dx, dy)
-    const refSpan = Math.max(180, Math.max(bounds.width, bounds.height) * 1.4)
-    let nx = 0
-    let ny = 0
-    if (dist > 0.5) {
-      const baseMag = Math.min(1, dist / refSpan)
-      const farFalloff = dist > refSpan * 2 ? Math.max(0.38, 1 / (1 + (dist / refSpan - 2) * 0.16)) : 1
-      const scale = (baseMag * farFalloff) / dist
-      nx = round4(Math.max(-1, Math.min(1, dx * scale)))
-      ny = round4(Math.max(-1, Math.min(1, dy * scale)))
-    }
+    const { nx, ny } = computeCursorGaze(cursor, bounds)
     if (lastEmittedGaze !== undefined && Math.abs(nx - lastEmittedGaze.nx) < 0.005 && Math.abs(ny - lastEmittedGaze.ny) < 0.005) return
     lastEmittedGaze = { nx, ny }
     onGaze({ nx, ny })
@@ -560,12 +450,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     const probeX = inputState.body !== undefined ? localX : cursor.x
     const probeY = inputState.body !== undefined ? localY : cursor.y
     const bodyHit = hasBody && probeX >= bodyLeft && probeX < bodyRight && probeY >= bodyTop && probeY < bodyBottom
-    const regionHit = bodyHit || (inputState.rects?.some(rectangle => contains(rectangle, localX, localY)) ?? false)
+    const regionHit = bodyHit || (inputState.rects?.some(rectangle => rectContainsPoint(rectangle, localX, localY)) ?? false)
     const baseAccepts = hasRegions ? regionHit : inputState.interactive || inputState.menuOpen || bodyHit
-    const overlayHit = inputState.overlayRects?.some(rectangle => contains(rectangle, localX, localY)) ?? false
+    const overlayHit = inputState.overlayRects?.some(rectangle => rectContainsPoint(rectangle, localX, localY)) ?? false
     const corridorHit = inputState.menuOpen && (inputState.overlayRects?.some(
       rectangle => (rectangle.width <= OVERLAY_CORRIDOR_MAX_SPAN || rectangle.height <= OVERLAY_CORRIDOR_MAX_SPAN)
-        && contains(rectangle, localX, localY),
+        && rectContainsPoint(rectangle, localX, localY),
     ) ?? false)
 
     let externalDragAccepts = false
@@ -595,7 +485,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       return
     }
     const inside = hasRegions || inputState.overlayRects !== undefined
-      ? regionHit || overlayHit : contains(viewport, cursor.x, cursor.y)
+      ? regionHit || overlayHit : rectContainsPoint(viewport, cursor.x, cursor.y)
     if (inside) overlayOutsideSince = undefined
     else if (overlayOutsideSince === undefined) overlayOutsideSince = Date.now()
     else if (Date.now() - overlayOutsideSince >= OVERLAY_OUTSIDE_MS) cancelOverlay()
@@ -704,28 +594,13 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const applyBounds = (effective: Rectangle, targetArea?: Rectangle, allowHysteresis = true): boolean => {
     if (!alive()) return false
-    assertBounds(effective)
+    assertIntBounds(effective)
     const currentViewport = readCachedViewport()
-    const area = targetArea ?? resolveTargetWorkArea(effective)
-    assertBounds(area)
-    const expectedSize = viewportSizeFor(effective, area)
-    const sizeTolerance = expectedSize.width === lastViewportTarget.width && expectedSize.height === lastViewportTarget.height
-      ? VIEWPORT_DPI_TOLERANCE : 0
-    const sameSize = Math.abs(currentViewport.width - expectedSize.width) <= sizeTolerance
-      && Math.abs(currentViewport.height - expectedSize.height) <= sizeTolerance
-    const padX = Math.min(48, Math.max(0, Math.floor((currentViewport.width - effective.width) / 4)))
-    const padY = Math.min(48, Math.max(0, Math.floor((currentViewport.height - effective.height) / 4)))
-    const leftPad = currentViewport.x > area.x + VIEWPORT_DPI_TOLERANCE ? padX : 0
-    const rightPad = currentViewport.x + currentViewport.width < area.x + area.width - VIEWPORT_DPI_TOLERANCE ? padX : 0
-    const topPad = currentViewport.y > area.y + VIEWPORT_DPI_TOLERANCE ? padY : 0
-    const bottomPad = currentViewport.y + currentViewport.height < area.y + area.height - VIEWPORT_DPI_TOLERANCE ? padY : 0
-    const keepViewport = allowHysteresis && sameSize
-      && effective.x >= currentViewport.x + leftPad
-      && effective.x + effective.width <= currentViewport.x + currentViewport.width - rightPad
-      && effective.y >= currentViewport.y + topPad
-      && effective.y + effective.height <= currentViewport.y + currentViewport.height - bottomPad
+    const area = targetArea ?? resolveTargetWorkArea(effective, screen)
+    assertIntBounds(area)
+    const { keepViewport, sameSize } = evaluateViewportKeep(currentViewport, effective, area, lastViewportTarget, allowHysteresis)
     if (!keepViewport) {
-      const viewport = viewportFor(effective, area)
+      const viewport = computeViewportForBounds(effective, screen, area)
       const posTolerance = allowHysteresis && sameSize ? VIEWPORT_DPI_TOLERANCE : 0
       const samePos = Math.abs(currentViewport.x - viewport.x) <= posTolerance
         && Math.abs(currentViewport.y - viewport.y) <= posTolerance
@@ -800,22 +675,46 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     },
     setBounds: (nextBounds) => {
       if (!alive()) return false
-      const area = resolveTargetWorkArea(nextBounds, { width: bounds.width, height: bounds.height })
-      return applyBounds(effectiveBounds(nextBounds, sizePercent, area), area)
+      assertIntBounds(nextBounds)
+      if (lockScreen) {
+        const lockedArea = resolveTargetWorkArea(bounds, screen)
+        const effective = computeEffectiveBounds(nextBounds, sizePercent, screen, lockedArea)
+        return applyBounds(clampBoundsToArea(effective, lockedArea), lockedArea)
+      }
+      const area = resolveTargetWorkArea(nextBounds, screen, { width: bounds.width, height: bounds.height })
+      const effective = computeEffectiveBounds(nextBounds, sizePercent, screen, area)
+      const clampedInArea = clampBoundsToArea(effective, area)
+      if (clampedInArea.x === effective.x && clampedInArea.y === effective.y) {
+        return applyBounds(effective, area)
+      }
+      const areas = collectActiveWorkAreas(screen, area)
+      const clamped = clampBoundsToWorkAreaUnion(effective, areas, area)
+      let finalBounds = clamped.bounds
+      const finalArea = clamped.area
+      if (sizePercent !== undefined && !rectsEqualArea(finalArea, area)) {
+        const resized = computeEffectiveBounds({ ...nextBounds, x: finalBounds.x, y: finalBounds.y }, sizePercent, screen, finalArea)
+        finalBounds = clampBoundsToArea(resized, finalArea)
+      }
+      return applyBounds(finalBounds, finalArea)
     },
     configureBounds: (nextBounds, nextSizePercent, home) => {
       if (!alive()) return false
       const nextPercent = nextSizePercent ?? sizePercent
-      const area = resolveTargetWorkArea(nextBounds, { width: bounds.width, height: bounds.height })
-      const next = constrainBounds(nextBounds, nextPercent, home, area)
+      const area = resolveTargetWorkArea(nextBounds, screen, { width: bounds.width, height: bounds.height })
+      const next = constrainPetBounds(nextBounds, nextPercent, home, screen, area)
       sizePercent = nextPercent
       const applied = applyBounds(next, area, false)
       if (applied && window.isVisible()) reassertTopmost()
       return applied
     },
     getLayout: () => ({ bounds: { ...bounds }, viewport: { ...readCachedViewport() } }),
+    getCursorScreenPoint: () => {
+      const point = screen.getCursorScreenPoint()
+      return { x: Math.round(point.x), y: Math.round(point.y) }
+    },
     setLockScreen: (locked) => {
       if (!alive() || typeof locked !== 'boolean') return false
+      lockScreen = locked
       syncPointerSchedule()
       syncInput()
       if (window.isVisible()) reassertTopmost()

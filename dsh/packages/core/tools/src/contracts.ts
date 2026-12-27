@@ -398,6 +398,67 @@ export interface ToolFailure {
   info?: ToolErrorInfo
 }
 
+const MAX_TOOL_SUGGESTIONS = 3
+const MAX_SUGGESTION_NAME_LENGTH = 128
+
+/** Bounded Levenshtein edit distance; returns `maxDistance + 1` on early exit. */
+function boundedEditDistance(a: string, b: string, maxDistance: number): number {
+  const m = a.length
+  const n = b.length
+  if (Math.abs(m - n) > maxDistance) return maxDistance + 1
+  if (m === 0) return n
+  if (n === 0) return m
+  let prev = new Array<number>(n + 1)
+  let curr = new Array<number>(n + 1)
+  for (let j = 0; j <= n; j++) prev[j] = j
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i
+    let rowMin = i
+    const ca = a.charCodeAt(i - 1)
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1
+      const delCost = (prev[j] ?? maxDistance) + 1
+      const insCost = (curr[j - 1] ?? maxDistance) + 1
+      const subCost = (prev[j - 1] ?? maxDistance) + cost
+      const next = Math.min(delCost, insCost, subCost)
+      curr[j] = next
+      if (next < rowMin) rowMin = next
+    }
+    if (rowMin > maxDistance) return maxDistance + 1
+    ;[prev, curr] = [curr, prev]
+  }
+  return prev[n] ?? maxDistance + 1
+}
+
+function suggestToolNames(toolName: string, candidates: readonly string[]): string[] {
+  if (toolName.length === 0 || toolName.length > MAX_SUGGESTION_NAME_LENGTH || candidates.length === 0) {
+    return []
+  }
+  const target = toolName.toLowerCase()
+  let maxDistance: number
+  if (target.length <= 1) {
+    maxDistance = 0
+  } else if (target.length === 2) {
+    maxDistance = 1
+  } else {
+    maxDistance = Math.min(3, Math.max(2, Math.ceil(target.length * 0.35)))
+  }
+  const seen = new Set<string>()
+  const scored: Array<{ name: string; distance: number }> = []
+  for (const name of candidates) {
+    if (name === toolName || name.length === 0 || name.length > MAX_SUGGESTION_NAME_LENGTH || seen.has(name)) {
+      continue
+    }
+    seen.add(name)
+    const distance = boundedEditDistance(target, name.toLowerCase(), maxDistance)
+    if (distance <= maxDistance) {
+      scored.push({ name, distance })
+    }
+  }
+  scored.sort((left, right) => left.distance - right.distance || left.name.localeCompare(right.name))
+  return scored.slice(0, MAX_TOOL_SUGGESTIONS).map(entry => entry.name)
+}
+
 /**
  * Thrown (internally) when a call names no definition its caller may execute.
  * Extends {@link HarnessError} (`code: 'UNKNOWN_TOOL'`) so an unknown-tool
@@ -411,12 +472,18 @@ export class ToolNotFoundError extends HarnessError {
    *   lists; given when the name is a tool the caller can reach only from those
    *   entries, such as a program binding, and omitted otherwise. An empty list
    *   adds nothing to the message.
+   * @param candidates - optional caller-visible tool names used only for close
+   *   spelling suggestions when `callable` is omitted.
    */
-  constructor(toolName: string, callable: readonly string[] = []) {
+  constructor(toolName: string, callable: readonly string[] = [], candidates?: readonly string[]) {
+    const base = callable.length === 0
+      ? `unknown tool "${toolName}"`
+      : `unknown tool "${toolName}"; tools you can call directly: ${callable.join(', ')}`
+    const suggestions = suggestToolNames(toolName, candidates ?? callable)
     super(
-      callable.length === 0
-        ? `unknown tool "${toolName}"`
-        : `unknown tool "${toolName}"; tools you can call directly: ${callable.join(', ')}`,
+      suggestions.length === 0
+        ? base
+        : `${base}. Did you mean: ${suggestions.join(', ')}?`,
       'UNKNOWN_TOOL',
     )
     this.name = 'ToolNotFoundError'

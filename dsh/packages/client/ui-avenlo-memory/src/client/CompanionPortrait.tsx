@@ -17,8 +17,10 @@ export function CompanionPortrait({ read }: { read: NonNullable<CompanionHumanAc
       const bytes = Uint8Array.from(atob(clip.dataBase64), char => char.charCodeAt(0))
       url = URL.createObjectURL(new Blob([bytes], { type: 'video/webm' }))
       setSource({ url, padded: clip.padded })
-    }).catch(() => {
-      if (!controller.signal.aborted) setSource(undefined)
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return
+      console.warn('[avenlo-memory] companion portrait unavailable:', error instanceof Error ? error.message : String(error))
+      setSource(undefined)
     })
     return () => {
       controller.abort()

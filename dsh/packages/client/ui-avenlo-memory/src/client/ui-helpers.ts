@@ -6,6 +6,24 @@ import { detectLocaleFromCopy } from './companion-persona-locales.ts'
 import { companionSaveErrEn, companionSaveErrZh } from './contract/locales/companion-save-errors.ts'
 import type { MemoryKey, NS } from './locales.ts'
 
+const MOOD_DISCLAIMER_ZH = /^(?:当前)?模拟状态(?:随时间回落)?[，,]\s*非用户情绪推断$/u
+const MOOD_DISCLAIMER_EN = new RegExp(
+  '^(?:current\\s+)?simulated\\s+state[^.]*not\\s+(?:an?\\s+)?(?:evidence\\s+of\\s+)?user\\s+emotion(?:\\s+inference)?\\.?$',
+  'iu',
+)
+
+/** Suppress default simulation-disclaimer mood reasons while keeping genuine user-facing mood context. */
+export function filterUserFacingMoodReason(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim()
+  if (trimmed === '' || MOOD_DISCLAIMER_ZH.test(trimmed) || MOOD_DISCLAIMER_EN.test(trimmed)) return ''
+  return trimmed
+}
+
+/** Return true when the current mood label already represents a calm baseline state. */
+export function isCalmMoodLabel(label: string): boolean {
+  return /^(?:平静|calm)$/iu.test(label.trim())
+}
+
 /**
  * Attach deterministic unique React keys to items whose natural base key may repeat.
  * Uses an occurrence counter per base key so duplicates never collide.
@@ -50,6 +68,7 @@ export function pendingDraftReasonKey(draft: MemoryDraft): MemoryKey {
 
 /** Localized error-hint keys classified from raw LLM or transport error messages. */
 export type CompanionTransportErrorKey =
+  | 'errLlmNoApiKey'
   | 'errLlmAuth'
   | 'errLlmQuota'
   | 'errLlmRateLimit'
@@ -61,6 +80,16 @@ const TRANSPORT_ERROR_RULES: readonly {
   readonly key: CompanionTransportErrorKey
   readonly patterns: readonly RegExp[]
 }[] = [
+  {
+    key: 'errLlmNoApiKey',
+    patterns: [
+      /尚未配置可用的默认模型|未配置\s*api\s*key/iu,
+      /\b(?:no_default_model|no_adapter|auxiliary_model_unavailable|no[_\s-]?api[_\s-]?key|missing[_\s-]?(?:api[_\s-]?key|credential))\b/iu,
+      /api[_\s-]?key[^.\n]*(?:missing|not\s+(?:set|configured|found)|empty|required)/iu,
+      /(?:not\s+found|404)\s*\(\s*request_id:/iu,
+      /后台生成失败[（(]\s*(?:not\s+found|404)/iu,
+    ],
+  },
   { key: 'errLlmAuth', patterns: [/\b(?:401|403)\b|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|auth(?:entication)?\s+failed/iu] },
   {
     key: 'errLlmQuota',
@@ -95,6 +124,7 @@ export function classifyRawErrorKey(raw: string): CompanionTransportErrorKey | '
   if (
     /^(?:typeerror:|error:|networkerror|failed\s+to\s+fetch|load\s+failed|network\s+request\s+failed)/iu.test(clean)
     || /\b(?:abort(?:ed|error)|cannot\s+read\s+propert|is\s+not\s+a\s+function|is\s+not\s+defined)\b/iu.test(clean)
+    || /typert\s+gateway:|wire\s+field\s+"|failed\s+boundary\s+validation|\brequest_id\s*:/iu.test(clean)
   ) {
     return 'fallback'
   }

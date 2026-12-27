@@ -3,26 +3,26 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-observation/README.md
 /:
-  en: 68316640aaa9668b
-  zh: 9b3907716ff9e811
+  en: 9cefd7238f873842
+  zh: 42f1d5d61543cdb3
 /deepseek-ai-dsh-client-ui-avenlo-observation:
   en: fea29526231c10a1
   zh: 632f4d36bc7d6a23
 /deepseek-ai-dsh-client-ui-avenlo-observation/summary:
-  en: 722e18ea2d10962f
-  zh: a323b6658c8eade7
+  en: a045fe5130c34a1e
+  zh: 403932a91912ec5f
 /deepseek-ai-dsh-client-ui-avenlo-observation/table-of-contents:
   en: 1f033b735923b4f1
   zh: d92da32fb9885e3b
 /deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation:
-  en: 27563cacf3104210
-  zh: 8cd7dea4afdaa9a1
+  en: 478b78a9848fa43d
+  zh: 9533b618a16696ad
 /deepseek-ai-dsh-client-ui-avenlo-observation/live-stream-and-instant-revocation/skydive-control-bar-and-controller-session:
   en: cffcc39fd057edc6
   zh: 4f7beff70d559ddb
 /deepseek-ai-dsh-client-ui-avenlo-observation/observation-settings-page:
-  en: 6836158da9f37d74
-  zh: 38b8db0e83eefb7d
+  en: 20ca815444e9bde2
+  zh: fd56cc548d282dc3
 /deepseek-ai-dsh-client-ui-avenlo-observation/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -39,8 +39,8 @@
   en: bca387085f400551
   zh: 6c5b0207449c1206
 /deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work:
-  en: 8a430a1e092a095c
-  zh: 43a46af552d7eeca
+  en: 423dfc39d76e0891
+  zh: f72645a5fac7e1f2
 /deepseek-ai-dsh-client-ui-avenlo-observation/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

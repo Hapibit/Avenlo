@@ -107,7 +107,7 @@ function mountFrame(windowWidth = frameWidth, content?: AppFrameProps['renderSlo
       useWorkspaces={sel => sel(workspaceState)}
       {...allowAllAccess}
       {...responsiveHooks()} {...themeHooks()}
-      t={key => key === 'brand.localBuild' ? 'DSH Local Build' : key}
+      t={key => key === 'brand.localBuild' ? 'Avenlo Local Build' : key}
     />
   )
   const utils = render(element())
@@ -211,7 +211,7 @@ describe('AppFrame', () => {
 
   it('localizes the product title without a configured build title', () => {
     mountFrame()
-    expect(document.title).toBe('DSH Local Build')
+    expect(document.title).toBe('Avenlo Local Build')
   })
 
   it('follows the selected durable Session title', () => {
@@ -300,20 +300,24 @@ describe('AppFrame', () => {
 
   it('switches only the keyed main outlet when the active panel changes', () => {
     selectedSessionTitle = 'Session title'
-    const { instance, frame, slotCalls, getByTestId } = mountFrame()
+    const { instance, frame, slotCalls, getByTestId, unmount } = mountFrame()
     const sessionId = selectedSession
     const layoutInfo = instance.getSnapshot().layoutInfo
+    expect(document.documentElement.dataset.avenloActivePanel).toBe('conversation')
     for (const panelId of ['panel-a' as MainPanelId, 'panel-b' as MainPanelId, null]) {
       slotCalls.length = 0
       act(() => { instance.actions.selectPanel(panelId) })
       expect(slotCalls).toEqual([{ key: 'main', props: {}, options: { entryKey: panelId ?? 'conversation' } }])
       expect(getByTestId('main-content').getAttribute('data-entry-key')).toBe(panelId ?? 'conversation')
+      expect(document.documentElement.dataset.avenloActivePanel).toBe(panelId ?? 'conversation')
       expect(instance.getSnapshot().panelInfo).toEqual({ activePanelId: panelId })
       expect(instance.getSnapshot().layoutInfo).toBe(layoutInfo)
       expect(tracks(frame)).toEqual([280, 0])
       expect(selectedSession).toBe(sessionId)
-      expect(document.title).toBe(panelId === null ? 'Session title — DSH Local Build' : 'DSH Local Build')
+      expect(document.title).toBe(panelId === null ? 'Session title — Avenlo Local Build' : 'Avenlo Local Build')
     }
+    unmount()
+    expect(document.documentElement.dataset.avenloActivePanel).toBeUndefined()
   })
 })
 
@@ -336,7 +340,7 @@ describe('AppFrame normal width concessions', () => {
     resize(767)
     expect(frame.dataset.animating).toBeUndefined()
     act(() => { instance.actions.toggleSidebar() })
-    expect(sidebarOwner()).toEqual({ collapsed: false, width: 360, drawer: true, animating: true })
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 304, drawer: true, animating: true })
     resize(951)
     act(() => { instance.actions.toggleSidebar() })
     expect(tracks(frame)[0]).toBe(475.5)
@@ -874,5 +878,15 @@ describe('sidebar drawer', () => {
     resize(767)
     expect(sidebarOwner().collapsed).toBe(true)
     expect(tracks(frame)).toEqual([0, 0])
+  })
+
+  it('caps open drawer width at 304px and leaves at least 86px of mask at 390px viewport', () => {
+    frameWidth = 1440
+    const { instance, sidebarOwner } = mountFrame()
+    act(() => { instance.actions.setSidebar(400) })
+    resize(390)
+    act(() => { instance.actions.toggleSidebar() })
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, drawer: true, width: 304 })
+    expect(390 - sidebarOwner().width).toBeGreaterThanOrEqual(86)
   })
 })

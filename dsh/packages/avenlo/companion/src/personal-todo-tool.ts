@@ -5,7 +5,7 @@ import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { CompanionCoreDb } from './core-db-client.ts'
 import { resolvePersonalTodoService } from './personal-todo-service.ts'
 import { isPetTodoServicePort, type AvenloCoreDbPort } from './service-contracts.ts'
-import { assertNotInPlanMode, DUE_AT_FORMAT_EXAMPLE, getOptionalService, isLiveRootAgent, parseDueAtMs } from './shared.ts'
+import { assertNotInPlanMode, DUE_AT_FORMAT_EXAMPLE, getOptionalService, isLiveRootAgent, isRecord, parseDueAtMs } from './shared.ts'
 import { renderCompanionTodoOutput } from './tool-render.ts'
 
 const output = {
@@ -34,9 +34,9 @@ export function registerPersonalTodoTool(
       expected_updated_at: { type: 'number', description: 'update 和 remove 必填，取此前 list 返回的该行 updatedAt（Unix 毫秒）。' },
       text: { type: 'string', description: 'add 必填，update 可修改正文，最多 200 个 Unicode 码点。' },
       due_at: {
-        oneOf: [{ type: 'number' }, { type: 'string' }],
-        examples: [1763114400000, '2026-12-25T23:00:00+08:00'],
-        description: `到期时刻：${DUE_AT_FORMAT_EXAMPLE}。`,
+        type: 'string',
+        examples: ['2026-12-25T23:00:00+08:00'],
+        description: `到期时刻：${DUE_AT_FORMAT_EXAMPLE}（字符串亦支持纯数字 Unix 毫秒如 "1763114400000"）。`,
       },
       clear_due: { type: 'boolean', description: 'update 时清除期限。' },
       done: { type: 'boolean', description: 'update 时设置完成状态。' },
@@ -70,7 +70,10 @@ export function registerPersonalTodoTool(
         if (primary !== undefined && hasAlias) throw new ToolArgsError([`companion todo: 请勿同时传入 ${label} 与别名 ${aliasKey}`])
         const candidate: unknown = primary !== undefined ? primary : (hasAlias ? rawRecord[aliasKey] : undefined)
         if (candidate === undefined) return undefined
-        const parsed = parseDueAtMs(candidate)
+        const normalized = typeof candidate === 'string' && /^\d{1,16}$/u.test(candidate.trim())
+          ? Number(candidate.trim())
+          : candidate
+        const parsed = parseDueAtMs(normalized)
         if (parsed === null) throw new ToolArgsError([`companion todo: ${label} 必须为${DUE_AT_FORMAT_EXAMPLE}`])
         return parsed
       }
@@ -144,5 +147,16 @@ export function registerPersonalTodoTool(
       return { result: JSON.stringify({ removed: await todos.remove(args.id, version, signal) }) }
     },
   })
-  return owner.tools.register(tool)
+  const coerceDueAt = (rawArgs: unknown): unknown => {
+    if (!isRecord(rawArgs) || typeof rawArgs['due_at'] !== 'number') return rawArgs
+    const value = rawArgs['due_at']
+    const coerced = Number.isFinite(value) && value >= 0 && Number.isFinite(new Date(value).getTime())
+      ? new Date(Math.trunc(value)).toISOString()
+      : String(value)
+    return { ...rawArgs, due_at: coerced }
+  }
+  return owner.tools.register({
+    ...tool,
+    execute: (rawArgs, exec) => tool.execute(coerceDueAt(rawArgs), exec),
+  })
 }

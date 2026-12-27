@@ -5,6 +5,7 @@
  */
 import { lstat, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { ValidatedAppearance } from './appearance.ts'
 import type { PetAssets } from './assets.ts'
 import {
@@ -135,7 +136,7 @@ export function writePetStatePayload(
       const current = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
       const currentPayload = isRecord(current) && typeof current['payload_json'] === 'string' ? current['payload_json'] : undefined
       if (currentPayload !== expectedPrevious) {
-        throw new Error('pet: collection revision conflict')
+        throw new RemoteError('pet/revision-conflict', 'pet: collection revision conflict', {})
       }
     }
     prepare(

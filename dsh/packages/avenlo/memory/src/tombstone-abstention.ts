@@ -8,8 +8,8 @@ import { existsSync } from 'node:fs'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { canonicalFact } from './evolution.ts'
-import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
-import { isPlainRecord, pickDefined } from './internal-helpers.ts'
+import { extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
+import { escapeXmlAngles, isPlainRecord, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
 
 /** 单条不可逆防复活墓碑摘要（零明文）。 */
@@ -364,7 +364,10 @@ function findInlineHitConflict(hits: readonly MemoryRecord[]): readonly [MemoryR
     record,
     shingles: new Set(extractShingleDigests(record.text)),
     neg: NEGATION_CUES_RE.test(record.text),
-    slot: record.slotKey ?? extractDeterministicSlotKey(record.text, record.domain ?? 'daily', record.kind),
+    slot: normalizeFactSlotKey(record.text, {
+      domain: record.domain ?? (record.scope.kind === 'workspace' ? 'project' : 'daily'),
+      ...pickDefined({ kind: record.kind, slotKey: record.slotKey }),
+    }),
     norm: normalizeForHash(record.text),
   }))
 
@@ -424,8 +427,20 @@ function isContradictionList(
   return Array.isArray(value)
 }
 
-function escapeXmlAngles(text: string): string {
-  return text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+const MAX_CONFLICT_ITEM_UTF16 = 160
+const MAX_TIMESTAMP_UTF16 = 64
+
+function sanitizeConflictText(text: string): string {
+  const cleaned = stripUnsafeControlChars(text).replace(/\s+/gu, ' ').trim()
+  const bounded = cleaned.length > MAX_CONFLICT_ITEM_UTF16
+    ? `${sliceSafeUtf16(cleaned, MAX_CONFLICT_ITEM_UTF16 - 1)}…`
+    : cleaned
+  return escapeXmlAngles(bounded)
+}
+
+function sanitizeEpistemicTimestamp(timestamp: string): string {
+  const cleaned = stripUnsafeControlChars(timestamp).replace(/\s+/gu, ' ').trim()
+  return escapeXmlAngles(sliceSafeUtf16(cleaned, MAX_TIMESTAMP_UTF16))
 }
 
 /**
@@ -455,13 +470,13 @@ export function evaluateEpistemicRecallState(
   const conflictPair = findHitConflict(hits, options.contradictions)
   if (conflictPair !== undefined) {
     const [a, b] = conflictPair
-    const aTime = a.occurredFrom ?? a.createdAt
-    const bTime = b.occurredFrom ?? b.createdAt
+    const aTime = sanitizeEpistemicTimestamp(a.occurredFrom ?? a.createdAt)
+    const bTime = sanitizeEpistemicTimestamp(b.occurredFrom ?? b.createdAt)
     return {
       status: 'CONFLICTING_EVIDENCE',
       shouldAskPersonalFact,
       conflictingHits: conflictPair,
-      guidance: `检索到两条可能冲突的记忆：1)「${escapeXmlAngles(a.text)}」(时间:${escapeXmlAngles(aTime)})；2)「${escapeXmlAngles(b.text)}」(时间:${escapeXmlAngles(bTime)})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
+      guidance: `检索到两条可能冲突的记忆：1)「${sanitizeConflictText(a.text)}」(时间:${aTime})；2)「${sanitizeConflictText(b.text)}」(时间:${bTime})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
     }
   }
 
@@ -473,11 +488,12 @@ export function evaluateEpistemicRecallState(
   if (tombMatch !== undefined && !hasPostForgetGroundedHit(query, hits, tombMatch.entry)) {
     // 非个人事实普通技术提问关闭低重叠误拦，仅在个人事实追问或零命中高置信精确命中时触发墓碑拦截
     if (shouldAskPersonalFact || (hits.length === 0 && (tombMatch.exactHash || tombMatch.matchStrength >= 0.85))) {
+      const forgottenAt = sanitizeEpistemicTimestamp(tombMatch.entry.forgottenAt)
       return {
         status: 'FORGOTTEN_TOMBSTONE',
         shouldAskPersonalFact,
         matchedTombstone: tombMatch.entry,
-        guidance: `该主题命中已遗忘墓碑（${tombMatch.entry.forgottenAt}）。请尊重用户遗忘决定并说明不再保留该记录，严禁编造或复活原信息。`,
+        guidance: `该主题命中已遗忘墓碑（${forgottenAt}）。请尊重用户遗忘决定并说明不再保留该记录，严禁编造或复活原信息。`,
       }
     }
   }
@@ -498,12 +514,15 @@ export function evaluateEpistemicRecallState(
 export function formatEpistemicGateContext(evaluation: EpistemicRecallEvaluation): string {
   if (evaluation.status === 'GROUNDED_HIGH') return ''
   if (evaluation.status === 'CONFLICTING_EVIDENCE') {
-    return `<memory_conflict_clarify>\n${evaluation.guidance ?? '存在冲突记忆，请展示时间戳并向用户确认。'}\n</memory_conflict_clarify>`
+    const body = escapeXmlAngles(evaluation.guidance ?? '存在冲突记忆，请展示时间戳并向用户确认。')
+    return `<memory_conflict_clarify>\n${body}\n</memory_conflict_clarify>`
   }
   if (evaluation.status === 'FORGOTTEN_TOMBSTONE') {
-    return `<memory_forgotten_tombstone>\n${evaluation.guidance ?? '相关内容已被用户遗忘，严禁编造或复活。'}\n</memory_forgotten_tombstone>`
+    const body = escapeXmlAngles(evaluation.guidance ?? '相关内容已被用户遗忘，严禁编造或复活。')
+    return `<memory_forgotten_tombstone>\n${body}\n</memory_forgotten_tombstone>`
   }
-  return `<memory_evidence_gap>\n${evaluation.guidance ?? '缺少对应个人记忆证据，请诚实拒答。'}\n</memory_evidence_gap>`
+  const body = escapeXmlAngles(evaluation.guidance ?? '缺少对应个人记忆证据，请诚实拒答。')
+  return `<memory_evidence_gap>\n${body}\n</memory_evidence_gap>`
 }
 
 function parseTombstonePayload(raw: unknown): MemoryTombstoneEntry | undefined {

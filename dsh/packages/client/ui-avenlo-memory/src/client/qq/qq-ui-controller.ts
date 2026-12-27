@@ -87,8 +87,8 @@ export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
   { value: 'doubao-seed-2', defaultVoice: 'zh_female_vv_uranus_bigtts', needsKey: true },
 ]
 
-/** Three-state settings lifecycle protecting unavailable hosts and unsaved local edits. */
-export type SettingsFormPhase = 'unavailable' | 'draft' | 'saved'
+/** Four-state settings lifecycle separating initial load, unavailable hosts, unsaved local edits, and saved baselines. */
+export type SettingsFormPhase = 'loading' | 'unavailable' | 'draft' | 'saved'
 /** Sub-tab identifier inside `QqCompanionPane`. */
 export type QqSubTab = 'gateway' | 'chat' | 'stickers' | 'ledger'
 
@@ -146,6 +146,7 @@ export interface QqUiState {
 
 /** Pure reducer actions for `reduceQqUiState`. */
 export type QqUiAction =
+  | { type: 'LOAD_START' }
   | {
     type: 'LOAD_SUCCESS'
     overview: QqCompanionUiOverview
@@ -324,14 +325,15 @@ export function isDraftDirty(base: QqSettingsDraft | null, draft: QqSettingsDraf
 }
 
 /**
- * Compute the 3-state form lifecycle (`unavailable` | `draft` | `saved`).
+ * Compute the 4-state form lifecycle (`loading` | `unavailable` | `draft` | `saved`).
  * @param state - Current UI state slice.
  * @returns Resolved `SettingsFormPhase`.
  */
 export function computeSettingsFormPhase(
-  state: Pick<QqUiState, 'hostUnavailable' | 'overview' | 'baseline' | 'draft'>,
+  state: Pick<QqUiState, 'loading' | 'hostUnavailable' | 'overview' | 'baseline' | 'draft'>,
 ): SettingsFormPhase {
-  if (state.hostUnavailable || !state.overview || state.overview.availability === 'unavailable') return 'unavailable'
+  const ready = !state.hostUnavailable && state.overview !== null && state.overview.availability === 'available'
+  if (!ready) return state.loading ? 'loading' : 'unavailable'
   return isDraftDirty(state.baseline, state.draft) ? 'draft' : 'saved'
 }
 
@@ -500,6 +502,25 @@ export function stickerMatchesFilter(sticker: QqStickerRecord, filter: QqSticker
  */
 export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState {
   switch (action.type) {
+    case 'LOAD_START': {
+      const hasReadyOverview = state.overview !== null && state.overview.availability === 'available' && !state.hostUnavailable
+      if (hasReadyOverview) {
+        return state.loading ? state : { ...state, loading: true }
+      }
+      if (state.loading && !state.hostUnavailable && state.unavailableReason === '' && state.overview === null && state.notice === null) {
+        return state
+      }
+      return {
+        ...state,
+        loading: true,
+        hostUnavailable: false,
+        unavailableReason: '',
+        overview: null,
+        baseline: null,
+        draft: null,
+        notice: null,
+      }
+    }
     case 'LOAD_UNAVAILABLE':
       return {
         ...state, loading: false, hostUnavailable: true, unavailableReason: action.reason,
@@ -832,7 +853,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
 export async function loadQqWorkspaceSnapshot(remote: QqCompanionUiRemote | undefined): Promise<QqUiAction> {
   if (!remote) return { type: 'LOAD_UNAVAILABLE', reason: 'qq.err.plugin_disabled' }
   const ov = await remote.getOverview()
-  if (!ov.ok) return { type: 'LOAD_UNAVAILABLE', reason: ov.message }
+  if (!ov.ok) return { type: 'LOAD_UNAVAILABLE', reason: ov.message || ov.code }
   const [st, ledger] = await Promise.all([remote.listStickers(), remote.listSurfAndSocialLedger()])
   const warnings: string[] = []
   if (!st.ok) warnings.push(st.message || st.code)

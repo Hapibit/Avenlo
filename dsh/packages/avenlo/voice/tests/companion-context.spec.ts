@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { isCompanionMuted, isCompanionSilent, renderCompanionContext } from '../src/companion-context.ts'
+import {
+  isCompanionMuted,
+  isCompanionSilent,
+  renderCompanionContext,
+  renderMemoryContext,
+  renderRecentConversationContext,
+} from '../src/companion-context.ts'
 
 function companionContext(api: Record<string, unknown>): Context {
   const ctx = new Context()
@@ -261,5 +267,85 @@ describe('renderCompanionContext projections and bounds', () => {
     expect(toneLine).not.toContain('第9个应被截断')
     expect(rendered.match(/<companion>/gu)).toHaveLength(1)
     expect(rendered.match(/<\/companion>/gu)).toHaveLength(1)
+  })
+})
+
+describe('renderMemoryContext XML, surrogate, and control-char hygiene', () => {
+  it('strips C0/DEL/C1 controls, truncates surrogate-safely before escaping < and >, and prevents mid-entity truncation', () => {
+    const makeCtx = (raw: string): Context => {
+      const ctx = new Context()
+      ctx.provide('avenloMemoryContext', { renderForSession: () => raw })
+      return ctx
+    }
+
+    // 1. Strip C0/DEL/C1 controls (keeping \t and \n), control-obfuscated <memory> tags, and escape angle brackets.
+    const dirty = 'Line1\u0000\u0007\u000b\u000c\u001b\u007f\u0080\u009f\tkept\n<mem\u0000ory>alpha</memory> <tag>beta</tag>'
+    const cleaned = renderMemoryContext(makeCtx(dirty), 'sess-mem-1')
+    expect(cleaned.startsWith('<memory>\n')).toBe(true)
+    expect(cleaned.endsWith('\n</memory>')).toBe(true)
+    expect(cleaned).toContain('Line1\tkept\nalpha &lt;tag&gt;beta&lt;/tag&gt;')
+    expect(cleaned).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u)
+    expect(cleaned.match(/<memory>/gu)).toHaveLength(1)
+    expect(cleaned.match(/<\/memory>/gu)).toHaveLength(1)
+
+    // 2. Surrogate pair straddling code-unit 1199..1200 is never split into a lone high surrogate.
+    const emojiBoundary = `${'a'.repeat(1199)}🚀tail`
+    const emojiRendered = renderMemoryContext(makeCtx(emojiBoundary), 'sess-mem-2')
+    expect(emojiRendered).toContain('a'.repeat(1199))
+    expect(emojiRendered).not.toContain('🚀')
+    expect(emojiRendered.isWellFormed()).toBe(true)
+
+    // 3. `<` at index 1199 is truncated BEFORE XML escaping so `&lt;` is never sliced mid-entity (`&l` / `&lt`).
+    const entityBoundary = `${'b'.repeat(1199)}<>overflow`
+    const entityRendered = renderMemoryContext(makeCtx(entityBoundary), 'sess-mem-3')
+    expect(entityRendered).toContain(`${'b'.repeat(1199)}&lt;\n</memory>`)
+    expect(entityRendered).not.toContain('&gt;')
+    expect(entityRendered).not.toMatch(/&(?:lt|gt)(?!;)|&[lg](?!t;)/u)
+  })
+
+  it('aligns clean() and summarizeTurnText() to strip controls and slice surrogate-safely before XML escaping', () => {
+    const companionCtx = companionContext({
+      snapshot: () => ({
+        persona: {
+          name: `${'a'.repeat(79)}🚀tail`,
+          description: `hi\u0000<comp\u0007anion>${'b'.repeat(397)}<>overflow`,
+        },
+      }),
+    })
+    const renderedCompanion = renderCompanionContext(companionCtx, 'sess-clean-1')
+    expect(renderedCompanion).toContain(`Name: ${'a'.repeat(79)}\n`)
+    expect(renderedCompanion).not.toContain('🚀')
+    expect(renderedCompanion).toContain(`Persona: hi${'b'.repeat(397)}&lt;\n`)
+    expect(renderedCompanion).not.toContain('&gt;')
+    expect(renderedCompanion).not.toMatch(/&(?:lt|gt)(?!;)|&[lg](?!t;)/u)
+    expect(renderedCompanion.isWellFormed()).toBe(true)
+
+    const recentCtx = new Context()
+    recentCtx.provide('agents', {
+      list: () => [{
+        session: {
+          id: 'sess-recent-1',
+          header: { origin: 'root' },
+          deriveMessages: () => [
+            {
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: `${'c'.repeat(159)}🚀tail` }],
+            },
+            {
+              role: 'assistant',
+              content: [{ type: 'text', text: `ok\u0000<recent_\u0007conversation>${'d'.repeat(157)}<>overflow` }],
+            },
+          ],
+        },
+      }],
+    })
+    const renderedRecent = renderRecentConversationContext(recentCtx, 'sess-recent-1')
+    expect(renderedRecent).toContain(`User: ${'c'.repeat(159)}\n`)
+    expect(renderedRecent).not.toContain('🚀')
+    expect(renderedRecent).toContain(`Assistant: ok${'d'.repeat(157)}&lt;\n</recent_conversation>`)
+    expect(renderedRecent).not.toContain('&gt;')
+    expect(renderedRecent).not.toMatch(/&(?:lt|gt)(?!;)|&[lg](?!t;)/u)
+    expect(renderedRecent.isWellFormed()).toBe(true)
   })
 })

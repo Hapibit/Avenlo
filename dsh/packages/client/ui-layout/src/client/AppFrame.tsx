@@ -47,6 +47,15 @@ function CenterColumn(props: { children?: ReactNode; inert: boolean }) {
 /** Subscribe to the main key without subscribing the column frame to each panel id. */
 function MainPanel({ usePanelInfo, renderSlot }: Pick<PropsRuntime<'root'>, 'usePanelInfo'> & PropsRenderSlots<'main'>) {
   const panelId = usePanelInfo(info => info.activePanelId)
+  useLayoutEffect(() => {
+    const active = panelId ?? 'conversation'
+    document.documentElement.dataset.avenloActivePanel = active
+    return () => {
+      if (document.documentElement.dataset.avenloActivePanel === active) {
+        delete document.documentElement.dataset.avenloActivePanel
+      }
+    }
+  }, [panelId])
   return <div className={css.mainPanel} data-global-panel={panelId !== null || undefined}>
     {renderSlot('main', {}, { entryKey: panelId ?? 'conversation' })}
   </div>
@@ -272,7 +281,7 @@ export function AppFrame({
   // the discrete decisions (track present, collapse state) and the drag base.
   const rightbarMax = cols.rightbar === 0 ? 0 : clampWidth(rightbarPreference, RIGHTBAR_MIN, viewport * RIGHTBAR_MAX_RATIO)
   const sidebarWidth = drawer
-    ? Math.min(layoutInfo.sidebar || SIDEBAR_DEFAULT, Math.max(0, viewport - 48))
+    ? Math.min(layoutInfo.sidebar || SIDEBAR_DEFAULT, 304, Math.max(0, viewport - 56))
     : cols.sidebar
   const sidebarAnimating = animateTracks && !dragging
   const sidebar = useMemo(() => renderSlot('sidebar', {

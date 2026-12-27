@@ -9,18 +9,18 @@ import type { PetMovement, PetPhysics } from '@deepseek-ai/dsh-avenlo-pet/types'
 export const DRAG_THRESHOLD = 5
 /** 双击第二下按住进入弹弓模式的最大按下间隔（ms）。 */
 export const SLINGSHOT_DOUBLE_MS = 300
-const SPRING_K = 200
-const SPRING_C = 30
+const DRAG_FOLLOW_BASE_RATE = 24
+const DRAG_FOLLOW_FORCE_RATE = 48
 const PET_REF_WIDTH = 462
 const TRAIL_KEEP_MS = 200
 const RELEASE_WINDOW_MS = 150
-const RELEASE_STALE_MS = 150
+const RELEASE_STALE_MS = 90
 const MIN_SPAN_MS = 20
 const SEG_MIN_DT_MS = 8
 /** 低于此速度视为温柔放下而非抛掷（px/s）。 */
-export const DEAD_ZONE_SPEED = 320
+export const DEAD_ZONE_SPEED = 500
 const MAX_THROW_SPEED = 3600
-const PEAK_WEIGHT = 0.5
+const PEAK_WEIGHT = 0.35
 const ACCEL_REF = 8000
 const ACCEL_GAIN_MAX = 0.6
 /** 单帧积分最大 dt（s）。 */
@@ -128,24 +128,28 @@ export function toWebPhysicsParams(physics: PetPhysics = DEFAULT_WEB_PHYSICS): W
 }
 
 /**
- * 过阻尼弹簧单轴速度步进（移植自原版 `dsh-pet/src/shared/physics/spring.ts`）：
- * 调用方随后 `x += v * dt`，形成丝滑有分量的跟手拖曳手感。
- * @param velocity - 当前轴向速度（px/s）。
+ * 无条件稳定的指数阻尼单轴拖拽跟随步进（对齐桌面端 `pet-motion-runner` 的 `-Math.expm1(...)` 解析衰减）：
+ * 调用方随后 `x += v * dt`，保证任意 `power ∈ [0, 100]` 与 `dt` 下单调逼近目标，绝不震荡发散、不反向回退、不过冲飞屏。
+ * @param _velocity - 保留签名兼容的历史轴向速度参数（解析指数阻尼不依赖前帧惯性）。
  * @param current - 当前轴向坐标（px）。
  * @param target - 目标轴向坐标（px）。
  * @param dt - 帧时间步长（s）。
  * @param power - 力度倍率（默认 1）。
- * @returns 更新后的轴向速度（px/s）。
+ * @returns 等效步进速度（px/s）。
  */
 export function springStep(
-  velocity: number,
+  _velocity: number,
   current: number,
   target: number,
   dt: number,
   power = 1,
 ): number {
-  const safePower = Number.isFinite(power) && power > 0 ? power : 1
-  return velocity + ((target - current) * SPRING_K - velocity * SPRING_C) * safePower * dt
+  if (!Number.isFinite(current) || !Number.isFinite(target) || !Number.isFinite(dt) || dt <= 0) {
+    return 0
+  }
+  const safePower = Number.isFinite(power) && power >= 0 ? power : 1
+  const follow = -Math.expm1(-(DRAG_FOLLOW_BASE_RATE + DRAG_FOLLOW_FORCE_RATE * safePower) * dt)
+  return ((target - current) * follow) / dt
 }
 
 function softClampSpeed(speed: number): number {
@@ -228,7 +232,7 @@ export function estimateReleaseVelocity(
   const baseVx = ((latest.x - first.x) / spanMs) * 1000
   const baseVy = ((latest.y - first.y) / spanMs) * 1000
   const baseSpeed = Math.hypot(baseVx, baseVy)
-  if (baseSpeed < 1e-6) return null
+  if (baseSpeed < DEAD_ZONE_SPEED * 0.55) return null
 
   const segSpeeds: { speed: number; tEnd: number }[] = []
   let px = first.x
@@ -249,13 +253,15 @@ export function estimateReleaseVelocity(
   let accel = 0
   const firstSeg = segSpeeds[0]
   const lastSeg = segSpeeds[segSpeeds.length - 1]
+  if (lastSeg !== undefined && lastSeg.speed < DEAD_ZONE_SPEED * 0.5) return null
   if (segSpeeds.length >= 2 && firstSeg !== undefined && lastSeg !== undefined) {
     accel = (lastSeg.speed - firstSeg.speed) / Math.max((lastSeg.tEnd - firstSeg.tEnd) / 1000, MIN_SPAN_MS / 1000)
   }
   const speedBeforeClamp =
     ((1 - PEAK_WEIGHT) * baseSpeed + PEAK_WEIGHT * peakSpeed)
     * (1 + Math.min(Math.max(accel, 0) / ACCEL_REF, 1) * ACCEL_GAIN_MAX)
-  const speed = softClampSpeed(speedBeforeClamp) * physics.throwPower
+  if (speedBeforeClamp < DEAD_ZONE_SPEED) return null
+  const speed = softClampSpeed(speedBeforeClamp * physics.throwPower)
   if (speed < DEAD_ZONE_SPEED) return null
   return { vx: (baseVx / baseSpeed) * speed, vy: (baseVy / baseSpeed) * speed }
 }
@@ -282,8 +288,10 @@ function resolveContact(
 function isRestingOnContacts(
   edges: readonly WebContactEdge[],
   speed: { readonly vx: number; readonly vy: number },
+  gravity: number,
 ): boolean {
   if (edges.length === 0) return false
+  if (gravity > 0 && !edges.includes('floor')) return false
   return edges.every((edge) => {
     const { nx, ny } = CONTACT_NORMALS[edge]
     const normal = Math.abs(speed.vx * nx + speed.vy * ny)
@@ -363,7 +371,7 @@ export function throwStep(
     vy = out.vy
     bounced = true
   }
-  return { x, y, vx, vy, bounced, atRest: isRestingOnContacts(contacts, { vx, vy }), hit, contacts }
+  return { x, y, vx, vy, bounced, atRest: isRestingOnContacts(contacts, { vx, vy }, physics.gravity), hit, contacts }
 }
 
 /**
@@ -414,6 +422,8 @@ export function clickScore(speed: number, size: number): number {
  * @param compactMobile - 是否处于紧凑移动端视口。
  * @param stageOffsetLeft - 舞台相对根容器的左边距偏移（px）。
  * @param stageOffsetTop - 舞台相对根容器的上边距偏移（px）。
+ * @param minLeftPx - 左侧最小安全坐标（如展开左侧栏避让宽度，px）。
+ * @param rootWidth - 根容器实测宽度（含底栏，px）。
  * @returns 视口抛掷包围盒范围。
  */
 export function computeWebThrowBounds(
@@ -424,14 +434,28 @@ export function computeWebThrowBounds(
   compactMobile = false,
   stageOffsetLeft = 0,
   stageOffsetTop = 0,
+  minLeftPx?: number,
+  rootWidth?: number,
 ): WebThrowBounds {
-  const marginX = 8
-  const marginTop = 8
-  const bottomClearance = compactMobile ? 76 : 48
-  const minX = marginX - stageOffsetLeft
-  const minY = marginTop - stageOffsetTop
-  const maxX = Math.max(minX, viewportWidth - stageWidth - marginX - stageOffsetLeft)
-  const maxY = Math.max(minY, viewportHeight - stageHeight - bottomClearance - stageOffsetTop)
+  const marginX = 12
+  const marginTop = 12
+  const bottomClearance = compactMobile ? 104 : 48
+  const safeStageW = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 0
+  const safeStageH = Number.isFinite(stageHeight) && stageHeight > 0 ? stageHeight : 0
+  const safeOffsetLeft = Number.isFinite(stageOffsetLeft) && stageOffsetLeft > 0 ? stageOffsetLeft : 0
+  const safeOffsetTop = Number.isFinite(stageOffsetTop) && stageOffsetTop > 0 ? stageOffsetTop : 0
+  const hasRootOrMinLeft = minLeftPx !== undefined || rootWidth !== undefined
+  const safeMinLeft = minLeftPx !== undefined && Number.isFinite(minLeftPx) ? minLeftPx : marginX
+  const safeRootW = rootWidth !== undefined && Number.isFinite(rootWidth) && rootWidth > 0 ? rootWidth : 0
+  const effectiveW = Math.max(safeStageW, safeRootW)
+  const minX = hasRootOrMinLeft
+    ? Math.max(marginX, safeMinLeft)
+    : marginX - safeOffsetLeft
+  const minY = marginTop - safeOffsetTop
+  const maxX = hasRootOrMinLeft
+    ? Math.max(minX, viewportWidth - effectiveW - marginX)
+    : Math.max(minX, viewportWidth - safeStageW - marginX - safeOffsetLeft)
+  const maxY = Math.max(minY, viewportHeight - safeStageH - bottomClearance - safeOffsetTop)
   return { minX, minY, maxX, maxY }
 }
 

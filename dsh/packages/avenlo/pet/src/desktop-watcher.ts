@@ -10,14 +10,15 @@ import { basename, join } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { isAbortFailure, reportPetUnexpectedFallback } from './ephemeral-chat.ts'
 import { lstatOptional } from './file-organizer-security.ts'
+import {
+  applyOrganizeUserRules, findMatchingOrganizeExclusion, normalizeOrganizeUserRules,
+  type NormalizedOrganizeUserRules, type PetOrganizeUserRules,
+} from './file-organizer-rules.ts'
 import { classifySniffedFile, isRestrictedOrganizerPath, sniffFilenameOnly, sniffLocalFile } from './file-organizer.ts'
 import { addBoundedSet, pickDefined } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
 import {
-  WindowsDesktopEnvironment,
-  parseWindowsUserShellDesktopOutput,
-  resolveDefaultDesktopDir,
-  type CloudPlaceholderDetector,
+  WindowsDesktopEnvironment, parseWindowsUserShellDesktopOutput, resolveDefaultDesktopDir, type CloudPlaceholderDetector,
 } from './windows-known-folders.ts'
 
 export { parseWindowsUserShellDesktopOutput }
@@ -602,6 +603,7 @@ export interface DesktopFileWatcherOptions {
   readonly locateIconDip?: (fileName: string, signal: AbortSignal) => Promise<{ readonly x: number; readonly y: number } | undefined>
   readonly isCloudPlaceholder?: CloudPlaceholderDetector
   readonly env?: WindowsDesktopEnvironment
+  readonly getOrganizeRules?: () => PetOrganizeUserRules | NormalizedOrganizeUserRules | undefined
   readonly onFileDiscovered: (payload: DesktopDiscoveryPayload) => void | Promise<void>
 }
 
@@ -643,9 +645,7 @@ export class DesktopFileWatcher {
   }
 
   private enqueueLocateIcon(
-    name: string,
-    epoch: number,
-    signal: AbortSignal,
+    name: string, epoch: number, signal: AbortSignal,
   ): Promise<{ readonly x: number; readonly y: number } | undefined> {
     const task = this.locateQueue.then(async () => {
       if (!this.isActive(epoch) || signal.aborted) return undefined
@@ -770,7 +770,9 @@ export class DesktopFileWatcher {
         return
       }
       const fullPath = join(this.watchDir, name)
-      if (isRestrictedOrganizerPath(fullPath)) {
+      if (isRestrictedOrganizerPath(fullPath)) { this.ignoreCandidate(name, true); return }
+      const organizeRules = normalizeOrganizeUserRules(this.options.getOrganizeRules?.())
+      if (findMatchingOrganizeExclusion(fullPath, organizeRules.excludePatterns) !== undefined) {
         this.ignoreCandidate(name, true)
         return
       }
@@ -782,22 +784,14 @@ export class DesktopFileWatcher {
         this.ignoreCandidate(name)
         return
       }
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 100 * 1024 * 1024) {
-        this.ignoreCandidate(name, true)
-        return
-      }
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 100 * 1024 * 1024) { this.ignoreCandidate(name, true); return }
       const signature = `${fullPath}|${String(info.ino)}|${String(info.size)}|${String(Math.trunc(info.mtimeMs))}`
-      if (this.seenSignatures.has(signature)) {
-        this.ignoreCandidate(name, true)
-        return
-      }
+      if (this.seenSignatures.has(signature)) { this.ignoreCandidate(name, true); return }
 
       let cloudPlaceholder = false
       try {
         cloudPlaceholder = await this.checkCloudPlaceholder(
-          fullPath,
-          { size: info.size, mtimeMs: info.mtimeMs },
-          this.abortController.signal,
+          fullPath, { size: info.size, mtimeMs: info.mtimeMs }, this.abortController.signal,
         )
       } catch (detectorErr: unknown) {
         if (!this.isActive(epoch) || isAbortFailure(detectorErr, this.abortController.signal)) return
@@ -836,7 +830,10 @@ export class DesktopFileWatcher {
       this.ignoreCandidate(name, true)
       addBoundedSet(this.seenSignatures, signature, MAX_DISCOVERY_CACHE)
 
-      const classified = classifySniffedFile(sniff)
+      const customRule = applyOrganizeUserRules(sniff, organizeRules)
+      const classified = customRule !== undefined
+        ? { category: customRule.category, reason: customRule.reason, quip: undefined }
+        : classifySniffedFile(sniff)
       const reason = cloudPlaceholder
         ? `${classified.reason}（云端仅在线占位文件，仅按文件名识别，未触发下载）`
         : classified.reason
@@ -845,12 +842,7 @@ export class DesktopFileWatcher {
       if (!this.isActive(epoch)) return
 
       await Promise.resolve(this.options.onFileDiscovered({
-        path: fullPath,
-        name,
-        sniff,
-        category: classified.category,
-        reason,
-        ...pickDefined({ quip, iconDip }),
+        path: fullPath, name, sniff, category: classified.category, reason, ...pickDefined({ quip, iconDip }),
       }))
     } finally {
       this.inFlightCandidates.delete(name)

@@ -61,3 +61,26 @@ export const planTravel = (input: {
   if (rectAtPoint([...input.areas], targetCenterX + half + input.margin, input.centerY) === null) return null
   return { dir: input.dir, distance, targetCenterX }
 }
+
+/**
+ * 双向自主行走规划：优先沿当前朝向尝试；若首选方向撞边或落入空洞且允许折返，则尝试反方向；
+ * 双向均无可用空间时返回 null，调用方应取消行走而非原地空跑。
+ */
+export const planBidirectionalTravel = (input: {
+  centerX: number
+  centerY: number
+  areas: readonly Rect[]
+  bodyWidth: number
+  margin: number
+  dir: 1 | -1
+  minDist: number
+  maxDist: number
+  random: () => number
+  allowReverse?: boolean
+}): TravelPlan | null => {
+  const primary = planTravel(input)
+  if (primary !== null) return primary
+  if (input.allowReverse === false) return null
+  const oppositeDir: 1 | -1 = input.dir === 1 ? -1 : 1
+  return planTravel({ ...input, dir: oppositeDir })
+}

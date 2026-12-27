@@ -769,7 +769,7 @@ export function PetOrganizerRulesSection({
       <div className={css.toolbar}>
         <Button
           size="sm"
-          variant="primary"
+          variant="outline"
           disabled={!ready || !isDirty}
           title={!isDirty ? t('disabledHintModifyRulesToSave') : undefined}
           onClick={handlers.onSaveRulesClick}

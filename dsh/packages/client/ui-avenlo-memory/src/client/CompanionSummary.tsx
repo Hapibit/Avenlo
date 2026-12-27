@@ -13,6 +13,7 @@ import insights from './CompanionPersonaInsights.module.css'
 import { HomeCard } from './HomeCard.tsx'
 import { detectLocaleFromCopy, tp } from './companion-persona-locales.ts'
 import { energyTone, vitalReservePercent } from './lifestyle-helpers.ts'
+import { filterUserFacingMoodReason } from './ui-helpers.ts'
 import { Meter } from './LifestyleFields.tsx'
 
 type Translate = PropsLocale<typeof NS>['t']
@@ -41,7 +42,7 @@ export function CompanionSummary({
 }): React.JSX.Element {
   const vitals = current.vitals
   const locale = detectLocaleFromCopy(t('close'))
-  const moodReason = current.moodEnabled !== false ? current.mood.reason.trim() : ''
+  const moodReason = current.moodEnabled !== false ? filterUserFacingMoodReason(current.mood.reason) : ''
   const postureLabel = current.posture?.label.trim() ?? ''
   const postureConstraints = current.posture?.constraints?.map(item => item.trim()).filter(Boolean) ?? []
   const showPageMoodReason = !hideTelemetry && hideMood && moodReason.length > 0

@@ -32,17 +32,23 @@ export {
   exportMemoriesToJson,
   exportMemoriesToMarkdown,
   parseMemoryBackupJson,
+  resolveImportedMemoryScope,
   resolveMemoryExportDomain,
   type ImportedMemoryCandidate,
+  type ImportedMemoryScopeResolution,
   type MemoryBackupParseErrorCode,
   type MemoryBackupParseResult,
   type MemoryExportDomain,
   type MemoryExportLabels,
   type MemoryExportOptions,
   type MemoryImportDeduplicationResult,
+  type MemoryImportScopeContext,
+  type MemoryImportScopeSkipReason,
+  type MemoryJsonBackup,
   type MemoryJsonBackupItem,
   type MemoryJsonBackupOptions,
   type MemoryJsonBackupV1,
+  type MemoryJsonBackupV2,
 } from './memory-export.ts'
 
 /**

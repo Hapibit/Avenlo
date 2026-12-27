@@ -88,7 +88,7 @@ function isUncOrDevicePath(raw: string): boolean {
   const trimmed = raw.trim()
   if (NT_OBJECT_MANAGER_PREFIX_RE.test(trimmed)) return true
   const rawBackslash = trimmed.replaceAll('/', '\\')
-  if (/^\\\\[.?](?:\\|$)/u.test(rawBackslash) && !/^\\\\\?\\[a-zA-Z]:(?:\\|$)/u.test(rawBackslash)) {
+  if (/^\\\\[.?](?:\\|$)/u.test(rawBackslash)) {
     return true
   }
   const stripped = stripWindowsExtendedPrefix(trimmed).replaceAll('/', '\\')

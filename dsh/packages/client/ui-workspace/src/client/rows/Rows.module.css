@@ -148,7 +148,8 @@
   white-space: nowrap;
 }
 
-.folderActive {
+/* A retained session can still own a folder behind a non-conversation panel. */
+:global(:root[data-avenlo-active-panel="conversation"]) .folderActive {
   color: var(--dsw-alias-state-business-primary);
 }
 
@@ -197,6 +198,11 @@
   background: var(--dsw-alias-button-elevated-fill);
   color: inherit;
   outline: none;
+}
+
+.renameInput:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
 }
 
 /* Hovering a session row marquees a title wider than its cell: the shared

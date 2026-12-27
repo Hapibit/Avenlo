@@ -19,7 +19,7 @@ import ts from 'typescript'
 import {
   collectDefineToolAliases,
   collectSlotBindings,
-  collectWebServerAliases,
+  collectWebServerBindings,
   createViolationReporter,
   extractStaticRegex,
   findHandlerNode,
@@ -90,7 +90,7 @@ export function findWebServerReAdmitViolationsFromAst(
   const report = createViolationReporter(violations, norm, sf, 'no-webserver-re-admit')
   const constants = new Map<string, string>()
   collectStringConstants(sf, constants)
-  const webServerAliases = collectWebServerAliases(sf)
+  const { webServerAliases, registerFnAliases } = collectWebServerBindings(sf, constants)
   const visitedHandlers = new Set<ts.Node>()
 
   const scanHandler = (root: ts.Node): void => {
@@ -133,7 +133,7 @@ export function findWebServerReAdmitViolationsFromAst(
   }
 
   const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node) && isWebServerRegisterCall(node, webServerAliases, constants)) {
+    if (ts.isCallExpression(node) && isWebServerRegisterCall(node, webServerAliases, constants, registerFnAliases)) {
       const firstArg = node.arguments[0]
       if (firstArg !== undefined) {
         const descriptor = resolveLocalNode(firstArg)
@@ -388,8 +388,9 @@ export function findRemoteHttpInPreviewUrlPrefixViolations(file: string, source:
 
 /**
  * Rule 4 (`no-tool-call-images-slot-collision`): ban `'tool.call.images'` in `ui-avenlo-*`
- * `slots.inject`, `slots.register`, aliased/destructured slot helpers, `.call`/`.apply`,
- * `Reflect.apply(slot*, ...)`, or slot descriptors `{ name | children }`.
+ * and `packages/avenlo/<pkg>/src/client/**` across `slots.inject`, `slots.register`,
+ * aliased/destructured slot helpers, `.call`/`.apply`, `Reflect.apply(slot*, ...)`,
+ * or slot descriptors `{ name | children }`.
  * @param norm - POSIX-normalized repository-relative file path.
  * @param sf - Pre-parsed TypeScript source file.
  * @returns List of `no-tool-call-images-slot-collision` violations found in `sf`.
@@ -398,7 +399,9 @@ export function findToolCallImagesSlotCollisionViolationsFromAst(
   norm: string,
   sf: ts.SourceFile,
 ): AvenloInvariantViolation[] {
-  if (!norm.startsWith('packages/client/ui-avenlo-')) return []
+  const isAvenloClientSurface = norm.startsWith('packages/client/ui-avenlo-')
+    || /^packages\/avenlo\/[^/]+\/src\/client\//.test(norm)
+  if (!isAvenloClientSurface) return []
   const violations: AvenloInvariantViolation[] = []
   const report = createViolationReporter(violations, norm, sf, 'no-tool-call-images-slot-collision')
   const constants = new Map<string, string>()
@@ -691,13 +694,16 @@ export function findAvenloTestUnknownCastViolations(dshRoot: string): AvenloInva
 
 /**
  * Rule 8 (`no-non-client-chunk-files`): verify every top-level `.js` file inside
- * `packages/client/ui-avenlo-<pkg>/lib/` is either `index.js` or matches `ALLOWED_CLIENT_CHUNK_RE`
- * (preventing Rolldown `client2.*.js` chunk filename collisions).
+ * `packages/client/ui-avenlo-<pkg>/lib/` and `packages/avenlo/voice/lib/` is either `index.js`
+ * or matches `ALLOWED_CLIENT_CHUNK_RE` (preventing Rolldown `client2.*.js` chunk filename collisions).
  * @param dshRoot - Absolute path to the `dsh/` workspace root.
- * @returns List of `no-non-client-chunk-files` violations across present `ui-avenlo-<pkg>/lib/` directories.
+ * @returns List of `no-non-client-chunk-files` violations across present client bundle `lib/` directories.
  */
 export function findNonClientChunkFileViolations(dshRoot: string): AvenloInvariantViolation[] {
-  const chunkFiles = globSync('packages/client/ui-avenlo-*/lib/*.js', { cwd: dshRoot })
+  const chunkFiles = [
+    ...globSync('packages/client/ui-avenlo-*/lib/*.js', { cwd: dshRoot }),
+    ...globSync('packages/avenlo/voice/lib/*.js', { cwd: dshRoot }),
+  ]
     .map(normalizePosix)
     .sort()
   const violations: AvenloInvariantViolation[] = []
@@ -708,7 +714,7 @@ export function findNonClientChunkFileViolations(dshRoot: string): AvenloInvaria
       file: relPath,
       line: 1,
       rule: 'no-non-client-chunk-files',
-      what: `top-level chunk "${fileName}" in ui-avenlo-*/lib/ must be index.js or match ${String(ALLOWED_CLIENT_CHUNK_RE)} to prevent Rolldown chunk filename collisions`,
+      what: `top-level chunk "${fileName}" in Avenlo client bundle lib/ must be index.js or match ${String(ALLOWED_CLIENT_CHUNK_RE)} to prevent Rolldown chunk filename collisions`,
     })
   }
   return violations

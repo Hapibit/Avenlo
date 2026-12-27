@@ -524,6 +524,8 @@ export class SystemPrompt extends Service {
   private readonly retirementOrder = { next: 0 }
   /** Visible owners captured per Session, including disposed definitions awaiting admission. */
   private readonly sessionSources = new WeakMap<Session, Map<string, SectionRegistration[]>>()
+  /** Registered context provider names captured per assembly so disposed providers drop on refresh. */
+  private readonly registeredContextSources = new WeakMap<PromptAssembly, ReadonlySet<string>>()
   /** Initialized before dependent plugins activate. */
   private admission!: ProjectionHandle<SectionAdmissions>
 
@@ -695,6 +697,7 @@ export class SystemPrompt extends Service {
    */
   refreshContext(assembly: PromptAssembly, context: AssembleContext = {}): PromptAssembly {
     const providers = this.layers.merge(context.scope, layer => layer.contexts)
+    const registeredSources = this.registeredContextSources.get(assembly)
     const suppressed = !this.includeRuntimeContext.get() || !this.layers.global.runtimeContextSuppressors.isEmpty()
       || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
     const required = new Map([...providers].filter(([, entry]) => entry.required === true))
@@ -702,8 +705,13 @@ export class SystemPrompt extends Service {
     for (const accepted of assembly.contexts) {
       const provider = providers.get(accepted.name)
       required.delete(accepted.name)
-      if (suppressed && provider?.required !== true) continue
-      contexts.push(provider === undefined ? accepted : resolveContext(provider, context))
+      if (provider === undefined) {
+        if (suppressed || registeredSources?.has(accepted.name) === true) continue
+        contexts.push(accepted)
+        continue
+      }
+      if (suppressed && provider.required !== true) continue
+      contexts.push(resolveContext(provider, context))
     }
     for (const provider of required.values()) {
       const index = contexts.findIndex((entry) => {
@@ -712,7 +720,11 @@ export class SystemPrompt extends Service {
       })
       contexts.splice(index < 0 ? contexts.length : index, 0, resolveContext(provider, context))
     }
-    return { ...assembly, contexts }
+    const refreshed: PromptAssembly = { ...assembly, contexts }
+    if (registeredSources !== undefined || providers.size > 0) {
+      this.registeredContextSources.set(refreshed, new Set([...(registeredSources ?? []), ...providers.keys()]))
+    }
+    return refreshed
   }
 
   /**
@@ -850,8 +862,11 @@ export class SystemPrompt extends Service {
       presentation.contexts = transformed.contexts.filter(entry => requiredNames.has(entry.name))
     }
 
+    const registeredContextNames = new Set(contextByName.keys())
     if (session === undefined) {
-      return { ...presentation, tools, systemUpdates: () => [] }
+      const result: PromptAssembly = { ...presentation, tools, systemUpdates: () => [] }
+      this.registeredContextSources.set(result, registeredContextNames)
+      return result
     }
     const renderedSections = presentation.sections.map((section): RenderedSection => {
       const text = section.interpolate === false ? section.text : interpolate(section, presentation.variables, 'section')
@@ -864,7 +879,9 @@ export class SystemPrompt extends Service {
       }
     })
     assertDistinctSections(renderedSections)
-    return { ...presentation, tools, systemUpdates: retry => this.systemUpdates(session, renderedSections, retry) }
+    const result: PromptAssembly = { ...presentation, tools, systemUpdates: retry => this.systemUpdates(session, renderedSections, retry) }
+    this.registeredContextSources.set(result, registeredContextNames)
+    return result
   }
 
   /** Writes that bring a Session's committed sections to one assembly's captured sections. */

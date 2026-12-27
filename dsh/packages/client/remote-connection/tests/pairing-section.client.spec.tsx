@@ -132,7 +132,7 @@ it('hides stalled requests during a read failure and shows the latest requests a
   } finally { approval.dispose() }
 })
 
-it('shows only pairing instructions once an empty list loads', () => {
+it('omits the pairing card once an empty list loads and restores error recovery on failure', () => {
   const { props, approval, snapshot, useResource } = fixture()
   useResource.mockReturnValue({ status: 'loading', value: undefined, failure: undefined })
   try {
@@ -141,8 +141,8 @@ it('shows only pairing instructions once an empty list loads', () => {
     expect(screen.queryByText(en['pairing.permission'])).toBeNull()
     useResource.mockReturnValue({ ...snapshot, value: { requests: [], pollIntervalMs: 1000 } })
     view.rerender(<PairingRequests {...props} t={makeTranslate(zh)} />)
-    expect(screen.getByRole('heading', { level: 3, name: zh['pairing.title'] })).toBeTruthy()
-    expect(screen.getByText(zh['pairing.description'])).toBeTruthy()
+    expect(screen.queryByRole('region', { name: zh['pairing.title'] })).toBeNull()
+    expect(screen.queryByRole('heading', { level: 3, name: zh['pairing.title'] })).toBeNull()
     expect(screen.queryByRole('status')).toBeNull()
     expect(screen.queryByRole('note')).toBeNull()
     expect(screen.queryByRole('button')).toBeNull()
@@ -153,13 +153,14 @@ it('shows only pairing instructions once an empty list loads', () => {
   } finally { approval.dispose() }
 })
 
-it('removes the permission warning when the last pending request leaves the list', () => {
+it('removes the card and permission warning when the last pending request leaves the list', () => {
   const { props, approval, snapshot, useResource } = fixture()
   try {
     const view = render(<PairingRequests {...props} />)
     expect(screen.getByRole('note').textContent).toBe(en['pairing.permission'])
     useResource.mockReturnValue({ ...snapshot, value: { requests: [], pollIntervalMs: 1000 } })
     view.rerender(<PairingRequests {...props} />)
+    expect(screen.queryByRole('region', { name: en['pairing.title'] })).toBeNull()
     expect(screen.queryByRole('note')).toBeNull()
     expect(screen.queryByText('ABCD 2345')).toBeNull()
     expect(screen.queryByRole('status')).toBeNull()

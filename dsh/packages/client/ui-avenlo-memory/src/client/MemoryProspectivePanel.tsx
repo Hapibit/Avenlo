@@ -13,6 +13,7 @@ export interface MemoryProspectivePanelProps {
   readonly t: TranslateNS<typeof NS>
   readonly revision?: number
   readonly workspaceId?: string | undefined
+  readonly hideWhenEmpty?: boolean | undefined
   readonly listTriggers: (signal: AbortSignal, workspaceId?: string) => Promise<readonly ProspectiveTriggerItem[]>
   readonly addTrigger: (
     input: CreateProspectiveTriggerPayload,
@@ -46,8 +47,11 @@ const CADENCE_LABEL_KEYS: Readonly<Record<ProspectiveUiCadence, MemoryKey>> = {
 }
 
 /** 展示并管理前瞻性记忆触发器（当提到/进入/处于时间窗 X 时提醒我 Y，支持循环与推迟）。 */
-export function MemoryProspectivePanel(props: MemoryProspectivePanelProps): React.ReactElement {
-  const { t, revision = 0, workspaceId, listTriggers, addTrigger, resolveTrigger, snoozeTrigger, removeTrigger } = props
+export function MemoryProspectivePanel(props: MemoryProspectivePanelProps): React.ReactElement | null {
+  const {
+    t, revision = 0, workspaceId, hideWhenEmpty = false,
+    listTriggers, addTrigger, resolveTrigger, snoozeTrigger, removeTrigger,
+  } = props
   const [items, setItems] = useState<readonly ProspectiveTriggerItem[]>([])
   const [triggerType, setTriggerType] = useState<ProspectiveUiType>('topic_mention')
   const [cadence, setCadence] = useState<ProspectiveUiCadence>('once')
@@ -156,6 +160,8 @@ export function MemoryProspectivePanel(props: MemoryProspectivePanelProps): Reac
     if (item.fireCount > 0) return t('prospectiveStatusFired', { count: item.fireCount })
     return t('prospectiveStatusArmed')
   }
+
+  if (hideWhenEmpty && items.length === 0 && errorDetail === null) return null
 
   return (
     <section aria-label={t('prospectivePanelTitle')} data-avenlo-prospective-panel="">

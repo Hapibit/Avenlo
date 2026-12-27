@@ -7,17 +7,16 @@ import { deepFreeze, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { DomainHandle, DomainOptions, DomainScope, PluginStateApi } from './types.ts'
 import { MODEL_CONTEXT } from './model.ts'
+import { subscribeAvenloMemoryChanged, subscribeAvenloMemoryUpdated } from './avenlo-events.ts'
 export type { DomainHandle, DomainOptions, DomainScope, PluginStateApi } from './types.ts'
-export {
-  subscribeAvenloMemoryChanged,
-  subscribeAvenloMemoryUpdated,
-  type AvenloCompanionUpdatedKind,
-  type AvenloMemoryChangedEvent,
-  type AvenloMemoryUpdatedEvent,
-  type AvenloSkydiveDispatchTimings,
-  type AvenloSkydiveInputAckEvent,
-  type AvenloSkydiveTraceEvent,
-  type AvenloSkydiveTraceStage,
+export type {
+  AvenloCompanionUpdatedKind,
+  AvenloMemoryChangedEvent,
+  AvenloMemoryUpdatedEvent,
+  AvenloSkydiveDispatchTimings,
+  AvenloSkydiveInputAckEvent,
+  AvenloSkydiveTraceEvent,
+  AvenloSkydiveTraceStage,
 } from './avenlo-events.ts'
 declare module '@deepseek-ai/cordis' { interface Context { pluginState: PluginStateApi } }
 
@@ -63,6 +62,10 @@ export class PluginState extends Service implements PluginStateApi {
   static readonly CURRENT_CONTEXT_ORDER = PLUGIN_STATE_CURRENT_CONTEXT_ORDER
   /** 单域条目的绝对字节上限。 */
   static readonly MAX_DOMAIN_BYTES = MAX_DOMAIN_BYTES
+  /** 订阅 `'avenlo/memory-changed'` 事件并按运行时类型守卫过滤负载。 */
+  static readonly subscribeAvenloMemoryChanged = subscribeAvenloMemoryChanged
+  /** 订阅 `'avenlo/memory-updated'` 事件并按运行时类型守卫过滤负载。 */
+  static readonly subscribeAvenloMemoryUpdated = subscribeAvenloMemoryUpdated
   private readonly live: { readonly domains: Map<string, Registration>; readonly provider: Fiber }
 
   constructor(ctx: Context) {
@@ -177,10 +180,11 @@ export class PluginState extends Service implements PluginStateApi {
   [MODEL_CONTEXT](agent: Agent): string {
     const ancestorIds = this.resolveAncestorSessionIds(agent)
     const isSubagent = agent.session.header.origin === 'subagent'
-    const isChatPreset = agent.session.header.agentPreset === 'chat'
+    const isCompanionPreset = agent.session.header.agentPreset === 'chat'
+      || agent.session.header.agentPreset === 'super-agent'
     const entries = [...this.live.domains.entries()]
       .filter(([, entry]) => entry.value !== undefined
-        && (isChatPreset || entry.domain !== COMPANION_DOMAIN)
+        && (isCompanionPreset || entry.domain !== COMPANION_DOMAIN)
         && (entry.scope.kind === 'global'
           ? (!entry.rootsOnly || !isSubagent)
           : (entry.scope.id === agent.id || (entry.inheritToSubagents && ancestorIds.has(entry.scope.id)))))

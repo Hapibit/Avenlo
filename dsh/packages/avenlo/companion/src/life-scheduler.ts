@@ -10,22 +10,27 @@ import { normalizeAutoScheduleSettings, periodKey } from './life.ts'
 import type { LifeSettings } from './life.ts'
 import {
   awaitWithAbortSignal,
+  bindDreamAuxiliarySlot,
   extractConfigCredentialError,
   GENERATION_KIND_BY_SLOT,
+  hasPendingDreamConsolidationWork,
   inspectSilentModelAvailability,
+  isAnyVoiceCallActive,
   isDesktopDndActive,
   isSilentModelAvailable,
   isSlotEnabled,
   isVoiceCallActive,
+  listPendingPetDreamSessionIds,
   nextBackoffEntry,
   nextLocalDay,
+  probeAuxiliaryModelCapabilities,
   readSilentModelKey,
+  resolveSilentModelKey,
+  stripAuxiliaryFromSilentModelKey,
   type SilentConfigIssue,
 } from './life-scheduler-probes.ts'
 import {
-  extractReasoningModelCapabilities,
   readDefaultModelSelectionService,
-  readLlmService,
   readMemoryConsolidateService,
 } from './service-contracts.ts'
 import {
@@ -269,7 +274,7 @@ export class CompanionLifeScheduler {
     const focusLevel = this.resolveArbiter()?.getFocusLevel(safeNow)
     const dndActive = isDesktopDndActive(this.ctx)
       || focusLevel === 'DND_OR_CALL'
-      || this.isAnyVoiceActive(autoScheduleSessionId)
+      || isAnyVoiceCallActive(this.ctx, autoScheduleSessionId)
     return this.telemetry.snapshot({
       nowMs: safeNow,
       autoEnabled: autoScheduleEnabled,
@@ -314,8 +319,8 @@ export class CompanionLifeScheduler {
         ?? (createdAgent !== undefined && readMemorySessionLens(this.ctx, createdAgent.session.id) !== 'incognito'
           ? createdAgent
           : undefined)
-      const currentModelKey = readSilentModelKey(this.ctx, preferredAgent)
-      if (currentModelKey !== this.suppressedConfigError.modelKey) {
+      const currentBaseModelKey = readSilentModelKey(this.ctx, preferredAgent)
+      if (currentBaseModelKey !== stripAuxiliaryFromSilentModelKey(this.suppressedConfigError.modelKey)) {
         this.suppressedConfigError = undefined
         this.telemetry.clearTransientError()
       }
@@ -470,12 +475,6 @@ export class CompanionLifeScheduler {
     console.warn(`companion: 后台生活自动生成已暂停（${issue.signature}）：${issue.message}`)
   }
 
-  private isAnyVoiceActive(sessionId: string | null | undefined, agent?: Agent): boolean {
-    return isVoiceCallActive(this.ctx, sessionId ?? undefined)
-      || (agent !== undefined && isVoiceCallActive(this.ctx, agent.session.id))
-      || isVoiceCallActive(this.ctx)
-  }
-
   private evaluateTriggerGuard(slot: CompanionScheduleSlot):
     | { readonly ok: true; readonly settings: LifeSettings; readonly preferredAgent: Agent | undefined }
     | { readonly ok: false; readonly reason: CompanionScheduleSkipReason } {
@@ -485,7 +484,7 @@ export class CompanionLifeScheduler {
     if (this.store.silent()) return { ok: false, reason: 'silent' }
     if (isDesktopDndActive(this.ctx)) return { ok: false, reason: 'dnd' }
     const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) return { ok: false, reason: 'voice-active' }
+    if (isAnyVoiceCallActive(this.ctx, autoScheduleSessionId, preferredAgent)) return { ok: false, reason: 'voice-active' }
     return { ok: true, settings, preferredAgent }
   }
 
@@ -689,55 +688,30 @@ export class CompanionLifeScheduler {
     let dreamSkippedWithoutLlm = false
     let dreamOutcome: unknown
     try {
-      if (typeof memoryConsolidate.hasUnconsolidatedCues === 'function') {
-        try {
-          const hasCues: unknown = memoryConsolidate.hasUnconsolidatedCues(targetSessionId)
-          if (hasCues === false) {
-            let needsHygiene = false
-            if (typeof memoryConsolidate.needsHygieneConsolidation === 'function') {
-              try {
-                needsHygiene = memoryConsolidate.needsHygieneConsolidation(targetSessionId) === true
-              } catch (hygieneProbeError) {
-                this.ctx.logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
-              }
-            }
-            if (!needsHygiene) return false
-          }
-        } catch (probeError) {
-          this.ctx.logger.debug('companion: dream precheck probe skipped: %s', probeError)
-        }
-      }
+      if (!hasPendingDreamConsolidationWork(memoryConsolidate, targetSessionId, this.ctx.logger)) return false
       if (arbiter !== undefined) {
         const dreamAgent = this.findLiveRoot(targetSessionId) ?? this.resolvePreferredAgent(null)
-        const defaultModel = readDefaultModelSelectionService(dreamAgent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
-        const selection = defaultModel?.currentSelection()
-        const provider = dreamAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
-        const modelId = dreamAgent?.options.model?.trim() || selection?.model?.trim() || ''
-        const llmSvc = readLlmService(dreamAgent?.ctx) ?? readLlmService(this.ctx)
-        if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
-          this.ctx.logger.debug('companion: dream model capability probe unavailable (fail-closed)')
-          return false
-        }
-        let hasReasoningCapability = false
-        let reasoningEfforts: readonly string[] = []
-        try {
-          const { signal: probeSignal } = this.createSilentSignal()
-          const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, probeSignal))
-          if (typeof info !== 'object' || info === null) return false
-          const caps = extractReasoningModelCapabilities(info)
-          hasReasoningCapability = caps.hasReasoningCapability
-          reasoningEfforts = caps.reasoningEfforts
-        } catch (infoError: unknown) {
+        const { signal: probeSignal } = this.createSilentSignal()
+        const probed = await probeAuxiliaryModelCapabilities({
+          ctx: this.ctx,
+          slot: bindDreamAuxiliarySlot(this.ctx),
+          preferredAgent: dreamAgent,
+          signal: probeSignal,
+        }).catch((infoError: unknown) => {
           this.ctx.logger.debug('companion: dream resolveModelInfo fail-closed: %s', infoError)
+          return { ok: false as const, reason: 'resolve-failed' as const }
+        })
+        if (!probed.ok) {
+          this.ctx.logger.debug('companion: dream model capability probe unavailable (%s, fail-closed)', probed.reason)
           return false
         }
         const permitNow = Math.max(now, Date.now())
         const permit = arbiter.acquireBackgroundLlmPermit({
           kind: 'memory-dream',
           allowReasoningModels: false,
-          modelId,
-          hasReasoningCapability,
-          reasoningEfforts,
+          modelId: probed.modelId,
+          hasReasoningCapability: probed.hasReasoningCapability,
+          reasoningEfforts: probed.reasoningEfforts,
           lens: readMemorySessionLens(this.ctx, targetSessionId),
           estimatedTokens: DEFAULT_DREAM_ESTIMATED_TOKENS,
           nowMs: permitNow,
@@ -844,22 +818,28 @@ export class CompanionLifeScheduler {
       this.telemetry.recordSkip('l0_focus', safeNow); this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS); return
     }
     const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) {
+    if (isAnyVoiceCallActive(this.ctx, autoScheduleSessionId, preferredAgent)) {
       this.telemetry.recordSkip('dnd', safeNow); this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS); return
     }
-    const initialModelKey = readSilentModelKey(this.ctx, preferredAgent)
+    const { signal: checkModelSignal, timeoutSignal: checkModelTimeout } = this.createSilentSignal()
     if (this.suppressedConfigError !== undefined) {
-      if (this.suppressedConfigError.day === today && this.suppressedConfigError.modelKey === initialModelKey) {
-        this.suppressedConfigError = {
-          ...this.suppressedConfigError,
-          deferUntil: Math.max(this.suppressedConfigError.deferUntil, nextLocalMidnight(safeNow)),
+      if (this.suppressedConfigError.day === today) {
+        const initialModelKey = await raceAbortSignal(
+          resolveSilentModelKey(this.ctx, preferredAgent, checkModelSignal),
+          checkModelTimeout,
+          'companion: silent model availability check timed out',
+        )
+        if (this.suppressedConfigError.modelKey === initialModelKey) {
+          this.suppressedConfigError = {
+            ...this.suppressedConfigError,
+            deferUntil: Math.max(this.suppressedConfigError.deferUntil, nextLocalMidnight(safeNow)),
+          }
+          this.telemetry.recordSkip('model_error', safeNow, this.suppressedConfigError.message)
+          return
         }
-        this.telemetry.recordSkip('model_error', safeNow, this.suppressedConfigError.message)
-        return
       }
       this.suppressedConfigError = undefined
     }
-    const { signal: checkModelSignal, timeoutSignal: checkModelTimeout } = this.createSilentSignal()
     const modelCheck = await raceAbortSignal(
       inspectSilentModelAvailability(this.ctx, preferredAgent, checkModelSignal),
       checkModelTimeout,
@@ -935,11 +915,16 @@ export class CompanionLifeScheduler {
         return 'proceed'
       }
       const latestAgent = this.resolvePreferredAgent(latestAuto.autoScheduleSessionId)
-      if (this.isAnyVoiceActive(latestAuto.autoScheduleSessionId, latestAgent)) {
+      if (isAnyVoiceCallActive(this.ctx, latestAuto.autoScheduleSessionId, latestAgent)) {
         this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
         return 'proceed'
       }
-      const latestModelKey = readSilentModelKey(this.ctx, latestAgent)
+      const { signal: keySignal, timeoutSignal: keyTimeout } = this.createSilentSignal()
+      const latestModelKey = await raceAbortSignal(
+        resolveSilentModelKey(this.ctx, latestAgent, keySignal),
+        keyTimeout,
+        'companion: silent model availability check timed out',
+      )
       if (
         this.suppressedConfigError !== undefined
         && this.suppressedConfigError.day === today
@@ -1026,13 +1011,7 @@ export class CompanionLifeScheduler {
       && !isVoiceCallActive(this.ctx, postAuto.autoScheduleSessionId ?? undefined)
       && !isVoiceCallActive(this.ctx) && hour >= postSettings.diaryHour) {
       const memoryConsolidate = readMemoryConsolidateService(this.ctx)
-      let pendingPetIds: readonly unknown[] = []
-      if (memoryConsolidate !== undefined && typeof memoryConsolidate.listPendingPetSessionIds === 'function') {
-        try {
-          const rawPetIds: unknown = memoryConsolidate.listPendingPetSessionIds()
-          if (Array.isArray(rawPetIds)) pendingPetIds = rawPetIds
-        } catch (error) { this.ctx.logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error) }
-      }
+      const pendingPetIds = listPendingPetDreamSessionIds(memoryConsolidate, this.ctx.logger)
       const candidateIds = collectDreamCandidateIds({
         autoScheduleSessionId: postAuto.autoScheduleSessionId,
         liveRootIds: this.liveRoots().map(root => root.session.id),

@@ -2,10 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PetPage, type PetPageProps } from '../src/client/PetPage.tsx'
+import { isPetRevisionConflictError } from '../src/client/usePetProfileDraft.ts'
 import { NS, zh } from '../src/client/locales.ts'
 import { petFixture } from './fixture.client.ts'
 import { createTestPetPageProps } from './test-pet-page-props.client.ts'
 import type { PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { PetCollectionView, SelectedPetView } from '../src/client/types.ts'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
@@ -58,7 +60,7 @@ it('hides stale pets after collection failure and offers an explicit retry', () 
   const f = collectionFixture()
   f.props.useCollectionStatus = select => select('failed')
   render(<PetPage {...f.props} />)
-  expect(screen.getByRole('alert').textContent).toContain('宠物列表连接已中断')
+  expect(screen.getByRole('alert').textContent).toContain(zh.collectionReadFailed)
   expect(screen.queryByRole('button', { name: '选择宠物 小鱼' })).toBeNull()
   expect(screen.queryByRole('textbox', { name: zh.petName })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: zh.retryCollection }))
@@ -430,8 +432,10 @@ it('asks for confirmation and only removes the selected unreferenced appearance 
   ]))
   const remove = vi.fn(() => Promise.resolve())
   render(<PetPage {...f.props} listCustomAppearances={list} removeCustomAppearance={remove} />)
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '读取自定义形象' })) })
-  expect(screen.getByRole('button', { name: '删除形象 standing · 1' })).toHaveProperty('disabled', true)
+  expect(screen.queryByRole('button', { name: zh.loadCustomAppearances })).toBeNull()
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: '删除形象 standing · 1' })).toHaveProperty('disabled', true)
+  })
   fireEvent.click(screen.getByRole('button', { name: '删除形象 unused · 2' }))
   expect(remove).not.toHaveBeenCalled()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认删除形象' })) })
@@ -584,23 +588,18 @@ it('saves automatic whisper intervals and rejects an invalid interval', async ()
   expect(screen.getByRole('button', { name: zh.save })).toHaveProperty('disabled', true)
 })
 
-it('keeps daily controls visible and groups advanced pet preferences behind disclosures', () => {
+it('renders core and advanced pet settings directly without nested <details> disclosures', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
   for (const label of [zh.petName, zh.petSize, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
     expect(screen.getByLabelText(label).closest('details')).toBeNull()
   }
   for (const label of [zh.sizeAndMargins, zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
-    const summary = screen.getByText(label).closest('summary')!
-    const group = summary.closest('details')!
-    expect(group.open).toBe(false)
-    fireEvent.click(summary)
-    expect(group.open).toBe(true)
-    fireEvent.click(summary)
-    expect(group.open).toBe(false)
+    expect(screen.getByText(label).closest('details')).toBeNull()
   }
-  expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')?.open).toBe(false)
-  expect(screen.getByLabelText(zh.screenLimit).closest('details')?.open).toBe(false)
+  expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')).toBeNull()
+  expect(screen.getByLabelText(zh.screenLimit).closest('details')).toBeNull()
+  expect(document.querySelectorAll('details')).toHaveLength(0)
   expect(screen.queryByText('拖文件喂桌宠')).toBeNull()
 })
 
@@ -624,15 +623,35 @@ it('hides unsupported placeholders in the legacy pet view while keeping implemen
 it('leaves supported pet behavior toggles editable', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
-  expect(screen.getByRole('checkbox', { name: zh.workFeature })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('checkbox', { name: zh.topBounce })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('checkbox', { name: zh.collisionShake })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('checkbox', { name: zh.clickSound })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('checkbox', { name: zh.systemNotify })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toHaveProperty('disabled', false)
-  expect(screen.queryByRole('checkbox', { name: '系统托盘' })).toBeNull()
-  expect(screen.queryByRole('checkbox', { name: '摇一摇抛出' })).toBeNull()
-  expect(screen.queryByRole('checkbox', { name: '倾斜控制重力' })).toBeNull()
+  expect(screen.getByRole('switch', { name: zh.workFeature })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('switch', { name: zh.topBounce })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('switch', { name: zh.collisionShake })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('switch', { name: zh.clickSound })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('switch', { name: zh.systemNotify })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('switch', { name: zh.lockScreen })).toHaveProperty('disabled', false)
+  expect(screen.queryByRole('switch', { name: '系统托盘' })).toBeNull()
+  expect(screen.queryByRole('switch', { name: '摇一摇抛出' })).toBeNull()
+  expect(screen.queryByRole('switch', { name: '倾斜控制重力' })).toBeNull()
+})
+
+it('collapses desktop-only toggles and placement into one summary in web carrier mode while keeping clickSound editable', () => {
+  const f = fixture()
+  f.props.desktopAvailable = true
+  f.props.isWebCarrier = true
+  render(<PetPage {...f.props} />)
+  expect(screen.getByRole('switch', { name: zh.clickSound })).toHaveProperty('disabled', false)
+  expect(screen.getByText(zh.webDesktopOnlySummaryTitle)).toBeTruthy()
+  expect(screen.queryByText(zh.petList)).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.systemNotify })).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.lockScreen })).toBeNull()
+  expect(screen.queryByRole('spinbutton', { name: zh.x })).toBeNull()
+  expect(screen.queryByRole('spinbutton', { name: zh.y })).toBeNull()
+  expect(screen.queryByRole('button', { name: zh.savePlacement })).toBeNull()
+  expect(screen.queryByRole('button', { name: zh.voiceHotkeyLabel })).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.ambientSightEnabled })).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.desktopWatchEnabled })).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.edgePeekEnabled })).toBeNull()
+  expect(screen.queryByRole('switch', { name: zh.windowSupervisorEnabled })).toBeNull()
 })
 
 it.each([
@@ -731,7 +750,7 @@ it('retains a conflicted draft until the user explicitly reloads the latest prof
   expect(f.configure.mock.lastCall?.[2]).toBeInstanceOf(AbortSignal)
   expect(screen.getByRole('textbox', { name: zh.petName })).toHaveProperty('value', '草稿名字')
   expect(screen.queryByRole('button', { name: '放弃草稿并加载最新设置' })).toBeNull()
-  expect(screen.getByText('设置已在别处更改。请先保存需要的草稿内容，重新打开设置后再修改。')).toBeTruthy()
+  expect(screen.getByText(zh.profileConflictHint)).toBeTruthy()
   mounted.unmount()
   render(<PetPage {...f.props} />)
   expect(screen.getByRole('textbox', { name: zh.petName })).toHaveProperty('value', '外部名字')
@@ -809,7 +828,7 @@ it('reports the confirmed action pack only after matching appearance is publishe
   f.props.importBuiltinPetAppearance = vi.fn(async () => ({ ...f.view, pendingAppearance: pending }))
   const mounted = render(<PetPage {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '使用大肥鱼完整动作' }))
-  await screen.findByText('正在切换形象，确认显示成功后生效。')
+  await screen.findByText(zh.prepared)
   f.view.pendingAppearance = pending
   mounted.rerender(<PetPage {...f.props} />)
   f.view.pendingAppearance = null
@@ -825,7 +844,7 @@ it('does not treat a discarded pending appearance as success', async () => {
   f.props.importBuiltinPetAppearance = vi.fn(async () => ({ ...f.view, pendingAppearance: pending }))
   const mounted = render(<PetPage {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '使用大肥鱼完整动作' }))
-  await screen.findByText('正在切换形象，确认显示成功后生效。')
+  await screen.findByText(zh.prepared)
   f.view.pendingAppearance = pending
   mounted.rerender(<PetPage {...f.props} />)
   f.view.pendingAppearance = null
@@ -841,7 +860,7 @@ it('bounds waiting when the candidate subscription is never observed', async () 
   try {
     render(<PetPage {...f.props} />)
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '使用大肥鱼完整动作' })) })
-    expect(screen.getByText('正在切换形象，确认显示成功后生效。')).toBeTruthy()
+    expect(screen.getByText(zh.prepared)).toBeTruthy()
     await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
     expect(screen.getByText('尚未收到结果，请检查当前形象后重试。')).toBeTruthy()
   } finally { vi.useRealTimers() }
@@ -859,7 +878,7 @@ it('does not time out a candidate that is still pending', async () => {
     mounted.rerender(<PetPage {...f.props} />)
     await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
     expect(screen.queryByText('尚未收到结果，请检查当前形象后重试。')).toBeNull()
-    expect(screen.getByText('正在切换形象，确认显示成功后生效。')).toBeTruthy()
+    expect(screen.getByText(zh.prepared)).toBeTruthy()
   } finally { vi.useRealTimers() }
 })
 
@@ -914,7 +933,7 @@ it('does not bind a stage when the confirmation was cancelled or its revision ch
   f.view.growth.stages = [{ id: 'young', label: '幼年', appearanceId: 'old', appearanceVersion: '1' }]
   const mounted = render(<PetPage {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '使用当前形象 幼年' }))
-  fireEvent.click(within(screen.getByText('查看原形象信息').parentElement!.parentElement!).getByRole('button', { name: '取消' }))
+  fireEvent.click(within(screen.getByRole('button', { name: '确认使用当前形象 幼年' }).parentElement!).getByRole('button', { name: '取消' }))
   expect(f.configure).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: '使用当前形象 幼年' }))
   f.view.revision++
@@ -929,7 +948,7 @@ it('explains how to restore a replaced stage appearance and reports stale confir
   f.view.growth.stages = [{ id: 'young', label: '幼年', appearanceId: 'old', appearanceVersion: '1' }]
   const mounted = render(<PetPage {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '使用当前形象 幼年' }))
-  expect(screen.getByText(/先用原形象标识和版本重新选择形象/)).toBeTruthy()
+  expect(screen.getByText(zh.bindStageHint)).toBeTruthy()
   f.view.revision++
   mounted.rerender(<PetPage {...f.props} />)
   expect(screen.getByText('设置已变化，请取消后重试。')).toBeTruthy()
@@ -979,4 +998,61 @@ it('advances base revision across background placement updates so custom greetin
     lines: ['自定义开场 来啦'],
   })
   expect(f.configure.mock.lastCall?.[1]).toBe(9)
+})
+
+it('detects structured pet/revision-conflict codes and manages revisionConflict state lifecycle', async () => {
+  expect(isPetRevisionConflictError(new RemoteError('pet/revision-conflict', '版本已更新', {}))).toBe(true)
+  expect(isPetRevisionConflictError(new RemoteError('gateway/internal', 'pet: revision conflict', {}))).toBe(false)
+  expect(isPetRevisionConflictError({ code: 'pet/revision-conflict', message: 'conflict' })).toBe(true)
+  expect(isPetRevisionConflictError(new Error('wrapped', { cause: { code: 'pet/revision-conflict', isDSHRemoteError: true } }))).toBe(true)
+  expect(isPetRevisionConflictError(new Error('pet: revision conflict'))).toBe(true)
+  expect(isPetRevisionConflictError(new Error('network down'))).toBe(false)
+
+  const f = fixture()
+  f.configure
+    .mockRejectedValueOnce(new RemoteError('pet/revision-conflict', '状态已变更', {}))
+    .mockResolvedValueOnce({ ...f.view, revision: 4, profile: { ...f.view.profile, name: '保存成功' } })
+  render(<PetPage {...f.props} />)
+  fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '草稿名' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.save })) })
+  expect(screen.getByText(zh.profileConflictHint)).toBeTruthy()
+
+  // Successful retry clears revisionConflict hint.
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.save })) })
+  expect(screen.queryByText(zh.profileConflictHint)).toBeNull()
+
+  // Discard resets revisionConflict when a conflict is active.
+  f.configure.mockRejectedValueOnce(new RemoteError('pet/revision-conflict', '再次冲突', {}))
+  fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '新草稿' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.save })) })
+  expect(screen.getByText(zh.profileConflictHint)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: zh.discardChanges }))
+  expect(screen.queryByText(zh.profileConflictHint)).toBeNull()
+})
+
+it('clears profileConflictHint when a subsequent page action runs after pet/revision-conflict', async () => {
+  const f = fixture()
+  f.props.desktopAvailable = true
+  f.view.enabled = false
+  f.view.appearance = { id: 'fish', version: '1', revision: 1, actions: [] }
+  f.configure
+    .mockRejectedValueOnce(new RemoteError('pet/revision-conflict', '状态已变更', {}))
+    .mockResolvedValueOnce({ ...f.view, revision: 4, enabled: true })
+    .mockRejectedValueOnce(new RemoteError('pet/revision-conflict', '再次冲突', {}))
+    .mockRejectedValueOnce(new Error('network down'))
+  render(<PetPage {...f.props} />)
+
+  fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '草稿名' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.save })) })
+  expect(screen.getByText(zh.profileConflictHint)).toBeTruthy()
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.show })) })
+  expect(screen.queryByText(zh.profileConflictHint)).toBeNull()
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.save })) })
+  expect(screen.getByText(zh.profileConflictHint)).toBeTruthy()
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.show })) })
+  expect(screen.queryByText(zh.profileConflictHint)).toBeNull()
+  expect(screen.getByText('network down')).toBeTruthy()
 })

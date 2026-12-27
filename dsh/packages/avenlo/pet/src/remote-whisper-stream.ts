@@ -2,14 +2,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { subscribeAvenloMemoryChanged } from '@deepseek-ai/dsh-plugin-state'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { SESSION_QUERY_READ_WINDOW_MAX } from '@deepseek-ai/dsh-session-query'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { parsePetId } from './collection.ts'
 import {
-  checkPetBackgroundLlmPermit, debugPetOptionalError, isIncognitoPetSession,
-  readCompanionAmbient, readCompanionPersonaContext, recordPetBackgroundLlmUsage,
+  checkPetBackgroundLlmPermit, debugPetOptionalError,
+  readCompanionAmbient, readCompanionPersonaContext, readPetSessionMemoryLens, recordPetBackgroundLlmUsage,
   releasePetBackgroundLlmPermit,
 } from './ephemeral-chat.ts'
 import type { EphemeralChatFlightCoordinator } from './ephemeral-chat-flight.ts'
@@ -296,14 +296,15 @@ export async function executeStartWhisper(
           const snapshot = await readWhisperRecent(deps.ctx, agent, workSignal)
           if (!snapshot || !snapshot.isCurrent()) throw new Error('pet: whisper context unavailable')
           if (!automaticAllowed()) throw new Error('pet: automatic whisper suppressed while silent')
-          const incognito = isIncognitoPetSession(deps.ctx, String(sessionId))
+          const lens = readPetSessionMemoryLens(deps.ctx, String(sessionId))
+          const incognito = lens === 'incognito'
           if (automaticLease !== undefined && incognito) throw new Error('pet: automatic whisper blocked (incognito_lens)')
-          // 0.4 显式构造 system 并严格执行 incognito 隐私隔离（无痕模式下不注入个人人设、搭子日常或跨会话历史）。
+          // 0.4 显式构造 system 并严格执行 incognito/workspace 隐私隔离。
           const previousWhisper = automaticLease === undefined ? undefined : deps.store.previousWhisperText(id, agent.session)
           const recentWhispers = incognito ? [] : deps.store.recentWhisperLinesFor(agent.session, 6)
-          const ambient = incognito ? undefined : readCompanionAmbient(deps.ctx, String(sessionId))
-          const personaContext = incognito ? undefined : readCompanionPersonaContext(deps.ctx, String(sessionId))
-          const upcomingTodos = incognito ? [] : deps.todos.cachedUpcoming(2)
+          const ambient = readCompanionAmbient(deps.ctx, String(sessionId), lens)
+          const personaContext = readCompanionPersonaContext(deps.ctx, String(sessionId), undefined, lens)
+          const upcomingTodos = lens === 'full' ? deps.todos.cachedUpcoming(2) : []
           const context = buildWhisperContextJson({
             recent: incognito ? [] : snapshot.recent,
             previousWhisper,
@@ -430,7 +431,7 @@ export function warmupTodoCache(ctx: Context, todos: TodoStore, lifetime: AbortS
 
 /** Subscribe to memory forget/revert events to purge tombstoned ephemeral chat entries. */
 export function attachRemoteMemoryTombstoneSync(ctx: Context, ephemeralFlight: EphemeralChatFlightCoordinator): void {
-  subscribeAvenloMemoryChanged(ctx, (detail) => {
+  PluginState.subscribeAvenloMemoryChanged(ctx, (detail) => {
     const memCtx = ctx.get('avenloMemoryContext') as {
       isTombstoned?: (text: string, scope?: string, options?: { readonly sessionId?: string }) => boolean
     } | undefined

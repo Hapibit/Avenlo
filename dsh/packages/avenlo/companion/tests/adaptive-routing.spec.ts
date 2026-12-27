@@ -9,7 +9,12 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
-import { installModelSelection, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
+import {
+  installModelSelection,
+  modelSelectionProjectionDefinition,
+  type PreStepEffortDecision,
+  type SourcedModelSelection,
+} from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   LlmAdapter,
@@ -48,16 +53,29 @@ afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
 })
 
-function runAgentRequest(ctx: Context, agent: unknown, reasoningEffort: string, turn = 1, step = 1) {
-  return ctx.serial('agent/request', {
+function runPreStep(
+  ctx: Context,
+  agent: unknown,
+  reasoningEffort?: string,
+  turn = 1,
+  step = 1,
+  effortSource?: 'user' | 'default' | 'auto',
+) {
+  const selection: SourcedModelSelection = {
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) }),
+    ...(effortSource === undefined ? {} : { effortSource }),
+  }
+  return ctx.serial('agent/pre-step', {
     agent: agent as never,
+    messages: [],
     turn,
     step,
     signal: new AbortController().signal,
+    modelSelection: selection,
   }, async () => ({
-    provider: 'deepseek',
-    model: 'deepseek-flash',
-    reasoningEffort: ReasoningEffortId(reasoningEffort),
+    kind: 'enter' as const,
     messages: [],
   }))
 }
@@ -1637,16 +1655,10 @@ describe('Adaptive reasoning-effort routing', () => {
     }, async () => ({
       kind: 'enter' as const,
       messages: [createUserMessage({ content: [{ type: 'text', text: '   ' }], source: { kind: 'user' } })],
-    }))).resolves.toMatchObject({ kind: 'enter' })
-
-    const statusSpy = vi.spyOn(minAgent, 'status', 'get').mockReturnValue('running')
-    await expect(bareCtx.serial('agent/request', {
-      agent: minAgent,
-      turn: 1,
-      step: 1,
-      signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh' })
-    statusSpy.mockRestore()
+    }))).resolves.toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true },
+    })
 
     for (let i = 0; i < 260; i += 1) {
       bareEmitter.emit('session/event', { id: SessionId(`lru-${i}`) }, { type: 'plan/mode', seq: 0, time: 0, data: { active: false } })
@@ -1689,68 +1701,74 @@ describe('Adaptive reasoning-effort routing', () => {
     await edgeCtx.plugin(adaptiveRouting, { mediumEffortOrder: ['nonexistent'] })
 
     const reqForEdge = (userText: string, model = 'deepseek-flash', step = 1, turn = 1) => {
+      const msg = createUserMessage({ content: [{ type: 'text', text: userText }], source: { kind: 'user' } })
       const edgeEmitter: { emit(name: string, ...args: unknown[]): void } = edgeCtx
       edgeEmitter.emit('agent/inbox/claimed', {
         agent: minAgent,
         turn,
-        message: createUserMessage({ content: [{ type: 'text', text: userText }], source: { kind: 'user' } }),
+        message: msg,
       })
-      return edgeCtx.serial('agent/request', {
+      return edgeCtx.serial('agent/pre-step', {
         agent: minAgent,
+        messages: [msg],
         turn,
         step,
         signal: new AbortController().signal,
-      }, async () => ({ provider: 'deepseek', model, messages: [] }))
+        modelSelection: { provider: 'deepseek', model },
+      }, async () => ({ kind: 'enter' as const, messages: [msg] }))
     }
 
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
 
     projectionState['plan'] = { ownActive: true }
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
 
     projectionState['plan'] = { ownWanted: true }
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
 
     projectionState['plan'] = { running: { wanted: true } }
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
 
     projectionState['plan'] = {}
     projectionState['goal'] = { current: 'invalid' }
     projectionState['modelSelection'] = { lastUsed: { provider: 1 }, pending: null }
     projectionState['avenloAdaptiveRouting'] = null
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'low', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'low', preserveExplicitEffort: true } })
 
     projectionState['goal'] = { current: null }
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'low', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'low', preserveExplicitEffort: true } })
 
     presetServiceRestrict = true
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
     presetServiceRestrict = false
 
     rootPlanRestrict = true
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
     rootPlanRestrict = false
 
     agentPlanRestrict = true
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
     agentPlanRestrict = false
 
     agentPlanPending = true
-    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralReasoningEffort: 'xhigh', preserveExplicitEffort: true })
+    await expect(reqForEdge('你好')).resolves.toMatchObject({ ephemeralEffort: { effort: 'xhigh', preserveExplicitEffort: true } })
     agentPlanPending = false
 
     // Explicit downstream reasoningEffort override without model/selection -> preserveExplicitEffort leaves it untouched.
-    await expect(edgeCtx.serial('agent/request', {
+    const explicitDownstream = await edgeCtx.serial('agent/pre-step', {
       agent: minAgent,
+      messages: [],
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: ReasoningEffortId('medium'), messages: [] }))).resolves.toMatchObject({ reasoningEffort: 'medium' })
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: ReasoningEffortId('medium') },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect((explicitDownstream as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
-    // UNKNOWN_MODEL LlmError returns baseConfig untouched; fatal error rejects; no-default-medium triggers chosenEffort===undefined.
-    await expect(reqForEdge('你好', 'unknown-err')).resolves.toMatchObject({ model: 'unknown-err' })
+    // UNKNOWN_MODEL LlmError returns decision untouched; fatal error rejects; no-default-medium triggers chosenEffort===undefined.
+    expect(((await reqForEdge('你好', 'unknown-err')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
     await expect(reqForEdge('你好', 'fatal-err')).rejects.toThrow('fatal')
-    await expect(reqForEdge('修改一下按钮文案', 'no-default-medium')).resolves.toMatchObject({ model: 'no-default-medium' })
+    expect(((await reqForEdge('修改一下按钮文案', 'no-default-medium')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
     // Disabled plugin + non-function sessionProjections
     const disabledCtx = new Context()
@@ -1760,40 +1778,41 @@ describe('Adaptive reasoning-effort routing', () => {
     disabledProvider.provide('agents', stubAgentsRegistry([minAgent]))
     disabledProvider.provide('llm', helperCtx.llm)
     await disabledCtx.plugin(adaptiveRouting, { enabled: false, rootAgentsOnly: false })
-    await expect(disabledCtx.serial('agent/request', {
+    const disabledRes = await disabledCtx.serial('agent/pre-step', {
       agent: minAgent,
+      messages: [],
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ model: 'deepseek-flash' })
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect((disabledRes as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
-    // rootAgentsOnly: false + missing provider + active step=0 + missing agents service
+    // rootAgentsOnly: false + missing provider + step=0 + missing agents service
     const minimalCtx = new Context()
     cleanups.push(() => minimalCtx.fiber.dispose())
     const minimalProvider: { provide(name: string, value: unknown): void } = minimalCtx
     minimalProvider.provide('agents', stubAgentsRegistry([minAgent]))
     minimalProvider.provide('llm', helperCtx.llm)
     await minimalCtx.plugin(adaptiveRouting, { rootAgentsOnly: false })
-    await expect(minimalCtx.serial('agent/request', {
+    const emptyRouteRes = await minimalCtx.serial('agent/pre-step', {
       agent: minAgent,
+      messages: [],
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection: { provider: '', model: '' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect((emptyRouteRes as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
+    const stepZeroRes = await minimalCtx.serial('agent/pre-step', {
+      agent: minAgent,
+      messages: [],
       turn: 1,
       step: 0,
       signal: new AbortController().signal,
-    }, async () => ({ provider: '', model: '', messages: [] }))).resolves.toMatchObject({ provider: '' })
-    await expect(minimalCtx.serial('agent/request', {
-      agent: minAgent,
-      turn: 1,
-      step: 0,
-      signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ provider: 'deepseek' })
-    const statusSpy2 = vi.spyOn(minAgent, 'status', 'get').mockReturnValue('running')
-    await expect(minimalCtx.serial('agent/request', {
-      agent: minAgent,
-      turn: 1,
-      step: 0,
-      signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ provider: 'deepseek' })
-    statusSpy2.mockRestore()
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect((stepZeroRes as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
     // Non-function stateOf on active sessionProjections
     const noStateOfCtx = new Context()
@@ -1809,12 +1828,16 @@ describe('Adaptive reasoning-effort routing', () => {
       turn: 1,
       message: createUserMessage({ content: [{ type: 'text', text: '早安' }], source: { kind: 'user' } }),
     })
-    await expect(noStateOfCtx.serial('agent/request', {
+    await expect(noStateOfCtx.serial('agent/pre-step', {
       agent: minAgent,
+      messages: [],
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ ephemeralReasoningEffort: 'low' })
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))).resolves.toMatchObject({
+      ephemeralEffort: { effort: 'low', preserveExplicitEffort: true },
+    })
 
     const noAgentsCtx = new Context()
     cleanups.push(() => noAgentsCtx.fiber.dispose())
@@ -1822,12 +1845,15 @@ describe('Adaptive reasoning-effort routing', () => {
     noAgentsProvider.provide('agents', undefined)
     noAgentsProvider.provide('llm', helperCtx.llm)
     await noAgentsCtx.plugin(adaptiveRouting, { rootAgentsOnly: true })
-    await expect(noAgentsCtx.serial('agent/request', {
+    const noAgentsRes = await noAgentsCtx.serial('agent/pre-step', {
       agent: minAgent,
+      messages: [],
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-    }, async () => ({ provider: 'deepseek', model: 'deepseek-flash', messages: [] }))).resolves.toMatchObject({ provider: 'deepseek' })
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect((noAgentsRes as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
   })
 
   it('rescues high-value non-code plain-language short prompts from light tier while keeping pure chat light', () => {
@@ -2375,19 +2401,34 @@ describe('Adaptive reasoning-effort routing', () => {
     })
     await baseCtx.plugin(adaptiveRouting)
 
-    const runReq = (reasoningEffort: string) => runAgentRequest(baseCtx, stubAgent, reasoningEffort)
+    const runReq = (reasoningEffort: string, effortSource?: 'user' | 'default' | 'auto') =>
+      runPreStep(baseCtx, stubAgent, reasoningEffort, 1, 1, effortSource)
 
     // Same-route pre-commit explicit selection ('xhigh') overrides earlier default ('medium') and stays locked.
     pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'xhigh' }
-    await expect(runReq('xhigh')).resolves.toMatchObject({ reasoningEffort: 'xhigh' })
+    expect(((await runReq('xhigh')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
-    // Explicit effortSource: 'explicit' stays locked even when matching previous default effort.
+    // Canonical effortSource: 'user' stays locked even when matching previous default effort ('medium').
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'user' }
+    expect(((await runReq('medium', 'user')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
+    expect(((await runReq('medium')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
+
+    // Legacy effortSource: 'explicit' remains locked for backwards compatibility.
     pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'explicit' }
-    await expect(runReq('medium')).resolves.toMatchObject({ reasoningEffort: 'medium' })
+    expect(((await runReq('medium')) as PreStepEffortDecision).ephemeralEffort).toBeUndefined()
 
-    // Explicit effortSource: 'default' unlocks routing via ephemeralReasoningEffort.
+    // Explicit effortSource: 'default' and 'auto' unlock routing via non-deprecated pre-step ephemeralEffort.
     pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'high', effortSource: 'default' }
-    await expect(runReq('high')).resolves.toMatchObject({ reasoningEffort: 'high', ephemeralReasoningEffort: 'low' })
+    await expect(runReq('high', 'default')).resolves.toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: { effort: 'low', preserveExplicitEffort: true },
+    })
+
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'high', effortSource: 'auto' }
+    await expect(runReq('high', 'auto')).resolves.toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: { effort: 'low', preserveExplicitEffort: true },
+    })
 
     // Stripped effortSource matching lastDefaultEffort ('medium') stays unlocked (test on a fresh session to avoid prior baseline).
     projState.lastDefaultEffort = 'medium'
@@ -2399,17 +2440,10 @@ describe('Adaptive reasoning-effort routing', () => {
     const freshAgent = { id: freshSession.id, status: 'running', session: freshSession, ctx: baseCtx }
     rootsList.push(freshAgent)
     pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium' }
-    await expect(baseCtx.serial('agent/request', {
-      agent: freshAgent as never,
-      turn: 1,
-      step: 1,
-      signal: new AbortController().signal,
-    }, async () => ({
-      provider: 'deepseek',
-      model: 'deepseek-flash',
-      reasoningEffort: ReasoningEffortId('medium'),
-      messages: [],
-    }))).resolves.toMatchObject({ reasoningEffort: 'medium', ephemeralReasoningEffort: 'low' })
+    await expect(runPreStep(baseCtx, freshAgent, 'medium')).resolves.toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: { effort: 'low', preserveExplicitEffort: true },
+    })
   })
 
   it('folds explicit vs adapter-default reasoningEffort cleanly through 0.4 modelSelectionProjectionDefinition', async () => {
@@ -2468,5 +2502,205 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(msState.pending).toEqual({
       provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium',
     })
+  })
+
+  it('preserves inner pre-step ephemeralEffort overrides unchanged and prevents stale probe rejections from evicting newer modelInfoCache entries', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+
+    const probe1 = Promise.withResolvers<LlmResolvedModelInfo>()
+    const probe2 = Promise.withResolvers<LlmResolvedModelInfo>()
+    let resolveCount = 0
+    const modelInfo: LlmResolvedModelInfo = {
+      provider: 'deepseek',
+      id: 'deepseek-flash',
+      name: 'DeepSeek Flash',
+      reasoning: {
+        defaultEffort: ReasoningEffortId('high'),
+        efforts: [...FIVE_LEVEL_EFFORTS],
+      },
+    }
+
+    const stubSession = {
+      id: SessionId('adaptive-ephemeral-and-cache-race'),
+      header: { origin: 'root' as const },
+      requestHeader: () => undefined,
+    }
+    const stubAgent = { id: stubSession.id, status: 'running', session: stubSession, ctx }
+    const mutableCtx: { provide(name: string, value: unknown): void; emit(name: string, ...args: unknown[]): void } = ctx
+    mutableCtx.provide('llm', {
+      resolveModelInfo: () => {
+        resolveCount += 1
+        if (resolveCount === 1) return probe1.promise
+        if (resolveCount === 2) return probe2.promise
+        return Promise.resolve(modelInfo)
+      },
+    })
+    mutableCtx.provide('agents', stubAgentsRegistry([stubAgent]))
+    mutableCtx.provide('sessionProjections', {
+      register: () => () => {},
+      stateOf: (_s: unknown, key: string) => {
+        if (key === 'avenloAdaptiveRouting') {
+          return {
+            route: { provider: 'deepseek', model: 'deepseek-flash' },
+            explicitUserEffort: null,
+            explicitRoute: null,
+            lastDefaultEffort: null,
+            lastHeaderRoute: null,
+            lastHeaderEffort: null,
+            lastUserText: '请排查这个并发 race condition 并重构架构',
+            activeTurn: 1,
+            turnToolNames: [],
+            turnErrorCount: 0,
+            currentStepToolNames: [],
+            currentStepHadError: false,
+            lastStepToolNames: [],
+            lastStepHadError: false,
+            writeTargets: [],
+            healthyGuiStepCount: 0,
+            consecutiveGuiErrors: 0,
+          }
+        }
+        return undefined
+      },
+    })
+    await ctx.plugin(adaptiveRouting)
+
+    // 1. Start probe #1 (will reject later), invalidate cache via llm/adapters-updated, and start probe #2.
+    const req1 = ctx.serial('agent/pre-step', {
+      agent: stubAgent as never,
+      messages: [],
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    await vi.waitFor(() => { expect(resolveCount).toBe(1) })
+
+    mutableCtx.emit('llm/adapters-updated')
+
+    const req2 = ctx.serial('agent/pre-step', {
+      agent: stubAgent as never,
+      messages: [],
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    await vi.waitFor(() => { expect(resolveCount).toBe(2) })
+
+    probe2.resolve(modelInfo)
+    await expect(req2).resolves.toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: { effort: 'max', preserveExplicitEffort: true },
+    })
+
+    // Stale probe #1 now rejects: it MUST NOT evict probe #2 from modelInfoCache.
+    probe1.reject(new Error('stale probe failure'))
+    await expect(req1).rejects.toThrow('stale probe failure')
+
+    // 2. Subsequent pre-step with an inner ephemeralEffort (e.g. voice low-latency) returns verbatim without touching modelInfoCache!
+    const innerVoiceDecision: PreStepEffortDecision = {
+      kind: 'enter',
+      messages: [],
+      ephemeralEffort: {
+        effort: ReasoningEffortId('low'),
+        reason: 'voice-call-low-latency',
+        preserveExplicitEffort: false,
+      },
+    }
+    const preserved = await ctx.serial('agent/pre-step', {
+      agent: stubAgent as never,
+      messages: [],
+      turn: 1,
+      step: 2,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: ReasoningEffortId('high') },
+    }, async () => innerVoiceDecision)
+    expect(resolveCount).toBe(2)
+    expect(preserved).toBe(innerVoiceDecision)
+    expect((preserved as PreStepEffortDecision).ephemeralEffort).toEqual({
+      effort: ReasoningEffortId('low'),
+      reason: 'voice-call-low-latency',
+      preserveExplicitEffort: false,
+    })
+  })
+
+  it('uses non-deprecated agent/pre-step ephemeralEffort (zero agent/request hook), respects effortSource="user" lock vs effortSource="default", and preserves voice priority', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctx)
+    const adapter = new MultiModelRoutingAdapter()
+    ctx.llm.registerAdapter(['deepseek'], adapter)
+    const loop = await mountAgentLoopTestHarness(ctx)
+
+    const requestHooksBefore = ctx.events._hooks['agent/request']?.length ?? 0
+    const preStepHooksBefore = ctx.events._hooks['agent/pre-step']?.length ?? 0
+    await ctx.plugin(adaptiveRouting)
+
+    // Zero dependency on deprecated agent/request hook.
+    expect(ctx.events._hooks['agent/pre-step']?.length ?? 0).toBe(preStepHooksBefore + 1)
+    expect(ctx.events._hooks['agent/request']?.length ?? 0).toBe(requestHooksBefore)
+
+    const agent = await loop.create(SessionId('adaptive-pre-step-effort-source'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    installModelSelection(agent.ctx)
+
+    // 1. effortSource: 'default' allows both single-step downgrade ('low') and elevation ('max') across turns.
+    const defaultSel: SourcedModelSelection = {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('high'),
+      effortSource: 'default',
+    }
+    agent.model.select(defaultSel)
+    agent.followup(userMessage('早安呀'))
+    await agent.whenIdle()
+    expect(adapter.requests[0]?.reasoningEffort).toBe('low')
+
+    agent.followup(userMessage('请排查这个并发 race condition 并给出架构重构方案'))
+    await agent.whenIdle()
+    expect(adapter.requests[1]?.reasoningEffort).toBe('max')
+    expect(agent.model.current()).toEqual(defaultSel)
+
+    // 2. effortSource: 'user' locks effort 100% across turns (neither downgraded nor elevated, even on default effort 'high').
+    const userSel: SourcedModelSelection = {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('high'),
+      effortSource: 'user',
+    }
+    agent.model.select(userSel)
+    agent.followup(userMessage('晚安呀'))
+    await agent.whenIdle()
+    expect(adapter.requests[2]?.reasoningEffort).toBe('high')
+
+    agent.followup(userMessage('请排查这个并发 race condition 并给出架构重构方案'))
+    await agent.whenIdle()
+    expect(adapter.requests[3]?.reasoningEffort).toBe('high')
+    expect(agent.model.current()).toEqual(userSel)
+
+    // 3. Unlocking effort resumes adaptive routing cleanly even after an effortSource: 'user' lock.
+    agent.model.select({ provider: 'deepseek', model: 'deepseek-flash' })
+    agent.followup(userMessage('早安呀'))
+    await agent.whenIdle()
+    expect(adapter.requests[4]?.reasoningEffort).toBe('low')
+
+    // 4. Voice priority: an active voice agent/request ephemeral downgrade overrides adaptive-routing's heavy pre-step elevation.
+    const offVoice = agent.ctx.on('agent/request', async (_payload, next) => ({
+      ...await next(),
+      ephemeralReasoningEffort: ReasoningEffortId('low'),
+      ephemeralReasoningReason: 'voice-call-low-latency',
+      preserveExplicitEffort: false,
+    }), { prepend: true })
+    agent.followup(userMessage('请排查这个并发 race condition 并给出架构重构方案'))
+    await agent.whenIdle()
+    offVoice()
+    expect(adapter.requests[5]?.reasoningEffort).toBe('low')
   })
 })

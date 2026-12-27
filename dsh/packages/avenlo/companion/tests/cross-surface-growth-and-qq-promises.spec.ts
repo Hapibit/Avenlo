@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -1322,5 +1323,102 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     sharedCoreDb.notifyDomainChanged('qq', { kind: 'chat' })
     await waitForCondition(() => prepareSpy.mock.calls.length === 2)
     await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 0)
+  })
+
+  it('unblocks auto cross-surface growth when AuxiliaryModel resolves a non-reasoning model and emits token-usage-recorded only on real output/usage', async () => {
+    const home = await makeTempHome('avenlo-growth-aux-and-usage-')
+    vi.stubEnv('DSH_HOME', home)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const now = Date.now()
+
+    const ctx = new Context()
+    const sharedCoreDb = openCompanionCoreDb(dbPath)
+    cleanups.push(async () => {
+      await ctx.fiber.dispose()
+      sharedCoreDb.close()
+    })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(AuxiliaryModel)
+    const offPref = ctx.get('auxiliaryModel')?.registerPreference('avenlo-companion-growth', () => ({
+      model: { provider: 'mock', model: 'fast-aux' },
+    }))
+    cleanups.push(async () => { offPref?.() })
+    ctx.reflect.provide('avenloCoreDb', sharedCoreDb)
+    await ctx.plugin(companion)
+    ctx.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctx, 'mock', 'opaque-reasoning-model')
+
+    vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementation((async (_provider: string, model: string) => {
+      if (model === 'opaque-reasoning-model') {
+        return { id: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }
+      }
+      return { id: model }
+    }) as never)
+
+    const recordedSamples: Array<Record<string, unknown>> = []
+    const offUsage = (ctx as { on(event: string, cb: (payload: Record<string, unknown>) => void): () => void }).on(
+      'avenlo/token-usage-recorded',
+      (payload) => { recordedSamples.push(payload) },
+    )
+    cleanups.push(async () => { offUsage() })
+
+    let shouldFailEmpty = false
+    const prepareSpy = vi.spyOn(ctx.llm, 'prepareCall').mockImplementation((async () => ({
+      config: {},
+      stream: () => (async function* () {
+        if (shouldFailEmpty) {
+          yield { type: 'finish' as const, reason: { kind: 'error' as const, failure: { code: 'TRANSIENT', message: 'boom' } } }
+          return
+        }
+        yield {
+          type: 'text-delta' as const,
+          text: JSON.stringify({
+            traits: [{ text: '写技术文档时偏爱结构清晰的要点列表', layer: 'trait', stream: 'subjective_insight' }],
+            summary: '辅助模型自动跨端演化成功',
+          }),
+        }
+        yield {
+          type: 'usage' as const,
+          usage: { inputTokens: 320, outputTokens: 80, totalTokens: 400 },
+        }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      })(),
+    })) as never)
+
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `辅助模型演化测试消息 ${idx + 1}：写文档尽量用要点列表`,
+        createdAt: now + idx * 1_000,
+      })),
+    })
+    sharedCoreDb.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(
+      () => prepareSpy.mock.calls.length >= 1
+        && recordedSamples.length >= 1
+        && owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 0,
+    )
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(recordedSamples).toHaveLength(1)
+    expect(recordedSamples[0]).toMatchObject({
+      source: 'companion',
+      provider: 'mock',
+      model: 'fast-aux',
+      inputTokens: 320,
+      outputTokens: 80,
+      totalTokens: 400,
+      callCount: 1,
+      estimated: false,
+    })
+
+    // Zero-output failure MUST NOT emit fabricated token usage
+    shouldFailEmpty = true
+    await expect(owner.requestGlobalGrowthEvolution(makeSignal())).rejects.toThrow()
+    expect(recordedSamples).toHaveLength(1)
   })
 })

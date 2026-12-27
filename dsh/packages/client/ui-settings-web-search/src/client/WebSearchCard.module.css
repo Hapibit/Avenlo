@@ -127,14 +127,3 @@
   line-height: 1.5;
   color: var(--dsw-alias-label-tertiary);
 }
-
-.link {
-  color: var(--dsw-alias-link);
-  text-decoration: none;
-}
-
-@media (hover: hover) {
-  .link:hover {
-    text-decoration: underline;
-  }
-}

@@ -56,6 +56,7 @@ import {
   type LifeSource,
 } from './life-store-validation.ts'
 import {
+  DESKTOP_OWNER_PROMISE_SOURCE,
   isCompanionLifeVisible,
   isGlobalOwnerCrossSurfacePromise,
   isGlobalOwnerCrossSurfacePromiseSource,
@@ -258,6 +259,11 @@ export class HomeLifeStore {
 
   relationshipDigest(): RelationshipLifeDigest {
     return summarizeRelationshipLife({ diary: this.diaryEntries, promises: this.promises, reviews: this.reviews })
+  }
+
+  /** 只读检查当前是否仍存在任意已兑现（`status === 'done'`）承诺。 */
+  hasFulfilledPromise(): boolean {
+    return this.promises.some(item => item.status === 'done')
   }
 
   schedulerSlice(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
@@ -463,14 +469,22 @@ export class HomeLifeStore {
             return { mirror: { kind: 'reviews' as const, reviews: { ...reviews, [index]: review } } }
           }
           case 'promise': {
-            const text = bounded(cmd.text, 300, 'promise'), dueAt = timestamp(cmd.dueAt ?? 0), conversation = src.human ? '' : label
+            const text = bounded(cmd.text, 300, 'promise'), dueAt = timestamp(cmd.dueAt ?? 0)
+            const isGlobalNonIsolatedAi = !src.human && src.verifiedNonIsolatedRoot === true && src.isolatedRoot !== true
+            const itemSource = isGlobalNonIsolatedAi ? DESKTOP_OWNER_PROMISE_SOURCE : label
+            const conversation = (src.human || isGlobalNonIsolatedAi) ? '' : label
             const items = readPromisesInTx(prepare)
-            if (items.some(item => item.status === 'pending' && item.text === text && item.conversation === conversation && item.source === label)) {
+            if (items.some(item => (
+              item.status === 'pending'
+              && item.text === text
+              && item.conversation === conversation
+              && (conversation === '' ? (item.source === itemSource || isGlobalOwnerCrossSurfacePromise(item)) : item.source === itemSource)
+            ))) {
               return { mirror: { kind: 'promises' as const, promises: items } }
             }
             const now = Date.now()
             const item: PromiseItem = {
-              id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: label, conversation,
+              id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: itemSource, conversation,
               createdAt: now, updatedAt: now, doneAt: 0, remindedAt: 0,
             }
             signal.throwIfAborted()
@@ -482,23 +496,22 @@ export class HomeLifeStore {
           }
           case 'promise-status':
           case 'promise-remove': {
+            if (!src.human) {
+              throw new Error('companion life: 承诺的完成状态只能由用户在界面点击确认，AI 仅负责记录与提醒')
+            }
             const id = bounded(cmd.id, 256, 'promise id')
-            let status: 'done' | 'missed' | undefined
+            let status: PromiseItem['status'] | undefined
             if (cmd.kind === 'promise-status') {
               const requested: unknown = cmd.status
-              if (requested !== 'done' && requested !== 'missed') throw new Error('companion life: invalid promise status')
+              if (requested !== 'done' && requested !== 'missed' && requested !== 'pending') {
+                throw new Error('companion life: invalid promise status')
+              }
               status = requested
             }
             const items = readPromisesInTx(prepare)
             const current = items.find(item => item.id === id)
             if (current === undefined) throw new Error('companion life: unknown promise')
-            const canMutate = src.human || (src.isolatedRoot === true
-              ? current.conversation === label && current.source === label
-              : (current.conversation === label
-                || (current.source === 'owner-ui' && current.conversation === '')
-                || isGlobalOwnerCrossSurfacePromise(current)))
-            if (!canMutate) throw new Error('companion life: promise belongs to another Session')
-            const prevStatus = status !== undefined ? current.status : undefined
+            const prevStatus = current.status
             const now = Date.now()
             signal.throwIfAborted()
             if (status === undefined) {
@@ -506,6 +519,17 @@ export class HomeLifeStore {
               insertPromiseTombstoneInTx(prepare, current, now, 'removed', label)
               return {
                 mirror: { kind: 'promises' as const, promises: items.filter(item => item.id !== id) },
+                notifyCommitments: { kind: 'promise', action: cmd.kind, id },
+                previousPromiseStatus: prevStatus,
+              }
+            }
+            if (status === 'pending') {
+              const { resolvedAt: _clearedResolvedAt, ...restCurrent } = current
+              const updated: PromiseItem = { ...restCurrent, status: 'pending', doneAt: 0, updatedAt: now }
+              upsertPromiseInTx(prepare, updated)
+              prepare('DELETE FROM commitment_tombstones WHERE commitment_id = ?').run(id)
+              return {
+                mirror: { kind: 'promises' as const, promises: items.map(item => (item.id === id ? updated : item)) },
                 notifyCommitments: { kind: 'promise', action: cmd.kind, id },
                 previousPromiseStatus: prevStatus,
               }

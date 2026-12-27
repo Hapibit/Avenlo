@@ -135,7 +135,12 @@ describe('ui-settings-general apply', () => {
 
   it('reports a Coding Tools toggle only when a known value changes to the requested one', async ({ mock, start }) => {
     const { c } = await client(mock, start)
-    const track = vi.spyOn(c.ctx.productAnalytics, 'track')
+    const track = vi.fn()
+    if (c.ctx.get('productAnalytics') === undefined) {
+      c.ctx.provide('productAnalytics', { track } as never)
+    } else {
+      vi.spyOn(c.ctx.productAnalytics, 'track').mockImplementation(track)
+    }
     const form = c.ctx.configForms.get<{ enabled: boolean }>('ui-settings')
     const snapshot = form.getSnapshot()
     let value: { enabled: boolean } | undefined = { enabled: false }
@@ -228,7 +233,7 @@ describe('ui-settings-general apply', () => {
     const channels: DesktopChannelBridge = { get: async () => state, set: save, unlockNightly: () => save('nightly'),
       subscribe: () => unsubscribe }
     const open = vi.fn(async () => {})
-    vi.stubGlobal('dshDesktop', { protocolVersion: 1, updates: { channels,
+    vi.stubGlobal('dshDesktop', { protocolVersion: 1, updates: { enabled: true, channels,
       status: async () => ({ phase: 'idle' }), open, subscribe: () => () => {} } })
     onTestFinished(() => { vi.unstubAllGlobals() })
     const { c } = await client(mock, start)

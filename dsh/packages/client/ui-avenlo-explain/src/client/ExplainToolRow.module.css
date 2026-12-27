@@ -48,3 +48,11 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+@media (pointer: coarse) {
+  .inspectBtn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}

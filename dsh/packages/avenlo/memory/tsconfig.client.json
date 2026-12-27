@@ -11,7 +11,8 @@
     "src/causal-belief-ripple.ts",
     "src/causal-belief-ripple-helpers.ts",
     "src/emergent-scenes.ts",
-    "src/prospective-memory-types.ts"
+    "src/prospective-memory-types.ts",
+    "src/backup-types.ts"
   ],
   "references": [
     { "path": "../../util/brand" },

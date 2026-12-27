@@ -30,6 +30,14 @@
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trigger:active {
+  transform: scale(0.96);
 }
 
 /* A narrow column trims the label to an ellipsis instead of overflowing the
@@ -75,5 +83,15 @@
 
   .root + .root {
     margin-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger {
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .trigger:active {
+    transform: none;
   }
 }

@@ -92,6 +92,70 @@ const ADMISSION_EXTRA_STOPWORDS = new Set([
   'and', 'for', 'with', 'that', 'this', 'from', 'using', 'use', 'our',
 ])
 
+const ADMISSION_POLARITY_NEGATION_RE = new RegExp([
+  String.raw`(?:不(?:喜欢|用|要|喝|吃|住|再|去|支持|允许|能|建议|推荐)|讨厌|忌口|过敏|禁用|禁止|严禁|避免|戒掉|取消|移除|`,
+  String.raw`\b(?:never|hate|avoid|no\s+longer|allergic|don't|do\s+not|cannot|can't|must\s+not|forbid|ban|disable[ds]?)\b)`,
+].join(''), 'iu')
+
+const CONCRETE_ASCII_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'onto', 'over', 'under', 'about', 'after', 'before',
+  'when', 'where', 'what', 'which', 'who', 'how', 'why', 'then', 'than', 'only', 'just', 'also', 'still', 'very',
+  'all', 'any', 'some', 'more', 'most', 'less', 'each', 'every', 'other', 'same', 'such', 'both', 'here', 'there',
+  'now', 'currently', 'always', 'usually', 'often', 'sometimes', 'prefer', 'prefers', 'preferred', 'like', 'likes',
+  'love', 'loves', 'want', 'wants', 'need', 'needs', 'use', 'uses', 'used', 'using', 'make', 'makes', 'keep', 'keeps',
+  'set', 'sets', 'run', 'runs', 'running', 'work', 'works', 'working', 'live', 'lives', 'living', 'based', 'located',
+  'moved', 'relocated', 'switched', 'migrated', 'changed', 'updated', 'instead', 'default', 'defaults', 'primary',
+  'main', 'our', 'my', 'your', 'their', 'his', 'her', 'its', 'we', 'you', 'they', 'user', 'users', 'project', 'repo',
+  'repository', 'workspace', 'code', 'codebase', 'file', 'files', 'config', 'configuration', 'setting', 'settings',
+  'tool', 'tools', 'tooling', 'package', 'packages', 'manager', 'management', 'dependency', 'dependencies',
+  'editor', 'language', 'database', 'runtime', 'framework', 'library', 'state', 'style', 'mode', 'format',
+  'version', 'port', 'pool', 'size', 'limit', 'timeout', 'value', 'option', 'options', 'rule', 'rules', 'note',
+  'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'will', 'would', 'can', 'could', 'should', 'must', 'may', 'might', 'to', 'in', 'on', 'at', 'of', 'by', 'as', 'or', 'an', 'it', 'if', 'so', 'no', 'not', 'yes',
+  'please', 'good', 'best', 'new', 'old', 'first', 'last', 'next', 'previous',
+])
+
+function extractNumericValueTokens(text: string): Set<string> {
+  const normalized = text.normalize('NFKC').toLowerCase()
+  const out = new Set<string>()
+  for (const match of normalized.match(/(?<![0-9.])\d+(?:\.\d+)*/gu) ?? []) {
+    out.add(match)
+  }
+  return out
+}
+
+function extractConcreteAsciiValueTokens(text: string): Set<string> {
+  const normalized = text.normalize('NFKC').toLowerCase()
+  const out = new Set<string>()
+  for (const match of normalized.match(/[a-z][a-z0-9._+-]*/gu) ?? []) {
+    const clean = match.replace(/^[._+-]+|[._+-]+$/gu, '')
+    if (clean.length < 2 || CONCRETE_ASCII_STOPWORDS.has(clean)) continue
+    out.add(clean)
+  }
+  return out
+}
+
+function setsDiffer(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
+  if (first.size !== second.size) return true
+  for (const item of first) {
+    if (!second.has(item)) return true
+  }
+  return false
+}
+
+function hasConcreteValueDivergence(candidateText: string, matchedText: string): boolean {
+  if (ADMISSION_POLARITY_NEGATION_RE.test(candidateText) !== ADMISSION_POLARITY_NEGATION_RE.test(matchedText)) {
+    return true
+  }
+  if (setsDiffer(extractNumericValueTokens(candidateText), extractNumericValueTokens(matchedText))) {
+    return true
+  }
+  if (setsDiffer(extractConcreteAsciiValueTokens(candidateText), extractConcreteAsciiValueTokens(matchedText))) {
+    return true
+  }
+  return false
+}
+
 interface CachedAdmissionFeatures {
   readonly text: string
   readonly topic: string | undefined
@@ -381,9 +445,22 @@ export function evaluateMemoryAdmission(
   const idfMatch = computeIdfNoveltyAndBestMatch(trimmed, activeScoped, proposal.topic)
   const reusableKind = classifyReusableKind(proposal, { trustedDirectiveShield })
 
+  const hasExplicitEvolution = proposal.replaces !== undefined || (proposal.merge !== undefined && proposal.merge.length > 0)
+  const isContradictionOrReversal = surpriseRes.reason === 'correction_or_reversal' || surpriseRes.reason === 'contradiction'
+  const dupThreshold = options.duplicateSimilarityThreshold ?? DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD
+  const matched = idfMatch.bestRecord
+  const isTemplateOverlap = matched !== undefined && (
+    idfMatch.isCanonicalMatch || idfMatch.bestSimilarity >= dupThreshold
+    || (idfMatch.sharedEntityCount > 0 && idfMatch.entityJaccard >= 0.75
+      && idfMatch.bestContainment >= 0.7 && idfMatch.bestSimilarity >= 0.5)
+  )
+  const valueDiverges = matched !== undefined && !idfMatch.isCanonicalMatch && hasConcreteValueDivergence(trimmed, matched.text)
+  const isConcreteValueUpdate = isTemplateOverlap && valueDiverges
+
+  const baseSurprise = clampScore((0.65 * surpriseRes.score + 0.35 * idfMatch.novelty) * 100)
   const surprise = trustedDirectiveShield
     ? Math.max(85, clampScore(surpriseRes.score * 100))
-    : clampScore((0.65 * surpriseRes.score + 0.35 * idfMatch.novelty) * 100)
+    : (isConcreteValueUpdate ? Math.max(88, baseSurprise) : baseSurprise)
   const reusability = computeReusabilityScore(reusableKind, filler)
   const impact = computeImpactScore(trimmed, proposal, reusableKind, trustedDirectiveShield, filler)
   const corroborationBonus = Math.min(18, Math.max(0, (proposal.corroborationCount ?? 1) - 1) * 9)
@@ -396,15 +473,7 @@ export function evaluateMemoryAdmission(
     ? Math.max(85, rawScore)
     : (isUntrusted || shieldBlockedByTrustCliff ? Math.min(cliff, rawScore) : rawScore)
 
-  const hasExplicitEvolution = proposal.replaces !== undefined || (proposal.merge !== undefined && proposal.merge.length > 0)
-  const isContradictionOrReversal = surpriseRes.reason === 'correction_or_reversal' || surpriseRes.reason === 'contradiction'
-  const dupThreshold = options.duplicateSimilarityThreshold ?? DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD
-  const matched = idfMatch.bestRecord
-  const isParaphraseMatch = matched !== undefined && (
-    idfMatch.isCanonicalMatch || idfMatch.bestSimilarity >= dupThreshold
-    || (idfMatch.sharedEntityCount > 0 && idfMatch.entityJaccard >= 0.75
-      && idfMatch.bestContainment >= 0.7 && idfMatch.bestSimilarity >= 0.5)
-  )
+  const isParaphraseMatch = isTemplateOverlap && !valueDiverges
   if (isParaphraseMatch && !hasExplicitEvolution && !isContradictionOrReversal) {
     const matchedTier: MemoryTier = matched.tier ?? (matched.scope.kind === 'session' ? 'short_term' : 'long_term')
     return {

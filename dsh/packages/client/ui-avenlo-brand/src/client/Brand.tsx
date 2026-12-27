@@ -1,5 +1,7 @@
 import type { HeroBrandMarkOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SidebarBrandMarkOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
+import css from './Brand.module.css'
 
 /** Native viewBox of {@link AVENLO_BRAND_MARK_PATH} (width and height in user units). */
 export const AVENLO_BRAND_MARK_VIEWBOX = { width: 23.16, height: 17.04 } as const
@@ -19,11 +21,12 @@ export type AvenloBrandMarkProps = SidebarBrandMarkOwnerProps & HeroBrandMarkOwn
  * @returns Decorative Avenlo mark SVG (`aria-hidden`).
  */
 export function AvenloBrandMark({ size, className }: AvenloBrandMarkProps) {
+  const classes = [css.mark, size >= 30 ? css.markHero : undefined, className].filter(Boolean).join(' ')
   return (
     <svg
       width={size}
       height={(size * AVENLO_BRAND_MARK_VIEWBOX.height) / AVENLO_BRAND_MARK_VIEWBOX.width}
-      className={className}
+      className={classes}
       viewBox={`0 0 ${AVENLO_BRAND_MARK_VIEWBOX.width} ${AVENLO_BRAND_MARK_VIEWBOX.height}`}
       fill="none"
       aria-hidden="true"
@@ -35,7 +38,7 @@ export function AvenloBrandMark({ size, className }: AvenloBrandMarkProps) {
 
 /** Props accepted by {@link AvenloBrandName}. */
 export interface AvenloBrandNameProps {
-  /** Height in pixels (default 24; width preserves the 112:24 wordmark ratio). */
+  /** Height in pixels (default 24; width preserves the 106:24 wordmark ratio). */
   readonly size?: number | undefined
   /** Extra class for layout placement. */
   readonly className?: string | undefined
@@ -49,10 +52,10 @@ export interface AvenloBrandNameProps {
 export function AvenloBrandName({ size = 24, className }: AvenloBrandNameProps) {
   return (
     <svg
-      width={(size * 112) / 24}
+      width={(size * 106) / 24}
       height={size}
       className={className}
-      viewBox="26 0 112 24"
+      viewBox="30 0 106 24"
       fill="none"
       aria-hidden="true"
     >
@@ -92,4 +95,16 @@ export function AvenloBrandName({ size = 24, className }: AvenloBrandNameProps) 
       />
     </svg>
   )
+}
+
+/** Props accepted by {@link AvenloHeroHeadline} in `conversation.hero.headline`. */
+export type AvenloHeroHeadlineProps = PropsLocale<'avenlo.brand'>
+
+/**
+ * Render the localized Avenlo blank-home headline replacing the default tagline.
+ * @param props - Slot-injected translator for the `avenlo.brand` namespace.
+ * @returns Headline text span inheriting the hero title typography.
+ */
+export function AvenloHeroHeadline({ t }: AvenloHeroHeadlineProps) {
+  return <span>{t('hero.headline')}</span>
 }

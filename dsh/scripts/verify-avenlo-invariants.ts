@@ -451,6 +451,10 @@ export function scanRepository(
     violations.push(...findWebServerReAdmitViolationsFromAst(file, sf))
     violations.push(...findRemoteHttpInPreviewUrlPrefixViolationsFromAst(file, sf))
     violations.push(...findRuntimeToolDeferralViolationsFromAst(file, sf, pkgConstants))
+    if (file.includes('/src/client/')) {
+      violations.push(...findStaticTInToolViewInjectViolationsFromAst(file, sf))
+      violations.push(...findToolCallImagesSlotCollisionViolationsFromAst(file, sf))
+    }
     violations.push(...findNonNullAssertionViolationsFromAst(file, sf))
     if (wave < 3) {
       violations.push(...findSkydiveReflexSafetyViolationsFromAst(file, sf))

@@ -8,7 +8,7 @@
 }
 
 .workspace,
-.card { gap: 14px; min-width: 0; }
+.card { container-type: inline-size; gap: 14px; min-width: 0; }
 
 .card,
 .composer,
@@ -116,8 +116,8 @@
 .quickInput {
   box-sizing: border-box;
   width: 100%;
-  height: 32px;
-  min-height: 32px;
+  height: 36px;
+  min-height: 36px;
   padding: 0 2px;
   border: 0;
   border-radius: 0;
@@ -137,8 +137,8 @@
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  height: 32px;
-  min-height: 32px;
+  height: 36px;
+  min-height: 36px;
   padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
@@ -157,14 +157,27 @@
   outline-offset: 2px;
 }
 
-.composerActions .submitBtn { border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; }
-.composerActions .submitBtn:disabled { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); opacity: 1; }
+.composerActions .submitBtn {
+  border: 0.5px solid transparent;
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+  font-weight: 500;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.composerActions .submitBtn:disabled {
+  border-color: var(--dsw-alias-border-l1);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.72;
+  cursor: default;
+}
 
 .input {
   box-sizing: border-box;
   width: 100%;
-  height: 32px;
-  min-height: 32px;
+  height: 36px;
+  min-height: 36px;
   padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-sm);
@@ -188,20 +201,52 @@
 .dateInput { font-variant-numeric: tabular-nums; }
 .dueField { flex: 0 1 188px; }
 .composerActions { display: flex; align-items: center; gap: 6px; flex: none; }
-.composerActions > button { height: 32px; min-height: 32px; border-radius: var(--dsw-radius-sm); }
+.composerActions > button { height: 36px; min-height: 36px; border-radius: var(--dsw-radius-sm); }
 .status { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.empty { display: grid; justify-items: center; gap: 12px; padding-block: clamp(52px, 11vh, 108px); }
+.empty {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 24px;
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--avenlo-card-shadow);
+  text-align: center;
+}
+
 .empty > span {
   display: grid;
   place-items: center;
-  width: 54px;
+  width: 48px;
   aspect-ratio: 1;
+  margin-bottom: 4px;
   border-radius: 50%;
   corner-shape: round;
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
   color: var(--dsw-alias-state-business-primary);
 }
-.empty p { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 14px; }
+
+.emptyTitle {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.emptyHint {
+  margin: 0;
+  max-width: 36ch;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-wrap: balance;
+}
 
 .groupHeader {
   display: flex;
@@ -413,6 +458,7 @@
 @media (prefers-reduced-motion: reduce) {
   .composer,
   .dueTrigger,
+  .composerActions .submitBtn,
   .compactAction,
   .manageLink,
   .field input,

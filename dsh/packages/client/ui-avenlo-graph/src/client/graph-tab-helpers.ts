@@ -1060,13 +1060,7 @@ export function buildGraphExportDocument(
 ): GraphExportDocument {
   const serialized = fromGraph(state.nodes, state.edges, displayTitle, state.documentMeta)
   const sizeById = new Map(
-    state.nodes.map(node => [
-      node.id,
-      {
-        width: node.measured?.width ?? node.width,
-        height: node.measured?.height ?? node.height,
-      },
-    ]),
+    state.nodes.map(node => [node.id, { width: node.measured?.width ?? node.width, height: node.measured?.height ?? node.height }]),
   )
   return {
     ...serialized,
@@ -1083,3 +1077,5 @@ export function buildGraphExportDocument(
     }),
   }
 }
+
+export { shouldShowGraphMiniMap } from './graph-minimap-visibility.ts'

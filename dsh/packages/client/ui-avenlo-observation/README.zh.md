@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 会话头部电脑观察胶囊与统一观察和环境感知设置页。"
+description: "Avenlo Skydive 语音控屏启动器/浮条、统一观察设置页与 12 张观察工具卡片。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-在 DSH 中管理桌面观察与 Skydive 实时语音控屏，且不占用对话头部状态栏。通过观察与环境感知设置页热开关全局二级键鼠控制、启用 L0 环境场景感知、查看活跃会话计数或一键全局撤权；在独立的会话级弹窗中确认高危（R2）操作；并在 Skydive 浮条查看实时只读字幕与状态（底层由隔离的控屏会话承载）。
+在 DSH 中以克制的界面管理桌面观察与 Skydive 实时语音控屏。仅当当前对话存在活跃看屏/控屏授权、实时画面或进行中的操作时，对话头部会按需显现 `ObservationStatusCapsule` 并提供一键收回。通过侧栏底部的 `SkydiveLauncher` 打开 `SkydiveFloatingBar`，查看实时只读字幕、媒体状态徽章与语音状态（底层由隔离的控屏会话承载）；在 `ObservationSettingsPage` 开关全局电脑控制、L0 环境场景感知、定位/共驾设置、管理已保存桌面技能或一键全局撤权；并通过 12 张专用 `tool.call.toolview` 卡片查看桌面工具执行结果。
 
 ## 目录
 
@@ -24,7 +24,7 @@ kind: "package-reference"
 <a id="live-stream-and-instant-revocation"></a>
 ## 实时状态流与一键撤权
 
-插件经 `mountObservationUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 并通过 `ctx.inject(['remote:avenloObservation'])` 访问 `remote.avenloObservation`。`ObservationCapsule` 订阅当前会话的高危操作实时确认流（`watchR2Prompt` / `getR2Preview`），仅在触发 R2 确认时以弹窗门户展示目标截图与确认操作，不在对话头部渲染红/黄色状态胶囊。桌面观察与控制授权的查看和撤权由控屏悬浮条与 `ObservationSettingsPage` 统一承担。
+插件经 `mountObservationUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 并通过 `ctx.inject(['remote:avenloObservation'])` 访问 `remote.avenloObservation`。插件不在 `shell.overlay` 注册任何组件，而是将按需显现的 `ObservationStatusCapsule` 注册到 `conversation.session.header.utilities`（`id: 'avenlo-observation-status'`，`order: -12`），将 `SkydiveLauncher` 注册到 `sidebar.footer.action`，将 `ObservationSettingsPage` 注册到 `settings.section`，并通过 `registerAvenloToolViews` 将 12 张工具卡片（`OBSERVATION_TOOLVIEW_NAMES`，由 `ObservationToolView` 渲染）原子注册到 `tool.call.toolview`。当前会话无活跃 `observe`/`control` 授权、实时画面或控屏操作时，`ObservationStatusCapsule` 返回 `null`；否则展示状态并提供一键 `revoke(sessionId)`（不含任何 R2 确认弹窗）。桌面观察与控制授权状态通过 `watch` 订阅，并由 `ObservationStatusCapsule`、`SkydiveLauncher` / `SkydiveFloatingBar` 或 `ObservationSettingsPage`（`revokeAllGlobal`）统一撤销。
 
 ### Skydive 控屏浮条与独立控屏会话
 
@@ -37,7 +37,9 @@ Skydive 为每次开启分配独立的控屏会话，继承可用的当前模型
 <a id="observation-settings-page"></a>
 ## 观察与环境感知设置页
 
-`ObservationSettingsPage`（`src/client/ObservationSettingsPage.tsx`）挂载于 `settings.section`（`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`，order `48`），消费 `getSettings`、`watchSettings`、`setControlEnabled`、`setAmbientEnabled` 与 `revokeAllGlobal`（并在 `connection/reset` 时自动刷新）。拥有者可热开关全局二级键鼠控制（`avenlo_observe_act`）、开关 L0 零 Token 前台节奏感知并查看当前脱敏场景标签（`coding`、`terminal`、`browser`、`video`、`docs`、`chat`、`meeting`、`game`、`idle`、`blind`、`dnd`、`other`）、查看活跃观察/控制会话计数，以及一键全局撤销全部会话授权。
+`ObservationSettingsPage`（`src/client/ObservationSettingsPage.tsx`）挂载于 `settings.section`（`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`，order `48`），消费 `getSettings`、`watchSettings`、`setControlEnabled`、`setAmbientEnabled`、`revokeAllGlobal`、可选的 `setFeatureSettings` 与桌面技能配方回调（`ObservationSkillsPanel`，`src/client/ObservationSkillsPanel.tsx`），并在 `connection/reset` 时自动刷新。拥有者可热开关全局桌面键鼠控制（`avenlo_observe_act`）、开关 L0 零 Token 前台节奏感知并查看当前脱敏场景标签（`coding`、`terminal`、`browser`、`video`、`docs`、`chat`、`meeting`、`game`、`idle`、`blind`、`dnd`、`other`）、配置 Vision Grounder / 共驾 / 聚光灯选项、查看活跃观察/控制会话计数、查看或删除已保存的桌面技能，以及一键全局撤销全部会话授权。
+
+`ObservationToolView`（`src/client/observation-toolviews.tsx`）渲染 12 张专用 `tool.call.toolview` 卡片：`avenlo_observe_screen`、`avenlo_observe_zoom`、`avenlo_observe_act`、`avenlo_observe_ptc`、`avenlo_observe_windows`、`avenlo_observe_clear`、`avenlo_browser_act`、`avenlo_observe_list_skills`、`avenlo_observe_save_skill`、`avenlo_observe_replay_skill`、`avenlo_observe_l1` 与 `avenlo_voice_hangup`。卡片复用 `@deepseek-ai/dsh-client-ui-avenlo-kit/client` 的 `resolveAvenloToolStatus` 与 `stripOpaqueIds` 解析生命周期状态并剥离 UUID / SHA-256 内部标识，经 `loadImage` 按需加载缩略图，同时隐藏内部警告原文和 `<spoken>` 提示标记。
 
 Skydive 只接收实时通话指令。字幕只供阅读，浮条没有文字输入、发送、排队或录音提交入口。未配置百炼实时通话时会显示重连提示。普通聊天中的文字输入和听写保持独立。
 
@@ -66,7 +68,7 @@ Skydive 只接收实时通话指令。字幕只供阅读，浮条没有文字输
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **会话级 R2 弹窗宿主**——`ObservationCapsule` 仅在 `conversation.session.header.utilities` 作为无可见 DOM 的 R2 高危确认弹窗门户宿主，不在对话头部展示状态胶囊。
+- **不注册覆盖层审批宿主**——`ui-avenlo-observation` 有意不在 `shell.overlay` 注册任何组件；`ObservationStatusCapsule`（`conversation.session.header.utilities`，`order: -12`）仅提供只读状态展示与一键撤权，不含任何 R2 确认弹窗。
 - **粗粒度一键撤权**——收回权限会一次性清空本会话（或在 `ObservationSettingsPage` 全局清空所有会话）的全部观察与控制目标授权，不提供按单个窗口逐项保留或局部降级的细粒度面板。
 
 <a id="dev-note"></a>

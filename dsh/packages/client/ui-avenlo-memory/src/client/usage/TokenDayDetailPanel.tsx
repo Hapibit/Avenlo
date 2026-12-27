@@ -22,6 +22,7 @@ export interface TokenDayDetailPanelProps {
   readonly detail: TokenUsageDayDetail | null
   readonly loading: boolean
   readonly error: boolean
+  readonly errorDetail?: string | null | undefined
   readonly showCost: boolean
   readonly onClose: () => void
   readonly onRetry: () => void
@@ -38,12 +39,16 @@ export function TokenDayDetailPanel({
   detail,
   loading,
   error,
+  errorDetail,
   showCost,
   onClose,
   onRetry,
   t,
 }: TokenDayDetailPanelProps): React.JSX.Element {
   const activeSurfaces = detail?.bySource.filter(row => row.totalTokens > 0) ?? []
+  const hasDayCost = showCost && detail !== null && detail.totals.cost.pricedCoverage > 0
+  const hasMixedSurfaceBasis = activeSurfaces.some(row => row.exactTokens > 0)
+    && activeSurfaces.some(row => row.estimatedTokens > 0)
 
   return (
     <section className={css.dayDetail} aria-label={t('dayDetailTitle', { day })}>
@@ -60,7 +65,9 @@ export function TokenDayDetailPanel({
 
       {!loading && error && (
         <div className={css.dayDetailErrorRow}>
-          <p className={css.dayDetailState}>{t('dayDetailError')}</p>
+          <p className={css.dayDetailState}>
+            {errorDetail ? `${t('dayDetailError')} (${errorDetail})` : t('dayDetailError')}
+          </p>
           <Button variant="outline" size="sm" onClick={onRetry}>
             {t('retry')}
           </Button>
@@ -100,14 +107,10 @@ export function TokenDayDetailPanel({
               <dt>{t('colCacheRate')}</dt>
               <dd>{formatPercent(detail.totals.cacheHitRate)}</dd>
             </div>
-            {showCost && (
+            {hasDayCost && (
               <div className={css.dayDetailStat}>
                 <dt>{t('colCost')}</dt>
-                <dd>
-                  {detail.totals.cost.pricedCoverage > 0
-                    ? formatReferenceCost(detail.totals.cost.usd, detail.totals.cost.cny, t)
-                    : t('noValue')}
-                </dd>
+                <dd>{formatReferenceCost(detail.totals.cost.usd, detail.totals.cost.cny, t)}</dd>
               </div>
             )}
           </dl>
@@ -117,10 +120,10 @@ export function TokenDayDetailPanel({
               <div className={css.dayDetailGroup}>
                 <div className={css.dayDetailListHeader}>
                   <h4 className={css.dayDetailSubheading}>{t('tabModels')}</h4>
-                  <span className={css.dayDetailColHead} data-no-cost={!showCost ? 'true' : undefined}>
+                  <span className={css.dayDetailColHead} data-no-cost={!hasDayCost ? 'true' : undefined}>
                     <span>{t('colTokens')}</span>
                     <span>{t('colCacheRate')}</span>
-                    {showCost && <span>{t('colCost')}</span>}
+                    {hasDayCost && <span>{t('colCost')}</span>}
                   </span>
                 </div>
                 <ul className={css.dayDetailList}>
@@ -134,10 +137,10 @@ export function TokenDayDetailPanel({
                             <span className={css.mutedInline}>{display.secondary}</span>
                           )}
                         </span>
-                        <span className={css.dayDetailMetrics} data-no-cost={!showCost ? 'true' : undefined}>
+                        <span className={css.dayDetailMetrics} data-no-cost={!hasDayCost ? 'true' : undefined}>
                           <span>{formatFullTokens(row.totalTokens)}</span>
                           <span className={css.mutedInline}>{formatPercent(row.cacheHitRate)}</span>
-                          {showCost && (
+                          {hasDayCost && (
                             <span className={css.mutedInline}>
                               {formatReferenceCost(row.estimatedUsd, row.estimatedCny, t)}
                             </span>
@@ -156,18 +159,23 @@ export function TokenDayDetailPanel({
                   <h4 className={css.dayDetailSubheading}>{t('tabSurfaces')}</h4>
                   <span className={css.dayDetailColHead} data-no-cost="true">
                     <span>{t('colTokens')}</span>
-                    <span>{t('colAccuracy')}</span>
+                    <span>{t('colCacheRate')}</span>
                   </span>
                 </div>
                 <ul className={css.dayDetailList}>
                   {activeSurfaces.map(row => (
                     <li key={row.source} className={css.dayDetailRow}>
-                      <span className={css.dayDetailName}>{formatSourceLabel(row.source, t)}</span>
+                      <span className={css.dayDetailNameStack}>
+                        <span className={css.dayDetailName}>{formatSourceLabel(row.source, t)}</span>
+                        {hasMixedSurfaceBasis && row.estimatedTokens > 0 && (
+                          <span className={css.mutedInline}>
+                            {formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)}
+                          </span>
+                        )}
+                      </span>
                       <span className={css.dayDetailMetrics} data-no-cost="true">
                         <span>{formatFullTokens(row.totalTokens)}</span>
-                        <span className={css.mutedInline}>
-                          {formatAccuracyLabel(row.exactTokens, row.estimatedTokens, t)}
-                        </span>
+                        <span className={css.mutedInline}>{formatPercent(row.cacheHitRate)}</span>
                       </span>
                     </li>
                   ))}

@@ -75,11 +75,13 @@ export function GraphTabFooter({
   dirty,
   onUndoDelete,
 }: GraphTabFooterProps): React.JSX.Element {
+  const isIdle = activeNotice === undefined && !showDeleteUndo && !dirty
   return (
-    <footer className={css.footer}>
+    <footer className={css.footer} data-idle={isIdle ? '' : undefined}>
       <span
         role={activeNotice === undefined ? undefined : 'status'}
         aria-live={activeNotice === undefined ? undefined : 'polite'}
+        data-static-hint={activeNotice === undefined ? '' : undefined}
         className={statusIsError ? css.statusError : statusIsWarning ? css.statusWarning : undefined}
       >{activeNotice ?? t('help')}</span>
       {showDeleteUndo && (

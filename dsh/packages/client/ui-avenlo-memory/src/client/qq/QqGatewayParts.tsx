@@ -1,5 +1,6 @@
 import type React from 'react'
-import { Button, SegmentedTabs, type SegmentedTab } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useCallback, type KeyboardEvent } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { QqGatewayCopy } from './locales/gateway.ts'
 import type { QqSubTab } from './qq-ui-controller.ts'
 import qqCss from './QqCompanionPane.module.css'
@@ -14,9 +15,9 @@ export interface QqSubTabItem {
 }
 
 /**
- * Render the QQ Companion sub-navigation bar backed by `@deepseek-ai/dsh-client-ui-primitives` `SegmentedTabs`.
+ * Render the QQ Companion sub-navigation bar as a lightweight underline tablist under the Lifestyle segmented control.
  * @param props - Accessible tablist label, active tab value, non-empty tab items tuple, and change callback.
- * @returns Controlled `SegmentedTabs` bar.
+ * @returns Controlled underline tablist element.
  */
 export function QqSubTabs(props: {
   readonly label: string
@@ -25,31 +26,49 @@ export function QqSubTabs(props: {
   readonly onChange: (value: QqSubTab) => void
 }): React.JSX.Element {
   const { label, value, items, onChange } = props
-  const mapTab = (item: QqSubTabItem): SegmentedTab<QqSubTab> => ({
-    value: item.value,
-    id: item.id,
-    panelId: item.panelId,
-    label: (
-      <span
-        title={item.label}
-        className={item.dirty === true ? qqCss.subTabDirty : undefined}
-      >
-        {item.label}
-      </span>
-    ),
-  })
-  const tabs: readonly [SegmentedTab<QqSubTab>, ...SegmentedTab<QqSubTab>[]] = [
-    mapTab(items[0]),
-    ...items.slice(1).map(mapTab),
-  ]
+  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    let next: number
+    switch (event.key) {
+      case 'ArrowLeft': next = (index + items.length - 1) % items.length; break
+      case 'ArrowRight': next = (index + 1) % items.length; break
+      case 'Home': next = 0; break
+      case 'End': next = items.length - 1; break
+      default: return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    const nextItem = items[next]
+    if (nextItem === undefined) return
+    const tabs = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    tabs?.[next]?.focus()
+    onChange(nextItem.value)
+  }, [items, onChange])
+
   return (
-    <SegmentedTabs<QqSubTab>
-      label={label}
-      value={value}
-      items={tabs}
-      onChange={onChange}
-      className={qqCss.subTabBar}
-    />
+    <div role="tablist" aria-label={label} className={qqCss.subTabBar}>
+      {items.map((item, index) => {
+        const selected = item.value === value
+        return (
+          <button
+            key={item.value}
+            type="button"
+            role="tab"
+            id={item.id}
+            aria-controls={item.panelId}
+            aria-selected={selected}
+            tabIndex={selected ? 0 : -1}
+            title={item.label}
+            className={qqCss.subTabTab}
+            onClick={() => { onChange(item.value) }}
+            onKeyDown={(event) => { handleKeyDown(event, index) }}
+          >
+            <span className={item.dirty === true ? qqCss.subTabDirty : undefined}>
+              {item.label}
+            </span>
+          </button>
+        )
+      })}
+    </div>
   )
 }
 

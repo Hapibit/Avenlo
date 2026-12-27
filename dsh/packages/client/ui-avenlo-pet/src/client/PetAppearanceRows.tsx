@@ -201,7 +201,7 @@ export function PetGrowthStageRow({
       {isBinding && bindingRevision !== null && <div className={css.stageConfirm}>
         <p className={css.hint}>{t('bindStageHint')}</p>
         {bindingRevision !== currentRevision && <p role="status" className={css.hint}>{t('staleStageBinding')}</p>}
-        <details><summary>{t('previousAppearanceDetails')}</summary><p>{stage.appearanceId} · {stage.appearanceVersion}</p></details>
+        <p className={css.hint}>{t('previousAppearanceDetails')}：{stage.appearanceId} · {stage.appearanceVersion}</p>
         <div className={css.toolbar}>
           <Button
             size="sm"

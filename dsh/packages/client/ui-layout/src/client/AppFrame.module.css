@@ -3,9 +3,10 @@
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   height: 100%;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   box-sizing: border-box;
   overflow: hidden;
-  background: var(--dsw-alias-bg-base);
+  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
 }
 
 /* Only discrete collapse/expand and fold changes ease the tracks (the TSX holds
@@ -28,11 +29,11 @@
   --dsh-windows-content-radius: 16px;
   box-sizing: border-box;
   padding-top: var(--dsh-windows-titlebar-height);
-  background: var(--dsw-specific-sidebar-fill);
+  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));
 }
 
 :global([data-windows-titlebar]) .centerCol {
-  background: var(--dsw-alias-bg-base);
+  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
   border-radius: var(--dsh-windows-content-radius) 0 0 0;
   corner-shape: round;
 }
@@ -61,7 +62,7 @@
   grid-row: 1;
   min-width: 0;
   overflow: hidden;
-  background: var(--dsw-specific-sidebar-fill);
+  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));
   border-right: 0.5px solid var(--dsw-alias-border-l3);
 }
 
@@ -175,7 +176,7 @@
 }
 
 :global([data-platform='darwin']) .centerCol {
-  background: var(--dsw-alias-bg-base);
+  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
   border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
@@ -231,7 +232,7 @@
    window drag row beneath (Electron app-regions are geometry, not stacking). */
 .leadingSeat {
   position: absolute;
-  top: 11px;
+  top: max(10px, env(safe-area-inset-top));
   left: 88px;
   z-index: 15;
   display: flex;
@@ -323,11 +324,17 @@
   grid-area: auto;
   inset: 0 auto 0 0;
   z-index: 71;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   box-sizing: border-box;
   border-right: none;
   transform: none;
   visibility: visible;
   transition: transform var(--ds-transition-duration-slow) var(--ds-ease-in-out);
+}
+
+.frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .sidebarCol {
+  box-shadow: var(--dsw-elevation-prominent);
 }
 
 .frame[data-sidebar-drawer][data-sidebar-collapsed] .sidebarCol {
@@ -346,7 +353,7 @@
   position: absolute;
   inset: var(--dsh-frame-chrome-top, 0px) 0 0;
   z-index: 70;
-  background: var(--dsw-alias-bg-mask-1);
+  background: var(--dsw-alias-bg-mask-3);
   backdrop-filter: var(--dsw-mask-blur);
   opacity: 0;
   pointer-events: none;
@@ -359,8 +366,8 @@
 }
 
 .frame[data-sidebar-drawer] .leadingSeat {
-  top: 11px;
-  left: 12px;
+  top: max(10px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
 }
 
 :global([data-platform='darwin']) .frame[data-sidebar-drawer] {

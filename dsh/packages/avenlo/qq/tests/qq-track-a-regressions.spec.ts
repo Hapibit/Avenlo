@@ -37,6 +37,7 @@ import {
 import type { StructuralSessionEvent } from '../src/qq-agent-bridge-helpers.ts'
 import { cropPngTile } from '../src/bili-sprite-crop.ts'
 import { extractDouyinOgMetaDigest, extractDouyinRenderData } from '../src/douyin-surf.ts'
+import { captureOwnerQqPromises, type OwnerQqPromiseInput } from '../src/qq-promise-capture.ts'
 import {
   classifyLlmErrorKind,
   executeTurnLlmWithFallbacks,
@@ -737,6 +738,74 @@ describe('Track A Req 5 & 6: promise extractor parity & WS exponential backoff /
     for (const bare of ['这周一定把报告写完', '本周一定早睡', '这礼拜一定去锻炼', '本礼拜一定复习完']) {
       expect(inferOwnerQqPromiseDueAt(bare, wedMs), `dueAt for ${bare}`).toBe(expectedSunMs)
     }
+
+    // [R4 P1-3] Exact clock overrides & 22:30 late-night roll-forward parity with HomeLifeStore.inferPromiseDueAt
+    const at2310 = new Date(2026, 5, 3, 23, 10, 0, 0).getTime()
+    const at2100 = new Date(2026, 5, 3, 21, 0, 0, 0).getTime()
+    expect(inferOwnerQqPromiseDueAt('我答应你明天8点起床', wedMs))
+      .toBe(new Date(2026, 5, 4, 8, 0, 0, 0).getTime())
+    expect(inferOwnerQqPromiseDueAt('我答应你明早8点开会', wedMs))
+      .toBe(new Date(2026, 5, 4, 8, 0, 0, 0).getTime())
+    expect(inferOwnerQqPromiseDueAt('我答应你明天下午3点复盘', wedMs))
+      .toBe(new Date(2026, 5, 4, 15, 0, 0, 0).getTime())
+    expect(inferOwnerQqPromiseDueAt('我答应你今晚21:30前交稿', wedMs))
+      .toBe(new Date(2026, 5, 3, 21, 30, 0, 0).getTime())
+    expect(inferOwnerQqPromiseDueAt('我保证今晚早睡绝不熬夜', at2310))
+      .toBe(at2310 + 2 * 3_600_000)
+    expect(inferOwnerQqPromiseDueAt('我答应你今晚1点睡', at2100))
+      .toBe(new Date(2026, 5, 4, 1, 0, 0, 0).getTime())
+    expect(inferOwnerQqPromiseDueAt('我答应你明天早一点休息', wedMs))
+      .toBe(new Date(2026, 5, 4, 21, 0, 0, 0).getTime())
+
+    const recorded: OwnerQqPromiseInput[] = []
+    const ownerPrincipal = resolveQqTurnPrincipal({
+      messages: [{
+        messageId: 'm-clock',
+        senderId: asQqUserId('10001'),
+        senderNickname: 'Owner',
+        surface: 'qq_dm',
+        text: '我答应你明天8点起床',
+        isMentionBot: false,
+        isReplyToBot: false,
+        receivedAtMs: wedMs,
+        segments: [{ type: 'text', data: { text: '我答应你明天8点起床' } }],
+      }],
+      verifiedOwnerQqId: asQqUserId('10001'),
+    })
+    captureOwnerQqPromises({
+      batch: [
+        {
+          messageId: 'm-clock',
+          senderId: asQqUserId('10001'),
+          senderNickname: 'Owner',
+          surface: 'qq_dm',
+          text: '我答应你明天8点起床',
+          isMentionBot: false,
+          isReplyToBot: false,
+          receivedAtMs: wedMs,
+          segments: [{ type: 'text', data: { text: '我答应你明天8点起床' } }],
+        },
+        {
+          messageId: 'm-late',
+          senderId: asQqUserId('10001'),
+          senderNickname: 'Owner',
+          surface: 'qq_dm',
+          text: '我保证今晚早睡绝不熬夜',
+          isMentionBot: false,
+          isReplyToBot: false,
+          receivedAtMs: at2310,
+          segments: [{ type: 'text', data: { text: '我保证今晚早睡绝不熬夜' } }],
+        },
+      ],
+      principal: ownerPrincipal,
+      isOwnerRevoked: () => false,
+      recordOwnerPromise: (input) => { recorded.push(input) },
+      nowMs: wedMs,
+    })
+    expect(recorded.map(r => r.dueAt)).toEqual([
+      new Date(2026, 5, 4, 8, 0, 0, 0).getTime(),
+      at2310 + 2 * 3_600_000,
+    ])
   })
 
   it('uses capped exponential backoff (3s->6s->12s->24s->30s) reset on open, and halts reconnect on 401/403 or close 1008/4001/4003', async () => {

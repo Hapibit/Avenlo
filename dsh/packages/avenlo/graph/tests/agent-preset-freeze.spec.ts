@@ -71,25 +71,35 @@ describe('avenlo-graph static creation-time agentPreset freeze', () => {
     await rm(cwd, { recursive: true, force: true })
   })
 
-  it('registers graph tools synchronously ONLY for chat preset agents (0 tools for standard or undefined preset)', async () => {
+  it('registers graph tools synchronously ONLY for chat and super-agent preset agents (0 tools for standard, minimal, or undefined preset)', async () => {
     const ctx = new Context()
     const chatRootId = 'preset-chat-root' as SessionId
+    const superRootId = 'preset-super-root' as SessionId
     const stdRootId = 'preset-standard-root' as SessionId
+    const minRootId = 'preset-minimal-root' as SessionId
     const undefRootId = 'preset-undefined-root' as SessionId
     const stdSubId = 'preset-standard-sub' as SessionId
     const lateChatId = 'preset-late-chat' as SessionId
+    const lateSuperId = 'preset-late-super' as SessionId
     const lateStdId = 'preset-late-standard' as SessionId
+    const lateMinId = 'preset-late-minimal' as SessionId
 
     const chatEntry = createFakeAgent(chatRootId, cwd, 'chat')
+    const superEntry = createFakeAgent(superRootId, cwd, 'super-agent')
     const stdEntry = createFakeAgent(stdRootId, cwd, 'standard')
+    const minEntry = createFakeAgent(minRootId, cwd, 'minimal')
     const undefEntry = createFakeAgent(undefRootId, cwd, undefined)
     const stdSubEntry = createFakeAgent(stdSubId, cwd, 'standard', stdRootId)
     const lateChatEntry = createFakeAgent(lateChatId, cwd, 'chat')
+    const lateSuperEntry = createFakeAgent(lateSuperId, cwd, 'super-agent')
     const lateStdEntry = createFakeAgent(lateStdId, cwd, 'standard')
+    const lateMinEntry = createFakeAgent(lateMinId, cwd, 'minimal')
 
     const map = new Map<SessionId, Agent>([
       [chatRootId, chatEntry.agent],
+      [superRootId, superEntry.agent],
       [stdRootId, stdEntry.agent],
+      [minRootId, minEntry.agent],
       [undefRootId, undefEntry.agent],
       [stdSubId, stdSubEntry.agent],
     ])
@@ -106,18 +116,26 @@ describe('avenlo-graph static creation-time agentPreset freeze', () => {
     await ctx.plugin(avenloGraph)
 
     expect(chatEntry.tools.length).toBeGreaterThan(0)
+    expect(superEntry.tools.length).toBeGreaterThan(0)
     expect(stdEntry.tools).toEqual([])
+    expect(minEntry.tools).toEqual([])
     expect(undefEntry.tools).toEqual([])
     expect(stdSubEntry.tools).toEqual([])
 
-    // Dynamically created agents at agent/created must synchronously receive tools iff preset === 'chat'.
+    // Dynamically created agents at agent/created must synchronously receive tools iff preset is chat or super-agent.
     map.set(lateChatId, lateChatEntry.agent)
+    map.set(lateSuperId, lateSuperEntry.agent)
     map.set(lateStdId, lateStdEntry.agent)
+    map.set(lateMinId, lateMinEntry.agent)
     ctx.emit('agent/created', { agent: lateChatEntry.agent, source: 'startup' })
+    ctx.emit('agent/created', { agent: lateSuperEntry.agent, source: 'startup' })
     ctx.emit('agent/created', { agent: lateStdEntry.agent, source: 'startup' })
+    ctx.emit('agent/created', { agent: lateMinEntry.agent, source: 'startup' })
 
     expect(lateChatEntry.tools.length).toBeGreaterThan(0)
+    expect(lateSuperEntry.tools.length).toBeGreaterThan(0)
     expect(lateStdEntry.tools).toEqual([])
+    expect(lateMinEntry.tools).toEqual([])
 
     await ctx.fiber.dispose()
   })

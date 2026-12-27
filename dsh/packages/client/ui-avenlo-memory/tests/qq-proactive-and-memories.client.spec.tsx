@@ -492,31 +492,29 @@ describe('QqProactiveSection controls, progress bar, save/discard & triggerProac
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
 
-    // Verify heading, top-level switch & tension progress bar sit outside <details>.
+    // Verify heading, natural subtitle, and top-level switch sit outside <details> without raw tension jargon or redundant "已关闭".
     const proHeading = screen.getByRole('heading', { name: proT.sectionTitle })
     expect(proHeading.closest('details')).toBeNull()
+    expect(screen.getByText(proT.sectionSubtitle)).toBeTruthy()
     const enableSwitch = screen.getByRole('switch', { name: proT.enableCheck })
     expect(enableSwitch.closest('details')).toBeNull()
     expect(enableSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(screen.queryByRole('progressbar', { name: proT.tensionProgressAria })).toBeNull()
+    expect(screen.queryByText(proT.tensionLabel)).toBeNull()
+    expect(screen.queryByText('42 / 85')).toBeNull()
+    expect(screen.queryByText(proT.statusDisabled)).toBeNull()
+    const topLevelTriggerBtn = screen.getByRole('button', { name: proT.triggerNowButton })
+    expect(topLevelTriggerBtn.closest('details')).toBeNull()
+
+    // Toggle top-level switch directly -> progress bar appears cleanly without exposing raw "触发值 42 / 85" jargon.
+    fireEvent.click(enableSwitch)
+    expect(enableSwitch.getAttribute('aria-checked')).toBe('true')
     const progressEl = screen.getByRole('progressbar', { name: proT.tensionProgressAria })
     expect(progressEl.closest('details')).toBeNull()
     expect(progressEl.getAttribute('value')).toBe('42')
     expect(progressEl.getAttribute('max')).toBe('85')
-    expect(progressEl.getAttribute('data-disabled')).toBe('true')
-    expect(progressEl.parentElement?.getAttribute('data-disabled')).toBe('true')
-    expect(screen.getByText(proT.tensionLabel)).toBeTruthy()
-    expect(screen.getByText('42 / 85')).toBeTruthy()
-    const topLevelTriggerBtn = screen.getByRole('button', { name: proT.triggerNowButton })
-    expect(topLevelTriggerBtn.closest('details')).toBeNull()
-
-    // Toggle top-level switch directly, then expand <details> for tuning sliders.
-    fireEvent.click(enableSwitch)
-    expect(enableSwitch.getAttribute('aria-checked')).toBe('true')
-    expect(progressEl.getAttribute('data-disabled')).toBeNull()
-    expect(progressEl.parentElement?.getAttribute('data-disabled')).toBeNull()
-    const proDetailsSummary = screen.getByText('阈值、涨速与安静时段')
-    expect(proDetailsSummary.closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
-    fireEvent.click(proDetailsSummary)
+    expect(screen.queryByText(proT.tensionLabel)).toBeNull()
+    expect(screen.queryByText('42 / 85')).toBeNull()
     expect(screen.getByText(proT.ownerAddressSyncNote)).toBeTruthy()
     expect(proT.ownerAddressSyncNote).toContain('「你的 QQ 号」')
     expect(proT.ownerAddressSyncNote).not.toContain('主人验证 QQ 号')
@@ -557,7 +555,10 @@ describe('QqProactiveSection controls, progress bar, save/discard & triggerProac
     await act(async () => { fireEvent.click(triggerBtn) })
     expect(triggerProactiveReachoutNow).toHaveBeenCalledTimes(1)
     expect(screen.getByText(/已主动发给你：「忙完啦？记得喝口温水呀」/)).toBeTruthy()
-    expect(screen.getByText('10 / 70')).toBeTruthy()
+    const tensionBar = screen.getByRole('progressbar', { name: proT.tensionProgressAria })
+    expect(tensionBar.getAttribute('value')).toBe('10')
+    expect(tensionBar.getAttribute('max')).toBe('70')
+    expect(tensionBar.getAttribute('aria-valuetext')).toBe(proT.tensionProgressText(10, 70))
 
     // Localized failure reasons: missing_verified_owner, panic_silent_active, llm_unavailable.
     await act(async () => { fireEvent.click(triggerBtn) })
@@ -711,7 +712,8 @@ describe('Wave 3 CSS token purity & EN em-dash hygiene', () => {
 
     const proCssText = readFileSync(resolve(qqDir, 'QqProactiveAndMemories.module.css'), 'utf8')
     const paneCssText = readFileSync(resolve(qqDir, 'QqCompanionPane.module.css'), 'utf8')
-    expect(proCssText).toContain('.proactiveHeader > .sectionHeading')
+    expect(proCssText).toContain('.proactiveTitleGroup')
+    expect(proCssText).toContain('.sectionHeading')
     expect(proCssText).toContain('repeat(2, minmax(0, 1fr))')
     expect(proCssText).toContain('max-width: 160px')
     expect(proCssText).toContain('border-inline-start: 2px solid')

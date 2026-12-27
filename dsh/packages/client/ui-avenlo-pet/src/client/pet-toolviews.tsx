@@ -6,6 +6,9 @@ import {
   extractFirstTextContent,
   isPlainRecord,
   parseToolJsonObject,
+  registerAvenloToolViews,
+  resolveAvenloToolStatus,
+  stripOpaqueIds,
   truncateInline,
   type AvenloKeyValueField,
   type AvenloKeyValueListItem,
@@ -103,11 +106,7 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 function resolveLifecycleStatus(phase: PetToolViewCardProps['phase'], block: PetToolBlockLike): AvenloToolStatus {
-  if (phase === 'preparing') return 'preparing'
-  if (phase === 'start') return 'running'
-  if (block.error?.code === 'interrupted') return 'stopped'
-  if (block.isError === true) return 'error'
-  return 'done'
+  return resolveAvenloToolStatus(phase, block)
 }
 
 function readArgField(block: PetToolBlockLike, key: string): string | undefined {
@@ -119,13 +118,10 @@ function readArgField(block: PetToolBlockLike, key: string): string | undefined 
   return parsed === null ? undefined : nonEmptyString(parsed[key])
 }
 
-const UUID_RE = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/giu
-const HEX64_RE = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/giu
-
 function sanitizeErrorFragment(raw: string): string | undefined {
   const trimmed = raw.trim()
   if (trimmed.length === 0 || trimmed.startsWith('{') || trimmed.startsWith('[')) return undefined
-  const cleaned = trimmed.replace(UUID_RE, '').replace(HEX64_RE, '').replace(/\s+/gu, ' ').trim()
+  const cleaned = stripOpaqueIds(trimmed).replace(/\s+/gu, ' ').trim()
   return cleaned.length > 0 ? truncateInline(cleaned, 240) : undefined
 }
 
@@ -372,18 +368,9 @@ export const PetToolViewCard = memo(function PetToolViewCard(props: PetToolViewC
  * @param ctx - Scoped Client Cordis context owning `slots`.
  */
 export function registerPetToolViews(ctx: Context): void {
-  const slotInject = Reflect.get(ctx.slots, 'inject')
-  const slotRegister = Reflect.get(ctx.slots, 'register')
-  if (typeof slotInject !== 'function' || typeof slotRegister !== 'function') return
-  Reflect.apply(slotInject, ctx.slots, [
-    'tool.call.toolview',
-    function* () {
-      for (const key of PET_TOOLVIEW_NAMES) {
-        yield Reflect.apply(slotRegister, ctx.slots, [
-          { name: 'tool.call.toolview', key, locale: NS },
-          PetToolViewCard,
-        ])
-      }
-    },
-  ])
+  registerAvenloToolViews(
+    ctx.slots,
+    NS,
+    PET_TOOLVIEW_NAMES.map(key => ({ key, component: PetToolViewCard })),
+  )
 }

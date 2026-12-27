@@ -143,3 +143,79 @@ it('parses OneDrive-redirected Windows User Shell Folders Desktop path and seria
   expect(maxConcurrentLocates).toBe(1)
   expect(seen).not.toContain('~$lock.docx')
 })
+
+it('applies saved organizeRules: skips excluded patterns without icon locate and applies keyword/extension category overrides dynamically', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'avenlo-watch-rules-'))
+  const seen: DesktopDiscoveryPayload[] = []
+  const located: string[] = []
+  let activeRules: {
+    excludePatterns?: string[]
+    extensionOverrides?: Record<string, string>
+    keywordOverrides?: Array<{ keyword: string; category: string }>
+  } = {
+    excludePatterns: ['*.log', 'secret-*'],
+    extensionOverrides: { '.txt': '随手记' },
+    keywordOverrides: [{ keyword: '周报', category: '汇报材料' }],
+  }
+
+  const watcher = new DesktopFileWatcher({
+    watchDir: dir,
+    settleMs: 30,
+    reconcileMs: 60,
+    getOrganizeRules: () => activeRules,
+    locateIconDip: async (name) => {
+      located.push(name)
+      return { x: 88, y: 99 }
+    },
+    onFileDiscovered: (payload) => { seen.push(payload) },
+  })
+  cleanups.push(async () => {
+    watcher.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await watcher.setEnabled(true)
+
+  // Excluded files must never trigger icon locate or discovery bubble.
+  await writeFile(join(dir, 'debug.log'), 'trace line', 'utf8')
+  await writeFile(join(dir, 'secret-plan.txt'), 'top secret', 'utf8')
+  await new Promise(resolve => setTimeout(resolve, 120))
+  expect(seen).toHaveLength(0)
+  expect(located).toEqual([])
+
+  // Extension override beats built-in empty-doc rule and omits conflicting built-in quip.
+  await writeFile(join(dir, 'blank-note.txt'), '', 'utf8')
+  // Keyword override takes precedence over extension override.
+  await writeFile(join(dir, '2026周报.txt'), '本周完成事项', 'utf8')
+
+  await vi.waitFor(() => {
+    expect(seen).toHaveLength(2)
+  }, { timeout: 2_000 })
+
+  const blankNote = seen.find(item => item.name === 'blank-note.txt')
+  expect(blankNote?.category).toBe('随手记')
+  expect(blankNote?.reason).toContain('自定义扩展名规则')
+  expect(blankNote?.quip).toBeUndefined()
+
+  const weeklyReport = seen.find(item => item.name === '2026周报.txt')
+  expect(weeklyReport?.category).toBe('汇报材料')
+  expect(weeklyReport?.reason).toContain('自定义关键词规则')
+  expect(weeklyReport?.quip).toBeUndefined()
+
+  // Updating rules dynamically takes effect for subsequent discoveries without restarting watcher.
+  activeRules = {
+    excludePatterns: ['*.bak'],
+    extensionOverrides: { '.csv': '数据表' },
+  }
+  await writeFile(join(dir, 'skip-me.bak'), 'backup', 'utf8')
+  await writeFile(join(dir, 'metrics.csv'), 'a,b\n1,2\n', 'utf8')
+
+  await vi.waitFor(() => {
+    expect(seen).toHaveLength(3)
+  }, { timeout: 2_000 })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(seen).toHaveLength(3)
+  expect(seen[2]?.name).toBe('metrics.csv')
+  expect(seen[2]?.category).toBe('数据表')
+  expect(located).not.toContain('skip-me.bak')
+})

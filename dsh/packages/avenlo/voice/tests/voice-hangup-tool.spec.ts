@@ -134,13 +134,17 @@ describe('voice auto-hangup tool & coordinator', () => {
     expect(normalTools.map(t => t.function.name)).toContain(ALIYUN_VOICE_END_CALL_TOOL)
   })
 
-  it('registers avenlo_voice_hangup statically on chat root agents only (never standard or subagents) via apply()', async () => {
+  it('registers avenlo_voice_hangup statically on chat and super-agent root agents only (never standard, minimal, or subagents) via apply()', async () => {
     const { Context } = await import('@deepseek-ai/cordis')
     const voicePlugin = await import('../src/index.js')
     const ctx = new Context()
     const registered = new Map<string, Map<string, Record<string, unknown>>>()
     const listeners = new Map<string, Array<(payload: unknown) => void>>()
-    const makeAgent = (id: string, preset: 'chat' | 'standard' | undefined, origin: 'user' | 'subagent' = 'user') => {
+    const makeAgent = (
+      id: string,
+      preset: 'chat' | 'super-agent' | 'standard' | 'minimal' | undefined,
+      origin: 'user' | 'subagent' = 'user',
+    ) => {
       const bag = new Map<string, Record<string, unknown>>()
       registered.set(id, bag)
       return {
@@ -159,7 +163,9 @@ describe('voice auto-hangup tool & coordinator', () => {
       }
     }
     const existingChat = makeAgent('existing-chat', 'chat')
+    const existingSuper = makeAgent('existing-super-agent', 'super-agent')
     const existingStandard = makeAgent('existing-standard', 'standard')
+    const existingMinimal = makeAgent('existing-minimal', 'minimal')
     const fakeCtx = Object.assign(ctx, {
       http: {
         get: () => () => {},
@@ -168,7 +174,7 @@ describe('voice auto-hangup tool & coordinator', () => {
         ws: () => () => {},
       },
       commands: { register: () => () => {} },
-      agents: { list: () => [existingChat, existingStandard], get: () => undefined },
+      agents: { list: () => [existingChat, existingSuper, existingStandard, existingMinimal], get: () => undefined },
       on: (event: string, fn: (payload: unknown) => void) => {
         const list = listeners.get(event) ?? []
         list.push(fn)
@@ -179,30 +185,45 @@ describe('voice auto-hangup tool & coordinator', () => {
     voicePlugin.apply(fakeCtx, {})
     try {
       expect(registered.get('existing-chat')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
+      expect(registered.get('existing-super-agent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
       expect(registered.get('existing-standard')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
+      expect(registered.get('existing-minimal')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
 
       const lateChat = makeAgent('late-chat', 'chat')
+      const lateSuper = makeAgent('late-super-agent', 'super-agent')
       const lateStandard = makeAgent('late-standard', 'standard')
+      const lateMinimal = makeAgent('late-minimal', 'minimal')
       const lateSubagent = makeAgent('late-subagent', 'chat', 'subagent')
+      const lateSuperSubagent = makeAgent('late-super-subagent', 'super-agent', 'subagent')
       for (const fn of listeners.get('agent/created') ?? []) {
         fn({ agent: lateChat })
+        fn({ agent: lateSuper })
         fn({ agent: lateStandard })
+        fn({ agent: lateMinimal })
         fn({ agent: lateSubagent })
+        fn({ agent: lateSuperSubagent })
       }
       expect(registered.get('late-chat')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
+      expect(registered.get('late-super-agent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
       expect(registered.get('late-standard')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
+      expect(registered.get('late-minimal')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
       expect(registered.get('late-subagent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
+      expect(registered.get('late-super-subagent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
 
       // Calling hangup while no call is active returns no_active_call without mutating tools.
-      const tool = registered.get('late-chat')?.get(VOICE_HANGUP_TOOL_NAME) as {
+      const tool = registered.get('late-super-agent')?.get(VOICE_HANGUP_TOOL_NAME) as {
         execute(args: unknown, exec: { agent: unknown }): Promise<{ result: string }>
       }
-      const res = await tool.execute({}, { agent: lateChat })
+      const res = await tool.execute({}, { agent: lateSuper })
       expect(JSON.parse(res.result)).toMatchObject({ ok: false, reason: 'no_active_call' })
-      expect(registered.get('late-chat')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
+      expect(registered.get('late-super-agent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(true)
 
-      for (const fn of listeners.get('agent/disposed') ?? []) fn({ agent: lateChat })
+      for (const fn of listeners.get('agent/disposed') ?? []) {
+        fn({ agent: lateChat })
+        fn({ agent: lateSuper })
+      }
       expect(registered.get('late-chat')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
+      expect(registered.get('late-super-agent')?.has(VOICE_HANGUP_TOOL_NAME)).toBe(false)
     } finally {
       await ctx.fiber.dispose()
     }

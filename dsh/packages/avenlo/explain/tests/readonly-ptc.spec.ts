@@ -18,6 +18,7 @@ import {
   READONLY_PTC_EXCLUDED_TOOLS,
   READONLY_PTC_TOOL_NAME,
   registerReadonlyPtcTool,
+  supportsFullReadonlySandbox,
 } from '../src/readonly-ptc.ts'
 import type {
   ReadonlyPtcRunRequest,
@@ -129,6 +130,7 @@ describe('avenlo_readonly_ptc', () => {
   async function createHost(options?: {
     ptcHandler?: MockRunHandler
     sandboxMode?: 'read-only' | 'workspace-write'
+    sandbox?: false | Record<string, unknown>
     supportsStrictReadOnlyProcess?: boolean | undefined
     hasSupportsStrictReadOnlyProcess?: boolean
   }) {
@@ -141,6 +143,10 @@ describe('avenlo_readonly_ptc', () => {
     let runtime: FakePtcRuntime | undefined
     if (options?.sandboxMode !== undefined) {
       await ctx.plugin(FakeSandboxPolicy, { mode: options.sandboxMode, root: workspaceDir })
+    }
+    if (options?.ptcHandler !== undefined && options.sandbox !== false) {
+      const mutableCtx: { provide(name: string, value: unknown): void } = ctx
+      mutableCtx.provide('sandbox', options.sandbox ?? { status: () => ({ enforcement: 'full' }) })
     }
     if (options?.ptcHandler !== undefined) {
       const handler = options.ptcHandler
@@ -168,15 +174,21 @@ describe('avenlo_readonly_ptc', () => {
     return { ctx, loop, runtime, createRoot }
   }
 
-  it('silently skips registration when ptcRuntime is not mounted and registers 0 explain tools on standard preset', async () => {
+  it('silently skips registration when ptcRuntime is not mounted and registers 0 explain tools on standard/minimal presets', async () => {
     const host = await createHost()
     const chatAgent = await host.createRoot('ro-ptc-no-runtime', 'chat')
+    const superAgent = await host.createRoot('ro-ptc-super-agent', 'super-agent')
     const standardAgent = await host.createRoot('ro-ptc-standard', 'standard')
+    const minimalAgent = await host.createRoot('ro-ptc-minimal', 'minimal')
 
     expect(chatAgent.ctx.tools.get(EXPLAIN_TOOL_NAME, chatAgent)).toBeDefined()
     expect(chatAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, chatAgent)).toBeUndefined()
+    expect(superAgent.ctx.tools.get(EXPLAIN_TOOL_NAME, superAgent)).toBeDefined()
+    expect(superAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, superAgent)).toBeUndefined()
     expect(standardAgent.ctx.tools.get(EXPLAIN_TOOL_NAME, standardAgent)).toBeUndefined()
     expect(standardAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, standardAgent)).toBeUndefined()
+    expect(minimalAgent.ctx.tools.get(EXPLAIN_TOOL_NAME, minimalAgent)).toBeUndefined()
+    expect(minimalAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, minimalAgent)).toBeUndefined()
   })
 
   it('filters bindings strictly to approved static read-only tools and excludes self/workflow/write tools', async () => {
@@ -822,5 +834,32 @@ describe('avenlo_readonly_ptc', () => {
     const output = assertReadonlyPtcOutput(await ptcTool.execute({ code: 'return 1' }, fakeExec))
     expect(output.output).toContain('已丢弃 late_context_tool 的结果')
     expect(deferContextSpy).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when sandbox service is absent or unknown, and mounts once a full sandbox attaches', async () => {
+    const host = await createHost({
+      sandboxMode: 'read-only',
+      sandbox: false,
+      ptcHandler: async () => ({ logs: [], value: { ok: true } }),
+    })
+    const rootAgent = await host.createRoot('ro-ptc-no-sandbox', 'chat')
+
+    expect(await supportsFullReadonlySandbox(host.ctx)).toBe(false)
+    expect(rootAgent.ctx.tools.get(EXPLAIN_TOOL_NAME, rootAgent)).toBeDefined()
+    expect(rootAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, rootAgent)).toBeUndefined()
+
+    const emptySandboxCtx = new Context()
+    cleanups.push(() => emptySandboxCtx.fiber.dispose())
+    const mutableEmptyCtx: { provide(name: string, value: unknown): void } = emptySandboxCtx
+    mutableEmptyCtx.provide('sandbox', {})
+    expect(await supportsFullReadonlySandbox(emptySandboxCtx)).toBe(false)
+
+    // Mounting a full sandbox after explainPlugin attaches via ctx.inject(['agents', 'tools', 'ptcRuntime', 'sandbox']).
+    const mutableHostCtx: { provide(name: string, value: unknown): void } = host.ctx
+    mutableHostCtx.provide('sandbox', { enforcement: 'full' })
+    await vi.waitFor(() => {
+      expect(rootAgent.ctx.tools.get(READONLY_PTC_TOOL_NAME, rootAgent)).toBeDefined()
+    })
+    expect(await supportsFullReadonlySandbox(host.ctx)).toBe(true)
   })
 })

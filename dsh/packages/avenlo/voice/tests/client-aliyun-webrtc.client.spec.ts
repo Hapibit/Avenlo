@@ -421,7 +421,7 @@ describe('LiveClientSession WebRTC H.264 dial and graceful WebSocket fallback', 
       if (input.includes('/calls')) {
         callsBodies.push(parseJsonBody(init))
         return new Response(JSON.stringify({
-          skydive: true, shareScreen: true, transport: 'aliyun-websocket',
+          skydive: true, shareScreen: false, transport: 'aliyun-websocket',
           callToken: 'tok-ws', callId: 'call-ws',
           audioPath: 'plugins/avenlo-voice/audio', voice: 'Cherry',
         }), { status: 200 })
@@ -442,6 +442,9 @@ describe('LiveClientSession WebRTC H.264 dial and graceful WebSocket fallback', 
 
     expect(callsBodies).toHaveLength(1)
     expect(callsBodies[0]?.transport).toBeUndefined()
+    expect(callsBodies[0]?.shareScreen).toBe(false)
+    expect(session.skydiveShareEnabled).toBe(false)
+    expect(session.snapshot.mediaWarning).toMatch(/屏幕共享|screen/i)
     expect(issuedMicTracks).toHaveLength(2)
     expect(issuedMicTracks[0]?.stop).toHaveBeenCalled()
     expect(session.snapshot.transport).toBe('aliyun-websocket')

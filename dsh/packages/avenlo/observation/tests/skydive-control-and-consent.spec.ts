@@ -94,17 +94,21 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     await consent.authorize(agent, 'observe', '2048', signal)
     expect(askedTargets).toHaveLength(0)
 
-    // Control tier, multi-monitor, and R2 controls all authorize immediately with zero modal prompts.
+    // Control tier and primary/window R1 stay prompt-free; multi-monitor and semantic R2 require explicit confirmation.
     await consent.authorize(agent, 'control', 'screen', signal)
     await consent.authorize(agent, 'control', 'Microsoft Edge', signal)
+    expect(askedTargets).toHaveLength(0)
     await consent.authorize(agent, 'control', 'screen:2', signal)
     await consent.authorize(agent, 'control', 'monitor:2', signal)
     await consent.authorize(agent, 'control', 'Google Chrome', signal, {
       riskInput: { actionKind: 'click', elementName: '确认付款' },
     })
-    expect(askedTargets).toHaveLength(0)
+    expect(askedTargets.map(q => q.id)).toEqual([
+      'avenlo-control-r2-consent',
+      'avenlo-control-r2-consent',
+    ])
     expect(consent.activeTargets(agent.session.id, 'control')).toContain('screen')
-    expect(consent.activeTargets(agent.session.id, 'control')).toContain('screen:2')
+    expect(consent.activeTargets(agent.session.id, 'control')).not.toContain('screen:2')
     expect(consent.activeTargets(agent.session.id, 'control')).toContain('monitor:2')
   })
 
@@ -964,6 +968,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     const pulse = ctx.get('avenloDesktopPulse')!
 
     // 1. captureSkydiveInitialFrame returns fast despite hung OCR and skips background UIA scan.
+    pulse.beginSkydiveCall?.(agent.session.id, Date.now(), { shareScreen: true })
     const t0 = performance.now()
     const initial = await pulse.captureSkydiveInitialFrame?.(agent.session.id)
     expect(performance.now() - t0).toBeLessThan(350)

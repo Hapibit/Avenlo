@@ -16,6 +16,23 @@ import { isRecord, pickDefined, stripAsciiControls } from './shared.ts'
 /** Session memory privacy lens exposed by `avenloMemoryContext.getSessionLens(sessionId)`. */
 export type PetSessionMemoryLens = 'full' | 'workspace' | 'incognito'
 
+/** Return `true` when cross-session personal relationship/growth/promise history must stay isolated. */
+export function isPersonalHistoryIsolatedLens(lens: PetSessionMemoryLens): boolean {
+  return lens === 'incognito' || lens === 'workspace'
+}
+
+function resolveEffectivePetLens(
+  ctx: Context,
+  sessionId: string | undefined,
+  explicitLens: PetSessionMemoryLens | undefined,
+): PetSessionMemoryLens {
+  if (explicitLens !== undefined) {
+    const raw: unknown = explicitLens
+    return raw === 'full' || raw === 'workspace' || raw === 'incognito' ? raw : 'incognito'
+  }
+  return readPetSessionMemoryLens(ctx, sessionId)
+}
+
 /**
  * Safely read an optional named service from a Cordis context without throwing when absent.
  * @param ctx - Host Cordis context.
@@ -122,12 +139,17 @@ export function readCompanionTeachingStyle(ctx: Context): string | undefined {
 
 /**
  * 读取搭子人设的静态身份部分（可 KV-Cache）与易变运行时状态部分（放入 user 上下文）。
+ * 按 `lens` 在源头执行隐私门控：`incognito` 剥离全部私人人设与关系状态，`workspace` 剥离成长习惯与私密关系阶段。
  */
 export function readCompanionPersonaParts(
   ctx: Context,
   sessionId?: string,
   nowMs = Date.now(),
+  lens?: PetSessionMemoryLens,
 ): { readonly staticContext?: string; readonly volatileContext?: string; readonly hasCustomStyle?: boolean } | undefined {
+  const effectiveLens = resolveEffectivePetLens(ctx, sessionId, lens)
+  if (effectiveLens === 'incognito') return undefined
+  const isPersonalIsolated = isPersonalHistoryIsolatedLens(effectiveLens)
   const service = readCompanionService(ctx)
   if (service === undefined) return undefined
   try {
@@ -182,7 +204,7 @@ export function readCompanionPersonaParts(
         debugPetOptionalError(ctx, 'companion-teaching-style', error)
       }
     }
-    if (state.growthEnabled !== false && Array.isArray(state.growth)) {
+    if (!isPersonalIsolated && state.growthEnabled !== false && Array.isArray(state.growth)) {
       const growthLines = state.growth
         .map((entry) => {
           const item = asRecord(entry)
@@ -195,7 +217,7 @@ export function readCompanionPersonaParts(
         volatileParts.push(`成长习惯:${growthLines.join('；')}`)
       }
     }
-    if (typeof service.relationshipSummary === 'function') {
+    if (!isPersonalIsolated && typeof service.relationshipSummary === 'function') {
       const rel = asRecord(service.relationshipSummary(nowMs))
       const stageLabel = trimBounded(rel?.stageLabel, 24)
       const toneHint = trimBounded(rel?.toneHint, 100)
@@ -240,8 +262,9 @@ export function readCompanionPersonaContext(
   ctx: Context,
   sessionId?: string,
   nowMs = Date.now(),
+  lens?: PetSessionMemoryLens,
 ): string | undefined {
-  const parts = readCompanionPersonaParts(ctx, sessionId, nowMs)
+  const parts = readCompanionPersonaParts(ctx, sessionId, nowMs, lens)
   if (parts === undefined) return undefined
   const joined = [parts.staticContext, parts.volatileContext].filter((item): item is string => Boolean(item)).join('；')
   return joined.length > 0 ? joined : undefined
@@ -252,14 +275,17 @@ export function readCompanionPersonaContext(
  * @param ctx - Host Cordis context.
  * @param sessionId - Root session identifier.
  * @param nowMs - Evaluation timestamp in Unix milliseconds.
+ * @param lens - Optional explicit session privacy lens (defaults to querying `avenloMemoryContext`).
  * @returns Formatted Chinese learning-context hint, or `undefined` when absent.
  */
 export function readCompanionLearningSignal(
   ctx: Context,
   sessionId: string | undefined,
   nowMs = Date.now(),
+  lens?: PetSessionMemoryLens,
 ): string | undefined {
   if (sessionId === undefined || sessionId.trim().length === 0) return undefined
+  if (resolveEffectivePetLens(ctx, sessionId, lens) === 'incognito') return undefined
   const service = readCompanionService(ctx)
   if (typeof service?.learningSignalFor !== 'function') return undefined
   try {
@@ -290,13 +316,20 @@ export function readCompanionLearningSignal(
  * @param sessionId - Optional root session identifier.
  * @returns Bounded ambient state summary, or `undefined` when unavailable.
  */
-export function readCompanionAmbient(ctx: Context, sessionId?: string): {
+export function readCompanionAmbient(
+  ctx: Context,
+  sessionId?: string,
+  lens?: PetSessionMemoryLens,
+): {
   phase?: string
   activity?: string
   resting?: string
   summary?: string
   duePromises?: string[]
 } | undefined {
+  const effectiveLens = resolveEffectivePetLens(ctx, sessionId, lens)
+  if (effectiveLens === 'incognito') return undefined
+  const isPersonalIsolated = isPersonalHistoryIsolatedLens(effectiveLens)
   const service = readCompanionService(ctx)
   if (typeof service?.ambientNow !== 'function') return undefined
   try {
@@ -306,7 +339,7 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
     const activity = trimBounded(raw.activity ?? raw.phase, 32)
     const resting = trimBounded(raw.resting, 16)
     const summary = trimBounded(raw.summary, 180)
-    const promises = Array.isArray(raw.duePromises)
+    const promises = !isPersonalIsolated && Array.isArray(raw.duePromises)
       ? raw.duePromises
         .map(item => trimBounded(typeof item === 'string' ? item : (asRecord(item)?.text ?? asRecord(item)?.title), 48))
         .filter((item): item is string => item !== undefined)
@@ -329,9 +362,17 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
  * Read a concise bounded summary from `avenloMemoryDigest.getPetDigest`.
  * @param ctx - Host Cordis context.
  * @param nowMs - Evaluation timestamp in Unix milliseconds.
+ * @param lens - Optional explicit session privacy lens (`incognito` / `workspace` return `undefined`).
+ * @param sessionId - Optional root session identifier used to resolve the active lens when `lens` is omitted.
  * @returns Single-line memory digest summary, or `undefined` when unavailable or empty.
  */
-export function readMemoryDigestSummary(ctx: Context, nowMs: number = Date.now()): string | undefined {
+export function readMemoryDigestSummary(
+  ctx: Context,
+  nowMs: number = Date.now(),
+  lens?: PetSessionMemoryLens,
+  sessionId?: string,
+): string | undefined {
+  if (resolveEffectivePetLens(ctx, sessionId, lens) !== 'full') return undefined
   const service = readMemoryDigestService(ctx)
   if (service === undefined) return undefined
   try {
@@ -351,11 +392,14 @@ export function readMemoryDigestSummary(ctx: Context, nowMs: number = Date.now()
  * Best-effort forward an ephemeral pet chat exchange to an optional memory cue recorder service.
  * @param ctx - Host Cordis context.
  * @param payload - Ephemeral exchange metadata (`petId`, `userText`, optional `replyText`/`sessionId`/`at`).
+ * @param lens - Optional explicit session privacy lens (only `'full'` sessions may record memory cues).
  */
 export function recordOptionalEphemeralMemoryCue(
   ctx: Context,
   payload: { petId: string; userText: string; replyText?: string; sessionId?: string; at?: number },
+  lens?: PetSessionMemoryLens,
 ): void {
+  if (resolveEffectivePetLens(ctx, payload.sessionId, lens) !== 'full') return
   for (const serviceName of ['avenloMemory', 'avenloMemoryConsolidate'] as const) {
     const service = readMemoryCueRecorder(ctx, serviceName)
     if (service === undefined) continue

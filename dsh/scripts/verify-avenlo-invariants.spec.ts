@@ -319,7 +319,6 @@ describe('verify-avenlo-invariants', () => {
         'try { work() } catch (err) { console.debug(err) }',
         'void run().catch((err) => { if (err instanceof Error && err.message === "ENOENT") return undefined; throw err })',
         'const captured = run().catch(err => err)',
-        'const ok = run().catch(() => false)',
         'try { work() } catch (err) { void body.cancel().catch(console.debug); console.warn(err) }',
       ].join('\n'),
     )
@@ -340,9 +339,11 @@ describe('verify-avenlo-invariants', () => {
         'try { work() } catch { void "" }',
         'function f() { try { return work() } catch (e) { void e; return [] } }',
         'const g = () => run().catch((e) => { void e; return [] })',
+        'const ok = run().catch(() => false)',
+        'const text = run().catch(() => "")',
       ].join('\n'),
     )
-    expect(silentBypass.map(v => v.rule)).toEqual(Array(12).fill('no-empty-catch-in-avenlo'))
+    expect(silentBypass.map(v => v.rule)).toEqual(Array(14).fill('no-empty-catch-in-avenlo'))
   })
 
   it('blocks `as any` casts and `@ts-ignore`/`@ts-nocheck` directives while ignoring string literals', () => {

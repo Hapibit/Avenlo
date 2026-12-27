@@ -69,6 +69,29 @@ describe('desktop build paths', () => {
       .toThrow('DSH_DESKTOP_PACKAGE_CACHE_DIR')
   })
 
+  it('relocates target outputs and default caches under DSH_DESKTOP_BUILD_ROOT', () => {
+    const buildRoot = resolve('external-desktop-build')
+    const configured = desktopTargetBuildPaths('win-x64', { DSH_DESKTOP_BUILD_ROOT: `  ${buildRoot}  ` })
+    expect(configured.root).toBe(join(buildRoot, 'targets', 'win-x64'))
+    expect(configured.unsignedArtifacts).toBe(join(buildRoot, 'targets', 'win-x64', 'unsigned-artifacts'))
+    expect(configured.downloads).toBe(join(buildRoot, 'downloads'))
+    expect(configured.pnpmStore).toBe(join(buildRoot, 'pnpm-store'))
+
+    const explicitCache = resolve('external-package-cache')
+    const split = desktopTargetBuildPaths('win-x64', {
+      DSH_DESKTOP_BUILD_ROOT: buildRoot,
+      DSH_DESKTOP_PACKAGE_CACHE_DIR: explicitCache,
+    })
+    expect(split.root).toBe(join(buildRoot, 'targets', 'win-x64'))
+    expect(split.downloads).toBe(join(explicitCache, 'downloads'))
+    expect(split.pnpmStore).toBe(join(explicitCache, 'pnpm-store'))
+  })
+
+  it.each(['', '   ', 'relative/build', './build', `${resolve('bad-build')}\0invalid`])('falls back to the default build root for invalid DSH_DESKTOP_BUILD_ROOT %j', (directory) => {
+    const defaults = desktopTargetBuildPaths('win-x64', {})
+    expect(desktopTargetBuildPaths('win-x64', { DSH_DESKTOP_BUILD_ROOT: directory })).toEqual(defaults)
+  })
+
   it('resolves the development primary runtime from the build target rather than the host architecture', () => {
     expect(developmentRuntimeDirectory({}, 'darwin', 'arm64'))
       .toContain(join('targets', 'mac-arm64', 'runtime', 'primary-runtime'))

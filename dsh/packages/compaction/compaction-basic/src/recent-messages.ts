@@ -13,6 +13,8 @@ const DIALOGUE_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'user',
   'user-question-reply',
   'im',
+  'avenlo-pet',
+  'avenlo-voice',
   'agent-message',
   'team-message',
   'goal',
@@ -140,8 +142,9 @@ export function recentMessages(
   const results = new Map<CallId, ToolResultMessage>()
   let usedTokens = 0
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const message = messages[index]!
+    const message = messages[index]
+    /* v8 ignore next -- index bounded by messages.length. */
+    if (message === undefined) continue
     if (message.role === 'tool') {
       results.set(message.toolCallId, message)
       continue

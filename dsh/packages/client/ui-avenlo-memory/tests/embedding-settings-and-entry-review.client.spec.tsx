@@ -143,12 +143,11 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
       workspaceIds: [],
     })
     expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
-    // Warm vector index button appears once configured and triggers RPC
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: zh.memoryWarmVectorsAction }))
-    })
-    expect(warmVectors).toHaveBeenCalledTimes(1)
-    expect(screen.getByText(t('memoryWarmVectorsDone', { count: 3 }))).toBeTruthy()
+    // Internal vector-index jargon, folds, and external links are absent from end-user settings
+    expect(screen.queryByRole('button', { name: /预热|重建|向量/u })).toBeNull()
+    expect(document.querySelectorAll('details')).toHaveLength(0)
+    expect(document.querySelectorAll('a')).toHaveLength(0)
+    expect(warmVectors).not.toHaveBeenCalled()
   })
 
   it('renders 3-domain filters, FSRS-6 review buttons, promoteToGlobal, concurrent conflict badges, card scan breaker, and causal rollback', async () => {
@@ -254,8 +253,8 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
       />,
     )
 
-    // Verify remote badge, concurrent conflict badge, untrusted badge
-    expect(screen.getByText(zh.memoryBadgeRemote)).toBeTruthy()
+    // Healthy remote mode omits always-on technical badge; conflict & untrusted badges remain visible
+    expect(screen.queryByText(zh.memoryBadgeRemote)).toBeNull()
     expect(screen.getByText(zh.pendingReasonConcurrentConflict)).toBeTruthy()
     expect(screen.getByText(zh.trustUntrustedBadge)).toBeTruthy()
 

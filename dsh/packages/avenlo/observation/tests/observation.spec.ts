@@ -494,7 +494,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
         return { performed: action.kind }
       },
     }
-    const h = await createHarness({ backend })
+    const h = await createHarness({ backend, enableControl: true })
     h.setAnswer(() => observation.OBSERVE_ALLOW_SESSION_LABEL)
 
     await h.executeTool('avenlo_observe_windows')
@@ -986,7 +986,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     ctx.provide('avenloObservationBackend', backend)
 
     ctx.llm.registerAdapter(['mock'], new RecordingAdapter())
-    await ctx.plugin(observation)
+    await ctx.plugin(observation, { enableControl: true })
     const loop = await mountChatAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('obs-race-root'), { provider: 'mock', model: 'mock' })
 
@@ -1417,7 +1417,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       }),
     })
 
-    const h = await createHarness({ backend })
+    const h = await createHarness({ backend, enableControl: true })
     h.setAnswer(() => observation.OBSERVE_ALLOW_SESSION_LABEL)
 
     const ownerCtx = h.ctx.extend({
@@ -1466,7 +1466,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
         return new Promise(() => {})
       },
     }
-    const hCtrl = await createHarness({ backend: actionBackend })
+    const hCtrl = await createHarness({ backend: actionBackend, enableControl: true })
     hCtrl.setAnswer(() => observation.CONTROL_ALLOW_SESSION_LABEL)
 
     const pendingAction = hCtrl.executeDirect('avenlo_observe_act', { action: 'press_key', key: 'Enter' })

@@ -259,4 +259,50 @@ describe('preset static tool & prompt immutability across 5 consecutive turns', 
     const systemMessageEvents = agent.session.snapshotEvents().filter(event => event.type === 'system/message')
     expect(systemMessageEvents).toHaveLength(1)
   })
+
+  it('[R4 P0-2] super-agent root preset receives companion tools/sections synchronously while minimal and subagent presets remain blocked', async () => {
+    const { ctx, adapter } = await setupHarness()
+
+    const superHandle = await ctx.agents.create({
+      sessionId: SessionId('super-agent-root'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'super-agent' },
+    })
+    cleanups.push(() => superHandle.dispose())
+
+    for (const toolName of COMPANION_TOOL_NAMES) {
+      expect(superHandle.agent.ctx.tools.get(toolName, superHandle.agent), `super-agent should expose ${toolName}`).toBeDefined()
+    }
+
+    for (const text of ['你好呀', '帮我记一下今天状态']) {
+      superHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      await superHandle.agent.whenIdle()
+    }
+    expect(adapter.requests).toHaveLength(2)
+    expect(serializeToolsBytes(adapter.requests[1]!).equals(serializeToolsBytes(adapter.requests[0]!))).toBe(true)
+    const superToolNames = (adapter.requests[0]?.tools ?? []).map(tool => tool.name)
+    for (const toolName of COMPANION_TOOL_NAMES) {
+      expect(superToolNames).toContain(toolName)
+    }
+    expect(serializedRuntimeText(adapter.requests[0]!)).toContain('"domain":"avenlo-companion"')
+
+    // minimal root and super-agent subagent MUST remain blocked
+    const minimalHandle = await ctx.agents.create({
+      sessionId: SessionId('minimal-root-check'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    cleanups.push(() => minimalHandle.dispose())
+    const subHandle = await ctx.agents.create({
+      sessionId: SessionId('super-agent-subagent-check'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: superHandle.agent.session.id, agentPreset: 'super-agent' },
+    })
+    cleanups.push(() => subHandle.dispose())
+
+    for (const toolName of COMPANION_TOOL_NAMES) {
+      expect(minimalHandle.agent.ctx.tools.get(toolName, minimalHandle.agent)).toBeUndefined()
+      expect(subHandle.agent.ctx.tools.get(toolName, subHandle.agent)).toBeUndefined()
+    }
+  })
 })

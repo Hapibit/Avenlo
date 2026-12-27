@@ -60,9 +60,17 @@ export {
   formatCompactTime,
   isSafeVisualImageUrl,
   parseToolJsonObject,
+  registerAvenloToolViews,
+  resolveAvenloToolStatus,
+  stripOpaqueIds,
   truncateInline,
 } from './tool-cards/tool-card-helpers.ts'
-export type { ToolTextContentBlock } from './tool-cards/tool-card-helpers.ts'
+export type {
+  AvenloToolStatusBlock,
+  AvenloToolStatusInput,
+  AvenloToolViewRegistration,
+  ToolTextContentBlock,
+} from './tool-cards/tool-card-helpers.ts'
 export { useAvenloVirtualizer } from './useAvenloVirtualizer.ts'
 export type {
   AvenloVirtualizerResult,

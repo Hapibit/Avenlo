@@ -28,7 +28,6 @@ import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 import type { en } from './locales.ts'
 import { ApiKeyInput } from './ApiKeyInput.tsx'
-import { ModelsGuideLink } from './ModelsGuideLink.tsx'
 import { RetryPolicyEditor, retryPolicyDefaults, retryPolicyFailure } from './RetryPolicyEditor.tsx'
 import styles from './ModelsSection.module.css'
 
@@ -39,8 +38,6 @@ type EditorLayout = 'deepseek' | 'pi-ai' | 'unknown'
 interface SaveFailure {
   /** Text shown in the card's notes. */
   message: string
-  /** Whether the settings write refused the profile, which the models guide explains how to correct. */
-  refused?: true
 }
 
 
@@ -361,7 +358,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
     if (ops.length > 0) {
       const written = await operations.writeSettings(ns, ops, expectedRevision)
       if (written.kind === 'conflict') return { message: t('conflict') }
-      if (written.kind !== 'written') return { message: written.message, refused: true }
+      if (written.kind !== 'written') return { message: written.message }
       setCommittedOriginal(schema.getPath(written.view.user, settingsPath))
       setExpectedRevision(written.view.revision)
       setDraft(next)
@@ -697,7 +694,6 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
         onSubmit={submit}
       >
         {failure === undefined ? null : <p className={styles['error']}>{failure.message}</p>}
-        {failure?.refused === true ? <ModelsGuideLink t={t} /> : null}
       </EditorFooter>
     </div>
   )

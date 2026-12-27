@@ -196,6 +196,57 @@ export function truncateUtf8Bytes(value: string, maxBytes: number): string {
   return out
 }
 
+const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu
+const DEL_AND_C1_CONTROL_CHAR_RE = /[\u007f-\u009f]/gu
+
+/**
+ * 按 UTF-16 码元上限截断字符串，避免在代理对中间切分产生孤立高代理码元。
+ * @param value - 原始字符串。
+ * @param maxUnits - 允许的最大 UTF-16 码元数。
+ * @returns 截断后的合法 UTF-16 字符串。
+ */
+export function sliceSafeUtf16(value: string, maxUnits: number): string {
+  if (Number.isNaN(maxUnits) || maxUnits <= 0) return ''
+  if (value.length <= maxUnits) return value
+  let end = Math.trunc(maxUnits)
+  const lastCode = value.charCodeAt(end - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1
+  }
+  return value.slice(0, end)
+}
+
+/**
+ * 剥离非空白 C0、DEL 与 C1 控制字符（保留 `\t`、`\n`、`\r`）并修复孤立 UTF-16 代理码元，防止不可见控制字节或非法代理污染上下文。
+ * @param value - 原始字符串。
+ * @returns 清洗控制字符与孤立代理后的合法 UTF-16 字符串。
+ */
+export function stripUnsafeControlChars(value: string): string {
+  return value.replaceAll(UNSAFE_CONTROL_CHAR_RE, '').toWellFormed()
+}
+
+/**
+ * 清洗非空白控制字符并转义 XML 角括号（`<` -> `&lt;`，`>` -> `&gt;`），防止标签逃逸且对已转义实体幂等。
+ * @param value - 原始文本。
+ * @returns 可安全插入 XML 文本体的字符串。
+ */
+export function escapeXmlAngles(value: string): string {
+  return stripUnsafeControlChars(value).replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
+/**
+ * 将任意值序列化为可安全嵌入 XML 标签体的 JSON 文本，剥离 DEL/C1 控制字符并转义 `<`、`>`、`&` 防止闭合标签注入。
+ * @param value - 待序列化的 JSON 值。
+ * @returns 转义后的 JSON 字符串。
+ */
+export function safeXmlJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll(DEL_AND_C1_CONTROL_CHAR_RE, '')
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+}
+
 /**
  * 解析记忆提案或正式记录对应的信任等级数值，缺省时按来源类型回退。
  * @param record - 含可选 `trustTier` 与 `source` 的记忆记录片段。

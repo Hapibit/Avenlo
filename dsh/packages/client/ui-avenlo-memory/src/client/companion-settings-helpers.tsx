@@ -1,6 +1,5 @@
 /** Cohesive archetype presets, comparison helpers, and preview blocks extracted from {@link CompanionSettings}. */
 import type React from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
   CompanionStyle,
@@ -21,7 +20,6 @@ import {
 } from './companion-draft-storage.ts'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionPersonaBase } from './types.ts'
-import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
 
 export {
@@ -171,33 +169,6 @@ export function parseSwearWords(value: string): string[] {
 /** Compare two string word lists for exact position-by-position equality. */
 export function sameWords(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((word, index) => word === right[index])
-}
-
-/** Quiet normal-flow card footer: preserves per-card sync state and independent cancel/save actions. */
-export function EditorBar({ t, dirty, disabled, saveDisabled, saveLabel, draftHint, onCancel, onSave }: {
-  t: TranslateFn
-  dirty: boolean
-  disabled: boolean
-  saveDisabled: boolean
-  saveLabel: string
-  draftHint?: string | undefined
-  onCancel: () => void
-  onSave: () => void
-}): React.JSX.Element {
-  return <div className={`${css.homeSaveRow} ${settings.actionBar}`} data-dirty={dirty ? 'true' : undefined}>
-    <div className={settings.syncMeta}>
-      <small className={settings.syncState} data-dirty={dirty}>{t(dirty ? 'homeUnsaved' : 'homeSynced')}</small>
-      {draftHint !== undefined && <small className={settings.baselineDraftHint}>{draftHint}</small>}
-    </div>
-    <span className={settings.actionButtons}>
-      <Button size="sm" variant="ghost" className={settings.quietActionBtn} disabled={disabled} onClick={onCancel}>
-        {t('cancelSettings')}
-      </Button>
-      <Button size="sm" variant="outline" className={settings.quietSaveBtn} disabled={saveDisabled} onClick={onSave}>
-        {saveLabel}
-      </Button>
-    </span>
-  </div>
 }
 
 function formatCuteValue(cute: number, t: TranslateFn): string {

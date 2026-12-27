@@ -724,6 +724,7 @@ describe('Workstream B: LiveVisionStreamManager & InFlightControlRedirector', ()
       expect(ambientRead).not.toHaveBeenCalled()
       expect(remote.status(sessionId, sig).liveVisionActive).toBe(false)
       expect(remote.status(sessionId, sig).inFlightControl).toBe(false)
+      expect(remote.status(sessionId, sig).mediaState).toBe('audio_only')
 
       // Subscribe to watch() & watchCoDrive() to verify real-time status broadcasts
       const statusAbort = new AbortController()
@@ -758,10 +759,12 @@ describe('Workstream B: LiveVisionStreamManager & InFlightControlRedirector', ()
       expect(pulse.isEnabled()).toBe(false)
       expect(pulse.isLiveVisionActive?.(sessionId)).toBe(true)
       expect(remote.status(sessionId, sig).liveVisionActive).toBe(true)
+      expect(remote.status(sessionId, sig).mediaState).toBe('video_unavailable')
       const hotCaptured = await pulse.captureWatchFrame({ sessionId, target: 'DemoApp' })
       expect(hotCaptured).toHaveLength(1)
       expect(pulse.peekWatchFrames?.(sessionId, 'DemoApp')).toHaveLength(1)
       expect(pulse.peekLiveFrame?.(sessionId)?.target).toBe('DemoApp')
+      expect(remote.status(sessionId, sig).mediaState).toBe('live_video')
 
       // 2. Grant Tier-2 control session consent, then launch a slow atomic action and barge in via voice!
       answerRef.current = observation.CONTROL_ALLOW_SESSION_LABEL
@@ -1120,6 +1123,70 @@ describe('Workstream B: LiveVisionStreamManager & InFlightControlRedirector', ()
         { sid: s2, inFlight: false },
       ])
       redirector.dispose()
+    })
+
+    it('reports real mediaState from live frame freshness instead of faking live_video when no fresh frame exists', async () => {
+      let nowMs = 1_750_000_000_000
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+      try {
+        const answerRef = { current: observation.OBSERVE_ALLOW_SESSION_LABEL }
+        const askedQuestions: string[] = []
+        const backend: ExtendedObservationBackend = {
+          listWindows: async () => [{ id: 109, processName: 'MediaApp', title: 'MediaApp', windowId: '9001', isForeground: true }],
+          inspectScreen: async req => ({
+            target: req.target ?? 'MediaApp',
+            windows: [{ id: 109, processName: 'MediaApp', title: 'MediaApp', windowId: '9001', isForeground: true }],
+            activeWindow: { id: 109, processName: 'MediaApp', title: 'MediaApp', windowId: '9001', isForeground: true },
+          }),
+          senseForeground: async () => ({
+            pid: 109,
+            processName: 'MediaApp.exe',
+            title: 'MediaApp Window',
+            displayAffinity: 0,
+            notificationState: 5,
+            idleMs: 10,
+          }),
+          sampleWatchThumbnail: async ({ includeFrame }) => ({
+            target: 'MediaApp',
+            luma64x36: new Uint8Array(observation.WATCH_THUMB_BYTES).fill(42),
+            ...(includeFrame ? { pngBytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x09]), width: 1280, height: 720 } : {}),
+          }),
+        }
+        const { ctx, agent, sessionId, remote, sig } = await mountTestEnv({ backend, answerRef, askedQuestions })
+        const pulse = ctx.get('avenloDesktopPulse')!
+
+        // Pure audio / no screen consent -> audio_only
+        expect(remote.status(sessionId, sig).mediaState).toBe('audio_only')
+
+        // Consent granted without a buffered live frame -> video_unavailable (never fake live_video)
+        await executeSingleTool(ctx, {
+          name: 'avenlo_observe_screen',
+          callId: ToolCallId('media-obs-1'),
+          arguments: { target: 'MediaApp', include_screenshot: false },
+          agent,
+          signal: sig,
+        })
+        expect(remote.status(sessionId, sig).liveVisionActive).toBe(true)
+        expect(remote.status(sessionId, sig).mediaState).toBe('video_unavailable')
+
+        // Fresh frame (< 2000ms) -> live_video
+        await pulse.captureWatchFrame({ sessionId, target: 'MediaApp' })
+        expect(remote.status(sessionId, sig).mediaState).toBe('live_video')
+
+        // Aging frame (2000ms..6000ms) -> low_fps_video
+        nowMs += 2_500
+        expect(remote.status(sessionId, sig).mediaState).toBe('low_fps_video')
+
+        // Stale frame (>= 6000ms) -> video_unavailable
+        nowMs += 4_000
+        expect(remote.status(sessionId, sig).mediaState).toBe('video_unavailable')
+
+        // Revoked consent -> audio_only
+        await remote.revoke(sessionId, sig)
+        expect(remote.status(sessionId, sig).mediaState).toBe('audio_only')
+      } finally {
+        nowSpy.mockRestore()
+      }
     })
   })
 })

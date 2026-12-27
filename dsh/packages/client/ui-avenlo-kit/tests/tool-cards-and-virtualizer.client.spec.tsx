@@ -20,9 +20,13 @@ import {
   formatCompactTime,
   isSafeVisualImageUrl,
   parseToolJsonObject,
+  registerAvenloToolViews,
+  resolveAvenloToolStatus,
+  stripOpaqueIds,
   truncateInline,
   useAvenloVirtualizer,
   type AvenloToolStatus,
+  type AvenloToolViewRegistration,
   type AvenloVisualImageSource,
 } from '../src/client/index.ts'
 
@@ -120,6 +124,83 @@ describe('tool-card pure helpers', () => {
       const code = truncated.charCodeAt(index)
       expect(code < 0xD800 || code > 0xDBFF).toBe(true)
     }
+  })
+
+  it('resolves Avenlo tool lifecycle statuses with stopped taking precedence over error', () => {
+    expect(resolveAvenloToolStatus('preparing', { isError: true })).toBe('preparing')
+    expect(resolveAvenloToolStatus('start', { error: { code: 'interrupted' } })).toBe('running')
+    expect(resolveAvenloToolStatus('result', null)).toBe('done')
+    expect(resolveAvenloToolStatus(undefined)).toBe('done')
+    expect(resolveAvenloToolStatus('result', { isError: true, error: { code: 'interrupted' } })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { stopped: true, isError: true })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { isStopped: true })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { status: 'aborted', is_error: true })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { status: 'stopped' })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { status: 'interrupted' })).toBe('stopped')
+    expect(resolveAvenloToolStatus('result', { isError: true })).toBe('error')
+    expect(resolveAvenloToolStatus('result', { is_error: true })).toBe('error')
+    expect(resolveAvenloToolStatus('result', { status: 'error' })).toBe('error')
+    expect(resolveAvenloToolStatus('result', { isError: false, error: { code: 'timeout' } })).toBe('done')
+  })
+
+  it('strips bounded UUIDs and 64-char hex tokens while preserving whitespace and non-bounded hex strings', () => {
+    const uuid = '123e4567-e89b-12d3-a456-426614174000'
+    const hex64 = 'a'.repeat(32) + 'B'.repeat(32)
+    const hex65 = 'c'.repeat(65)
+    const gluedUuid = `f${uuid}`
+    const underscoreHex = `sha256_${hex64}`
+
+    expect(stripOpaqueIds(`id=${uuid}\nhash=${hex64}`)).toBe('id=\nhash=')
+    expect(stripOpaqueIds(`keep ${hex65}`)).toBe(`keep ${hex65}`)
+    expect(stripOpaqueIds(`keep ${gluedUuid}`)).toBe(`keep ${gluedUuid}`)
+    expect(stripOpaqueIds(underscoreHex)).toBe('sha256_')
+    expect(stripOpaqueIds('  a   b\n  c  ')).toBe('  a   b\n  c  ')
+  })
+
+  it('registers toolviews atomically via a single generator inject and rejects incomplete slots hosts', () => {
+    expect(registerAvenloToolViews(null, 'ns', [])).toBe(false)
+    expect(registerAvenloToolViews({}, 'ns', [])).toBe(false)
+    expect(registerAvenloToolViews({ inject: vi.fn() }, 'ns', [])).toBe(false)
+    expect(registerAvenloToolViews({ register: vi.fn() }, 'ns', [])).toBe(false)
+
+    const emptyInject = vi.fn()
+    const emptyRegister = vi.fn()
+    expect(registerAvenloToolViews({ inject: emptyInject, register: emptyRegister }, 'ns', [])).toBe(true)
+    expect(emptyInject).not.toHaveBeenCalled()
+    expect(emptyRegister).not.toHaveBeenCalled()
+
+    const registered: Array<{ readonly descriptor: unknown; readonly component: unknown }> = []
+    const yielded: unknown[] = []
+    let receivedSlotName: unknown
+    const slots = {
+      inject(slotName: string, factory: () => Iterable<unknown>) {
+        receivedSlotName = slotName
+        for (const handle of factory()) {
+          yielded.push(handle)
+        }
+      },
+      register(descriptor: unknown, component: unknown) {
+        const handle = { dispose: vi.fn(), index: registered.length }
+        registered.push({ descriptor, component })
+        return handle
+      },
+    }
+
+    const CompA = () => null
+    const CompB = () => null
+    const injectFn = (sessionId: string) => ({ sessionId })
+    const entries: readonly AvenloToolViewRegistration[] = [
+      { key: 'avenlo_a', component: CompA },
+      { key: 'avenlo_b', component: CompB, locale: 'otherNs', inject: injectFn },
+    ]
+
+    expect(registerAvenloToolViews(slots, 'defaultNs', entries)).toBe(true)
+    expect(receivedSlotName).toBe('tool.call.toolview')
+    expect(yielded).toHaveLength(2)
+    expect(registered).toEqual([
+      { descriptor: { name: 'tool.call.toolview', key: 'avenlo_a', locale: 'defaultNs' }, component: CompA },
+      { descriptor: { name: 'tool.call.toolview', key: 'avenlo_b', locale: 'otherNs', inject: injectFn }, component: CompB },
+    ])
   })
 })
 
@@ -563,6 +644,9 @@ describe('kit primitives and entry exports', () => {
     expect(kitClient.AvenloVisualCaptureCard).toBe(AvenloVisualCaptureCard)
     expect(kitClient.AvenloScriptCard).toBe(AvenloScriptCard)
     expect(kitClient.isSafeVisualImageUrl).toBe(isSafeVisualImageUrl)
+    expect(kitClient.resolveAvenloToolStatus).toBe(resolveAvenloToolStatus)
+    expect(kitClient.stripOpaqueIds).toBe(stripOpaqueIds)
+    expect(kitClient.registerAvenloToolViews).toBe(registerAvenloToolViews)
     expect(kitClient.useAvenloVirtualizer).toBe(useAvenloVirtualizer)
     expect(kitClient.EmptyState).toBe(EmptyState)
     expect(kitClient.InlineConfirmBar).toBe(InlineConfirmBar)

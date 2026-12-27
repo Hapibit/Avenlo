@@ -626,6 +626,8 @@ const INVALID_ARGS_ERROR_CODES: ReadonlySet<string> = new Set([
   'MALFORMED_JSON_ARGS',
 ])
 
+const INVALID_ARGS_MESSAGE_RE = /^(?:invalid arguments:|INVALID_ARGS\b|avenlo_voice_hangup:\s*(?:参数必须|不支持的参数|reason\s*必须|immediate\s*必须))/iu
+
 /**
  * Mount pure stateless 1-hop parameter diagnostics directly on `tools/post-execute`.
  * Enriches invalid-argument failures only when the called tool was resolved and visible (`exec.definition !== undefined`),
@@ -641,13 +643,15 @@ export function installToolCallDiagnostics(ctx: Context, lifetime?: AbortSignal)
     if (decision.kind !== 'accept' || !result.isError) return decision
     const definition = exec.definition
     if (definition === undefined) return decision
-    const errorCode = result.error.info?.code
-    const isInvalidArgs = (errorCode !== undefined && INVALID_ARGS_ERROR_CODES.has(errorCode))
-      || typeof exec.arguments === 'string'
-    if (!isInvalidArgs) return decision
-
     const currentContent = decision.content ?? result.content
     const existingText = extractTextFromBlocks(currentContent) || result.error.message
+    const errorCode = result.error.info?.code
+    const isInvalidArgs = (errorCode !== undefined && INVALID_ARGS_ERROR_CODES.has(errorCode))
+      || result.error.info?.name === 'ToolArgsError'
+      || typeof exec.arguments === 'string'
+      || INVALID_ARGS_MESSAGE_RE.test(existingText.trim())
+    if (!isInvalidArgs) return decision
+
     const enriched = enrichInvalidToolArgsContent(exec.name, definition.parameters, exec.arguments, existingText)
     if (enriched === undefined) return decision
     return {

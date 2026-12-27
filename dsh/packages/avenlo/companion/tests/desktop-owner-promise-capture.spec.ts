@@ -12,7 +12,7 @@ import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typer
 import { projectLifeForModel } from '../src/context.ts'
 import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
-import { extractExplicitOwnerPromise, inferPromiseDueAt } from '../src/owner-promise-extract.ts'
+import { extractAssistantPromise, extractExplicitOwnerPromise, inferPromiseDueAt } from '../src/owner-promise-extract.ts'
 import { createChatRootAgent } from './fixtures/test-helpers.ts'
 import { maybeCaptureDesktopOwnerPromise } from '../src/index-runtime-helpers.ts'
 import {
@@ -178,9 +178,41 @@ describe('extractExplicitOwnerPromise (pure leaf)', () => {
       '\u200B\u200C说好了\uFEFF',
       // Retention refusal
       '别记这条，我答应你明天早睡',
+      // Tag-question confirmation after promise clause
+      '我答应你明天早睡，好不好？',
+      '说好了周末去公园，行不行？',
     ]
     for (const sample of negatives) {
       expect(extractExplicitOwnerPromise(sample), `should reject: ${sample}`).toBeNull()
+    }
+
+    // Clause-scoped question filtering preserves valid promise clauses before unrelated questions
+    expect(extractExplicitOwnerPromise('我答应你今晚十一点前早睡，你今晚准备干嘛？')).toBe('我答应你今晚十一点前早睡')
+    expect(extractExplicitOwnerPromise('今晚早睡绝不熬夜，你今天累不累？')).toBe('今晚早睡绝不熬夜')
+    expect(extractExplicitOwnerPromise('周末去公园散步')).toBe('周末去公园散步')
+    expect(extractExplicitOwnerPromise('上周末去公园散步')).toBeNull()
+    expect(extractExplicitOwnerPromise('他答应我明天去吃火锅')).toBeNull()
+    expect(extractExplicitOwnerPromise('他答应你明天去吃火锅')).toBeNull()
+  })
+
+  it('extracts high-confidence assistant promises while rejecting chitchat, short exclamations, questions, and secrets', () => {
+    expect(extractAssistantPromise('我答应你明天早上八点准时提醒你背单词')).toBe('我答应你明天早上八点准时提醒你背单词')
+    expect(extractAssistantPromise('一言为定，明天一起看电影！')).toBe('一言为定，明天一起看电影')
+    expect(extractAssistantPromise('放心吧，回头帮你记住带伞这件事。')).toBe('回头帮你记住带伞这件事')
+    expect(extractAssistantPromise('好呀，明天提醒你吃药，记得多喝水？')).toBe('明天提醒你吃药')
+
+    for (const ignored of [
+      '拉钩盖章！',
+      '说好了！',
+      '好的收到啦',
+      '你答应我明天早睡的哦',
+      '他明天一定会陪你',
+      '明天提醒你吃药好不好？',
+      '我不保证明天能提醒你',
+      '我答应你记住 password=supersecret',
+      '```ts\n// 我答应你明天提醒你\n```',
+    ]) {
+      expect(extractAssistantPromise(ignored), `assistant should ignore: ${ignored}`).toBeNull()
     }
   })
 })
@@ -588,6 +620,10 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
       .toBe(new Date(2026, 10, 20, 18, 0, 0, 0).getTime())
     expect(inferPromiseDueAt('我发誓一定认真对待这件事', wedMorning)).toBe(0)
     // Non-clock "早一点" must not override tomorrow's default 21:00
+    expect(inferPromiseDueAt('我答应你今天写完总结', wedMorning))
+      .toBe(new Date(2026, 10, 11, 21, 0, 0, 0).getTime())
+    expect(inferPromiseDueAt('我答应你今天下午3点提交', wedMorning))
+      .toBe(new Date(2026, 10, 11, 15, 0, 0, 0).getTime())
     expect(inferPromiseDueAt('我答应你明天早一点休息', wedMorning))
       .toBe(new Date(2026, 10, 12, 21, 0, 0, 0).getTime())
 
@@ -618,8 +654,19 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
       source: DESKTOP_OWNER_PROMISE_SOURCE,
     }, sig)
 
+    const explicitDueAt = new Date(2026, 10, 15, 21, 0, 0, 0).getTime()
+    await store.recordVoiceCommitment({
+      sessionId: 'avenlo-qq:owner_main',
+      text: '我答应你这事一定办好',
+      at: wedMorning,
+      dueAt: explicitDueAt,
+      source: 'qq_owner_dm',
+    } as never, sig)
+
     const todayStr = localDay(wedMorning)
     const promises = store.lifeOverview(todayStr).promises
+    const explicitDuePromise = promises.find(p => p.text === '我答应你这事一定办好')!
+    expect(explicitDuePromise.dueAt).toBe(explicitDueAt)
     const tonightPromise = promises.find(p => p.text === '我答应你今晚十点前关电脑休息')!
     expect(tonightPromise.dueAt).toBe(new Date(2026, 10, 11, 22, 0, 0, 0).getTime())
 
@@ -728,5 +775,102 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
     expect(storeB.lifeOverview(todayStr).promises.find(p => p.id === secondPromiseId)?.status).toBe('done')
     expect(storeB.contextRevisions().life).toBe(beforeLifeRev + 1)
     expect(Reflect.get(storeB, 'lastDbStamp')).toBe(dbPort.getChangeStamp())
+  })
+
+  it('[R4 P0-1] preserves humanPromiseTurns across same-turn runtime-context auxiliary user/message so desktop assistant promises are captured', async () => {
+    class AssistantPromiseAdapter extends LlmAdapter {
+      nextReply = '我答应你明天早上八点准时提醒你背单词'
+      override async *stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: this.nextReply } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const home = await makeTempHome('avenlo-desktop-aux-promise-')
+    vi.stubEnv('DSH_HOME', home)
+    const today = localDay()
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    // Keep runtime-context enabled so harness appends auxiliary runtime-context user/message in the same turn
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: true } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+    const adapter = new AssistantPromiseAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    await mountAgentLoopTestHarness(ctx)
+
+    const root = await createChatRootAgent(ctx, SessionId('desktop-aux-promise-root'), { provider: 'mock', model: 'mock' })
+    const owner = asOwner(ctx)
+
+    // 1. Human desktop message followed in-turn by runtime-context auxiliary user/message -> assistant promise MUST be captured
+    root.followup(createUserMessage({
+      content: [{ type: 'text', text: '明天背单词怕睡过头' }],
+      source: { kind: 'user' },
+    }))
+    await root.whenIdle()
+    await waitForCondition(() => (
+      owner.lifeOverview(today, makeSignal()).promises.some(p => p.text === '我答应你明天早上八点准时提醒你背单词')
+    ))
+
+    // 2. Non-auxiliary non-desktop user/message (e.g. QQ bridge) MUST clear humanPromiseTurns so assistant reply is NOT captured
+    adapter.nextReply = '我答应你后天提醒你寄快递'
+    root.followup(createUserMessage({
+      content: [{ type: 'text', text: 'QQ 桥接转述消息' }],
+      source: { kind: 'user', origin: 'avenlo-qq-owner', qqMessageId: 'qq-aux-guard-1' } as never,
+    }))
+    await root.whenIdle()
+    await new Promise(r => setTimeout(r, 80))
+    expect(owner.lifeOverview(today, makeSignal()).promises.some(p => p.text === '我答应你后天提醒你寄快递')).toBe(false)
+  })
+
+  it('[R2 P0] clears stale 一起兑现了约定 mood reason when reverting or deleting the last fulfilled promise, while preserving non-stale mood and remaining fulfilled promises', async () => {
+    const fixedNow = new Date(2026, 10, 11, 15, 0, 0, 0).getTime()
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+    const home = await makeTempHome('avenlo-promise-mood-stale-')
+    const store = await CompanionStore.open(join(home, 'avenlo-core.sqlite'))
+    cleanups.push(async () => { store.dispose() })
+    const sig = makeSignal()
+    const todayStr = localDay(fixedNow)
+    const neutralReason = store.snapshot(undefined, fixedNow).mood.reason
+
+    // 1. Complete a promise -> mood.reason becomes '一起兑现了约定'; revert to 'pending' -> clears back to neutral reason
+    await store.applyLife({ kind: 'promise', text: '今晚按时复盘' }, { human: true }, sig)
+    const p1Id = store.lifeOverview(todayStr).promises[0]!.id
+    const baselineWarmth = store.snapshot(undefined, fixedNow).mood.current.warmth
+    await store.applyLife({ kind: 'promise-status', id: p1Id, status: 'done' }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe('一起兑现了约定')
+    expect(store.lifeHeroSnapshot(undefined, fixedNow).relationship.milestones.find(m => m.id === 'first-promise-kept')?.achieved).toBe(true)
+
+    const revBeforeUndo = store.contextRevisions().mood
+    await store.applyLife({ kind: 'promise-status', id: p1Id, status: 'pending' }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe(neutralReason)
+    expect(store.snapshot(undefined, fixedNow).mood.current.warmth).toBeCloseTo(baselineWarmth, 5)
+    expect(store.contextRevisions().mood).toBe(revBeforeUndo + 1)
+    expect(store.lifeHeroSnapshot(undefined, fixedNow).relationship.milestones.find(m => m.id === 'first-promise-kept')?.achieved).toBe(false)
+
+    // 2. Complete two promises -> deleting one preserves reason; deleting the last clears reason
+    await store.applyLife({ kind: 'promise', text: '明天早起散步' }, { human: true }, sig)
+    const p2Id = store.lifeOverview(todayStr).promises.find(p => p.text === '明天早起散步')!.id
+    await store.applyLife({ kind: 'promise-status', id: p1Id, status: 'done' }, { human: true }, sig)
+    await store.applyLife({ kind: 'promise-status', id: p2Id, status: 'done' }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe('一起兑现了约定')
+
+    await store.applyLife({ kind: 'promise-remove', id: p1Id }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe('一起兑现了约定')
+
+    await store.applyLife({ kind: 'promise-remove', id: p2Id }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe(neutralReason)
+
+    // 3. If mood reason was overwritten by another event, deleting the last fulfilled promise must NOT overwrite it
+    const sessId = SessionId('mood-preserve-sess')
+    await store.attachSession(sessId)
+    await store.applyLife({ kind: 'promise', text: '周末一起做饭' }, { human: true }, sig)
+    const p3Id = store.lifeOverview(todayStr).promises.find(p => p.text === '周末一起做饭')!.id
+    await store.applyLife({ kind: 'promise-status', id: p3Id, status: 'done' }, { human: true }, sig)
+    await store.setMood(sessId, { label: '开心', reason: '刚解决了一个难题', deltas: { energy: 0.1 } }, sig)
+    await store.applyLife({ kind: 'promise-remove', id: p3Id }, { human: true }, sig)
+    expect(store.snapshot(undefined, fixedNow).mood.reason).toBe('刚解决了一个难题')
   })
 })

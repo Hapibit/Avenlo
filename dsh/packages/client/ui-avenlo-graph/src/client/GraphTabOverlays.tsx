@@ -122,15 +122,8 @@ export function GraphWorkspaceLeadOverlays({
   return (
     <>
       {showGuide && (
-        <div className={css.guide} role="dialog" aria-label={t('guideTitle')}>
-          <strong>{t('guideTitle')}</strong>
-          <ol>
-            <li>{t('guideAdd')}</li>
-            <li>{t('guideConnect')}</li>
-            <li>{t('guideTemplate')}</li>
-            <li>{t('guideMenu')}</li>
-            <li>{t('guideReader')}</li>
-          </ol>
+        <div className={css.guide} role="status" aria-label={t('guideTitle')} data-avenlo-graph-guide="">
+          <span className={css.guideText}>{t('guideHint')}</span>
           <button
             type="button"
             onClick={onDismissGuide}

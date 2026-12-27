@@ -111,14 +111,12 @@ export const SCHEDULER_REASON_TONES: Readonly<Record<CompanionLifeSchedulerReaso
 }
 
 /**
- * Detect UI locale (`'zh'` or `'en'`) from a sample translated string without touching `locales.ts`.
- * @param probeText - Translated string from a known key such as `t('close')` or `t('lifeCancel')`.
- * @returns `'zh'` when CJK characters are present or key fell back verbatim; otherwise `'en'`.
+ * Map a framework locale id (such as `'zh'`, `'zh-CN'`, `'en'`, or `'ja'`) to the supported diary copy locale.
+ * @param activeLocale - Active locale identifier from the framework locale store.
+ * @returns `'zh'` for Chinese locale tags; otherwise `'en'`.
  */
-export function detectDiaryLocale(probeText: string): DiaryLocale {
-  const trimmed = probeText.trim()
-  if (trimmed === 'close' || trimmed === 'lifeCancel') return 'zh'
-  return /[\u4e00-\u9fff]/u.test(trimmed) ? 'zh' : 'en'
+export function resolveDiaryLocale(activeLocale: string): DiaryLocale {
+  return activeLocale.trim().toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
 /**

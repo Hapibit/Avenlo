@@ -1,6 +1,6 @@
 /** Profile identity header, numeric field grid, and save bar for the pet settings page. */
 import { memo, useCallback, type ChangeEvent } from 'react'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -152,12 +152,15 @@ export function PetProfileIdentityHeader({
         <div className={css.field}>
           <div className={css.fieldHeaderRow}>
             <label htmlFor={`${fieldId}-pet-name`} className={css.fieldLabel}>{t('petName')}</label>
-            <Checkbox
-              label={t('followCompanionName')}
-              checked={followCompanion}
-              disabled={!ready || !companionNameValue}
-              onChange={onFollowCompanionChange}
-            />
+            <span className={css.inlineSwitch}>
+              <span className={css.inlineSwitchLabel}>{t('followCompanionName')}</span>
+              <Switch
+                label={t('followCompanionName')}
+                checked={followCompanion}
+                disabled={!ready || !companionNameValue}
+                onChange={onFollowCompanionChange}
+              />
+            </span>
           </div>
           <Input
             id={`${fieldId}-pet-name`}
@@ -173,7 +176,7 @@ export function PetProfileIdentityHeader({
               <label htmlFor={`pet-size-${petId}`} className={css.fieldLabel}>{t('petSize')}</label>
               <button
                 type="button"
-                className={css.inlineLinkBtn}
+                className={css.subtleActionBtn}
                 disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
                 onClick={onRestoreDefaultSize}
               >
@@ -226,7 +229,12 @@ export function PetSaveBar({
   readonly onSaveProfile: () => void
 }): React.JSX.Element {
   return (
-    <section className={css.saveBar} data-dirty={hasUnsavedChanges || undefined} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>
+    <section
+      className={css.saveBar}
+      data-pet-save-bar=""
+      data-dirty={hasUnsavedChanges ? 'true' : undefined}
+      aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : t('save')}
+    >
       {hasUnsavedChanges && (
         <>
           <span className={css.hint}>{t('unsavedChangesTitle')}</span>

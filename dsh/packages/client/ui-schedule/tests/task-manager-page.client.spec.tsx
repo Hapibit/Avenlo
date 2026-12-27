@@ -193,9 +193,9 @@ function mount(
     ...overrides,
   }
   const view = render(<TaskManagerPage {...props} />)
-  // The page starts on Active; cases about the full list select All first. The
-  // default filter itself is covered by its own case below.
-  if (options.startAtAll !== false) {
+  // The page starts on Active; cases about the full list select All first when
+  // status filter controls are visible. Empty catalogs hide filters by design.
+  if (options.startAtAll !== false && screen.queryByRole('button', { name: dictionary['statusFilter.all'] }) !== null) {
     fireEvent.click(screen.getByRole('button', { name: dictionary['statusFilter.all'] }))
   }
   return {
@@ -213,9 +213,9 @@ function taskNames(): string[] {
     .map(button => button.getAttribute('aria-label')!)
 }
 
-/** The empty state's action, which opens the manual creation dialog. */
-function emptyNewTaskButton(dictionary: Dictionary = en): HTMLElement {
-  return within(screen.getByRole('status')).getByRole('button', { name: dictionary['empty.action'] })
+function openManualFromHeader(dictionary: Dictionary = en): void {
+  fireEvent.click(screen.getByRole('button', { name: dictionary['host.createMethod'] }))
+  fireEvent.click(screen.getByRole('menuitem', { name: dictionary['host.manualCreate'] }))
 }
 
 function detailViewLabels(dictionary: Dictionary) {
@@ -725,9 +725,10 @@ describe('Task manager catalog', () => {
     expect(taskNames()).toEqual([])
     expect(screen.getByRole('status').textContent).toContain(en['list.noMatches'])
     expect(screen.queryByText(en['list.empty'])).toBeNull()
-    // The empty state's action opens manual creation instead of resetting the
-    // filters the reader chose; closing the form leaves both in place.
-    fireEvent.click(emptyNewTaskButton())
+    // Opening manual creation from the single header entry keeps the active
+    // filters in place when the form closes.
+    expect(screen.queryByRole('button', { name: en['empty.action'] })).toBeNull()
+    openManualFromHeader()
     const dialog = screen.getByRole('complementary')
     expect(h.props.onNewTask).not.toHaveBeenCalled()
     fireEvent.click(within(dialog).getByRole('button', { name: en['host.closeCreate'] }))
@@ -838,7 +839,11 @@ describe('Task manager catalog', () => {
     expect(paths?.[10]?.getAttribute('fill')).toBe('var(--dsw-alias-illustration-shadow)')
     expect(paths?.[17]?.getAttribute('fill')).toBe('var(--dsw-alias-illustration-detail)')
     expect(paths?.[18]?.getAttribute('fill')).toBe('var(--dsw-alias-illustration-inset)')
-    expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    // Empty catalog keeps only the single primary create entry in the heading and hides filter/search controls.
+    expect(screen.queryByRole('button', { name: en['empty.action'] })).toBeNull()
+    expect(screen.getByRole('group', { name: en['host.create'] })).toBeDefined()
+    expect(screen.queryByRole('group', { name: en['statusFilter.label'] })).toBeNull()
+    expect(screen.queryByRole('searchbox', { name: en['search.label'] })).toBeNull()
   })
 
   const RECOMMENDATION_IDS = ['dailyBrief', 'weeklyReview', 'issueScan', 'pluginCompat', 'topicTracking',
@@ -864,10 +869,10 @@ describe('Task manager catalog', () => {
     }
     expect(h.props.onUseRecommendation).toHaveBeenCalledTimes(RECOMMENDATION_IDS.length)
     expect(h.props.onNewTask).not.toHaveBeenCalled()
-    expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    expect(screen.queryByRole('button', { name: en['empty.action'] })).toBeNull()
   })
 
-  it('shows the recommendations under the empty All view in the active language', () => {
+  it('shows the recommendations under the empty view in the active language', () => {
     mount({ records: [] }, zh)
     const section = recommendations(zh)!
     expect(within(section).getByRole('button', { name: zh['recommend.weather.title'] })).toBeDefined()
@@ -878,7 +883,7 @@ describe('Task manager catalog', () => {
     ['paused', 'list.emptyPaused'],
     ['ended', 'list.emptyInactive'],
   ] as const)('omits the recommendations from the empty %s view', (status, title) => {
-    mount({ records: [] })
+    mount({ records: [at] })
     const statuses = screen.getByRole('group', { name: en['statusFilter.label'] })
     fireEvent.click(within(statuses).getByRole('button', { name: en[`status.${status}`] }))
     expect(screen.getByRole('status').textContent).toContain(en[title])
@@ -905,7 +910,7 @@ describe('Task manager catalog', () => {
       .toEqual(RECOMMENDATION_IDS.map(id => en[`recommend.${id}.title`]))
   })
 
-  it('distinguishes an empty catalog, loading, and a failed read', () => {
+  it('distinguishes an empty catalog, loading, and a failed read, and restores filters once tasks arrive', () => {
     const h = mount({ records: [], status: 'loading' })
     expect(screen.getByRole('status', { name: en['list.loading'] }).textContent).toBe('')
     expect(screen.queryByText(en['list.empty'])).toBeNull()
@@ -917,12 +922,15 @@ describe('Task manager catalog', () => {
     expect(h.props.onRetry).toHaveBeenCalledOnce()
     h.update({ status: 'ready' })
     expect(screen.getByRole('status').textContent).toContain(en['list.empty'])
-    // The mock keeps one creation entry in the empty state whether or not a
-    // query is active, so the action never disappears behind a filter.
-    expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    expect(screen.queryByRole('button', { name: en['empty.action'] })).toBeNull()
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(screen.queryByRole('group', { name: en['statusFilter.label'] })).toBeNull()
+    // Once a task arrives, search and status filters automatically appear.
+    h.update({ records: [at], status: 'ready' })
+    expect(screen.getByRole('group', { name: en['statusFilter.label'] })).toBeDefined()
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'missing' } })
     expect(screen.getByRole('status').textContent).toContain(en['list.noMatches'])
-    expect(emptyNewTaskButton().textContent).toBe(en['empty.action'])
+    expect(screen.queryByRole('button', { name: en['empty.action'] })).toBeNull()
   })
 
   it('keeps previously loaded rows available during loading and errors', () => {

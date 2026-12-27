@@ -77,6 +77,7 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     />)
 
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+    fireEvent.click(await screen.findByText(zh.growthHubMaintenanceSummary))
     const reviewBtn = await screen.findByRole('button', { name: zh.memoryReviewAction })
     await act(async () => { fireEvent.click(reviewBtn) })
     expect(requestReview).toHaveBeenCalledWith('r-new', expect.any(AbortSignal))
@@ -444,6 +445,8 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     fireEvent.click(rhythmToggle)
     expect(rhythmToggle.getAttribute('aria-expanded')).toBe('true')
     expect(screen.getByText(zh.lifeNowMarker)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: zh.lifeLateGenerateDiary })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     expect(screen.getByRole('button', { name: zh.lifeLateGenerateDiary })).toBeTruthy()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeLateGenerateDiary })) })
     expect(generate).toHaveBeenCalledWith(sid, 'diary', '2026-11-13', expect.any(AbortSignal))

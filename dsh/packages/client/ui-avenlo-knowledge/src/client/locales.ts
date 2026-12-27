@@ -76,7 +76,7 @@ export const zh = {
   embeddingReadOnly: '当前配置为只读。',
   embeddingEndpoint: '本机服务地址',
   embeddingEndpointExample: 'http://127.0.0.1:11434/v1/embeddings',
-  embeddingEndpointHint: '填写本机 OpenAI 兼容的完整 embeddings 地址（如 127.0.0.1 或 localhost）。',
+  embeddingEndpointHint: '填写本机兼容的语义向量服务地址（仅限本机地址）。',
   embeddingModel: '模型名称',
   embeddingOverridden: '自定义',
   embeddingReset: '恢复默认',
@@ -121,7 +121,7 @@ export const zh = {
   rerankReadOnly: '当前配置为只读。',
   rerankEndpoint: '本机精排地址',
   rerankEndpointExample: 'http://127.0.0.1:8000/v1/rerank',
-  rerankEndpointHint: '填写运行 Avenlo 的设备上兼容 /v1/rerank 的本机地址（如 127.0.0.1 或 localhost）。',
+  rerankEndpointHint: '填写本机结果精排服务的完整地址（仅限本机地址）。',
   rerankModel: '精排模型名称',
   rerankOverridden: '自定义',
   rerankReset: '恢复默认',
@@ -140,6 +140,8 @@ export const zh = {
   ocrSettingsConfigured: '本机 OCR 已启用',
   ocrSettingsBundled: '已内置离线识别引擎（开箱就绪）',
   ocrSettingsUnconfigured: '未配置（仅读取 PDF 原生文本）',
+  ocrSettingsProbeFailed: '状态检测失败',
+  ocrStatusProbeFailed: '无法检测内置 OCR 运行时状态，请重试。',
   ocrUnavailable: '当前无法读取本地 OCR 配置。',
   ocrReadOnly: '当前配置为只读。',
   ocrRuntimeDirectory: 'OCR 运行时目录',
@@ -263,6 +265,8 @@ export const zh = {
   workspacePathLine: '关联工作区：{path}',
   openWorkspaceHelp: '先打开工作区文件夹，再查询或同步该文件夹的知识库。',
   indexErrors: '索引失败的文件（{count}）',
+  indexErrorsMore: '还有 {count} 个错误文件未显示',
+  indexErrorsManageInSettings: '在设置中管理',
   indexedSummary: '已索引 {files} 个文档 · {chunks} 个分块',
   indexedFilesTitle: '已索引的文件（{count}）',
   indexedFilesLimit: '按路径显示前 {count} 个文件。',
@@ -311,6 +315,7 @@ export const zh = {
   errorNetwork: '网络连接异常，请检查本地或远端服务状态',
   errorTimeout: '请求超时，请稍后重试',
   errorAccessDenied: '访问受限',
+  errorUnexpected: '服务暂时异常，请稍后重试',
   dismissError: '关闭提示',
   prefillDraftFailed: '未能将提问填入输入框，请重试',
   searchFilterToggle: '高级筛选',
@@ -358,6 +363,7 @@ export const zh = {
   quickUploadButton: '上传文档',
   quickLibrariesTitle: '当前工作区挂载文档库',
   quickGlobalLibrariesTitle: '全局共享文档库',
+  quickGlobalLibrariesManage: '前往设置管理',
   quickLibrariesDefault: '默认',
   quickNoLibraries: '未挂载任何文档库',
   quickNoGlobalLibraries: '尚未创建全局文档库，请在「设置 → 知识库」新建并导入。',
@@ -404,7 +410,7 @@ export const zh = {
   citationPreviewTitle: '引用出处定位 · {path}',
   citationPreviewLoading: '正在校验原件并定位引用句子…',
   citationPreviewClose: '关闭',
-  citationPreviewStale: '源文件自上次索引后已修改（哈希不一致）',
+  citationPreviewStale: '源文件自上次同步后已修改',
   citationPreviewVerified: '原件校验一致',
   citationPreviewResync: '一键重新同步',
   citationPreviewResyncing: '同步中…',
@@ -474,7 +480,7 @@ export const en: Record<KnowledgeUiKey, string> = {
   embeddingBailianChoice: 'Bailian Cloud',
   embeddingModeLexicalDesc: 'Matches document keywords locally with zero network requests.',
   embeddingModeLocalDesc: 'Uses an embedding model on this device (such as Ollama) for local semantic search.',
-  embeddingModeBailianDesc: 'Uses Alibaba Cloud Model Studio embeddings strictly for workspaces authorized below.',
+  embeddingModeBailianDesc: 'Uses Alibaba Cloud Model Studio semantic search strictly for workspaces authorized below.',
   embeddingBailianModel: 'Model Studio embedding model',
   embeddingBailianRegion: 'Model Studio region',
   embeddingRegionBeijing: 'China (Beijing)',
@@ -490,7 +496,7 @@ export const en: Record<KnowledgeUiKey, string> = {
   embeddingReadOnly: 'The profile configuration is read-only.',
   embeddingEndpoint: 'Local service URL',
   embeddingEndpointExample: 'http://127.0.0.1:11434/v1/embeddings',
-  embeddingEndpointHint: 'Enter the full OpenAI-compatible embeddings URL on the device running Avenlo.',
+  embeddingEndpointHint: 'Enter the local semantic vector service URL on this device.',
   embeddingModel: 'Model name',
   embeddingOverridden: 'Custom',
   embeddingReset: 'Restore default',
@@ -535,7 +541,7 @@ export const en: Record<KnowledgeUiKey, string> = {
   rerankReadOnly: 'The profile configuration is read-only.',
   rerankEndpoint: 'Local reranker URL',
   rerankEndpointExample: 'http://127.0.0.1:8000/v1/rerank',
-  rerankEndpointHint: 'Enter a loopback /v1/rerank URL on the device running Avenlo.',
+  rerankEndpointHint: 'Enter the local reranking service URL on this device.',
   rerankModel: 'Reranker model name',
   rerankOverridden: 'Custom',
   rerankReset: 'Restore default',
@@ -554,6 +560,8 @@ export const en: Record<KnowledgeUiKey, string> = {
   ocrSettingsConfigured: 'Local OCR active',
   ocrSettingsBundled: 'Built-in offline OCR ready',
   ocrSettingsUnconfigured: 'Not configured (native PDF text only)',
+  ocrSettingsProbeFailed: 'Status check failed',
+  ocrStatusProbeFailed: 'Could not check built-in OCR runtime status. Please retry.',
   ocrUnavailable: 'Local OCR settings are unavailable.',
   ocrReadOnly: 'The profile configuration is read-only.',
   ocrRuntimeDirectory: 'OCR runtime directory',
@@ -677,6 +685,8 @@ export const en: Record<KnowledgeUiKey, string> = {
   workspacePathLine: 'Workspace: {path}',
   openWorkspaceHelp: 'Open a workspace folder to search or sync its knowledge base.',
   indexErrors: 'Files with indexing errors ({count})',
+  indexErrorsMore: '{count} more files with errors not shown',
+  indexErrorsManageInSettings: 'Manage in Settings',
   indexedSummary: '{files} indexed files · {chunks} chunks',
   indexedFilesTitle: 'Indexed files ({count})',
   indexedFilesLimit: 'Showing the first {count} files in path order.',
@@ -725,6 +735,7 @@ export const en: Record<KnowledgeUiKey, string> = {
   errorNetwork: 'Network error. Check local or remote service status',
   errorTimeout: 'Request timed out. Please try again',
   errorAccessDenied: 'Access denied',
+  errorUnexpected: 'An unexpected error occurred. Please try again later',
   dismissError: 'Dismiss',
   prefillDraftFailed: 'Could not pre-fill the composer draft. Please try again',
   searchFilterToggle: 'Filters',
@@ -772,6 +783,7 @@ export const en: Record<KnowledgeUiKey, string> = {
   quickUploadButton: 'Upload',
   quickLibrariesTitle: 'Attached libraries',
   quickGlobalLibrariesTitle: 'Global shared libraries',
+  quickGlobalLibrariesManage: 'Manage in Settings',
   quickLibrariesDefault: 'Default',
   quickNoLibraries: 'No attached libraries',
   quickNoGlobalLibraries: 'No global libraries yet. Create one in Settings -> Knowledge Base.',
@@ -818,8 +830,8 @@ export const en: Record<KnowledgeUiKey, string> = {
   citationPreviewTitle: 'Citation source · {path}',
   citationPreviewLoading: 'Verifying source file and locating quote…',
   citationPreviewClose: 'Close',
-  citationPreviewStale: 'Source modified since indexed (SHA-256 mismatch)',
-  citationPreviewVerified: 'Verified live hash',
+  citationPreviewStale: 'Source modified since last sync',
+  citationPreviewVerified: 'Source verified',
   citationPreviewResync: 'Re-sync now',
   citationPreviewResyncing: 'Re-syncing…',
   citationPreviewPageLine: 'Page {page} · Lines {lines}',
@@ -854,14 +866,14 @@ export function formatKnowledgeError(
   if (/[\u4e00-\u9fff]/u.test(raw)) {
     return raw.startsWith('操作失败：') ? raw : t('errorPrefix', { message: raw })
   }
-  if (/failed to fetch|networkerror|econnrefused|load failed/iu.test(raw)) {
-    return t('errorPrefix', { message: `${t('errorNetwork')}（${raw}）` })
+  if (/failed to fetch|networkerror|econnrefused|load failed|network/iu.test(raw)) {
+    return t('errorPrefix', { message: t('errorNetwork') })
   }
   if (/timed?\s*out|etimedout/iu.test(raw)) {
-    return t('errorPrefix', { message: `${t('errorTimeout')}（${raw}）` })
+    return t('errorPrefix', { message: t('errorTimeout') })
   }
   if (/access denied|unauthorized|forbidden|permission/iu.test(raw)) {
-    return t('errorPrefix', { message: `${t('errorAccessDenied')}（${raw}）` })
+    return t('errorPrefix', { message: t('errorAccessDenied') })
   }
-  return t('errorPrefix', { message: raw })
+  return t('errorPrefix', { message: t('errorUnexpected') })
 }

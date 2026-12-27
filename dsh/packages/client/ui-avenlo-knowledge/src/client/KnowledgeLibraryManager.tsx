@@ -28,18 +28,8 @@ const LIBRARIES_UNSUPPORTED_CODE = 'knowledge/libraries-unsupported'
 
 function isLibrariesUnsupportedError(error: unknown): boolean {
   const remote = remoteErrorOf(error)
-  if (remote !== undefined) {
-    if (remote.code === LIBRARIES_UNSUPPORTED_CODE) return true
-    if (remote.code !== 'gateway/internal') return false
-  } else if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
-    return error.code === LIBRARIES_UNSUPPORTED_CODE
-  }
-  const raw = error instanceof Error
-    ? error.message
-    : typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
-      ? error.message
-      : String(error)
-  return raw.includes('当前知识库后端不支持独立资料库管理')
+  if (remote !== undefined) return remote.code === LIBRARIES_UNSUPPORTED_CODE
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === LIBRARIES_UNSUPPORTED_CODE
 }
 
 /**

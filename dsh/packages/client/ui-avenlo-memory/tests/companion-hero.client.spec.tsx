@@ -1085,15 +1085,37 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(screen.getByRole('status').textContent).toContain(zh.heroWriteDiaryDone)
 
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
-    const planBtn = screen.getByRole('button', { name: zh.heroPlanTodayBtn })
-    await act(async () => {
-      fireEvent.click(planBtn)
-    })
-    expect(generateSilently).toHaveBeenCalledWith('dayplan', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/u), expect.any(AbortSignal))
-    expect(screen.getByRole('status').textContent).toContain(zh.heroPlanTodayDone)
+    expect(screen.queryByRole('button', { name: zh.heroPlanTodayBtn })).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.lifeReplanToday })).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroViewLifestyle }))
+    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule }))
     expect(onOpenLifestyle).toHaveBeenCalledTimes(1)
+  })
+
+  it('merges ambient duePromises when getPetDigest returns [] and defaults missing relationship progress to 0%', async () => {
+    const applyLife = vi.fn(async () => {})
+    const getPetDigest = vi.fn(async () => [])
+    const base = buildHeroSnapshot()
+    const snapshotWithoutPct = structuredClone(base)
+    delete (snapshotWithoutPct.relationship as { progressPercent?: number }).progressPercent
+    const view = render(
+      <CompanionLifeHero
+        t={t}
+        initialSnapshot={snapshotWithoutPct}
+        actions={{ applyLife, getPetDigest }}
+      />,
+    )
+
+    expect(view.container.querySelector('progress')?.getAttribute('value')).toBe('0')
+    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
+    await waitFor(() => {
+      expect(getPetDigest).toHaveBeenCalledTimes(1)
+    })
+    expect(within(view.container).getByText('周末一起复盘重构')).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(within(view.container).getByRole('button', { name: zh.lifeMarkDone }))
+    })
+    expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-status', id: 'p-due-1', status: 'done' }, expect.any(AbortSignal))
   })
 
   it('isolates quick-task notice from Mind Digest and prevents busy quick-task wedging while another hero op is in flight', async () => {

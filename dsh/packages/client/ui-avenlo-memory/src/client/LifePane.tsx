@@ -17,10 +17,9 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { ActionMenu } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { HomeCard, HomeField, SettingsSection } from './HomeCard.tsx'
-import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { HomeCard, HomeField } from './HomeCard.tsx'
+import { resolveDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import {
-  deriveLifeMilestones,
   formatFriendlySessionLabel,
   localDay,
   reviewDay,
@@ -184,9 +183,9 @@ function LifeSettingCheckbox({
  */
 export function LifePane({
   life,
-  body,
   milestones,
   t,
+  locale = 'zh',
   disabled,
   canGenerate,
   active,
@@ -207,6 +206,7 @@ export function LifePane({
   body?: BodyOverview | undefined
   milestones?: readonly CompanionRelationshipMilestone[] | undefined
   t: Translate
+  locale?: string | undefined
   disabled: boolean
   canGenerate: boolean
   active: boolean
@@ -232,8 +232,9 @@ export function LifePane({
   const [searchOpen, setSearchOpen] = useState(false)
   const [writerOpen, setWriterOpen] = useState(false)
   const [diaryLimit, setDiaryLimit] = useState(DIARIES_PER_PAGE)
-  const diaryLocale = detectDiaryLocale(t('lifeCancel'))
-  const dateFormat = useMemo(() => new Intl.DateTimeFormat(diaryLocale, { dateStyle: 'long', timeZone: 'UTC' }), [diaryLocale])
+  const diaryLocale = resolveDiaryLocale(locale)
+  const dateLocale = locale.trim() || diaryLocale
+  const dateFormat = useMemo(() => new Intl.DateTimeFormat(dateLocale, { dateStyle: 'long', timeZone: 'UTC' }), [dateLocale])
   const readableDate = (value: string) => {
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return value
     const parsed = Date.parse(value)
@@ -275,10 +276,7 @@ export function LifePane({
   const committedAutoEnabled = life
     ? (hasScheduler ? life.settings.autoScheduleEnabled !== false : life.settings.autoScheduleEnabled === true)
     : false
-  const resolvedMilestones = useMemo(
-    () => (life ? (milestones ?? deriveLifeMilestones(life, body, t)) : []),
-    [body, life, milestones, t],
-  )
+  const resolvedMilestones = useMemo(() => (milestones ?? []).slice().sort((a, b) => Number(b.achieved) - Number(a.achieved)), [milestones])
   const hasExportableJournal = life ? hasExportableCompanionJournal(life, milestones) : false
   const exportJournal = useCallback((): void => {
     if (!life || !hasExportableJournal) return
@@ -419,7 +417,7 @@ export function LifePane({
   const handlePromiseStatusClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const id = event.currentTarget.dataset.promiseId
     const status = event.currentTarget.dataset.status
-    if (id !== undefined && (status === 'done' || status === 'missed')) {
+    if (id !== undefined && (status === 'pending' || status === 'done' || status === 'missed')) {
       run(signal => onLife({ kind: 'promise-status', id, status }, signal))
     }
   }, [onLife, run])
@@ -518,18 +516,18 @@ export function LifePane({
   const diaryCount = diaryEntries.length
   const reviewCount = life.reviews.length
   const count = diaryCount && reviewCount
-    ? t('lifeDiaryReviewCount').replace('{diary}', String(diaryCount)).replace('{reviews}', String(reviewCount))
-    : t(diaryCount ? 'lifeDiaryCount' : 'lifeReviewCount').replace('{count}', String(diaryCount || reviewCount))
+    ? t('lifeDiaryReviewCount', { diary: diaryCount, reviews: reviewCount })
+    : t(diaryCount ? 'lifeDiaryCount' : 'lifeReviewCount', { count: diaryCount || reviewCount })
   const inlineTools = diaryCount === 1 && !reviewCount && !editing && !writerOpen && !searchVisible
   const journalTools = <div className={css.journalTools}>
     {diaryCount > 0 && <Tooltip label={filterLabel} side="top" portal>
-      <Button size="sm" className={css.journalIcon} aria-label={filterLabel} aria-expanded={searchVisible}
+      <Button size="sm" variant="ghost" className={css.journalIcon} aria-label={filterLabel} aria-expanded={searchVisible}
         disabled={disabled} onClick={handleToggleSearch}>
         <IconSearchOutlineRegular size={16} />
       </Button>
     </Tooltip>}
     <Tooltip label={t('lifeExportJournalHint')} side="top" portal>
-      <Button size="sm" className={css.journalIcon} aria-label={t('lifeExportJournal')}
+      <Button size="sm" variant="ghost" className={css.journalIcon} aria-label={t('lifeExportJournal')}
         disabled={!hasExportableJournal} onClick={exportJournal}>
         <IconDownloadOutlineRegular size={16} />
       </Button>
@@ -540,11 +538,11 @@ export function LifePane({
     </Button>}
   </div>
   return <div className={css.pane}>
-    <section className={`${homeCss.homeCard} ${css.journalSheet}`} aria-label={t('lifeDiaryReview')}>
-      {!inlineTools && <div className={css.journalBar}>
-        {(diaryCount > 1 || reviewCount > 0) && <small className={css.diaryCount}>{count}</small>}
-        {journalTools}
-      </div>}
+    <section className={`${homeCss.homeCard} ${css.journalSheet}`} data-empty={diaryCount === 0 && reviewCount === 0 && !editing ? 'true' : undefined} aria-label={t('lifeDiaryReview')}>
+      <div className={css.journalBar}>
+        <div className={css.journalTitleGroup}><h2>{t('lifeDiaryReview')}</h2>{(diaryCount > 1 || reviewCount > 0) && <small className={css.diaryCount}>{count}</small>}</div>
+        {!inlineTools && journalTools}
+      </div>
       {exportNotice !== null && (
         <p
           className={exportNotice.kind === 'error' ? css.alertText : css.feedback}
@@ -682,13 +680,18 @@ export function LifePane({
         <p>{removeHistory?.entry.text}</p>
       </Modal>
     </section>
-    <HomeCard title={t('lifePromises')} extra={(
-      <Button size="sm" variant="ghost" aria-expanded={addingPromise} disabled={disabled}
-        icon={addingPromise ? undefined : <IconPlusOutlineRegular size={16} />}
-        onClick={handleToggleAddingPromise}>
-        {t(addingPromise ? 'lifeClose' : 'lifePromiseAdd')}
-      </Button>
-    )}>
+    <HomeCard
+      title={t('lifePromises')}
+      {...(life.promises.length === 0 && !addingPromise && css.compactEmptyCard !== undefined
+        ? { className: css.compactEmptyCard }
+        : {})}
+      extra={(
+        <Button size="sm" variant="ghost" aria-expanded={addingPromise} disabled={disabled}
+          icon={addingPromise ? undefined : <IconPlusOutlineRegular size={16} />}
+          onClick={handleToggleAddingPromise}>
+          {t(addingPromise ? 'lifeClose' : 'lifePromiseAdd')}
+        </Button>
+      )}>
       {addingPromise && <div className={css.composeRow}>
         <div className={css.composeText}><TextField label={t('lifePromiseText')} placeholder={t('lifePromisePlaceholder')} value={promiseText} disabled={disabled} onChange={setPromiseText} /></div>
         <div className={css.composeDue}><TextField label={t('lifePromiseDue')} type="datetime-local" value={promiseDue} disabled={disabled} onChange={setPromiseDue} /></div>
@@ -696,63 +699,80 @@ export function LifePane({
           title={!promiseText.trim() ? t('lifePromiseInputRequiredHint') : undefined}
           onClick={handleSubmitPromise}>{t('lifePromiseAdd')}</Button>
       </div>}
-      {life.promises.length > 0 && (
-        <ol className={css.promiseList}>
-          {life.promises.map(item => (
-            <li key={item.id} className={css.promiseRow} data-status={item.status}>
-              <div className={css.promiseMain}>
-                <span className={css.promiseStatusReadout} data-status={item.status}>
-                  {t(item.status === 'pending' ? 'lifePending' : item.status === 'done' ? 'lifeDone' : 'lifeMissed')}
-                </span>
-                <span>{item.text}</span>
-                {item.dueAt > 0 && (
-                  <span className={css.note}>{t('lifePromiseDueAt').replace('{time}', () => new Date(item.dueAt).toLocaleString())}</span>
-                )}
-              </div>
-              <div className={css.rowActions}>
-                {item.status === 'pending' && (['done', 'missed'] as const).map(status => (
-                  <Button key={status} size="sm" variant="outline" className={css.compactAction} disabled={disabled}
-                    data-promise-id={item.id} data-status={status} onClick={handlePromiseStatusClick}>
-                    {t(status === 'done' ? 'lifeMarkDone' : 'lifeMarkMissed')}
-                  </Button>
-                ))}
-                <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={disabled}
-                  data-promise-id={item.id} onClick={handleRequestRemovePromiseClick}>
-                  {t('lifeRemove')}
-                </Button>
-              </div>
-            </li>
-          ))}
-        </ol>
+      {life.promises.length === 0 && !addingPromise && (
+        <p className={css.emptyLine}>{t('lifePromiseEmpty')}</p>
       )}
+      {life.promises.length > 0 && (() => {
+        const pendingPromises = life.promises.filter(item => item.status === 'pending')
+        const settledPromises = life.promises.filter(item => item.status !== 'pending')
+        const renderPromiseItem = (item: LifeOverview['promises'][number]) => (
+          <li key={item.id} className={css.promiseRow} data-status={item.status}>
+            <div className={css.promiseMain}>
+              <span className={css.promiseStatusReadout} data-status={item.status}>
+                {t(item.status === 'pending' ? 'lifePending' : item.status === 'done' ? 'lifeDone' : 'lifeMissed')}
+              </span>
+              <span>{item.text}</span>
+              {item.dueAt > 0 && (
+                <span className={css.note}>{t('lifePromiseDueAt').replace('{time}', () => new Date(item.dueAt).toLocaleString())}</span>
+              )}
+            </div>
+            <div className={css.rowActions}>
+              {item.status === 'pending' ? (['done', 'missed'] as const).map(status => (
+                <Button key={status} size="sm" variant="outline" className={css.compactAction} disabled={disabled}
+                  data-promise-id={item.id} data-status={status} onClick={handlePromiseStatusClick}>
+                  {t(status === 'done' ? 'lifeMarkDone' : 'lifeMarkMissed')}
+                </Button>
+              )) : (
+                <Button size="sm" variant="ghost" className={css.compactAction} disabled={disabled}
+                  data-promise-id={item.id} data-status="pending" onClick={handlePromiseStatusClick}>
+                  {t('lifeUndoPromiseDone')}
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={disabled}
+                data-promise-id={item.id} onClick={handleRequestRemovePromiseClick}>
+                {t('lifeRemove')}
+              </Button>
+            </div>
+          </li>
+        )
+        const groups = [
+          { key: 'pending', label: 'lifePromisesPendingGroup' as const, items: pendingPromises },
+          { key: 'settled', label: 'lifePromisesSettledGroup' as const, items: settledPromises },
+        ].filter(group => group.items.length > 0)
+        return (
+          <div className={css.promiseGroups}>
+            {groups.map(group => (
+              <div key={group.key} className={css.promiseGroup} data-promise-group={group.key}>
+                <div className={css.promiseGroupHeader}>
+                  <span className={css.promiseGroupLabel}>{t(group.label)}</span>
+                  <span className={css.promiseGroupCount}>{group.items.length}</span>
+                </div>
+                <ol className={css.promiseList}>{group.items.map(renderPromiseItem)}</ol>
+              </div>
+            ))}
+          </div>
+        )
+      })()}
       <Modal open={remove !== null && active} title={t('lifeRemovePromise')} closeLabel={t('lifeClose')} onClose={handleCloseRemovePromise}
         footer={<><Button disabled={disabled} onClick={handleCancelRemovePromise}>{t('lifeCancel')}</Button><Button variant="outline" className={css.dangerConfirmBtn} disabled={disabled}
           onClick={handleConfirmRemovePromise}>{t('lifeConfirmRemove')}</Button></>}>
         <p>{remove?.text}</p></Modal>
     </HomeCard>
-    {resolvedMilestones.length > 0 && <HomeCard
-      title={t('lifeMilestonesTitle')}
-      extra={<span className={css.inlineStatusReadout}>{achievedMilestoneCount} / {resolvedMilestones.length}</span>}
-    >
+    {resolvedMilestones.length > 0 && <HomeCard title={t('lifeMilestonesTitle')}
+      extra={<span className={css.inlineStatusReadout}>{achievedMilestoneCount} / {resolvedMilestones.length}</span>}>
       <ol className={css.milestoneGrid}>
         {resolvedMilestones.map(milestone => (
-          <li
-            key={milestone.id}
-            className={css.milestoneItem}
-            data-achieved={milestone.achieved ? 'true' : 'false'}
-          >
+          <li key={milestone.id} className={css.milestoneItem} data-achieved={milestone.achieved ? 'true' : 'false'}>
             <article>
               <div className={css.timelineMeta}>
                 <div className={css.milestoneTitle}>
-                  <small>
+                  <small className={css.milestoneStatus}>
                     {t(milestone.achieved ? 'lifeMilestoneAchieved' : 'lifeMilestonePending')}
                   </small>
                   <strong>{milestone.title}</strong>
                 </div>
                 {milestone.achievedAt !== undefined && Number.isFinite(milestone.achievedAt) && milestone.achievedAt > 0 && (
-                  <small>
-                    {localDay(new Date(milestone.achievedAt))}
-                  </small>
+                  <small>{localDay(new Date(milestone.achievedAt))}</small>
                 )}
               </div>
               <p className={css.milestoneDetail}>{milestone.detail}</p>
@@ -761,13 +781,15 @@ export function LifePane({
         ))}
       </ol>
     </HomeCard>}
-    <SettingsSection
+    <HomeCard
       title={t('lifeSettingsTitle')}
-      unsaved={anySettingsDirty ? t('lifeUnsavedChanges') : undefined}
-      status={
-        <span className={css.inlineStatusReadout} data-status={committedAutoEnabled ? 'active' : 'manual'}>
-          {t(committedAutoEnabled ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
-        </span>
+      extra={
+        <>
+          {anySettingsDirty && <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} />}
+          <span className={css.inlineStatusReadout} data-status={committedAutoEnabled ? 'active' : 'manual'}>
+            {t(committedAutoEnabled ? 'lifeAutoScheduleActiveBadge' : 'lifeManualOnly')}
+          </span>
+        </>
       }
     >
       <div className={css.toggleGrid}>
@@ -859,26 +881,15 @@ export function LifePane({
       </section>
       <div className={css.saveRow}>
         {anySettingsDirty && (
-          <>
-            <span className={css.dirtyStatus}>{t('lifeUnsavedChanges')}</span>
-            <Button
-              variant="ghost"
-              disabled={disabled}
-              onClick={handleDiscardSettings}
-            >
-              {t('lifeDiscardChanges')}
-            </Button>
-          </>
+          <Button variant="ghost" disabled={disabled} onClick={handleDiscardSettings}>
+            {t('lifeDiscardChanges')}
+          </Button>
         )}
-        <Button
-          variant="primary"
-          disabled={disabled || !anySettingsDirty}
-          title={!anySettingsDirty ? t('lifeModifyToSaveHint') : undefined}
-          onClick={handleSaveSettings}
-        >
+        <Button variant="primary" disabled={disabled || !anySettingsDirty}
+          title={!anySettingsDirty ? t('lifeModifyToSaveHint') : undefined} onClick={handleSaveSettings}>
           {t('lifeSaveSettings')}
         </Button>
       </div>
-    </SettingsSection>
+    </HomeCard>
   </div>
 }

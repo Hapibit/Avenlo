@@ -247,7 +247,7 @@ describe('CompanionSettings persona card export & import UI', () => {
 
     // Never auto-saves; user must review and save explicitly
     expect(savePersona).not.toHaveBeenCalled()
-    expect(screen.getAllByText(zh.homeUnsaved).length).toBe(2)
+    expect(within(screen.getByRole('region', { name: zh.floatingSaveBarAria })).getByText(zh.floatingUnsavedBoth)).toBeTruthy()
     expect(screen.getByText(t('personaCardImportedStatus', { name: '星海研究搭子' }))).toBeTruthy()
   })
 
@@ -632,26 +632,21 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
       fireEvent.click(within(reopenedDialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 2 }) }))
     })
 
+    // Without an active workspace binding, the workspace-scoped entry is safely skipped
+    // instead of silently escalating into global scope; only the global entry is submitted.
     await waitFor(() => {
-      expect(rememberSpy).toHaveBeenCalledTimes(2)
+      expect(rememberSpy).toHaveBeenCalledTimes(1)
     })
     expect(rememberSpy).toHaveBeenNthCalledWith(
       1,
-      '新迁移的项目规范：使用相对客户端路由',
-      'user_fact',
-      'workspace',
-      undefined,
-      expect.any(AbortSignal),
-    )
-    expect(rememberSpy).toHaveBeenNthCalledWith(
-      2,
       '我的血糖最近偏高需要注意控制饮食',
       'user_fact',
       'global',
       undefined,
       expect.any(AbortSignal),
     )
-    expect(screen.getByRole('status').textContent).toContain(t('memoryImportedCount', { count: 2 }))
+    expect(screen.getByRole('alert').textContent).toContain(zh.workspaceNeedsTarget)
+    expect(screen.getByRole('status').textContent).toContain(t('memoryImportedCount', { count: 1 }))
   })
 
   it('never bypasses CompanionPage sensitive-content confirmation modal when importing sensitive memories', async () => {
@@ -744,14 +739,14 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
     // Unsupported version
     await act(async () => {
       fireEvent.change(fileInput, {
-        target: { files: [new File([JSON.stringify({ schemaVersion: 2, items: [] })], 'v2.json', { type: 'application/json' })] },
+        target: { files: [new File([JSON.stringify({ schemaVersion: 99, items: [] })], 'v99.json', { type: 'application/json' })] },
       })
     })
     await waitFor(() => {
       expect(screen.getByRole('alert').textContent).toContain(zh.memoryImportErrorUnsupportedVersion)
     })
 
-    // Oversized (> 256 KB)
+    // Oversized (> 4 MiB)
     const oversizedFile = new File(['x'.repeat(MAX_MEMORY_BACKUP_BYTES + 64)], 'huge.json', { type: 'application/json' })
     await act(async () => {
       fireEvent.change(fileInput, { target: { files: [oversizedFile] } })

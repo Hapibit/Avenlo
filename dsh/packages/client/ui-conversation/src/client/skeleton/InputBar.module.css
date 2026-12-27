@@ -1,8 +1,11 @@
 
 .root {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
+  width: 100%;
+  min-width: 0;
   /* Side pads ride the shared clearance (figma Input_Bottom drew L32/R32/B8;
      the sides narrow with the shared width axis); the bottom gradient mask
      is owned by the chat scroller. No top pad: the composer stack's gap owns
@@ -12,9 +15,11 @@
 
 .dock {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 4px 12px;
+  min-width: 0;
   max-width: 100%;
   padding-top: 4px;
 }
@@ -39,8 +44,14 @@
   padding: 0 var(--dsh-composer-side-clearance);
 }
 
+.hero .card {
+  animation: input-hero-card-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 55ms backwards;
+}
+
 .notice {
+  box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   max-width: var(--dsh-composer-card-max-width);
   margin-bottom: 6px;
   padding: 4px 8px;
@@ -49,6 +60,7 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
+  overflow-wrap: anywhere;
 }
 
 .card {
@@ -60,6 +72,7 @@
      card's top pad before .InputText tightened from the drawn 10 to 8. */
   gap: 12px;
   width: 100%;
+  min-width: 0;
   max-width: var(--dsh-composer-card-max-width);
   padding-top: 8px;
   /* Input stroke: the light neutral (l2, one step above the menus' l1),
@@ -143,6 +156,7 @@
    contenteditable grows with its content inside; the 14-line cap lives here
    because this is the box the cap describes. */
 .scroll {
+  min-width: 0;
   max-height: var(--dsh-composer-text-max-height);
   overflow-y: auto;
   /* Keeps the bar off the card's right border; .input's right pad gives the
@@ -158,10 +172,13 @@
   margin-top: 8px;
 }
 
-/* Auto-grow anchor: the contenteditable is in normal flow and sets the
-   draft's height; the placeholder rides it absolutely. */
+/* Auto-grow anchor: both the contenteditable and placeholder share one grid cell
+   so wrapped placeholder lines expand the draft surface cleanly in narrow columns. */
 .grow {
   position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
 }
 
 /* Machine pending dot (adjudicating / submitting). */
@@ -184,7 +201,9 @@
    left pad tightened to 14, and the right pad is 8 here plus .scroll's 4px
    bar inset. */
 .input {
+  grid-area: 1 / 1;
   box-sizing: border-box;
+  min-width: 0;
   /* Docked floor: one 24px line + 4px top pad = 28 content height; 36 leaves
      an 8px breath below the line (the hero keeps its own 52px floor below). */
   min-height: 36px;
@@ -229,16 +248,15 @@
 }
 
 /* figma 34:10434: #ADB2B8 light / #81858C dark — the caption pair exactly.
-   Insets mirror .input's pads (the other right 4px sits on .scroll). One
-   ellipsized line: a wrapped second line would clip against the docked
-   36px floor. */
+   Padding mirrors .input's pads (the other right 4px sits on .scroll); sharing
+   the grid cell lets narrow columns wrap without clipping or overlapping .row. */
 .placeholder {
-  position: absolute;
-  inset: 4px 8px auto 14px;
+  grid-area: 1 / 1;
+  min-width: 0;
+  padding: 4px 8px 0 14px;
   color: var(--dsw-alias-label-caption);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
   pointer-events: none;
   user-select: none;
 }
@@ -266,6 +284,7 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
+  overflow: hidden;
 }
 
 /* Toolbar: attach + Plan + Read-only on the left; model + send on the right
@@ -302,15 +321,19 @@
    Read-only; both gaps settled on 12 so the pill chips read as separate
    controls without drifting from the + control. */
 .tools {
+  flex-wrap: wrap;
   gap: 12px;
 }
 
 .modes {
+  flex-wrap: wrap;
   gap: 12px;
 }
 
 .trailing {
   flex: none;
+  flex-wrap: wrap;
+  max-width: 100%;
   /* Wrap keeps the left mode chips and the right controls apart when the card
      runs out of row width: the trailing group (model + send) moves to its own
      line instead of the left group shrinking until its chip overlaps the
@@ -342,6 +365,13 @@
   background: var(--dsw-specific-selector);
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
+  transition:
+    background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out),
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.add:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 @media (hover: hover) {
@@ -358,7 +388,7 @@
 /* Plan / Read-only / model — native <select>, chip-like closed chrome
    (figma ToggleButton: 13/20 medium secondary, 12px chevron). */
 .select {
-  max-width: 220px;
+  max-width: min(220px, 100%);
   height: 28px;
   padding: 0 20px 0 8px;
   border: none;
@@ -384,27 +414,38 @@
   }
 }
 
+.add:focus-visible,
+.select:focus-visible,
+.primary:focus-visible,
+.retry:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
 .select:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-/* The send control keeps its semantic primary fill in both palettes. */
+/* Primary send control keeps the Avenlo gradient fill with crisp on-color ink in both themes. */
 .primary {
   display: grid;
   place-items: center;
   flex: none;
   width: 32px;
   height: 32px;
+  padding: 0;
   border: none;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--dsw-alias-button-info-fill);
-  /* On-color ink, not the foreground token: the arrow stays white on the blue
-     fill in both themes (design 34:10465). */
+  background: var(--avenlo-gradient-primary, var(--dsw-alias-button-primary-fill));
   color: var(--dsw-alias-label-on-color);
   cursor: pointer;
-  transition: background-color 100ms ease;
+  animation: input-slot-enter 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    background-color var(--ds-transition-duration) var(--ds-ease-in-out),
+    color var(--ds-transition-duration) var(--ds-ease-in-out),
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Solid artwork uses a smaller footprint than the thin send arrow. */
@@ -414,13 +455,59 @@
 
 @media (hover: hover) {
   .primary:hover:not(:disabled) {
-    background: var(--dsw-alias-button-info-hover);
+    background: var(--avenlo-gradient-primary-hover, var(--dsw-alias-button-primary-hover));
+  }
+}
+
+.primary:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+/* Keep cancellation visually distinct from Send and Hang Up. */
+.primary.stop:not(:disabled) {
+  background: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-bg-layer-1);
+}
+
+.primary.stop {
+  animation: input-slot-stop-enter 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (hover: hover) {
+  .primary.stop:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-label-primary) 84%, var(--dsw-alias-bg-layer-1));
+  }
+}
+
+.hangUp {
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-label-on-color);
+  animation: input-slot-hangup-enter 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (hover: hover) {
+  .hangUp:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-label-primary));
   }
 }
 
 .primary:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.primary:disabled:not(.hangUp):not([data-sending]) {
+  background: var(--dsw-alias-button-primary-dimmed);
+  color: var(--dsw-alias-label-dimmed);
+  opacity: 1;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .add,
+  .primary {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 /* Sending: the message waits for the Host to accept it. The circle keeps its
@@ -434,10 +521,67 @@
   animation: input-sending 800ms linear infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sendingSpinner {
-    animation-duration: 2400ms;
+@keyframes input-hero-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
   }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes input-slot-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes input-slot-stop-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes input-slot-hangup-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes input-slot-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes input-slot-stop-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes input-slot-hangup-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @keyframes input-sending {
@@ -456,8 +600,43 @@
 }
 
 .standardControls { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.tools[hidden], .standardControls[hidden] { display: none; }
+.rightControls { display: flex; align-items: center; flex: none; min-width: 0; }
+.rightControls:not([hidden]) { animation: input-slot-enter 140ms cubic-bezier(0.22, 1, 0.36, 1); }
+.tools[hidden], .standardControls[hidden], .rightControls[hidden] { display: none; }
 .trailingActive { flex: 1; margin-left: 0; }
 .activity { display: flex; align-items: center; flex: none; }
 .activity:empty { display: none; }
 .activityExpanded { flex: 1; min-width: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hero .card,
+  .rightControls:not([hidden]),
+  .primary {
+    animation: input-slot-fade 120ms ease;
+  }
+
+  .primary.stop {
+    animation: input-slot-stop-fade 120ms ease;
+  }
+
+  .hangUp {
+    animation: input-slot-hangup-fade 120ms ease;
+  }
+
+  .add {
+    transition: background-color 120ms ease, opacity 120ms ease;
+  }
+
+  .primary {
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .add:active:not(:disabled),
+  .primary:active:not(:disabled) {
+    transform: none;
+  }
+
+  .sendingSpinner {
+    animation-duration: 2400ms;
+  }
+}

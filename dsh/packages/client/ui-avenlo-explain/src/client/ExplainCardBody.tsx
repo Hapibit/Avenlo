@@ -5,7 +5,7 @@
 import { memo, useCallback, useMemo, useState } from 'react'
 import type * as React from 'react'
 import { isImeComposing } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Menu, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { sanitizeFollowUpPrompt } from './bridge.ts'
 import {
   extractExplainErrorReason,
@@ -330,6 +330,7 @@ export const ExplainExploreBar = memo(function ExplainExploreBar({
     if (id === 'graph') onActionDistillGraph()
   }, [onActionDistillGraph])
   const moreItems = useMemo(() => [{ id: 'graph', label: t('actionDistillGraph') }], [t])
+  const singleMoreItem = moreItems.length === 1 ? moreItems[0] : undefined
   return (
     <section className={css.exploreBar} aria-label={t('exploreBarLabel')} data-avenlo-explain-footer="">
       <div className={css.exploreActions}>
@@ -372,30 +373,41 @@ export const ExplainExploreBar = memo(function ExplainExploreBar({
           </svg>
           {t('actionAskState')}
         </button>
-        <Menu
-          open={moreOpen}
-          onClose={handleCloseMore}
-          autoFocus
-          compact
-          align="end"
-          side="top"
-          portal={!expanded}
-          selection="fill"
-          items={moreItems}
-          onSelect={handleSelectMore}
-          anchor={(
-            <button
-              type="button"
-              className={css.exploreChip}
-              data-avenlo-explain-action="more"
-              aria-haspopup="menu"
-              aria-expanded={moreOpen}
-              onClick={handleToggleMore}
-            >
-              {t('exploreMore')}
-            </button>
-          )}
-        />
+        {singleMoreItem !== undefined ? (
+          <button
+            type="button"
+            className={css.exploreChip}
+            data-avenlo-explain-action={singleMoreItem.id}
+            onClick={() => { handleSelectMore(singleMoreItem.id) }}
+          >
+            {singleMoreItem.label}
+          </button>
+        ) : moreItems.length > 1 ? (
+          <Menu
+            open={moreOpen}
+            onClose={handleCloseMore}
+            autoFocus
+            compact
+            align="end"
+            side="top"
+            portal={!expanded}
+            selection="fill"
+            items={moreItems}
+            onSelect={handleSelectMore}
+            anchor={(
+              <button
+                type="button"
+                className={css.exploreChip}
+                data-avenlo-explain-action="more"
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                onClick={handleToggleMore}
+              >
+                {t('exploreMore')}
+              </button>
+            )}
+          />
+        ) : null}
       </div>
       {(liveState.length > 0 || footerReceipt !== null) && (
         <div className={css.exploreMeta}>
@@ -462,9 +474,12 @@ export interface ExplainCardStageProps {
   readonly hasRuntimeError: boolean
   readonly onToggleCompanionAsk: (triggerEl: HTMLButtonElement) => void
   readonly onRequestFix: () => void
-  readonly resetConfirming: boolean
-  readonly onReset: () => void
   readonly onCloseLab: () => void
+  readonly devMenuOpen: boolean
+  readonly onToggleDevMenu: () => void
+  readonly onCloseDevMenu: () => void
+  readonly devMenuItems: readonly MenuEntry[]
+  readonly onSelectDevMenuItem: (id: string) => void
   readonly styleReplayOffer: ExplainTeachingStyle | null
   readonly onReplayWithStyle: (styleLabel: string) => void
   readonly onDismissStyleReplay: () => void
@@ -505,9 +520,12 @@ export const ExplainCardStage = memo(function ExplainCardStage({
   hasRuntimeError,
   onToggleCompanionAsk,
   onRequestFix,
-  resetConfirming,
-  onReset,
   onCloseLab,
+  devMenuOpen,
+  onToggleDevMenu,
+  onCloseDevMenu,
+  devMenuItems,
+  onSelectDevMenuItem,
   styleReplayOffer,
   onReplayWithStyle,
   onDismissStyleReplay,
@@ -543,9 +561,12 @@ export const ExplainCardStage = memo(function ExplainCardStage({
                 hasRuntimeError={hasRuntimeError}
                 onToggleCompanionAsk={onToggleCompanionAsk}
                 onRequestFix={onRequestFix}
-                resetConfirming={resetConfirming}
-                onReset={onReset}
                 onCloseLab={onCloseLab}
+                devMenuOpen={devMenuOpen}
+                onToggleDevMenu={onToggleDevMenu}
+                onCloseDevMenu={onCloseDevMenu}
+                devMenuItems={devMenuItems}
+                onSelectDevMenuItem={onSelectDevMenuItem}
               />
             )}
             {isLabExpanded && (

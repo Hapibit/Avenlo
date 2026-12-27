@@ -8,14 +8,10 @@ import { existsSync } from 'node:fs'
 import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import type { AvenloCoreDbService } from './core-db.ts'
+import { syncQqBridgeForMemoryChangesInTx } from './core-memory-qq-bridge.ts'
 import {
-  parseApprovalRecord,
-  parseMemoryDraft,
-  parseMemoryEvolution,
-  parseMemoryRecord,
-  parseRecentNote,
-  type MemoryDocument,
-  type RecentDocument,
+  parseApprovalRecord, parseMemoryDraft, parseMemoryEvolution, parseMemoryRecord, parseRecentNote,
+  type MemoryDocument, type RecentDocument,
 } from './durable.ts'
 import { emptyPreferences, parsePreferenceEntry, type MemoryPreferencesDocument } from './preferences.ts'
 import { emptyMemories, emptyRecent } from './store-policy.ts'
@@ -28,6 +24,23 @@ export interface LoadedCoreMemoryState {
   readonly preferences: MemoryPreferencesDocument
   readonly commitSeq: number
   readonly docRev: number
+  readonly hasDiskOnlyColdRows?: boolean
+}
+
+/** 活跃及待复核热层状态集合（启动时全量常驻工作内存）。 */
+export const HOT_MEMORY_STATUSES = ['active', 'stale_suspect', 'needs_reverify'] as const
+/** 已退役冷层状态集合（工作内存仅保留最新有界窗口，旧行留存 SQLite 磁盘按需索引读取）。 */
+export const COLD_MEMORY_STATUSES: readonly MemoryRecord['status'][] = ['superseded', 'deleted', 'expired', 'invalidated']
+/** 工作内存默认常驻的最新冷层记录窗口上限（超出部分留存磁盘不加载进 JS RAM）。 */
+export const COLD_MEMORY_RAM_WINDOW = 1_000
+/** `memory_evolutions` 审计表与内存保留的最新行数上限。 */
+export const DEFAULT_MAX_MEMORY_EVOLUTIONS = 2_000
+/** `memory_approvals` 审计表与内存保留的最新行数上限。 */
+export const DEFAULT_MAX_MEMORY_APPROVALS = 2_000
+
+/** 判断记录状态是否属于热层工作集（`active` / `stale_suspect` / `needs_reverify`）。 */
+export function isHotMemoryStatus(s: MemoryRecord['status']): boolean {
+  return s === 'active' || s === 'stale_suspect' || s === 'needs_reverify'
 }
 
 /** 轻量跨进程水位线探针结果。 */
@@ -106,74 +119,127 @@ function emptyCoreMemoryState(): LoadedCoreMemoryState {
 }
 
 const REQUIRED_MEMORY_TABLES = [
-  'memories',
-  'memory_meta',
-  'memory_drafts',
-  'memory_approvals',
-  'memory_evolutions',
-  'memory_recent_notes',
-  'memory_preferences',
-  'memory_cues',
-  'memory_tombstones',
-  'memory_ripple_dismissals',
-  'memory_ops',
+  'memories', 'memory_meta', 'memory_drafts', 'memory_approvals', 'memory_evolutions', 'memory_recent_notes',
+  'memory_preferences', 'memory_cues', 'memory_tombstones', 'memory_ripple_dismissals', 'memory_ops',
 ] as const
-
 const REQUIRED_MEMORY_TABLES_SQL = REQUIRED_MEMORY_TABLES.map(name => `'${name}'`).join(', ')
+const HOT_STATUS_SQL = "'active', 'stale_suspect', 'needs_reverify'"
 
-/** 在已有 SQLite 连接上读取全部 Memory 领域表并严格校验反序列化。 */
-export function loadCoreMemoryStateFromStmt(prepare: (sql: string) => StatementSync): LoadedCoreMemoryState {
-  const tableRows = prepare(
-    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${REQUIRED_MEMORY_TABLES_SQL})`,
-  ).all() as { name?: string }[]
+function hydrateReferencedColdRows(
+  prepare: (sql: string) => StatementSync,
+  loadedById: Map<MemoryId, { readonly rowid: number; readonly record: MemoryRecord }>,
+  evolutions: readonly MemoryEvolution[],
+): void {
+  const frontier: MemoryId[] = []
+  const queued = new Set<MemoryId>()
+  const enqueue = (id: MemoryId | undefined): void => {
+    if (id !== undefined && !loadedById.has(id) && !queued.has(id)) { queued.add(id); frontier.push(id) }
+  }
+  const enqueueRefs = (rec: MemoryRecord): void => {
+    for (const dep of rec.derivedFrom ?? []) enqueue(dep)
+    if (rec.approvedBy === 'owner-move') return
+    enqueue(rec.replaces)
+    for (const hist of rec.historyFrom ?? []) enqueue(hist)
+  }
+  for (const { record } of loadedById.values()) if (isHotMemoryStatus(record.status)) enqueueRefs(record)
+  for (const evo of evolutions) {
+    for (const id of evo.oldIds) enqueue(id)
+    for (const id of evo.newIds) enqueue(id)
+    for (const g of evo.guards) enqueue(g.id)
+  }
+  while (frontier.length > 0) {
+    const batch = frontier.splice(0, 200)
+    const placeholders = batch.map(() => '?').join(', ')
+    const rows = prepare(`SELECT rowid, payload_json FROM memories WHERE id IN (${placeholders})`).all(...batch) as { rowid: number; payload_json: string }[]
+    for (const r of rows) {
+      const rec = parseMemoryRecord(JSON.parse(r.payload_json))
+      if (!loadedById.has(rec.id)) {
+        loadedById.set(rec.id, { rowid: r.rowid, record: rec })
+        enqueueRefs(rec)
+      }
+    }
+  }
+}
+
+/** 在已有 SQLite 连接上读取 Memory 领域表（全量热层 + 有界最新冷层窗口 + 闭合引用行）并严格校验反序列化。 */
+export function loadCoreMemoryStateFromStmt(
+  prepare: (sql: string) => StatementSync,
+  options?: { readonly coldWindow?: number },
+): LoadedCoreMemoryState {
+  const tableRows = prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${REQUIRED_MEMORY_TABLES_SQL})`).all() as { name?: string }[]
   const tables = new Set(tableRows.map(row => row.name).filter((name): name is string => typeof name === 'string'))
   if (tables.size === 0) return emptyCoreMemoryState()
-  const hasMemories = tables.has('memories')
-  if (tables.size === 1 && hasMemories) {
-    // Companion standalone client pre-creates an empty `memories` table for cascade triggers
-    // before Memory initializes its full schema.
+  if (tables.size === 1 && tables.has('memories')) {
     if (prepare('SELECT 1 FROM memories LIMIT 1').get() === undefined) return emptyCoreMemoryState()
     throw new Error('memory: core database contains memories rows without memory_meta table')
   }
   for (const required of REQUIRED_MEMORY_TABLES) {
     if (!tables.has(required)) throw new Error(`memory: core database is missing ${required} table`)
   }
-  const metaRows = prepare(
-    "SELECT key, value FROM memory_meta WHERE key IN ('cautious', 'commit_seq', 'doc_rev')",
-  ).all() as { key?: string; value?: string }[]
+  const metaRows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('cautious', 'commit_seq', 'doc_rev')").all() as { key?: string; value?: string }[]
   const metaMap = new Map<string, string>()
-  for (const row of metaRows) {
-    if (typeof row.key === 'string' && typeof row.value === 'string') metaMap.set(row.key, row.value)
-  }
+  for (const row of metaRows) if (typeof row.key === 'string' && typeof row.value === 'string') metaMap.set(row.key, row.value)
   const cautious = metaMap.get('cautious') === '1'
-  const rawCommitSeq = Number(metaMap.get('commit_seq') ?? '0')
-  const commitSeq = Number.isSafeInteger(rawCommitSeq) && rawCommitSeq >= 0 ? rawCommitSeq : 0
-  const rawDocRev = Number(metaMap.get('doc_rev') ?? '0')
-  const docRev = Number.isSafeInteger(rawDocRev) && rawDocRev >= 0 ? rawDocRev : 0
+  const rawCommitSeq = Number(metaMap.get('commit_seq') ?? '0'), commitSeq = Number.isSafeInteger(rawCommitSeq) && rawCommitSeq >= 0 ? rawCommitSeq : 0
+  const rawDocRev = Number(metaMap.get('doc_rev') ?? '0'), docRev = Number.isSafeInteger(rawDocRev) && rawDocRev >= 0 ? rawDocRev : 0
 
-  const recordRows = prepare('SELECT payload_json FROM memories ORDER BY rowid ASC').all() as { payload_json: string }[]
   const draftRows = prepare('SELECT payload_json FROM memory_drafts ORDER BY rowid ASC').all() as { payload_json: string }[]
-  const approvalRows = prepare('SELECT payload_json FROM memory_approvals ORDER BY rowid ASC').all() as { payload_json: string }[]
-  const evolutionRows = prepare('SELECT payload_json FROM memory_evolutions ORDER BY rowid ASC').all() as { payload_json: string }[]
+  const approvalRows = prepare('SELECT payload_json FROM (SELECT rowid, payload_json FROM memory_approvals ORDER BY rowid DESC LIMIT ?) ORDER BY rowid ASC').all(DEFAULT_MAX_MEMORY_APPROVALS) as { payload_json: string }[]
+  const evolutionRows = prepare('SELECT payload_json FROM (SELECT rowid, payload_json FROM memory_evolutions ORDER BY rowid DESC LIMIT ?) ORDER BY rowid ASC').all(DEFAULT_MAX_MEMORY_EVOLUTIONS) as { payload_json: string }[]
   const recentRows = prepare('SELECT payload_json FROM memory_recent_notes ORDER BY rowid ASC').all() as { payload_json: string }[]
   const prefRows = prepare('SELECT payload_json FROM memory_preferences ORDER BY rowid ASC').all() as { payload_json: string }[]
 
-  const records: MemoryRecord[] = recordRows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
   const drafts: MemoryDraft[] = draftRows.map(r => parseMemoryDraft(JSON.parse(r.payload_json)))
   const approvals: ApprovalRecord[] = approvalRows.map(r => parseApprovalRecord(JSON.parse(r.payload_json)))
   const evolutions: MemoryEvolution[] = evolutionRows.map(r => parseMemoryEvolution(JSON.parse(r.payload_json)))
   const notes: RecentNote[] = recentRows.map(r => parseRecentNote(JSON.parse(r.payload_json)))
   const prefItems: MemoryPreference[] = prefRows.map(r => parsePreferenceEntry(JSON.parse(r.payload_json)))
 
+  const coldWindow = options?.coldWindow ?? COLD_MEMORY_RAM_WINDOW
+  let records: MemoryRecord[]
+  let hasDiskOnlyColdRows = false
+  if (!Number.isFinite(coldWindow)) {
+    const allRows = prepare('SELECT payload_json FROM memories ORDER BY rowid ASC').all() as { payload_json: string }[]
+    records = allRows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
+  } else {
+    const bound = Math.max(0, Math.trunc(coldWindow))
+    const hotRows = prepare(`SELECT rowid, payload_json FROM memories WHERE status IN (${HOT_STATUS_SQL}) ORDER BY rowid ASC`).all() as { rowid: number; payload_json: string }[]
+    const coldStmt = prepare('SELECT rowid, updated_at, payload_json FROM memories WHERE status = ? ORDER BY updated_at DESC LIMIT ?')
+    const coldRows: { rowid: number; updated_at: string; payload_json: string }[] = []
+    const coldLimit = bound + 1
+    for (const status of COLD_MEMORY_STATUSES) {
+      const statusRows = coldStmt.all(status, coldLimit) as { rowid: number; updated_at: string; payload_json: string }[]
+      for (const row of statusRows) coldRows.push(row)
+    }
+    if (coldRows.length > 1) {
+      coldRows.sort((a, b) => {
+        if (a.updated_at !== b.updated_at) return a.updated_at < b.updated_at ? 1 : -1
+        return b.rowid - a.rowid
+      })
+    }
+    if (coldRows.length > bound) { hasDiskOnlyColdRows = true; coldRows.length = bound }
+    const loadedById = new Map<MemoryId, { readonly rowid: number; readonly record: MemoryRecord }>()
+    for (const r of hotRows) {
+      const rec = parseMemoryRecord(JSON.parse(r.payload_json))
+      if (loadedById.has(rec.id)) throw new Error('memory: duplicate durable identity')
+      loadedById.set(rec.id, { rowid: r.rowid, record: rec })
+    }
+    for (const r of coldRows) {
+      const rec = parseMemoryRecord(JSON.parse(r.payload_json))
+      if (loadedById.has(rec.id)) throw new Error('memory: duplicate durable identity')
+      loadedById.set(rec.id, { rowid: r.rowid, record: rec })
+    }
+    if (hasDiskOnlyColdRows) hydrateReferencedColdRows(prepare, loadedById, evolutions)
+    records = [...loadedById.values()].sort((a, b) => a.rowid - b.rowid).map(entry => entry.record)
+  }
+
   const allIds = [...drafts, ...records].map(item => item.id)
   if (new Set(allIds).size !== allIds.length) throw new Error('memory: duplicate durable identity')
-
   return {
     memories: { format: 2, drafts, records, approvals, evolutions, cautious },
     recent: { format: 1, notes },
     preferences: { version: 1, items: prefItems },
-    commitSeq,
-    docRev,
+    commitSeq, docRev, hasDiskOnlyColdRows,
   }
 }
 
@@ -224,51 +290,54 @@ function hasMemoriesTable(prepare: (sql: string) => StatementSync): boolean {
   return prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").get() !== undefined
 }
 
-/**
- * 按主键 ID 从 `avenlo-core.sqlite` 按需读取单条记忆记录（含已退役/冷层历史行，不加载整表）。
- * @param coreDb - 共享核心 SQLite 服务实例。
- * @param id - 目标记忆记录 ID。
- * @returns 校验反序列化后的记忆记录；不存在时返回 `undefined`。
- */
+function hasMemoriesFactIdColumn(prepare: (sql: string) => StatementSync): boolean {
+  const cols = prepare('PRAGMA table_info(memories)').all() as { name?: unknown }[]
+  return cols.some(col => col.name === 'fact_id')
+}
+
+/** 在当前 SQLite 语句上下文按主键 ID 读取单条记忆记录（含冷层历史行）。 */
+export function loadMemoryRecordByIdFromStmt(prepare: (sql: string) => StatementSync, id: MemoryId): MemoryRecord | undefined {
+  if (!hasMemoriesTable(prepare)) return undefined
+  const row = prepare('SELECT payload_json FROM memories WHERE id = ? LIMIT 1').get(id) as { payload_json?: string } | undefined
+  return typeof row?.payload_json === 'string' ? parseMemoryRecord(JSON.parse(row.payload_json)) : undefined
+}
+
+/** 在当前 SQLite 语句上下文按索引列 `fact_id` 读取同事实演进链下的全部记忆记录。 */
+export function loadMemoryRecordsByFactIdFromStmt(prepare: (sql: string) => StatementSync, factId: MemoryId): MemoryRecord[] {
+  if (!hasMemoriesTable(prepare)) return []
+  if (!hasMemoriesFactIdColumn(prepare)) {
+    const rows = prepare("SELECT payload_json FROM memories WHERE json_extract(payload_json, '$.factId') = ? ORDER BY rowid ASC").all(factId) as { payload_json: string }[]
+    return rows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
+  }
+  const indexedRows = prepare('SELECT rowid, payload_json FROM memories WHERE fact_id = ? ORDER BY rowid ASC').all(factId) as { rowid: number; payload_json: string }[]
+  if (prepare('SELECT 1 FROM memories WHERE fact_id IS NULL LIMIT 1').get() === undefined) {
+    return indexedRows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
+  }
+  const nullRows = prepare("SELECT rowid, payload_json FROM memories WHERE fact_id IS NULL AND json_extract(payload_json, '$.factId') = ? ORDER BY rowid ASC").all(factId) as { rowid: number; payload_json: string }[]
+  if (nullRows.length === 0) return indexedRows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
+  return [...indexedRows, ...nullRows].sort((a, b) => a.rowid - b.rowid).map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
+}
+
+/** 按主键 ID 从 `avenlo-core.sqlite` 按需读取单条记忆记录（含冷层历史行，不加载整表）。 */
 export function loadMemoryRecordById(coreDb: AvenloCoreDbService, id: MemoryId): MemoryRecord | undefined {
   if (!existsSync(coreDb.dbPath)) return undefined
-  return coreDb.withRead((_db, prepare) => {
-    if (!hasMemoriesTable(prepare)) return undefined
-    const row = prepare('SELECT payload_json FROM memories WHERE id = ? LIMIT 1').get(id) as { payload_json?: string } | undefined
-    return typeof row?.payload_json === 'string' ? parseMemoryRecord(JSON.parse(row.payload_json)) : undefined
-  }, undefined)
+  return coreDb.withRead((_db, prepare) => loadMemoryRecordByIdFromStmt(prepare, id), undefined)
 }
 
-/**
- * 按 `factId` 从 `avenlo-core.sqlite` 按需读取同一事实演进链下的全部记忆记录（含冷层退役版本）。
- * @param coreDb - 共享核心 SQLite 服务实例。
- * @param factId - 目标事实标识。
- * @returns 按插入顺序排列的同事实记忆记录列表；库缺失时返回空数组。
- */
+/** 按索引列 `fact_id` 从 `avenlo-core.sqlite` 按需读取同一事实演进链下的全部记忆记录（O(log N) 索引查询）。 */
 export function loadMemoryRecordsByFactId(coreDb: AvenloCoreDbService, factId: MemoryId): MemoryRecord[] {
   if (!existsSync(coreDb.dbPath)) return []
-  return coreDb.withRead((_db, prepare) => {
-    if (!hasMemoriesTable(prepare)) return []
-    const rows = prepare("SELECT payload_json FROM memories WHERE json_extract(payload_json, '$.factId') = ? ORDER BY rowid ASC")
-      .all(factId) as { payload_json: string }[]
-    return rows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
-  }, [])
+  return coreDb.withRead((_db, prepare) => loadMemoryRecordsByFactIdFromStmt(prepare, factId), [])
 }
 
-/**
- * 按状态集合从 `avenlo-core.sqlite` 按需加载指定生命周期层的记忆记录（命中 `idx_memories_status_scope` 索引）。
- * @param coreDb - 共享核心 SQLite 服务实例。
- * @param statuses - 待筛选的记忆状态列表（空列表时零查询直接返回空数组）。
- * @returns 符合状态的记忆记录数组。
- */
+/** 按状态集合从 `avenlo-core.sqlite` 按需加载指定生命周期层的记忆记录（命中 `idx_memories_status_scope` 索引）。 */
 export function loadMemoryRecordsByStatuses(coreDb: AvenloCoreDbService, statuses: readonly MemoryRecord['status'][]): MemoryRecord[] {
   if (statuses.length === 0 || !existsSync(coreDb.dbPath)) return []
   const unique = [...new Set(statuses)]
   const placeholders = unique.map(() => '?').join(', ')
   return coreDb.withRead((_db, prepare) => {
     if (!hasMemoriesTable(prepare)) return []
-    const rows = prepare(`SELECT payload_json FROM memories WHERE status IN (${placeholders}) ORDER BY rowid ASC`)
-      .all(...unique) as { payload_json: string }[]
+    const rows = prepare(`SELECT payload_json FROM memories WHERE status IN (${placeholders}) ORDER BY rowid ASC`).all(...unique) as { payload_json: string }[]
     return rows.map(r => parseMemoryRecord(JSON.parse(r.payload_json)))
   }, [])
 }
@@ -278,68 +347,83 @@ export const DEFAULT_MAX_MEMORY_OPS = 10_000
 /** `slot_history` 槽位跃迁表按 `(scope_key, slot_key)` 默认保留的最新行数上限。 */
 export const DEFAULT_MAX_SLOT_HISTORY_PER_SLOT = 50
 /** {@link pruneBoundedAuditTablesInTx} 的裁剪结果统计。 */
-export interface PruneAuditTablesResult { readonly prunedMemoryOps: number; readonly prunedSlotHistory: number }
+export interface PruneAuditTablesResult {
+  readonly prunedMemoryOps: number
+  readonly prunedSlotHistory: number
+  readonly prunedMemoryEvolutions?: number
+  readonly prunedMemoryApprovals?: number
+}
 
-/**
- * 在已有 `BEGIN IMMEDIATE` 事务内对 `memory_ops`（默认最新 10,000 行）与 `slot_history`（每槽位默认最新 50 行）执行有界裁剪。
- * @param prepare - 当前 SQLite 事务内的语句预编译函数。
- * @param options - 可选行数上限覆盖配置。
- * @returns 本次实际裁剪删除的 `memory_ops` 与 `slot_history` 行数。
- */
+function pruneRowidTableInTx(
+  prepare: (sql: string) => StatementSync,
+  table: 'memory_ops' | 'memory_evolutions' | 'memory_approvals',
+  keyCol: 'seq' | 'rowid',
+  limit: number,
+): number {
+  const cnt = (prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number } | undefined)?.cnt ?? 0
+  if (cnt <= limit) return 0
+  if (limit === 0) return Number(prepare(`DELETE FROM ${table}`).run().changes)
+  const cut = prepare(`SELECT ${keyCol} AS k FROM ${table} ORDER BY ${keyCol} DESC LIMIT 1 OFFSET ?`).get(limit - 1) as { k?: number } | undefined
+  return typeof cut?.k === 'number' ? Number(prepare(`DELETE FROM ${table} WHERE ${keyCol} < ?`).run(cut.k).changes) : 0
+}
+
+/** 在已有 `BEGIN IMMEDIATE` 事务内对 `memory_ops`、`slot_history`、`memory_evolutions` 与 `memory_approvals` 执行有界裁剪。 */
 export function pruneBoundedAuditTablesInTx(
   prepare: (sql: string) => StatementSync,
-  options?: { readonly maxMemoryOps?: number; readonly maxSlotHistoryPerSlot?: number },
+  options?: {
+    readonly maxMemoryOps?: number
+    readonly maxSlotHistoryPerSlot?: number
+    readonly maxMemoryEvolutions?: number
+    readonly maxMemoryApprovals?: number
+  },
 ): PruneAuditTablesResult {
-  const maxOps = options?.maxMemoryOps !== undefined && Number.isFinite(options.maxMemoryOps)
-    ? Math.max(0, Math.trunc(options.maxMemoryOps)) : DEFAULT_MAX_MEMORY_OPS
-  const maxSlot = options?.maxSlotHistoryPerSlot !== undefined && Number.isFinite(options.maxSlotHistoryPerSlot)
-    ? Math.max(0, Math.trunc(options.maxSlotHistoryPerSlot)) : DEFAULT_MAX_SLOT_HISTORY_PER_SLOT
+  const clamp = (val: number | undefined, fallback: number): number =>
+    val !== undefined && Number.isFinite(val) ? Math.max(0, Math.trunc(val)) : fallback
+  const maxOps = clamp(options?.maxMemoryOps, DEFAULT_MAX_MEMORY_OPS)
+  const maxSlot = clamp(options?.maxSlotHistoryPerSlot, DEFAULT_MAX_SLOT_HISTORY_PER_SLOT)
+  const maxEvos = clamp(options?.maxMemoryEvolutions, DEFAULT_MAX_MEMORY_EVOLUTIONS)
+  const maxApprovals = clamp(options?.maxMemoryApprovals, DEFAULT_MAX_MEMORY_APPROVALS)
   const existing = new Set(
-    (prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memory_ops', 'slot_history')")
+    (prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memory_ops', 'slot_history', 'memory_evolutions', 'memory_approvals')")
       .all() as { name?: string }[]).map(r => r.name).filter((n): n is string => typeof n === 'string'),
   )
-  let prunedMemoryOps = 0, prunedSlotHistory = 0
-  if (existing.has('memory_ops')) {
-    const cnt = (prepare('SELECT COUNT(*) AS cnt FROM memory_ops').get() as { cnt?: number } | undefined)?.cnt ?? 0
-    if (cnt > maxOps) {
-      if (maxOps === 0) prunedMemoryOps = Number(prepare('DELETE FROM memory_ops').run().changes)
-      else {
-        const cut = prepare('SELECT seq FROM memory_ops ORDER BY seq DESC LIMIT 1 OFFSET ?').get(maxOps - 1) as { seq?: number } | undefined
-        if (typeof cut?.seq === 'number') prunedMemoryOps = Number(prepare('DELETE FROM memory_ops WHERE seq < ?').run(cut.seq).changes)
-      }
-    }
-  }
+  const prunedMemoryOps = existing.has('memory_ops') ? pruneRowidTableInTx(prepare, 'memory_ops', 'seq', maxOps) : 0
+  let prunedSlotHistory = 0
   if (existing.has('slot_history')) {
     const cnt = (prepare('SELECT COUNT(*) AS cnt FROM slot_history').get() as { cnt?: number } | undefined)?.cnt ?? 0
     if (cnt > maxSlot) {
       if (maxSlot === 0) prunedSlotHistory = Number(prepare('DELETE FROM slot_history').run().changes)
       else {
-        const groups = prepare('SELECT scope_key, slot_key FROM slot_history GROUP BY scope_key, slot_key HAVING COUNT(*) > ?')
-          .all(maxSlot) as { scope_key?: string; slot_key?: string }[]
-        if (groups.length > 0) {
-          const selectCut = prepare('SELECT id FROM slot_history WHERE scope_key = ? AND slot_key = ? ORDER BY id DESC LIMIT 1 OFFSET ?')
-          const delOlder = prepare('DELETE FROM slot_history WHERE scope_key = ? AND slot_key = ? AND id < ?')
-          for (const g of groups) {
-            if (typeof g.scope_key !== 'string' || typeof g.slot_key !== 'string') continue
-            const cut = selectCut.get(g.scope_key, g.slot_key, maxSlot - 1) as { id?: number } | undefined
-            if (typeof cut?.id === 'number') prunedSlotHistory += Number(delOlder.run(g.scope_key, g.slot_key, cut.id).changes)
-          }
+        const groups = prepare('SELECT scope_key, slot_key FROM slot_history GROUP BY scope_key, slot_key HAVING COUNT(*) > ?').all(maxSlot) as { scope_key?: string; slot_key?: string }[]
+        const selectCut = prepare('SELECT id FROM slot_history WHERE scope_key = ? AND slot_key = ? ORDER BY id DESC LIMIT 1 OFFSET ?')
+        const delOlder = prepare('DELETE FROM slot_history WHERE scope_key = ? AND slot_key = ? AND id < ?')
+        for (const g of groups) {
+          if (typeof g.scope_key !== 'string' || typeof g.slot_key !== 'string') continue
+          const cut = selectCut.get(g.scope_key, g.slot_key, maxSlot - 1) as { id?: number } | undefined
+          if (typeof cut?.id === 'number') prunedSlotHistory += Number(delOlder.run(g.scope_key, g.slot_key, cut.id).changes)
         }
       }
     }
   }
-  return { prunedMemoryOps, prunedSlotHistory }
+  const prunedMemoryEvolutions = existing.has('memory_evolutions') ? pruneRowidTableInTx(prepare, 'memory_evolutions', 'rowid', maxEvos) : 0
+  const prunedMemoryApprovals = existing.has('memory_approvals') ? pruneRowidTableInTx(prepare, 'memory_approvals', 'rowid', maxApprovals) : 0
+  return {
+    prunedMemoryOps,
+    prunedSlotHistory,
+    ...(prunedMemoryEvolutions > 0 || options?.maxMemoryEvolutions !== undefined ? { prunedMemoryEvolutions } : {}),
+    ...(prunedMemoryApprovals > 0 || options?.maxMemoryApprovals !== undefined ? { prunedMemoryApprovals } : {}),
+  }
 }
 
-/** 构造可安全变更的工作区内存副本，异常回滚时绝不污染已提交快照。 */
-export function cloneWorkingMemoryDocument(doc: MemoryDocument, cloneRecords: boolean): MemoryDocument {
+/** 构造可安全变更的工作区内存副本（支持 `'hot-only'` 写时复制以跳过未变冷层行），异常回滚时绝不污染已提交快照。 */
+export function cloneWorkingMemoryDocument(doc: MemoryDocument, cloneRecords: boolean | 'hot-only'): MemoryDocument {
+  let records: MemoryRecord[]
+  if (cloneRecords === false) records = [...doc.records]
+  else if (cloneRecords === 'hot-only') records = doc.records.map(r => (isHotMemoryStatus(r.status) ? { ...r } : r))
+  else records = doc.records.map(r => ({ ...r }))
   return {
-    format: doc.format,
-    cautious: doc.cautious,
-    drafts: doc.drafts.map(d => ({ ...d })),
-    records: cloneRecords ? doc.records.map(r => ({ ...r })) : [...doc.records],
-    approvals: [...doc.approvals],
-    evolutions: [...doc.evolutions],
+    format: doc.format, cautious: doc.cautious, drafts: doc.drafts.map(d => ({ ...d })),
+    records, approvals: [...doc.approvals], evolutions: [...doc.evolutions],
   }
 }
 
@@ -369,32 +453,19 @@ export function readCoreMemoryWatermarks(
     const dvRow = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
     const sqliteDataVersion = typeof dvRow?.data_version === 'number' ? dvRow.data_version : 0
     if (
-      known !== undefined
-      && sqliteDataVersion !== 0
-      && sqliteDataVersion === known.sqliteDataVersion
-      && localWriteSeq === known.localWriteSeq
+      known !== undefined && sqliteDataVersion !== 0
+      && sqliteDataVersion === known.sqliteDataVersion && localWriteSeq === known.localWriteSeq
     ) {
       return {
-        commitSeq: known.commitSeq,
-        docRev: known.docRev,
-        tombstonesRev: known.tombstonesRev,
-        prospectiveRev: known.prospectiveRev,
-        sqliteDataVersion,
-        localWriteSeq,
-        fastSkipped: true,
+        commitSeq: known.commitSeq, docRev: known.docRev, tombstonesRev: known.tombstonesRev,
+        prospectiveRev: known.prospectiveRev, sqliteDataVersion, localWriteSeq, fastSkipped: true,
       }
     }
     const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
-    if (hasMeta === undefined) {
-      return { commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion, localWriteSeq }
-    }
-    const rows = prepare(
-      "SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev', 'tombstones_rev', 'prospective_rev')",
-    ).all() as { key?: string; value?: string }[]
-    let commitSeq = 0
-    let docRev = 0
-    let tombstonesRev = 0
-    let prospectiveRev = 0
+    if (hasMeta === undefined) return { commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion, localWriteSeq }
+    const rows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev', 'tombstones_rev', 'prospective_rev')")
+      .all() as { key?: string; value?: string }[]
+    let commitSeq = 0, docRev = 0, tombstonesRev = 0, prospectiveRev = 0
     for (const row of rows) {
       const n = Number(row.value)
       if (!Number.isSafeInteger(n) || n < 0) continue
@@ -407,16 +478,16 @@ export function readCoreMemoryWatermarks(
   }, fallback)
 }
 
-/** 单行增量 UPSERT 记忆记录（精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器）。 */
+/** 单行增量 UPSERT 记忆记录（填充索引列 `fact_id` 并精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器）。 */
 export function upsertMemoryRecordInTx(prepare: (sql: string) => StatementSync, row: MemoryRecord): void {
   prepare(`INSERT INTO memories (
-    id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    id, fact_id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(id) DO UPDATE SET
-    status=excluded.status, category=excluded.category, kind=excluded.kind, scope_kind=excluded.scope_kind,
-    scope_id=excluded.scope_id, text=excluded.text, serial_no=excluded.serial_no, valid_from=excluded.valid_from,
-    valid_to=excluded.valid_to, updated_at=excluded.updated_at, payload_json=excluded.payload_json`).run(
-    row.id, row.status, row.category, row.kind ?? 'profile', row.scope.kind, scopeIdOf(row), row.text,
+    fact_id=excluded.fact_id, status=excluded.status, category=excluded.category, kind=excluded.kind,
+    scope_kind=excluded.scope_kind, scope_id=excluded.scope_id, text=excluded.text, serial_no=excluded.serial_no,
+    valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at, payload_json=excluded.payload_json`).run(
+    row.id, row.factId, row.status, row.category, row.kind ?? 'profile', row.scope.kind, scopeIdOf(row), row.text,
     row.serialNo ?? null, row.validFrom ?? null, row.validTo ?? null, row.lastUsedAt || row.createdAt, JSON.stringify(row),
   )
 }
@@ -590,184 +661,7 @@ function diffAndSyncKeyedTable<T extends { readonly id: string }>(params: {
   return writes
 }
 
-const RETIRED_MEMORY_STATUSES: ReadonlySet<MemoryRecord['status']> = new Set([
-  'deleted',
-  'invalidated',
-  'superseded',
-  'expired',
-])
-
-const QQ_SCOPED_CONTENT_MAX_UTF16 = 2_000
-
-function sliceUtf16Safe(text: string, maxUnits: number): string {
-  if (text.length <= maxUnits) return text
-  let end = maxUnits
-  if (end > 0) {
-    const last = text.charCodeAt(end - 1)
-    if (last >= 0xd800 && last <= 0xdbff) end -= 1
-  }
-  return text.slice(0, end)
-}
-
-function resolveEligibleQqReplacement(
-  retiredRow: MemoryRecord,
-  nextById: ReadonlyMap<MemoryId, MemoryRecord>,
-): MemoryRecord | undefined {
-  const initialTargetId = retiredRow.status === 'superseded'
-    ? retiredRow.supersededBy
-    : retiredRow.status === 'invalidated'
-      ? retiredRow.invalidatedBy
-      : undefined
-  if (initialTargetId === undefined || initialTargetId === retiredRow.id) return undefined
-  let current = nextById.get(initialTargetId)
-  if (current === undefined) return undefined
-  if (retiredRow.status === 'invalidated') {
-    const isDirectReplacement = current.replaces === retiredRow.id
-      || current.historyFrom?.includes(retiredRow.id) === true
-      || current.factId === retiredRow.factId
-    if (!isDirectReplacement) return undefined
-  }
-  const visited = new Set<MemoryId>([retiredRow.id])
-  while (current !== undefined && current.status === 'superseded' && current.supersededBy !== undefined) {
-    if (visited.has(current.id)) return undefined
-    visited.add(current.id)
-    current = nextById.get(current.supersededBy)
-  }
-  if (current === undefined || current.status !== 'active') return undefined
-  if (current.scope.kind !== 'global' || current.category === 'ai_background' || current.source.nature === 'fictional') {
-    return undefined
-  }
-  return current
-}
-
-/**
- * 电脑侧遗忘、失效、更正或合并记忆落盘时，在同一 `BEGIN IMMEDIATE` 事务内联动清理或更新
- * `qq_core_memory_bridge` / `qq_scoped_memories`（及可选 `qq_persona_evidence_links`），
- * 彻底消除桌面已删/已改而 QQ 仍召回旧事实的幽灵回忆与分裂脑。
- * 库中无 QQ 桥接表或本次事务无状态退役变化时零开销 no-op。
- */
-export function syncQqBridgeForMemoryChangesInTx(
-  prepare: (sql: string) => StatementSync,
-  beforeRecords: readonly MemoryRecord[],
-  nextRecords: readonly MemoryRecord[],
-  options?: CommitMemoryDocumentDiffOptions,
-): { readonly deletedCount: number; readonly updatedCount: number } {
-  const retiredRows: MemoryRecord[] = []
-  const removedIds: MemoryId[] = []
-  let nextById: Map<MemoryId, MemoryRecord> | undefined
-  if (options?.dirtyRecordIds !== undefined) {
-    let beforeLookup = options.beforeById
-    const getBefore = (id: MemoryId): MemoryRecord | undefined => {
-      if (beforeLookup === undefined) {
-        const built = new Map<MemoryId, MemoryRecord>()
-        for (const row of beforeRecords) built.set(row.id, row)
-        beforeLookup = built
-      }
-      return beforeLookup.get(id)
-    }
-    if (options.dirtyRecordIds.size > 0) {
-      for (const row of nextRecords) {
-        if (!options.dirtyRecordIds.has(row.id) || !RETIRED_MEMORY_STATUSES.has(row.status)) continue
-        const prev = getBefore(row.id)
-        if (prev !== undefined && prev.status !== row.status) retiredRows.push(row)
-      }
-    }
-    if (options.deletedRecordIds !== undefined) {
-      for (const id of options.deletedRecordIds) removedIds.push(id)
-    }
-  } else {
-    const sharedLen = Math.min(beforeRecords.length, nextRecords.length)
-    let hasUnmatchedBefore = beforeRecords.length > sharedLen
-    for (let i = 0; i < sharedLen && !hasUnmatchedBefore; i += 1) {
-      if (beforeRecords[i] !== nextRecords[i]) hasUnmatchedBefore = true
-    }
-    if (!hasUnmatchedBefore) return { deletedCount: 0, updatedCount: 0 }
-    const beforeById = new Map<MemoryId, MemoryRecord>()
-    for (const row of beforeRecords) beforeById.set(row.id, row)
-    nextById = new Map<MemoryId, MemoryRecord>()
-    for (const row of nextRecords) nextById.set(row.id, row)
-    for (const row of nextRecords) {
-      if (!RETIRED_MEMORY_STATUSES.has(row.status)) continue
-      const prev = beforeById.get(row.id)
-      if (prev !== undefined && prev.status !== row.status) retiredRows.push(row)
-    }
-    for (const prev of beforeRecords) {
-      if (!nextById.has(prev.id)) removedIds.push(prev.id)
-    }
-  }
-  if (retiredRows.length === 0 && removedIds.length === 0) {
-    return { deletedCount: 0, updatedCount: 0 }
-  }
-  if (nextById === undefined) {
-    nextById = new Map<MemoryId, MemoryRecord>()
-    for (const row of nextRecords) nextById.set(row.id, row)
-  }
-
-  const qqTableRows = prepare(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('qq_core_memory_bridge', 'qq_scoped_memories', 'qq_persona_evidence_links')",
-  ).all() as { name?: string }[]
-  const qqTables = new Set(qqTableRows.map(r => r.name).filter((n): n is string => typeof n === 'string'))
-  if (!qqTables.has('qq_core_memory_bridge') || !qqTables.has('qq_scoped_memories')) {
-    return { deletedCount: 0, updatedCount: 0 }
-  }
-
-  const selectBridge = prepare('SELECT qq_memory_id FROM qq_core_memory_bridge WHERE core_memory_id = ?')
-  const deleteBridge = prepare('DELETE FROM qq_core_memory_bridge WHERE qq_memory_id = ?')
-  const deleteScoped = prepare('DELETE FROM qq_scoped_memories WHERE id = ?')
-  const deleteEvidence = qqTables.has('qq_persona_evidence_links')
-    ? prepare('DELETE FROM qq_persona_evidence_links WHERE memory_id = ?')
-    : undefined
-  const updateScoped = prepare('UPDATE qq_scoped_memories SET content = ? WHERE id = ?')
-  const updateBridge = prepare('UPDATE qq_core_memory_bridge SET core_memory_id = ? WHERE qq_memory_id = ?')
-
-  let deletedCount = 0
-  let updatedCount = 0
-  const removeQqRow = (qqMemoryId: number): void => {
-    deleteEvidence?.run(qqMemoryId)
-    deleteScoped.run(qqMemoryId)
-    deleteBridge.run(qqMemoryId)
-    deletedCount += 1
-  }
-
-  for (const retired of retiredRows) {
-    const bridge = selectBridge.get(retired.id) as { qq_memory_id?: number } | undefined
-    if (bridge === undefined || typeof bridge.qq_memory_id !== 'number') continue
-    const qqMemoryId = bridge.qq_memory_id
-    const replacement = resolveEligibleQqReplacement(retired, nextById)
-    if (replacement === undefined) {
-      removeQqRow(qqMemoryId)
-      continue
-    }
-    const nextContent = sliceUtf16Safe(replacement.text.trim(), QQ_SCOPED_CONTENT_MAX_UTF16).trim()
-    if (nextContent.length === 0) {
-      removeQqRow(qqMemoryId)
-      continue
-    }
-    const existingReplacementBridge = selectBridge.get(replacement.id) as { qq_memory_id?: number } | undefined
-    if (existingReplacementBridge !== undefined && typeof existingReplacementBridge.qq_memory_id === 'number') {
-      if (existingReplacementBridge.qq_memory_id !== qqMemoryId) {
-        updateScoped.run(nextContent, existingReplacementBridge.qq_memory_id)
-        removeQqRow(qqMemoryId)
-      } else {
-        updateScoped.run(nextContent, qqMemoryId)
-      }
-      updatedCount += 1
-    } else {
-      updateScoped.run(nextContent, qqMemoryId)
-      updateBridge.run(replacement.id, qqMemoryId)
-      updatedCount += 1
-    }
-  }
-
-  for (const removedId of removedIds) {
-    const bridge = selectBridge.get(removedId) as { qq_memory_id?: number } | undefined
-    if (bridge !== undefined && typeof bridge.qq_memory_id === 'number') {
-      removeQqRow(bridge.qq_memory_id)
-    }
-  }
-
-  return { deletedCount, updatedCount }
-}
+export { syncQqBridgeForMemoryChangesInTx }
 
 /**
  * 在已有 `BEGIN IMMEDIATE` 事务内按行增量持久化 `MemoryDocument` 变更：
@@ -811,7 +705,17 @@ export function commitMemoryDocumentDiffInTx(
       remove: (id) => { deleteMemory.run(id) },
     })
   }
+  if (prepare('SELECT 1 FROM memories WHERE fact_id IS NULL LIMIT 1').get() !== undefined) {
+    prepare("UPDATE memories SET fact_id = json_extract(payload_json, '$.factId') WHERE fact_id IS NULL").run()
+  }
   syncQqBridgeForMemoryChangesInTx(prepare, before.records, next.records, options)
+
+  if (next.approvals.length > DEFAULT_MAX_MEMORY_APPROVALS) {
+    next.approvals.splice(0, next.approvals.length - DEFAULT_MAX_MEMORY_APPROVALS)
+  }
+  if (next.evolutions.length > DEFAULT_MAX_MEMORY_EVOLUTIONS) {
+    next.evolutions.splice(0, next.evolutions.length - DEFAULT_MAX_MEMORY_EVOLUTIONS)
+  }
 
   const upsertDraft = prepare('INSERT INTO memory_drafts (id, created_at, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at, payload_json = excluded.payload_json')
   const deleteDraft = prepare('DELETE FROM memory_drafts WHERE id = ?')
@@ -827,6 +731,9 @@ export function commitMemoryDocumentDiffInTx(
     upsert: (row) => { upsertApproval.run(row.id, row.at, JSON.stringify(row)) },
     remove: (id) => { deleteApproval.run(id) },
   })
+  if (next.approvals.length >= DEFAULT_MAX_MEMORY_APPROVALS) {
+    writtenRows += pruneRowidTableInTx(prepare, 'memory_approvals', 'rowid', DEFAULT_MAX_MEMORY_APPROVALS)
+  }
   const upsertEvolution = prepare('INSERT INTO memory_evolutions (id, created_at, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at, payload_json = excluded.payload_json')
   const deleteEvolution = prepare('DELETE FROM memory_evolutions WHERE id = ?')
   writtenRows += diffAndSyncKeyedTable({
@@ -834,6 +741,9 @@ export function commitMemoryDocumentDiffInTx(
     upsert: (row) => { upsertEvolution.run(row.id, row.at, JSON.stringify(row)) },
     remove: (id) => { deleteEvolution.run(id) },
   })
+  if (next.evolutions.length >= DEFAULT_MAX_MEMORY_EVOLUTIONS) {
+    writtenRows += pruneRowidTableInTx(prepare, 'memory_evolutions', 'rowid', DEFAULT_MAX_MEMORY_EVOLUTIONS)
+  }
   if (before.cautious !== next.cautious) {
     prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('cautious', ?)").run(next.cautious ? '1' : '0')
     writtenRows += 1

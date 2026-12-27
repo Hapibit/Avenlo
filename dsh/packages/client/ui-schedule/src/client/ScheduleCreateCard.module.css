@@ -1,5 +1,25 @@
 /* Created-task cards follow the file-card treatment in docs/ui-radius.md. */
 
+@keyframes scheduleCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scheduleCardFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .card {
   --card-fill: var(--dsw-alias-card-fill);
   --card-hover: var(--dsw-alias-card-fill-hover);
@@ -15,14 +35,26 @@
   border-radius: var(--dsw-radius-lg);
   background: var(--card-fill);
   color: var(--dsw-alias-label-primary);
-  transition: background-color 120ms ease;
+  animation: scheduleCardEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Only a card whose whole row opens the task answers hover. */
 @media (hover: hover) {
   .card:has(.cardOpen):hover {
     background: var(--card-hover);
+    border-color: var(--dsw-alias-border-l3);
   }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .card:has(.cardOpen):hover {
+    transform: translateY(-1.5px);
+  }
+}
+
+.card:has(.cardOpen:active) {
+  transform: scale(0.985);
 }
 
 .cardOpen {
@@ -92,8 +124,8 @@
 
 .frequency {
   overflow: hidden;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 10px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
   line-height: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -115,6 +147,11 @@
 .openButton {
   flex: none;
   pointer-events: auto;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 100ms ease-out;
+}
+
+.openButton:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 /* A result the card cannot read as a task keeps its raw model-facing text. */
@@ -128,4 +165,20 @@
   line-height: 16px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card {
+    animation: scheduleCardFade 120ms ease-out backwards;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, opacity 120ms ease-out;
+  }
+
+  .openButton {
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, opacity 120ms ease-out;
+  }
+
+  .card:has(.cardOpen:active),
+  .openButton:active:not(:disabled) {
+    transform: none;
+  }
 }

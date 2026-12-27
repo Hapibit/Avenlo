@@ -222,6 +222,7 @@ describe('voice client shortcuts and session resolution', () => {
   it('registers the right mic trigger and both chat projections without a dock slot', () => {
     mounted = mountClient()
     // Avenlo: voice mic button moved to conversation.input.right beside the send button.
+    expect(mounted.registrations).toContainEqual(expect.objectContaining({ name: 'settings.section.icon', id: 'avenlo-voice' }))
     expect(mounted.registrations).toContainEqual(expect.objectContaining({ name: 'conversation.input.right' }))
     expect(mounted.registrations.map(item => item.name)).not.toContain('conversation.input.dock')
     for (const command of [LIVE_HEAR_COMMAND, LIVE_SAY_COMMAND]) {
@@ -384,5 +385,55 @@ describe('voice client shortcuts and session resolution', () => {
     expect(controls.isActive('sky-s')).toBe(false)
     await controls.hangUp('sky-s')
     expect(skyStop).not.toHaveBeenCalled()
+  })
+
+  it('reports phase=error as inactive with hasError=true, notifies subscribers, and isolates skydive errors', async () => {
+    mounted = mountClient()
+    const controls = mounted.ctx.get('composerVoiceControls')
+    if (controls === undefined) throw new Error('Composer voice controls missing')
+
+    const session = mounted.control.sessionOf('err-s')
+    const stopSpy = vi.spyOn(session, 'stop').mockResolvedValue()
+    const history: [boolean, boolean][] = []
+    const unsubscribe = controls.subscribe(() => {
+      history.push([controls.isActive('err-s'), controls.hasError?.('err-s') ?? false])
+    })
+
+    // Drive real phase='error' transition through handlePhaseEvent so owner.subscribeActivity fires.
+    const handlePhase: unknown = Reflect.get(session, 'handlePhaseEvent')
+    expect(typeof handlePhase).toBe('function')
+    if (typeof handlePhase === 'function') {
+      Reflect.apply(handlePhase, session, ['error'])
+    }
+    expect(session.snapshot.phase).toBe('error')
+    expect(controls.isActive('err-s')).toBe(false)
+    expect(controls.hasError?.('err-s')).toBe(true)
+    expect(history.at(-1)).toEqual([false, true])
+
+    await controls.hangUp('err-s')
+    expect(stopSpy).not.toHaveBeenCalled()
+
+    session.dismissError()
+    expect(controls.isActive('err-s')).toBe(false)
+    expect(controls.hasError?.('err-s')).toBe(false)
+    expect(history.at(-1)).toEqual([false, false])
+
+    // Idle session carrying an error string (e.g. CALL_STOP_UNCONFIRMED) also exposes hasError=true without being active.
+    const patchFn: unknown = Reflect.get(session, 'patch')
+    expect(typeof patchFn).toBe('function')
+    if (typeof patchFn === 'function') {
+      Reflect.apply(patchFn, session, [{ phase: 'idle', error: 'mic denied', errorKind: 'media' }])
+    }
+    expect(controls.isActive('err-s')).toBe(false)
+    expect(controls.hasError?.('err-s')).toBe(true)
+
+    // Skydive-owned error is excluded from conversation voice controls.
+    if (typeof patchFn === 'function') {
+      Reflect.apply(patchFn, session, [{ phase: 'error', error: 'skydive fault', errorKind: 'signaling', errorOwner: 'skydive' }])
+    }
+    expect(controls.isActive('err-s')).toBe(false)
+    expect(controls.hasError?.('err-s')).toBe(false)
+
+    unsubscribe()
   })
 })

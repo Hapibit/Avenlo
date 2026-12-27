@@ -39,14 +39,14 @@ describe('voice client activation idempotency and degraded host resilience', () 
     apply(ctx)
     const firstOwner = ctx.get('avenloVoice')
     expect(firstOwner).toBeDefined()
-    expect(registeredCells).toHaveLength(4)
+    expect(registeredCells).toHaveLength(5)
     expect(registerLocale).toHaveBeenCalledTimes(1)
 
     // Repeated activation on same root or child scope must not recreate owners or double-register slots.
     apply(ctx)
     apply(ctx.extend({}))
     expect(ctx.get('avenloVoice')).toBe(firstOwner)
-    expect(registeredCells).toHaveLength(4)
+    expect(registeredCells).toHaveLength(5)
     expect(registerLocale).toHaveBeenCalledTimes(1)
 
     await ctx.fiber.dispose()
@@ -68,7 +68,7 @@ describe('voice client activation idempotency and degraded host resilience', () 
     const nextOwner: LiveVoiceControl | undefined = fresh.get('avenloVoice')
     expect(nextOwner).toBeDefined()
     expect(nextOwner).not.toBe(firstOwner)
-    expect(freshRegistered).toHaveLength(4)
+    expect(freshRegistered).toHaveLength(5)
   })
 
   it('survives missing or throwing locale, slots, and commandUi registries without failing web boot', () => {

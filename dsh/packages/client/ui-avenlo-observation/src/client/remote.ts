@@ -1,5 +1,5 @@
 /** Type-safe client adapter over the generated `avenloObservation` Remote namespace. */
-import type { SkydiveDesktopBridge } from './skydive-desktop.ts'
+import type { SkydiveDesktopBridge, SkydiveMediaState } from './skydive-desktop.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-avenlo-observation/remote'
 import type {
@@ -28,22 +28,24 @@ export interface ObservationCoPilotStatusFields {
   readonly liveVisionActive?: boolean | undefined
   /** `true` while a desktop input action or CoDrive batch is actively executing in this session. */
   readonly inFlightControl?: boolean | undefined
+  /** Optional live media stream state reported alongside active session observation flags. */
+  readonly mediaState?: SkydiveMediaState | undefined
 }
 
 /** Combined session observation/control grant status, L0 ambient sight state, and live Co-Pilot flags. */
-export type ObservationCapsuleStatus =
+export type ObservationSessionStatus =
   ObservationUiStatus & ObservationAmbientStatusFields & ObservationCoPilotStatusFields
 
-/** Injected Remote callbacks supplied to {@link ObservationCapsule}. */
-export interface ObservationCapsuleInjected {
+/** Session-scoped observation Remote callbacks shared by {@link SkydiveLauncherInjected} and {@link ObservationSettingsInjected}. */
+export interface ObservationSessionActions {
   /** Query current observation/control consent status for `sessionId`. */
-  readonly status: (sessionId: string, signal?: AbortSignal) => Promise<ObservationCapsuleStatus>
+  readonly status: (sessionId: string, signal?: AbortSignal) => Promise<ObservationSessionStatus>
   /** Subscribe to live observation/control status updates for `sessionId`. */
-  readonly watch: (sessionId: string, signal?: AbortSignal) => RemoteStreamHandle<ObservationCapsuleStatus, never>
+  readonly watch: (sessionId: string, signal?: AbortSignal) => RemoteStreamHandle<ObservationSessionStatus, never>
   /** Immediately clear all session grants and `avenlo-observation` `pluginState` for `sessionId`. */
-  readonly revoke: (sessionId: string, signal?: AbortSignal) => Promise<ObservationCapsuleStatus>
+  readonly revoke: (sessionId: string, signal?: AbortSignal) => Promise<ObservationSessionStatus>
   /** Optional toggle for 0-token local L0 ambient sight when supported by the Host Remote. */
-  readonly setAmbientEnabled?: ((enabled: boolean, signal?: AbortSignal) => Promise<ObservationCapsuleStatus>) | undefined
+  readonly setAmbientEnabled?: ((enabled: boolean, signal?: AbortSignal) => Promise<ObservationSessionStatus>) | undefined
 }
 
 /** Optional reactive voice bridge surfaced to {@link SkydiveLauncher} when `avenlo-voice` is mounted. */
@@ -92,7 +94,7 @@ export interface SkydiveLauncherInjected {
   readonly watchTarget?: (listener: (target: SkydiveTarget) => void) => () => void
   /** Live text only, scoped to the current control session. No history replay. */
   readonly watchPreview?: (sessionId: string, listener: (text: string) => void) => () => void
-  readonly watchAccess?: ObservationCapsuleInjected['watch']
+  readonly watchAccess?: ObservationSessionActions['watch']
   readonly desktop?: SkydiveDesktopBridge | undefined
   /** Subscribe to resolved theme dark-mode state from `ctx.theme` for desktop satellite sync. */
   readonly watchDarkTheme?: ((listener: (dark: boolean) => void) => () => void) | undefined
@@ -110,7 +112,7 @@ export interface ObservationSettingsInjected {
   /** Hot-toggle global desktop mouse/keyboard control (`false` immediately revokes all active control grants). */
   readonly setControlEnabled: (enabled: boolean, signal?: AbortSignal) => Promise<ObservationSettingsView>
   /** Optional toggle for desktop awareness when supported by the Host Remote. */
-  readonly setAmbientEnabled?: ((enabled: boolean, signal?: AbortSignal) => Promise<ObservationCapsuleStatus>) | undefined
+  readonly setAmbientEnabled?: ((enabled: boolean, signal?: AbortSignal) => Promise<ObservationSessionStatus>) | undefined
   /** Immediately revoke all observe and control grants across every session. */
   readonly revokeAllGlobal: (signal?: AbortSignal) => Promise<ObservationSettingsView>
   /** Optional listener invoked when the Host connection resets so settings refresh automatically. */

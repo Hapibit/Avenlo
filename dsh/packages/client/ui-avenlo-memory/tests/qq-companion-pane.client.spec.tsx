@@ -1225,9 +1225,10 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
 
     const view = render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    // First-screen QQ login tab stays calm without a separate Bilibili QR card cluttering it.
+    // First-screen QQ login tab stays calm without a separate Bilibili QR card or cross-tab surf clutter.
     expect(screen.queryByRole('button', { name: zhT.login.biliStartQrButton })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zhT.login.manageBiliLink }))
+    expect(screen.queryByRole('button', { name: zhT.login.manageBiliLink })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: /^动态与群友/u }))
 
     const startBtn = await screen.findByRole('button', { name: zhT.login.biliStartQrButton })
     await act(async () => { fireEvent.click(startBtn) })
@@ -1244,7 +1245,7 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     })
     render(<QqCompanionPane remote={loggedInRemote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    fireEvent.click(screen.getByRole('button', { name: zhT.login.manageBiliLink }))
+    fireEvent.click(screen.getByRole('tab', { name: /^动态与群友/u }))
     expect(await screen.findByText(zhT.login.biliLoggedInSummary('摸鱼UP', '98****21'))).toBeTruthy()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: zhT.login.biliLogoutButton })) })
     expect(performLoginAction).toHaveBeenCalledWith({ action: 'bili_logout' })
@@ -1374,10 +1375,10 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
       expect(getLoginState).toHaveBeenCalledTimes(2)
 
-      // Bilibili poll ticks at 2500ms with qrKey and transitions to logged-in.
+      // Bilibili poll ticks at 2500ms with qrKey and transitions to logged-in (surfaced on Activity & Friends tab, not gateway).
       await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
       expect(performLoginAction).toHaveBeenCalledWith({ action: 'bili_qr_poll', qrKey: 'bili-poll-key' })
-      expect(screen.getByText(enT.login.biliInlineStatus(true, 'EnUser'))).toBeTruthy()
+      expect(screen.queryByText(enT.login.biliInlineStatus(true, 'EnUser'))).toBeNull()
 
       // Start Bridge & Scan stays honestly disabled while safety ack is unchecked.
       const startBtn = screen.getByRole('button', { name: enT.login.startAndScanButton })
@@ -1389,7 +1390,7 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
       expect(screen.getByRole('alert').textContent).toContain(translateQqErrorCode('SAFETY_REQUIRED', 'en'))
 
       // Switching to Activity & Friends displays the full Bilibili account summary.
-      fireEvent.click(screen.getByRole('button', { name: enT.login.manageBiliLink }))
+      fireEvent.click(screen.getByRole('tab', { name: /^Activity & Friends/u }))
       expect(screen.getByText(enT.login.biliLoggedInSummary('EnUser', '11****22'))).toBeTruthy()
     } finally {
       vi.useRealTimers()
@@ -2073,13 +2074,11 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
     const fallbackSubtitle = zhT.voiceCardSubtitle(false)
     expect(screen.getByText(fallbackSubtitle)).toBeTruthy()
-    expect(fallbackSubtitle).toContain('未安装原生 SILK')
-    expect(fallbackSubtitle).toContain('24 kHz WAV')
-    expect(fallbackSubtitle).toContain('NapCat')
+    expect(fallbackSubtitle).not.toMatch(/SILK|WAV|NapCat/iu)
+    expect(fallbackSubtitle).not.toBe(zhT.voiceCardSubtitle(true))
     const enFallbackSubtitle = enT.voiceCardSubtitle(false)
-    expect(enFallbackSubtitle).toContain('Native SILK')
-    expect(enFallbackSubtitle).toContain('24 kHz WAV')
-    expect(enFallbackSubtitle).toContain('NapCat')
+    expect(enFallbackSubtitle).not.toMatch(/SILK|WAV|NapCat/iu)
+    expect(enFallbackSubtitle).not.toBe(enT.voiceCardSubtitle(true))
     view.unmount()
 
     const silkRemote = makeRemote({
@@ -2092,31 +2091,47 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     await waitFor(() => { expect(screen.getByText(zhT.voiceCardSubtitle(true))).toBeTruthy() })
   })
 
-  it('omits contradictory green active-routing indicator on Preferences card while QQ is disconnected', async () => {
+  it('locks preferences honestly, disables auto-reply switch, and hides empty (0) subtabs while QQ is disconnected', async () => {
     const zhT = createQqTranslator('zh')
     const disconnectedRemote = makeRemote({
       getOverview: vi.fn(async () => ({
         ok: true as const,
-        value: makeOverview({ gatewayStatus: 'disconnected', silentLatchActive: false }),
+        value: makeOverview({
+          gatewayStatus: 'disconnected',
+          silentLatchActive: false,
+          autoReplyEnabled: true,
+          counts: { stickersTotal: 0, peersTotal: 0, surfLogsToday: 0 },
+        }),
       })),
       getLoginState: vi.fn(async () => ({
         ok: true as const,
         value: makeLoginState({ safetyAcknowledged: false, login: { phase: 'idle', isLogin: false } }),
       })),
+      listStickers: vi.fn(async () => ({ ok: true as const, value: [] })),
+      listSurfAndSocialLedger: vi.fn(async () => ({
+        ok: true as const,
+        value: { surfItems: [], peerProfiles: [] },
+      })),
     })
 
     const view = render(<QqCompanionPane remote={disconnectedRemote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    expect(screen.getByText(zhT.login.statusIdle)).toBeTruthy()
+    await waitFor(() => { expect(screen.getByText(zhT.login.statusIdle)).toBeTruthy() })
+    expect(screen.queryByText(zhT.phaseSaved)).toBeNull()
+    expect(screen.queryByRole('button', { name: zhT.saveSettingsButton })).toBeNull()
     expect(screen.queryByText(zhT.latchRoutingTag)).toBeNull()
     expect(screen.queryByText(zhT.latchLockedTag)).toBeNull()
+    expect(screen.getByText('连接 QQ 后可在这里设置聊天频率与互动偏好')).toBeTruthy()
+    expect(view.container.querySelector('[aria-disabled="true"]')).toBeNull()
+    expect(screen.queryByRole('switch', { name: '开启自动回复' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: zhT.tabStickers(0) })).toBeNull()
+    expect(screen.queryByRole('tab', { name: zhT.tabLedger(0) })).toBeNull()
     view.unmount()
 
-    // Once connected, Preferences card shows explicit active reminders status.
+    // Once connected, Preferences card unlocks, expands directly, shows active reminders status, and exposes all subtabs.
     const connectedRemote = makeRemote({
       getOverview: vi.fn(async () => ({
         ok: true as const,
-        value: makeOverview({ gatewayStatus: 'connected', silentLatchActive: false }),
+        value: makeOverview({ gatewayStatus: 'connected', silentLatchActive: false, autoReplyEnabled: true }),
       })),
       getLoginState: vi.fn(async () => ({
         ok: true as const,
@@ -2125,6 +2140,13 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     })
     render(<QqCompanionPane remote={connectedRemote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.latchRoutingTag)).toBeTruthy() })
+    expect(screen.getByText(zhT.phaseSaved)).toBeTruthy()
+    expect(screen.queryByText('连接 QQ 后可在这里设置聊天频率与互动偏好')).toBeNull()
+    const autoReplyConnected = screen.getByRole('switch', { name: '开启自动回复' })
+    expect(autoReplyConnected).toHaveProperty('disabled', false)
+    expect(autoReplyConnected.getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('tab', { name: zhT.tabStickers(2) })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy()
   })
 })
 
@@ -2480,7 +2502,8 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
         sampleTabLabel="QQ 分身"
       />,
     )
-    await waitFor(() => { expect(screen.getByText(zhT.surfStatusCooldown(expectedDeadline))).toBeTruthy() })
+    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
+    expect(screen.queryByText(zhT.surfStatusCooldown(expectedDeadline))).toBeNull()
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
     expect(screen.getByText(zhT.surfStatusCooldown(expectedDeadline))).toBeTruthy()
     expect(screen.getByText(zhT.surfLastReason(translateQqErrorCode('platform_risk_backoff_active', 'zh')))).toBeTruthy()
@@ -2489,7 +2512,7 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     expect(cooldownTriggerBtn.getAttribute('title')).toContain(expectedDeadline)
     view1.unmount()
 
-    // Disabled state shows 未开启 and disables 立即逛一次
+    // Disabled state shows 未开启 on ledger tab and disables 立即逛一次
     const disabledOv = makeOverview({
       surfConfig: { ...makeOverview().surfConfig, enabled: false },
       surfStatus: { enabled: false, pausedUntilMs: null, lastSurfAt: null, lastReason: null, running: false },
@@ -2501,8 +2524,9 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
         sampleTabLabel="QQ 分身"
       />,
     )
-    await waitFor(() => { expect(screen.getByText(zhT.surfStatusDisabled)).toBeTruthy() })
+    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
+    expect(screen.getByText(zhT.surfStatusDisabled)).toBeTruthy()
     expect(screen.getByRole('button', { name: zhT.surfTriggerButton })).toHaveProperty('disabled', true)
     view2.unmount()
 
@@ -2512,8 +2536,9 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
       resolveSurf = resolve
     }))
     render(<QqCompanionPane remote={makeRemote({ triggerSurfNow })} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByText(zhT.surfStatusWaitingIdle)).toBeTruthy() })
+    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
+    expect(screen.getByText(zhT.surfStatusWaitingIdle)).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: zhT.surfTriggerButton }))
     expect(triggerSurfNow).toHaveBeenCalledTimes(1)
@@ -2682,13 +2707,16 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     }
   })
 
-  it('makes 切换免注入独立版并扫码 the SOLE primary CTA for managed Shell installs, hides 启动并扫码登录, and shows 启动并扫码登录 for Node installs', async () => {
+  it('makes 切换独立运行模式并扫码 the SOLE primary CTA for managed Shell installs, hides 启动并扫码登录, and shows 启动并扫码登录 for Node installs', async () => {
     const zhT = createQqTranslator('zh')
     const enT = createQqTranslator('en')
     const shellInjectionMsg = '等待 WebUI 端口 6099 超时：本机 QQ 已拉起但 NapCat 注入未生效（可能是当前 QQ 版本不兼容或被安全软件拦截），建议切换为「免注入独立版」'
-    expect(translateQqErrorCode(shellInjectionMsg, 'zh')).toBe(shellInjectionMsg)
-    expect(translateQqErrorCode(shellInjectionMsg, 'en')).toContain('standalone no-injection edition')
-    expect(zhT.login.switchToStandaloneNodeButton).toBe('切换免注入独立版并扫码')
+    expect(translateQqErrorCode(shellInjectionMsg, 'zh')).toContain('建议切换为「独立运行模式」')
+    expect(translateQqErrorCode(shellInjectionMsg, 'en')).toContain('standalone mode')
+    expect(translateQqErrorCode('INVALID_NAPCAT_LAYOUT', 'zh')).not.toMatch(/NapCat|WebUI/iu)
+    expect(translateQqErrorCode('INVALID_WEBUI_URL', 'zh')).not.toMatch(/NapCat|WebUI|回环/iu)
+    expect(translateQqErrorCode('WebUI token 不对', 'zh')).not.toMatch(/NapCat|WebUI/iu)
+    expect(zhT.login.switchToStandaloneNodeButton).toBe('切换独立运行模式并扫码')
     expect(enT.login.switchToStandaloneNodeButton).toBe('Switch to Standalone QR Mode')
 
     // Even WITHOUT any prior error, managed Shell install MUST show switch CTA as sole primary button + reassuring note
@@ -3064,11 +3092,9 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
       await waitFor(() => {
         expect(screen.getByText(zhAgent.sectionTitle)).toBeTruthy()
       })
-      // Auto-opens inside <details> when task is running (no heading tags inside <summary>).
-      const agentSummaryText = screen.getByText(zhAgent.sectionTitle)
-      const agentDetails = agentSummaryText.closest('details')
-      expect(agentDetails?.open).toBe(true)
-      expect(agentSummaryText.closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
+      // Renders flat outside <details> with a proper heading.
+      const agentHeading = screen.getByRole('heading', { name: zhAgent.sectionTitle })
+      expect(agentHeading.closest('details')).toBeNull()
       expect(screen.getByText(zhAgent.sectionSubtitle)).toBeTruthy()
       for (const mode of ['off', 'explicit', 'auto'] as const) {
         expect(screen.getByRole('radio', { name: zhAgent.modeChoice(mode) })).toBeTruthy()
@@ -3119,9 +3145,7 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     await waitFor(() => {
       expect(screen.getByText(enAgent.sectionTitle)).toBeTruthy()
     })
-    const enAgentDetails = screen.getByText(enAgent.sectionTitle).closest('details')
-    expect(enAgentDetails?.open).toBe(true)
-    expect(screen.getByText(enAgent.sectionTitle).closest('summary')?.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull()
+    expect(screen.getByRole('heading', { name: enAgent.sectionTitle }).closest('details')).toBeNull()
     expect(screen.getByText(enAgent.sectionSubtitle)).toBeTruthy()
     for (const mode of ['off', 'explicit', 'auto'] as const) {
       expect(screen.getByRole('radio', { name: enAgent.modeChoice(mode) })).toBeTruthy()
@@ -3160,24 +3184,24 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     fireEvent.change(ownerInput, { target: { value: '12345678' } })
     expect(screen.queryByText('还差一步：填写你的 QQ 号')).toBeNull()
 
-    // Duplicate draft-deferred surf checkbox is removed from gateway; link navigates to ledger.
+    // Unrelated Bilibili & idle-watching cross-tab filler is removed from Preferences & Voice.
     expect(screen.queryByRole('checkbox', { name: zhT.surfEnableCheck })).toBeNull()
-    expect(screen.getByRole('button', { name: zhT.login.manageBiliLink })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: zhT.login.manageBiliLink })).toBeNull()
 
     // Audition button resides inside voice section (outside saveFooter) alongside heading.
     const voiceHeading = screen.getByRole('heading', { name: zhT.voiceCardTitle })
     const voiceGroup = voiceHeading.closest<HTMLElement>('[role="group"]')!
     expect(within(voiceGroup).getByRole('button', { name: zhT.auditionButton })).toBeTruthy()
 
-    // Agent work section starts folded when mode is 'off' and task is 'idle', hiding redundant '空闲'.
-    const agentDetails = screen.getByText(zhAgent.sectionTitle).closest('details')
-    expect(agentDetails?.open).toBe(false)
-    const agentSummary = agentDetails?.querySelector('summary')
-    expect(agentSummary?.textContent).toContain(zhAgent.modeChoice('off'))
-    expect(agentSummary?.textContent).not.toContain(zhAgent.taskStateLabel('idle'))
+    // Entertainment and Agent work sections render flat (zero <details>), hiding redundant '空闲' header badge when idle.
+    expect(screen.getByRole('heading', { name: '互动与娱乐' }).closest('details')).toBeNull()
+    const agentHeading = screen.getByRole('heading', { name: zhAgent.sectionTitle })
+    expect(agentHeading.closest('details')).toBeNull()
+    const agentHeader = agentHeading.closest('div')?.parentElement
+    expect(agentHeader?.textContent).not.toContain(zhAgent.taskStateLabel('idle'))
 
-    // Clicking the surf link switches directly to the ledger tab.
-    fireEvent.click(screen.getByRole('button', { name: zhT.login.manageBiliLink }))
+    // Ledger tab remains directly accessible via sub-tabs.
+    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: zhT.tabLedger(2) }).getAttribute('aria-selected')).toBe('true')
     })

@@ -489,6 +489,7 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
     expect(scanned).toHaveLength(1)
     const regs = slotRegistrations(scanned[0]!)
     expect(regs.map(r => ({ key: r.key, component: r.component, id: r.id, entryKey: r.entryKey }))).toEqual([
+      { key: 'settings.section.icon', component: 'VoiceSectionIcon', id: 'avenlo-voice', entryKey: undefined },
       { key: 'settings.section', component: 'LiveVoiceSettings', id: 'avenlo-voice', entryKey: undefined },
       { key: 'conversation.input.right', component: 'LiveChip', id: 'live', entryKey: undefined },
       { key: 'conversation.chat.commandview', component: 'LiveSay', id: undefined, entryKey: 'avenlo-voice' },

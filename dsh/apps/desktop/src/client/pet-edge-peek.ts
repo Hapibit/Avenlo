@@ -4,7 +4,7 @@
  * 使用 ±45° 旋转投影宽度作为分母，按 0.55（常驻探头）与 1（点击拉直）曝光比例定位窗口 X。
  */
 import type { Rect } from './pet-motion/types.ts'
-import { clamp, pickDefined } from './pet-document-types.ts'
+import { clamp, pickDefined, prefersReducedMotion } from './pet-document-types.ts'
 
 export const EDGE_PROBE_ANGLE = 45
 export const EDGE_PEEK_EXPOSURE = 0.55
@@ -49,6 +49,7 @@ export interface PetEdgePeekOptions {
   readonly cancelFrame?: (id: number) => void
   readonly onPose?: (pose: PetEdgePeekPose) => void
   readonly onRestore?: (restoreX: number) => void
+  readonly prefersReducedMotion?: () => boolean
 }
 
 export interface PetEdgePeekController {
@@ -153,6 +154,10 @@ interface FrozenSnapshot {
 
 export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): PetEdgePeekController {
   const now = options.now ?? (() => performance.now())
+  const isReducedMotion = (): boolean => options.prefersReducedMotion?.() ?? prefersReducedMotion(globalThis)
+  const peekTargetAngle = (targetSide: PetEdgeSide): number => (
+    isReducedMotion() ? 0 : (targetSide === 'left' ? 1 : -1) * EDGE_PROBE_ANGLE
+  )
 
   let enabled = false
   let preferredSide: PetEdgeSide | 'auto' = 'auto'
@@ -274,7 +279,7 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
       resetToNormal(false)
       return
     }
-    beginTransition('PEEK_ENTER', 'enter', EDGE_ENTER_MS, (side === 'left' ? 1 : -1) * EDGE_PROBE_ANGLE, EDGE_PEEK_EXPOSURE, currentMs)
+    beginTransition('PEEK_ENTER', 'enter', EDGE_ENTER_MS, peekTargetAngle(side), EDGE_PEEK_EXPOSURE, currentMs)
     emitPose(true)
   }
 
@@ -367,7 +372,7 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
       const resumedAt = now()
       if (snap.state === 'PEEKING') {
         state = 'PEEKING'
-        angleDeg = (side === 'left' ? 1 : -1) * EDGE_PROBE_ANGLE
+        angleDeg = peekTargetAngle(side)
         exposure = EDGE_PEEK_EXPOSURE
         emitPose(true)
         return
@@ -381,6 +386,13 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
         ensureLoop()
         emitPose(true)
         return
+      }
+      if (snap.state === 'PEEK_ENTER') {
+        toAngle = peekTargetAngle(side)
+        if (isReducedMotion()) fromAngle = 0
+      } else if (isReducedMotion()) {
+        fromAngle = 0
+        toAngle = 0
       }
       transitionStartMs = resumedAt - Math.max(0, snap.pausedAtMs - transitionStartMs)
       lastTickMs = resumedAt

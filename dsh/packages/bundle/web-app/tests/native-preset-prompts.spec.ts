@@ -24,6 +24,8 @@ import {
   resolveConfig as resolveToolResultPrunerConfig,
   ToolResultPruner,
 } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import { Config as ImageOffloadConfig } from '../../../compaction/compaction-image-offload/src/index.ts'
+import { resolveImageOffloadConfig } from '../../../compaction/compaction-image-offload/src/image-offload.ts'
 import { Config as SubagentToolConfig } from '@deepseek-ai/dsh-tool-subagent'
 import { Config as SubagentControlConfig } from '@deepseek-ai/dsh-tool-subagent-control'
 import {
@@ -111,7 +113,17 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(isRecord(systemPromptConfig)).toBe(true)
     if (isRecord(systemPromptConfig)) {
       expect(systemPromptConfig['includeHarnessIdentity']).toBe(false)
-      expect(asString(systemPromptConfig['personaPrefix'])).toContain('directly available on Turn 1')
+      const deploymentPersona = asString(systemPromptConfig['personaPrefix'])
+      expect(deploymentPersona).toContain('## Tools & Routing')
+      expect(deploymentPersona).toContain('Call only tools in the active catalog')
+      expect(deploymentPersona).toContain('`pwsh`/`bash`')
+      expect(deploymentPersona).not.toContain('<tool_routing>')
+      expect(deploymentPersona).not.toContain('directly available on Turn 1')
+      expect(deploymentPersona).not.toContain('avenlo_kb_')
+      expect(deploymentPersona).not.toContain('session_search')
+      expect(deploymentPersona).not.toContain('avenlo_observe_act')
+      expect(deploymentPersona).not.toContain('avenlo_browser_act')
+      expect(deploymentPersona).not.toContain('avenlo_readonly_ptc')
     }
 
     const presetStandard = byId.get('preset-standard')
@@ -145,6 +157,24 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     const chatCompaction = chatPlugins.find(p => p['id'] === 'compaction')
     const chatCompactionChildren = getRecordList(chatCompaction?.['config'])
     expect(chatCompactionChildren.some(p => p['id'] === 'tool-result-pruner')).toBe(true)
+    const chatCompactionBasicCfg = chatCompactionChildren.find(p => p['id'] === 'compaction-basic')?.['config']
+    expect(isRecord(chatCompactionBasicCfg)).toBe(true)
+    const chatResolvedCompaction = resolveCompactionBasicConfig(
+      BasicCompactionEngine.Config(chatCompactionBasicCfg as never),
+    )
+    expect(chatResolvedCompaction.preCompactRatio).toBe(0.86)
+    expect(chatResolvedCompaction.proactiveFold).toEqual({
+      enabled: true,
+      triggerRatio: 0.82,
+      minSpanTokens: 8192,
+      minToolCalls: 6,
+      retainRecentSubtasks: 2,
+    })
+    const chatRawPolicies = getRecordList(isRecord(chatCompactionBasicCfg) ? chatCompactionBasicCfg['modelPolicies'] : undefined)
+    expect(chatRawPolicies.length).toBe(6)
+    for (const policy of chatRawPolicies) {
+      expect('retainRatio' in policy).toBe(false)
+    }
   })
 
   it('composes preset-super-agent cleanly on 0.4 with validated compaction/subagent schemas and zero retired practice/workflow tokens', () => {
@@ -169,7 +199,7 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(isRecord(superConfig)).toBe(true)
     if (!isRecord(superConfig)) return
     expect(superConfig['id']).toBe('super-agent')
-    expect(superConfig['order']).toBe(6)
+    expect(superConfig['order']).toBe(0)
 
     const superPlugins = getRecordList(superConfig['plugins'])
     const byPluginId = new Map(superPlugins.map(plugin => [asString(plugin['id']), plugin] as const))
@@ -223,11 +253,23 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(personaPrefix).toContain('Super Agent')
     expect(personaPrefix).toContain('`subagent`')
     expect(personaPrefix).toContain('`subagent_fork`')
+    expect(personaPrefix).toContain('## Tools & Routing')
+    expect(personaPrefix).toContain('Call only tools in the active catalog')
+    expect(personaPrefix).toContain('`pwsh`/`bash`')
+    expect(personaPrefix).not.toContain('<tool_routing>')
+    expect(personaPrefix).not.toContain('directly available on Turn 1')
+    expect(personaPrefix).not.toContain('avenlo_kb_')
+    expect(personaPrefix).not.toContain('session_search')
+    expect(personaPrefix).not.toContain('avenlo_observe_act')
+    expect(personaPrefix).not.toContain('avenlo_browser_act')
+    expect(personaPrefix).not.toContain('avenlo_readonly_ptc')
 
     const planningChildren = getRecordList(byPluginId.get('planning')?.['config'])
     const planModeCfg = planningChildren.find(child => child['id'] === 'plan-mode')?.['config']
     const planModeSection = isRecord(planModeCfg) ? asString(planModeCfg['section']) : ''
     expect(planModeSection).toContain('tool catalog stays the same')
+    expect(planModeSection).not.toContain('avenlo_kb_')
+    expect(planModeSection).not.toContain('avenlo_readonly_ptc')
 
     const skillFsCfg = byPluginId.get('skill-filesystem')?.['config']
     expect(isRecord(skillFsCfg)).toBe(true)
@@ -242,14 +284,19 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(resolvedCompaction.progressiveMaskRatio).toBe(0.72)
     expect(resolvedCompaction.headroomTokens).toBe(24576)
     expect(resolvedCompaction.maxReservedCompletionTokens).toBe(32768)
-    expect(resolvedCompaction.preCompactRatio).toBe(0.85)
+    expect(resolvedCompaction.preCompactRatio).toBe(0.86)
     expect(resolvedCompaction.proactiveFold).toEqual({
       enabled: true,
-      triggerRatio: 0.9,
+      triggerRatio: 0.82,
       minSpanTokens: 8192,
       minToolCalls: 6,
       retainRecentSubtasks: 2,
     })
+    const rawModelPolicies = getRecordList(isRecord(compactionBasicCfg) ? compactionBasicCfg['modelPolicies'] : undefined)
+    expect(rawModelPolicies.length).toBe(6)
+    for (const policy of rawModelPolicies) {
+      expect('retainRatio' in policy).toBe(false)
+    }
     expect(resolvedCompaction.modelPolicies.length).toBe(6)
     for (const [provider, model, contextWindow, reservedMaxTokens] of [
       ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768],
@@ -299,5 +346,21 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       toolName: 'subagent_fork',
       maxDepth: 2,
     })
+
+    const imageOffloadRow = byId.get('image-offload')
+    expect(imageOffloadRow).toBeDefined()
+    expect(imageOffloadRow?.['disabled']).not.toBe(true)
+    const imageOffloadCfg = imageOffloadRow?.['config']
+    expect(isRecord(imageOffloadCfg)).toBe(true)
+    const validatedImageOffload = ImageOffloadConfig['~standard'].validate(imageOffloadCfg)
+    expect('value' in validatedImageOffload).toBe(true)
+    if ('value' in validatedImageOffload) {
+      expect(resolveImageOffloadConfig(validatedImageOffload.value)).toEqual({
+        maxRetainedImages: 6,
+        offloadTargetImages: 2,
+        protectRecentUserTurns: 2,
+        protectRecentObservationSteps: 2,
+      })
+    }
   })
 })

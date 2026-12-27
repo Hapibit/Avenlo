@@ -1005,6 +1005,8 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     ? providerSettings.errorCode === 'API_KEY_REQUIRED'
     : !providerSettings.hasKey)
   const aliyunNeedsApiKey = providerSettings !== undefined && !aliyunHasKey
+  const connectionConfigured = providerSettings !== undefined
+    && (providerSettings.ready ?? (activeIsOpenAi ? (providerSettings.openaiHasKey === true) : aliyunHasKey))
   const onReloadSettings = (): void => {
     settingsResource.refresh()
   }
@@ -1126,6 +1128,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       apiKeyInputRef={apiKeyInputRef}
       loading={initialLoading}
       disabled={controlsDisabled}
+      configured={connectionConfigured}
       keyState={keyState}
       hasKey={aliyunHasKey}
       {...pickDefined({ keyHint: providerSettings?.keyHint, openaiKeyHint: providerSettings?.openaiKeyHint })}
@@ -1151,20 +1154,13 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       localVoiceCandidates={localVoiceCandidates}
       localVoiceScanDone={localVoiceScanDone}
       localVoiceScanError={localVoiceScanError}
-      onProviderChange={handlers.onProviderChange}
-      onRegionChange={handlers.onRegionChange}
-      onWorkspaceIdChange={handlers.onWorkspaceIdChange}
-      onBaseUrlChange={handlers.onBaseUrlChange}
-      onApiKeyChange={handlers.onApiKeyChange}
-      onOpenaiBaseUrlChange={handlers.onOpenaiBaseUrlChange}
-      onOpenaiAsrModelChange={handlers.onOpenaiAsrModelChange}
-      onOpenaiTtsModelChange={handlers.onOpenaiTtsModelChange}
-      onOpenaiTtsVoiceChange={handlers.onOpenaiTtsVoiceChange}
-      onOpenaiApiKeyChange={handlers.onOpenaiApiKeyChange}
-      onScanLocalVoice={handlers.onScanLocalVoice}
-      onApplyLocalVoiceCandidate={handlers.onApplyLocalVoiceCandidate}
-      onClearOpenaiApiKey={handlers.onClearOpenaiApiKey}
-      onTestOpenaiPreview={handlers.onTestOpenaiPreview}
+      onProviderChange={handlers.onProviderChange} onRegionChange={handlers.onRegionChange}
+      onWorkspaceIdChange={handlers.onWorkspaceIdChange} onBaseUrlChange={handlers.onBaseUrlChange}
+      onApiKeyChange={handlers.onApiKeyChange} onOpenaiBaseUrlChange={handlers.onOpenaiBaseUrlChange}
+      onOpenaiAsrModelChange={handlers.onOpenaiAsrModelChange} onOpenaiTtsModelChange={handlers.onOpenaiTtsModelChange}
+      onOpenaiTtsVoiceChange={handlers.onOpenaiTtsVoiceChange} onOpenaiApiKeyChange={handlers.onOpenaiApiKeyChange}
+      onScanLocalVoice={handlers.onScanLocalVoice} onApplyLocalVoiceCandidate={handlers.onApplyLocalVoiceCandidate}
+      onClearOpenaiApiKey={handlers.onClearOpenaiApiKey} onTestOpenaiPreview={handlers.onTestOpenaiPreview}
       onSaveProvider={handlers.onSaveProvider}
     />
   )

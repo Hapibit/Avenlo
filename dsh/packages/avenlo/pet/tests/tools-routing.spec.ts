@@ -278,3 +278,57 @@ it('blocks mutating pet tools under 0.4 read-only planMode while keeping read-on
   planActive = false
   expect(parsed(await call('avenlo_pet_stop', {}))).toBeNull()
 })
+
+it('returns self-repairable available pet IDs, valid actions, growth stages, and current revisions on pet tool errors (P0-1)', async () => {
+  const { store, call } = await fixture(true)
+  const firstView = store.view()
+  store.rendererReadyFor(legacy, null, firstView.renderer.generation)
+  const staged = await store.configure({
+    growth: { enabled: true, stages: [{ id: 'grown', label: '成长', appearanceId: 'fish', appearanceVersion: '1' }] },
+  }, firstView.revision, signal())
+  const added = await store.addPet(legacy, '二号鱼', 0, signal())
+
+  // 1) Missing pet_id in multi-pet mode lists available pet IDs + names with INVALID_ARGS info.
+  const omitted = await call('avenlo_pet_get', {})
+  expect(omitted.isError).toBe(true)
+  expect(omitted.isError && omitted.error.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+  const omittedText = JSON.stringify(omitted.content)
+  expect(omittedText).toContain('avenlo-pet')
+  expect(omittedText).toContain(added.petId)
+
+  // 2) Unknown or malformed pet_id lists available pet IDs.
+  const missing = await call('avenlo_pet_get', { pet_id: 'pet-not-found' })
+  expect(missing.isError).toBe(true)
+  expect(missing.isError && missing.error.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+  expect(JSON.stringify(missing.content)).toContain(added.petId)
+
+  const malformed = await call('avenlo_pet_get', { pet_id: 'bad id!' })
+  expect(malformed.isError).toBe(true)
+  expect(malformed.isError && malformed.error.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+  expect(JSON.stringify(malformed.content)).toContain('avenlo-pet')
+
+  // 3) Invalid action name lists valid actions; stale appearance_revision includes current appearance_revision.
+  const appRev = store.view().appearance!.revision
+  const badAction = await call('avenlo_pet_action', { pet_id: legacy, name: 'backflip', appearance_revision: appRev })
+  expect(badAction.isError).toBe(true)
+  const badActionText = JSON.stringify(badAction.content)
+  expect(badActionText).toContain('wave')
+  expect(badActionText).toContain('jump')
+
+  const staleAction = await call('avenlo_pet_action', { pet_id: legacy, name: 'wave', appearance_revision: appRev + 9 })
+  expect(staleAction.isError).toBe(true)
+  expect(JSON.stringify(staleAction.content)).toContain(`current appearance_revision: ${String(appRev)}`)
+
+  // 4) Stale expected_revision includes current revision; unknown stage lists available stages.
+  const staleGrow = await call('avenlo_pet_grow', {
+    pet_id: legacy, target_stage_id: 'grown', event_id: 'ev-stale', expected_revision: staged.revision + 5,
+  })
+  expect(staleGrow.isError).toBe(true)
+  expect(JSON.stringify(staleGrow.content)).toContain(`current revision: ${String(staged.revision)}`)
+
+  const badStage = await call('avenlo_pet_grow', {
+    pet_id: legacy, target_stage_id: 'mega', event_id: 'ev-stage', expected_revision: staged.revision,
+  })
+  expect(badStage.isError).toBe(true)
+  expect(JSON.stringify(badStage.content)).toContain('grown')
+})

@@ -81,8 +81,9 @@ function keyOf(model: Choice): string {
   return typeof model === 'string' ? model : JSON.stringify([model.provider, model.model])
 }
 
-function PreferenceMenu({ label, value, items, busy, disabled, hint, onSelect }: {
+function PreferenceMenu({ label, title, value, items, busy, disabled, hint, onSelect }: {
   label: string
+  title?: string | undefined
   value: string
   hint?: string | undefined
   items: MenuEntry[]
@@ -105,6 +106,7 @@ function PreferenceMenu({ label, value, items, busy, disabled, hint, onSelect }:
       : item) : items} selectedId={value}
   portal autoFocus align="end" minWidthFromAnchor onSelect={select}
   anchor={<button type="button" className={css.preferenceTrigger} value={value} disabled={disabled}
+    title={title}
     aria-label={label} aria-describedby={valueId} aria-busy={busy} aria-haspopup="menu" aria-expanded={open}
     onClick={() => { setOpen(!open) }}>
     <span id={valueId}>{selected && !('type' in selected) && selected.label}</span>
@@ -174,14 +176,16 @@ function PreferenceRow({ label, setting, selection, disabled, defaultEffort, bus
     void write(setting, selection, key)
   }, [selection, setting, write])
   return (
-    <div className={css.auxiliaryRow} data-auxiliary-slot={id}>
+    <div className={css.auxiliaryRow} data-auxiliary-slot={id} data-has-effort={canSelectEffort ? 'true' : 'false'}>
       <span>{label}</span>
       <PreferenceMenu label={label} items={[...models, ...groups]} value={current} busy={rowBusy}
         hint={id === undefined ? t('auxiliaryAutomaticHint') : undefined} disabled={Boolean(disabled)} onSelect={selectModel} />
-      <PreferenceMenu label={`${label} · ${t('modelReasoning')}`} value={reasoningEffort ?? ''}
-        items={[...levels, ...efforts.map(item => ({ id: item.id, label: item.name }))]}
-        disabled={Boolean(disabled) || !canSelectEffort} busy={rowBusy && canSelectEffort}
-        onSelect={selectEffort} />
+      {canSelectEffort ? (
+        <PreferenceMenu label={`${label} · ${t('modelReasoning')}`} title={t('modelReasoning')} value={reasoningEffort ?? ''}
+          items={[...levels, ...efforts.map(item => ({ id: item.id, label: item.name }))]}
+          disabled={Boolean(disabled)} busy={rowBusy}
+          onSelect={selectEffort} />
+      ) : null}
     </div>
   )
 }

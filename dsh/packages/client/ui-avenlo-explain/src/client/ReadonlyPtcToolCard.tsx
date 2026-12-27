@@ -5,6 +5,8 @@ import {
   extractFirstTextContent,
   isPlainRecord,
   parseToolJsonObject,
+  resolveAvenloToolStatus,
+  stripOpaqueIds,
   truncateInline,
   type AvenloToolStatus,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -22,8 +24,6 @@ export type ReadonlyPtcToolCardProps = ToolCallViewProps & PropsLocale<typeof NS
 const MAX_OUTPUT_CHARS = 8000
 const MAX_ERROR_CHARS = 1200
 
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu
-const HEX64_RE = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/giu
 const EMPTY_PTC_SENTINEL_RE = /^\(avenlo_readonly_ptc\s+执行完成，无输出\)$/u
 
 const STATUS_LOCALE_KEYS: Readonly<Record<AvenloToolStatus, ExplainUiKey>> = {
@@ -63,9 +63,7 @@ function truncateMultiline(text: string, maxChars: number): { readonly text: str
 }
 
 function sanitizeErrorText(text: string): string | undefined {
-  const cleaned = text
-    .replace(UUID_RE, '')
-    .replace(HEX64_RE, '')
+  const cleaned = stripOpaqueIds(text)
     .replace(/[ \t]{2,}/gu, ' ')
     .replace(/[ \t]+\n/gu, '\n')
     .replace(/\n[ \t]+/gu, '\n')
@@ -85,14 +83,6 @@ function extractSafeErrorText(raw: string, preParsed?: Record<string, unknown> |
   }
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return undefined
   return sanitizeErrorText(trimmed)
-}
-
-function resolveStatus(props: ReadonlyPtcToolCardProps): AvenloToolStatus {
-  if (props.phase === 'preparing') return 'preparing'
-  if (props.phase === 'start') return 'running'
-  if (props.block.error?.code === 'interrupted') return 'stopped'
-  if (props.block.isError) return 'error'
-  return 'done'
 }
 
 function readPtcArgs(props: ReadonlyPtcToolCardProps): { readonly purpose?: string; readonly code: string } {
@@ -158,13 +148,18 @@ function extractSettledOutcome(
   const rawBaseOutput = metaOutput ?? jsonOutput ?? (parsedJson === null ? rawText : '')
   const baseOutput = EMPTY_PTC_SENTINEL_RE.test(rawBaseOutput) ? '' : rawBaseOutput
   const metaTruncated = metaRecord !== null && metaRecord.truncated === true
-  const sandboxDenied = metaRecord !== null && isPlainRecord(metaRecord.sandbox) && metaRecord.sandbox.denied === true
+  const jsonTruncated = parsedJson !== null && parsedJson.truncated === true
+  const isTruncated = metaTruncated || jsonTruncated
+  const sandboxDenied = (metaRecord !== null && isPlainRecord(metaRecord.sandbox) && metaRecord.sandbox.denied === true)
+    || (parsedJson !== null && isPlainRecord(parsedJson.sandbox) && parsedJson.sandbox.denied === true)
 
   const parts: string[] = []
   if (baseOutput.length > 0) {
     const bounded = truncateMultiline(baseOutput, MAX_OUTPUT_CHARS)
     parts.push(bounded.text)
-    if (bounded.truncated || metaTruncated) parts.push(`[${t('ptcTruncatedHint')}]`)
+    if (bounded.truncated || isTruncated) parts.push(`[${t('ptcTruncatedHint')}]`)
+  } else if (isTruncated) {
+    parts.push(`[${t('ptcTruncatedHint')}]`)
   }
   if (sandboxDenied) parts.push(t('ptcSandboxDenied'))
 
@@ -185,7 +180,7 @@ function extractSettledOutcome(
 export const ReadonlyPtcToolCard = memo(function ReadonlyPtcToolCard(props: ReadonlyPtcToolCardProps) {
   const { expanded, toggle } = props.useDisclosure()
   const { inspect, t } = props
-  const status = resolveStatus(props)
+  const status = resolveAvenloToolStatus(props.phase, props.phase === 'result' ? props.block : undefined)
   const { purpose, code } = readPtcArgs(props)
   const summaryPurpose = purpose === undefined ? t('ptcFallbackPurpose') : truncateInline(purpose, 96)
 

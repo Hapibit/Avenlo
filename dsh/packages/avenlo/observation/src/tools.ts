@@ -31,26 +31,14 @@ import type { SkydiveThreePlaneRuntime } from './skydive-three-plane.ts'
 import { executeControlActionFlow, inferRawTargetLabel, resolveSpeedGearSettleMs } from './tools-control.ts'
 import { ObservationExtensionHub } from './tools-extensions.ts'
 import {
-  buildObservationToolDefinitions,
-  isReadOnlyL1Operation,
-  parseDesktopSkillSteps,
-  parseObservationAction,
-} from './tools-schemas.ts'
-import type {
-  CompactUiTreePayload,
-  ObserveScreenResult,
-  RawActionInput,
-  ScreenshotDetail,
-  ZoomScreenResult,
+  buildObservationToolDefinitions, isReadOnlyL1Operation, parseDesktopSkillSteps, parseObservationAction,
+  type CompactUiTreePayload, type ObserveScreenResult, type RawActionInput, type ScreenshotDetail, type ZoomScreenResult,
 } from './tools-schemas.ts'
 import {
   DEFAULT_VERIFY_STATE_TIMEOUT_MS, DIRTY_RECT_HASH_TIMEOUT_MS, finalizeSkydiveControlReceipt,
   ObservationGuardStore, POST_ACTION_MAD_CHANGE_THRESHOLD, resolveVerifyStatus,
 } from './tools-verify.ts'
-import {
-  ObservationError,
-  UNTRUSTED_UI_WARNING,
-} from './types.ts'
+import { ObservationError, UNTRUSTED_UI_WARNING } from './types.ts'
 import type {
   BrowserLaneRequest,
   BrowserLaneResult,
@@ -748,7 +736,15 @@ export class ObservationController {
     const receipt = await this.performControlAction(agent, raw, controlSignal, () => {
       deliveredAt = performance.now()
       firstInput?.()
-      imageCapability ??= isModelImageCapable(this.ctx, agent, controlSignal).catch(() => false)
+      imageCapability ??= isModelImageCapable(this.ctx, agent, controlSignal).catch((error: unknown) => {
+        if (!controlSignal.aborted) {
+          this.ctx.logger.warn(
+            'observation: model image capability probe failed; assuming text-only: %s',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
+        return false
+      })
     }, beforeInput, { ...pickDefined({ actionSource, callId }), fusedScreenshotMode: mode, onFastHandled })
     if (fastState.handled) {
       return { receipt, ...(fastState.screenshotRef === undefined ? {} : { screenshotRef: fastState.screenshotRef }) }

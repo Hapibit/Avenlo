@@ -59,6 +59,10 @@ export interface PetLayoutController {
   readonly workAreas: () => Rect[]
   readonly applyLayout: (layout: PetDesktopLayout) => void
   readonly positionAnchor: (screenX: number, screenY: number) => void
+  readonly prepareViewportMove: (screenX: number, screenY: number, size: { width: number; height: number }) => number | undefined
+  readonly confirmViewportSync: (token?: number) => void
+  readonly flushPendingLayout: () => boolean
+  readonly clearPendingLayout: () => void
   readonly syncViewport: (viewport: PetDesktopBounds) => void
   readonly updateBodyHit: () => void
   readonly layoutStatus: () => void
@@ -71,6 +75,13 @@ export interface PetLayoutController {
 
 /** Upward pointer-capture bridge matching `.pet-dock.is-visible::before` in `pet.css`. */
 const DOCK_HOVER_BRIDGE_PX = 14
+/** 与主进程 `pet-window.ts` 保持一致的分数 DPI 容差与视口滞回安全边距。 */
+const VIEWPORT_DPI_TOLERANCE = 3
+const VIEWPORT_HYSTERESIS_MAX_PAD = 48
+
+const isMotionActive = (motion: Shape['motion']): boolean => (
+  motion !== undefined && (motion.kind !== 'drag' || motion.dragging)
+)
 
 const isValidHitRect = (r: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }): boolean => (
   Number.isFinite(r.x) && Number.isFinite(r.y) && Number.isFinite(r.width) && Number.isFinite(r.height)
@@ -100,6 +111,9 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   let lastAnchorTransform = ''
   let lastBodyHitKey = ''
   let baseControlsTop: number | undefined
+  let viewportMoveSeq = 0
+  let pendingViewportToken: number | undefined
+  let pendingSizeLayout: PetDesktopLayout | undefined
   const getAnchorScreen = (): { x: number; y: number } => ({ x: anchorScreen.x, y: anchorScreen.y })
 
   const applyAnchorTransform = (dx: number, dy: number): void => {
@@ -110,20 +124,74 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     }
   }
 
+  const syncAnchorTransform = (): void => {
+    applyAnchorTransform(
+      anchorScreen.x - geometry.viewport.x - anchorBaseLeft,
+      anchorScreen.y - geometry.viewport.y - anchorBaseTop,
+    )
+  }
+
+  const willShiftViewport = (targetX: number, targetY: number, size: { width: number; height: number }): boolean => {
+    const vp = geometry.viewport
+    if (!(vp.width > 0 && vp.height > 0)) return false
+    const w = Math.max(1, Math.round(size.width))
+    const h = Math.max(1, Math.round(size.height))
+    if (targetX < vp.x || targetX + w > vp.x + vp.width || targetY < vp.y || targetY + h > vp.y + vp.height) {
+      return true
+    }
+    const area = pickWorkArea(workAreas(), targetX + w / 2, targetY + h / 2)
+    if (area === undefined) return false
+    const padX = Math.min(VIEWPORT_HYSTERESIS_MAX_PAD, Math.max(0, Math.floor((vp.width - w) / 4)))
+    const padY = Math.min(VIEWPORT_HYSTERESIS_MAX_PAD, Math.max(0, Math.floor((vp.height - h) / 4)))
+    const leftPad = vp.x > area.x + VIEWPORT_DPI_TOLERANCE ? padX : 0
+    const rightPad = vp.x + vp.width < area.x + area.width - VIEWPORT_DPI_TOLERANCE ? padX : 0
+    const topPad = vp.y > area.y + VIEWPORT_DPI_TOLERANCE ? padY : 0
+    const bottomPad = vp.y + vp.height < area.y + area.height - VIEWPORT_DPI_TOLERANCE ? padY : 0
+    return targetX < vp.x + leftPad
+      || targetX + w > vp.x + vp.width - rightPad
+      || targetY < vp.y + topPad
+      || targetY + h > vp.y + vp.height - bottomPad
+  }
+
   const positionAnchor = (screenX: number, screenY: number): void => {
     const targetX = Math.round(screenX)
     const targetY = Math.round(screenY)
     anchorScreen.x = targetX
     anchorScreen.y = targetY
-    applyAnchorTransform(targetX - geometry.viewport.x - anchorBaseLeft, targetY - geometry.viewport.y - anchorBaseTop)
+    if (pendingViewportToken === undefined) syncAnchorTransform()
+  }
+
+  const prepareViewportMove = (
+    screenX: number,
+    screenY: number,
+    size: { width: number; height: number },
+  ): number | undefined => {
+    const targetX = Math.round(screenX)
+    const targetY = Math.round(screenY)
+    anchorScreen.x = targetX
+    anchorScreen.y = targetY
+    // 主进程即将平移原生视口时先暂缓用旧 viewport + 新世界坐标绘出双倍偏移跳闪，
+    // 待 setBounds 返回新 viewport 或 IPC 结算后同步对齐 translate3d。
+    if (pendingViewportToken !== undefined || willShiftViewport(targetX, targetY, size)) {
+      viewportMoveSeq += 1
+      pendingViewportToken = viewportMoveSeq
+      return viewportMoveSeq
+    }
+    syncAnchorTransform()
+    return undefined
+  }
+
+  const confirmViewportSync = (token?: number): void => {
+    if (pendingViewportToken === undefined) return
+    if (token !== undefined && token < pendingViewportToken) return
+    pendingViewportToken = undefined
+    syncAnchorTransform()
   }
 
   const syncViewport = (viewport: PetDesktopBounds): void => {
     geometry.viewport = { ...viewport }
-    applyAnchorTransform(
-      anchorScreen.x - geometry.viewport.x - anchorBaseLeft,
-      anchorScreen.y - geometry.viewport.y - anchorBaseTop,
-    )
+    pendingViewportToken = undefined
+    syncAnchorTransform()
     if (state.todoPanel !== undefined) layoutTodoPanel(state.todoPanel.el)
     if (state.historyPanel !== undefined) layoutTodoPanel(state.historyPanel.el)
     if (edgePeek.isActive()
@@ -400,6 +468,24 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const sizeChanged = layout.bounds.width !== normalWindow.width || layout.bounds.height !== normalWindow.height
     const viewportChanged = layout.viewport.x !== geometry.viewport.x || layout.viewport.y !== geometry.viewport.y
       || layout.viewport.width !== geometry.viewport.width || layout.viewport.height !== geometry.viewport.height
+    const currentShape = state.current
+    const activeMotion = currentShape?.motion
+    pendingViewportToken = undefined
+
+    // 运动中（拖拽/抛飞/行走）收到尺寸变更时绝不立刻 stopMotion 造成空中悬停卡死，
+    // 先同步视口对齐渲染坐标，将尺寸更新暂存待运动落定后平滑应用。
+    if (sizeChanged && isMotionActive(activeMotion)) {
+      pendingSizeLayout = { bounds: { ...layout.bounds }, viewport: { ...layout.viewport } }
+      geometry.viewport = { ...layout.viewport }
+      syncAnchorTransform()
+      if (state.todoPanel !== undefined) layoutTodoPanel(state.todoPanel.el)
+      if (state.historyPanel !== undefined) layoutTodoPanel(state.historyPanel.el)
+      if (viewportChanged && activeMotion?.kind !== 'drag') host.requestInputSync()
+      return
+    }
+
+    pendingSizeLayout = undefined
+
     normalScreen.x = layout.bounds.x; normalScreen.y = layout.bounds.y
     normalWindow.width = layout.bounds.width; normalWindow.height = layout.bounds.height
     geometry.viewport = { ...layout.viewport }
@@ -416,20 +502,15 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       dom.anchor.style.width = `${normalWindow.width}px`
       dom.anchor.style.height = `${normalWindow.height}px`
     }
-    const currentShape = state.current
-    const activeMotion = currentShape?.motion
-    if (sizeChanged && currentShape !== undefined
-      && (activeMotion?.kind === 'flight' || activeMotion?.kind === 'move' || activeMotion?.kind === 'walk-to')) {
-      host.stopMotion(currentShape)
-    }
     const liveMotion = currentShape?.motion
     if (liveMotion?.kind === 'drag') {
       if (sizeChanged) {
         liveMotion.width = normalWindow.width
         liveMotion.height = normalWindow.height
+        if (currentShape !== undefined) liveMotion.bodyMetrics = host.bodyBox(currentShape)
       }
       positionAnchor(liveMotion.x, liveMotion.y)
-    } else if (!sizeChanged && liveMotion !== undefined) {
+    } else if (liveMotion !== undefined) {
       if (liveMotion.kind === 'flight') {
         positionAnchor(liveMotion.x - liveMotion.body.offsetX, liveMotion.y - liveMotion.body.offsetY)
       } else {
@@ -448,6 +529,27 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     if (state.historyPanel !== undefined) layoutTodoPanel(state.historyPanel.el)
     host.layoutMenu()
     host.requestInputSync()
+  }
+
+  const flushPendingLayout = (): boolean => {
+    const deferred = pendingSizeLayout
+    if (deferred === undefined || isMotionActive(state.current?.motion)) return false
+    pendingSizeLayout = undefined
+    applyLayout({
+      bounds: {
+        x: normalScreen.x,
+        y: normalScreen.y,
+        width: deferred.bounds.width,
+        height: deferred.bounds.height,
+      },
+      viewport: { ...geometry.viewport },
+    })
+    return true
+  }
+
+  const clearPendingLayout = (): void => {
+    pendingSizeLayout = undefined
+    pendingViewportToken = undefined
   }
 
   const layoutTodoPanel = (panel: HTMLElement): void => {
@@ -627,7 +729,8 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   }
 
   return {
-    geometry, edgePeek, getAnchorScreen, getAnchorMetrics, defaultArea, workAreas, applyLayout, positionAnchor, syncViewport,
+    geometry, edgePeek, getAnchorScreen, getAnchorMetrics, defaultArea, workAreas, applyLayout, positionAnchor,
+    prepareViewportMove, confirmViewportSync, flushPendingLayout, clearPendingLayout, syncViewport,
     updateBodyHit, layoutStatus, layoutTodoPanel, collectInputHitRegions, reclampMotionForDisplays,
     syncEdgePeekSuppression, evaluateEdgePeekAtRest,
   }

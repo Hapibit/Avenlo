@@ -43,7 +43,7 @@ interface DuckSkydivePulse {
   ): { readonly handled: boolean; readonly spokenAck?: string }
   isSkydiveTerseSpeechActive?(sessionId: string): boolean
   currentSkydiveControlEpoch?(sessionId: string): number
-  beginSkydiveCall?(sessionId: string, startedAtMs?: number): void
+  beginSkydiveCall?(sessionId: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }): void
   prewarmSkydivePerception?(sessionId: string): void
   releaseSkydiveLease?(sessionId: string): void
 }
@@ -641,10 +641,15 @@ export async function executeSkydiveVoiceReflex(
   }
 }
 
-export function beginSkydiveCallForVoice(hostCtx: Context | undefined, sessionId: string, startedAtMs?: number): void {
+export function beginSkydiveCallForVoice(
+  hostCtx: Context | undefined,
+  sessionId: string,
+  startedAtMs?: number,
+  options?: { readonly shareScreen?: boolean },
+): void {
   const pulse = readPulse(hostCtx)
-  if (pulse?.beginSkydiveCall !== undefined) pulse.beginSkydiveCall(sessionId, startedAtMs)
-  else pulse?.prewarmSkydivePerception?.(sessionId)
+  if (pulse?.beginSkydiveCall !== undefined) pulse.beginSkydiveCall(sessionId, startedAtMs, options)
+  else if (options?.shareScreen === true) pulse?.prewarmSkydivePerception?.(sessionId)
 }
 
 export function prewarmSkydivePerceptionForVoice(hostCtx: Context | undefined, sessionId: string): void {

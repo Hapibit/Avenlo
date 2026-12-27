@@ -6,8 +6,6 @@ import SystemPrompt, { renderPrompt, renderContextSnapshot } from '@deepseek-ai/
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { logicalContext } from './support.ts'
 import PluginState, {
-  subscribeAvenloMemoryChanged,
-  subscribeAvenloMemoryUpdated,
   type AvenloMemoryChangedEvent,
   type AvenloMemoryUpdatedEvent,
 } from '../src/index.ts'
@@ -95,6 +93,15 @@ it('strips avenlo-companion outside chat preset while keeping avenlo-graph and o
     expect(chatSnap).toContain('warm')
     expect(chatSnap).toContain('avenlo-graph')
     expect(chatSnap).toContain('workspace-status')
+
+    const superAgentId = SessionId('preset-super-agent')
+    const superSnap = renderContextSnapshot(await ctx.systemPrompt.assemble(
+      logicalContext(ctx, superAgentId, { agentPreset: 'super-agent' }),
+    ))
+    expect(superSnap).toContain('avenlo-companion')
+    expect(superSnap).toContain('warm')
+    expect(superSnap).toContain('avenlo-graph')
+    expect(superSnap).toContain('workspace-status')
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -220,8 +227,8 @@ it('invalidates retained handles and unregisters its context when the kernel pro
     expect(() => handle.read()).toThrow('disposed')
     expect(() => retained.register('beta')).toThrow('disposed')
     expect(renderContextSnapshot(await ctx.systemPrompt.assemble(logicalContext(ctx, SessionId('one'))))).toBe('')
-    // 0.4 `refreshContext()` retains accepted entries whose provider is no longer registered; fresh `assemble()` drops them.
-    expect(renderContextSnapshot(ctx.systemPrompt.refreshContext(accepted, target))).toContain('<current_plugin_state>')
+    // `refreshContext()` tracks registered context sources and drops disposed providers cleanly alongside fresh `assemble()`.
+    expect(renderContextSnapshot(ctx.systemPrompt.refreshContext(accepted, target))).toBe('')
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -302,8 +309,8 @@ it('trims domain identifiers, rejects non-object options, and guards dynamic mem
 
     const changed: AvenloMemoryChangedEvent[] = []
     const updated: AvenloMemoryUpdatedEvent[] = []
-    const offChanged = subscribeAvenloMemoryChanged(ctx, (detail) => { changed.push(detail) })
-    const offUpdated = subscribeAvenloMemoryUpdated(ctx, (detail) => { updated.push(detail) })
+    const offChanged = PluginState.subscribeAvenloMemoryChanged(ctx, (detail) => { changed.push(detail) })
+    const offUpdated = PluginState.subscribeAvenloMemoryUpdated(ctx, (detail) => { updated.push(detail) })
     const emitDynamic = Reflect.get(ctx, 'emit') as (event: string, payload: unknown) => void
     emitDynamic.call(ctx, 'avenlo/memory-changed', { kind: 'invalid' })
     emitDynamic.call(ctx, 'avenlo/memory-changed', { kind: 'forget', affectedIds: [123] })

@@ -1,0 +1,44 @@
+.mark {
+  display: block;
+  flex: none;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mark {
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+  }
+
+  .markHero {
+    animation: avenlo-brand-float 3.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .mark:hover {
+    animation-play-state: paused;
+    transform: translateY(-1px) scale(1.08);
+    opacity: 0.92;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mark,
+  .markHero {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}
+
+@keyframes avenlo-brand-float {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+
+  50% {
+    transform: translateY(-1.5px) scale(1.04);
+    opacity: 0.88;
+  }
+}

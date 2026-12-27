@@ -121,19 +121,23 @@ export const LiveSettingsView = memo(function LiveSettingsView(props: LiveSettin
       onSubmitEnrollment={onSubmitEnrollment}
     />
   ), [getUnmountSignal, onSubmitEnrollment, selectedCustom, t])
+  const isConnectionReady = providerSettings !== undefined && (providerSettings.ready ?? providerSettings.hasKey)
+  const hasConnectionStatusText = props.connectionStatusText !== undefined && props.connectionStatusText.length > 0
+  const showHeaderReadiness = providerSettings === undefined
+    || (!props.needsApiKey && (!isConnectionReady || hasConnectionStatusText))
   return (
     <>
       <header className={css.pageHeader}>
         <h2 className={css.pageTitle}>{props.t('settings.page.title')}</h2>
-        {!props.needsApiKey && (
+        {showHeaderReadiness && (
           <div className={css.connectionReadiness} role="status">
             {providerSettings !== undefined ? (
               <>
                 <span
                   className={css.badge}
-                  data-tone={(providerSettings.ready ?? providerSettings.hasKey) ? 'success' : 'warn'}
+                  data-tone={isConnectionReady ? 'success' : 'warn'}
                 >
-                  {props.t((providerSettings.ready ?? providerSettings.hasKey)
+                  {props.t(isConnectionReady
                     ? 'settings.connection.ready'
                     : 'settings.connection.unready')}
                 </span>

@@ -128,11 +128,14 @@ interface CachedRippleGraph {
   readonly len: number
   readonly activeCount: number
   readonly refs: readonly (MemoryRecord | undefined)[]
+  readonly statuses: readonly (MemoryRecord['status'] | undefined)[]
   readonly texts: readonly string[]
-  readonly topicChecks: readonly { readonly idx: number; readonly topic: string }[]
-  readonly tagsChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
-  readonly historyChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
-  readonly derivedChecks: readonly { readonly idx: number; readonly snap: readonly string[] }[]
+  readonly topics: readonly (string | undefined)[] | undefined
+  readonly slotKeys: readonly (string | undefined)[] | undefined
+  readonly tagsSnaps: readonly (readonly string[] | undefined)[] | undefined
+  readonly globsSnaps: readonly (readonly string[] | undefined)[] | undefined
+  readonly historySnaps: readonly (readonly string[] | undefined)[] | undefined
+  readonly derivedSnaps: readonly (readonly string[] | undefined)[] | undefined
   readonly anchorList: ReadonlySet<string>[]
   readonly invertedIndex: Map<string, number[]>
   readonly docFreq: Map<string, number>
@@ -142,30 +145,76 @@ interface CachedRippleGraph {
 
 const rippleGraphCache = new WeakMap<readonly MemoryRecord[], CachedRippleGraph>()
 
+function isSparseStringListEqual(
+  current: readonly string[] | undefined,
+  snaps: readonly (readonly string[] | undefined)[] | undefined,
+  index: number,
+): boolean {
+  if (snaps === undefined) return current === undefined
+  const snap = snaps[index]
+  return current === snap || sameStringList(current, snap)
+}
+
+function isFastSnapshotCurrent(
+  allRecords: readonly MemoryRecord[],
+  refs: readonly (MemoryRecord | undefined)[],
+  statuses: readonly (MemoryRecord['status'] | undefined)[],
+  texts: readonly string[],
+): boolean {
+  for (let i = 0, len = allRecords.length; i < len; i += 1) {
+    const rec = allRecords[i]
+    if (refs[i] !== rec) return false
+    if (rec === undefined) continue
+    if (
+      statuses[i] !== rec.status
+      || texts[i] !== rec.text
+      || rec.topic !== undefined
+      || rec.slotKey !== undefined
+      || rec.tags !== undefined
+      || rec.globs !== undefined
+      || rec.historyFrom !== undefined
+      || rec.derivedFrom !== undefined
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function isGraphSnapshotCurrent(existing: CachedRippleGraph, allRecords: readonly MemoryRecord[]): boolean {
   const len = allRecords.length
   if (existing.len !== len) return false
-  const { refs, texts, topicChecks, tagsChecks, historyChecks, derivedChecks } = existing
+  const { refs, statuses, texts, topics, slotKeys, tagsSnaps, globsSnaps, historySnaps, derivedSnaps } = existing
+  if (
+    topics === undefined
+    && slotKeys === undefined
+    && tagsSnaps === undefined
+    && globsSnaps === undefined
+    && historySnaps === undefined
+    && derivedSnaps === undefined
+  ) {
+    return isFastSnapshotCurrent(allRecords, refs, statuses, texts)
+  }
   for (let i = 0; i < len; i += 1) {
     const rec = allRecords[i]
     if (refs[i] !== rec) return false
-    if (rec !== undefined && texts[i] !== rec.text) return false
-  }
-  for (let i = 0; i < topicChecks.length; i += 1) {
-    const entry = topicChecks[i]
-    if (entry !== undefined && allRecords[entry.idx]?.topic !== entry.topic) return false
-  }
-  for (let i = 0; i < tagsChecks.length; i += 1) {
-    const entry = tagsChecks[i]
-    if (entry !== undefined && !sameStringList(allRecords[entry.idx]?.tags, entry.snap)) return false
-  }
-  for (let i = 0; i < historyChecks.length; i += 1) {
-    const entry = historyChecks[i]
-    if (entry !== undefined && !sameStringList(allRecords[entry.idx]?.historyFrom, entry.snap)) return false
-  }
-  for (let i = 0; i < derivedChecks.length; i += 1) {
-    const entry = derivedChecks[i]
-    if (entry !== undefined && !sameStringList(allRecords[entry.idx]?.derivedFrom, entry.snap)) return false
+    if (rec === undefined) continue
+    if (
+      statuses[i] !== rec.status
+      || texts[i] !== rec.text
+      || (topics === undefined ? rec.topic !== undefined : topics[i] !== rec.topic)
+      || (slotKeys === undefined ? rec.slotKey !== undefined : slotKeys[i] !== rec.slotKey)
+    ) {
+      return false
+    }
+    if (
+      !isSparseStringListEqual(rec.tags, tagsSnaps, i)
+      || !isSparseStringListEqual(rec.globs, globsSnaps, i)
+      || !isSparseStringListEqual(rec.historyFrom, historySnaps, i)
+      || !isSparseStringListEqual(rec.derivedFrom, derivedSnaps, i)
+    ) {
+      return false
+    }
   }
   return true
 }
@@ -176,13 +225,16 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
     return existing
   }
   const len = allRecords.length
-  const refs = new Array<MemoryRecord | undefined>(len)
-  const texts = new Array<string>(len)
-  const topicChecks: { readonly idx: number; readonly topic: string }[] = []
-  const tagsChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
-  const historyChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
-  const derivedChecks: { readonly idx: number; readonly snap: readonly string[] }[] = []
-  const anchorList = new Array<ReadonlySet<string>>(len)
+  const refs: (MemoryRecord | undefined)[] = []
+  const statuses: (MemoryRecord['status'] | undefined)[] = []
+  const texts: string[] = []
+  let topics: (string | undefined)[] | undefined
+  let slotKeys: (string | undefined)[] | undefined
+  let tagsSnaps: (readonly string[] | undefined)[] | undefined
+  let globsSnaps: (readonly string[] | undefined)[] | undefined
+  let historySnaps: (readonly string[] | undefined)[] | undefined
+  let derivedSnaps: (readonly string[] | undefined)[] | undefined
+  const anchorList: ReadonlySet<string>[] = []
   const invertedIndex = new Map<string, number[]>()
   const docFreq = new Map<string, number>()
   const historyIndex = new Map<MemoryId, number[]>()
@@ -191,19 +243,41 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
 
   for (let i = 0; i < len; i += 1) {
     const rec = allRecords[i]
-    refs[i] = rec
+    refs.push(rec)
     if (rec === undefined) {
-      texts[i] = ''
-      anchorList[i] = new Set()
+      statuses.push(undefined)
+      texts.push('')
+      anchorList.push(new Set())
       continue
     }
-    texts[i] = rec.text
-    if (rec.topic !== undefined) topicChecks.push({ idx: i, topic: rec.topic })
-    if (rec.tags !== undefined) tagsChecks.push({ idx: i, snap: rec.tags.slice() })
-    if (rec.historyFrom !== undefined) historyChecks.push({ idx: i, snap: rec.historyFrom.slice() })
-    if (rec.derivedFrom !== undefined) derivedChecks.push({ idx: i, snap: rec.derivedFrom.slice() })
+    statuses.push(rec.status)
+    texts.push(rec.text)
+    if (rec.topic !== undefined) {
+      topics ??= new Array<string | undefined>(len)
+      topics[i] = rec.topic
+    }
+    if (rec.slotKey !== undefined) {
+      slotKeys ??= new Array<string | undefined>(len)
+      slotKeys[i] = rec.slotKey
+    }
+    if (rec.tags !== undefined) {
+      tagsSnaps ??= new Array<readonly string[] | undefined>(len)
+      tagsSnaps[i] = rec.tags.slice()
+    }
+    if (rec.globs !== undefined) {
+      globsSnaps ??= new Array<readonly string[] | undefined>(len)
+      globsSnaps[i] = rec.globs.slice()
+    }
+    if (rec.historyFrom !== undefined) {
+      historySnaps ??= new Array<readonly string[] | undefined>(len)
+      historySnaps[i] = rec.historyFrom.slice()
+    }
+    if (rec.derivedFrom !== undefined) {
+      derivedSnaps ??= new Array<readonly string[] | undefined>(len)
+      derivedSnaps[i] = rec.derivedFrom.slice()
+    }
     const anchors = getCachedRippleAnchors(rec)
-    anchorList[i] = anchors
+    anchorList.push(anchors)
     if (rec.historyFrom !== undefined) {
       for (const hid of rec.historyFrom) {
         const hb = historyIndex.get(hid)
@@ -231,11 +305,14 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
     len,
     activeCount,
     refs,
+    statuses,
     texts,
-    topicChecks,
-    tagsChecks,
-    historyChecks,
-    derivedChecks,
+    topics,
+    slotKeys,
+    tagsSnaps,
+    globsSnaps,
+    historySnaps,
+    derivedSnaps,
     anchorList,
     invertedIndex,
     docFreq,

@@ -1,5 +1,36 @@
 /** Pure parsing, formatting, and UTF-16-safe truncation helpers for Avenlo chat tool cards. */
-import { isPlainRecord } from '../dynamic-rpc.ts'
+import { getOptionalMethod, isPlainRecord } from '../dynamic-rpc.ts'
+
+/** Lifecycle phase discriminator accepted by {@link resolveAvenloToolStatus}. */
+export type AvenloToolStatusInput = 'preparing' | 'start' | 'result' | undefined
+
+/** Minimal structural shape of a tool-call block inspected by {@link resolveAvenloToolStatus}. */
+export interface AvenloToolStatusBlock {
+  /** Structured error payload; `code === 'interrupted'` resolves to `'stopped'` before error flags are checked. */
+  readonly error?: { readonly code?: string | undefined } | null | undefined
+  /** Canonical boolean error flag emitted on settled `ToolResultNode` blocks. */
+  readonly isError?: boolean | undefined
+  /** Snake-case boolean error flag compatibility alias. */
+  readonly is_error?: boolean | undefined
+  /** Optional explicit stopped flag compatibility alias. */
+  readonly stopped?: boolean | undefined
+  /** Optional explicit `isStopped` flag compatibility alias. */
+  readonly isStopped?: boolean | undefined
+  /** Optional string status compatibility alias (`'stopped'`, `'aborted'`, `'interrupted'`, `'error'`). */
+  readonly status?: string | undefined
+}
+
+/** Single keyed `'tool.call.toolview'` registration entry accepted by {@link registerAvenloToolViews}. */
+export interface AvenloToolViewRegistration {
+  /** Wire tool name registered as the keyed slot discriminator. */
+  readonly key: string
+  /** Tool-card component mounted for `key` (typed as `unknown` to avoid slot-prop contravariance coupling). */
+  readonly component: unknown
+  /** Optional per-entry locale namespace override; defaults to the `locale` argument. */
+  readonly locale?: string | undefined
+  /** Optional slot-level `inject` factory forwarded in the registration descriptor. */
+  readonly inject?: ((sessionId: never) => unknown) | undefined
+}
 
 /** Structural match for a durable image attachment or preview URL rendered by {@link AvenloVisualCaptureCard}. */
 export type AvenloVisualImageSource =
@@ -211,4 +242,84 @@ export function truncateInline(text: string, maxChars: number): string {
   }
   const prefix = normalized.slice(0, end).trimEnd()
   return `${prefix}…`
+}
+
+const OPAQUE_UUID_RE = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/giu
+const OPAQUE_HEX64_RE = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/giu
+
+/**
+ * Resolve the normalized {@link AvenloToolStatus} from a tool-call lifecycle phase and optional block.
+ * Priority: `'preparing'` → `'start'` (`'running'`) → stopped/interrupted/aborted →
+ * error (`isError`/`is_error`/`status: 'error'`) → `'done'`.
+ * Stopped/interrupted signals intentionally take precedence over `isError` so aborted tool results render as `'stopped'`.
+ * @param phase - Tool call lifecycle phase (`'preparing' | 'start' | 'result' | undefined`).
+ * @param block - Optional tool call block payload inspected when settled.
+ * @returns One of `'preparing' | 'running' | 'stopped' | 'error' | 'done'`.
+ */
+export function resolveAvenloToolStatus(
+  phase: AvenloToolStatusInput,
+  block?: AvenloToolStatusBlock | null,
+): 'preparing' | 'running' | 'done' | 'error' | 'stopped' {
+  if (phase === 'preparing') return 'preparing'
+  if (phase === 'start') return 'running'
+  if (block === undefined || block === null) return 'done'
+  if (
+    block.error?.code === 'interrupted'
+    || block.stopped === true
+    || block.isStopped === true
+    || block.status === 'stopped'
+    || block.status === 'aborted'
+    || block.status === 'interrupted'
+  ) {
+    return 'stopped'
+  }
+  if (block.isError === true || block.is_error === true || block.status === 'error') {
+    return 'error'
+  }
+  return 'done'
+}
+
+/**
+ * Remove standard UUIDs and 64-character hexadecimal tokens (such as SHA-256 digests)
+ * bounded by non-hex characters, without collapsing surrounding whitespace.
+ * Callers remain responsible for inline vs. multiline whitespace normalization.
+ * @param text - Raw user-facing text potentially containing internal opaque identifiers.
+ * @returns Text with matching UUID and 64-char hex tokens stripped.
+ */
+export function stripOpaqueIds(text: string): string {
+  return text.replace(OPAQUE_UUID_RE, '').replace(OPAQUE_HEX64_RE, '')
+}
+
+/**
+ * Atomically register one or more keyed `'tool.call.toolview'` entries on a Cordis-like `slots` service
+ * via a single `inject('tool.call.toolview', function* () { ... })` generator so all registrations
+ * roll back together on disposal or partial failure.
+ * @param slots - Candidate Cordis `slots` service exposing `inject` and `register`.
+ * @param locale - Default locale namespace applied to every entry unless overridden by `entry.locale`.
+ * @param entries - Ordered list of keyed tool-view registrations.
+ * @returns `true` when registration started (or `entries` was empty with valid `slots`);
+ *   `false` when `slots` lacks `inject` or `register`.
+ */
+export function registerAvenloToolViews(
+  slots: unknown,
+  locale: string,
+  entries: readonly AvenloToolViewRegistration[],
+): boolean {
+  const slotInject = getOptionalMethod(slots, 'inject')
+  const slotRegister = getOptionalMethod(slots, 'register')
+  if (slotInject === undefined || slotRegister === undefined) return false
+  if (entries.length === 0) return true
+  Reflect.apply(slotInject, slots, [
+    'tool.call.toolview',
+    function* () {
+      for (const entry of entries) {
+        const entryLocale = entry.locale ?? locale
+        const descriptor = entry.inject === undefined
+          ? { name: 'tool.call.toolview', key: entry.key, locale: entryLocale }
+          : { name: 'tool.call.toolview', key: entry.key, locale: entryLocale, inject: entry.inject }
+        yield Reflect.apply(slotRegister, slots, [descriptor, entry.component])
+      }
+    },
+  ])
+  return true
 }

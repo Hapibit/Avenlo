@@ -256,13 +256,14 @@ export interface CompanionVoiceCommitmentInput {
   readonly callStartedAt?: number
   readonly source?: string
 }
-/** 电脑桌面主对话或桌宠自由聊自动捕获主人承诺的输入。 */
+/** 电脑桌面主对话或桌宠自由聊自动捕获主人/搭子承诺的输入。 */
 export interface CompanionOwnerChatPromiseInput {
   readonly sessionId: string
   readonly text: string
   readonly messageId?: string
   readonly at?: number
   readonly source?: string
+  readonly role?: 'owner' | 'assistant'
 }
 
 /** 搭子主页展示的近期共学亮点印记（持久化保存于 persona.json，独立于基础人设与事实记忆库）。 */

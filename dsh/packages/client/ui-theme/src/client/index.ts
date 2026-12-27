@@ -162,6 +162,9 @@ const BUILTIN_THEMES: readonly ThemeDefinition[] = Object.freeze([
   Object.freeze({ id: 'dark', colorScheme: 'dark' as const, tokens: Object.freeze({}) }),
 ])
 
+const THEME_SWITCHING_ATTRIBUTE = 'data-theme-switching'
+const THEME_SWITCHING_FALLBACK_MS = 120
+
 const BUILTIN_INSPECT_TOKENS: readonly ThemeTokenInspection[] = Object.freeze([
   { name: '--dsw-alias-bg-base', description: 'Application base background.', valueType: 'CSS color', requiresLightAndDark: true, cssVariable: '--dsw-alias-bg-base' },
   { name: '--dsw-alias-bg-layer-1', description: 'Primary raised surface background.', valueType: 'CSS color', requiresLightAndDark: true, cssVariable: '--dsw-alias-bg-layer-1' },
@@ -205,6 +208,9 @@ export class ThemeRuntime {
   /** Override layers by source; seq (monotonic) is the stacking order. */
   private readonly overrides = new Map<string, { seq: number; tokens: ThemeTokenOverrides }>()
   private overrideSeq = 0
+  private switchRafOuter: number | undefined
+  private switchRafInner: number | undefined
+  private switchFallbackTimer: ReturnType<typeof setTimeout> | undefined
 
   /**
    * @param ctx - owning context (change events are emitted on it; the
@@ -230,6 +236,7 @@ export class ThemeRuntime {
       }, 'ui-theme: prefers-color-scheme listener')
     }
     ctx.effect(() => host.subscribe(() => { this.adopt() }), 'ui-theme: settings scope adoption')
+    ctx.effect(() => () => { this.clearThemeSwitching() }, 'ui-theme: theme switching guard')
     this.adopt()
     installFontSizeShortcuts(ctx, (delta) => { this.adjustFontSizes(delta) })
   }
@@ -445,9 +452,64 @@ export class ThemeRuntime {
   }
 
   private publish(): void {
+    const previous = this.snapshot
     this.revision += 1
     this.snapshot = this.buildSnapshot()
-    this.ctx.emit('theme/change', this.snapshot)
+    const paletteChanged = previous.active.colorScheme !== this.snapshot.active.colorScheme
+      || previous.active.id !== this.snapshot.active.id
+    const clearAfterEmit = paletteChanged && this.beginThemeSwitching()
+    try {
+      this.ctx.emit('theme/change', this.snapshot)
+    } finally {
+      if (clearAfterEmit) this.clearThemeSwitching()
+    }
+  }
+
+  /**
+   * Suppress CSS transitions and animations across the palette-switch frame so
+   * surfaces and sidebar labels repaint immediately instead of interpolating
+   * between light and dark colors. Removed after two animation frames once the
+   * new palette has painted, with a timeout fallback when rAF is paused (e.g.
+   * background tabs).
+   * @returns `true` when no animation-frame scheduler exists and the caller must clear synchronously after emit.
+   */
+  private beginThemeSwitching(): boolean {
+    if (typeof document === 'undefined') return false
+    this.cancelThemeSwitchingFrames()
+    document.documentElement.setAttribute(THEME_SWITCHING_ATTRIBUTE, '')
+    if (typeof requestAnimationFrame !== 'function') return true
+    this.switchFallbackTimer = setTimeout(() => {
+      this.switchFallbackTimer = undefined
+      this.clearThemeSwitching()
+    }, THEME_SWITCHING_FALLBACK_MS)
+    this.switchRafOuter = requestAnimationFrame(() => {
+      this.switchRafOuter = undefined
+      this.switchRafInner = requestAnimationFrame(() => {
+        this.switchRafInner = undefined
+        this.clearThemeSwitching()
+      })
+    })
+    return false
+  }
+
+  private cancelThemeSwitchingFrames(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (this.switchRafOuter !== undefined) cancelAnimationFrame(this.switchRafOuter)
+      if (this.switchRafInner !== undefined) cancelAnimationFrame(this.switchRafInner)
+    }
+    this.switchRafOuter = undefined
+    this.switchRafInner = undefined
+    if (this.switchFallbackTimer !== undefined) {
+      clearTimeout(this.switchFallbackTimer)
+      this.switchFallbackTimer = undefined
+    }
+  }
+
+  private clearThemeSwitching(): void {
+    this.cancelThemeSwitchingFrames()
+    if (typeof document !== 'undefined') {
+      document.documentElement.removeAttribute(THEME_SWITCHING_ATTRIBUTE)
+    }
   }
 }
 

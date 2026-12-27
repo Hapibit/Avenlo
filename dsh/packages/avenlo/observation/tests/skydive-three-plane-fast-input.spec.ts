@@ -957,7 +957,7 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
           }
         })
         agent.followup(createUserMessage({
-          source: { kind: 'user', rpcId: 'sky-reflex-1', skydive: true },
+          source: { kind: 'avenlo-voice', skydive: true },
           content: [{ type: 'text', text: '打开记事本' }],
         }))
         await turnStarted.promise

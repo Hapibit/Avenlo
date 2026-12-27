@@ -1,4 +1,6 @@
+import { createElement } from 'react'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import { IconMicrophoneOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -36,6 +38,7 @@ export {
 
 interface ComposerVoiceControls {
   isActive(sessionId: string): boolean
+  hasError?(sessionId: string): boolean
   subscribe(listener: () => void): () => void
   hangUp(sessionId: string): void | Promise<void>
 }
@@ -306,20 +309,41 @@ export function apply(ctx: ClientContext): void {
   const sessionOf = (sessionId: string): LiveClientSession => owner.sessionOf(sessionId)
   // 产品入口（桌宠通话）复用同一实例；Session 绑定与切换页面无关。
   safeProvide(ctx, 'avenloVoice', owner)
+  const hasActiveSharedConversationCall = (session: LiveClientSession): boolean =>
+    isConversationCallOwner(session.callOwner)
+    && session.snapshot.phase !== 'idle'
+    && session.snapshot.phase !== 'error'
   const isSharedConversationCall = (session?: LiveClientSession): session is LiveClientSession =>
-    session !== undefined && isConversationCallOwner(session.callOwner) && session.snapshot.phase !== 'idle'
+    session !== undefined && hasActiveSharedConversationCall(session)
+  const isSharedConversationVoiceError = (session?: LiveClientSession): boolean =>
+    session !== undefined
+    && !hasActiveSharedConversationCall(session)
+    && isConversationCallOwner(session.snapshot.errorOwner ?? session.callOwner)
+    && (session.snapshot.phase === 'error' || Boolean(session.snapshot.error))
   const activeCalls = () => [...owner.values()].filter(isSharedConversationCall)
+  const errorCalls = () => [...owner.values()].filter(isSharedConversationVoiceError)
   const composerVoiceControls: ComposerVoiceControls = {
     isActive(sessionId) {
       const session = owner.get(sessionId)
       return isSharedConversationCall(session)
     },
+    hasError(sessionId) {
+      const session = owner.get(sessionId)
+      return isSharedConversationVoiceError(session)
+    },
     subscribe(listener) {
       let active = activeCalls()
+      let errored = errorCalls()
       return owner.subscribeActivity(() => {
-        const next = activeCalls()
-        if (next.length === active.length && next.every((session, index) => session === active[index])) return
-        active = next
+        const nextActive = activeCalls()
+        const nextErrored = errorCalls()
+        const sameActive = nextActive.length === active.length
+          && nextActive.every((session, index) => session === active[index])
+        const sameErrored = nextErrored.length === errored.length
+          && nextErrored.every((session, index) => session === errored[index])
+        if (sameActive && sameErrored) return
+        active = nextActive
+        errored = nextErrored
         listener()
       })
     },
@@ -375,6 +399,10 @@ export function apply(ctx: ClientContext): void {
 
   const slots: unknown = Reflect.get(ctx, 'slots')
   if (isClientSlotServicePort(slots)) {
+    safeSlotInject(slots, 'settings.section.icon', () => slots.register({
+      name: 'settings.section.icon',
+      id: 'avenlo-voice',
+    }, VoiceSectionIcon), ctx)
     safeSlotInject(slots, 'settings.section', () => slots.register({
       name: 'settings.section',
       id: 'avenlo-voice',
@@ -479,6 +507,10 @@ function hasOpenModal(): boolean {
   return document.querySelector(
     '[role="dialog"], [aria-modal="true"], dialog[open], [role="menu"], [role="listbox"], details[open]',
   ) !== null
+}
+
+function VoiceSectionIcon({ size }: { size: number }) {
+  return createElement(IconMicrophoneOutlineMedium, { size })
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {

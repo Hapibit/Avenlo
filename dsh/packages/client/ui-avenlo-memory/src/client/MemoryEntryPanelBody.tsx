@@ -3,9 +3,10 @@ import type React from 'react'
 import type { PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   Button,
+  IconChevronLeftOutlineRegular,
   IconCloseOutlineRegular,
-  IconRefreshOutlineRegular,
   IconSearchOutlineRegular,
+  IconSettingsOutlineRegular,
   IconSlidersTwoOutlineRegular,
   IconWorkspaceTreeOutlineRegular,
   Input,
@@ -35,10 +36,10 @@ import type {
   MemoryPageView,
   PersonalTodoActions,
 } from './types.ts'
-import type { NS } from './locales.ts'
+import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
 import { SessionMemoryLensBar } from './CompanionCapsule.tsx'
-import { CompanionNavigation, type BookTab } from './CompanionNavigation.tsx'
+import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import { MemoryHygieneNotice, MemoryScenesBar } from './MemoryScenesBar.tsx'
 import { CausalRippleAlertPanel } from './CausalRippleAlertPanel.tsx'
@@ -62,6 +63,7 @@ import {
 } from './memory-lazy-panels.tsx'
 import type { MemoryEntryActionsState } from './useMemoryEntryActions.ts'
 import type { MemoryBackupActionsState } from './useMemoryBackupActions.ts'
+import { filterUserFacingMoodReason } from './ui-helpers.ts'
 import {
   MemoryEntryCurrentTab,
   type MemoryEntryCapabilities,
@@ -69,6 +71,15 @@ import {
   type MemoryEntryPaginationSlice,
 } from './MemoryEntryCurrentTab.tsx'
 import css from './MemoryEntry.module.css'
+
+const PAGE_TAB_LABELS = {
+  companion: 'companionTab',
+  lifestyle: 'lifeLifestyleTab',
+  qq: 'lifeQqCompanion',
+  current: 'currentTab',
+  history: 'historyTab',
+  todo: 'todoTab',
+} as const satisfies Record<BookTab, MemoryKey>
 
 export interface MemoryEscalationStripProps {
   readonly t: TranslateNS<typeof NS>
@@ -146,6 +157,7 @@ export interface MemoryEntryFilterSlice {
 
 export interface MemoryEntryPanelBodyProps {
   readonly t: TranslateNS<typeof NS>
+  readonly activeLocale: string
   readonly useResource: PropsRuntime<'conversation.session.header.utilities'>['useResource']
   readonly page: boolean
   readonly owner: boolean
@@ -155,12 +167,12 @@ export interface MemoryEntryPanelBodyProps {
   readonly tabNavDir: 'none' | 'forward' | 'backward'
   readonly visitedTabs: ReadonlySet<BookTab>
   readonly hasCompanion: boolean
+  readonly hasQq: boolean
   readonly settingsOpen: boolean
   readonly memoryOnlyPopover: boolean
   readonly heading: string
   readonly revision: number
   readonly resourceStatus: string
-  readonly refreshSpin: boolean
   readonly data: MemoryPageView | undefined
   readonly emptyLibrary: boolean
   readonly reviewSessionId: SessionId | undefined
@@ -191,11 +203,11 @@ export interface MemoryEntryPanelBodyProps {
   readonly pagination: MemoryEntryPaginationSlice
   readonly capabilities: MemoryEntryCapabilities
   readonly onClearActionFailed: () => void
-  readonly onTriggerRefresh: () => void
   readonly onBumpRevision: () => void
   readonly onToggleSettings: () => void
   readonly onOpenDiary: () => void
   readonly onOpenLifestyleTab: (targetTab: CompanionLifestyleTab) => void
+  readonly onOpenQqTab: () => void
   readonly onOpenCompanionGrowth: () => void
   readonly onNavigateWithScrollTop: (nextTab: BookTab) => void
   readonly onClosePopover: () => void
@@ -207,16 +219,16 @@ export interface MemoryEntryPanelBodyProps {
 
 export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JSX.Element {
   const {
-    t, useResource, page, owner, ready, tab, tabId, tabNavDir, visitedTabs,
-    hasCompanion, settingsOpen, memoryOnlyPopover, heading, revision, resourceStatus,
-    refreshSpin, data, emptyLibrary, reviewSessionId, currentSessionId, actionSessionId,
+    t, activeLocale, useResource, page, owner, ready, tab, tabId, tabNavDir, visitedTabs,
+    hasCompanion, hasQq, settingsOpen, memoryOnlyPopover, heading, revision, resourceStatus,
+    data, emptyLibrary, reviewSessionId, currentSessionId, actionSessionId,
     actionWorkspaceId, sessionOptions, companionActions, mergedHeroActions, todoActions,
     subscribeChanges, capsuleRuntime, heroMilestones, companionDrafts, setCompanionDrafts,
     lifestyleRequest, companionSectionRequest, showPending, canRejectDraft,
     preferenceByFactId, evolutionRecordById, exportableRecords, confirmContextKey,
     actions, backup, filters, manual, pagination, capabilities,
-    onClearActionFailed, onTriggerRefresh, onBumpRevision, onToggleSettings, onOpenDiary,
-    onOpenLifestyleTab, onOpenCompanionGrowth, onNavigateWithScrollTop, onClosePopover,
+    onClearActionFailed, onBumpRevision, onToggleSettings, onOpenDiary,
+    onOpenLifestyleTab, onOpenQqTab, onOpenCompanionGrowth, onNavigateWithScrollTop, onClosePopover,
     onCompactTabChange, onTogglePendingUpdates, onOpenMemoryTab, onOpenTodosTab,
   } = props
 
@@ -229,7 +241,10 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
           : data.embeddingMode === 'local' || data.recallMode === 'hybrid-configured' ? { label: t('memoryBadgeLocal') }
             : data.embeddingMode === 'lexical' || data.recallMode === 'keyword' ? { label: t('memoryBadgeLexical') } : null
   const recallStatus = recallBadge !== null && (
-    <span className={css.recallStatus} data-tone={recallBadge.warning ? 'warning' : undefined}>{recallBadge.label}</span>
+    <span className={css.recallStatusGroup} data-tone={recallBadge.warning ? 'warning' : undefined}>
+      <span className={css.recallStatusLabel}>{t('memoryEmbeddingModeLabel')}</span>
+      <span className={css.recallStatus} data-tone={recallBadge.warning ? 'warning' : undefined}>{recallBadge.label}</span>
+    </span>
   )
   const subtitleFiltered = (tab === 'current' && filters.memoryFiltered) || (tab === 'history' && filters.historyFiltered)
   const pageSubtitle = data !== undefined && (tab === 'history' || tab === 'current')
@@ -240,39 +255,62 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     filters.sourceFilter, filters.domainFilter, filters.categoryFilter, filters.scopeFilter, filters.sceneFilter,
   ].filter(item => item !== 'all').length
 
-  const refreshControl = (
-    <Tooltip label={t('refresh')} side="bottom" portal>
-      <Button size="sm" variant="ghost" aria-label={t('refresh')} className={css.refreshButton}
-        data-spinning={refreshSpin || resourceStatus === 'loading' ? 'true' : undefined} onClick={onTriggerRefresh}>
-        <IconRefreshOutlineRegular size={16} />
-      </Button>
-    </Tooltip>
-  )
+  const companionDirty = companionDrafts.identity !== null || companionDrafts.style !== null
+    || companionDrafts.trait !== '' || companionDrafts.traitEdit !== null
+  const pageTitle = owner ? t('companionNavigation') : (tab === 'current' && data !== undefined ? t('title') : heading)
+  const navTabLabel = owner ? t('companionNavigation') : t('title')
+  const pageTabItems = (owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER)
+    .filter(key => (hasCompanion || key !== 'companion') && (hasQq || key !== 'qq'))
+    .map(key => ({
+      value: key,
+      label: t(PAGE_TAB_LABELS[key]),
+      id: `${tabId}-${key}`,
+      panelId: `${tabId}-${key}-panel`,
+    }))
 
   return (
     <>
       {page ? (
-        <CompanionNavigation
-          t={t} title={tab === 'current' && data !== undefined ? t('title') : heading}
-          owner={owner} tab={tab} tabId={tabId} hasCompanion={hasCompanion} settingsOpen={settingsOpen}
-          dirty={companionDrafts.identity !== null || companionDrafts.style !== null
-            || companionDrafts.trait !== '' || companionDrafts.traitEdit !== null}
-          onSettings={onToggleSettings}
-          onDiary={onOpenDiary} onSelect={onNavigateWithScrollTop}
-        >
-          {refreshControl}
-        </CompanionNavigation>
+        <header className={css.homeNavBar}>
+          <div className={css.homeNavInner}>
+            <div className={css.homeTitleBar}>
+              <h1>{pageTitle}</h1>
+              <div className={css.homeHeaderActions}>
+                {owner && hasCompanion && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-settings-open={settingsOpen ? 'true' : undefined}
+                    aria-label={t(settingsOpen ? 'backToCompanion' : 'openCompanionSettings')}
+                    aria-description={!settingsOpen && companionDirty ? t('homeUnsaved') : undefined}
+                    icon={settingsOpen ? <IconChevronLeftOutlineRegular size={16} /> : <IconSettingsOutlineRegular size={16} />}
+                    onClick={onToggleSettings}
+                  >
+                    {t(settingsOpen ? 'backToCompanion' : 'openCompanionSettings')}
+                    {!settingsOpen && companionDirty && <span className={css.unsavedMark} aria-hidden="true" />}
+                  </Button>
+                )}
+              </div>
+            </div>
+            <HomeTabs
+              className={css.studioTabs}
+              label={navTabLabel}
+              value={settingsOpen ? null : tab}
+              onChange={onNavigateWithScrollTop}
+              items={pageTabItems}
+            />
+          </div>
+        </header>
       ) : (
         <header className={css.header}>
           <div className={css.headerTop}>
             <div className={css.headerTitleGroup}>
               <strong>{t('title')}</strong>
-              {(recallBadge?.warning || tab !== 'current' || emptyLibrary) && recallStatus}
+              {recallBadge?.warning && recallStatus}
             </div>
             <div className={css.homeHeaderActions}>
-              {refreshControl}
               <Tooltip label={t('close')} side="bottom" portal>
-                <Button size="sm" variant="ghost" aria-label={t('close')} className={css.refreshButton} onClick={onClosePopover}>
+                <Button size="sm" variant="ghost" aria-label={t('close')} className={css.popoverCloseButton} onClick={onClosePopover}>
                   <IconCloseOutlineRegular size={17} />
                 </Button>
               </Tooltip>
@@ -280,7 +318,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
           </div>
           <HomeTabs
             className={css.compactTabs}
-            label={t('title')}
+            label={navTabLabel}
             value={tab}
             onChange={onCompactTabChange}
             items={[
@@ -294,11 +332,11 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
         </header>
       )}
       <div className={page ? css.homeContent : css.popoverContent}>
-        {page && (!owner || pageSubtitle !== null || recallBadge?.warning || (emptyLibrary && recallStatus)) && (
+        {page && (!owner || pageSubtitle !== null || recallBadge?.warning) && (
           <div className={css.pageMeta}>
             {!owner && <Tag tone="info">{t('global')}</Tag>}
             {pageSubtitle}
-            {(recallBadge?.warning || emptyLibrary) && recallStatus}
+            {recallBadge?.warning && recallStatus}
           </div>
         )}
         {page && (
@@ -330,7 +368,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                   className={css.searchInput ?? ''}
                   icon={<IconSearchOutlineRegular size={16} />}
                   type="search"
-                  aria-keyshortcuts={page ? 'Control+k Meta+k' : undefined}
+                  aria-keyshortcuts={page ? '/' : undefined}
                   aria-label={t('searchMemory')}
                   placeholder={t('searchMemory')}
                   maxLength={256}
@@ -415,7 +453,6 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     onSelectScene={filters.onSelectScene}
                   />
                 )}
-                {!recallBadge?.warning && recallStatus}
               </div>
             </div>
           </div>
@@ -524,7 +561,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
           </p>
         )}
         {data === undefined && resourceStatus !== 'failed' && <p className={css.statusLine} role="status">{t('loading')}</p>}
-        {data !== undefined && tab !== 'lifestyle' && tab !== 'todo' && (
+        {data !== undefined && tab !== 'lifestyle' && tab !== 'todo' && tab !== 'qq' && (
           <div key={tab} role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`} data-nav-dir={tabNavDir}>
             {tab === 'current' && (
               <MemoryEntryCurrentTab
@@ -602,6 +639,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                 {page && !settingsOpen && (
                   <LazyCompanionLifeHero
                     t={t}
+                    locale={activeLocale}
                     persona={data.persona}
                     current={data.current}
                     approvedMemories={data.approved}
@@ -616,8 +654,8 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     refreshToken={revision}
                     onDataMutated={onBumpRevision}
                     onOpenMemory={onOpenMemoryTab}
-                    {...(data.current.moodEnabled !== false && data.current.mood.reason.trim() !== ''
-                      ? { moodReason: data.current.mood.reason }
+                    {...(data.current.moodEnabled !== false && filterUserFacingMoodReason(data.current.mood.reason) !== ''
+                      ? { moodReason: filterUserFacingMoodReason(data.current.mood.reason) }
                       : {})}
                     {...(owner ? {
                       onOpenLifestyle: onOpenDiary,
@@ -645,12 +683,25 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
           <div hidden={tab !== 'lifestyle'} role="tabpanel" id={`${tabId}-lifestyle-panel`}
             aria-labelledby={`${tabId}-lifestyle`} data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}>
             {(tab === 'lifestyle' || visitedTabs.has('lifestyle')) && (
-              <LazyCompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t}
+              <LazyCompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t} locale={activeLocale}
                 refreshKey={revision} requestedTab={lifestyleRequest}
+                {...hasQq ? { onOpenQq: onOpenQqTab } : {}}
                 {...heroMilestones === undefined ? {} : { milestones: heroMilestones }}
                 {...actionSessionId !== undefined ? { actionSessionId } : {}}
                 {...sessionOptions === undefined ? {} : { sessionOptions }}
                 {...companionActions === undefined ? {} : { companionActions }} />
+            )}
+          </div>
+        )}
+        {page && owner && hasQq && companionActions?.qqPane !== undefined && (
+          <div hidden={tab !== 'qq'} role="tabpanel" id={`${tabId}-qq-panel`}
+            aria-labelledby={`${tabId}-qq`} data-nav-dir={tab === 'qq' ? tabNavDir : undefined}>
+            {(tab === 'qq' || visitedTabs.has('qq')) && (
+              <companionActions.qqPane
+                remote={companionActions.qqRemote}
+                active={tab === 'qq' && data !== undefined}
+                sampleTabLabel={t('lifeQqCompanion')}
+              />
             )}
           </div>
         )}
@@ -659,10 +710,10 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             aria-labelledby={`${tabId}-todo`} data-nav-dir={tab === 'todo' ? tabNavDir : undefined}>
             {(tab === 'todo' || visitedTabs.has('todo')) && (
               <>
-                <LazyPersonalTodos active={tab === 'todo'} t={t} refreshKey={revision}
+                <LazyPersonalTodos active={tab === 'todo'} t={t} locale={activeLocale} refreshKey={revision}
                   {...subscribeChanges === undefined ? {} : { subscribeChanges }}
                   {...todoActions === undefined ? {} : { actions: todoActions }} />
-                <LazyCompanionPromises active={tab === 'todo'} useResource={useResource} t={t} companionActions={companionActions}
+                <LazyCompanionPromises active={tab === 'todo'} useResource={useResource} t={t} locale={activeLocale} companionActions={companionActions}
                   {...subscribeChanges === undefined ? {} : { subscribeChanges }}
                   onPromisesChanged={onBumpRevision} onManagePromises={onOpenDiary} />
               </>

@@ -10,7 +10,7 @@ import { storedGraphAttachment } from './material.ts'
 import { searchGraph } from './search.ts'
 import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
 import type { GraphSessionStore } from './session-store.ts'
-import { reportStorageFallback } from './session-store-helpers.ts'
+import { reportOptionalGraphError, reportStorageFallback } from './session-store-helpers.ts'
 import { templateGraph, type DiagramTemplateId } from './templates.ts'
 
 export interface UseGraphCarriedParentOptions {
@@ -190,7 +190,8 @@ export function useGraphReaderTemplates({
       link.download = original.name
       link.click()
       window.setTimeout(() => { URL.revokeObjectURL(url) }, 0)
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('downloadAttachment', error, signal)
       if (!signal.aborted) store.setStatus({ key: 'attachmentFailed' })
     }
   }, [originalAttachment, rpcSignal, selection, sessionId, store])
@@ -236,7 +237,8 @@ export function useGraphReaderTemplates({
   const importFromClipboard = useCallback(async () => {
     try {
       if (!importGraphText(await navigator.clipboard.readText())) store.setStatus({ key: 'invalid' })
-    } catch {
+    } catch (error: unknown) {
+      reportOptionalGraphError('importFromClipboard', error)
       canvasRef.current?.focus({ preventScroll: true })
       store.setStatus({ key: 'pasteGraphOnCanvas' })
     }

@@ -19,10 +19,12 @@ export type CompanionLifestyleProps =
   Pick<MemoryEntryProps, 'useResource' | 't' | 'companionActions' | 'actionSessionId'>
   & {
     active?: boolean
+    locale?: string | undefined
     sessionOptions?: readonly CompanionRootSessionOption[]
     milestones?: readonly CompanionRelationshipMilestone[] | undefined
     refreshKey?: number | undefined
     requestedTab?: CompanionLifestyleTabRequest | undefined
+    onOpenQq?: (() => void) | undefined
   }
 
 function localDay(): string {
@@ -69,6 +71,7 @@ function formatNowSummary(
 export function CompanionLifestyle({
   useResource,
   t,
+  locale,
   companionActions,
   actionSessionId,
   active = true,
@@ -76,8 +79,11 @@ export function CompanionLifestyle({
   milestones,
   refreshKey = 0,
   requestedTab,
+  onOpenQq,
 }: CompanionLifestyleProps) {
-  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'life')
+  const [tab, setTab] = useState<CompanionLifestyleTab>(
+    requestedTab?.tab === 'qq' && onOpenQq !== undefined ? 'life' : (requestedTab?.tab ?? 'life'),
+  )
   const [day, setDay] = useState(localDay)
   const [month, setMonth] = useState(() => day.slice(0, 7))
   const [revision, setRevision] = useState(0)
@@ -89,8 +95,16 @@ export function CompanionLifestyle({
   const lateControllerRef = useRef<AbortController | null>(null)
   const tabId = useId()
   useEffect(() => {
-    if (requestedTab !== undefined) setTab(requestedTab.tab)
-  }, [requestedTab?.token, requestedTab?.tab])
+    setLateNotice(null)
+  }, [tab])
+  useEffect(() => {
+    if (requestedTab === undefined) return
+    if (requestedTab.tab === 'qq' && onOpenQq !== undefined) {
+      onOpenQq()
+      return
+    }
+    setTab(requestedTab.tab)
+  }, [onOpenQq, requestedTab?.token, requestedTab?.tab])
   const resource = useResource<'avenlolifestyle'>(
     active ? lifestyleAddress(day, month, revision + refreshKey) : '',
   )
@@ -155,6 +169,10 @@ export function CompanionLifestyle({
     companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
   ), [companionActions, day, t])
   const handleRefresh = useCallback(() => { setRevision(value => value + 1) }, [])
+  const handleOpenQqTab = useCallback(() => {
+    if (onOpenQq !== undefined) onOpenQq()
+    else setTab('qq')
+  }, [onOpenQq])
   const availableSessions = sessionOptions ?? companionActions?.listRootSessions?.()
   const watchAmbient = companionActions?.watchAmbient
   const ambientOverview = companionActions?.ambientOverview
@@ -215,6 +233,9 @@ export function CompanionLifestyle({
   }, [day, active])
 
   const life = resource.value?.life
+  const lifestyleDataMissing = active
+    && resource.status === 'live'
+    && (tab === 'body' ? resource.value?.body === undefined : resource.value?.life === undefined)
   const nowSummary = ambient && formatNowSummary(
     ambient,
     ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
@@ -227,17 +248,19 @@ export function CompanionLifestyle({
   const nowHour = new Date().getHours()
   const missingTodayDiary = life !== undefined && life.settings.diaryEnabled && !life.diary.some(item => item.date === day)
   const missingTomorrowPlan = life !== undefined && life.settings.dayplanEnabled && life.tomorrow?.date !== tomorrow
-  const showLatePrompt = ready && nowHour >= 21 && (missingTodayDiary || missingTomorrowPlan)
+  const showLateDiary = missingTodayDiary && tab !== 'life'
+  const showLatePlan = missingTomorrowPlan && tab !== 'schedule'
+  const showLatePrompt = ready && nowHour >= 21 && (showLateDiary || showLatePlan)
   const latePromptSection = (showLatePrompt || lateNotice !== null) ? <>
     {showLatePrompt && <div className={css.actions} data-avenlo-late-prompt="">
-      {missingTodayDiary && <>
+      {showLateDiary && <>
         <span className={css.note}>{t('lifeLatePromptDiary')}</span>
         <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
           onClick={handleLateDiaryClick}>
           {t('lifeLateGenerateDiary')}
         </Button>
       </>}
-      {missingTomorrowPlan && <>
+      {showLatePlan && <>
         <span className={css.note}>{t('lifeLatePromptPlan')}</span>
         <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
           onClick={handleLatePlanClick}>
@@ -249,11 +272,11 @@ export function CompanionLifestyle({
   </> : null
 
   return <>
-    <SegmentedControl id={tabId} label={t('companionNavigation')} className={css.lifeTabs} value={tab} onChange={setTab} options={[
+    <SegmentedControl id={tabId} label={t('lifeSubNavigation')} className={css.lifeTabs} value={tab} onChange={setTab} options={[
       { value: 'life', label: t('lifeDiaryReview') },
       { value: 'schedule', label: t('lifeRoutine') },
       { value: 'body', label: t('lifeBodyNow') },
-      { value: 'qq', label: t('lifeQqCompanion') },
+      ...(onOpenQq === undefined ? [{ value: 'qq' as const, label: t('lifeQqCompanion') }] : []),
     ]} />
     {tab !== 'qq' && <>
       {ambient !== undefined && !currentInPlan ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
@@ -298,6 +321,17 @@ export function CompanionLifestyle({
       </section> : null}
     </>}
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
+      {tab !== 'qq' && lifestyleDataMissing && (
+        <section className={css.nowStrip} aria-label={t('lifePersonaMissingTitle')} data-avenlo-lifestyle-empty="">
+          <strong>{t('lifePersonaMissingTitle')}</strong>
+          <p className={css.note}>{t('lifePersonaMissingDesc')}</p>
+          <div className={css.actions}>
+            <Button size="sm" variant="outline" onClick={handleOpenQqTab}>
+              {t('lifeQqCompanion')}
+            </Button>
+          </div>
+        </section>
+      )}
       <LifestylePanels
         active={active}
         tab={tab}
@@ -308,6 +342,7 @@ export function CompanionLifestyle({
         loading={resource.status === 'loading' || resource.status === 'none'}
         error={error}
         t={t}
+        {...locale === undefined ? {} : { locale }}
         ready={ready}
         canGenerate={hasGenerate}
         {...actionSessionId === undefined ? {} : { actionSessionId }}

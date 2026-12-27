@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup as cleanupDom, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup as cleanupDom, fireEvent, render, screen, within } from '@testing-library/react'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
@@ -92,6 +92,7 @@ function renderSettingsWithWorkspaces(
   binding: ReturnType<typeof createMemoryEmbeddingSettings>,
   workspaces: readonly WorkspaceView[],
   readStorageDir?: (signal?: AbortSignal) => Promise<string | undefined>,
+  retryConfig?: () => void | Promise<void>,
 ): void {
   function Harness() {
     const useEmbeddingSettings = <R,>(selector: (state: ReturnType<typeof binding.store.getSnapshot>) => R): R =>
@@ -101,6 +102,7 @@ function renderSettingsWithWorkspaces(
         t={t as never}
         embedding={binding.actions}
         useEmbeddingSettings={useEmbeddingSettings}
+        {...(retryConfig === undefined ? {} : { retryConfig })}
         {...(readStorageDir === undefined ? {} : { readStorageDir })}
         useWorkspaces={selector => selector({
           phase: 'ready',
@@ -214,16 +216,16 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     selectApiProvider(zh.memoryModeLocalChoice)
     expect(screen.getByText(zh.memoryPendingChanges).closest('[role="status"]')).not.toBeNull()
     expect(screen.queryByText(zh.memoryAuthorizationGroup)).toBeNull()
+    expect(screen.getByText(zh.memoryRecallModelFirstOfflineDesc)).toBeTruthy()
+    expect(screen.queryByText(/云端/)).toBeNull()
     const endpointInput = screen.getByLabelText(zh.memoryLocalEndpoint)
     const modelInput = screen.getByLabelText(zh.memoryLocalModel)
-    const dimsInput = screen.getByLabelText(zh.memoryLocalDimensions)
 
     fireEvent.change(endpointInput, { target: { value: 'https://api.openai.com/v1' } })
     fireEvent.change(modelInput, { target: { value: 'bge-m3' } })
     expect(binding.store.getSnapshot().invalid).toBe(true)
 
     fireEvent.change(endpointInput, { target: { value: 'http://127.0.0.1:11434/v1' } })
-    fireEvent.change(dimsInput, { target: { value: '1024' } })
     expect(binding.store.getSnapshot().invalid).toBe(false)
 
     await act(async () => {
@@ -232,16 +234,17 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     expect(mutations).toHaveLength(1)
     expect(form.getSnapshot().value).toEqual({
       embeddingMode: 'local',
-      localEmbedding: { endpoint: 'http://127.0.0.1:11434/v1', model: 'bge-m3', dimensions: 1024 },
+      localEmbedding: { endpoint: 'http://127.0.0.1:11434/v1', model: 'bge-m3' },
     })
     expect(screen.getAllByRole('status')[0]?.textContent).toContain(zh.memoryStatusLocal)
 
     // Switch to Bailian provider under API mode: verify explicit query privacy notice and 3-scope checkboxes
     selectApiProvider(zh.memoryModeBailianChoice)
+    expect(screen.getByText(zh.memoryRecallModelFirstDesc)).toBeTruthy()
     const privacyText = screen.getByText(zh.memoryBailianPrivacyNotice).textContent ?? ''
-    expect(privacyText).toContain('查询词')
-    expect(privacyText).toContain('未勾选范围不用于该服务')
-    expect(privacyText).toContain('对话模型辅助由上方单独控制')
+    expect(privacyText).toContain('查找词')
+    expect(privacyText).toContain('未勾选的范围不会发出去')
+    expect(privacyText).toContain('单独控制')
 
     fireEvent.click(screen.getByRole('checkbox', { name: zh.memoryAuthorizeGlobal }))
     fireEvent.click(screen.getByRole('checkbox', { name: /允许工作区「Avenlo Core」/u }))
@@ -263,7 +266,6 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     // without erasing saved localEmbedding.
     selectApiProvider(zh.memoryModeLocalChoice)
     fireEvent.change(screen.getByLabelText(zh.memoryLocalEndpoint), { target: { value: 'https://blocked.example.com/v1' } })
-    fireEvent.change(screen.getByLabelText(zh.memoryLocalDimensions), { target: { value: '0' } })
     expect(binding.store.getSnapshot().invalid).toBe(true)
 
     fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeLexicalChoice }))
@@ -275,7 +277,6 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     expect(form.getSnapshot().value?.localEmbedding).toEqual({
       endpoint: 'http://127.0.0.1:11434/v1',
       model: 'bge-m3',
-      dimensions: 1024,
     })
   })
 
@@ -318,15 +319,48 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
 
     const view = render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
-    expect(screen.getByText(zh.memoryBadgeLexical)).toBeTruthy()
+    // Normal lexical mode omits always-on technical badge
+    expect(screen.queryByText(zh.memoryBadgeLexical)).toBeNull()
 
+    // Degraded / unauthorized warning mode surfaces the status badge
     currentData = { ...baseOverview, embeddingMode: 'bailian', recallMode: 'hybrid-configured', bailianAuthorized: false }
     view.rerender(<MemoryEntry {...props} />)
     expect(screen.getByText(zh.memoryBadgeBailianNoScope)).toBeTruthy()
 
+    // Healthy authorized mode hides the badge again
     currentData = { ...baseOverview, embeddingMode: 'bailian', recallMode: 'hybrid-configured', bailianAuthorized: true }
     view.rerender(<MemoryEntry {...props} />)
-    expect(screen.getByText(zh.memoryBadgeBailian)).toBeTruthy()
+    expect(screen.queryByText(zh.memoryBadgeBailian)).toBeNull()
+    view.unmount()
+
+    const populated: MemoryPageView = {
+      ...baseOverview,
+      approvedTotal: 1,
+      approved: [{
+        id: 'mem-1' as MemoryId,
+        text: '测试记忆',
+        category: 'user_fact',
+        domain: 'daily',
+        scope: { kind: 'global' },
+        source: 'manual',
+        confidence: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        evidence: [],
+      } as never],
+    }
+    const emptyPage = render(<MemoryEntry {...props} presentation="page" useResource={(() => ({ status: 'live' as const, value: baseOverview, failure: undefined })) as MemoryEntryProps['useResource']} />)
+    expect(screen.queryByText(zh.memoryEmbeddingModeLabel)).toBeNull()
+    expect(screen.queryByText(zh.memoryBadgeLexical)).toBeNull()
+    emptyPage.rerender(<MemoryEntry {...props} presentation="page" useResource={(() => ({ status: 'live' as const, value: { ...baseOverview, embeddingMode: 'bailian', recallMode: 'hybrid-configured', bailianAuthorized: false }, failure: undefined })) as MemoryEntryProps['useResource']} />)
+    expect(screen.getByText(zh.memoryBadgeBailianNoScope)).toBeTruthy()
+    emptyPage.unmount()
+
+    render(<MemoryEntry {...props} presentation="page" useResource={(() => ({ status: 'live' as const, value: populated, failure: undefined })) as MemoryEntryProps['useResource']} />)
+    fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
+    // Healthy lexical mode omits always-on technical badge from the search row
+    expect(document.querySelector('[data-memory-recall-badge]')).toBeNull()
+    expect(screen.queryByText(zh.memoryBadgeLexical)).toBeNull()
   })
 
   it('removes redundant headings/hints and keeps multi-workspace authorization checkboxes usable inside a scrollable list', async () => {
@@ -429,22 +463,92 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       zh.memoryEmbeddingModeLabel, zh.memoryRecallStrategyLabel, zh.memoryStorageGroup,
     ])
     expect(screen.queryByText(zh.memoryAuthorizationGroup)).toBeNull()
-    expect(screen.getByText(zh.memoryRecallModelFirstDesc).textContent).toContain('云端模型')
+    expect(screen.getByText(zh.memoryRecallModelFirstOfflineDesc)).toBeTruthy()
+    expect(screen.queryByText(/云端/)).toBeNull()
     expect(screen.queryByText(/完全离线/)).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.getByTitle('C:\\Users\\demo\\.dsh\\avenlo\\memory')).toBeTruthy()
+    const storagePathNode = screen.getByTitle('C:\\Users\\demo\\.dsh\\avenlo\\memory')
+    expect(storagePathNode).toBeTruthy()
     const save = screen.getByRole('button', { name: zh.memorySettingsSave })
     expect(screen.getByText(zh.memoryStorageFilesHeading).compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCacheTitle)).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCompanionTitle)).toBeTruthy()
     expect(screen.queryByText('memory-ops.jsonl')).toBeNull()
-    const backup = screen.getByText(zh.memoryStorageFilesHeading)
-    expect(backup.closest('details')?.open).toBe(false)
-    fireEvent.click(backup)
-    expect(backup.closest('details')?.open).toBe(true)
+    expect(document.querySelectorAll('details')).toHaveLength(0)
+    expect(document.querySelectorAll('a')).toHaveLength(0)
     fireEvent.click(screen.getByRole('tab', { name: zh.memoryRecallLexicalOnly }))
     expect(screen.getByText(zh.memoryRecallLexicalOnlyDesc)).toBeTruthy()
-    expect(screen.queryByText(zh.memoryRecallModelFirstDesc)).toBeNull()
+    expect(screen.queryByText(zh.memoryRecallModelFirstOfflineDesc)).toBeNull()
+  })
+
+  it('renders loading, pending-timeout with retry, unavailable, and storage error/timeout states without blanking', async () => {
+    vi.useFakeTimers()
+    try {
+      const storageDirFn = vi.fn<(signal?: AbortSignal) => Promise<string | undefined>>()
+        .mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'))
+        .mockImplementationOnce(() => new Promise<string | undefined>(() => {}))
+        .mockResolvedValueOnce('C:\\Users\\demo\\.dsh\\avenlo\\memory')
+
+      let currentStatus: ConfigFormSnapshot<MemoryProfileConfig>['status'] = 'loading'
+      const listeners = new Set<() => void>()
+      const statusForm: ConfigForm<MemoryProfileConfig> = {
+        getSnapshot: () => ({
+          status: currentStatus,
+          writable: true,
+          revision: 1,
+          value: currentStatus === 'ready' ? {} : undefined,
+          base: {},
+          user: {},
+        }),
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        set: vi.fn(),
+        unset: vi.fn(),
+        mutate: vi.fn(async () => true),
+      }
+      const binding = createMemoryEmbeddingSettings(statusForm)
+      disposers.push(() => { binding.dispose() })
+
+      const retryConfig = vi.fn()
+      await act(async () => {
+        renderSettingsWithWorkspaces(binding, [], storageDirFn, retryConfig)
+      })
+      expect(screen.getByText(zh.memorySettingsLoading)).toBeTruthy()
+      expect(screen.getByText(zh.memoryStorageReadAborted)).toBeTruthy()
+
+      // Retry storage directory into a pending promise -> timeout hint appears after 10s
+      const storageRetry = screen.getAllByRole('button', { name: zh.memorySettingsRetry })[0]!
+      fireEvent.click(storageRetry)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+      })
+      expect(screen.getByText(zh.memorySettingsPendingTimeout)).toBeTruthy()
+      expect(screen.getByText(zh.memoryStoragePendingTimeout)).toBeTruthy()
+
+      // Clicking the form timeout Retry button invokes real config refetch (retryConfig)
+      const formTimeoutCard = screen.getByText(zh.memorySettingsPendingTimeout).closest('section')!
+      fireEvent.click(within(formTimeoutCard).getByRole('button', { name: zh.memorySettingsRetry }))
+      expect(retryConfig).toHaveBeenCalledTimes(1)
+
+      // Unavailable state renders explicit unavailable message and storage card
+      await act(async () => {
+        currentStatus = 'unavailable'
+        for (const listener of listeners) listener()
+      })
+      expect(screen.getByText(zh.memorySettingsUnavailable)).toBeTruthy()
+      expect(screen.getByText(zh.memoryStorageGroup)).toBeTruthy()
+
+      // Transitioning to ready recovers full settings controls
+      await act(async () => {
+        currentStatus = 'ready'
+        for (const listener of listeners) listener()
+      })
+      expect(screen.getByRole('heading', { name: zh.memoryEmbeddingModeLabel })).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

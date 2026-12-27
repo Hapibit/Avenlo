@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { addAbortListener } from 'node:events'
 import { isAbsolute, join } from 'node:path'
+import { toAbortError } from '../abort-error.ts'
 import { QueryEmbeddingCache } from '../embedding-cache.ts'
+import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import { isKnowledgeVector, type KnowledgeEmbeddingProvider } from '../local-embedding.ts'
 import type { DocumentSliceRequest } from '../parsers.ts'
 import { type KnowledgeRerankProvider, RERANK_TIMEOUT_MS } from '../rerank.ts'
@@ -27,6 +30,131 @@ import {
 /** Request-scoped query-embedding deduplication across multi-library RAGLite searches. */
 export interface RagliteSearchBatchScope {
   readonly embedCache: Map<string, Promise<readonly number[] | undefined>>
+}
+
+interface SharedBatchEmbedFlight {
+  readonly controller: AbortController
+  promise: Promise<readonly number[] | undefined>
+  waiters: number
+  settled: boolean
+}
+
+const sharedBatchEmbedFlights = new WeakMap<RagliteSearchBatchScope, Map<string, SharedBatchEmbedFlight>>()
+
+function getBatchFlights(batchScope: RagliteSearchBatchScope): Map<string, SharedBatchEmbedFlight> {
+  let flights = sharedBatchEmbedFlights.get(batchScope)
+  if (flights === undefined) {
+    flights = new Map()
+    sharedBatchEmbedFlights.set(batchScope, flights)
+  }
+  return flights
+}
+
+function awaitSharedBatchEmbed(
+  batchScope: RagliteSearchBatchScope,
+  cacheKey: string,
+  provider: KnowledgeEmbeddingProvider,
+  query: string,
+  callerSignal: AbortSignal,
+): Promise<readonly number[] | undefined> {
+  callerSignal.throwIfAborted()
+  const cached = batchScope.embedCache.get(cacheKey)
+  if (cached !== undefined) {
+    return new Promise<readonly number[] | undefined>((resolve, reject) => {
+      let done = false
+      const cleanup = addAbortListener(callerSignal, () => {
+        if (done) return
+        done = true
+        reject(toAbortError(callerSignal))
+      })
+      cached.then(
+        (vector) => {
+          if (done) return
+          done = true
+          cleanup[Symbol.dispose]()
+          resolve(vector)
+        },
+        (error: unknown) => {
+          if (batchScope.embedCache.get(cacheKey) === cached) {
+            batchScope.embedCache.delete(cacheKey)
+          }
+          if (done) return
+          done = true
+          cleanup[Symbol.dispose]()
+          reject(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    })
+  }
+
+  const flights = getBatchFlights(batchScope)
+  let flight = flights.get(cacheKey)
+  if (flight === undefined) {
+    const controller = new AbortController()
+    const created: SharedBatchEmbedFlight = {
+      controller,
+      promise: Promise.resolve(undefined),
+      waiters: 0,
+      settled: false,
+    }
+    const promise = (async (): Promise<readonly number[] | undefined> => {
+      try {
+        const [embedded] = await provider.embed([query], controller.signal)
+        const vector = usableVector(embedded) ? embedded : undefined
+        if (vector !== undefined && !controller.signal.aborted) {
+          batchScope.embedCache.set(cacheKey, Promise.resolve(vector))
+        }
+        return vector
+      } finally {
+        created.settled = true
+        if (flights.get(cacheKey) === created) {
+          flights.delete(cacheKey)
+        }
+      }
+    })()
+    void promise.catch((error: unknown) => {
+      if (created.waiters > 0 || controller.signal.aborted) return
+      reportKnowledgeUnexpectedFallback('raglite-batch-embed-inflight', error, undefined, true)
+    })
+    created.promise = promise
+    flight = created
+    flights.set(cacheKey, flight)
+  }
+
+  const activeFlight = flight
+  activeFlight.waiters += 1
+  return new Promise<readonly number[] | undefined>((resolve, reject) => {
+    let done = false
+    const releaseWaiter = (abortReason?: Error): void => {
+      if (done) return
+      done = true
+      abortCleanup[Symbol.dispose]()
+      activeFlight.waiters -= 1
+      if (activeFlight.waiters === 0 && !activeFlight.settled) {
+        if (flights.get(cacheKey) === activeFlight) {
+          flights.delete(cacheKey)
+        }
+        activeFlight.controller.abort(abortReason)
+      }
+    }
+    const abortCleanup = addAbortListener(callerSignal, () => {
+      const reason = toAbortError(callerSignal)
+      releaseWaiter(reason)
+      reject(reason)
+    })
+    activeFlight.promise.then(
+      (vector) => {
+        if (done) return
+        releaseWaiter()
+        resolve(vector)
+      },
+      (error: unknown) => {
+        if (done) return
+        releaseWaiter()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      },
+    )
+  })
 }
 
 /** Async-scoped batch cache shared by parallel per-library searches in one multi-library query. */
@@ -237,18 +365,7 @@ export function createNodeRagliteEngine(
     return queryEmbeddingCache.getOrFetch(provider.modelKey, query, async (fetchSignal) => {
       if (batchScope !== undefined) {
         const cacheKey = `${provider.modelKey}\0${query}`
-        let pending = batchScope.embedCache.get(cacheKey)
-        if (pending === undefined) {
-          pending = provider.embed([query], fetchSignal).then(
-            ([embedded]) => (usableVector(embedded) ? embedded : undefined),
-            (error: unknown) => {
-              if (fetchSignal.aborted) throw error
-              return undefined
-            },
-          )
-          batchScope.embedCache.set(cacheKey, pending)
-        }
-        return pending
+        return awaitSharedBatchEmbed(batchScope, cacheKey, provider, query, fetchSignal)
       }
       const [embedded] = await provider.embed([query], fetchSignal)
       return usableVector(embedded) ? embedded : undefined

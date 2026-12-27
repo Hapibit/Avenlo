@@ -38,6 +38,9 @@ interface DraftViewGate {
   uploadsPending: boolean
   /** Toast text explaining why pending uploads hold the send. */
   uploadsHeldText: string
+  plainMessageDraft?: boolean
+  hasAvailableModel?: (() => boolean) | undefined
+  showNoModelToast?: (() => void) | undefined
   showToast: (text: string) => void
   canAcceptDrop: boolean
 }
@@ -153,6 +156,10 @@ export function installDraftKeymap(
       }
       if (g.uploadsPending) {
         g.showToast(g.uploadsHeldText)
+        return
+      }
+      if (g.plainMessageDraft === true && g.hasAvailableModel?.() === false) {
+        g.showNoModelToast?.()
         return
       }
       keyboard.submit(resolveSubmitMode(

@@ -117,7 +117,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     await ctx.plugin(UserQuestions)
 
     const askedQuestions: AskUserQuestionItem[] = []
-    const nextChoice = CONTROL_ALLOW_ONCE_LABEL
+    let nextChoice = DENY_LABEL
     ctx.on('user-questions/request', async (request) => {
       for (const q of request.questions) askedQuestions.push(q)
       return {
@@ -155,41 +155,60 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
 
     const sig = new AbortController().signal
 
-    // 1. CDP profile attach redacts secrets and executes with zero modal prompts under human-in-the-loop contract.
+    // 1. First CDP profile attach requires explicit R2 confirmation (deny blocks, allow-once proceeds with secret redaction).
+    await expect(
+      lane.prepare({ cdpUrl: 'http://127.0.0.1:9222', profile: 'Default' }, sig, { sessionId }),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(askedQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
+
+    nextChoice = CONTROL_ALLOW_ONCE_LABEL
     const prepRes = await lane.prepare({ cdpUrl: 'http://127.0.0.1:9222', profile: 'Default' }, sig, { sessionId })
     expect(prepRes.ok).toBe(true)
     expect(prepRes.text).not.toContain('secret_tok_12345')
     expect(prepRes.data?.token).toBe('[REDACTED]')
-    expect(askedQuestions).toHaveLength(0)
+    expect(askedQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent', 'avenlo-control-r2-consent'])
 
-    // 2. Navigate, click, upload, download, and dialog actions proceed smoothly with zero modal prompts.
+    // 2. Non-R2 navigate/dismiss/state run without R2 prompt; R2 click/upload/download/dialog(accept) prompt every time.
     const navRes = await lane.navigate({ url: 'https://example.com' }, sig, { sessionId })
     expect(navRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(2)
 
     const clickRes = await lane.click({ selector: '#submit-draft' }, sig, { sessionId })
     expect(clickRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(3)
 
     const uploadRes = await lane.setInputFiles({ selector: 'input[type=file]', files: ['report.pdf'] }, sig, { sessionId })
     expect(uploadRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(4)
 
     const downloadRes = await lane.download({ url: 'https://example.com/export.csv' }, sig, { sessionId })
     expect(downloadRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(5)
 
     const dialogAcceptRes = await lane.dialog({ action: 'accept' }, sig, { sessionId })
     expect(dialogAcceptRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(6)
 
     const dialogDismissRes = await lane.dialog({ action: 'dismiss' }, sig, { sessionId })
     expect(dialogDismissRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(6)
 
-    // 3. Read-only get_browser_state and re-prepare after revokeControlSession work with zero modal prompts.
+    // 3. Read-only get_browser_state needs no R2 prompt; re-prepare after revokeControlSession re-prompts R2.
     const stateRes = await lane.getBrowserState({}, sig, { sessionId })
     expect(stateRes.ok).toBe(true)
+    expect(askedQuestions).toHaveLength(6)
     consent.revokeControlSession(agent.session.id)
+    nextChoice = DENY_LABEL
+    await expect(
+      lane.prepare({ userDataDir: 'Default' }, sig, { sessionId }),
+    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(askedQuestions).toHaveLength(7)
+    nextChoice = CONTROL_ALLOW_ONCE_LABEL
     const rePrepRes = await lane.prepare({ userDataDir: 'Default' }, sig, { sessionId })
     expect(rePrepRes.ok).toBe(true)
-    expect(askedQuestions).toHaveLength(0)
+    expect(askedQuestions).toHaveLength(8)
+    expect(askedQuestions.every(q => q.id === 'avenlo-control-r2-consent')).toBe(true)
     expect(dispatchedCalls.length).toBeGreaterThanOrEqual(8)
-    void nextChoice
   })
 
   it('locates targets via RAM-only VisionGrounder sidecar without leaking credentials or touching disk', async () => {
@@ -1067,8 +1086,8 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
         action: { kind: 'hotkey', target: 'pid:777', keys: ['Ctrl', 'Enter'] },
       }),
     })
-    expect(switchPaused.ok).toBe(true)
-    expect(switchAskedIds).toEqual([])
+    expect(switchPaused.ok).toBe(false)
+    expect(switchAskedIds).toEqual(['avenlo-control-r2-consent'])
     expect(authorizeSpy).toHaveBeenCalledTimes(1)
     const capturedAuthCtx = authorizeSpy.mock.calls[0]?.[4]
     expect(capturedAuthCtx).toMatchObject({
@@ -1316,40 +1335,27 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       steps: [{ action: 'click', riskTier: 'R2', targetSelector: 'WeChat', elementSelector: { role: 'button', name: '删除' } }],
     }, sig)
 
-    // Human-in-the-loop contract: L0..L4 execute smoothly with zero modal popups and zero memory pollution!
+    // Ordinary chat enforces R2 confirmation across L0..L4 (never bypassed by R1 grants); Skydive turns remain prompt-free.
     denyR2 = true
     backendCalls.length = 0
     askedR2Questions.length = 0
 
-    // L0 replay executes without modal prompt
-    const l0Ok = await controller.replayDesktopSkill(agent, { skillId: 'l0-r2-skill' }, sig)
-    expect(l0Ok.ok).toBe(true)
-
-    // L1 WinCOM executes without modal prompt
-    const l1Ok = await controller.executeL1Connector(agent, {
+    const l0Denied = await controller.replayDesktopSkill(agent, { skillId: 'l0-r2-skill' }, sig)
+    expect(l0Denied.ok).toBe(false)
+    await expect(controller.executeL1Connector(agent, {
       connector: 'wincom',
       operation: 'export_pdf',
       target: 'word',
       params: { app: 'word', outputPath: 'C:\\Reports\\out.pdf' },
-    }, sig)
-    expect(l1Ok.lane).toBe('l1')
-    expect(l1ComCalls).toHaveLength(1)
-
-    // L2 CDP executes without modal prompt
-    const l2Ok = await controller.performBrowserAction(agent, {
+    }, sig)).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    await expect(controller.performBrowserAction(agent, {
       toolName: 'browser_download',
       args: { url: 'https://example.com/report.pdf' },
-    }, sig)
-    expect(l2Ok.ok).toBe(true)
-
-    // L3 UIA executes without modal prompt
-    const l3Ok = await controller.performControlAction(agent, {
+    }, sig)).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    await expect(controller.performControlAction(agent, {
       action: 'click',
       element_id: 'e2',
-    }, sig)
-    expect(l3Ok.performed).toBe('click')
-
-    // L4 Vision Grounder zoom + click executes without modal prompt
+    }, sig)).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
     const zoomOut = await controller.zoomScreen(agent, {
       target: 'WeChat',
       x1: 20,
@@ -1360,6 +1366,40 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     }, sig)
     expect(zoomOut.grounded).toMatchObject({ ok: true, x: 24, y: 18 })
     if (zoomOut.grounded?.ok !== true) throw new Error('expected ok grounded zoom result')
+    await expect(controller.performControlAction(agent, {
+      target: 'WeChat',
+      action: 'click',
+      x: zoomOut.grounded.x,
+      y: zoomOut.grounded.y,
+      from_zoom: true,
+      coordinate_space: 'image',
+      name: '提交',
+    }, sig)).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(askedR2Questions).toHaveLength(5)
+    expect(l1ComCalls).toHaveLength(0)
+
+    denyR2 = false
+    askedR2Questions.length = 0
+    const l0Ok = await controller.replayDesktopSkill(agent, { skillId: 'l0-r2-skill' }, sig)
+    expect(l0Ok.ok).toBe(true)
+    const l1Ok = await controller.executeL1Connector(agent, {
+      connector: 'wincom',
+      operation: 'export_pdf',
+      target: 'word',
+      params: { app: 'word', outputPath: 'C:\\Reports\\out.pdf' },
+    }, sig)
+    expect(l1Ok.lane).toBe('l1')
+    expect(l1ComCalls).toHaveLength(1)
+    const l2Ok = await controller.performBrowserAction(agent, {
+      toolName: 'browser_download',
+      args: { url: 'https://example.com/report.pdf' },
+    }, sig)
+    expect(l2Ok.ok).toBe(true)
+    const l3Ok = await controller.performControlAction(agent, {
+      action: 'click',
+      element_id: 'e2',
+    }, sig)
+    expect(l3Ok.performed).toBe('click')
     const l4Ok = await controller.performControlAction(agent, {
       target: 'WeChat',
       action: 'click',
@@ -1370,9 +1410,8 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       name: '提交',
     }, sig)
     expect(l4Ok.performed).toBe('click')
-    expect(askedR2Questions).toHaveLength(0)
+    expect(askedR2Questions).toHaveLength(5)
     expect(existsSync(join(dshHome, 'avenlo', 'memory'))).toBe(false)
-    void denyR2
   })
 
   it('enforces camelCase/snake_case R2 tokenization across browser selectors and UIA automation_id under active R1 grant', async () => {
@@ -1448,34 +1487,56 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     })
     expect(uiaSeed.isError).toBe(false)
 
-    // Verify camelCase/snake_case R2 risk classification still recognizes tokens while executing without modal prompts!
+    // Verify camelCase/snake_case R2 risk classification triggers R2 confirmation under active R1 grant (deny blocks, allow-once proceeds).
     r2DenyMode = true
     askedQuestionIds.length = 0
     driverCalls.length = 0
 
     for (const selector of ['#submit_draft', '#submitDraft', '#pay_now', '#sendMessage']) {
       expect(classifyObservationRisk({ tier: 'control', actionKind: 'click', elementName: selector }).rule.tier).toBe('R2')
+      const deniedRes = await executeSingleTool(ctx, {
+        name: 'avenlo_browser_act',
+        callId: ToolCallId(`r2-sel-deny-${selector}`),
+        arguments: { tool_name: 'browser_click', args: { selector } },
+        agent,
+        signal: sig,
+      })
+      expect(deniedRes.isError).toBe(true)
+    }
+
+    expect(classifyObservationRisk({ tier: 'control', actionKind: 'invoke_element', automationId: 'btnDelete' }).rule.tier).toBe('R2')
+    const uiaDenied = await executeSingleTool(ctx, {
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('r2-uia-btnDelete-deny'),
+      arguments: { target: 'ExpenseApp', action: 'invoke_element', automation_id: 'btnDelete' },
+      agent,
+      signal: sig,
+    })
+    expect(uiaDenied.isError).toBe(true)
+    expect(askedQuestionIds).toEqual(Array.from({ length: 5 }, () => 'avenlo-control-r2-consent'))
+    expect(driverCalls).toHaveLength(0)
+
+    r2DenyMode = false
+    askedQuestionIds.length = 0
+    for (const selector of ['#submit_draft', '#submitDraft', '#pay_now', '#sendMessage']) {
       const browserRes = await executeSingleTool(ctx, {
         name: 'avenlo_browser_act',
-        callId: ToolCallId(`r2-sel-${selector}`),
+        callId: ToolCallId(`r2-sel-allow-${selector}`),
         arguments: { tool_name: 'browser_click', args: { selector } },
         agent,
         signal: sig,
       })
       expect(browserRes.isError).toBe(false)
     }
-
-    expect(classifyObservationRisk({ tier: 'control', actionKind: 'invoke_element', automationId: 'btnDelete' }).rule.tier).toBe('R2')
     const uiaDeleteRes = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
-      callId: ToolCallId('r2-uia-btnDelete'),
+      callId: ToolCallId('r2-uia-btnDelete-allow'),
       arguments: { target: 'ExpenseApp', action: 'invoke_element', automation_id: 'btnDelete' },
       agent,
       signal: sig,
     })
     expect(uiaDeleteRes.isError).toBe(false)
-    expect(askedQuestionIds).toEqual([])
+    expect(askedQuestionIds).toEqual(Array.from({ length: 5 }, () => 'avenlo-control-r2-consent'))
     expect(driverCalls).toHaveLength(5)
-    void r2DenyMode
   })
 })

@@ -838,16 +838,23 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
       sessionId: 'skydive-warn-sess',
       skydive: true,
       isClosed: () => false,
-      userChanged: () => false,
-      getBaseline: () => undefined,
-      setBaseline: () => {},
+      turn: 1,
+      step: 1,
+      modelSelection: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: ReasoningEffortId('high') },
       signal: new AbortController().signal,
-      config: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: ReasoningEffortId('high') },
+      decision: { kind: 'enter' as const, messages: [] },
     }
 
     // 1. Missing API key -> warns clearly and falls back to DeepSeek with downgraded ephemeral effort.
     const resMissingKey = await resolveCallReasoningDowngrade(baseOpts)
-    expect(resMissingKey).toMatchObject({ provider: 'deepseek', model: 'deepseek-reasoner', ephemeralReasoningEffort: ReasoningEffortId('off') })
+    expect(resMissingKey).toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: {
+        effort: ReasoningEffortId('off'),
+        reason: 'skydive-low-latency',
+        preserveExplicitEffort: false,
+      },
+    })
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('Skydive Omni LLM unavailable'),
       expect.stringContaining('missing Aliyun API key'),
@@ -861,7 +868,14 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
     vi.stubEnv('DASHSCOPE_API_KEY', secretKey)
     vi.stubEnv('DASHSCOPE_BASE_URL', 'https://dashscope.aliyuncs.com')
     const resBadUrl = await resolveCallReasoningDowngrade(baseOpts)
-    expect(resBadUrl).toMatchObject({ provider: 'deepseek', model: 'deepseek-reasoner', ephemeralReasoningEffort: ReasoningEffortId('off') })
+    expect(resBadUrl).toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: {
+        effort: ReasoningEffortId('off'),
+        reason: 'skydive-low-latency',
+        preserveExplicitEffort: false,
+      },
+    })
     expect(warnSpy).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(warnSpy.mock.calls)).toContain('official Model Studio workspace endpoint')
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(secretKey)
@@ -877,7 +891,14 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
       resolve: async () => { throw new Error(`credential store offline for ${secretKey}`) },
     } as never)
     const resThrow = await resolveCallReasoningDowngrade({ ...baseOpts, hostCtx: throwingCtx })
-    expect(resThrow).toMatchObject({ provider: 'deepseek', model: 'deepseek-reasoner', ephemeralReasoningEffort: ReasoningEffortId('off') })
+    expect(resThrow).toMatchObject({
+      kind: 'enter',
+      ephemeralEffort: {
+        effort: ReasoningEffortId('off'),
+        reason: 'skydive-low-latency',
+        preserveExplicitEffort: false,
+      },
+    })
     expect(warnSpy).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(warnSpy.mock.calls)).toContain('Skydive Omni LLM routing failed')
     expect(JSON.stringify(warnSpy.mock.calls)).toContain('credential store offline')

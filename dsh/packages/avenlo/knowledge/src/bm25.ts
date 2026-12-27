@@ -479,6 +479,24 @@ export function tokenizeKnowledgeText(text: string, splitCompoundIdentifiers = t
   return tokens
 }
 
+function sliceUtf16Safe(text: string, rawStart: number, rawEnd: number): { readonly start: number; readonly end: number } {
+  let start = Math.max(0, Math.min(text.length, Math.trunc(rawStart)))
+  let end = Math.max(start, Math.min(text.length, Math.trunc(rawEnd)))
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start)
+    const prev = text.charCodeAt(start - 1)
+    if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+      start -= 1
+    }
+  }
+  while (end > start) {
+    const lastCode = text.charCodeAt(end - 1)
+    if (lastCode < 0xd800 || lastCode > 0xdbff) break
+    end -= 1
+  }
+  return { start, end }
+}
+
 /**
  * Return a bounded excerpt around the highest-priority matching query term or compound identifier.
  * @param text - Full chunk or document text.
@@ -532,12 +550,14 @@ export function buildSnippet(text: string, query: string): string {
   }
 
   if (matchIndex <= 0) {
-    return `${normalizedText.slice(0, MAX_SNIPPET_CHARS)}...`
+    const { end } = sliceUtf16Safe(normalizedText, 0, MAX_SNIPPET_CHARS)
+    return `${normalizedText.slice(0, end)}...`
   }
 
   const halfWindow = Math.floor(MAX_SNIPPET_CHARS / 2)
-  const start = Math.max(0, matchIndex - halfWindow)
-  const end = Math.min(normalizedText.length, start + MAX_SNIPPET_CHARS)
+  const rawStart = Math.max(0, matchIndex - halfWindow)
+  const rawEnd = Math.min(normalizedText.length, rawStart + MAX_SNIPPET_CHARS)
+  const { start, end } = sliceUtf16Safe(normalizedText, rawStart, rawEnd)
   const prefix = start > 0 ? '...' : ''
   const suffix = end < normalizedText.length ? '...' : ''
   return `${prefix}${normalizedText.slice(start, end)}${suffix}`

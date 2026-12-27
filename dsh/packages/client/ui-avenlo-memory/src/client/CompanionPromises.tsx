@@ -3,7 +3,7 @@ import type React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { LifeCommand } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { resolveDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import { lifestyleAddress } from './resource.ts'
@@ -16,6 +16,7 @@ export interface CompanionPromisesProps {
   active: boolean
   useResource: MemoryEntryProps['useResource']
   t: (key: MemoryKey, params?: Record<string, string | number>) => string
+  locale?: string | undefined
   companionActions?: MemoryEntryProps['companionActions']
   subscribeChanges?: MemoryChangeSubscription | undefined
   onPromisesChanged?: (() => void) | undefined
@@ -43,6 +44,7 @@ export function CompanionPromises({
   active,
   useResource,
   t,
+  locale = 'zh',
   companionActions,
   subscribeChanges,
   onPromisesChanged,
@@ -108,7 +110,7 @@ export function CompanionPromises({
     }
   }, [confirmRemoveId, livePromises])
 
-  const diaryLocale = detectDiaryLocale(t('close'))
+  const diaryLocale = resolveDiaryLocale(locale)
   const applyLife = companionActions?.applyLife
   const runPromiseAction = useCallback((id: string, command: LifeCommand, onSuccess?: () => void) => {
     if (applyLife === undefined) return
@@ -133,7 +135,7 @@ export function CompanionPromises({
       }
     })
   }, [applyLife, onPromisesChanged, t])
-  const updateStatus = useCallback((id: string, status: 'done' | 'missed') => {
+  const updateStatus = useCallback((id: string, status: 'pending' | 'done' | 'missed') => {
     runPromiseAction(id, { kind: 'promise-status', id, status }, () => {
       if (status === 'done') {
         clearCelebrationTimer()
@@ -167,6 +169,10 @@ export function CompanionPromises({
   const handleMarkMissedClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const id = event.currentTarget.dataset.promiseId
     if (id !== undefined) updateStatus(id, 'missed')
+  }, [updateStatus])
+  const handleUndoDoneClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    const id = event.currentTarget.dataset.promiseId
+    if (id !== undefined) updateStatus(id, 'pending')
   }, [updateStatus])
   const handleConfirmRemoveClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const id = event.currentTarget.dataset.promiseId
@@ -213,8 +219,56 @@ export function CompanionPromises({
     }
     return 0
   })
-  const pendingCount = promises.filter(item => item.status === 'pending').length
-  const overdueCount = promises.filter(isOverdue).length
+  const pendingPromises = orderedPromises.filter(item => item.status === 'pending')
+  const settledPromises = orderedPromises.filter(item => item.status !== 'pending')
+  const pendingCount = pendingPromises.length
+  const overdueCount = pendingPromises.filter(isOverdue).length
+
+  const renderPromiseRow = (promise: (typeof promises)[number]) => {
+    const overdue = isOverdue(promise)
+    return (
+      <li
+        key={promise.id}
+        className={css.row}
+        data-done={promise.status === 'done'}
+        data-overdue={overdue ? 'true' : undefined}
+      >
+        <div className={css.check}>
+          <span className={css.text}>{promise.text}</span>
+        </div>
+        <div className={css.rowMeta}>
+          {promise.dueAt > 0 && (
+            <span className={css.promiseDueReadout} data-overdue={overdue ? 'true' : undefined}>
+              {overdue && <span>{translateDiary(diaryLocale, 'promiseOverdueBadge')}</span>}
+              <span>{t('lifePromiseDueAt', { time: formatDueAt(promise.dueAt) })}</span>
+            </span>
+          )}
+          <span className={css.promiseStatusReadout} data-status={promise.status}>
+            {t(promise.status === 'done' ? 'lifeDone' : promise.status === 'missed' ? 'lifeMissed' : 'lifePending')}
+          </span>
+          <div className={css.rowActions}>
+            {promise.status === 'pending' && confirmRemoveId !== promise.id && <>
+              <Button size="sm" variant="outline" className={css.compactAction} disabled={busyId !== null}
+                data-promise-id={promise.id} onClick={handleMarkDoneClick}>{t('lifeMarkDone')}</Button>
+              <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
+                data-promise-id={promise.id} onClick={handleMarkMissedClick}>{t('lifeMarkMissed')}</Button>
+            </>}
+            {promise.status !== 'pending' && confirmRemoveId !== promise.id && (
+              <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
+                data-promise-id={promise.id} onClick={handleUndoDoneClick}>{t('lifeUndoPromiseDone')}</Button>
+            )}
+            {confirmRemoveId === promise.id ? <>
+              <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
+                data-promise-id={promise.id} onClick={handleConfirmRemoveClick}>{t('lifeConfirmRemove')}</Button>
+              <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
+                onClick={handleCancelRemoveClick}>{t('cancelSettings')}</Button>
+            </> : <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
+              data-promise-id={promise.id} onClick={handleRequestRemoveClick}>{t('lifeRemove')}</Button>}
+          </div>
+        </div>
+      </li>
+    )
+  }
 
   return <section className={css.card} aria-label={t('companionPromisesHeading')}>
     <header className={css.header}>
@@ -256,48 +310,23 @@ export function CompanionPromises({
         <Button size="sm" variant="outline" onClick={handleDismissError}>{t('close')}</Button>
       </div>
     )}
-    <ul className={css.list}>
-      {orderedPromises.map((promise) => {
-        const overdue = isOverdue(promise)
-        return (
-          <li
-            key={promise.id}
-            className={css.row}
-            data-done={promise.status === 'done'}
-            data-overdue={overdue ? 'true' : undefined}
-          >
-            <div className={css.check}>
-              <span className={css.text}>{promise.text}</span>
-            </div>
-            <div className={css.rowMeta}>
-              {promise.dueAt > 0 && (
-                <span className={css.promiseDueReadout} data-overdue={overdue ? 'true' : undefined}>
-                  {overdue && <span>{translateDiary(diaryLocale, 'promiseOverdueBadge')}</span>}
-                  <span>{t('lifePromiseDueAt', { time: formatDueAt(promise.dueAt) })}</span>
-                </span>
-              )}
-              <span className={css.promiseStatusReadout} data-status={promise.status}>
-                {t(promise.status === 'done' ? 'lifeDone' : promise.status === 'missed' ? 'lifeMissed' : 'lifePending')}
-              </span>
-              <div className={css.rowActions}>
-                {promise.status === 'pending' && confirmRemoveId !== promise.id && <>
-                  <Button size="sm" variant="outline" className={css.compactAction} disabled={busyId !== null}
-                    data-promise-id={promise.id} onClick={handleMarkDoneClick}>{t('lifeMarkDone')}</Button>
-                  <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
-                    data-promise-id={promise.id} onClick={handleMarkMissedClick}>{t('lifeMarkMissed')}</Button>
-                </>}
-                {confirmRemoveId === promise.id ? <>
-                  <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
-                    data-promise-id={promise.id} onClick={handleConfirmRemoveClick}>{t('lifeConfirmRemove')}</Button>
-                  <Button size="sm" variant="ghost" className={css.compactAction} disabled={busyId !== null}
-                    onClick={handleCancelRemoveClick}>{t('cancelSettings')}</Button>
-                </> : <Button size="sm" variant="ghost" className={`${css.compactAction} ${css.dangerAction}`} disabled={busyId !== null}
-                  data-promise-id={promise.id} onClick={handleRequestRemoveClick}>{t('lifeRemove')}</Button>}
-              </div>
-            </div>
-          </li>
-        )
-      })}
-    </ul>
+    {pendingPromises.length > 0 && (
+      <div className={css.group} data-promise-group="pending">
+        <div className={css.groupHeader}>
+          <span className={css.groupLabel}>{t('lifePromisesPendingGroup')}</span>
+          <span className={css.groupCount}>{pendingPromises.length}</span>
+        </div>
+        <ul className={css.list}>{pendingPromises.map(renderPromiseRow)}</ul>
+      </div>
+    )}
+    {settledPromises.length > 0 && (
+      <div className={css.group} data-promise-group="settled">
+        <div className={css.groupHeader}>
+          <span className={css.groupLabel}>{t('lifePromisesSettledGroup')}</span>
+          <span className={css.groupCount}>{settledPromises.length}</span>
+        </div>
+        <ul className={css.list}>{settledPromises.map(renderPromiseRow)}</ul>
+      </div>
+    )}
   </section>
 }

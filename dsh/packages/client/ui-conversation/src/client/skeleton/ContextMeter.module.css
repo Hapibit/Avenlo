@@ -37,6 +37,18 @@
   }
 }
 
+.trigger:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .trigger {
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+}
+
 .track {
   fill: none;
   stroke: var(--dsw-alias-border-l3);

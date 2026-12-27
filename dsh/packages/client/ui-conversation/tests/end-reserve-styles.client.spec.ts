@@ -62,7 +62,7 @@ describe('Conversation body end reserve', () => {
     })
     // The inherited public names repeat a computed length, whose text changes only with the resolved width.
     expect(body['--dsh-chat-content-width-resolved']).toBe(
-      'var(--dsh-chat-user-width, clamp(680px, calc(var(--dsh-conversation-column-width) * 0.64), 880px))',
+      'var(--dsh-chat-user-width, clamp(min(680px, max(320px, calc(var(--dsh-conversation-column-width) - 32px))), calc(var(--dsh-conversation-column-width) * 0.64), 880px))',
     )
     expect(body['--dsh-chat-content-width']).toBe('var(--dsh-chat-content-width-resolved)')
   })

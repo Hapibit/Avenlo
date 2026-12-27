@@ -10,7 +10,7 @@
   border: 0.5px solid light-dark(var(--dsw-alias-border-l2), var(--dsw-alias-border-l3));
   border-radius: 999px;
   corner-shape: round;
-  background: light-dark(color-mix(in srgb, var(--dsw-alias-label-primary) 3.5%, var(--dsw-alias-bg-layer-1)), var(--dsw-alias-bg-layer-2));
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 12px;
@@ -29,7 +29,7 @@
 
 .capsuleTrigger:disabled { opacity: 0.5; cursor: default; }
 
-.moodLabel { max-width: 132px; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
+.moodLabel { max-width: 132px; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); transition: color 180ms ease, opacity 180ms ease; }
 .capsuleTrigger[data-avenlo-companion-capsule="silent"] .moodLabel { color: var(--dsw-alias-label-secondary); }
 
 .countBadge {
@@ -47,6 +47,7 @@
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+  transition: background-color 180ms ease, opacity 180ms ease;
 }
 
 .lensTag {
@@ -62,6 +63,7 @@
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  transition: background-color 180ms ease, color 180ms ease, opacity 180ms ease;
 }
 
 .lensTag[data-lens="incognito"] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent); color: var(--dsw-alias-state-warn-primary); }
@@ -108,24 +110,6 @@
 .statusCluster { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .companionName { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 
-.studioBtn {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  padding: 0 10px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 110ms ease-out;
-}
-
 .vibeRow,
 .lensRow {
   position: relative;
@@ -151,7 +135,7 @@
   pointer-events: none;
   width: calc((100% - 6px - (var(--seg-count, 4) - 1) * 4px) / var(--seg-count, 4));
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-settings-segment-active);
+  background: var(--dsw-alias-button-elevated-fill);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent), 0 0 0 0.5px var(--dsw-alias-border-l1);
   transform: translate3d(calc(var(--seg-index, 0) * (100% + 4px)), 0, 0);
   transition: transform 260ms cubic-bezier(0.34, 1.38, 0.64, 1);
@@ -177,7 +161,7 @@
 }
 
 .vibePill[aria-pressed="true"] {
-  background: var(--dsw-alias-settings-segment-active);
+  background: var(--dsw-alias-button-elevated-fill);
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
   box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent), 0 0 0 0.5px var(--dsw-alias-border-l1);
@@ -251,19 +235,18 @@
 
 .capsuleTrigger:active:not(:disabled),
 .vibePill:active:not(:disabled),
-.studioBtn:active:not(:disabled),
 .consolidateBtn:active:not(:disabled),
-.intentChip:active:not(:disabled) { transform: scale(0.97); }
+.intentChip:active:not(:disabled),
+.studyReviewPillBtn:active:not(:disabled),
+.errorDismissBtn:active:not(:disabled) { transform: scale(0.97); }
 
 .vibePill:disabled,
-.studioBtn:disabled,
 .consolidateBtn:disabled,
 .intentChip:disabled,
 .studyReviewPillBtn:disabled { opacity: 0.5; cursor: default; }
 
 .capsuleTrigger:focus-visible,
 .vibePill:focus-visible,
-.studioBtn:focus-visible,
 .consolidateBtn:focus-visible,
 .intentChip:focus-visible,
 .errorDismissBtn:focus-visible,
@@ -299,6 +282,7 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms ease-out, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .studyReviewPillBtn {
@@ -316,7 +300,7 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .compactLens {
@@ -364,13 +348,11 @@
 @media (hover: hover) and (pointer: fine) {
   .capsuleTrigger:hover:not(:disabled),
   .vibePill:hover:not(:disabled):not([aria-pressed="true"]),
-  .studioBtn:hover:not(:disabled),
   .intentChip:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
     border-color: var(--dsw-alias-border-l3);
   }
   .vibePill:hover:not(:disabled):not([aria-pressed="true"]),
-  .studioBtn:hover:not(:disabled),
   .intentChip:hover:not(:disabled) { color: var(--dsw-alias-label-primary); }
   .consolidateBtn:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, var(--dsw-alias-bg-layer-1)); }
   .errorDismissBtn:hover { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); }
@@ -380,14 +362,19 @@
   .popover { animation: none; }
   .slidingPill,
   .studyDisclosureSummary::after,
+  .moodLabel,
+  .countBadge,
+  .lensTag,
   .capsuleTrigger,
   .vibePill,
-  .studioBtn,
   .consolidateBtn,
-  .intentChip { transition: opacity 120ms ease; }
+  .intentChip,
+  .studyReviewPillBtn,
+  .errorDismissBtn { transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease; }
   .capsuleTrigger:active:not(:disabled),
   .vibePill:active:not(:disabled),
-  .studioBtn:active:not(:disabled),
   .consolidateBtn:active:not(:disabled),
-  .intentChip:active:not(:disabled) { transform: none; }
+  .intentChip:active:not(:disabled),
+  .studyReviewPillBtn:active:not(:disabled),
+  .errorDismissBtn:active:not(:disabled) { transform: none; }
 }

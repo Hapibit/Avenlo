@@ -57,6 +57,26 @@ const SkydiveCloudLeaf = memo(function SkydiveCloudLeaf({
   )
 })
 
+const BAR_TOP_OFFSET_PX = 8
+const BAR_BOTTOM_MARGIN_PX = 8
+const BAR_HORIZONTAL_MARGIN_PX = 10
+const FALLBACK_BAR_HEIGHT_PX = 78
+const CAPTION_GAP_PX = 5
+const CAPTION_FALLBACK_HEIGHT_PX = 25
+
+function measureFloatingBarExtent(el: HTMLElement): number {
+  const barHeight = el.getBoundingClientRect().height || FALLBACK_BAR_HEIGHT_PX
+  const captionEl = el.querySelector<HTMLElement>(`.${css.caption}`)
+  if (!captionEl) return barHeight
+  const captionHeight = captionEl.getBoundingClientRect().height || CAPTION_FALLBACK_HEIGHT_PX
+  return barHeight + CAPTION_GAP_PX + captionHeight
+}
+
+function computeMaxOffsetY(el: HTMLElement, extent?: number): number {
+  const measuredExtent = extent ?? measureFloatingBarExtent(el)
+  return Math.max(0, window.innerHeight - BAR_TOP_OFFSET_PX - BAR_BOTTOM_MARGIN_PX - measuredExtent)
+}
+
 /** Keep the call, mute and task states independent when rendering the web fallback. */
 export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
   enabled, state, voiceLevelChannel, onMicrophone, onStop, onExit, t,
@@ -65,7 +85,24 @@ export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
   const offsetRef = useRef({ x: 0, y: 0 })
   const pendingOffsetRef = useRef<{ x: number; y: number } | null>(null)
   const dragRafRef = useRef(0)
-  const origin = useRef<{ x: number; y: number; width: number; pointerId: number } | null>(null)
+  const origin = useRef<{ x: number; y: number; width: number; height: number; pointerId: number } | null>(null)
+  const {
+    voicePhase,
+    running,
+    controlling,
+    questionPending,
+    voiceLevel,
+    liveVision,
+    mediaState,
+    feedback,
+    feedbackKind,
+    busy,
+  } = state
+  const muted = voicePhase === 'muted'
+  const offline = voicePhase === 'idle' || voicePhase === 'error'
+  const active = running || controlling || questionPending || voicePhase === 'working'
+  const caption = !busy && !questionPending && !offline && !muted && feedbackKind !== 'error' ? state.caption : undefined
+  const hasCaption = Boolean(feedback || caption)
   const applyOffset = useCallback((next: { x: number; y: number }): void => {
     offsetRef.current = next
     const el = pillRef.current
@@ -84,28 +121,44 @@ export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
     if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current)
     dragRafRef.current = 0
   }, [])
+  useEffect(() => {
+    if (!enabled) return
+    const syncMaxDy = (): void => {
+      const el = pillRef.current
+      if (!el) return
+      el.style.setProperty('--max-dy', `${computeMaxOffsetY(el)}px`)
+    }
+    syncMaxDy()
+    window.addEventListener('resize', syncMaxDy)
+    return () => { window.removeEventListener('resize', syncMaxDy) }
+  }, [enabled, hasCaption])
   const pillStyle = useMemo(
     () => (enabled ? { '--dx': `${offsetRef.current.x}px`, '--dy': `${offsetRef.current.y}px` } as React.CSSProperties : undefined),
     [enabled],
   )
   const startDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || (event.target instanceof Element && event.target.closest('button'))) return
-    const rect = event.currentTarget.getBoundingClientRect()
+    const el = event.currentTarget
+    const rect = el.getBoundingClientRect()
+    const extent = measureFloatingBarExtent(el)
     origin.current = {
       x: event.clientX - rect.left - rect.width / 2,
       y: event.clientY - rect.top,
       width: rect.width,
+      height: extent,
       pointerId: event.pointerId,
     }
-    event.currentTarget.setPointerCapture(event.pointerId)
+    el.style.setProperty('--max-dy', `${computeMaxOffsetY(el, extent)}px`)
+    el.setPointerCapture(event.pointerId)
   }, [])
   const drag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const from = origin.current
     if (!from || from.pointerId !== event.pointerId) return
-    const limit = Math.max(0, (window.innerWidth - from.width) / 2 - 10)
+    const limit = Math.max(0, (window.innerWidth - from.width) / 2 - BAR_HORIZONTAL_MARGIN_PX)
+    const maxDy = computeMaxOffsetY(event.currentTarget, from.height)
     pendingOffsetRef.current = {
       x: Math.round(Math.max(-limit, Math.min(limit, event.clientX - from.x - window.innerWidth / 2))),
-      y: Math.round(Math.max(0, Math.min(window.innerHeight - 116, event.clientY - from.y - 8))),
+      y: Math.round(Math.max(0, Math.min(maxDy, event.clientY - from.y - BAR_TOP_OFFSET_PX))),
     }
     if (!dragRafRef.current) dragRafRef.current = requestAnimationFrame(flushDrag)
   }, [flushDrag])
@@ -128,31 +181,30 @@ export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
   }, [applyOffset])
   if (!enabled || typeof document === 'undefined') return null
 
-  const { voicePhase, running, controlling, questionPending, voiceLevel, feedback, feedbackKind, busy } = state
-  const muted = voicePhase === 'muted'
-  const offline = voicePhase === 'idle' || voicePhase === 'error'
-  const active = running || controlling || questionPending || voicePhase === 'working'
   const micLabel = t(offline ? 'skydiveRetryCall' : muted ? 'skydiveUnmute' : 'skydiveMute')
   const status = offline ? t('skydiveReconnect') : muted ? t('skydiveMuted')
     : questionPending ? t('skydiveReview') : controlling ? t('skydiveOperating')
       : active ? t('skydiveVoiceWorking') : voicePhase === 'speaking' ? t('skydiveSpeaking')
         : voicePhase === 'connecting' ? t('skydiveConnecting') : t('skydiveStatusVoiceActive')
   const phase = t('skydiveCallStatus', { phase: status })
-  const mediaLabel = state.mediaState === 'live_video'
+  const mediaLabel = mediaState === 'live_video'
     ? t('skydiveMediaLiveVideo')
-    : state.mediaState === 'low_fps_video'
+    : mediaState === 'low_fps_video'
       ? t('skydiveMediaLowFps')
-      : state.mediaState === 'audio_only'
+      : mediaState === 'audio_only'
         ? t('skydiveMediaAudioOnly')
-        : state.mediaState === 'video_unavailable'
+        : mediaState === 'video_unavailable'
           ? t('skydiveMediaUnavailable')
-          : undefined
+          : liveVision
+            ? t('skydiveMediaLiveVideo')
+            : undefined
+  const resolvedMediaState = mediaState ?? (liveVision ? 'live_video' : undefined)
   const phaseTitle = mediaLabel === undefined ? phase : `${phase} · ${mediaLabel}`
-  const caption = !busy && !questionPending && !offline && !muted && feedbackKind !== 'error' ? state.caption : undefined
 
   return createPortal(
     <div ref={pillRef} className={css.pill} style={pillStyle} role="region" aria-label={t('skydiveBarAria')}
-      data-avenlo-skydive-bar="" data-voice-phase={voicePhase} data-media-state={state.mediaState}
+      data-avenlo-skydive-bar="" data-voice-phase={voicePhase} data-media-state={resolvedMediaState}
+      data-live-vision={liveVision ? 'true' : undefined}
       onPointerDown={startDrag} onPointerMove={drag} onPointerUp={resetDrag}
       onPointerCancel={resetDrag} onLostPointerCapture={resetDrag}
       onDoubleClick={handleDoubleClick}>
@@ -164,6 +216,16 @@ export const SkydiveFloatingBar = memo(function SkydiveFloatingBar({
       />
       <div className={css.controls}>
         <span className={css.phase} role="status" title={phaseTitle}>{phase}</span>
+        {mediaLabel !== undefined && (
+          <span
+            className={css.mediaBadge}
+            data-avenlo-skydive-media=""
+            data-media-state={resolvedMediaState}
+            data-live-vision={liveVision ? 'true' : undefined}
+          >
+            {mediaLabel}
+          </span>
+        )}
         <button type="button" data-avenlo-skydive-primary="" title={micLabel} aria-label={micLabel}
           aria-pressed={offline ? undefined : muted} disabled={busy || voicePhase === 'connecting'} onClick={onMicrophone}>
           <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" strokeWidth="1.9"

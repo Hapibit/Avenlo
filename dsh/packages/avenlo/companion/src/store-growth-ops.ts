@@ -25,6 +25,7 @@ import {
   applyBase, assertLifeCommandAllowed, boolean, currentDay, readPersonaDocumentFromDb,
   reconcilePersonaMemoryChangeDb, restoreBaselineRecord, validatePersonaRecord,
 } from './store-persistence.ts'
+import { PROMISE_FULFILLED_MOOD_DELTAS, PROMISE_FULFILLED_MOOD_REASON } from './store-promise-mood.ts'
 import type {
   CompanionAmbientNow, CompanionLearningHighlight, CompanionLifeHeroSnapshot, CompanionLifeSchedulerStatus,
   CompanionRecentPetMoment, CompanionRelationshipSummary, CompanionTeachingStyle, CompanionVibePreset,
@@ -182,8 +183,11 @@ export function buildLifeHeroSnapshot(params: {
   }
 }
 
+export { PROMISE_FULFILLED_MOOD_DELTAS, PROMISE_FULFILLED_MOOD_REASON } from './store-promise-mood.ts'
+
 /**
  * 在串行队列内执行显式生活记录命令、条件式承诺兑现心情奖励与兑现事件通知。
+ * 当撤销或删除最后一个已兑现承诺后，若当前心情原因仍为「一起兑现了约定」且已兑现数为零，同步清理过期心情原因。
  * @param params - 生活指令、来源、信号与宿主回调集合。
  */
 export async function executeApplyLife(params: {
@@ -193,6 +197,7 @@ export async function executeApplyLife(params: {
   readonly signal: AbortSignal
   readonly moodEnabled: () => boolean
   readonly commitMood: (change: MoodChange, signal: AbortSignal) => Promise<void>
+  readonly clearStalePromiseMoodReason?: (signal: AbortSignal) => Promise<void>
   readonly markLifeChanged: () => void
   readonly promiseFulfilledListener?: (info: PromiseFulfilledEvent) => void
 }): Promise<void> {
@@ -205,7 +210,16 @@ export async function executeApplyLife(params: {
       && outcome.previousPromiseStatus !== 'done'
       && params.moodEnabled()
     ) {
-      await params.commitMood({ deltas: { warmth: 0.08, calm: 0.05 }, reason: '一起兑现了约定' }, params.signal)
+      await params.commitMood({ deltas: PROMISE_FULFILLED_MOOD_DELTAS, reason: PROMISE_FULFILLED_MOOD_REASON }, params.signal)
+    } else if (
+      outcome.previousPromiseStatus === 'done'
+      && (
+        params.command.kind === 'promise-remove'
+        || (params.command.kind === 'promise-status' && params.command.status !== 'done')
+      )
+      && !params.life.hasFulfilledPromise()
+    ) {
+      await params.clearStalePromiseMoodReason?.(params.signal)
     }
   } finally {
     params.markLifeChanged()
@@ -228,7 +242,7 @@ export async function executeRecordVoiceCommitment(params: {
   readonly silent: boolean
   readonly proactivity: number
   readonly life: HomeLifeStore
-  readonly input: CompanionVoiceCommitmentInput
+  readonly input: CompanionVoiceCommitmentInput & { readonly dueAt?: number }
   readonly signal: AbortSignal
   readonly markLifeChanged: () => void
 }): Promise<boolean> {
@@ -238,6 +252,10 @@ export async function executeRecordVoiceCommitment(params: {
   const sessionId = typeof params.input.sessionId === 'string' && params.input.sessionId.trim().length > 0
     ? params.input.sessionId.trim()
     : 'voice'
+  const rawDueAt = params.input.dueAt
+  const dueAt = typeof rawDueAt === 'number' && Number.isFinite(rawDueAt) && rawDueAt > 0
+    ? Math.trunc(rawDueAt)
+    : undefined
   const recorded = await params.life.recordVoicePromise({
     text,
     sessionId,
@@ -247,6 +265,7 @@ export async function executeRecordVoiceCommitment(params: {
       at: params.input.at,
       utteranceStartedAt: params.input.utteranceStartedAt,
       callStartedAt: params.input.callStartedAt,
+      dueAt,
     }),
   }, params.signal)
   if (recorded) params.markLifeChanged()

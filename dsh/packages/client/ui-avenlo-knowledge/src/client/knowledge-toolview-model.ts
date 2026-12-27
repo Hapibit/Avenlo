@@ -9,6 +9,7 @@ import {
   formatCompactTime,
   isPlainRecord,
   parseToolJsonObject,
+  resolveAvenloToolStatus,
   truncateInline,
   type AvenloKeyValueListItem,
   type AvenloToolStatus,
@@ -66,10 +67,7 @@ export function positiveInt(value: unknown): number | undefined {
 
 /** Map a tool phase and settled block into {@link AvenloToolStatus}. */
 export function resolveKnowledgeToolStatus(props: KnowledgeToolPhaseProps): AvenloToolStatus {
-  if (props.phase === 'preparing') return 'preparing'
-  if (props.phase === 'start') return 'running'
-  if (props.block.error?.code === 'interrupted') return 'stopped'
-  return props.block.isError ? 'error' : 'done'
+  return resolveAvenloToolStatus(props.phase, props.phase === 'result' ? props.block : undefined)
 }
 
 /** Resolve localized status pill text for an {@link AvenloToolStatus}. */

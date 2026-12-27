@@ -23,7 +23,7 @@
 | Opt R7 | 工具执行层、大仓检索编辑、MCP LRU 与 QQ 并发吞吐 | 已完成（`opt/r7-green`，6–0 PASS，均分 9.97/10） | `opt/r6-green` | 目录枚举 55.407 ms；检索 16.189 ms；MCP 同步 74.484 ms；QQ OneBot 4.283 ms；QQ 队列/语音 22.245 ms | 目录枚举 4.429 ms；检索 2.178 ms；MCP 同步 11.143 ms；QQ OneBot 1.944 ms；QQ 队列/语音 2.819 ms | 目录枚举 **12.51x**、检索 **7.43x**、MCP 同步 **6.68x**、QQ OneBot **2.20x**、QQ 队列/语音 **7.89x** |
 | Opt R8 | Poteto 深度代码园艺 `gardener` 大扫除（死代码、`Comment Sicko`、30s 阅读负担） | 已完成（`opt/r8-green`，6–0 PASS，均分 9.77/10） | `opt/r7-green` | 93,353 棘轮行（73 文件）；最大 2,544 行；61 静默 catch；14 园艺目标 | 70,964 棘轮行（62 文件）；最大 1,748 行；44 静默 catch；1 目标（0 死代码） | 棘轮行 **1.32x**（-23.98%）、文件数 **1.18x**、最大文件 **1.46x**、静默 catch **1.39x**、死代码目标 **14.00x** |
 | Opt R9 | 类型安全、边界契约与 7 层结构化 AST/Lint/属性测试门禁 | 已完成（`opt/r9-green`，6–0 PASS，均分 9.78/10） | `opt/r8-green` | 44 静默 catch（28 文件）；4 测试 `as unknown as`；8 未固化错题门禁；9 边界/布尔袋隐患 | 0 静默 catch（0 文件）；0 测试 `as unknown as`；0 未固化门禁（8/8 锁死）；0 边界隐患 | **全 5 项 -100%**（+8 项永久 AST/产物门禁与 `backend-macos` 真 Bug 根治） |
-| Opt R10 | 全栈极限长稳压测、Windows 打包终审与 `release/dsh-0.4-avenlo-opt10` 签发 | 待开始 | `release/dsh-0.4-avenlo` | 待填充 | 待填充 | 待填充 |
+| Opt R10 | 全栈极限长稳压测、Windows 打包终审与 `release/dsh-0.4-avenlo-opt10` 签发 | 待最终 6 评委终审签发（>= 9.7/10） | `release/dsh-0.4-avenlo` | R6 前入口 gz 786,249 B（原始 4,503,474 B）；R10 长稳与打包基线 | 1 万条记忆 725.371 ms；100 MiB 切片 4.757 ms；2k 压缩 2.417 ms；堆增量 +9.44 MiB（rss 728.11 MiB）；入口 gz 437,350 B（原始 2,782,221 B）；Win 安装包 457.71 MiB | 入口 gzip **1.80x**（原始 **1.62x**）、`katex-runtime` 314 B、`invalidChunks = 0`、0 复活、Win 冒烟退出码 0（待最终签发） |
 
 ## Opt Round 1 基线与结果
 
@@ -199,3 +199,41 @@ Opt Round 9 基线数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下，�
 | `r9.avenlo_test_unknown_casts` | 1 | 4 count | 4 count | 0 count | 0 count | **-100.00%** (4 -> 0) |
 | `r9.unencoded_historical_bug_gates` | 1 | 8 count | 8 count | 0 count | 0 count | **-100.00%** (8 -> 0) |
 | `r9.targeted_boolean_bag_and_boundary_smells` | 1 | 9 count | 9 count | 0 count | 0 count | **-100.00%** (9 -> 0) |
+
+## Opt Round 10 长稳压测与最终发布审计
+
+Opt Round 10 长稳压测数据在 `win32`（`x64`）与 Node `v24.24.0` 环境下，于最终合入版 R10 加固、3 轮深度后端与记忆 6 路零信任专项审查（6–0 PASS，均分 `9.87/10`）及 Windows 未签名打包核验完成后通过 `scripts/bench-avenlo-opt.ts --round=10`（`scripts/bench-avenlo-opt-r10.ts`）采集。当前状态：**待最终 6 评委终审签发（>= 9.7/10）**；最终 6 评委评分将在终审通过后落章。
+
+**长稳压测与发布核验归因（`Explain the Number`）**：
+- `r10.soak_memory_10k_cycle_ms`（中位数 `725.371 ms` / p95 `795.435 ms`，均值 `724.150 ms`，最小 `656.478 ms`，最大 `795.435 ms`，5 样本）：10,000 条记录规模 SQLite `MemoryStore` 长稳循环，每轮执行 20 次双语召回、5 次写入与 10 次墓碑遗忘，全程 `0` 复活。
+- `r10.soak_knowledge_100mb_stream_slice_ms`（中位数 `4.757 ms` / p95 `5.033 ms`，均值 `4.702 ms`，最小 `4.382 ms`，最大 `5.033 ms`，5 样本）：100 MiB（`105,070,592 B`）UTF-8 文本流式 `slicePlainTextHandle` 切片，读取文件头部（`1..100`）与中部（`10001..10100`）且无需全量载入内存。
+- `r10.soak_compaction_2k_events_ms`（中位数 `2.417 ms` / p95 `3.576 ms`，均值 `2.618 ms`，最小 `2.058 ms`，最大 `3.576 ms`，5 样本）：2,000 事件 `Session` 长稳压测，组合执行 `AgentFold` 主动+长程折叠选择、300 消息锚点与 1,000 次过时读天际线扫描。
+- `r10.soak_heap_used_delta_bytes`（`9,899,928 B`，`+9.44 MiB`，1 样本）：连续 5 轮 2k 事件压测循环下的稳态 V8 `heapUsed` 增量（`start 438.65 -> end 448.09 MiB`，`rss 728.11 MiB`，较热冷 CoW 优化前 RSS 净降 `-106.40 MiB`），确认持续压缩负载下内存占用受控。
+- `r10.final_bundle_initial_entry_gzip_bytes`（gzip `437,350 B`，原始 `2,782,221 B`，1 样本）：4 目标首屏入口产物在经历 R7–R10 加固后完整保持 R6 瘦身成果（相对 R6 前 `786,249 B` gzip / `4,503,474 B` 原始实现 **1.80x** / `-44.38%` gzip 与 **1.62x** / `-38.22%` 原始瘦身），其中 `katex-runtime` 为 `314 B` 且 `invalidChunks = 0`（含 `packages/avenlo/voice/lib/*.js`）。
+- **Opt R10 深度记忆、后端与合入 UI 加固**：全包装器（`<core_memory>`、`<memory_update>`、`<memory_invalidation>`、`<memory_index>`、`<prospective_reminder>`、`<episodic_timeline_history>`、`<memory_conflict_clarify>`、`<subagent_workspace_snapshot>`、语音 `<memory>`）统一单源 XML/UTF-16/C0-C1-DEL 转义，根治代码块围栏 JSON 劫持与 `<memory_update>` 裁剪丢记录；落地分过敏原 `user::allergy:<allergen>` 隔离、个人居住地精准护栏、1 GB+ SQLite 热冷分层（`fact_id` 与 `idx_memories_status_updated` 逐状态冷窗查询较全表扫描提速 **150x**、2,000 条审计表上限、CoW 浅克隆）、A-MAC 数值/技术栈变更准入、`BEGIN IMMEDIATE` 事务内原子 `expected_rev` CAS、`AsyncLocalStorage` 逐调用召回证据、`0.20–0.30 ms` 10k 涟漪快照、`mcp-client` 冻结工具漂移重连句柄、`PetCoreDb` `evictIfFileReplaced()` 零盲窗、`readonly-ptc` 无沙箱 fail-closed、图谱 Windows NT `\??\*` 前缀拦截、全仓 `.catch(() => false|true|''|0|[])` 封杀、schema-v2 备份导出及 fail-closed 工作区/会话导入、`ExecutionGraphTab` 视口裁剪与结构化 `pet/revision-conflict` 处理。
+- **Windows 未签名桌面打包实证（`2026-12-27T10-49-01.870Z-hUnF3I`）**：核验 `win-unpacked\Avenlo.exe`（`246,523,392 B` / `235.10 MiB`）、`deepseek-harness-0.4.0-alpha.1-win-x64-unsigned.exe`（`479,940,984 B` / `457.71 MiB`，`.blockmap` `498,267 B`），`smoke-packaged-runtime.ts --unsigned` 退出码 `0`（通过 CLI 离线插件装卸与 Office DOCX/XLSX/PPTX 全链路校验）。
+
+| 指标 | 样本数 | 中位数 | p95 | 均值 | 最小 / 最大 | 压测范围 / 核验明细 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `r10.soak_memory_10k_cycle_ms` | 5 | 725.371 ms | 795.435 ms | 724.150 ms | 656.478 / 795.435 ms | 10,000 条 SQLite `MemoryStore` 长稳（20 双语召回 + 5 写入 + 10 墓碑遗忘 + 0 复活） |
+| `r10.soak_knowledge_100mb_stream_slice_ms` | 5 | 4.757 ms | 5.033 ms | 4.702 ms | 4.382 / 5.033 ms | 100 MiB（`105,070,592 B`）UTF-8 `slicePlainTextHandle` 头部（`1..100`）+ 中部（`10001..10100`） |
+| `r10.soak_compaction_2k_events_ms` | 5 | 2.417 ms | 3.576 ms | 2.618 ms | 2.058 / 3.576 ms | 2,000 事件 `Session` 长稳（`AgentFold` 主动+长程 + 300 消息锚点 + 1,000 读过时天际线） |
+| `r10.soak_heap_used_delta_bytes` | 1 | 9,899,928 B (+9.44 MiB) | 9,899,928 B | 9,899,928 B | 9,899,928 / 9,899,928 B | 连续 5 轮 2k 事件稳态 V8 `heapUsed` 增量（`start 438.65 -> end 448.09 MiB`，`rss 728.11 MiB`） |
+| `r10.final_bundle_initial_entry_gzip_bytes` | 1 | 437,350 B | 437,350 B | 437,350 B | 437,350 / 437,350 B | 4 目标首屏入口原始 `2,782,221 B`、gz `437,350 B`；`katex-runtime` `314 B`；`invalidChunks = 0` |
+
+## 累计总账对比：release/dsh-0.4-avenlo vs release/dsh-0.4-avenlo-opt10
+
+下表汇总从 `release/dsh-0.4-avenlo` 基线锚点推进至 `release/dsh-0.4-avenlo-opt10` 的全部十轮实证中位数与门禁结果，全部数值与前文各轮明细表严格一致。
+
+| 轮次 | 优化域 | 基线（`release/dsh-0.4-avenlo` -> 上一绿点） | 终态（`release/dsh-0.4-avenlo-opt10`） | 实证收益 / 门禁 | 终审评分 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Opt R1 | 冷启动与 `app-boot` | CLI `128.072 ms`；dump `208.443 ms`；预检 `31.477 ms`；元数据 `40.769 ms`；解析器 `74.201 ms` | CLI `75.873 ms`；dump `201.608 ms`；预检 `2.742 ms`；`metaOf` `0.759 ms`；解析器 `2.361 ms` | CLI **1.688x**、dump **1.034x**、预检 **11.480x**、`metaOf` **53.714x**、复装解析器 **31.428x** | 6–0 PASS (9.80/10) |
+| Opt R2 | LLM 热路径与 KV-Cache | 估算 `1.737 ms`；SSE `8.109 ms`；预压缩 `4.136 ms`；header `15.600 ms`；系统提示 `5.689 ms`；pi 前缀 `5.577 ms` | 估算 `0.408 ms`；SSE `2.102 ms`；预压缩 `0.256 ms`；header `1.069 ms`；系统提示 `0.764 ms`；pi 前缀 `2.263 ms` | 估算 **4.257x**、SSE **3.858x**、预压缩 **16.156x**、header **14.593x**、系统提示 **7.446x**、pi 前缀 **2.464x** | 6–0 PASS (9.72/10) |
+| Opt R3 | 上下文压缩与裁剪 | 折叠 `0.721 ms`；锚点 `12.069 ms`；重叠 `13.092 ms`；分离 `11.071 ms`；落盘 `41.641 ms` | 折叠 `0.579 ms`；锚点 `7.409 ms`；重叠 `5.414 ms`；分离 `2.696 ms`；落盘 `32.616 ms` | 折叠 **1.245x**、锚点 **1.629x**（Tier-1 `11/11`）、重叠 **2.418x**、分离 **4.106x**、落盘 **1.277x**（探针 `8/8`） | 6–0 PASS (9.85/10) |
+| Opt R4 | 记忆 SOTA 与流式知识库 | 召回 `39.391 ms`；写入 `136.854 ms`；同步 `47.633 ms`；墓碑 `43.335 ms`；16 MiB 切片 `42.677 ms` | 召回 `32.633 ms`；写入 `105.192 ms`；同步 `28.615 ms`；墓碑 `2.426 ms`；16 MiB 切片 `1.659 ms` | 召回 **1.207x**、写入 **1.301x**、同步 **1.665x**、墓碑 **17.863x**、16 MiB 切片 **25.725x**（SOTA `9/9`） | 6–0 PASS (9.65/10) |
+| Opt R5 | 桌面、桌宠、视觉与语音 | 静态服务 `229.579 ms`；声云 `36.513 ms`；桌宠 `26.049 ms`；视觉 `75.576 ms`；语音 `294.784 ms` | 静态服务 `34.267 ms`；声云 `21.398 ms`；桌宠 `3.989 ms`；视觉 `24.189 ms`；语音 `53.854 ms` | 静态服务 **6.700x**、声云 **1.706x**、桌宠 **6.530x**、视觉 **3.124x**、语音 **5.474x**（`productName: 'Avenlo'`） | 6–0 PASS (9.67/10) |
+| Opt R6 | 工具 UI、React 19 与产物瘦身 | KaTeX `704,288 B`；入口原始 `4,503,474 B` / gz `786,249 B`；图谱 `0.864 ms`；台账 `157.891 ms`；待办 `1,011.974 ms` | KaTeX `353,725 B`；入口原始 `2,761,192 B` / gz `431,513 B`；图谱 `0.580 ms`；台账 `53.758 ms`；待办 `13.109 ms` | KaTeX **1.991x**、原始 **1.631x** / gz **1.822x**、图谱 **1.490x**、台账 **2.937x**、待办 **77.197x**（+50/50 工具卡） | 6–0 PASS (9.58/10) |
+| Opt R7 | 工具、检索、MCP 与 QQ | 目录枚举 `55.407 ms`；检索 `16.189 ms`；MCP 同步 `74.484 ms`；QQ OneBot `4.283 ms`；QQ 队列 `22.245 ms` | 目录枚举 `4.429 ms`；检索 `2.178 ms`；MCP 同步 `11.143 ms`；QQ OneBot `1.944 ms`；QQ 队列 `2.819 ms` | 目录枚举 **12.510x**、检索 **7.433x**、MCP 同步 **6.684x**、QQ OneBot **2.203x**、QQ 队列 **7.891x** | 6–0 PASS (9.97/10) |
+| Opt R8 | Poteto `gardener` 大扫除 | `93,353` 棘轮行（`73` 文件）；最大 `2,544` 行；`61` 静默 catch；`14` 目标 | `70,964` 棘轮行（`62` 文件）；最大 `1,748` 行；`44` 静默 catch；`1` 目标（0 死代码） | 棘轮行 **1.315x**（-23.98%）、文件数 **1.177x**、最大文件 **1.455x**、静默 catch **1.386x**、死代码目标 **14.000x** | 6–0 PASS (9.77/10) |
+| Opt R9 | 类型安全与 7 层门禁 | `44` 静默 catch（`28` 文件）；`4` 测试 `as unknown as`；`8` 未固化门禁；`9` 边界隐患 | `0` 静默 catch（`0` 文件）；`0` 测试 `as unknown as`；`0` 未固化门禁；`0` 边界隐患 | **全 5 项 -100.00%**（+8 项永久 AST/产物门禁与 `backend-macos` 根治） | 6–0 PASS (9.78/10) |
+| Opt R10 | 长稳压测与发布终审 | R6 前入口 gz `786,249 B`（原始 `4,503,474 B`）；R9 后长稳压测与 Windows 打包 | 1 万条记忆 `725.371 ms`（p95 `795.435 ms`）；100 MiB 切片 `4.757 ms`（p95 `5.033 ms`）；2k 压缩 `2.417 ms`（p95 `3.576 ms`）；堆增量 `9,899,928 B`（`+9.44 MiB`，rss `728.11 MiB`）；入口 gz `437,350 B`（原始 `2,782,221 B`）；`Avenlo.exe` `235.10 MiB` / 安装包 `457.71 MiB` | 入口 gz **1.80x**（原始 **1.62x**）、`katex-runtime` `314 B`、`invalidChunks = 0`、`0` 复活、`smoke-packaged-runtime.ts --unsigned` 退出码 `0` | 待最终 6 评委终审签发（>= 9.7/10） |

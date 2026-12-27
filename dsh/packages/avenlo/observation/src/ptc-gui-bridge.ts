@@ -8,7 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { filterTargetWindows } from './backend.ts'
 import type { ExtendedObservationBackend } from './backend.ts'
@@ -17,8 +17,8 @@ import { assertLiveRootAgent, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
 import { asNonEmptyString, clampInt, pickDefined } from './internal-utils.ts'
 import { isSkydiveReadOnly } from './skydive-policy.ts'
-import { isReadOnlyL1Operation } from './tools-schemas.ts'
-import { assertNoUnknownObsKeys, normalizeActToolArgs } from './tools-schemas-parse.ts'
+import { isReadOnlyL1Operation, rethrowObservationToolError } from './tools-schemas.ts'
+import { assertNoUnknownObsKeys, normalizeActToolArgs, resolveObsStringAlias } from './tools-schemas-parse.ts'
 import { normalizeAnnotateArgs } from './skydive-annotations.ts'
 import {
   normalizePtcBrowserArgs,
@@ -291,9 +291,34 @@ function toJsonSafeValue(value: unknown, depth = 0): PtcGuiJsonValue {
 function asRecordArgs(rawArgs: unknown, methodName: string): Record<string, unknown> {
   if (rawArgs === undefined || rawArgs === null) return {}
   if (!isPlainObject(rawArgs)) {
-    throw new ObservationError('INVALID_ACTION', `observation: gui.${methodName} 参数必须是 JSON 对象`)
+    throw new ToolArgsError([`observation: gui.${methodName} 参数必须是 JSON 对象`])
   }
   return rawArgs
+}
+
+const PTC_BROWSER_SNAKE_SUB_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['cdp_url', 'cdpUrl'], ['user_data_dir', 'userDataDir'], ['prompt_text', 'promptText'],
+]
+
+function normalizePtcBrowserSubAliases(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...record }
+  for (const [snake, camel] of PTC_BROWSER_SNAKE_SUB_ALIASES) {
+    if (!Object.hasOwn(out, snake) || out[snake] === undefined) continue
+    if (Object.hasOwn(out, camel) && out[camel] !== undefined) {
+      throw new ToolArgsError([`observation (gui.browser): 请勿同时传入 ${camel} 与别名 ${snake}`])
+    }
+    out[camel] = out[snake]
+    Reflect.deleteProperty(out, snake)
+  }
+  return out
+}
+
+function resolvePtcBrowserToolName(args: Record<string, unknown>): BrowserLaneRequest['toolName'] {
+  const raw = resolveObsStringAlias(args, 'toolName', 'tool_name')?.trim()
+  if (raw === undefined || raw.length === 0 || !CDP_BROWSER_TOOL_NAMES.has(raw as BrowserLaneRequest['toolName'])) {
+    throw new ToolArgsError([`observation (gui.browser): 不支持或缺少 toolName/tool_name "${raw ?? ''}"（可用：${[...CDP_BROWSER_TOOL_NAMES].join(', ')}）`])
+  }
+  return raw as BrowserLaneRequest['toolName']
 }
 
 function isExtendedBackend(backend: ObservationBackend | undefined): backend is ExtendedObservationBackend {
@@ -425,7 +450,7 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
       (args, s) => {
         const actionName = asNonEmptyString(args.action)
         if (actionName === undefined) {
-          throw new ObservationError('INVALID_ACTION', 'observation: gui.act 必须提供非空 action 字段')
+          throw new ToolArgsError(['observation: gui.act 必须提供非空 action 字段'])
         }
         if (actionName === 'annotate') {
           const normalizedAnnotate = normalizeAnnotateArgs(args)
@@ -496,17 +521,19 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
   const browser = (rawArgs: unknown) =>
     runGuarded(
       (args) => {
-        const rawToolName = asNonEmptyString(args.toolName ?? args.tool_name)
-        if (rawToolName === undefined || !CDP_BROWSER_TOOL_NAMES.has(rawToolName as BrowserLaneRequest['toolName'])) {
-          throw new ObservationError('INVALID_ACTION', `observation: gui.browser 不支持或缺少 toolName "${rawToolName ?? ''}"`)
-        }
-        return { tier: rawToolName === 'get_browser_state' ? 'observe' : 'control', methodName: `browser.${rawToolName}` }
+        const toolName = resolvePtcBrowserToolName(args)
+        return { tier: toolName === 'get_browser_state' ? 'observe' : 'control', methodName: `browser.${toolName}` }
       },
       'browser',
       rawArgs,
       (args, s) => {
-        const toolName = asNonEmptyString(args.toolName ?? args.tool_name) as BrowserLaneRequest['toolName']
-        const nestedArgs = normalizePtcBrowserArgs(args, toolName)
+        const toolName = resolvePtcBrowserToolName(args)
+        const normalizedRecord = isPlainObject(args.args)
+          ? { ...args, args: normalizePtcBrowserSubAliases(args.args) }
+          : normalizePtcBrowserSubAliases(args)
+        let nestedArgs: Record<string, unknown>
+        try { nestedArgs = normalizePtcBrowserArgs(normalizedRecord, toolName) }
+        catch (error: unknown) { rethrowObservationToolError(error) }
         const browserLane = options.browserLane ?? controller.getExtensions()?.getBrowserLane()
         if (browserLane === undefined) {
           throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载 CDP browserLane 驱动')
@@ -521,7 +548,7 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
         const connectorRaw = asNonEmptyString(args.connector)
         const operation = asNonEmptyString(args.operation)
         if ((connectorRaw !== 'wincom' && connectorRaw !== 'win11_mcp') || operation === undefined) {
-          throw new ObservationError('INVALID_ACTION', 'observation: gui.l1 必须提供 connector ("wincom" | "win11_mcp") 与 operation 字段')
+          throw new ToolArgsError(['observation: gui.l1 必须提供 connector ("wincom" | "win11_mcp") 与 operation 字段'])
         }
         return { tier: isReadOnlyL1Operation(connectorRaw, operation) ? 'observe' : 'control', methodName: 'l1' }
       },
@@ -531,9 +558,12 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
     )
 
   const replaySkill = (rawArgs: unknown) =>
-    runGuarded(() => ({ tier: 'control', methodName: 'replaySkill' }), 'replaySkill', rawArgs, (args, s) => (
-      controller.replayDesktopSkill(agent, normalizePtcReplaySkillArgs(args), s)
-    ))
+    runGuarded(() => ({ tier: 'control', methodName: 'replaySkill' }), 'replaySkill', rawArgs, (args, s) => {
+      let normalized: ReturnType<typeof normalizePtcReplaySkillArgs>
+      try { normalized = normalizePtcReplaySkillArgs(args) }
+      catch (error: unknown) { rethrowObservationToolError(error) }
+      return controller.replayDesktopSkill(agent, normalized, s)
+    })
 
   const functions: Record<string, PtcGuiBindingFunction> = Object.create(null) as Record<string, PtcGuiBindingFunction>
   const entries: ReadonlyArray<readonly [string, PtcGuiBindingFunction]> = [
@@ -690,7 +720,7 @@ export function registerPtcGuiTool(
       + 'gui.verifyState({expect:[{window?:{exists?:boolean},element_token?:string,name?:string,role?:string}],target?,pid?,windowId?,timeoutMs?,stableSamples?,includeScreenshot?})；'
       + 'gui.browser({toolName,args?})；'
       + 'gui.l1({connector:"wincom"|"win11_mcp",operation,target?,params?})；'
-      + 'gui.replaySkill({skillId,params?})。',
+      + 'gui.replaySkill({skillId,params?})（支持 tool_name/skill_id 等蛇形与驼峰别名）。',
     timeoutMs,
     parameters: {
       code: {
@@ -727,6 +757,17 @@ export function registerPtcGuiTool(
         type: 'text' as const,
         text: value.output.length > 0 ? value.output : '(avenlo_observe_ptc 执行完成，无输出)',
       }],
+      presentationMeta: (_args, value) => ({
+        toolCalls: value.toolCalls,
+        truncated: value.truncated,
+        ...(value.sandbox === undefined ? {} : {
+          sandbox: {
+            mode: value.sandbox.mode,
+            denied: value.sandbox.denied,
+            ...(value.sandbox.enforcement === undefined ? {} : { enforcement: value.sandbox.enforcement }),
+          },
+        }),
+      }),
     },
     presentCall: args => ({
       card: 'generic',
@@ -745,14 +786,13 @@ export function registerPtcGuiTool(
       }
       assertNoUnknownObsKeys({ ...args }, ['code', 'purpose'], ['code', 'purpose'], 'avenlo_observe_ptc')
       if (args.code.trim().length === 0) {
-        throw new ObservationError('INVALID_ACTION', 'avenlo_observe_ptc: code 不能为空')
+        throw new ToolArgsError(['avenlo_observe_ptc: code 不能为空'])
       }
       const codeBytes = Buffer.byteLength(args.code, 'utf8')
       if (codeBytes > maxCodeBytes) {
-        throw new ObservationError(
-          'INVALID_ACTION',
+        throw new ToolArgsError([
           `avenlo_observe_ptc: code 超过上限（${String(codeBytes)} > ${String(maxCodeBytes)} 字节）`,
-        )
+        ])
       }
 
       const runtime = peekPtcRuntime(agent.ctx)
@@ -836,6 +876,8 @@ export function registerPtcGuiTool(
           truncated: bounded.truncated,
           ...(result.sandbox === undefined ? {} : { sandbox: result.sandbox }),
         }
+      } catch (error: unknown) {
+        rethrowObservationToolError(error)
       } finally {
         unsubPanic()
         unsubConsent()

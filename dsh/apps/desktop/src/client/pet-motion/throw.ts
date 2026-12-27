@@ -89,6 +89,53 @@ export const screenOfBox = (space: ThrowSpace, x: number, y: number): number => 
   return hit >= 0 ? hit : nearestIndex(space.areas, cx, cy)
 }
 
+/**
+ * 将身体包围盒左上角裁剪到可用多屏工作区并集内（与 {@link throwStepRegion} 同口径身体盒与屏缝语义）：
+ * - `lockScreen >= 0` 时严格锁定到指定屏工作区；
+ * - `lockScreen < 0` 时允许跨相邻屏缝平滑过渡，并阻止拖入屏外或异形多屏空洞。
+ */
+export const clampBoxToSpace = (
+  space: ThrowSpace,
+  x: number,
+  y: number,
+  lockScreen = -1,
+): { x: number; y: number } => {
+  if (space.areas.length === 0) return { x, y }
+  const locked = Number.isInteger(lockScreen) && lockScreen >= 0 && lockScreen < space.areas.length
+  const pick = (bx: number, by: number): number => (locked ? lockScreen : screenOfBox(space, bx, by))
+  const clampPass = (bx: number, by: number): { x: number; y: number } => {
+    let nx = bx
+    let ny = by
+    const ix = pick(nx, ny)
+    const xb = space.bounds[ix]
+    const px = space.panels[ix] ?? space.areas[ix]
+    if (xb !== undefined && px !== undefined) {
+      const maxX = Math.max(xb.minX, xb.maxX)
+      const cy = ny + space.height / 2
+      if (nx < xb.minX) {
+        if (locked || indexAtPoint(space.panels, px.x - 1, cy) < 0) nx = xb.minX
+      } else if (nx > maxX) {
+        if (locked || indexAtPoint(space.panels, rectRight(px), cy) < 0) nx = maxX
+      }
+    }
+    const iy = pick(nx, ny)
+    const yb = space.bounds[iy]
+    const py = space.panels[iy] ?? space.areas[iy]
+    if (yb !== undefined && py !== undefined) {
+      const maxY = Math.max(yb.minY, yb.maxY)
+      const cx = nx + space.size / 2
+      if (ny < yb.minY) {
+        if (locked || indexAtPoint(space.panels, cx, py.y - 1) < 0) ny = yb.minY
+      } else if (ny > maxY) {
+        if (locked || indexAtPoint(space.panels, cx, rectBottom(py)) < 0) ny = maxY
+      }
+    }
+    return { x: nx, y: ny }
+  }
+  const first = clampPass(x, y)
+  return first.x === x && first.y === y ? first : clampPass(first.x, first.y)
+}
+
 /** 本步撞到的边与撞击速度。 */
 export interface ThrowHit {
   /** 撞的是哪条边。 */

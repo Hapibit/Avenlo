@@ -33,6 +33,11 @@
   cursor: pointer;
 }
 
+.notice button:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
 .launcher {
   position: relative;
   box-sizing: border-box;
@@ -79,6 +84,17 @@
   }
   .launcher[data-active]:hover:not(:disabled) {
     background: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
+  }
+}
+
+@media (pointer: coarse) {
+  .launcher {
+    width: 44px;
+    height: 44px;
+  }
+
+  .notice button {
+    min-height: 44px;
   }
 }
 

@@ -431,19 +431,19 @@ it('clears the pointer fallback when the window is disposed', async () => {
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('preserves renderer-computed logical bounds without clamping them to the viewport', () => {
+it('clamps out-of-bounds logical moves to active display work areas while sizing viewport for oversized frames', () => {
   const pet = createPetWindow(options())
   const win = windows[0]!
   pet.setBounds({ x: -1200, y: 750, width: 320, height: 320 })
-  expect(pet.getLayout()).toEqual({ bounds: { x: -1200, y: 750, width: 320, height: 320 }, viewport: win.bounds })
+  expect(pet.getLayout()).toEqual({ bounds: { x: 0, y: 750, width: 320, height: 320 }, viewport: win.bounds })
   expect(win.bounds.width).toBeGreaterThan(320)
   pet.setBounds({ x: 0, y: 0, width: 2500, height: 1500 })
-  expect(pet.getLayout()).toEqual({ bounds: { x: 0, y: 0, width: 2500, height: 1500 }, viewport: win.bounds })
+  expect(pet.getLayout()).toEqual({ bounds: { x: 0, y: -47, width: 2500, height: 1500 }, viewport: win.bounds })
   expect(win.bounds.width).toBeGreaterThanOrEqual(2500)
   expect(win.bounds.height).toBeGreaterThanOrEqual(1500)
 })
 
-it('allows moving onto a secondary display instead of clamping to one screen', () => {
+it('allows moving onto a secondary display while clamping out-of-bounds coordinates to the workArea union', () => {
   const areas = [
     { workArea: { x: 0, y: 0, width: 1920, height: 1080 } },
     { workArea: { x: -1280, y: 0, width: 1280, height: 1024 } },
@@ -455,11 +455,11 @@ it('allows moving onto a secondary display instead of clamping to one screen', (
   expect(pet.getLayout().bounds).toEqual({ x: -900, y: 400, width: 320, height: 320 })
   pet.setBounds({ x: -900, y: 400, width: 320, height: 320 })
   expect(pet.getLayout().bounds).toEqual({ x: -900, y: 400, width: 320, height: 320 })
-  // 甩抛/跨屏物理在渲染端按逐屏工作区求解；窗口层的透明余量不再夹回。
+  // 即使 lockScreen=false，越屏坐标也必须按活跃工作区并集 + 身体盒垂直偏置（320px -> offsetY=70）裁剪。
   pet.setBounds({ x: -5000, y: -5000, width: 320, height: 320 })
-  expect(pet.getLayout().bounds).toEqual({ x: -5000, y: -5000, width: 320, height: 320 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1280, y: -70, width: 320, height: 320 })
   pet.setBounds({ x: 5000, y: 5000, width: 320, height: 320 })
-  expect(pet.getLayout().bounds).toEqual({ x: 5000, y: 5000, width: 320, height: 320 })
+  expect(pet.getLayout().bounds).toEqual({ x: 1600, y: 830, width: 320, height: 320 })
 })
 
 it.each(['https://example.com/pet.html',
@@ -572,15 +572,16 @@ it('slides the viewport at either screen edge while leaving the pet anchor uncha
   expect(rightLayout.viewport.x + rightLayout.viewport.width).toBeGreaterThanOrEqual(1900)
 })
 
-it('fits the initial pet to the display work area without clamping later motion', () => {
+it('fits the initial pet and subsequent motion to the display work area using unified body vertical inset', () => {
   const workArea = { x: 0, y: 0, width: 1366, height: 728 }
   electron.displays.mockReturnValue([{ workArea }])
   electron.primary.mockReturnValue({ workArea })
   electron.matching.mockReturnValue({ workArea })
+  // 1000x728 逻辑盒内 16:9 视频高度 562.5 -> offsetY = 83
   const pet = createPetWindow({ ...options(), bounds: { x: 300, y: 200, width: 1000, height: 1000 } })
-  expect(pet.getLayout().bounds).toEqual({ x: 300, y: 0, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: 300, y: 83, width: 1000, height: 728 })
   pet.setBounds({ x: 1500, y: -100, width: 1000, height: 728 })
-  expect(pet.getLayout().bounds).toEqual({ x: 1500, y: -100, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: 366, y: -83, width: 1000, height: 728 })
 })
 
 it('fits configured coordinates to the matching display when monitors have different heights', () => {
@@ -589,11 +590,11 @@ it('fits configured coordinates to the matching display when monitors have diffe
   electron.displays.mockReturnValue([primary, secondary])
   electron.matching.mockImplementation(bounds => bounds.x < 0 ? secondary : primary)
   const pet = createPetWindow({ ...options(), bounds: { x: -1200, y: 600, width: 1000, height: 1000 } })
-  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 0, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 83, width: 1000, height: 728 })
   pet.setBounds({ x: -1200, y: 600, width: 1000, height: 728 })
-  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 600, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 83, width: 1000, height: 728 })
   pet.configureBounds({ x: -1200, y: 600, width: 1000, height: 1000 })
-  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 0, width: 1000, height: 728 })
+  expect(pet.getLayout().bounds).toEqual({ x: -1200, y: 83, width: 1000, height: 728 })
 })
 
 it('reports the actual native content bounds rather than the outer window bounds', () => {
@@ -885,7 +886,7 @@ it('never snaps back to the primary display during multi-DPI secondary display b
     expect(pet.configureBounds({ x: -1800, y: 800, width: 320, height: 320 })).toBe(true)
     const layout = pet.getLayout()
     expect(layout.bounds.x).toBe(-1280)
-    expect(layout.bounds.y).toBe(680 - 320)
+    expect(layout.bounds.y).toBe(680 - 320 + 70)
     expect(layout.bounds.x).toBeLessThan(0)
   } finally {
     pet.dispose()
@@ -1199,10 +1200,20 @@ it('clamps bottom-right 462x462 pet viewport to 1920x1080 without negative Y, bo
     expect(win.setBounds).not.toHaveBeenCalled()
     expect(setPositionSpy).not.toHaveBeenCalled()
 
-    // Dragging beyond workArea still keeps bounds contained inside the viewport
+    // Body-aligned ceiling (y=-40 / y=-101) and taskbar landing (y=719) keep viewport pinned at y=0 with zero native moves.
     pet.setBounds({ x: 1434, y: -40, width: 462, height: 462 })
-    expect(pet.getLayout().viewport.y).toBe(-40)
-    expect(pet.getLayout().viewport.y + pet.getLayout().viewport.height).toBeGreaterThanOrEqual(-40 + 462)
+    expect(pet.getLayout().bounds.y).toBe(-40)
+    expect(pet.getLayout().viewport.y).toBe(0)
+    pet.setBounds({ x: 1434, y: 719, width: 462, height: 462 })
+    expect(pet.getLayout().bounds.y).toBe(719)
+    expect(pet.getLayout().viewport.y).toBe(0)
+    // Pushing beyond ceiling/taskbar clamps to [-101, 719] without shifting viewport.
+    pet.setBounds({ x: 1434, y: -220, width: 462, height: 462 })
+    expect(pet.getLayout().bounds.y).toBe(-101)
+    pet.setBounds({ x: 1434, y: 900, width: 462, height: 462 })
+    expect(pet.getLayout().bounds.y).toBe(719)
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(setPositionSpy).not.toHaveBeenCalled()
   } finally {
     pet.dispose()
   }
@@ -1745,6 +1756,65 @@ it('releases click-through and focus hotzones during panic-hide and never falls 
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
   } finally {
     setExternalDragButtonProbeForTest(undefined)
+    pet.dispose()
+  }
+})
+
+it('PetFix-3 P0-1/P0-2/P0-3: preserves 462x462 taskbar landing without 101px yank or viewport shift, enforces lockScreen and L-shaped union clamping, and exposes DIP cursor point', () => {
+  const primaryWork = { x: 0, y: 0, width: 1920, height: 1040 }
+  const secondaryWork = { x: -1280, y: 0, width: 1280, height: 680 }
+  const displays = [
+    { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: primaryWork },
+    { bounds: { x: -1280, y: 0, width: 1280, height: 720 }, workArea: secondaryWork },
+  ]
+  electron.displays.mockReturnValue(displays)
+  electron.primary.mockReturnValue(displays[0]!)
+  electron.matching.mockImplementation(rect => (rect.x + rect.width / 2 < 0 ? displays[1]! : displays[0]!))
+  electron.cursor.mockReturnValue({ x: 2412.6, y: 511.2 })
+
+  // 1. Restart at landed taskbar y = 1040 - 462 + 101 = 679 preserves exact y=679 (no 101px upward yank) and pins viewport.y = 0.
+  const pet = createPetWindow({ ...options(), bounds: { x: 1434, y: 679, width: 462, height: 462 } })
+  const win = windows[0]!
+  const setPositionSpy = vi.fn((x: number, y: number) => { win.bounds = { ...win.bounds, x, y } })
+  ;(win as FakeWindow & { setPosition?: (x: number, y: number) => void }).setPosition = setPositionSpy
+  try {
+    expect(pet.getLayout().bounds).toEqual({ x: 1434, y: 679, width: 462, height: 462 })
+    expect(pet.getLayout().viewport).toEqual({ x: 58, y: 0, width: 1862, height: 1040 })
+
+    // Reconfigure (display refresh) also keeps y=679 without 101px upward yank.
+    expect(pet.configureBounds({ x: 1434, y: 679, width: 462, height: 462 })).toBe(true)
+    expect(pet.getLayout().bounds).toEqual({ x: 1434, y: 679, width: 462, height: 462 })
+
+    win.setBounds.mockClear()
+    setPositionSpy.mockClear()
+
+    // 2. lockScreen=true persists and keeps the pet on primaryWork without 101px jump on drag start.
+    expect(pet.setLockScreen(true)).toBe(true)
+    pet.setBounds({ x: 1434, y: 679, width: 462, height: 462 })
+    expect(pet.getLayout().bounds).toEqual({ x: 1434, y: 679, width: 462, height: 462 })
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(setPositionSpy).not.toHaveBeenCalled()
+
+    // Attempting to drag onto secondary display or below taskbar while locked stays clamped inside primaryWork.
+    pet.setBounds({ x: -800, y: 900, width: 462, height: 462 })
+    expect(pet.getLayout().bounds).toEqual({ x: 0, y: 679, width: 462, height: 462 })
+
+    // 3. lockScreen=false allows crossing upper seam while rejecting L-shaped dead zone below secondaryWork and under-taskbar.
+    expect(pet.setLockScreen(false)).toBe(true)
+    pet.setBounds({ x: -200, y: 200, width: 462, height: 462 })
+    expect(pet.getLayout().bounds).toEqual({ x: -200, y: 200, width: 462, height: 462 })
+
+    // Crossing lower seam where secondary display does not exist stops at primaryWork left wall (x=0).
+    pet.setBounds({ x: -150, y: 679, width: 462, height: 462 })
+    expect(pet.getLayout().bounds).toEqual({ x: 0, y: 679, width: 462, height: 462 })
+
+    // Dragging deep into L-shaped dead zone below secondaryWork snaps up onto secondaryWork floor (680 - 462 + 101 = 319).
+    pet.setBounds({ x: -900, y: 600, width: 462, height: 462 })
+    expect(pet.getLayout().bounds).toEqual({ x: -900, y: 319, width: 462, height: 462 })
+
+    // 4. P0-3: DIP cursor query returns rounded screen.getCursorScreenPoint().
+    expect(pet.getCursorScreenPoint?.()).toEqual({ x: 2413, y: 511 })
+  } finally {
     pet.dispose()
   }
 })

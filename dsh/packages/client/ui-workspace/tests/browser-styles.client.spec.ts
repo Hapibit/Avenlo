@@ -230,8 +230,23 @@ describe('WorkspaceBrowser.module.css list', () => {
   })
 
   it('pins both rail controls to the shared left anchor during the column slide', () => {
+    expect(declarations('.root.rail')?.get('width')).toBe('100%')
+    expect(declarations('.root.rail')?.get('align-items')).toBe('center')
     expect(declarations('.rail .sectionHeader')?.get('justify-content')).toBe('flex-start')
-    expect(declarations('.rail .iconButton')?.get('width')).toBe('36px')
-    expect(declarations('.rail .search')?.get('width')).toBe('36px')
+    expect(declarations('.rail .sectionHeader')?.get('height')).toBe('34px')
+    expect(declarations('.rail .sectionHeader')?.get('margin-bottom')).toBe('6px')
+    expect(declarations('.rail .iconButton')?.get('width')).toBe('34px')
+    expect(declarations('.rail .iconButton')?.get('border-radius')).toBe('var(--dsw-radius-sm)')
+    expect(declarations('.rail .iconButton')?.get('color')).toBe('var(--dsw-alias-menu-icon)')
+    expect(declarations('.rail .search')?.get('width')).toBe('34px')
+    expect(declarations('.rail .search')?.get('margin')).toBe('0 0 6px')
+    expect(declarations('.rail .searchButton')?.get('width')).toBe('34px')
+    expect(declarations('.rail .searchButton')?.get('color')).toBe('var(--dsw-alias-menu-icon)')
+  })
+
+  it('scopes the active workspace folder highlight to the conversation panel', () => {
+    const activeFolder = ':global(:root[data-avenlo-active-panel="conversation"]) .folderActive'
+    expect(rowDeclarations(activeFolder)?.get('color')).toBe('var(--dsw-alias-state-business-primary)')
+    expect(rowDeclarations('.folderActive')).toBeUndefined()
   })
 })

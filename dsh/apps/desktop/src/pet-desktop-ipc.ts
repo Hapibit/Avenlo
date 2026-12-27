@@ -2,7 +2,7 @@
  * Desktop pet lease state types plus command, renderer report, notice, and input/move IPC handlers.
  */
 
-import type { BrowserWindow } from 'electron'
+import { screen, type BrowserWindow } from 'electron'
 import type {
   PetCallState, PetChatState, PetDesktopBounds, PetDesktopCommand,
   PetDesktopEvent, PetDesktopHome, PetDesktopMessage, PetFeedingTreat,
@@ -472,15 +472,26 @@ export function handlePetRendererInput(
   }))
 }
 
-/** Validate and apply `PET_IPC.rendererMove` transient or committed window placement. */
+/** Validate and apply `PET_IPC.rendererMove` transient/committed placement or DIP cursor query. */
 export function handlePetRendererMove(
   lease: PetLease,
   payload: unknown,
   checkGeneration: (lease: PetLease, value: unknown) => void,
   deps: Pick<PetIpcHandlerDeps, 'send' | 'commitLayoutAndNotify' | 'syncLeasePrimarySide'>,
-): { viewport: PetDesktopBounds } | undefined {
-  const input = object(payload, ['generation', 'bounds', 'transient'])
+): { viewport: PetDesktopBounds } | { cursor: { x: number; y: number } } | undefined {
+  const input = object(payload, ['generation', 'bounds', 'transient', 'cursorOnly'])
   checkGeneration(lease, input.generation)
+  if (input.cursorOnly !== undefined && typeof input.cursorOnly !== 'boolean') {
+    throw new TypeError('pet cursor query flag must be boolean')
+  }
+  if (input.cursorOnly === true) {
+    if (input.bounds !== undefined || input.transient !== undefined) {
+      throw new TypeError('pet cursor query must not include move geometry')
+    }
+    const point = lease.handle.getCursorScreenPoint?.() ?? screen.getCursorScreenPoint()
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return undefined
+    return { cursor: { x: Math.round(point.x), y: Math.round(point.y) } }
+  }
   if (input.transient !== undefined && typeof input.transient !== 'boolean') throw new TypeError('pet transient move must be boolean')
   const next = bounds(input.bounds)
   if (input.transient === true) {
@@ -496,7 +507,11 @@ export function handlePetRendererMove(
     }
     const changed = curr.viewport.x !== prev.viewport.x || curr.viewport.y !== prev.viewport.y
       || curr.viewport.width !== prev.viewport.width || curr.viewport.height !== prev.viewport.height
-    return changed ? { viewport: curr.viewport } : undefined
+    if (changed) {
+      deps.send(lease, { type: 'viewport', generation: lease.generation, viewport: curr.viewport })
+      return { viewport: curr.viewport }
+    }
+    return undefined
   }
   // 真实移动之后以新位置为准。临时浮层移动不会解除角落锚点。
   delete lease.home

@@ -1,9 +1,19 @@
+import { lazy, Suspense } from 'react'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { ConversationSlotProps } from '../contract/slots.ts'
 import { conversationPhase } from '../contract/snapshot.ts'
+import {
+  useSessionAggregateCardOpen,
+  useSidebarRightOpen,
+  useViewportWide,
+} from '../session-aggregate-ui-store.ts'
 import { ConversationWidthControls } from './ConversationWidthControls.tsx'
 import css from './ConversationRoot.module.css'
 
 const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
+const LazySessionAggregateCard = lazy(() =>
+  import('./SessionAggregateCard.tsx').then(mod => ({ default: mod.SessionAggregateCard })),
+)
 
 /**
  * Render the existing main Conversation frame around the extracted content.
@@ -11,7 +21,7 @@ const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
  * @returns the unchanged root, Header, content, and width-control subtree.
  */
 export function ConversationMainPanel(props: ConversationSlotProps) {
-  const { sessionId, useSession, useSessions, useConversation, renderSlot, renderFactorySlot, openWorkspace } = props
+  const { sessionId, useSession, useSessions, useSessionStatus, useConversation, renderSlot, renderFactorySlot, openWorkspace } = props
   const session = useSession(s => s)
   const conversation = useConversation(s => s)
   const shellPhase = session === undefined || conversation === undefined
@@ -27,18 +37,33 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
   const hero = sessionId === undefined
     || (shellPhase === 'blank' && (openState === 'open' || summaryBlank === true))
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
+  const wide = useViewportWide()
+  const sidebarRightOpen = useSidebarRightOpen(sessionId)
+  const aggregateOpen = useSessionAggregateCardOpen(sessionId, wide, sidebarRightOpen)
 
   return (
     <div className={css.root} data-phase={phase}>
       {renderSlot('conversation.header', {})}
-      {renderFactorySlot('conversation.content', {
-        variant: 'main',
-        phase,
-        hero,
-        onWorkspaceSelected: openWorkspace,
-      }, {
-        slots: CONTENT_SLOTS,
-      })}
+      <div className={css.mainArea}>
+        {renderFactorySlot('conversation.content', {
+          variant: 'main',
+          phase,
+          hero,
+          onWorkspaceSelected: openWorkspace,
+        }, {
+          slots: CONTENT_SLOTS,
+        })}
+        {phase === 'active' && sessionId !== undefined && aggregateOpen && (
+          <Suspense fallback={null}>
+            <LazySessionAggregateCard
+              sessionId={sessionId}
+              useConversation={useConversation}
+              useSessions={useSessions}
+              useSessionStatus={useSessionStatus}
+            />
+          </Suspense>
+        )}
+      </div>
     </div>
   )
 }

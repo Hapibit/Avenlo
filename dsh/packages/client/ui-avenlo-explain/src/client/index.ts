@@ -321,7 +321,8 @@ function dispatchExplainReaction(ctx: Context, event: ExplainReactionEvent): voi
 function optionalCompanionRemote(ctx: Context): unknown {
   try {
     return getOptionalMethod(ctx, 'get')?.call(ctx, 'remote:avenloCompanion')
-  } catch {
+  } catch (error: unknown) {
+    console.debug('[ui-avenlo-explain] optional remote:avenloCompanion lookup failed:', error)
     return undefined
   }
 }

@@ -37,7 +37,8 @@ describe('AppFrame.module.css', () => {
     expect(material).toContain(`background: ${fillLayer}, linear-gradient(`)
     expect(material).toContain('var(--dsw-specific-sidebar-tint);')
     expect(rule(fullscreen)).toBe('--dsh-sidebar-fullscreen-fill: var(--dsw-specific-sidebar-fill);')
-    expect(rule('.sidebarCol')).toContain('background: var(--dsw-specific-sidebar-fill);')
+    expect(rule('.sidebarCol')).toContain('background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));')
+    expect(rule('.frame')).toContain('background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));')
   })
 
   it('transitions the registered fill color without positioning the column', () => {
@@ -60,5 +61,12 @@ describe('AppFrame.module.css', () => {
 
   it('leaves the open drawer untransformed so fixed descendants escape its clip', () => {
     expect(rule('.frame[data-sidebar-drawer] .sidebarCol', 'transform:')).toContain('transform: none;')
+  })
+
+  it('uses the high-contrast drawer mask, prominent open drawer elevation, and safe-area insets for narrow viewports', () => {
+    expect(rule('.drawerMask')).toContain('background: var(--dsw-alias-bg-mask-3);')
+    expect(rule('.frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .sidebarCol')).toContain('box-shadow: var(--dsw-elevation-prominent);')
+    expect(rule('.frame[data-sidebar-drawer] .leadingSeat')).toContain('top: max(10px, env(safe-area-inset-top));')
+    expect(rule('.frame')).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);')
   })
 })

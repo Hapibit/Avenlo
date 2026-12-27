@@ -434,7 +434,8 @@ export function installExplainSelfRepair(ctx: Context, lifetime?: AbortSignal): 
   const stopBoundary = ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     if (lifetime?.aborted === true || signal.aborted) return
     if (agent.session.header.origin === 'subagent') return
-    if ((agent.session.header.agentPreset ?? 'standard') !== 'chat') return
+    const preset = agent.session.header.agentPreset ?? 'standard'
+    if (preset !== 'chat' && preset !== 'super-agent') return
     const agents = ctx.get('agents')
     if (agents !== undefined && agents.get(agent.id) !== agent) return
     if (isPlanModeRestricted(ctx, agent)) return

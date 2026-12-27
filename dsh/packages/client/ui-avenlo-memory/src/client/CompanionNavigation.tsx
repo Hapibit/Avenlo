@@ -11,27 +11,32 @@ import { HomeTabs } from './HomeCard.tsx'
 import css from './MemoryEntry.module.css'
 
 const TAB_LABELS = {
-  companion: 'companionTab', lifestyle: 'lifeLifestyleTab', current: 'currentTab', history: 'historyTab', todo: 'todoTab',
+  companion: 'companionTab',
+  lifestyle: 'lifeLifestyleTab',
+  qq: 'lifeQqCompanion',
+  current: 'currentTab',
+  history: 'historyTab',
+  todo: 'todoTab',
 } as const satisfies Record<string, MemoryKey>
 export type BookTab = keyof typeof TAB_LABELS
-export const OWNER_TAB_ORDER: readonly BookTab[] = ['companion', 'lifestyle', 'current', 'history', 'todo']
+export const OWNER_TAB_ORDER: readonly BookTab[] = ['companion', 'lifestyle', 'qq', 'current', 'history', 'todo']
 export const SESSION_TAB_ORDER: readonly BookTab[] = ['current', 'history', 'companion']
 
 /** Keep everyday navigation and the explicit settings entry on one toolbar. */
 export function CompanionNavigation({
-  t, title, owner, tab, tabId, hasCompanion, settingsOpen, dirty, onSettings, onDiary, onSelect, children,
+  t, title, owner, tab, tabId, hasCompanion, hasQq = false, settingsOpen, dirty, onSettings, onDiary, onSelect,
 }: PropsLocale<typeof NS> & {
   title: string
   owner: boolean
   tab: BookTab
   tabId: string
   hasCompanion: boolean
+  hasQq?: boolean | undefined
   settingsOpen: boolean
   dirty: boolean
   onSettings: () => void
   onDiary: () => void
   onSelect: (tab: BookTab) => void
-  children: React.ReactNode
 }): React.JSX.Element {
   return (
     <header className={css.homeNavBar}>
@@ -49,12 +54,11 @@ export function CompanionNavigation({
                   && <span className={css.unsavedMark} aria-hidden="true" />}
               </Button>
             )}
-            {owner && hasCompanion && (tab !== 'companion' || settingsOpen) && (
+            {owner && hasCompanion && tab === 'companion' && settingsOpen && (
               <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} onClick={onDiary}>
                 {t('viewDiary')}
               </Button>
             )}
-            {children}
           </div>
         </div>
         <HomeTabs
@@ -63,7 +67,7 @@ export function CompanionNavigation({
           value={tab}
           onChange={onSelect}
           items={(owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER)
-            .filter(key => hasCompanion || (key !== 'companion' && key !== 'lifestyle'))
+            .filter(key => (hasCompanion || key !== 'companion') && (hasQq || key !== 'qq'))
             .map(key => ({
               value: key,
               label: t(TAB_LABELS[key]),

@@ -473,4 +473,51 @@ describe('QQ manual sticker upload RPC and previewDataUrl', () => {
       db.close()
     }
   })
+
+  it('supports async sticker admission, bounded batch preview reads, and async blob deletion', async () => {
+    const { db, blobDir, stickers, remote } = createHarness()
+    try {
+      const inputs = Array.from({ length: 12 }, (_, idx) => ({
+        bytes: makePng(20 + idx),
+        caption: `async-sticker-${String(idx)}`,
+      }))
+      const rows = await Promise.all(inputs.map((item, idx) => stickers.admitStickerAsync({
+        bytes: item.bytes,
+        sourceKind: 'manual',
+        visibility: 'shared',
+        scopeKey: '',
+        caption: item.caption,
+        tags: ['异步'],
+        nowMs: 1_700_000_000_000 + idx,
+      })))
+      expect(rows).toHaveLength(12)
+
+      const first = rows[0]
+      expect(first).toBeDefined()
+      if (first) {
+        expect(await stickers.readStickerBase64Async(first)).toBe(inputs[0]?.bytes.toString('base64'))
+      }
+
+      const batch = await stickers.readStickerBase64BatchAsync(rows, MAX_STICKER_PREVIEW_BYTES, 4)
+      expect(batch).toEqual(inputs.map(item => item.bytes.toString('base64')))
+
+      const listed = await remote.listStickers()
+      expect(listed.ok).toBe(true)
+      if (listed.ok) {
+        expect(listed.value).toHaveLength(12)
+        expect(listed.value.every(item => item.previewDataUrl?.startsWith('data:image/png;base64,'))).toBe(true)
+      }
+
+      if (first) {
+        const diskPath = join(blobDir ?? '', first.blob_rel_path ?? '')
+        expect(existsSync(diskPath)).toBe(true)
+        const delRes = await remote.deleteSticker(`${first.id}`)
+        expect(delRes).toEqual({ ok: true, value: { deletedId: `${first.id}` } })
+        expect(existsSync(diskPath)).toBe(false)
+        expect(await stickers.readStickerBase64Async(first)).toBeNull()
+      }
+    } finally {
+      db.close()
+    }
+  })
 })

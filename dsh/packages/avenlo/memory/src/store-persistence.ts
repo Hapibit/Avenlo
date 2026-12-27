@@ -6,17 +6,16 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { closeStoreBudgetLedger, getOrCreateStoreBudgetLedger } from './budget-ledger.ts'
 import type { AvenloCoreDbService } from './core-db.ts'
 import {
-  cloneWorkingMemoryDocument, cloneWorkingPreferences, cloneWorkingRecent, commitMemoryDocumentDiffInTx,
-  commitRecentNotesDiffInTx, loadCoreMemoryStateFromStmt, pruneBoundedAuditTablesInTx, readCoreMemoryWatermarks,
-  readMemoryCoreRevsFromStmt, reconcileWorkingRecords, sameMemoryRecordContent, updateMemoryRecordsUsageInTx,
-  upsertPreferenceInTx, type LoadedCoreMemoryState,
+  cloneWorkingMemoryDocument, cloneWorkingPreferences, cloneWorkingRecent, COLD_MEMORY_RAM_WINDOW, commitMemoryDocumentDiffInTx,
+  commitRecentNotesDiffInTx, isHotMemoryStatus, loadCoreMemoryStateFromStmt, loadMemoryRecordByIdFromStmt,
+  pruneBoundedAuditTablesInTx, readCoreMemoryWatermarks, readMemoryCoreRevsFromStmt, reconcileWorkingRecords,
+  updateMemoryRecordsUsageInTx, upsertPreferenceInTx, type LoadedCoreMemoryState,
 } from './core-memory-dao.ts'
 import type { CueBuffer } from './cues.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { defaultScope, visible as inScope } from './evolution.ts'
 import { normalizeTopicFilter, pickDefined } from './internal-helpers.ts'
-import { computeCardRelativePath } from './memory-cards.ts'
 import { appendMemoryOpInTx, readCommitHeadFromStmt, reportMemoryUnexpectedFallback, scopeKeyOf, type MemoryOpEntry } from './ops-log.ts'
 import { applySyncedDiskSnapshot, hasStaleDiskWatermarks, type CleanVersionRefreshPayload } from './owner-global-recall.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
@@ -24,10 +23,14 @@ import { closeRuntimeDb, createRuntimeVectorCache, MemoryRuntimeDb } from './run
 import { SemanticIndex } from './semantic.ts'
 import { boundRecentNotes } from './store-context.ts'
 import { hasExpiredActiveRecord, isSessionSource } from './store-evolution.ts'
-import { applyForgetInDocument, applyRememberInDocument, applyRevertWriteInDocument, filterRecentNotesForForgotten, mergeUsage, settleExpiredRecords } from './store-lifecycle.ts'
+import { applyForgetInDocument, applyRememberInDocument, applyRevertWriteInDocument, filterRecentNotesForForgotten, mergeUsage, normalizeMemoryExpiryInput, settleExpiredRecords } from './store-lifecycle.ts'
+import {
+  AUDIT_PRUNE_INTERVAL, buildForgetDualDocCommitPlan, buildRevertDualDocCommitPlan,
+  computeMutationCommitDelta, resolveMutationOp, sameAuxArray, type DualDocCommitPlan,
+} from './store-persistence-helpers.ts'
 import { RECENT_HARD_BYTES, RECENT_HARD_ITEMS, validateProposalWriteInputs, type RememberWriteOptions, type RevisionObserverHub, type WorkspaceLivenessCoordinator } from './store-policy.ts'
 import { hasBm25RelevantPreferenceChanges, hasBm25RelevantRecordChanges, MemoryRecallEngine, resolveStoreLimitsAndEmbedding, selectRecallRecordsFromDocument } from './store-recall.ts'
-import { computeNextCommitSeq, exportMaterializedCardsBestEffort, hasNonUsageMemoryDocumentChanges, loadStaleDiskSyncSnapshot, MemoryUsageTracker, prepareMutationCommitDelta, purgeMatchingCuesForRecords } from './store-usage.ts'
+import { computeNextCommitSeq, exportMaterializedCardsBestEffort, hasNonUsageMemoryDocumentChanges, loadStaleDiskSyncSnapshot, MemoryUsageTracker, purgeMatchingCuesForRecords } from './store-usage.ts'
 import { commitMatchedUsageWithPromotion, promoteLegacyMatchedUsageInDocument } from './store-usage-promotion.ts'
 import type {
   MemoryCategory, MemoryDomain, MemoryId, MemoryIndexEntry, MemoryLimits, MemoryOwnerPlan, MemoryOwnerResult,
@@ -36,43 +39,9 @@ import type {
 } from './types.ts'
 import { MemoryV3Companion } from './v3-companion.ts'
 import { forgetAffected, memoryValidity } from './validity.ts'
-import { checkWriteGateSync, resolveWriteGateFromOptions, type WriteGateSnapshot } from './write-gate.ts'
+import { checkWriteGateSync, resolveWriteGateFromOptions, verifyExpectedRecordRevSync, type ExpectedRecordRevCheck, type WriteGateSnapshot } from './write-gate.ts'
 
-/** 跨表忘记或撤回事务的准备结果载荷（单事务提交至 `avenlo-core.sqlite`）。 */
-export interface DualDocCommitPlan<T> {
-  readonly document: MemoryDocument
-  readonly recent: RecentDocument
-  readonly shouldWriteRecent: boolean
-  readonly invalidatedIds: readonly MemoryId[]
-  readonly purgeCueRows: readonly MemoryRecord[]
-  readonly changedCardIds: ReadonlySet<MemoryId>
-  readonly restoredToSync?: readonly MemoryRecord[]
-  readonly nextCommitSeq: number
-  readonly txId: string
-  readonly opEntry: Omit<MemoryOpEntry, 'at'> & { readonly at?: string }
-  readonly changeEvent: { readonly kind: 'forget' | 'correct' | 'undo' | 'revert'; readonly affectedIds?: readonly MemoryId[] }
-  readonly result: T
-  readonly beforeWrite?: () => void
-  readonly inTxAfterPrimary?: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => void
-  readonly forgottenIdsToTrack?: readonly MemoryId[]
-}
-
-const AUDIT_PRUNE_INTERVAL = 256
-
-function sameAuxArray<T>(before: readonly T[], next: readonly T[]): boolean {
-  if (before === next) return true
-  if (before.length !== next.length) return false
-  for (let i = 0; i < before.length; i += 1) {
-    if (before[i] !== next[i] && !isDeepStrictEqual(before[i], next[i])) return false
-  }
-  return true
-}
-
-function resolveMutationOp(opOverride: MemoryOpEntry['op'] | undefined, replacedCount: number): MemoryOpEntry['op'] {
-  if (opOverride !== undefined) return opOverride
-  if (replacedCount > 1) return 'MERGE'
-  return replacedCount === 1 ? 'SUPERSEDE' : 'CREATE'
-}
+export type { DualDocCommitPlan } from './store-persistence-helpers.ts'
 
 /** 管理 `MemoryStore` 的 `avenlo-core.sqlite` 按行增量持久化、派生索引同步及跨进程水位线同步。 */
 export class StorePersistenceEngine {
@@ -87,7 +56,7 @@ export class StorePersistenceEngine {
   memories: MemoryDocument; recent: RecentDocument; preferences: MemoryPreferencesDocument
   recordById = new Map<MemoryId, MemoryRecord>(); prefByFactId = new Map<string, MemoryPreference>()
   commitSeq = 0; docRev = 0; tombstonesRev = 0; prospectiveRev = 0; sqliteDataVersion = 0; localWriteSeq = 0
-  lastMetaCommitSeq = 0; lastModelIndexRevision = ''
+  lastMetaCommitSeq = 0; lastModelIndexRevision = ''; hasDiskOnlyColdRows = false
   contentGeneration = 0; stableContextGeneration = 0; prefsGeneration = 0
   readonly v3: MemoryV3Companion
 
@@ -100,22 +69,20 @@ export class StorePersistenceEngine {
     readonly preferences: MemoryPreferencesDocument
     readonly docRev: number
     readonly commitSeq: number
+    readonly hasDiskOnlyColdRows?: boolean
     readonly limits: MemoryLimits
     readonly resolveEmbedding?: () => ResolvedMemoryEmbedding
     readonly liveness: WorkspaceLivenessCoordinator
     readonly revisionHub: RevisionObserverHub
     readonly cueBuffer?: CueBuffer
-    readonly onMemoryChanged?: (detail: {
-      readonly kind: 'forget' | 'correct' | 'undo' | 'revert'
-      readonly affectedIds?: readonly MemoryId[]
-    }) => void
+    readonly onMemoryChanged?: (detail: { readonly kind: 'forget' | 'correct' | 'undo' | 'revert'; readonly affectedIds?: readonly MemoryId[] }) => void
     readonly onMemoryUpdated?: (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => void
     readonly onCueChanged?: () => void
     readonly getSessionPolicyEpoch?: () => number
   }) {
     this.dbPath = deps.dbPath; this.cardsExportDir = deps.cardsExportDir; this.coreDb = deps.coreDb
     this.memories = deps.memories; this.recent = deps.recent; this.preferences = deps.preferences
-    this.docRev = deps.docRev; this.commitSeq = deps.commitSeq
+    this.docRev = deps.docRev; this.commitSeq = deps.commitSeq; this.hasDiskOnlyColdRows = deps.hasDiskOnlyColdRows === true
     this.runtimeDb = new MemoryRuntimeDb(deps.dbPath, { coreDb: deps.coreDb })
     this.v3 = new MemoryV3Companion(deps.dbPath, {
       onRevision: () => { this.notifyRevision() }, coreDb: deps.coreDb, runtimeDb: this.runtimeDb, beliefRecorder: this.usageTracker,
@@ -247,6 +214,7 @@ export class StorePersistenceEngine {
       for (const id of recordDelta.deletedIds) this.recordById.delete(id)
     } else this.setMemories(state.memories)
     this.setPreferences(state.preferences); this.recent = state.recent
+    if (state.hasDiskOnlyColdRows !== undefined) this.hasDiskOnlyColdRows = state.hasDiskOnlyColdRows
     if (state.commitSeq > this.commitSeq) this.commitSeq = state.commitSeq
     this.refreshDbProbeVersion()
   }
@@ -281,7 +249,7 @@ export class StorePersistenceEngine {
     })
   }
   private loadCurrentStateInTx(
-    prepare: (sql: string) => StatementSync, cloneRecords = true,
+    prepare: (sql: string) => StatementSync, cloneRecords: boolean | 'hot-only' = true,
   ): LoadedCoreMemoryState & { readonly beforeMemories: MemoryDocument; readonly beforeById: ReadonlyMap<MemoryId, MemoryRecord> } {
     const { docRev: diskDocRev, commitSeq: diskCommitSeq } = readMemoryCoreRevsFromStmt(prepare)
     if (diskDocRev === this.docRev && diskCommitSeq <= this.commitSeq) {
@@ -289,7 +257,7 @@ export class StorePersistenceEngine {
         beforeMemories: this.memories, beforeById: this.recordById,
         memories: cloneWorkingMemoryDocument(this.memories, cloneRecords),
         recent: cloneWorkingRecent(this.recent), preferences: cloneWorkingPreferences(this.preferences),
-        docRev: this.docRev, commitSeq: this.commitSeq,
+        docRev: this.docRev, commitSeq: this.commitSeq, hasDiskOnlyColdRows: this.hasDiskOnlyColdRows,
       }
     }
     const loaded = loadCoreMemoryStateFromStmt(prepare)
@@ -360,17 +328,21 @@ export class StorePersistenceEngine {
 
   /** 在单次 `BEGIN IMMEDIATE` 事务内按行增量修改核心表、同步派生表并记录 `memory_ops`。 */
   mutate<T>(
-    change: (document: MemoryDocument) => T, signal?: AbortSignal, beforeCommit?: () => void,
-    opOverride?: MemoryOpEntry['op'], options?: { readonly mutatesRecords?: boolean; readonly writeGate?: WriteGateSnapshot },
+    change: (document: MemoryDocument) => T, signal?: AbortSignal, beforeCommit?: () => void, opOverride?: MemoryOpEntry['op'],
+    options?: { readonly mutatesRecords?: boolean; readonly cloneMode?: boolean | 'hot-only'; readonly writeGate?: WriteGateSnapshot; readonly expectedRecordRev?: ExpectedRecordRevCheck },
   ): Promise<T> {
     return this.serialize(async () => {
       signal?.throwIfAborted()
-      const prevMemories = this.memories, prevPreferences = this.preferences, mutatesRecords = options?.mutatesRecords !== false
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const cloneMode: boolean | 'hot-only' = options?.cloneMode ?? (options?.mutatesRecords !== false)
       const outcome = this.runImmediateTx((db, prepare) => {
-        const current = this.loadCurrentStateInTx(prepare, mutatesRecords)
+        const current = this.loadCurrentStateInTx(prepare, cloneMode)
         const { beforeMemories: beforeDoc, beforeById, memories: next, preferences: nextPreferences, recent: nextRecent } = current
         const diskHead = readCommitHeadFromStmt(prepare)
         if (options?.writeGate) checkWriteGateSync(options.writeGate, diskHead?.commitSeq ?? 0, this.commitSeq, next, this.policyEpoch)
+        if (options?.expectedRecordRev) {
+          verifyExpectedRecordRevSync(options.expectedRecordRev, next, id => loadMemoryRecordByIdFromStmt(prepare, id))
+        }
         signal?.throwIfAborted()
         const result = change(next)
         signal?.throwIfAborted()
@@ -388,54 +360,15 @@ export class StorePersistenceEngine {
           }
         }
         beforeCommit?.()
-        const needsGeneralDelta = this.usageTracker.hasDirtyUsage() || !this.usageOverlaySyncedOnce || diff.dirtyRecords.some(
-          row => !beforeById.has(row.id) && row.status === 'active'
-            && (row.replaces !== undefined || (row.historyFrom !== undefined && row.historyFrom.length > 0)),
-        )
-        const computeDelta = () => {
-          if (needsGeneralDelta) {
-            next.records = next.records.map(r => (diff.dirtyIds.has(r.id) ? r : { ...r }))
-            const general = prepareMutationCommitDelta({
-              before: { records: beforeDoc.records }, next, currentCommitSeq: this.commitSeq, diskHead,
-              runtimeDb: this.runtimeDb, usageTracker: this.usageTracker,
-              anchorLabelForScope: scope => this.deps.liveness.anchorLabelForScope(scope),
-            })
-            this.usageOverlaySyncedOnce = true
-            return { ...general, finalDiff: reconcileWorkingRecords(beforeDoc.records, next.records, beforeById) }
-          }
-          let nextCommitSeq = Math.max(this.commitSeq, current.commitSeq, diskHead?.commitSeq ?? 0) + 1
-          for (const r of diff.dirtyRecords) { if (r.serialNo !== undefined && r.serialNo >= nextCommitSeq) nextCommitSeq = r.serialNo + 1 }
-          const txId = `tx_${randomUUID().slice(0, 12)}`
-          const changedRecords: MemoryRecord[] = [], newActiveRecords: MemoryRecord[] = [], derivedIds: MemoryId[] = []
-          let activeCount = 0
-          for (const r of next.records) { if (r.status === 'active' && ++activeCount > 500) break }
-          const useTwoLevelBucket = activeCount > 500
-          for (const row of diff.dirtyRecords) {
-            const prev = beforeById.get(row.id)
-            if (prev !== undefined && sameMemoryRecordContent(prev, row)) continue
-            if (prev === undefined) {
-              row.serialNo = nextCommitSeq
-              row.txId = txId
-              if (row.status === 'active') {
-                if (row.validFrom === undefined) row.validFrom = row.createdAt
-                const anchorLabel = this.deps.liveness.anchorLabelForScope(row.scope)
-                if (anchorLabel !== undefined || useTwoLevelBucket) {
-                  row.bodyRef = computeCardRelativePath(row, { ...pickDefined({ workspaceAnchorLabel: anchorLabel }), useTwoLevelBucket })
-                }
-              }
-              newActiveRecords.push(row)
-              for (const dep of row.derivedFrom ?? []) derivedIds.push(dep)
-            }
-            changedRecords.push(row)
-          }
-          return {
-            finalDiff: diff, changedRecords, newActiveRecords, replacedOldIds: [] as MemoryId[],
-            derivedIds, nextCommitSeq, txId, flushedSnapshots: undefined,
-          }
-        }
+        const delta = computeMutationCommitDelta({
+          beforeDoc, beforeById, next, diff, currentCommitSeq: this.commitSeq, loadedCommitSeq: current.commitSeq,
+          diskHead, usageOverlaySyncedOnce: this.usageOverlaySyncedOnce, runtimeDb: this.runtimeDb,
+          usageTracker: this.usageTracker, anchorLabelForScope: scope => this.deps.liveness.anchorLabelForScope(scope),
+        })
+        if (delta.didSyncUsageOverlay) this.usageOverlaySyncedOnce = true
         const {
           finalDiff, changedRecords, newActiveRecords, replacedOldIds, derivedIds, nextCommitSeq, txId, flushedSnapshots,
-        } = computeDelta()
+        } = delta
         const nextDocRev = commitMemoryDocumentDiffInTx(prepare, beforeDoc, next, {
           dirtyRecordIds: finalDiff.dirtyIds, deletedRecordIds: finalDiff.deletedIds, ...pickDefined({ beforeById }),
         }).docRev
@@ -739,7 +672,11 @@ export class StorePersistenceEngine {
       hasNonUsageChanges: hasNonUsageMemoryDocumentChanges,
       onFullChange: () => { this.changed() }, onPreserveBm25Change: (inv) => { this.changedPreservingBm25(inv) },
     })
-    if (synced) this.usageOverlaySyncedOnce = false
+    if (synced) {
+      this.usageOverlaySyncedOnce = false
+      const coldCount = outcome.memories?.records.filter(r => !isHotMemoryStatus(r.status)).length ?? 0
+      if (coldCount >= COLD_MEMORY_RAM_WINDOW) this.hasDiskOnlyColdRows = true
+    }
     return synced
   }
   /** 同步只读跨进程水位线检查与刷新（无变更时 O(1) 返回 `false`，供领域广播与同步读取入口调用）。 */
@@ -758,19 +695,11 @@ export class StorePersistenceEngine {
     })
   }
   /** 等待串行事务队列及外部关联异步操作排空。 */
-  async idle(extraPromises: readonly Promise<unknown>[]): Promise<void> {
-    await Promise.allSettled([this.pending, ...extraPromises])
-  }
+  async idle(extraPromises: readonly Promise<unknown>[]): Promise<void> { await Promise.allSettled([this.pending, ...extraPromises]) }
   /** 释放内存索引与共享 SQLite 连接池句柄。 */
   close(): void {
-    closeStoreBudgetLedger(this.dbPath)
-    this.recallEngine.clearAll()
-    this.usageTracker.clear()
-    this.deps.liveness.clear()
-    this.semanticIndex.close()
-    this.runtimeDb.close()
-    this.v3.close()
-    closeRuntimeDb(this.dbPath)
+    closeStoreBudgetLedger(this.dbPath); this.recallEngine.clearAll(); this.usageTracker.clear()
+    this.deps.liveness.clear(); this.semanticIndex.close(); this.runtimeDb.close(); this.v3.close(); closeRuntimeDb(this.dbPath)
   }
 
   /** 执行 `MemoryStore.remember` 的完整校验、单事务按行增量提交与通知触发。 */
@@ -781,7 +710,13 @@ export class StorePersistenceEngine {
     readonly signal?: AbortSignal
     readonly options: RememberWriteOptions
   }): Promise<MemoryWriteResult> {
-    const { input, resolvedView, resolveView, signal, options } = params
+    const { input: rawInput, resolvedView, resolveView, signal, options } = params
+    const normalizedExpiresAt = normalizeMemoryExpiryInput(rawInput.expiresAt)
+    let input: MemoryProposal = rawInput
+    if (normalizedExpiresAt !== rawInput.expiresAt) {
+      const { expiresAt: _omitted, ...rest } = rawInput
+      input = normalizedExpiresAt === undefined ? rest : { ...rest, expiresAt: normalizedExpiresAt }
+    }
     const scope = input.scope ?? defaultScope(input.text, resolvedView, input.expiresAt)
     if (!inScope(scope, resolvedView)) return Promise.reject(new Error('memory: scope 不属于当前可见会话/工作区。'))
     const checkTombstone = (targetView: MemoryView): void => {
@@ -816,7 +751,9 @@ export class StorePersistenceEngine {
       if (input.replaces !== undefined) changedIds.add(input.replaces)
       for (const mergeId of input.merge ?? []) changedIds.add(mergeId)
       return { outcome: written, evolved: addedEvos.length > 0, affectedIds: [...changedIds] }
-    }, signal, options.beforeCommit, undefined, pickDefined({ writeGate: resolveWriteGateFromOptions(options) }))
+    }, signal, options.beforeCommit, undefined, {
+      cloneMode: 'hot-only', ...pickDefined({ writeGate: resolveWriteGateFromOptions(options), expectedRecordRev: options.expectedRecordRev }),
+    })
     if (outcome.state === 'active' && outcome.duplicate !== true) {
       if (outcome.record !== undefined) {
         const oldRows = affectedIds.length === 0
@@ -911,35 +848,11 @@ export class StorePersistenceEngine {
         document, recentNotes: recent.notes, id, resolvedView, boundNotes: (notes, memories) => this.bounded(notes, memories),
       })
       recent.notes = nextRecentNotes
-      const nextCommitSeq = nextCommitSeqFor(document)
-      const txId = `tx_${randomUUID().slice(0, 12)}`
-      const docRecordById = new Map(document.records.map(r => [r.id, r]))
-      for (const restoredRow of result.restored) {
-        const liveRow = docRecordById.get(restoredRow.id)
-        if (liveRow !== undefined) {
-          liveRow.serialNo = nextCommitSeq; liveRow.txId = txId
-          restoredRow.serialNo = nextCommitSeq; restoredRow.txId = txId
-        }
-      }
-      const revertedRows = result.affectedIds.flatMap((rowId) => { const r = docRecordById.get(rowId); return r === undefined ? [] : [r] })
-      const changedIds = [...result.affectedIds, ...result.restored.map(r => r.id)]
-      return {
-        document, recent, shouldWriteRecent: !isDeepStrictEqual(beforeRecent, recent),
-        invalidatedIds: [...invalidatedVectorIds] as MemoryId[], purgeCueRows: revertedRows,
-        changedCardIds: new Set(changedIds), restoredToSync: result.restored, nextCommitSeq, txId,
-        opEntry: {
-          commitSeq: nextCommitSeq, txId, op: 'REVERT', scopeKey: revertedRows[0] ? scopeKeyOf(revertedRows[0].scope) : 'global',
-          recordIds: changedIds, replacesVersionIds: [], derivedFromVersionIds: [], summary: `撤回写入 ${String(result.affectedIds.length)} 条记忆`,
-        },
-        changeEvent: { kind: 'revert', affectedIds: [...result.affectedIds] }, result,
-        inTxAfterPrimary: (db, prepare) => {
-          this.budgetLedger().bumpPolicyEpochInTx(db, prepare)
-          if (result.kind === 'forget' && revertedRows.length > 0) {
-            this.v3.recordForgetInTx(db, prepare, revertedRows, 'revert-forget', resolvedView)
-          }
-        },
-        ...(result.kind === 'forget' && revertedRows.length > 0 ? { forgottenIdsToTrack: revertedRows.map(r => r.id) } : {}),
-      }
+      return buildRevertDualDocCommitPlan({
+        document, recent, beforeRecent, nextCommitSeqFor, result, invalidatedVectorIds, resolvedView,
+        bumpPolicyEpochInTx: (db, prepare) => { this.budgetLedger().bumpPolicyEpochInTx(db, prepare) },
+        recordForgetInTx: (db, prepare, rows, reason, view) => { this.v3.recordForgetInTx(db, prepare, rows, reason, view) },
+      })
     }, signal)
     this.v3.recordEvolutionMutation({ restoredOrAdded: res.restored, retiredIds: res.affectedIds, allActiveRecords: this.memories.records.filter(r => r.status === 'active'), view: resolvedView })
     return res
@@ -957,23 +870,11 @@ export class StorePersistenceEngine {
     readonly resolvedView?: MemoryView
     readonly beforeWrite?: () => void
   }): DualDocCommitPlan<T> {
-    const nextCommitSeq = params.nextCommitSeqFor(params.document), txId = `tx_${randomUUID().slice(0, 12)}`
-    return {
-      document: params.document, recent: params.recent, shouldWriteRecent: true, invalidatedIds: [...params.affected],
-      purgeCueRows: params.forgotten, changedCardIds: params.affected, nextCommitSeq, txId,
-      opEntry: {
-        commitSeq: nextCommitSeq, txId, op: 'FORGET',
-        scopeKey: params.forgotten[0] ? scopeKeyOf(params.forgotten[0].scope) : 'global',
-        recordIds: [...params.affected], replacesVersionIds: [], derivedFromVersionIds: [], summary: params.summary,
-      },
-      changeEvent: { kind: 'forget', affectedIds: [...params.affected] }, result: params.result,
-      ...pickDefined({ beforeWrite: params.beforeWrite }),
-      inTxAfterPrimary: (db, prepare) => {
-        this.budgetLedger().bumpPolicyEpochInTx(db, prepare)
-        this.v3.recordForgetInTx(db, prepare, params.forgotten, params.reason, params.resolvedView)
-      },
-      forgottenIdsToTrack: params.forgotten.map(r => r.id),
-    }
+    return buildForgetDualDocCommitPlan({
+      ...params,
+      bumpPolicyEpochInTx: (db, prepare) => { this.budgetLedger().bumpPolicyEpochInTx(db, prepare) },
+      recordForgetInTx: (db, prepare, rows, reason, view) => { this.v3.recordForgetInTx(db, prepare, rows, reason, view) },
+    })
   }
 
   /** 执行单事务忘记流程并联动清理墓碑、情景事件与卡片导出。 */
@@ -1016,7 +917,7 @@ export class StorePersistenceEngine {
     if (plan.result.forgotten === undefined) {
       const committed = await this.mutate((document) => {
         check(document)
-        const next = mergeUsage(structuredClone(plan.next), document)
+        const next = mergeUsage(cloneWorkingMemoryDocument(plan.next, true), document)
         this.usageTracker.applyDerivedUsageInPlace(next); Object.assign(document, next)
         const result = structuredClone(plan.result)
         if (result.write?.record !== undefined) {
@@ -1027,20 +928,17 @@ export class StorePersistenceEngine {
       }, combinedSignal, consume)
       if (planEventKind !== undefined) {
         const ownerAffectedIds = [...new Set(plan.next.evolutions.slice(plan.expected.evolutions.length).flatMap(e => e.oldIds))]
-        this.deps.onMemoryChanged?.({
-          kind: planEventKind, ...pickDefined({ affectedIds: ownerAffectedIds.length > 0 ? ownerAffectedIds : undefined }),
-        })
+        const affectedOpt = pickDefined({ affectedIds: ownerAffectedIds.length > 0 ? ownerAffectedIds : undefined })
+        this.deps.onMemoryChanged?.({ kind: planEventKind, ...affectedOpt })
       }
       const isActiveWrite = (plan.commandKind === 'remember' || plan.commandKind === 'changeScope' || plan.commandKind === 'correct')
         && committed.write?.state === 'active' && committed.write.duplicate !== true
       if (isActiveWrite || planEventKind !== undefined) {
-        const retiredIds = planEventKind !== undefined
-          ? plan.next.evolutions.slice(plan.expected.evolutions.length).flatMap(e => e.oldIds) : []
+        const addedEvos = planEventKind !== undefined ? plan.next.evolutions.slice(plan.expected.evolutions.length) : []
+        const retiredIds = addedEvos.flatMap(e => e.oldIds)
         const oldRecords = retiredIds.flatMap((id) => { const r = this.recordById.get(id); return r ? [r] : [] })
         const restoredOrAdded = committed.restored ?? (committed.write?.record ? [committed.write.record] : [])
-        this.v3.recordEvolutionMutation({
-          restoredOrAdded, oldRecords, retiredIds, allActiveRecords: this.memories.records.filter(r => r.status === 'active'),
-        })
+        this.v3.recordEvolutionMutation({ restoredOrAdded, oldRecords, retiredIds, allActiveRecords: this.memories.records.filter(r => r.status === 'active') })
       }
       if ((plan.commandKind === 'remember' || plan.commandKind === 'changeScope') && committed.write?.state === 'active' && committed.write.duplicate !== true) this.deps.onMemoryUpdated?.({ kind: 'remember' })
       else if (plan.commandKind === 'review' && (committed.decision?.approve.length ?? 0) > 0) this.deps.onMemoryUpdated?.({ kind: 'approve' })
@@ -1049,14 +947,13 @@ export class StorePersistenceEngine {
     const forgottenIds = plan.result.forgotten
     return this.runDualDocCommit(({ document, recent, nextCommitSeqFor }) => {
       check(document)
-      const next = mergeUsage(structuredClone(plan.next), document)
+      const next = mergeUsage(cloneWorkingMemoryDocument(plan.next, true), document)
       const { ids: affected } = forgetAffected(document, forgottenIds)
       const forgotten = document.records.filter(r => affected.has(r.id))
       recent.notes = filterRecentNotesForForgotten(recent.notes, affected, forgotten, next, (notes, mem) => this.bounded(notes, mem))
       return this.buildForgetPlan({
-        document: next, recent, nextCommitSeqFor, affected, forgotten,
-        summary: `全局忘记 ${String(affected.size)} 条记忆`, result: plan.result, reason: 'owner-forget',
-        beforeWrite: () => { consume(); this.usageTracker.applyDerivedUsageInPlace(next) },
+        document: next, recent, nextCommitSeqFor, affected, forgotten, summary: `全局忘记 ${String(affected.size)} 条记忆`,
+        result: plan.result, reason: 'owner-forget', beforeWrite: () => { consume(); this.usageTracker.applyDerivedUsageInPlace(next) },
       })
     }, combinedSignal)
   }

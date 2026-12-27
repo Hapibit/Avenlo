@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import graphRemote from '@deepseek-ai/dsh-avenlo-graph/remote'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionBinding, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
+import { registerAvenloToolViews } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -435,9 +436,29 @@ function registerGraphUi(ctx: Context): void {
   const resolveBinding = (sessionId: SessionId): SessionBinding | undefined => (
     typeof ctx.sessions.binding === 'function' ? ctx.sessions.binding(sessionId) : undefined
   )
+  const subscribeBinding = (sessionId: SessionId, listener: () => void): (() => void) => {
+    const disposers: Array<() => void> = []
+    if (typeof ctx.sessions.retainInfo === 'function') {
+      disposers.push(ctx.sessions.retainInfo(sessionId).subscribe(listener))
+    }
+    if (typeof ctx.sessions.list.subscribe === 'function') {
+      let prevBinding = resolveBinding(sessionId)
+      disposers.push(ctx.sessions.list.subscribe(() => {
+        const nextBinding = resolveBinding(sessionId)
+        if (nextBinding !== prevBinding) {
+          prevBinding = nextBinding
+          listener()
+        }
+      }))
+    }
+    return () => {
+      for (const dispose of disposers) dispose()
+    }
+  }
   const resolveSession = (sessionId: SessionId): SessionFace | undefined => resolveBinding(sessionId)?.session
   const executionGraphInjected = (): ExecutionGraphTabInjected => ({
     resolveBinding,
+    subscribeBinding,
   })
   const hotInjectInjected = (): HotInjectDockInjected => ({
     resolveSession,
@@ -491,7 +512,7 @@ function registerGraphUi(ctx: Context): void {
     inject: injectButton,
   }, GraphButton))
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-    name: 'conversation.session.header.utilities', id: 'avenlo-execution-graph-entry', order: -6, locale: EXEC_GRAPH_NS,
+    name: 'conversation.session.header.utilities', id: 'avenlo-execution-graph-entry', order: -5, locale: EXEC_GRAPH_NS,
     inject: injectExecutionButton,
   }, ExecutionGraphButton))
   // A compact, session-scoped reminder of the selection already projected to the model.
@@ -503,19 +524,5 @@ function registerGraphUi(ctx: Context): void {
     name: 'conversation.composer.dock', id: HOT_INJECT_SLOT_ID, order: 10, locale: EXEC_GRAPH_NS,
     inject: hotInjectInjected,
   }, HotInjectDock))
-  const slotInject: unknown = Reflect.get(ctx.slots, 'inject')
-  const slotRegister: unknown = Reflect.get(ctx.slots, 'register')
-  if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
-    Reflect.apply(slotInject, ctx.slots, [
-      'tool.call.toolview',
-      function* () {
-        for (const entry of GRAPH_TOOLVIEW_REGISTRATIONS) {
-          yield Reflect.apply(slotRegister, ctx.slots, [
-            { name: 'tool.call.toolview', key: entry.key, locale: NS },
-            entry.component,
-          ])
-        }
-      },
-    ])
-  }
+  registerAvenloToolViews(ctx.slots, NS, GRAPH_TOOLVIEW_REGISTRATIONS)
 }

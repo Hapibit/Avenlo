@@ -4,9 +4,9 @@
 
 # Avenlo
 
-**懂你、陪你，但不替你思考的开源 AI 伙伴。**
+**懂你、陪你，与你并肩思考的开源本地 AI 伙伴（Avenlo 2.0 · 基于 DeepSeek Harness 0.4）。**
 
-对话、共编图谱、交互实验、私有知识库与可撤销记忆原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
+对话、交互式图解、共编图谱与执行观测、本地私有知识库、双时态记忆、实时语音看屏与活体桌面伴侣原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
 
 [下载 Windows 安装包 (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) · [宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) · [界面预览](#桌面界面预览) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [架构文档](dsh/docs/subsystems/avenlo-services.zh.md)
 
@@ -29,9 +29,9 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="交互式图解与防代写实践保护（浅色）" />
+      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="对话内交互式图解实验台（浅色）" />
       <br />
-      <sub><b>交互式图解 &amp; 实践保护</b> · 对话内直接调参理解原理，核心代码留给你亲手写</sub>
+      <sub><b>交互式图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
     </td>
     <td width="50%" align="center">
       <img src="dsh/docs/assets/showcase/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
@@ -57,17 +57,19 @@
 
 ## 核心功能
 
-- **交互式图解 & 防代写实践**：遇到难懂的算法或原理，不再刷屏干讲文字，直接在对话里生成纯离线可调参的交互实验；开启「实践保护」框出核心目录后，防代写硬锁与 4 阶诊断式脚手架实时协同——按卡点渐进引导、绝不替写关键代码。
+- **5 档思考强度、分组模型卡与双主题视觉体系**：基于 `DeepSeek Harness 0.4` 提供全新 5 档思考强度（`Off / Low / High / XHigh / Max`）与分组模型卡管理；打造纯白 / 软石墨双主题视觉体系，支持单帧原子主题切换与移动端响应式适配。
 
-- **边聊边画的图工作台**：对话右侧直接展开画布，随聊随画架构图、流程图与知识脉络；点选任意节点就能接着追问，和 AI 一起把复杂想法理顺。
+- **交互式图解实验台**：遇到难懂的算法、数据结构或系统原理，不再刷屏干讲文字，直接在对话内生成纯离线、可实时调参的交互实验，随手改变量、实时看曲线与状态变化。
 
-- **你的本地知识库**：论文、扫描版 PDF、Word / Excel / PPT、笔记和代码拖进来就能直接问答；支持提取 PDF 原生目录先定位章节再跳页精读，内置结构化切分、中英双语自适应 BM25 + 向量 RRF 融合召回与数值/条款引文核验，每条回答都能准确回到原页出处。
+- **边聊边画的图工作台与执行图观测**：对话右侧直接展开共编画布，随聊随画架构图、流程图与知识脉络，点选任意节点即可顺着上下文继续追问；同步提供执行图观测视图，直观洞察多步工具链与子任务协作轨迹。
 
-- **双时态长期记忆与 AI 搭子**：记住你的习惯、项目脉络和容易遗忘的知识点；内置双时态有效时间窗、P1 工作区技术栈防火墙、SQLite 演化信念持久化、ACE 反坍塌合并策展与 2 跳依赖冲突标疑（`stale_suspect`），1,000+ 活跃记忆毫秒级精准召回且敏感更新先确认再保存，随时一键修改或撤回。AI 搭子支持 7 日多场景日常作息轮换与统一性格/关系阶段表达，说话风格与相处氛围自由定制。
+- **本地私有知识库**：论文、扫描版 PDF、Word / Excel / PPT、笔记与代码拖进来就能直接问答；支持提取原生 PDF 目录先定位章节再跳页精读、内置离线扫描件 OCR、100 MB 级大文件流式切片读取、中英双语自适应 BM25 + 向量 RRF 融合召回、并发搜索隔离与逐页引文溯源。
 
-- **单模型 Skydive 看屏协助与实时语音**：基于单模型 `qwen3.8-omni-flash` 与流式语音衔接文字与实时语音对话；Windows 下支持 UI Automation 语义控件触发与动作后视觉/焦点双校验，自动跳过密码控件并对回执脱敏，支持静音停任务与一键挂断。
+- **双时态长期记忆与 AI 搭子**：通过三层 `MemoryLens` 全链路隐私隔离、双时态有效时间窗、P1 工作区技术栈防火墙、SQLite 演化信念持久化、ACE 反坍塌合并策展与 2 跳依赖冲突标疑（`stale_suspect`），实现 1,000+ 活跃记忆毫秒级召回，敏感更新先审阅确认再保存、随时修改或一键撤回。AI 搭子支持 7 日作息轮换、成长里程碑、多彩状态条与统一性格/关系阶段表达，说话风格与相处氛围自由定制。
 
-- **全量常驻工具路由、无损长上下文压缩、QQ 分身与桌面伴侣**：默认全量静态注册工具并按 Preset 冻结（彻底零运行期动态延迟加载）配静态 `<tool_routing>` 路由消歧以最大化 KV-Cache 复用；内置可逆落盘卸载与零前缀缓存失效的尾部任务锚点，超长多轮任务高保真不失忆。跨端 QQ 伴侣通道基于 OneBot v11 与三层 `MemoryLens` 记忆隔离衔接手机与桌面；支持自定义 2D 桌面伴侣与一键理桌——只移动、不删除，随时一键还原。
+- **实时语音与 Skydive 看屏协助**：基于单模型 `qwen3.8-omni-flash` 低延迟流式语音打通文字与语音对话；支持实时看屏帧本地编码与真实视频态感知，并在 Windows 下通过 UI Automation 语义控件触发与动作后视觉/焦点双校验辅助操作，自动跳过密码控件并对回执脱敏，支持静音停任务与一键挂断。
+
+- **长上下文护航、MCP 并行读缓存、QQ 伴侣通道与 2D 活体桌面伴侣**：默认静态冻结工具定义，结合长上下文滞回式主动图像卸载、可逆落盘微压缩与零前缀缓存失效的尾部任务锚点，最大化 KV-Cache 复用；提供 MCP 只读并行与 15s 读缓存（支持并发去重及写/重连自动失效）、无损工具参数归一化与基于当前可见工具集的限权拼写纠错。跨端 QQ 伴侣通道基于 OneBot v11、社交工具白名单与三层 `MemoryLens` 隐私隔离衔接手机与桌面；配套 2D Web/Desktop 活体桌面伴侣（智能避让侧栏与输入框）与一键理桌——只移动、不删除，随时一键还原。
 
 ---
 
@@ -85,9 +87,10 @@
 
 ## 从源码构建
 
-环境要求：Node `^22.19.0 || >=24.0.0`、`pnpm@11.28.5`。
+环境要求：Node `^24.22.3 || >=26.13.1`、`pnpm@11.28.5`。
 
 ```bash
+cd dsh
 pnpm install --frozen-lockfile
 pnpm run control-avenlo -- doctor
 pnpm run build
@@ -100,7 +103,7 @@ pnpm run build
 ## 致谢
 
 - **Google Antigravity（反重力）** — 核心工程协作、架构设计与自动化验证驱动。
-- [DeepSeek Harness (`0.2.1-rc.5`)](https://github.com/deepseek-ai/deepseek-harness)（DSH）— 底层原生 Session 与插件架构底座。
+- [DeepSeek Harness (`0.4.0-alpha.1`)](https://github.com/deepseek-ai/deepseek-harness)（DSH）— 底层原生 Session 与插件架构底座。
 - [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)（代码 MIT；示范角色动画遵循 CC BY-NC-SA 4.0，原作 **溟月 / 上善无形**，形象设计 **ZipZipPipe**）— 桌宠播放与待办参考及内置示范素材。
 - [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，xingzhu）— 搭子风格、情感与作息模型参考。
 - [@nagi-ovo/dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize)（BSD-3-Clause）— 对话内可视化卡片设计参考。

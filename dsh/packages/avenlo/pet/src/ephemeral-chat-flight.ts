@@ -123,6 +123,7 @@ function recordOptionalOwnerChatPromise(
     readonly messageId: string
     readonly at: number
     readonly source: string
+    readonly role?: 'owner' | 'assistant'
   },
   signal: AbortSignal,
 ): void {
@@ -297,13 +298,23 @@ export class EphemeralChatFlightCoordinator {
         const lensAtCommit = readPetSessionMemoryLens(call.ctx, request.sessionId)
         this.deps.proactiveEngine?.recordUserActivity()
         if (request.synthetic !== true && lensAtEntry === 'full' && lensAtCommit === 'full') {
+          if (replyText.trim().length > 0) {
+            recordOptionalOwnerChatPromise(call.ctx, {
+              sessionId: request.sessionId || `avenlo-pet:${petKey}`,
+              text: replyText,
+              messageId: `assistant:${request.requestId}`,
+              at: now,
+              source: 'pet_ephemeral_chat',
+              role: 'assistant',
+            }, combined)
+          }
           recordOptionalEphemeralMemoryCue(call.ctx, {
             petId: petKey,
             userText: recordedUserText,
             replyText,
             ...pickDefined({ sessionId: request.sessionId || undefined }),
             at: now,
-          })
+          }, lensAtCommit)
         }
         if (request.synthetic !== true && userText.length > 0 && canUseHistoryAtEntry && lensAtCommit === 'full') {
           this.appendHistoryTurn(historyKey, { user: userText, assistant: replyText, at: now }, now)
@@ -322,10 +333,10 @@ export class EphemeralChatFlightCoordinator {
       const recentTurns = canUseHistoryAtEntry ? this.readFreshHistory(historyKey, now) : []
       const lastTurnAt = recentTurns.at(-1)?.at
       const posture = call.readPosture(request.sessionId)
-      const personaParts = incognitoAtEntry ? undefined : readCompanionPersonaParts(call.ctx, request.sessionId, now)
-      const ambient = incognitoAtEntry ? undefined : readCompanionAmbient(call.ctx, request.sessionId)
-      const digest = lensAtEntry === 'full' ? readMemoryDigestSummary(call.ctx, now) : undefined
-      const recentLearning = incognitoAtEntry ? undefined : readCompanionLearningSignal(call.ctx, request.sessionId, now)
+      const personaParts = readCompanionPersonaParts(call.ctx, request.sessionId, now, lensAtEntry)
+      const ambient = readCompanionAmbient(call.ctx, request.sessionId, lensAtEntry)
+      const digest = readMemoryDigestSummary(call.ctx, now, lensAtEntry, request.sessionId)
+      const recentLearning = readCompanionLearningSignal(call.ctx, request.sessionId, now, lensAtEntry)
       const interaction = incognitoAtEntry ? undefined : this.deps.readRecentInteraction(petKey)
       const recentTactile = interaction !== undefined && now - interaction.at <= 10 * 60_000 ? interaction.summary : undefined
       const upcomingTodos = lensAtEntry === 'full'

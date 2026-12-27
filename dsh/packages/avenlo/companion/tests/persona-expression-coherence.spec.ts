@@ -298,6 +298,7 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
         promises: [makePromise(1), makePromise(2), makePromise(3)],
       }),
       now: tacitNow,
+      desktopChatTurns: 10,
     })
     expect(tacitSummary.stageId).toBe('tacit')
     expect(tacitSummary.toneHint).toContain('老搭子')
@@ -323,16 +324,20 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
     await ctx.plugin(TestSessionQueryEngine)
     await ctx.plugin(PluginState)
 
-    // Populate body intimacy = 130 (~14.6 pts) so +10 sharedMemories (+8 pts) crosses 20 -> '渐生默契'
+    // intimacy = 200 (12.5) + 10 SQLite memories (>7d old, +8 + 1.5 active day) -> crosses 20 -> '渐生默契'
     const preStore = await CompanionStore.open(join(dir, 'avenlo', 'avenlo-core.sqlite'))
-    await preStore.updateBody({ intimacy: 130 }, new AbortController().signal)
+    await preStore.updateBody({ intimacy: 200 }, new AbortController().signal)
+    const oldIso = new Date(now - 20 * 86_400_000).toISOString()
+    preStore.coreDb().withImmediateTx((_db, prepare) => {
+      const ins = prepare(
+        `INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json)
+         VALUES (?, 'active', 'user_fact', 'profile', 'global', NULL, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      for (let idx = 0; idx < 10; idx += 1) {
+        ins.run(`m-${idx}`, `共同协作记忆 ${idx}`, idx + 1, oldIso, JSON.stringify({ id: `m-${idx}`, createdAt: oldIso }))
+      }
+    })
     preStore.dispose()
-
-    const sharedItems = Array.from({ length: 10 }, (_, idx) => ({ id: `m-${idx}`, summary: `共同协作记忆 ${idx}` }))
-    const getPetDigestSpy = vi.fn(() => sharedItems)
-    Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryDigest', {
-      getPetDigest: getPetDigestSpy,
-    }])
 
     const adapter = new CapturingAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)
@@ -372,7 +377,6 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
     expect(runtimeText).toContain('<companion_expression>')
     expect(runtimeText).toContain(`"stageLabel":"${uiSummary.stageLabel}"`)
     expect(runtimeText).toContain(uiSummary.toneHint)
-    expect(getPetDigestSpy).toHaveBeenCalledTimes(1)
   })
 
   it('deduplicates near-identical subjective insights deterministically while preserving distinct high-priority insights', async () => {

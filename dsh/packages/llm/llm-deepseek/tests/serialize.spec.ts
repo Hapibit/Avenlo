@@ -343,10 +343,16 @@ describe('Messages request conversion', () => {
     expect(() => body([invalid, user(), createSystemMessage('current')])).toThrow(/non-text system/)
   })
 
-  it.each(['off', 'low', 'high', 'max'])('maps reasoning effort %s', (effort) => {
+  it.each([
+    ['off', undefined],
+    ['low', { effort: 'low' }],
+    ['high', { effort: 'high' }],
+    ['xhigh', { effort: 'max' }],
+    ['max', { effort: 'max' }],
+  ] as const)('maps reasoning effort %s', (effort, expectedOutputConfig) => {
     const request = body([user()], { reasoningEffort: brandString<ReasoningEffortId>(effort) })
     expect(request.thinking.type).toBe(effort === 'off' ? 'disabled' : 'enabled')
-    expect(request.output_config).toEqual(effort === 'off' ? undefined : { effort })
+    expect(request.output_config).toEqual(expectedOutputConfig)
   })
 
   it('disables thinking for the off effort, passes temperature with thinking and refuses unsupported effort', () => {
@@ -461,7 +467,8 @@ describe('Messages request conversion', () => {
 
 describe('validated configuration', () => {
   it('advertises exact model metadata and allows unlisted text models', () => {
-    expect(modelInfo(connection, 'deepseek-official', MODEL)).toMatchObject({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 256_000, reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'max' }], defaultEffort: 'high' } })
+    expect(modelInfo(connection, 'deepseek-official', MODEL)).toMatchObject({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 256_000, reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }], defaultEffort: 'high' } })
+    expect(modelInfo(resolveAdapterOptions({ reasoningEffort: 'xhigh' }), 'deepseek-official', MODEL).reasoning?.defaultEffort).toBe('xhigh')
     expect(modelInfo(connection, 'deepseek-official', 'custom').inputModalities).toEqual(['text'])
     expect(modelInfo(connection, 'deepseek-official', MODEL).systemPromptUpdate).toBeUndefined()
     expect(modelInfo(connection, 'deepseek-official', 'custom').systemPromptUpdate).toBeUndefined()

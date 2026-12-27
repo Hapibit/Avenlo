@@ -38,7 +38,15 @@ const t = ((key: MemoryKey, params?: Record<string, string | number>) => {
   return text
 }) as Parameters<typeof CompanionLifeHero>[0]['t']
 
-const lifeT = (key: LifeKey): string => lifeZh[key]
+const lifeT = (key: LifeKey, params?: Record<string, string | number>): string => {
+  let text: string = lifeZh[key]
+  if (params !== undefined) {
+    for (const [name, value] of Object.entries(params)) {
+      text = text.replace(`{${name}}`, () => String(value))
+    }
+  }
+  return text
+}
 
 const basePersona: PersonaRecord = {
   name: '大肥鱼',
@@ -354,7 +362,7 @@ describe('UI, polarity, layout and copy regressions', () => {
       />,
     )
 
-    expect(screen.getByRole('button', { name: lifeZh.lifeReplanToday })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: lifeZh.lifeReplanToday })).toBeNull()
     expect(screen.getByRole('button', { name: lifeZh.lifeReplanTomorrow })).toBeTruthy()
     expect(screen.getByRole('button', { name: lifeZh.lifeThink })).toBeTruthy()
     expect(screen.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })).toBeTruthy()
@@ -398,9 +406,7 @@ describe('UI, polarity, layout and copy regressions', () => {
         onMonthChange={vi.fn()}
       />,
     )
-    const settings = bodyView.container.querySelector('details')!
-    expect(settings.open).toBe(false)
-    fireEvent.click(settings.querySelector('summary')!)
+    expect(bodyView.container.querySelector('details')).toBeNull()
     const cycleBtn = screen.getByRole('button', { name: /生理周期设定/ })
     expect(cycleBtn.getAttribute('aria-expanded')).toBe('false')
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody }).getAttribute('title')).toBe(lifeZh.lifeModifyToSaveHint)
@@ -649,6 +655,8 @@ describe('UI, polarity, layout and copy regressions', () => {
         t={t}
         persona={basePersona}
         current={baseCurrent}
+        moodReason="模拟状态随时间回落，非用户情绪推断"
+        actions={{ actBody: vi.fn(async () => undefined) }}
         initialSnapshot={{
           name: '大肥鱼',
           silent: false,
@@ -685,6 +693,8 @@ describe('UI, polarity, layout and copy regressions', () => {
     expect(activity.textContent).toBe('晚间充电 · 阳台绿植角')
     const seg = activity.querySelector<HTMLElement>('span[class*="ambientSeg"]')
     expect(seg?.textContent).toBe('· 阳台绿植角')
+    expect(view.container.querySelector('[data-avenlo-mood-reason]')).toBeNull()
+    expect(screen.getByRole('button', { name: '平静一下' }).getAttribute('data-already-calm')).toBe('true')
     view.unmount()
 
     const srcDir = resolve(__dirname, '../src/client')
@@ -693,17 +703,18 @@ describe('UI, polarity, layout and copy regressions', () => {
     const lifestyleCss = readFileSync(resolve(srcDir, 'LifestylePanels.module.css'), 'utf8')
 
     expect(entryCss).toContain('.homeNavBar .homeHeaderActions > button { min-height: 40px; }')
-    expect(entryCss).toContain('.homeNavBar .homeHeaderActions .refreshButton { width: 40px; height: 40px; padding: 0; }')
+    expect(entryCss).not.toContain('.refreshButton')
     expect(entryCss).toMatch(
       /\.homeTabs\.studioTabs\s*\{[^}]*gap:\s*14px;[^}]*padding-inline-end:\s*20px;[^}]*mask-image:\s*linear-gradient/su,
     )
     expect(lifestyleCss).toContain(
-      '.meter[data-percent] { grid-template-columns: max-content minmax(0, 1fr) 4.2ch; gap: 10px; font-size: 13px; }',
+      '.meter[data-percent] { grid-template-columns: max(48px, 4.5em) minmax(0, 1fr) 4.5ch; gap: 10px; font-size: 13px; }',
     )
     expect(heroCss).toContain('.details .growthSummary > svg { display: none; }')
     expect(heroCss).toContain('.vitalsCompact { gap: 8px 36px; }')
     expect(heroCss).toContain('.milestoneStrip { grid-template-columns: repeat(4, minmax(0, 1fr)); }')
-    expect(heroCss).toContain('.milestoneChip[data-achieved="false"] { color: var(--dsw-alias-label-tertiary); }')
+    expect(heroCss).toContain('border: 0;')
+    expect(heroCss).toContain('.milestoneChip[data-achieved="false"] { color: var(--dsw-alias-label-secondary); }')
     expect(heroCss).toContain('.ambientSeg { white-space: nowrap; }')
     expect(heroCss).toMatch(/\.nameRow \.mood\s*\{[^}]*text-decoration:\s*none;[^}]*border-bottom:\s*0;[^}]*box-shadow:\s*none;/su)
   })

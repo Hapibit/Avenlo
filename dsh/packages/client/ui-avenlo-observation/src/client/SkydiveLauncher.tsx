@@ -13,10 +13,11 @@ import {
   quantizeVoiceLevel,
   useSkydiveDesktop,
   type DesktopState,
+  type SkydiveMediaState,
   type SkydiveVoiceLevelChannel,
   type SkydiveVoicePhase,
 } from './skydive-desktop.ts'
-import type { ObservationCapsuleStatus, SkydiveLauncherInjected, SkydiveTarget } from './remote.ts'
+import type { ObservationSessionStatus, SkydiveLauncherInjected, SkydiveTarget } from './remote.ts'
 import { SkydiveFloatingBar } from './SkydiveFloatingBar.tsx'
 import { SkydiveCloudGlyph } from './SkydiveCloudGlyph.tsx'
 import css from './SkydiveLauncher.module.css'
@@ -28,8 +29,25 @@ export type SkydiveLauncherProps =
   & { readonly wide?: boolean }
 
 const DOUBLE_ESC_WINDOW_MS = 900
+const MICROPHONE_SETTINGS_ROUTE = 'plugins/avenlo-voice/microphone-settings'
+const MICROPHONE_SETTINGS_ACTION_HEADER = 'x-avenlo-voice-action'
+type DesktopOs = 'mac' | 'windows' | 'other'
 type Operation = { kind: 'open' | 'exit' | 'stop'; id: string; ownerOnly?: boolean; emergency?: boolean }
 const failureKey = { open: 'skydiveToggleFailed', stop: 'skydiveStopFailed', exit: 'skydiveExitFailed' } as const
+
+function detectDesktopOs(): DesktopOs {
+  const platform = typeof navigator !== 'undefined' ? navigator.platform : ''
+  const source = platform.length > 0
+    ? platform
+    : (typeof navigator !== 'undefined' ? navigator.userAgent : '')
+  if (/Mac|Darwin/i.test(source)) return 'mac'
+  if (/Win/i.test(source)) return 'windows'
+  return 'other'
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
 
 function voiceIssue(code?: string) {
   switch (code) {
@@ -42,6 +60,79 @@ function voiceIssue(code?: string) {
     case 'MICROPHONE_BLOCKED': return 'skydiveNeedMic'
     default: return 'skydiveVoiceUnavailable'
   }
+}
+
+function parseSkydiveMediaState(value: unknown): SkydiveMediaState | undefined {
+  switch (value) {
+    case 'live_video':
+    case 'low_fps_video':
+    case 'audio_only':
+    case 'video_unavailable':
+      return value
+    default:
+      return undefined
+  }
+}
+
+function resolveLauncherMediaState(
+  scopedMediaState: SkydiveMediaState | undefined,
+  liveVisionActive: boolean | undefined,
+  enabled: boolean,
+  offlineVoice: boolean,
+): SkydiveMediaState | undefined {
+  if (scopedMediaState !== undefined) return scopedMediaState
+  if (!enabled || offlineVoice) return undefined
+  return liveVisionActive ? 'video_unavailable' : 'audio_only'
+}
+
+function readErrorFields(error: unknown): { readonly name: string; readonly code: string; readonly message: string } {
+  if (typeof error !== 'object' || error === null) {
+    return { name: '', code: '', message: typeof error === 'string' ? error : '' }
+  }
+  const name = 'name' in error && typeof error.name === 'string' ? error.name : ''
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : ''
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : ''
+  return { name, code, message }
+}
+
+function formatSkydiveMicCheckError(error: unknown, fallback: string): string {
+  const { name, code, message } = readErrorFields(error)
+  const combined = `${name} ${code} ${message}`
+  if (/api[_ -]?key|unauthoriz|401|forbidden|invalid[_ -]?token|credential|auth(?:entication)?\s*failed/iu.test(combined)) {
+    return '语音服务未配置有效的 API Key 或鉴权失败，请先在「语音通话」设置中检查并保存配置。'
+  }
+  if (
+    name === 'NotAllowedError'
+    || name === 'PermissionDeniedError'
+    || name === 'SecurityError'
+    || /notallowed|permission\s*denied|access\s*denied|not\s*permitted|blocked|secure\s*context|only\s*secure\s*origins/iu.test(combined)
+  ) {
+    return '麦克风权限被拒绝，请在浏览器地址栏或系统隐私设置中允许访问麦克风后重试。'
+  }
+  if (
+    name === 'NotFoundError'
+    || name === 'DevicesNotFoundError'
+    || /notfound|device\s*not\s*found|requested\s*device|no\s*(?:audio|microphone|input)\s*device/iu.test(combined)
+  ) {
+    return '未检测到可用的麦克风设备，请确认麦克风已连接并在系统音频设置中启用。'
+  }
+  if (
+    name === 'NotReadableError'
+    || name === 'TrackStartError'
+    || name === 'OverconstrainedError'
+    || /notreadable|could not start|device.*(?:in use|busy)|hardware\s*error|overconstrained/iu.test(combined)
+  ) {
+    return '麦克风当前被其他程序占用或暂时无法读取，请关闭占用麦克风的应用后重试。'
+  }
+  if (
+    name === 'NetworkError'
+    || name === 'TimeoutError'
+    || /network|failed\s*to\s*fetch|fetch\s*failed|load\s*failed|offline|socket/iu.test(combined)
+    || /econnrefused|enotfound|etimedout|err_connection|timeout|timed\s*out/iu.test(combined)
+  ) {
+    return '网络连接失败或响应超时，请检查网络连接后重试。'
+  }
+  return fallback
 }
 
 function isSkydiveToggleShortcut(event: KeyboardEvent): boolean {
@@ -85,7 +176,7 @@ export function SkydiveLauncher({
   }, [watchDarkTheme])
   const [enabled, setEnabled] = useState(false)
   const [target, setTarget] = useState<SkydiveTarget>({ id: '', running: false })
-  const [access, setAccess] = useState<{ id: string; status: ObservationCapsuleStatus } | null>(null)
+  const [access, setAccess] = useState<{ id: string; status: ObservationSessionStatus } | null>(null)
   const [failure, setFailure] = useState<Operation | null>(null)
   const [pending, setPending] = useState<Operation['kind'] | null>(null)
   const visibleFailure = failure?.kind === 'stop' && failure.id !== target.id ? null : failure
@@ -94,7 +185,13 @@ export function SkydiveLauncher({
   const [epoch, setEpoch] = useState(0)
   const [caption, setCaption] = useState('')
   const [questionPending, setQuestionPending] = useState(false)
+  const [micRecoveryNotice, setMicRecoveryNotice] = useState<{ text: string; error: boolean } | null>(null)
+  const [openingMicSettings, setOpeningMicSettings] = useState(false)
+  const [checkingMic, setCheckingMic] = useState(false)
   const enabledHere = useRef(false)
+  const micRecoveryAbortRef = useRef<AbortController | null>(null)
+  const openingMicSettingsRef = useRef(false)
+  const checkingMicRef = useRef(false)
   const [voicePhase, setVoicePhase] = useState<SkydiveVoicePhase>(() => voice?.getPhase() ?? 'idle')
   const voicePhaseRef = useRef(voicePhase)
   voicePhaseRef.current = voicePhase
@@ -417,18 +514,125 @@ export function SkydiveLauncher({
   }, [connect, exiting, target.id, voice])
   const handleStopBar = useCallback(() => { run('stop') }, [run])
   const handleExitBar = useCallback(() => { run('exit') }, [run])
+  const voiceErrorCode = voicePhase === 'error' ? voice?.errorCode?.() : undefined
+  const microphoneBlocked = enabled && !exiting && voiceErrorCode === 'MICROPHONE_BLOCKED'
+  const desktopHost = typeof window !== 'undefined' && window.location.protocol === 'dsh-app:'
+  const desktopOs = detectDesktopOs()
+  const canOpenSystemMicSettings = desktopHost && (desktopOs === 'mac' || desktopOs === 'windows')
+
+  useEffect(() => {
+    if (!microphoneBlocked) {
+      micRecoveryAbortRef.current?.abort()
+      micRecoveryAbortRef.current = null
+      openingMicSettingsRef.current = false
+      checkingMicRef.current = false
+      setOpeningMicSettings(false)
+      setCheckingMic(false)
+      setMicRecoveryNotice(null)
+      return
+    }
+    const controller = new AbortController()
+    micRecoveryAbortRef.current = controller
+    return () => {
+      controller.abort()
+      if (micRecoveryAbortRef.current === controller) micRecoveryAbortRef.current = null
+      openingMicSettingsRef.current = false
+      checkingMicRef.current = false
+    }
+  }, [microphoneBlocked])
+
+  const handleOpenMicSettings = useCallback(() => {
+    if (openingMicSettingsRef.current) return
+    const signal = micRecoveryAbortRef.current?.signal
+    if (signal?.aborted) return
+    openingMicSettingsRef.current = true
+    setOpeningMicSettings(true)
+    void (async () => {
+      try {
+        const response = await fetch(MICROPHONE_SETTINGS_ROUTE, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { [MICROPHONE_SETTINGS_ACTION_HEADER]: 'microphone-settings' },
+          ...(signal === undefined ? {} : { signal }),
+        })
+        if (signal?.aborted) return
+        if (!response.ok) {
+          setMicRecoveryNotice({
+            text: t(desktopOs === 'windows' ? 'skydiveMicOpenSettingsFailedWin' : 'skydiveMicOpenSettingsFailedMac'),
+            error: true,
+          })
+          return
+        }
+        setMicRecoveryNotice({ text: t('skydiveMicSettingsOpened'), error: false })
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) return
+        setMicRecoveryNotice({
+          text: t(desktopOs === 'windows' ? 'skydiveMicOpenSettingsFailedWin' : 'skydiveMicOpenSettingsFailedMac'),
+          error: true,
+        })
+      } finally {
+        openingMicSettingsRef.current = false
+        if (!signal?.aborted) setOpeningMicSettings(false)
+      }
+    })()
+  }, [desktopOs, t])
+
+  const handleCheckMicrophone = useCallback(() => {
+    if (checkingMicRef.current) return
+    const signal = micRecoveryAbortRef.current?.signal
+    if (signal?.aborted) return
+    const mediaDevices: unknown = typeof navigator === 'undefined' ? undefined : Reflect.get(navigator, 'mediaDevices')
+    const getUserMedia: unknown = typeof mediaDevices === 'object' && mediaDevices !== null
+      ? Reflect.get(mediaDevices, 'getUserMedia')
+      : undefined
+    if (typeof getUserMedia !== 'function') {
+      setMicRecoveryNotice({ text: t('skydiveMicUnsupported'), error: true })
+      return
+    }
+    checkingMicRef.current = true
+    setCheckingMic(true)
+    void (async () => {
+      try {
+        const stream = await (Reflect.apply(getUserMedia, mediaDevices, [{ audio: true }]) as Promise<MediaStream>)
+        try {
+          const hasLiveTrack = stream.getAudioTracks().some(track => track.readyState === 'live' && !track.muted)
+          if (signal?.aborted) return
+          if (!hasLiveTrack) {
+            setMicRecoveryNotice({ text: t('skydiveMicNoLiveTrack'), error: true })
+            return
+          }
+          setMicRecoveryNotice({ text: t('skydiveMicTestReady'), error: false })
+        } finally {
+          for (const track of stream.getTracks()) track.stop()
+        }
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) return
+        setMicRecoveryNotice({
+          text: formatSkydiveMicCheckError(error, t('skydiveMicBrowserHint')),
+          error: true,
+        })
+      } finally {
+        checkingMicRef.current = false
+        if (!signal?.aborted) setCheckingMic(false)
+      }
+    })()
+  }, [t])
+
   const feedback = exiting ? t(pending === 'exit' ? 'skydiveExiting' : 'skydiveExitFailed')
     : visibleFailure?.kind === 'stop' ? t('skydiveStopFailed')
       : notice?.id === target.id ? notice.text
         : !voice ? t('skydiveVoiceUnavailable')
-          : voicePhase === 'error' ? t(voiceIssue(voice.errorCode?.())) : undefined
+          : voicePhase === 'error' ? t(voiceIssue(voiceErrorCode)) : undefined
   const feedbackKind: DesktopState['feedbackKind'] = feedback
     ? (visibleFailure || voicePhase === 'error' || !voice || notice?.error ? 'error' : 'success')
     : undefined
   const resolvedVoicePhase: SkydiveVoicePhase = exiting ? 'idle' : voicePhase
   const resolvedCaption = previewId ? caption : ''
   const controlling = Boolean(scoped?.inFlightControl)
-  const liveVision = Boolean(scoped?.liveVisionActive)
+  const offlineVoice = resolvedVoicePhase === 'idle' || resolvedVoicePhase === 'error'
+  const scopedMediaState = parseSkydiveMediaState(scoped?.mediaState)
+  const mediaState = resolveLauncherMediaState(scopedMediaState, scoped?.liveVisionActive, enabled, offlineVoice)
+  const liveVision = mediaState === 'live_video' || mediaState === 'low_fps_video'
   const busy = exiting || pending !== null
   const state = useMemo<DesktopState>(() => ({
     enabled,
@@ -440,10 +644,11 @@ export function SkydiveLauncher({
     caption: resolvedCaption,
     controlling,
     liveVision,
+    ...(mediaState !== undefined ? { mediaState } : {}),
     busy,
     ...(feedback && feedbackKind ? { feedback, feedbackKind } : {}),
   }), [
-    busy, controlling, enabled, feedback, feedbackKind, liveVision,
+    busy, controlling, enabled, feedback, feedbackKind, liveVision, mediaState,
     questionPending, resolvedCaption, resolvedVoicePhase, target.id, target.running,
   ])
   const native = useSkydiveDesktop(desktop, state, (action) => {
@@ -510,6 +715,50 @@ export function SkydiveLauncher({
               {t('settingsRetryButton')}
             </button>
           )}
+        </div>, document.body,
+      )}
+      {microphoneBlocked && createPortal(
+        <div
+          className={css.notice}
+          role={micRecoveryNotice?.error === false ? 'status' : 'alert'}
+          data-avenlo-skydive-mic-recovery=""
+        >
+          <span>
+            {micRecoveryNotice?.text ?? (
+              desktopHost
+                ? t(desktopOs === 'windows' ? 'skydiveMicDesktopHintWin' : 'skydiveMicDesktopHintMac')
+                : t('skydiveMicBrowserHint')
+            )}
+          </span>
+          {canOpenSystemMicSettings
+            ? (
+              <button
+                type="button"
+                data-avenlo-skydive-mic-settings=""
+                disabled={openingMicSettings}
+                onClick={handleOpenMicSettings}
+              >
+                {t('skydiveMicOpenSettings')}
+              </button>
+            )
+            : (
+              <button
+                type="button"
+                data-avenlo-skydive-mic-check=""
+                disabled={checkingMic}
+                onClick={handleCheckMicrophone}
+              >
+                {t(checkingMic ? 'skydiveMicChecking' : 'skydiveMicCheck')}
+              </button>
+            )}
+          <button
+            type="button"
+            data-avenlo-skydive-mic-retry=""
+            disabled={busy}
+            onClick={toggleMicrophone}
+          >
+            {t('skydiveMicRetry')}
+          </button>
         </div>, document.body,
       )}
       <SkydiveFloatingBar

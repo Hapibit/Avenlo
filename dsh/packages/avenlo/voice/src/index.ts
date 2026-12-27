@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
-import { subscribeAvenloMemoryChanged, subscribeAvenloMemoryUpdated } from '@deepseek-ai/dsh-plugin-state'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
 import {
   ALIYUN_TTS_SYSTEM_VOICES,
   ALIYUN_TTS_VOICE_MODEL,
@@ -670,12 +670,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     currentSkydiveInstruction: (sessionId: string, messageId: string) =>
       registry.currentSkydiveInstruction(sessionId, messageId),
   })
-  // KV-Cache static tool freeze: register avenlo_voice_hangup synchronously at chat root
+  // KV-Cache static tool freeze: register avenlo_voice_hangup synchronously at chat/super-agent root
   // session creation (never in standard, never mutating tools mid-session on dial/hangup).
   const installedHangupTools = new Map<Agent, () => void>()
   const installStaticHangupTool = (agent: Agent): void => {
     if (agent.session.header.origin === 'subagent') return
-    if ((agent.session.header.agentPreset ?? 'standard') !== 'chat') return
+    const agentPreset = agent.session.header.agentPreset ?? 'standard'
+    if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
     if (installedHangupTools.has(agent)) return
     const dispose = registerVoiceHangupTool({
       agent,
@@ -711,8 +712,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     registry.handleSilentChanged(silent)
   }, { global: true })
   const onRefreshMemory = (): void => { void registry.refreshMemoryInstructions() }
-  subscribeAvenloMemoryChanged(ctx, onRefreshMemory, { global: true })
-  subscribeAvenloMemoryUpdated(ctx, onRefreshMemory, { global: true })
+  PluginState.subscribeAvenloMemoryChanged(ctx, onRefreshMemory, { global: true })
+  PluginState.subscribeAvenloMemoryUpdated(ctx, onRefreshMemory, { global: true })
   ctx.on('avenlo/companion-life-generated', onRefreshMemory, { global: true })
   ctx.on('avenlo/companion-updated', (detail) => {
     if (detail.kind !== 'mood' && detail.kind !== 'vitals') onRefreshMemory()

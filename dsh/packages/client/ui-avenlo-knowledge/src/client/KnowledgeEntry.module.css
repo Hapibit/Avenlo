@@ -41,9 +41,10 @@
   box-sizing: border-box;
   width: 360px;
   max-width: min(360px, calc(100vw - 24px));
-  max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - 96px);
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px 16px;
   border: 0;
   border-radius: var(--dsw-radius-lg);
@@ -245,7 +246,7 @@
 .ocrList { margin: 4px 0 0; padding-left: 16px; color: var(--dsw-alias-label-secondary); }
 .ocrItem { margin-bottom: 3px; overflow-wrap: anywhere; }
 .ocrItem code { font-family: var(--dsw-font-markdown-code-font-family); font-size: 12px; color: var(--dsw-alias-label-primary); }
-.virtualScroll { max-height: 240px; overflow-y: auto; margin-top: 4px; }
+.virtualScroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; margin-top: 4px; }
 .virtualList { position: relative; margin: 0; padding-left: 0; list-style-position: inside; }
 .virtualItem { position: absolute; top: 0; left: 0; width: 100%; box-sizing: border-box; }
 .notice { margin-top: 6px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
@@ -442,12 +443,13 @@
   overflow-wrap: anywhere;
 }
 
-.excerptProse { overflow-y: auto; font-size: 12px; line-height: 1.6; }
+.excerptProse { overflow-y: auto; overscroll-behavior: contain; font-size: 12px; line-height: 1.6; }
 
 .excerptCode {
   margin: 0;
   padding: 6px 8px;
   overflow: auto;
+  overscroll-behavior: contain;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-module-platform);
   font-family: var(--dsw-font-markdown-code-font-family);
@@ -513,14 +515,14 @@
 .citationDialog {
   box-sizing: border-box;
   width: min(720px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   margin: auto;
   padding: 0;
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  border: 0;
   border-radius: var(--dsw-radius-xl, var(--dsw-radius-lg));
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-shadow-popover, 0 18px 40px color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent));
+  box-shadow: var(--dsw-elevation-prominent);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -535,8 +537,9 @@
   flex-direction: column;
   gap: 12px;
   padding: 16px 18px 18px;
-  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .citationHeader {
@@ -588,7 +591,7 @@
   padding: 12px 14px;
   border-radius: var(--dsw-radius-lg);
   border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-0);
+  background: var(--dsw-alias-bg-base);
   font-family: inherit;
   font-size: 13px;
   line-height: 1.65;
@@ -596,6 +599,25 @@
   overflow-wrap: anywhere;
   max-height: 360px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (pointer: coarse) {
+  .capsule,
+  .syncBtn,
+  .uploadBtn,
+  .quickNavBtn,
+  .quickCreateInput,
+  .searchInput,
+  .recentQueryPill,
+  .copyCitationBtn {
+    min-height: 44px;
+  }
+
+  .closeBtn {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

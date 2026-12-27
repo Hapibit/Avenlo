@@ -300,12 +300,12 @@ describe('PetPage & sections Track 4 fixes', () => {
     const view = render(<PetPage {...makeProps()} />)
 
     // 1. Typing into #pet-name unchecks followCompanion so companionName updates no longer overwrite user typing
-    const followBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.followCompanionName })
-    fireEvent.click(followBox)
-    expect(followBox.checked).toBe(true)
+    const followSwitch = screen.getByRole<HTMLButtonElement>('switch', { name: zh.followCompanionName })
+    fireEvent.click(followSwitch)
+    expect(followSwitch.getAttribute('aria-checked')).toBe('true')
     const nameInput = screen.getByRole<HTMLInputElement>('textbox', { name: zh.petName })
     fireEvent.change(nameInput, { target: { value: '自定义桌宠' } })
-    expect(followBox.checked).toBe(false)
+    expect(followSwitch.getAttribute('aria-checked')).toBe('false')
     expect(nameInput.value).toBe('自定义桌宠')
     companionName = '改名后的搭子'
     act(() => {
@@ -373,8 +373,9 @@ describe('PetPage & sections Track 4 fixes', () => {
       },
     })
 
-    // 4. Custom appearances & delete banner are isolated per petId and stale async loads guard against pet switching
-    fireEvent.click(screen.getByRole('button', { name: zh.loadCustomAppearances }))
+    // 4. Custom appearances auto-load in the flat import section, stay isolated per petId, and guard stale async loads
+    expect(screen.queryByRole('button', { name: zh.loadCustomAppearances })).toBeNull()
+    expect(screen.getByText(zh.importTitle).closest('details')).toBeNull()
     await act(async () => {
       resolvePendingCustomList([{ id: 'pet-a-skin', version: '1', bytes: 2048, used: false }])
     })
@@ -382,14 +383,13 @@ describe('PetPage & sections Track 4 fixes', () => {
     fireEvent.click(screen.getByRole('button', { name: translate('removeCustomAppearanceNamed', { id: 'pet-a-skin', version: '1' }) }))
     expect(screen.getByRole('button', { name: zh.confirmRemoveCustomAppearance })).toBeTruthy()
 
-    // Switch to pet B -> pet A's list and delete banner must disappear completely
+    // Switch to pet B -> pet A's list and delete banner disappear, and pet B auto-loads while disclosure stays open
     fireEvent.click(screen.getByRole('button', { name: `${zh.selectPet} 小猫副宠` }))
     view.rerender(<PetPage {...makeProps()} />)
     expect(screen.queryByText(/pet-a-skin/)).toBeNull()
     expect(screen.queryByRole('button', { name: zh.confirmRemoveCustomAppearance })).toBeNull()
 
     // Async list started on pet B that resolves after switching back to pet A must not leak into pet A
-    fireEvent.click(screen.getByRole('button', { name: zh.loadCustomAppearances }))
     fireEvent.click(screen.getByRole('button', { name: `${zh.selectPet} 自定义桌宠` }))
     view.rerender(<PetPage {...makeProps()} />)
     await act(async () => {

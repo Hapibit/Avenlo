@@ -1018,8 +1018,60 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
     currentLens = 'full'
     expect(await engine.evaluateTick()).toBe(true)
     expect(digestSpy).toHaveBeenCalled()
+    expect(personaSpy).toHaveBeenCalledWith(rootSid, now, 'full')
     expect(tryGenerateEphemeral).toHaveBeenCalledTimes(1)
     expect(ephemeralPrompts[0]).toContain('私密个人体检记录')
     expect(pushNotice).toHaveBeenCalledTimes(1)
+
+    // 4. Workspace lens strips private relationship/growth at source and suppresses digest & prospective intents
+    currentLens = 'workspace'
+    const wsCtx = new Context()
+    cleanups.push(() => wsCtx.fiber.dispose())
+    Reflect.apply(wsCtx.reflect.provide.bind(wsCtx.reflect), undefined, ['avenloMemoryContext', {
+      getSessionLens: (_sessionId: string) => currentLens,
+    }])
+    Reflect.apply(wsCtx.reflect.provide.bind(wsCtx.reflect), undefined, ['avenloCompanion', {
+      snapshotFor: () => ({
+        persona: { name: '大肥鱼', description: '代码搭子' },
+        growth: [{ id: 'g-ws', text: '记住私密情感偏好' }],
+        mood: { label: '专注' },
+      }),
+      relationshipSummary: () => ({ stageLabel: '亲密老友', toneHint: '私密撒娇' }),
+    }])
+    const wsPrompts: string[] = []
+    const wsAgent: Agent = createMockPetAgent({
+      sessionId: rootSid,
+      ctx: wsCtx,
+      handler: async ({ prompt }) => {
+        wsPrompts.push(prompt)
+        return { kind: 'text' as const, text: '工作区专注中～' }
+      },
+    })
+    const wsDigestSpy = vi.fn((_sessionId?: string) => digestSpy())
+    const wsPush = vi.fn(() => true)
+    const wsEngine = new ProactiveEngine({
+      ctx: wsCtx,
+      now: () => now,
+      rng: () => 0.5,
+      pollIntervalMs: 0,
+      readProfile: () => profile,
+      allRootsIdle: () => true,
+      resolveRootAgent: () => wsAgent,
+      isSilent: () => false,
+      readDesktopPulse: () => pulse,
+      readMemoryDigest: wsDigestSpy,
+      readUpcomingTodos: () => [{ id: 't-sec', text: '私密个人待办', dueAt: now + 30 * 60_000 }],
+      pushNotice: wsPush,
+      clearNotices: vi.fn(),
+    })
+    cleanups.push(() => { wsEngine.dispose() })
+    expect(wsEngine.getUnifiedProspectiveIntents(rootSid, now)).toEqual([])
+    expect(await wsEngine.evaluateTick()).toBe(true)
+    expect(wsDigestSpy).not.toHaveBeenCalled()
+    expect(wsPrompts[0]).toContain('搭子名:大肥鱼')
+    expect(wsPrompts[0]).not.toContain('记住私密情感偏好')
+    expect(wsPrompts[0]).not.toContain('亲密老友')
+    expect(wsPrompts[0]).not.toContain('私密个人体检记录')
+    expect(wsPrompts[0]).not.toContain('私密个人待办')
   })
 })

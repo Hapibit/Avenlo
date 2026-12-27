@@ -536,9 +536,10 @@ export function findPreferredClip(
  * @param slot Target pet slot state.
  */
 export function clearHoldFrame(slot: PetSlotState): void {
-  const wasHolding = slot.holdCanvas.dataset.holding === 'true'
+  const hadFrame = slot.holdCanvas.dataset.holding === 'true' || slot.holdCanvas.dataset.hasFrame === 'true'
   delete slot.holdCanvas.dataset.holding
-  if (!wasHolding || slot.holdCanvas.width <= 0 || slot.holdCanvas.height <= 0) return
+  delete slot.holdCanvas.dataset.hasFrame
+  if (!hadFrame || slot.holdCanvas.width <= 0 || slot.holdCanvas.height <= 0) return
   try {
     const ctx = slot.holdCanvas.getContext('2d')
     ctx?.clearRect(0, 0, slot.holdCanvas.width, slot.holdCanvas.height)
@@ -553,7 +554,13 @@ export function clearHoldFrame(slot: PetSlotState): void {
  */
 export function captureHoldFrame(slot: PetSlotState): void {
   const { video, holdCanvas } = slot
-  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return
+  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    if (holdCanvas.dataset.hasFrame === 'true' && holdCanvas.width > 0 && holdCanvas.height > 0) {
+      holdCanvas.style.transform = video.style.transform
+      holdCanvas.dataset.holding = 'true'
+    }
+    return
+  }
   try {
     if (holdCanvas.width !== video.videoWidth) holdCanvas.width = video.videoWidth
     if (holdCanvas.height !== video.videoHeight) holdCanvas.height = video.videoHeight
@@ -562,6 +569,7 @@ export function captureHoldFrame(slot: PetSlotState): void {
     ctx.clearRect(0, 0, holdCanvas.width, holdCanvas.height)
     ctx.drawImage(video, 0, 0, holdCanvas.width, holdCanvas.height)
     holdCanvas.style.transform = video.style.transform
+    holdCanvas.dataset.hasFrame = 'true'
     holdCanvas.dataset.holding = 'true'
   } catch (error) {
     if (!(error instanceof DOMException)) {
@@ -705,7 +713,7 @@ export function playClip(
     if (settledFailure) return
     settledFailure = true
     slot.videoPlayPending = false
-    clearHoldFrame(slot)
+    delete slot.holdCanvas.dataset.holding
     slot.video.onended = null
     slot.video.onerror = null
     if (slot.currentClipName === clipName && slot.currentObjectUrl === objectUrl) {

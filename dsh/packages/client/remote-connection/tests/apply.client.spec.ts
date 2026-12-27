@@ -182,7 +182,12 @@ describe('remote connection settings registration', () => {
   it('keeps one navigation entry and replaces QR, link login, and pairing approvals together', async () => {
     const status = { url: 'https://host.example/', availability: 'available', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 }
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockImplementation(async (_channel, endpoint) => ({
-      ok: true, value: endpoint === 'remoteConnection/pairingRequests' ? { requests: [], pollIntervalMs: 1000 }
+      ok: true,
+      value: endpoint === 'remoteConnection/pairingRequests'
+        ? {
+          requests: [{ id: 'pairing-replace', code: 'ABCD2345', authority: 'https://host.example', sourceIp: '192.0.2.17', expiresInMs: 60_000 }],
+          pollIntervalMs: 1000,
+        }
         : endpoint === 'remoteConnection/loginUrl' ? 'https://host.example/?token=private' : status,
     }))
     const { ctx, slots, fiber } = await bench(call)
@@ -304,7 +309,15 @@ describe('remote connection settings registration', () => {
 
   it('appends ordered options without replacing the cards and keeps other entries and login state when one unloads', async () => {
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockImplementation(async (_channel, endpoint) => {
-      if (endpoint === 'remoteConnection/pairingRequests') return { ok: true, value: { requests: [], pollIntervalMs: 60_000 } }
+      if (endpoint === 'remoteConnection/pairingRequests') {
+        return {
+          ok: true,
+          value: {
+            requests: [{ id: 'pairing-order', code: 'ABCD2345', authority: 'https://host.example', sourceIp: '192.0.2.17', expiresInMs: 60_000 }],
+            pollIntervalMs: 60_000,
+          },
+        }
+      }
       if (endpoint === 'remoteConnection/loginUrl') return { ok: true, value: 'https://host.example/?token=private' }
       if (endpoint === 'remoteConnection/create') {
         return { ok: true, value: { id: 'extension-invitation', url: 'https://host.example/?login=qr#private', lifetimeMs: 120_000 } }
@@ -449,6 +462,7 @@ describe('remote connection settings registration', () => {
       else Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
     })
     const url = 'https://host.example/?token=private-login-token'
+    const maskedUrl = 'https://host.example/?token=••••••'
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockImplementation(async (_channel, endpoint) => ({
       ok: true, value: endpoint === 'remoteConnection/pairingRequests' ? { requests: [], pollIntervalMs: 60_000 }
         : endpoint === 'remoteConnection/loginUrl' ? url
@@ -457,7 +471,7 @@ describe('remote connection settings registration', () => {
     const { slots, reconnect } = await bench(call)
     render(slots.renderSlot('root', {}))
     const copy = await screen.findByRole('button', { name: zh.copyLink })
-    await screen.findByText(url)
+    await screen.findByText(maskedUrl)
     fireEvent.click(copy)
     await screen.findByText(zh.linkCopied)
     expect(write).toHaveBeenCalledWith(url)
@@ -471,7 +485,7 @@ describe('remote connection settings registration', () => {
     fireEvent.click(await screen.findByRole('button', { name: zh.copyLink }))
     await screen.findByText(zh.copyFailed)
     expect(screen.queryByText(zh.linkWarning)).toBeNull()
-    expect(screen.getByText(url)).toBeTruthy()
+    expect(screen.getByText(maskedUrl)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: zh.copyLink }))
     await screen.findByText(zh.linkWarning)
     expect(screen.getByRole('alert').textContent).toBe(zh.linkCopied)
@@ -481,9 +495,11 @@ describe('remote connection settings registration', () => {
           : { url: 'https://host.example/', availability: 'available', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 },
     }))
     act(reconnect)
-    await screen.findByText(`${url}-new`)
-    expect(screen.queryByText(zh.linkWarning)).toBeNull()
-    expect(screen.queryByRole('alert')).toBeNull()
+    await vi.waitFor(() => {
+      expect(screen.queryByText(zh.linkWarning)).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByText(maskedUrl)).toBeTruthy()
+    })
     vi.useFakeTimers()
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.copyLink })) })
@@ -508,6 +524,7 @@ describe('remote connection settings registration', () => {
       else Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
     })
     const url = 'https://host.example/?token=private-login-token'
+    const maskedUrl = 'https://host.example/?token=••••••'
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockImplementation(async (_channel, endpoint) => ({
       ok: true, value: endpoint === 'remoteConnection/pairingRequests' ? { requests: [], pollIntervalMs: 60_000 }
         : endpoint === 'remoteConnection/loginUrl' ? url
@@ -515,7 +532,7 @@ describe('remote connection settings registration', () => {
     }))
     const { slots } = await bench(call)
     render(slots.renderSlot('root', {}))
-    await screen.findByText(url)
+    await screen.findByText(maskedUrl)
     fireEvent.click(screen.getByRole('button', { name: zh.copyLink }))
     expect(write).toHaveBeenCalledExactlyOnceWith(url)
     fireEvent.click(screen.getByRole('button', { name: 'Toggle settings' }))
@@ -524,7 +541,7 @@ describe('remote connection settings registration', () => {
     await act(async () => { writing.resolve(undefined); await writing.promise })
     await screen.findByText(zh.linkCopied)
     expect(screen.queryByText(zh.linkWarning)).toBeNull()
-    expect(screen.getByText(url)).toBeTruthy()
+    expect(screen.getByText(maskedUrl)).toBeTruthy()
     await vi.waitFor(() => { expect(screen.getByRole('button', { name: zh.copyLink })).toHaveProperty('disabled', false) })
     fireEvent.click(screen.getByRole('button', { name: zh.copyLink }))
     await screen.findByText(zh.linkWarning)
@@ -534,6 +551,7 @@ describe('remote connection settings registration', () => {
 
   it('withdraws the link on connection loss and reads it again for each connected settings visit', async () => {
     const link = 'https://host.example/?token=private'
+    const maskedLink = 'https://host.example/?token=••••••'
     const call = vi.fn<ConnectionHandle['rpc']['call']>(async (_channel, endpoint) => ({
       ok: true, value: endpoint === 'remoteConnection/loginUrl' ? link
         : { url: 'https://host.example/', availability: 'available', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 },
@@ -543,7 +561,7 @@ describe('remote connection settings registration', () => {
     const reads = () => call.mock.calls.filter(([, endpoint]) => endpoint === 'remoteConnection/loginUrl').length
     expect(reads()).toBe(0)
     render(slots.renderSlot('root', {}))
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
     act(() => { generation.set(undefined) })
     expect(face.hooks.loginLink.getSnapshot().url).toBeNull()
     expect(screen.getByText(window.location.origin)).toBeTruthy()
@@ -552,12 +570,12 @@ describe('remote connection settings registration', () => {
     face.copyLink()
     expect(reads()).toBe(1)
     act(reconnect)
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
     const toggle = screen.getByRole('button', { name: 'Toggle settings' })
     fireEvent.click(toggle)
     expect(face.hooks.loginLink.getSnapshot().url).toBeNull()
     fireEvent.click(toggle)
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
     expect(reads()).toBe(3)
   })
 
@@ -568,6 +586,7 @@ describe('remote connection settings registration', () => {
     onTestFinished(() => { response.resolve(new Response(null, { status: 401 })); vi.unstubAllGlobals() })
     const url = 'https://host.example/'
     const link = url + '?token=private'
+    const maskedLink = url + '?token=••••••'
     const call = vi.fn<ConnectionHandle['rpc']['call']>(async (_channel, endpoint) => {
       if (endpoint === 'remoteConnection/create') throw new Error('transport failure')
       return { ok: true, value: endpoint === 'remoteConnection/loginUrl' ? link
@@ -576,7 +595,7 @@ describe('remote connection settings registration', () => {
     const { slots } = await bench(call, undefined, false)
     const face = slots.spec('settings.remoteConnection.content')!.inject
     render(slots.renderSlot('root', {}))
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
     fireEvent.click(screen.getByRole('button', { name: zh.generate }))
     await vi.waitFor(() => { expect(probe).toHaveBeenCalledOnce() })
     expect(face.hooks.loginLink.getSnapshot().url).toBeNull()
@@ -588,7 +607,7 @@ describe('remote connection settings registration', () => {
     await act(async () => { face.copyLink() })
     expect(face.hooks.loginLink.getSnapshot().notice).toBeNull()
     await act(async () => { face.reload() })
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
   })
 
   it.each(['reopened', 'reconnected'] as const)('keeps the link available when an earlier request fails after settings %s', async (transition) => {
@@ -597,6 +616,7 @@ describe('remote connection settings registration', () => {
     onTestFinished(() => { vi.unstubAllGlobals() })
     const url = 'https://host.example/'
     const link = url + '?token=private'
+    const maskedLink = url + '?token=••••••'
     const settle = Promise.withResolvers<undefined>()
     const call = vi.fn<ConnectionHandle['rpc']['call']>(async (_channel, endpoint) => {
       if (endpoint === 'remoteConnection/create') {
@@ -609,19 +629,19 @@ describe('remote connection settings registration', () => {
     const { slots, generation, reconnect } = await bench(call, undefined, false)
     render(slots.renderSlot('root', {}))
     try {
-      await screen.findByText(link)
+      await screen.findByText(maskedLink)
       fireEvent.click(screen.getByRole('button', { name: zh.generate }))
       await vi.waitFor(() => { expect(call).toHaveBeenCalledWith('/api', 'remoteConnection/create', expect.anything(), expect.any(AbortSignal)) })
       if (transition === 'reopened') {
         const toggle = screen.getByRole('button', { name: 'Toggle settings' })
         fireEvent.click(toggle)
         fireEvent.click(toggle)
-        await screen.findByText(link)
+        await screen.findByText(maskedLink)
       } else {
         act(() => { generation.set(undefined); reconnect() })
       }
       await act(async () => { settle.resolve(undefined) })
-      await screen.findByText(link)
+      await screen.findByText(maskedLink)
       expect(screen.getByRole('button', { name: zh.copyLink })).toHaveProperty('disabled', false)
       expect(probe).not.toHaveBeenCalled()
     } finally {
@@ -632,6 +652,7 @@ describe('remote connection settings registration', () => {
   it('rechecks a failed initial deployment read on opening settings', async () => {
     const url = 'https://host.example/'
     const link = url + '?token=private'
+    const maskedLink = url + '?token=••••••'
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockRejectedValueOnce(new Error('transport failure'))
       .mockImplementation(async (_channel, endpoint) => ({ ok: true, value: endpoint === 'remoteConnection/loginUrl' ? link
         : { url, availability: 'available', loginUrlAllowed: true, ticket: 'none', pollIntervalMs: 1000 } }))
@@ -640,7 +661,7 @@ describe('remote connection settings registration', () => {
     await vi.waitFor(() => { expect(face.hooks.remoteConnection.getSnapshot().phase).toBe('error') })
     expect(face.hooks.loginLink.getSnapshot().url).toBeNull()
     render(slots.renderSlot('root', {}))
-    await screen.findByText(link)
+    await screen.findByText(maskedLink)
   })
 
   it('shows and copies a loopback login link, then drops it when the Host stops permitting it', async () => {
@@ -678,7 +699,7 @@ describe('remote connection settings registration', () => {
     await vi.waitFor(() => { expect(call.mock.calls.filter(([, endpoint]) => endpoint === 'remoteConnection/loginUrl')).toHaveLength(1) })
     await vi.waitFor(() => { expect(face.hooks.loginLink.getSnapshot().url).toBe(link) })
     const address = within(screen.getByRole('region', { name: zh.addressTitle }))
-    expect(address.getByText(link)).toBeTruthy()
+    expect(address.getByText(`${url}?token=••••••`)).toBeTruthy()
     expect(screen.queryByRole('region', { name: zh.qrTitle })).toBeNull()
     fireEvent.click(address.getByRole('button', { name: zh.copyLink }))
     await screen.findByText(zh.linkWarning)
@@ -692,7 +713,7 @@ describe('remote connection settings registration', () => {
     expect(call.mock.calls.filter(([, endpoint]) => endpoint === 'remoteConnection/status')).toHaveLength(5)
     expect(call.mock.calls.filter(([, endpoint]) => endpoint === 'remoteConnection/loginUrl')).toHaveLength(1)
     expect(face.hooks.loginLink.getSnapshot().url).toBeNull()
-    expect(screen.queryByText(link)).toBeNull()
+    expect(screen.queryByText(`${url}?token=••••••`)).toBeNull()
     expect(screen.queryByText(zh.linkWarning)).toBeNull()
     face.reloadLink()
     await vi.waitFor(() => { expect(face.hooks.loginLink.getSnapshot().phase).toBe('ready') })

@@ -8,6 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import { AttentionArbiter } from '../src/attention-arbiter.ts'
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
@@ -51,6 +52,21 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 function localMs(year: number, month: number, day: number, hour = 12, minute = 0): number {
   return new Date(year, month - 1, day, hour, minute, 0, 0).getTime()
+}
+
+function asOwnerUi(ctx: Context) {
+  const sig = new AbortController().signal
+  const principal: Principal = { kind: 'owner' }
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'applyLife', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'trackb-owner-peer' as PeerId, ctx, principal, interactions: 'none', signal: sig, dispose: async () => {} },
+    signal: sig,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  return ctx.extend({ invocation }).avenloCompanionUi
 }
 
 function tombstonePayload(text: string): string {
@@ -129,15 +145,17 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const p1 = ov1?.promises[0]
     if (p1 === undefined) throw new Error('missing p1')
 
-    // No delivery channel registered -> fulfills cleanly without throwing
-    const firstFulfill = await executeSingleTool(ctx, {
+    // AI tool cannot settle promises; human owner UI fulfills cleanly without throwing even with no delivery channel
+    const aiBlocked = await executeSingleTool(ctx, {
       name: 'avenlo_companion_life',
-      callId: ToolCallId('tb-f1'),
+      callId: ToolCallId('tb-f1-ai'),
       arguments: { action: 'write', command: { kind: 'promise-status', id: p1.id, status: 'done' } },
       agent: rootAgent,
       signal: sig,
     })
-    expect(firstFulfill.isError).not.toBe(true)
+    expect(aiBlocked.isError).toBe(true)
+    const ownerUi = asOwnerUi(ctx)
+    await ownerUi.applyLife({ kind: 'promise-status', id: p1.id, status: 'done' }, sig)
 
     // Register remote delivery channel and fulfill a second promise
     const delivered: { readonly eventKey: string; readonly category: string; readonly text: string }[] = []
@@ -159,15 +177,9 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const p2 = ov2?.promises.find(p => p.callId === 'vc-trackb-2')
     if (p2 === undefined) throw new Error('missing p2')
 
-    // L0_CODING_FLOW suppresses delivery while tool still succeeds
+    // L0_CODING_FLOW suppresses delivery while human UI fulfillment still succeeds
     ctx.avenloAttentionArbiter.updateFocusSignal({ explicitLevel: 'L0_CODING_FLOW' })
-    await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('tb-f2'),
-      arguments: { action: 'write', command: { kind: 'promise-status', id: p2.id, status: 'done' } },
-      agent: rootAgent,
-      signal: sig,
-    })
+    await ownerUi.applyLife({ kind: 'promise-status', id: p2.id, status: 'done' }, sig)
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(delivered).toHaveLength(0)
 
@@ -183,13 +195,7 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const ov3 = ctx.avenloCompanion.lifeOverview?.('2026-11-11')
     const p3 = ov3?.promises.find(p => p.callId === 'vc-trackb-3')
     if (p3 === undefined) throw new Error('missing p3')
-    await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('tb-f3'),
-      arguments: { action: 'write', command: { kind: 'promise-status', id: p3.id, status: 'done' } },
-      agent: rootAgent,
-      signal: sig,
-    })
+    await ownerUi.applyLife({ kind: 'promise-status', id: p3.id, status: 'done' }, sig)
     await waitFor(() => delivered.length === 1)
     expect(delivered[0]).toMatchObject({
       eventKey: `promise_fulfilled:${p3.id}`,

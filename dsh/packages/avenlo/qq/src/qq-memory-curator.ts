@@ -30,6 +30,7 @@ import {
   sliceUtf16Safe,
   type AvenloSqlSource,
   type DshLlmServiceLike,
+  type DshLlmStreamChunk,
   type LoggerLike,
   type QqChatMessageItem,
   type QqDeleteMemoryInput,
@@ -42,7 +43,7 @@ import {
   type SqlPrepareFn,
   type SqlRunner,
 } from './types.ts'
-import { resolveModelSelectionAsync } from './vision-router.ts'
+import { emitQqTokenUsage, resolveModelSelectionAsync } from './vision-router.ts'
 
 /** Canonical reason codes emitted by `extractQqMemoriesNow` (paired with `locales/proactive.ts`). */
 export const MEMORY_EXTRACT_REASONS = [
@@ -252,6 +253,7 @@ export function createQqMemoryCurator(deps: {
   readonly getLlm: () => DshLlmServiceLike | undefined
   readonly getModelSelection: () => { readonly provider: string; readonly model: string }
   readonly getOwnerAddress?: (() => string | null) | undefined
+  readonly onTokenUsage?: ((provider: string, model: string, usage: NonNullable<DshLlmStreamChunk['usage']>) => void) | undefined
   readonly nowMs?: (() => number) | undefined
   readonly log?: LoggerLike | undefined
 }): QqMemoryCurator {
@@ -581,6 +583,7 @@ export function createQqMemoryCurator(deps: {
           '只输出严格的 JSON 字符串数组，如果没有值得记录的新印象则输出 []。',
         ].join('\n')
 
+      let recordedUsage: DshLlmStreamChunk['usage'] | undefined
       let rawReply: string
       try {
         const signal = AbortSignal.any([AbortSignal.timeout(EXTRACT_LLM_TIMEOUT_MS), disposeController.signal])
@@ -593,6 +596,7 @@ export function createQqMemoryCurator(deps: {
           hasImages: false,
           reasoningEffort: 'off',
           signal,
+          onUsage: (usage) => { recordedUsage = usage },
         })
       } catch (err) {
         if (isDisposed()) {
@@ -602,6 +606,17 @@ export function createQqMemoryCurator(deps: {
         deps.log?.warn?.(`[avenlo-qq] extractQqMemoriesNow LLM failed: ${msg}`)
         return { ok: true, value: { extracted: 0, items: [], reason: `llm_failed:${sliceUtf16Safe(msg, 64)}` } }
       }
+      emitQqTokenUsage({
+        llm,
+        provider: selection.provider,
+        model: selection.model,
+        usage: recordedUsage,
+        responseText: rawReply,
+        promptChars: system.length + wrappedTranscript.length,
+        onTokenUsage: deps.onTokenUsage,
+        nowMs: now,
+        log: deps.log,
+      })
 
       if (isDisposed()) {
         return { ok: true, value: { extracted: 0, items: [], reason: 'disposed' } }

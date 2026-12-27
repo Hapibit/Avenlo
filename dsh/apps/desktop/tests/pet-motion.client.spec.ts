@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
-  DEFAULT_PHYSICS, MAX_THROW_SPEED, SQ_MAX_SQUASH, estimateReleaseVelocity, landingSquash,
-  planTravel, resolveContact, slingshotPower, slingshotVelocity, softClampSpeed, springStep,
+  DEFAULT_PHYSICS, MAX_THROW_SPEED, SQ_MAX_SQUASH, clampBoxToSpace, estimateReleaseVelocity, landingSquash,
+  planBidirectionalTravel, planTravel, resolveContact, slingshotPower, slingshotVelocity, softClampSpeed, springStep,
   squashScale, throwBounds, throwSpace, throwStep, throwStepRegion, throwSubsteps, throwVelocity,
   toPhysicsParams, trimTrail, type DragSample, type PhysicsParams, type Rect,
 } from '../src/client/pet-motion/index.ts'
+import { isDizzyImpact } from '../src/client/pet-motion-runner.ts'
 
 const physics = (over: Partial<PhysicsParams> = {}): PhysicsParams => ({ ...DEFAULT_PHYSICS, gravity: 0, ...over })
 const sample = (t: number, x: number, y: number): DragSample => ({ t, x, y })
@@ -201,5 +202,53 @@ describe('走位规划（原件 planMove）', () => {
       { x: 1200, y: 0, width: 720, height: 1080 },
     ]
     expect(planTravel({ ...base, centerX: 700, areas: split, minDist: 240, maxDist: 240 })).toBeNull()
+  })
+
+  it('双向规划在首选方向撞边时自动折返，双向均无空间时返回 null', () => {
+    const reversed = planBidirectionalTravel({ ...base, centerX: 1780, dir: 1, minDist: 120, maxDist: 120 })
+    expect(reversed).toEqual({ dir: -1, distance: 120, targetCenterX: 1660 })
+
+    const narrow: Rect[] = [{ x: 0, y: 0, width: 320, height: 1080 }]
+    expect(planBidirectionalTravel({ ...base, areas: narrow, centerX: 160, minDist: 120, maxDist: 120 })).toBeNull()
+  })
+})
+
+describe('身体盒多屏裁剪（clampBoxToSpace）', () => {
+  const dualAreas: Rect[] = [
+    { x: 0, y: 0, width: 1920, height: 1040 },
+    { x: 1920, y: 200, width: 1280, height: 840 },
+  ]
+  const dualPanels: Rect[] = [
+    { x: 0, y: 0, width: 1920, height: 1080 },
+    { x: 1920, y: 200, width: 1280, height: 880 },
+  ]
+  const space = throwSpace({ areas: dualAreas, panels: dualPanels, size: 462, height: 260, sideAllow: 0 })
+
+  it('lockScreen=-1 允许跨相邻屏缝，并阻止拖入屏外或异形空洞', () => {
+    expect(clampBoxToSpace(space, 1750, 400, -1)).toEqual({ x: 1750, y: 400 })
+    expect(clampBoxToSpace(space, -300, 400, -1)).toEqual({ x: 0, y: 400 })
+    expect(clampBoxToSpace(space, 4000, 400, -1)).toEqual({ x: 3200 - 462, y: 400 })
+    // 副屏上方 [1920..3200, 0..200] 为异形空洞：沿 y=50 拖入时被裁剪到工作区并集内
+    const inHole = clampBoxToSpace(space, 2200, 50, -1)
+    expect(inHole.y).toBeGreaterThanOrEqual(200)
+  })
+
+  it('lockScreen>=0 与落地身体盒完全一致（零 101px 偏差）', () => {
+    const locked = clampBoxToSpace(space, 2400, 900, 0)
+    expect(locked).toEqual({ x: 1920 - 462, y: 1040 - 260 })
+  })
+})
+
+describe('撞击晕眩阈值（isDizzyImpact）', () => {
+  it('普通落地（<1500）与轻撞墙（<1100）不触发晕眩，猛摔/猛撞墙才触发', () => {
+    expect(isDizzyImpact({ edge: 'floor', speed: 650 })).toBe(false)
+    expect(isDizzyImpact({ edge: 'floor', speed: 1100 })).toBe(false)
+    expect(isDizzyImpact({ edge: 'floor', speed: 1499 })).toBe(false)
+    expect(isDizzyImpact({ edge: 'floor', speed: 1500 })).toBe(true)
+
+    expect(isDizzyImpact({ edge: 'left', speed: 650 })).toBe(false)
+    expect(isDizzyImpact({ edge: 'right', speed: 1099 })).toBe(false)
+    expect(isDizzyImpact({ edge: 'left', speed: 1100 })).toBe(true)
+    expect(isDizzyImpact({ edge: 'ceiling', speed: 1100 })).toBe(true)
   })
 })

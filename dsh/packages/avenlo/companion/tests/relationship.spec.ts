@@ -10,10 +10,16 @@ import {
   readBodyInteractionCounts,
 } from '../src/body-state.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
-import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import { defaultLifeSettings, defaultSchedule } from '../src/life.ts'
 import type { DiaryEntry, LifeOverview, PromiseItem } from '../src/life.ts'
 import { computeRelationshipSummary } from '../src/relationship.ts'
+import {
+  countActiveSharedMemories,
+  readCrossSurfaceRelationshipMetrics,
+  recordDesktopChatTurn,
+  RELATIONSHIP_CUMULATIVE_KV_KEY,
+} from '../src/relationship-metrics.ts'
 import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const canonical = { hunger: 0.35, thirst: 0.25, sleepiness: 0.20 }
@@ -142,6 +148,8 @@ describe('0-Token relationship growth evolution and milestones', () => {
         promises: [makeDonePromise(1, dayZero, s3Now), makeDonePromise(2, dayZero, s3Now)],
       }),
       now: s3Now,
+      desktopChatTurns: 10,
+      activeInteractionDays: 4,
     })
     expect(s3.stageId).toBe('partner')
     expect(s3.stageLabel).toBe('并肩搭子')
@@ -163,6 +171,8 @@ describe('0-Token relationship growth evolution and milestones', () => {
         ],
       }),
       now: s4Now,
+      desktopChatTurns: 16,
+      activeInteractionDays: 6,
     })
     expect(s4.stageId).toBe('tacit')
     expect(s4.stageLabel).toBe('心照不宣')
@@ -189,6 +199,9 @@ describe('0-Token relationship growth evolution and milestones', () => {
         promises: Array.from({ length: 6 }, (_, i) => makeDonePromise(i + 1, dayZero, s5Now)),
       }),
       now: s5Now,
+      sharedMemoryCount: 20,
+      desktopChatTurns: 30,
+      activeInteractionDays: 10,
     })
     expect(s5.stageId).toBe('soulmate')
     expect(s5.stageLabel).toBe('灵魂老友')
@@ -366,5 +379,106 @@ describe('0-Token relationship growth evolution and milestones', () => {
     expect(deepRealInteractions.score).toBeGreaterThanOrEqual(70)
     expect(deepRealInteractions.milestones.find(m => m.id === 'first-meeting')?.achieved).toBe(true)
     expect(deepRealInteractions.milestones.find(m => m.id === 'partner-bond')?.achieved).toBe(true)
+
+    // Desktop chat turns + >12 shared memories advance score smoothly without pet grinding or 9.6 cap
+    const desktopChatOnly = computeRelationshipSummary({
+      body,
+      life: createLifeFixture(),
+      now,
+      desktopChatTurns: 20,
+      activeInteractionDays: 4,
+      sharedMemoryCount: 20,
+    })
+    // days(9) + crossSurface(4*1.5 + 20*0.5 = 16) + memory(min(15, 20*0.8) = 15) = 40 (warming)
+    expect(desktopChatOnly.score).toBe(40)
+    expect(desktopChatOnly.stageId).toBe('warming')
+    expect(desktopChatOnly.milestones.find(m => m.id === 'first-meeting')?.achieved).toBe(true)
+  })
+
+  it('persists monotonic high-watermarks in companion_kv across QQ eviction, rhythm pruning, voice dedupe, desktop chat, and long-term active memories', async () => {
+    const root = await makeTempDir()
+    const dbPath = join(root, 'avenlo-core.sqlite')
+    const coreDb = openCompanionCoreDb(dbPath)
+    const oldIso = new Date(2026, 8, 1, 10, 0, 0).toISOString()
+
+    coreDb.withImmediateTx((db, prepare) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS im_identities (platform TEXT, external_uid TEXT, is_owner INTEGER);
+        CREATE TABLE IF NOT EXISTS qq_chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_key TEXT, direction TEXT, text TEXT, created_at INTEGER);
+        CREATE TABLE IF NOT EXISTS memory_cues (id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT, payload_json TEXT);
+      `)
+      prepare("INSERT INTO im_identities VALUES ('qq', 'owner-1', 1)").run()
+      const insQq = prepare('INSERT INTO qq_chat_messages (scope_key, direction, text, created_at) VALUES (?, ?, ?, ?)')
+      for (let i = 1; i <= 5; i += 1) {
+        insQq.run('owner_main', 'in', `msg-${i}`, new Date(2026, 9, i, 20, 0, 0).getTime())
+      }
+      const insRhythm = prepare('INSERT INTO companion_rhythm_days (day, weekday, hours_json, updated_at) VALUES (?, 1, ?, ?)')
+      insRhythm.run('2026-10-06', '{}', new Date(2026, 9, 6, 12, 0, 0).getTime())
+      insRhythm.run('2026-10-07', '{}', new Date(2026, 9, 7, 12, 0, 0).getTime())
+
+      // Seed 20 active long-term memories (>12 old digest cap and >30 days old) + 1 fictional + 1 deleted + 1 ai_background
+      const insMem = prepare(
+        `INSERT INTO memories (id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json)
+         VALUES (?, ?, ?, 'profile', ?, NULL, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      for (let i = 1; i <= 20; i += 1) {
+        const isVoice = i <= 2
+        insMem.run(
+          `mem-${i}`,
+          'active',
+          'user_fact',
+          'global',
+          `长期真实记忆 ${i}`,
+          i,
+          oldIso,
+          JSON.stringify(isVoice
+            ? { id: `mem-${i}`, createdAt: oldIso, source: { kind: 'avenlo-voice', sessionId: 'avenlo-pet:voice:root-1' }, tags: ['voice'] }
+            : { id: `mem-${i}`, createdAt: oldIso }),
+        )
+      }
+      insMem.run('mem-fict', 'active', 'user_fact', 'global', '虚构记忆', 21, oldIso, JSON.stringify({ source: { nature: 'fictional' } }))
+      insMem.run('mem-del', 'deleted', 'user_fact', 'global', '已删记忆', 22, oldIso, JSON.stringify({}))
+      insMem.run('mem-bg', 'active', 'ai_background', 'global', '背景设定', 23, oldIso, JSON.stringify({}))
+      insMem.run('mem-ws', 'active', 'user_fact', 'workspace', '工作区记忆', 24, oldIso, JSON.stringify({}))
+
+      // Seed 2 voice cues that coexist with the 2 consolidated voice memories above -> must deduplicate to 2, NEVER 4!
+      const insCue = prepare('INSERT INTO memory_cues (id, session_id, created_at, payload_json) VALUES (?, ?, ?, ?)')
+      insCue.run('vc-1', 'avenlo-pet:voice:root-1', new Date(2026, 9, 8, 12, 0, 0).getTime().toString(), '{}')
+      insCue.run('vc-2', 'avenlo-pet:voice:root-1', new Date(2026, 9, 9, 12, 0, 0).toISOString(), '{}')
+    })
+
+    expect(countActiveSharedMemories(coreDb)).toBe(20)
+    expect(recordDesktopChatTurn(coreDb, new Date(2026, 9, 10, 14, 0, 0).getTime())).toBe(true)
+    expect(recordDesktopChatTurn(coreDb, new Date(2026, 9, 10, 15, 0, 0).getTime())).toBe(true)
+
+    const initial = readCrossSurfaceRelationshipMetrics(coreDb)
+    expect(initial.sharedMemoryCount).toBe(20)
+    expect(initial.desktopChatTurns).toBe(2)
+    expect(initial.qqInteractionCount).toBe(5)
+    expect(initial.voiceInteractionCount).toBe(2)
+    // 5 QQ days + 2 rhythm days + 1 old memory day + 1 valid ISO cue day (vc-2) + 1 desktop chat day = 10
+    expect(initial.activeInteractionDays).toBe(10)
+
+    // Verify watermark persisted in companion_kv
+    const [kvRaw] = readKvSnapshot(dbPath, [RELATIONSHIP_CUMULATIVE_KV_KEY])
+    expect(kvRaw).toBeDefined()
+
+    // Simulate rolling eviction: delete oldest 3 QQ rows, clear rhythm days & voice cues, then insert 2 new QQ rows
+    coreDb.withImmediateTx((_db, prepare) => {
+      prepare('DELETE FROM qq_chat_messages WHERE id <= 3').run()
+      prepare('DELETE FROM companion_rhythm_days').run()
+      prepare('DELETE FROM memory_cues').run()
+      const insQq = prepare('INSERT INTO qq_chat_messages (scope_key, direction, text, created_at) VALUES (?, ?, ?, ?)')
+      insQq.run('owner_main', 'in', 'msg-6', new Date(2026, 9, 11, 20, 0, 0).getTime())
+      insQq.run('owner_main', 'in', 'msg-7', new Date(2026, 9, 12, 20, 0, 0).getTime())
+    })
+
+    const afterEviction = readCrossSurfaceRelationshipMetrics(coreDb)
+    expect(afterEviction.qqInteractionCount).toBe(7)
+    expect(afterEviction.voiceInteractionCount).toBe(2)
+    expect(afterEviction.desktopChatTurns).toBe(2)
+    expect(afterEviction.activeInteractionDays).toBe(12)
+    expect(afterEviction.sharedMemoryCount).toBe(20)
+    coreDb.close()
   })
 })

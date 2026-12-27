@@ -141,20 +141,18 @@ export type ObservationErrorCode =
 /** Structured failure thrown by observation consent, state, and backend operations. */
 export class ObservationError extends Error {
   override readonly name = 'ObservationError'
-
-  /**
-   * Construct a classified observation failure.
-   * @param code - Machine-readable failure classification.
-   * @param message - Localized human- and model-readable diagnostic.
-   * @param options - Optional underlying cause metadata.
-   */
-  constructor(
-    readonly code: ObservationErrorCode,
-    message: string,
-    options?: ErrorOptions,
-  ) {
+  constructor(readonly code: ObservationErrorCode, message: string, options?: ErrorOptions) {
     super(message, options)
   }
+}
+
+/**
+ * Whether `error` is an argument/target validation {@link ObservationError} eligible for 1-hop `ToolArgsError` repair.
+ * @param error - Unknown error value thrown by an observation operation.
+ * @returns `true` when `error` is an `INVALID_ACTION` or `INVALID_TARGET` {@link ObservationError}.
+ */
+export function isObservationArgsError(error: unknown): error is ObservationError {
+  return error instanceof ObservationError && (error.code === 'INVALID_ACTION' || error.code === 'INVALID_TARGET')
 }
 
 /**
@@ -1006,10 +1004,12 @@ export interface DesktopPulseService {
   currentSkydiveControlEpoch?(sessionId: string): number
   /**
    * Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects.
+   * Grants `control:screen` ONLY when `options?.shareScreen === true`; omitted or `false` stays fail-closed.
    * @param sessionId - Root session identifier starting a live Skydive call.
    * @param startedAtMs - Optional call start epoch timestamp in milliseconds used to guard against stale revokes.
+   * @param options - Optional screen-share consent flag from the active call intent.
    */
-  beginSkydiveCall?(sessionId: string, startedAtMs?: number): void
+  beginSkydiveCall?(sessionId: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }): void
   /**
    * Prewarm the local observation worker and Skydive perception capabilities for an armed control session.
    * @param sessionId - Root session identifier whose perception pipeline should be prewarmed.

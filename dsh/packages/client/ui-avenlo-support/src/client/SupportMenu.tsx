@@ -104,7 +104,6 @@ export function SupportMenu({
   wide,
   settingsShortcut,
   openSettings,
-  openOnboarding,
   t,
   useActiveLocale = useAbsentLocale,
 }: SupportMenuProps) {
@@ -136,8 +135,8 @@ export function SupportMenu({
     setMenuOpen(false)
     setActiveModal(null)
     trigger.current?.focus()
-    openOnboarding('models')
-  }, [openOnboarding])
+    openSettings('models')
+  }, [openSettings])
 
   const hasFeedbackBody = feedbackDraft.trim().length > 0
   const diagnosticsOnly = !hasFeedbackBody && includeDiagnostics

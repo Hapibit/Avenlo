@@ -299,7 +299,7 @@ describe('Opt Round 4: Bi-Temporal Validity Gate, Consolidation OCC, Causal Ripp
       ['Primary programming language is Rust', '项目主要编程语言是 TypeScript', 'project::language'],
       ['We migrated to PostgreSQL database', '项目数据库选型改为 SQLite', 'project::database'],
       ['Runtime is Node.js 22', '项目运行时改用 Bun', 'project::runtime:js'],
-      ['I am allergic to peanuts', '我对花生严重过敏', 'user::allergy'],
+      ['I am allergic to peanuts', '我对花生严重过敏', 'user::allergy:peanut'],
       ['My timezone is Asia/Shanghai', '我的时区是 UTC+8 北京时间', 'user::timezone'],
       ['I currently live in Shanghai', '我目前常驻北京工作', 'user::location'],
     ]

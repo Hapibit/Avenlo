@@ -161,11 +161,14 @@ export function AgentPresetSection({
                     {row.broken === undefined ? null : <span className={css.brokenBadge}>
                       {t('brokenBadge')}<span className={css.brokenTip} aria-hidden="true">{row.broken}</span>
                     </span>}
-                    <Tag tone={row.isDefault ? 'solid' : 'outline'}>
-                      {row.isDefault ? t('inUse') : t(builtIn ? 'builtInGroup' : 'customGroup')}
-                    </Tag>
+                    {row.isDefault ? (
+                      <span className={css.defaultTag}>{t('inUse')}</span>
+                    ) : !builtIn ? (
+                      <Tag tone="outline" className={css.customTag}>
+                        {t('customGroup')}
+                      </Tag>
+                    ) : null}
                   </span>
-                  <code className={css.cardId} title={row.id}>{row.id}</code>
                 </span>
                 <CardDescription text={display.description ?? t('noDescription')} />
                 {row.broken === undefined ? null : <span className={css.cardBrokenReason} role="alert">{row.broken}</span>}

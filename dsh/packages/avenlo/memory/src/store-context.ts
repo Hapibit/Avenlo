@@ -1,32 +1,41 @@
-/** 记忆存储的纯上下文投影、有界裁剪、近期要点校验、桌宠摘要与学习到期渲染逻辑。 */
+/** 记忆存储的纯上下文投影、有界裁剪、近期要点校验与核心/召回渲染逻辑。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { isQqBridgedMemoryRecord, selectBalancedPetDigestItems, type PetDigestScoredCandidate } from './owner-global-recall.ts'
 import { MIN_BM25_SCORE, prepareBM25Tokens } from './bm25.ts'
-import {
-  evaluateCompartmentForPassiveRecall, isProjectMemoryText, isStudyMemoryText, type TurnCompartment,
-} from './confirmation-policy.ts'
+import { evaluateCompartmentForPassiveRecall, type TurnCompartment } from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
-import {
-  defaultScope, literal as normalized, needsSensitiveConfirmation, recordVisible, refuseSecrets, visible as inScope,
-} from './evolution.ts'
-import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord, extractEntityKeys } from './fsrs.ts'
-import { pickDefined } from './internal-helpers.ts'
+import { recordVisible, refuseSecrets, visible as inScope } from './evolution.ts'
+import { extractEntityKeys } from './fsrs.ts'
+import { escapeXmlAngles, pickDefined, safeXmlJson, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-dir.ts'
 import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './retrieval-harness.ts'
 import { evaluateSlotFirewall, type ActiveSlotProfile } from './slot-firewall.ts'
-import { computeEbbinghausScore, effectiveRecordDomain, isSessionSource, requireFound } from './store-evolution.ts'
+import {
+  copies, formatRecentContextText, sameSource,
+} from './store-context-renderers.ts'
+import { computeEbbinghausScore, isSessionSource, requireFound } from './store-evolution.ts'
 import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
 import type {
-  MemoryCategory, MemoryCue, MemoryDomain, MemoryId, MemoryPetDigestItem, MemoryPetDigestOptions,
-  MemoryPreference, MemoryRecord, MemoryScope, MemorySource, MemoryView, RecentNote, RecentNoteInput, SessionMemoryLens,
+  MemoryCategory, MemoryId, MemoryPreference, MemoryRecord, MemoryScope,
+  MemoryView, RecentNote, RecentNoteInput, SessionMemoryLens,
 } from './types.ts'
 import { evaluateBiTemporalValidity, historySources, isRecordValidBiTemporal, memoryValidity } from './validity.ts'
+
+export {
+  buildPetDigestSnapshot,
+  copies,
+  formatDueStudyContext,
+  formatRecentContextText,
+  renderRecentContext,
+  renderVoiceSummaryFromRecords,
+  sameSource,
+  selectDueStudyReviews,
+  type DueStudyReviewItem,
+} from './store-context-renderers.ts'
 
 /** 截断上下文正文时保留的最小 UTF-8 字节数下限。 */
 const MIN_TRUNCATED_BODY_BYTES = 48
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-const safeXmlJson = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
 
 /** 注入 `<core_memory>` 或 `<recalled_memory>` 的单条上下文项。 */
 export interface ContextEntryItem {
@@ -50,7 +59,7 @@ export interface CoreContextResult {
   readonly ids: ReadonlySet<MemoryId>
 }
 
-/** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表与原始词法置信指标。 */
+/** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表与原始置信指标。 */
 export interface RecalledContextResult {
   /** 渲染完成的 `<recalled_memory>` 文本块；无命中时为空字符串。 */
   readonly text: string
@@ -60,6 +69,8 @@ export interface RecalledContextResult {
   readonly topScore?: number
   /** 归一化前合格词法命中的最高原始 BM25 分数（供 `LOW_EVIDENCE_ABSTAIN` 校准）。 */
   readonly topRawLexicalScore?: number
+  /** 归一化前合格语义命中的最高原始余弦相似度（供 `LOW_EVIDENCE_ABSTAIN` 校准）。 */
+  readonly topSemanticScore?: number
   /** 归一化前前两名合格词法命中的原始分差 `top1 - top2`。 */
   readonly top2Margin?: number
 }
@@ -108,55 +119,14 @@ export interface ScoredMemoryRecord {
   readonly score: number
 }
 
-/** 学习域到期复习条目与 FSRS-6 反向紧迫度。 */
-export interface DueStudyReviewItem {
-  /** 待复习的学习域记忆记录。 */
-  readonly record: MemoryRecord
-  /** FSRS-6 反向紧迫度（`1 - R(t)`）。 */
-  readonly urgency: number
-}
-
-/**
- * 判断两段文本在字面规范化后是否完全等价（用于防复述泄露与去重）。
- * @param text - 待校验文本。
- * @param fact - 已知事实正文。
- * @returns 规范化后非空且完全相等时返回 true。
- */
-export function copies(text: string, fact: string): boolean {
-  const note = normalized(text)
-  const known = normalized(fact)
-  return known.length > 0 && note === known
-}
-
-/**
- * 判断两个来源是否指向同一会话且存在重叠的事件序号。
- * @param first - 第一个记忆来源。
- * @param second - 第二个记忆来源。
- * @returns 均为同会话来源且序号有交集时返回 true。
- */
-export function sameSource(first: MemorySource, second: MemorySource): boolean {
-  if (!isSessionSource(first) || !isSessionSource(second)) return false
-  return first.sessionId === second.sessionId && first.seqs.some(seq => second.seqs.includes(seq))
-}
-
-/**
- * 将近期要点列表格式化为 `<recent_memory>` XML 包装块。
- * @param notes - 待格式化的近期要点序列。
- * @returns 非空时返回 XML 包装文本，否则返回空字符串。
- */
-export function formatRecentContextText(notes: readonly RecentNote[]): string {
-  if (notes.length === 0) return ''
-  return `<recent_memory>\n${safeXmlJson(notes.map(note => ({ at: note.at.slice(0, 16), text: note.text })))}\n</recent_memory>`
-}
-
 function compactProceduralHintsOf(
   row: MemoryRecord,
 ): { readonly steps?: readonly string[]; readonly pitfalls?: readonly string[] } {
   const skill = row.proceduralSkill
   if (skill === undefined) return {}
   const clampHint = (text: string): string => {
-    const clean = text.replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
-    return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean
+    const clean = stripUnsafeControlChars(text).replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
+    return clean.length > 80 ? `${sliceSafeUtf16(clean, 79)}…` : clean
   }
   const steps = skill.steps.slice(0, 4).map(clampHint).filter(Boolean)
   const pitfalls = (skill.pitfallCues ?? []).slice(0, 3).map(clampHint).filter(Boolean)
@@ -187,13 +157,22 @@ export function appendBoundedContextEntry(
   if (options?.includeProceduralHints === true && row.proceduralSkill !== undefined) {
     const hints = compactProceduralHintsOf(row)
     const fullItem: ContextEntryItem = { ...baseItem, ...hints }
-    if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) { entries.push(fullItem); return true }
+    if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) {
+      entries.push(fullItem)
+      return true
+    }
     if (hints.steps !== undefined && hints.pitfalls !== undefined) {
       const stepsOnly: ContextEntryItem = { ...baseItem, steps: hints.steps }
-      if (Buffer.byteLength(wrap([...entries, stepsOnly]), 'utf8') <= budget) { entries.push(stepsOnly); return true }
+      if (Buffer.byteLength(wrap([...entries, stepsOnly]), 'utf8') <= budget) {
+        entries.push(stepsOnly)
+        return true
+      }
     }
   }
-  if (Buffer.byteLength(wrap([...entries, baseItem]), 'utf8') <= budget) { entries.push(baseItem); return true }
+  if (Buffer.byteLength(wrap([...entries, baseItem]), 'utf8') <= budget) {
+    entries.push(baseItem)
+    return true
+  }
   if (Buffer.byteLength(entryText, 'utf8') <= MIN_TRUNCATED_BODY_BYTES) return false
   const cps = Array.from(GRAPHEME_SEGMENTER.segment(entryText), s => s.segment)
   let minK = 1
@@ -201,12 +180,15 @@ export function appendBoundedContextEntry(
   if (minK >= cps.length) return false
   const minText = `${cps.slice(0, minK).join('')}…`
   if (Buffer.byteLength(wrap([...entries, { ...baseItem, text: minText }]), 'utf8') > budget) return false
-  let lo = minK, hi = cps.length - 1, best = minK
+  let lo = minK
+  let hi = cps.length - 1
+  let best = minK
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
     const candidate = `${cps.slice(0, mid).join('')}…`
     if (Buffer.byteLength(wrap([...entries, { ...baseItem, text: candidate }]), 'utf8') <= budget) {
-      best = mid; lo = mid + 1
+      best = mid
+      lo = mid + 1
     } else {
       hi = mid - 1
     }
@@ -288,100 +270,6 @@ export function boundRecentNotes(
   }).slice(-maxItems)
   while (next.length > 0 && Buffer.byteLength(formatRecentContextText(next)) > maxBytes) next.shift()
   return next
-}
-
-/**
- * 从当前可见有效记录生成实时语音会话所需的有界多行摘要，按置顶、重要度、纠偏、创建时间与标识排序。
- * @param approvedRecords - 当前视图下可见的有效记录列表。
- * @param preferences - 当前排序偏好列表。
- * @param maxItems - 最多注入的条目数。
- * @param maxChars - 最多占用的字符预算。
- * @param now - 当前时间戳（毫秒），默认取系统当前时间。
- * @returns 多行有界记忆列表；无有效条目时返回空字符串。
- */
-export function renderVoiceSummaryFromRecords(
-  approvedRecords: readonly MemoryRecord[],
-  preferences: readonly MemoryPreference[],
-  maxItems: number,
-  maxChars: number,
-  now = Date.now(),
-): string {
-  if (maxItems <= 0 || maxChars <= 0) return ''
-  const prefs = new Map(preferences.map(item => [item.factId, item]))
-  const records = approvedRecords.filter(
-    row => (row.expiresAt === undefined || Date.parse(row.expiresAt) > now)
-      && row.source.nature !== 'fictional' && row.mastery !== 'mastered' && row.mastery !== 'resolved'
-      && row.domain !== 'project' && row.domain !== 'study',
-  )
-  if (records.length === 0) return ''
-  records.sort((first, second) => {
-    const firstPref = prefs.get(first.factId)
-    const secondPref = prefs.get(second.factId)
-    const pinDiff = Number(secondPref?.pinned === true) - Number(firstPref?.pinned === true)
-    if (pinDiff !== 0) return pinDiff
-    const importanceDiff = (secondPref?.importance ?? 0) - (firstPref?.importance ?? 0)
-    if (importanceDiff !== 0) return importanceDiff
-    const feedbackDiff = Number(second.kind === 'feedback') - Number(first.kind === 'feedback')
-    if (feedbackDiff !== 0) return feedbackDiff
-    const createdDiff = second.createdAt.localeCompare(first.createdAt)
-    return createdDiff !== 0 ? createdDiff : first.id.localeCompare(second.id)
-  })
-  const lines: string[] = []
-  let total = 0
-  for (const row of records.slice(0, maxItems)) {
-    const snippet = row.text.replaceAll(/<\/?memory>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 120)
-    if (!snippet) continue
-    const line = `- [${row.category}] ${snippet}`
-    const nextTotal = total + (lines.length > 0 ? 1 : 0) + line.length
-    if (nextTotal > maxChars) break
-    lines.push(line)
-    total = nextTotal
-  }
-  return lines.join('\n')
-}
-
-/**
- * 渲染当前会话可见的 `<recent_memory>` 投影，自动剔除当前表面窗口内重复来源与被排除领域的条目。
- * @param params - 近期要点渲染参数（含已裁剪要点、活跃记录查找、会话可见序号与字节预算）。
- * @returns 有界的 `<recent_memory>` 文本块；为空时返回空字符串。
- */
-export function renderRecentContext(params: {
-  readonly boundedNotes: readonly RecentNote[]
-  readonly getActiveRecord: (id: MemoryId) => MemoryRecord | undefined
-  readonly sessionId: SessionId
-  readonly visible: ReadonlySet<number>
-  readonly view: MemoryView
-  readonly maxBytes?: number | undefined
-  readonly excludeDomains?: readonly MemoryDomain[] | undefined
-}): string {
-  const { boundedNotes, getActiveRecord, sessionId, visible, view, maxBytes, excludeDomains } = params
-  if (view.lens === 'incognito') return ''
-  if (maxBytes !== undefined && maxBytes <= 0) return ''
-  const excludeSet = excludeDomains !== undefined && excludeDomains.length > 0
-    ? new Set<MemoryDomain>(excludeDomains)
-    : undefined
-  const filtered = boundedNotes.filter((note) => {
-    if (note.sharing === 'session' && note.source.sessionId !== sessionId) return false
-    if (view.lens === 'workspace' && note.sharing !== 'session' && note.workspaceId === undefined) return false
-    if (note.workspaceId !== undefined && note.workspaceId !== view.workspaceId) return false
-    if (!(note.memoryIds ?? []).every((id) => {
-      const row = getActiveRecord(id)
-      if (row === undefined || !recordVisible(row, view)) return false
-      if (excludeSet !== undefined && excludeSet.has(effectiveRecordDomain(row))) return false
-      return true
-    })) return false
-    if (excludeSet !== undefined) {
-      if (excludeSet.has('study') && isStudyMemoryText(note.text)) return false
-      if (excludeSet.has('project') && isProjectMemoryText(note.text)) return false
-    }
-    return note.source.sessionId !== sessionId || !note.source.seqs.some(seq => visible.has(seq))
-  })
-  if (maxBytes === undefined) return formatRecentContextText(filtered)
-  const trimmed = [...filtered]
-  while (trimmed.length > 0 && Buffer.byteLength(formatRecentContextText(trimmed), 'utf8') > maxBytes) {
-    trimmed.shift()
-  }
-  return formatRecentContextText(trimmed)
 }
 
 /**
@@ -596,9 +484,7 @@ export function computeStableContextParts(params: {
   readonly renderRecent: (budget: number) => string
 }): StableContextParts {
   const { maxBytes, renderCore, renderRecent } = params
-  if (maxBytes <= 0) {
-    return { text: '', recentText: '', coreText: '', coreIds: new Set<MemoryId>() }
-  }
+  if (maxBytes <= 0) return { text: '', recentText: '', coreText: '', coreIds: new Set<MemoryId>() }
   // 为 <core_memory> 预留稳态保底配额，避免大量 <recent_memory> 饿死核心记忆；未使用空间再回补给近期要点。
   const probeCore = renderCore(maxBytes)
   const coreReserved = probeCore.text.length > 0
@@ -634,7 +520,7 @@ export function buildCoreSnippets(
   for (const id of coreIds) {
     const row = byId.get(id)
     if (row !== undefined) {
-      coreSnippets.set(id, row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 48))
+      coreSnippets.set(id, escapeXmlAngles(sliceSafeUtf16(stripUnsafeControlChars(row.text).replaceAll(/\s+/gu, ' ').trim(), 48)))
     }
   }
   return coreSnippets
@@ -657,10 +543,10 @@ export function buildActiveCoreCandidates(
   for (const id of coreIds) {
     const row = byId.get(id)
     if (row === undefined) continue
-    const cleaned = row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
+    const cleaned = stripUnsafeControlChars(row.text).replaceAll(/\s+/gu, ' ').trim()
     if (cleaned.length === 0) continue
     const truncated = cleaned.length > MAX_DELTA_UPDATE_CHARS
-    const snippet = truncated ? `${cleaned.slice(0, MAX_DELTA_UPDATE_CHARS)}…` : cleaned
+    const snippet = escapeXmlAngles(truncated ? `${sliceSafeUtf16(cleaned, MAX_DELTA_UPDATE_CHARS)}…` : cleaned)
     out.push({ id: row.id, category: row.category, scope: row.scope.kind, text: snippet, truncated })
   }
   return out
@@ -681,12 +567,8 @@ export function renderStableWithFrozenCoreText(params: {
   const { frozenCoreText, maxBytes, lens, renderRecent, renderFallbackStable } = params
   if (maxBytes <= 0 || lens === 'incognito') return ''
   const frozenBytes = frozenCoreText.length > 0 ? Buffer.byteLength(frozenCoreText, 'utf8') : 0
-  if (frozenBytes === 0) {
-    return renderRecent(maxBytes)
-  }
-  if (frozenBytes > maxBytes) {
-    return renderFallbackStable(maxBytes)
-  }
+  if (frozenBytes === 0) return renderRecent(maxBytes)
+  if (frozenBytes > maxBytes) return renderFallbackStable(maxBytes)
   const recentBudget = Math.max(0, maxBytes - frozenBytes - 1)
   const recentText = recentBudget > 0 ? renderRecent(recentBudget) : ''
   return [recentText, frozenCoreText].filter(Boolean).join('\n')
@@ -733,10 +615,10 @@ export function findActiveReplacementInRecords(params: {
       if (candidate === undefined) continue
       if (isValid(candidate.id)) {
         if (resolvedView === undefined || recordVisible(candidate, resolvedView)) {
-          const cleaned = candidate.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
+          const cleaned = stripUnsafeControlChars(candidate.text).replaceAll(/\s+/gu, ' ').trim()
           if (cleaned.length > 0) {
             const truncated = cleaned.length > MAX_DELTA_REPLACEMENT_CHARS
-            const snippet = truncated ? `${cleaned.slice(0, MAX_DELTA_REPLACEMENT_CHARS)}…` : cleaned
+            const snippet = escapeXmlAngles(truncated ? `${sliceSafeUtf16(cleaned, MAX_DELTA_REPLACEMENT_CHARS)}…` : cleaned)
             return { id: candidate.id, snippet, truncated }
           }
         }
@@ -754,13 +636,15 @@ export function findActiveReplacementInRecords(params: {
  * @returns 规范化后的查询字符串。
  */
 export function sanitizeRecallQuery(rawQuery: string): string {
-  const collapsed = rawQuery
+  const collapsed = stripUnsafeControlChars(rawQuery)
     .replaceAll(/<\/?(?:core_memory|recent_memory|recalled_memory|companion_expression|system-reminder)[^>]*>/giu, ' ')
     .replaceAll(/\s+/gu, ' ')
     .trim()
   if (collapsed.length <= 480) return collapsed
   // 长粘贴（报错堆栈/数学题）采用头尾各 240 字采样，既保留题干/模块头又不丢失末尾核心问题。
-  return `${collapsed.slice(0, 240)} ${collapsed.slice(-240)}`
+  const tailStart = collapsed.length - 240
+  const safeTailStart = collapsed.charCodeAt(tailStart) >= 0xdc00 && collapsed.charCodeAt(tailStart) <= 0xdfff ? tailStart + 1 : tailStart
+  return `${sliceSafeUtf16(collapsed, 240)} ${collapsed.slice(safeTailStart)}`
 }
 
 /**
@@ -871,6 +755,7 @@ function packDiverseRecalledEntries(
     readonly tokenSetOf?: ((record: MemoryRecord) => ReadonlySet<string>) | undefined
     readonly historicalIds?: ReadonlySet<MemoryId> | undefined
     readonly topRawLexicalScore?: number | undefined
+    readonly topSemanticScore?: number | undefined
     readonly top2Margin?: number | undefined
   },
 ): RecalledContextResult {
@@ -889,7 +774,8 @@ function packDiverseRecalledEntries(
     text: wrapRecalledContext(entries),
     ids: includedIds,
     ...pickDefined({
-      topScore: candidates[0]?.score, topRawLexicalScore: options?.topRawLexicalScore, top2Margin: options?.top2Margin,
+      topScore: candidates[0]?.score, topRawLexicalScore: options?.topRawLexicalScore,
+      topSemanticScore: options?.topSemanticScore, top2Margin: options?.top2Margin,
     }),
   }
 }
@@ -949,8 +835,11 @@ export function renderRelevantContextDetailedFromHits(params: {
     const meta = evaluateCandidate(record)
     if (meta === undefined) continue
     if (hit.lexicalScore > topRawLexicalScore) {
-      secondRawLexicalScore = topRawLexicalScore; topRawLexicalScore = hit.lexicalScore
-    } else if (hit.lexicalScore > secondRawLexicalScore) secondRawLexicalScore = hit.lexicalScore
+      secondRawLexicalScore = topRawLexicalScore
+      topRawLexicalScore = hit.lexicalScore
+    } else if (hit.lexicalScore > secondRawLexicalScore) {
+      secondRawLexicalScore = hit.lexicalScore
+    }
     if (topEligibleLexicalScore === 0) topEligibleLexicalScore = hit.lexicalScore
     else if (hit.lexicalScore < Math.max(MIN_BM25_SCORE, topEligibleLexicalScore * lexicalNoiseRatio)) continue
     if (hit.lexicalScore >= topEligibleLexicalScore * 0.65) strongLexicalHits += 1
@@ -994,6 +883,8 @@ export function renderRelevantContextDetailedFromHits(params: {
 export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly records: readonly MemoryRecord[]
   readonly recordScores?: ReadonlyMap<MemoryId, number> | undefined
+  readonly rawLexicalScores?: ReadonlyMap<MemoryId, number> | undefined
+  readonly semanticScores?: ReadonlyMap<MemoryId, number> | undefined
   readonly preferences: readonly MemoryPreference[]
   readonly sessionId: SessionId
   readonly visible: ReadonlySet<number>
@@ -1014,9 +905,9 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly rerankCandidates?: ((candidates: readonly ScoredMemoryRecord[]) => readonly ScoredMemoryRecord[]) | undefined
 }): RecalledContextResult {
   const {
-    records, recordScores, preferences, sessionId, visible, coreIds, excludeTexts, effectiveEbbinghausScore,
-    utilityMultiplierOf, utilityScoreOf, relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(),
-    isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities,
+    records, recordScores, rawLexicalScores, semanticScores, preferences, sessionId, visible, coreIds, excludeTexts,
+    effectiveEbbinghausScore, utilityMultiplierOf, utilityScoreOf, relativeNoiseRatio = 0.2, maxHits, budget,
+    now = Date.now(), isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities,
   } = params
   const retentionScoreOf = effectiveEbbinghausScore ?? ((record: MemoryRecord, pinned: boolean, nowMs: number) =>
     computeEbbinghausScore(record, pinned, nowMs) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, nowMs)))
@@ -1026,13 +917,17 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   })
   const eligible: { readonly record: MemoryRecord; readonly meta: NonNullable<ReturnType<typeof evaluateCandidate>> }[] = []
   const historicalIds = new Set<MemoryId>()
-  let topRawScore = 0
+  let topRawScore = 0, topLexical = 0, topSemantic: number | undefined
   for (const record of records) {
     const meta = evaluateCandidate(record)
     if (meta === undefined) continue
     if (meta.isHistorical) historicalIds.add(record.id)
     const rawScore = recordScores?.get(record.id)
     if (rawScore !== undefined && Number.isFinite(rawScore) && rawScore > topRawScore) topRawScore = rawScore
+    const rawLex = rawLexicalScores?.get(record.id)
+    if (rawLex !== undefined && Number.isFinite(rawLex) && rawLex > topLexical) topLexical = rawLex
+    const rawSem = semanticScores?.get(record.id)
+    if (rawSem !== undefined && Number.isFinite(rawSem) && (topSemantic === undefined || rawSem > topSemantic)) topSemantic = rawSem
     eligible.push({ record, meta })
   }
   if (eligible.length === 0) return { text: '', ids: [] }
@@ -1040,11 +935,9 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
     const rawScore = recordScores?.get(record.id)
     const hasRaw = topRawScore > 0 && rawScore !== undefined && Number.isFinite(rawScore) && rawScore > 0
     const baseFactor = hasRaw ? 0.5 * (rawScore / topRawScore) : 1 / (rank + 2)
-    return {
-      record,
-      score: baseFactor * recallScopeMultiplier(record) * retentionScoreOf(record, meta.pinned, now)
-        * utilityMultiplierOf(record.id) * meta.compartmentMultiplier,
-    }
+    const score = baseFactor * recallScopeMultiplier(record) * retentionScoreOf(record, meta.pinned, now)
+      * utilityMultiplierOf(record.id) * meta.compartmentMultiplier
+    return { record, score }
   })
   sortScoredCandidates(scoredCandidates)
   const rankedCandidates = params.rerankCandidates !== undefined && scoredCandidates.length > 1
@@ -1053,7 +946,11 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio) ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio)) : 0.2
   const noiseCutoff = Math.max(0.02, topScore * boundedNoiseRatio)
   const qualityCandidates = topScore > 0 ? rankedCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff) : rankedCandidates
-  return packDiverseRecalledEntries(qualityCandidates, maxHits, budget, { historicalIds })
+  const topRawLexicalScore = rawLexicalScores !== undefined
+    ? topLexical : (semanticScores === undefined && topRawScore > 0 ? topRawScore : undefined)
+  return packDiverseRecalledEntries(qualityCandidates, maxHits, budget, {
+    historicalIds, ...pickDefined({ topRawLexicalScore, topSemanticScore: topSemantic }),
+  })
 }
 
 /** 按总字节预算组合单轮 `<recent_memory>`、`<core_memory>` 与 `<recalled_memory>` 三段上下文。 */
@@ -1083,134 +980,4 @@ export function renderTurnContextWithBudget(params: {
   const remForRecalled = maxBytes - Buffer.byteLength(prefix, 'utf8') - (prefix.length > 0 ? 1 : 0)
   const recalled = remForRecalled > 0 ? renderRelevant(core.ids, remForRecalled, 3) : ''
   return recalled.length === 0 ? renderStable(maxBytes).text : [recent, core.text, recalled].filter(Boolean).join('\n')
-}
-
-/** 仅从已核准全局记忆及未巩固安全线索提取供桌宠使用的脱敏短摘，并计算最早失效时间戳。 */
-export function buildPetDigestSnapshot(params: {
-  readonly approvedRecords: readonly MemoryRecord[]
-  readonly memories: MemoryDocument
-  readonly preferences: readonly MemoryPreference[]
-  readonly unconsolidatedCues?: readonly MemoryCue[] | undefined
-  readonly now?: number | undefined
-  readonly options?: MemoryPetDigestOptions | undefined
-}): { readonly items: readonly MemoryPetDigestItem[]; readonly nextStaleAt: number } {
-  const { approvedRecords, memories, preferences, unconsolidatedCues, now = Date.now(), options } = params
-  const safeNow = Number.isFinite(now) ? now : Date.now()
-  const rawMax = options?.maxItems
-  const maxItems = rawMax !== undefined && Number.isFinite(rawMax) ? Math.min(12, Math.max(1, Math.trunc(rawMax))) : 3
-  const rawWindow = options?.windowDays
-  const windowDays = rawWindow !== undefined && Number.isFinite(rawWindow) ? Math.min(30, Math.max(1, Math.trunc(rawWindow))) : 7
-  const windowMs = windowDays * 86_400_000
-  let nextStaleAt = Number.POSITIVE_INFINITY
-  const trackStaleAt = (candidateAt: number) => {
-    if (Number.isFinite(candidateAt) && candidateAt > safeNow && candidateAt < nextStaleAt) nextStaleAt = candidateAt
-  }
-  const prefs = new Map(preferences.map(item => [item.factId, item]))
-  const isSafeText = (text: string, detail = ''): boolean => {
-    if (needsSensitiveConfirmation(text, detail)) return false
-    try {
-      refuseSecrets(text); if (detail.length > 0) refuseSecrets(detail); return true
-    } catch { return false }
-  }
-  const cleanDigestText = (raw: string) => raw.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
-
-  const candidates: PetDigestScoredCandidate[] = []
-  for (const row of approvedRecords) {
-    if (row.scope.kind !== 'global' || row.category === 'ai_background' || row.source.nature === 'fictional') continue
-    if (row.domain === 'project' || row.domain === 'study' || row.kind === 'feedback') continue
-    if (row.mastery === 'mastered' || row.mastery === 'resolved') continue
-    if (row.expiresAt !== undefined) {
-      const expMs = Date.parse(row.expiresAt)
-      if (expMs <= safeNow) continue
-      trackStaleAt(expMs)
-    }
-    const anchorStr = row.lastUsedAt || row.createdAt
-    const anchorMs = Date.parse(anchorStr)
-    if (!Number.isFinite(anchorMs) || safeNow - anchorMs > windowMs) continue
-    trackStaleAt(anchorMs + windowMs + 1)
-    if (!isSafeText(row.text, row.source.detail)) continue
-    const clean = cleanDigestText(row.text)
-    if (clean.length < 2) continue
-    const kind: MemoryPetDigestItem['kind'] = /约定|答应|下次|明天|周末|待续|一起|\b(?:promise|next time|tomorrow|weekend|continue)\b/iu.test(clean)
-      ? 'promise'
-      : row.category === 'shared_experience' || /探索|研究|排查|重构|架构|实验|学习/u.test(clean) ? 'topic' : 'habit'
-    const pinned = prefs.get(row.factId)?.pinned === true
-    candidates.push({
-      item: { id: row.id, kind, category: row.category, text: clean, summary: clean, updatedAt: anchorStr },
-      score: computeEbbinghausScore(row, pinned, safeNow) * (kind === 'promise' ? 1.25 : kind === 'topic' ? 1.15 : 1),
-      isQqBridged: isQqBridgedMemoryRecord(row),
-    })
-  }
-
-  if (candidates.length < maxItems && unconsolidatedCues !== undefined && !memories.cautious) {
-    const blockedRecords = memories.records.filter(row => row.status !== 'active' || row.scope.kind !== 'global')
-    const pendingDrafts = memories.drafts
-    for (const cue of unconsolidatedCues) {
-      if (cue.kind !== 'promise' && cue.kind !== 'blocker') continue
-      if (cue.kind === 'blocker' && (isProjectMemoryText(cue.snippet) || isStudyMemoryText(cue.snippet))) continue
-      const cueMs = Date.parse(cue.at)
-      if (!Number.isFinite(cueMs) || safeNow - cueMs > windowMs) continue
-      trackStaleAt(cueMs + windowMs + 1)
-      if (/仅本会话/u.test(cue.snippet)) continue
-      if (cue.kind !== 'promise' && defaultScope(cue.snippet, { sessionId: cue.sessionId }).kind !== 'global') continue
-      if (!isSafeText(cue.snippet)) continue
-      if (blockedRecords.some(row => copies(cue.snippet, row.text))
-        || pendingDrafts.some(draft => copies(cue.snippet, draft.text))) continue
-      const clean = cleanDigestText(cue.snippet)
-      if (clean.length < 2 || candidates.some(existing => normalized(existing.item.text) === normalized(clean))) continue
-      candidates.push({
-        item: {
-          id: `cue:${cue.id}`, kind: cue.kind === 'promise' ? 'promise' : 'topic',
-          category: 'cue', text: clean, summary: clean, updatedAt: cue.at,
-        },
-        score: cue.salience,
-      })
-    }
-  }
-
-  const items = selectBalancedPetDigestItems(candidates, maxItems)
-  return { items, nextStaleAt }
-}
-
-/**
- * 按 FSRS-6 反向紧迫度（`1 - R(t)`）从有效记录中筛出已到期或濒临遗忘的学习域错题/薄弱点。
- * @param approvedRecords - 当前视图下可见的有效记录列表。
- * @param limit - 最多返回的条目数（钳制在 1–20）。
- * @param nowMs - 当前时间戳（毫秒），默认取系统当前时间。
- * @returns 按紧迫度降序排列的学习域待复习条目列表。
- */
-export function selectDueStudyReviews(
-  approvedRecords: readonly MemoryRecord[],
-  limit = 5,
-  nowMs = Date.now(),
-): DueStudyReviewItem[] {
-  const due: DueStudyReviewItem[] = []
-  for (const row of approvedRecords) {
-    if (!isFsrsTrackedStudyRecord(row)) continue
-    const fsrs = row.fsrs ?? createInitialFsrsState(row.createdAt, row.mastery === 'weak')
-    const dueMs = Date.parse(fsrs.nextReviewAt)
-    const urgency = computeStudyReviewUrgency(fsrs, nowMs)
-    if ((Number.isFinite(dueMs) && dueMs <= nowMs) || urgency >= 0.25) {
-      due.push({ record: row, urgency })
-    }
-  }
-  return due.sort((a, b) => b.urgency - a.urgency).slice(0, Math.max(1, Math.min(20, limit)))
-}
-
-/**
- * 将学习域待复习条目格式化为 `<study_review_due>` XML 上下文块。
- * @param items - 待复习条目及其紧迫度列表。
- * @returns 非空时返回 `<study_review_due>` 文本块，否则返回空字符串。
- */
-export function formatDueStudyContext(items: readonly DueStudyReviewItem[]): string {
-  if (items.length === 0) return ''
-  const payload = items.map(({ record, urgency }) => ({
-    id: record.id,
-    topic: record.topic ?? '通用学习',
-    kind: record.kind ?? 'weak_concept',
-    mastery: record.mastery ?? 'weak',
-    urgency: Math.round(urgency * 100) / 100,
-    text: record.text.slice(0, 180),
-  }))
-  return `<study_review_due>\n${safeXmlJson(payload)}\n</study_review_due>`
 }

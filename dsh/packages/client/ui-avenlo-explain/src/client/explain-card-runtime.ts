@@ -379,34 +379,19 @@ export function buildExplainDevMenuItems(params: {
   readonly hasExportableHtml: boolean
   readonly showSource: boolean
   readonly hasInspect: boolean
+  readonly resetConfirming?: boolean
 }): readonly MenuEntry[] {
-  const { t, hasExportableHtml, showSource, hasInspect } = params
-  return [
-    {
-      id: 'export-html',
-      label: t('exportStandaloneHtml'),
-      ...(hasExportableHtml ? {} : { disabled: true }),
-    },
-    {
-      id: 'copy-source',
-      label: t('copyWidgetSource'),
-      ...(hasExportableHtml ? {} : { disabled: true }),
-    },
-    {
-      type: 'separator',
-      id: 'export-sep',
-    },
-    {
-      id: 'source',
-      label: showSource ? t('hideSource') : t('showSource'),
-    },
-    ...(hasInspect
-      ? [{
-        id: 'inspect',
-        label: t('inspectCall'),
-      }]
-      : []),
+  const { t, hasExportableHtml, showSource, hasInspect, resetConfirming = false } = params
+  const items: MenuEntry[] = [
+    { id: 'reset', label: resetConfirming ? t('resetWidgetConfirm') : t('resetWidget'), ...(resetConfirming ? { danger: true } : {}) },
+    { type: 'separator', id: 'reset-sep' },
+    { id: 'export-html', label: t('exportStandaloneHtml'), ...(hasExportableHtml ? {} : { disabled: true }) },
+    { id: 'copy-source', label: t('copyWidgetSource'), ...(hasExportableHtml ? {} : { disabled: true }) },
+    { type: 'separator', id: 'export-sep' },
+    { id: 'source', label: showSource ? t('hideSource') : t('showSource') },
   ]
+  if (hasInspect) items.push({ id: 'inspect', label: t('inspectCall') })
+  return items
 }
 
 /**

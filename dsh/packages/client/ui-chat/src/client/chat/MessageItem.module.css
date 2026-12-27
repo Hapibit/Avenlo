@@ -5,6 +5,29 @@
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
+  animation: chat-message-in 160ms ease-out;
+}
+
+@keyframes chat-message-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes chat-message-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 .userStack {
@@ -19,6 +42,12 @@
      conversation column, where the axis variable is absent. */
   max-width: min(calc(var(--dsh-chat-content-width, 748px) * 0.702), 82%);
 }
+
+[data-message-bubble].bubble {
+  background: var(--avenlo-gradient-bubble, var(--dsw-specific-bubble));
+  border: 0.5px solid light-dark(var(--dsw-alias-border-l1), var(--dsw-alias-border-l2));
+}
+
 .referenceSummary {
   color: var(--dsw-alias-label-tertiary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
@@ -79,6 +108,7 @@
    hover/focus chevron for opening the checkpoint in the right Sidebar. */
 .compactionRow {
   padding: 2px 0;
+  animation: chat-message-in 160ms ease-out;
 }
 
 .compactionButton {
@@ -187,12 +217,6 @@
   white-space: nowrap;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .compactionButton {
-    transition: none;
-  }
-}
-
 /* The retry row matches its neighbours: step rows (secondary size) when the
    Turn shows its step runs flat, and group headers (body size) when it shows
    them grouped. It keeps the 24px line, but its status wraps in a narrow column
@@ -263,6 +287,7 @@
   padding: 2px 0;
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+  animation: chat-message-in 160ms ease-out;
 }
 
 .turnErrorDot {
@@ -305,10 +330,11 @@
 
 .fileCard {
   display: inline-flex;
-  flex: 0 0 240px;
+  flex: 0 1 240px;
   align-items: center;
   gap: 10px;
-  width: 240px;
+  width: min(240px, 100%);
+  max-width: 100%;
   min-height: 64px;
   padding: 8px 12px;
   border: 0.5px solid var(--dsw-alias-border-l2);
@@ -347,4 +373,16 @@
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 15px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .userRow,
+  .compactionRow,
+  .turnErrorRow {
+    animation: chat-message-fade 120ms ease;
+  }
+
+  .compactionButton {
+    transition: color 120ms ease, background-color 120ms ease, opacity 120ms ease;
+  }
 }

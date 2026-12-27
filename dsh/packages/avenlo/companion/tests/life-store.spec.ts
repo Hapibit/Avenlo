@@ -211,7 +211,8 @@ it('keeps dayplan metadata fields and preserves existing diary rows when mutatin
   }
   const store = await HomeLifeStore.open(dbPath)
   await store.apply({ kind: 'diary', date: '2026-01-02', text: 'new' }, owner, signal())
-  await store.apply({ kind: 'promise-status', id: 'p-old', status: 'done' }, alice, signal())
+  await expect(store.apply({ kind: 'promise-status', id: 'p-old', status: 'done' }, alice, signal())).rejects.toThrow(/界面点击确认/u)
+  await store.apply({ kind: 'promise-status', id: 'p-old', status: 'done' }, owner, signal())
   await store.apply({ kind: 'dayplan', date: '2026-01-01', title: 'new', expected: await store.readDayPlan('2026-01-01', signal()), mood: '', items: [item('00:00', '24:00')] }, owner, signal())
   expect(readDiaryPayloads(dbPath)[0]).toHaveProperty('annotation', 'keep')
   expect(readPromiseRows(dbPath)[0]).toMatchObject({ id: 'p-old', status: 'done' })
@@ -356,25 +357,52 @@ it('does not let a model silently overwrite plans with unknown source', async ()
   expect(JSON.parse(readDayplanRaw(dbPath, '2026-11-13')!)).toMatchObject({ title: 'legacy' })
 })
 
-it('settles and removes promises durably in unified commitments + tombstones with session-local deduplication and authorization', async () => {
+it('locks promise settlement/removal to human owner, supports undoing to pending, and stores verified non-isolated AI promises globally', async () => {
   const { dbPath, store } = await fixture()
   await store.apply({ kind: 'promise', text: '同一件事' }, alice, signal())
   await store.apply({ kind: 'promise', text: '同一件事' }, alice, signal())
   await store.apply({ kind: 'promise', text: '同一件事' }, bob, signal())
   const [first, second] = store.overview('2026-01-01').promises
   expect(first).toBeDefined(); expect(second).toBeDefined(); expect(store.overview('2026-01-01').promises).toHaveLength(2)
-  await expect(store.apply({ kind: 'promise-status', id: second!.id, status: 'done' }, alice, signal())).rejects.toThrow()
-  await store.apply({ kind: 'promise-status', id: first!.id, status: 'done' }, alice, signal())
+
+  // Non-human sessions (even the creator) cannot settle or remove promises
+  await expect(store.apply({ kind: 'promise-status', id: second!.id, status: 'done' }, alice, signal())).rejects.toThrow(/界面点击确认/u)
+  await expect(store.apply({ kind: 'promise-status', id: first!.id, status: 'done' }, alice, signal())).rejects.toThrow(/界面点击确认/u)
+  await expect(store.apply({ kind: 'promise-remove', id: first!.id }, alice, signal())).rejects.toThrow(/界面点击确认/u)
+
+  // Human owner can mark done, undo back to pending (clearing doneAt/resolvedAt/tombstone), re-mark done, and remove
+  await store.apply({ kind: 'promise-status', id: first!.id, status: 'done' }, owner, signal())
   let reopened = await HomeLifeStore.open(dbPath)
   const settled = reopened.overview('2026-01-01').promises[0]
   expect(settled?.status).toBe('done')
   expect(typeof settled?.doneAt).toBe('number')
   expect(settled?.doneAt).toBeGreaterThan(0)
   expect(readTombstoneCount(dbPath)).toBe(1)
+
+  const undoCommand: LifeCommand = { kind: 'promise-status', id: first!.id, status: 'pending' }
+  await store.apply(undoCommand, owner, signal())
+  reopened = await HomeLifeStore.open(dbPath)
+  const undone = reopened.overview('2026-01-01').promises.find(value => value.id === first!.id)
+  expect(undone?.status).toBe('pending')
+  expect(undone?.doneAt).toBe(0)
+  expect(undone?.resolvedAt).toBeUndefined()
+  expect(readTombstoneCount(dbPath)).toBe(0)
+
+  await store.apply({ kind: 'promise-status', id: first!.id, status: 'done' }, owner, signal())
+  expect(readTombstoneCount(dbPath)).toBe(1)
   await store.apply({ kind: 'promise-remove', id: second!.id }, owner, signal())
   reopened = await HomeLifeStore.open(dbPath)
   expect(reopened.overview('2026-01-01').promises.map(value => value.id)).toEqual([first!.id])
   expect(readTombstoneCount(dbPath)).toBe(2)
+
+  // Verified non-isolated AI tool promises are stored globally; isolated sessions remain session-scoped
+  await store.apply({ kind: 'promise', text: '全端可见的AI工具约定' }, { human: false, sessionId: 'root-global', verifiedNonIsolatedRoot: true }, signal())
+  await store.apply({ kind: 'promise', text: '隔离会话约定' }, { human: false, sessionId: 'root-incog', isolatedRoot: true }, signal())
+  reopened = await HomeLifeStore.open(dbPath)
+  const globalAi = reopened.overview('2026-01-01').promises.find(value => value.text === '全端可见的AI工具约定')
+  const isolatedAi = reopened.overview('2026-01-01').promises.find(value => value.text === '隔离会话约定')
+  expect(globalAi).toMatchObject({ conversation: '', source: 'desktop_owner_chat', status: 'pending' })
+  expect(isolatedAi).toMatchObject({ conversation: 'root-incog', source: 'root-incog', status: 'pending' })
 })
 
 it('rejects overlong and invalid commands before touching existing data', async () => {

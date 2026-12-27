@@ -137,8 +137,8 @@ export function PetOrganizerLedgerSection({
     data: entriesState,
     loading,
     error: rawLoadError,
-    refresh: refreshEntries,
     setData: setEntriesState,
+    refresh: refreshEntries,
   } = useAbortableResource(
     async (signal) => {
       if (listOrganizedEntries === undefined) return EMPTY_ENTRIES_STATE
@@ -421,16 +421,6 @@ export function PetOrganizerLedgerSection({
           </div>
           <small className={css.hint}>{t('organizerLedgerHint')}</small>
         </div>
-        {listOrganizedEntries !== undefined && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!ready || loading}
-            onClick={refreshEntries}
-          >
-            {t(loading ? 'organizerLedgerRefreshing' : 'organizerLedgerRefresh')}
-          </Button>
-        )}
       </div>
 
       {listOrganizedEntries === undefined
@@ -477,7 +467,12 @@ export function PetOrganizerLedgerSection({
             </div>
 
             {loadError !== null && (
-              <p role="alert" className={css.feedback}>{t('organizerLedgerLoadFailed')} {loadError}</p>
+              <div role="alert" className={css.toolbar}>
+                <p className={css.feedback}>{t('organizerLedgerLoadFailed')} {loadError}</p>
+                <Button size="sm" variant="outline" disabled={!ready || loading} onClick={refreshEntries}>
+                  {t('retry')}
+                </Button>
+              </div>
             )}
 
             {actionFeedback !== null && (

@@ -32,19 +32,136 @@ export const HISTORICAL_PAST_RE = /(?:以前曾|曾经|过去曾|当年|used\s+t
 
 const TRANSITION_FROM_RE = new RegExp([
   String.raw`(?:从|由|把|originally|switched\s+from|migrated\s+from|moved\s+from)\s*`,
-  String.raw`([a-z0-9._-]+|[\p{Script=Han}]{2,6})\s*`,
+  String.raw`([a-z0-9._-]+|[\p{Script=Han}]{2,8})\s*`,
   String.raw`(?:搬(?:去|到)|迁(?:移)?(?:到|往)|切(?:换)?(?:到|为|成)|换(?:成|用|到)|改(?:成|用|为)|to|->|→)`,
 ].join(''), 'iu')
-const INSTEAD_OF_RE = /(?:instead\s+of|替代|放弃|不再使用)\s*([a-z0-9._-]+|[\p{Script=Han}]{2,6})/iu
+const INSTEAD_OF_RE = /(?:instead\s+of|替代|放弃|不再使用)\s*([a-z0-9._-]+|[\p{Script=Han}]{2,8})/iu
 
 const CJK_LOCATION_ENTITY_RE = new RegExp([
   '(?:北京|上海|深圳|广州|杭州|成都|武汉|南京|西安|苏州|重庆|天津|厦门|青岛|大连|长沙|郑州|合肥|福州|昆明|沈阳|哈尔滨|珠海|宁波|无锡|济南|',
+  '东京|新加坡|伦敦|香港|台北|首尔|西雅图|',
   '朝阳|海淀|浦东|徐汇|国贸|中关村|望京|静安|南山|福田|余杭|西湖|天河|陆家嘴|五道口|三里屯|高新区|滨江|张江|后海|科技园)',
 ].join(''), 'gu')
 const CJK_DIET_ENTITY_RE = new RegExp([
-  '(?:花生|坚果|海鲜|贝壳|虾蟹|牛奶|乳糖|麸质|小麦|大豆|芝麻|鸡蛋|芒果|草莓|',
+  '(?:花生|坚果|海鲜|贝壳|虾蟹|素食|牛奶|乳糖|麸质|小麦|大豆|芝麻|鸡蛋|芒果|草莓|',
   '美式咖啡|冷萃咖啡|黑咖啡|咖啡|美式|拿铁|乌龙茶|绿茶|红茶|抹茶|酒精|辣椒|香菜|洋葱|大蒜)',
 ].join(''), 'gu')
+
+interface BilingualAnchorTarget {
+  readonly prefix: 'loc' | 'diet' | 'tech'
+  readonly canonical: string
+}
+
+const BILINGUAL_ANCHOR_EQUIV: Readonly<Record<string, BilingualAnchorTarget>> = {
+  // 高影响城市/地域锚点（ZH <-> EN）
+  上海: { prefix: 'loc', canonical: 'shanghai' },
+  shanghai: { prefix: 'loc', canonical: 'shanghai' },
+  北京: { prefix: 'loc', canonical: 'beijing' },
+  beijing: { prefix: 'loc', canonical: 'beijing' },
+  东京: { prefix: 'loc', canonical: 'tokyo' },
+  tokyo: { prefix: 'loc', canonical: 'tokyo' },
+  深圳: { prefix: 'loc', canonical: 'shenzhen' },
+  shenzhen: { prefix: 'loc', canonical: 'shenzhen' },
+  杭州: { prefix: 'loc', canonical: 'hangzhou' },
+  hangzhou: { prefix: 'loc', canonical: 'hangzhou' },
+  广州: { prefix: 'loc', canonical: 'guangzhou' },
+  guangzhou: { prefix: 'loc', canonical: 'guangzhou' },
+  成都: { prefix: 'loc', canonical: 'chengdu' },
+  chengdu: { prefix: 'loc', canonical: 'chengdu' },
+  武汉: { prefix: 'loc', canonical: 'wuhan' },
+  wuhan: { prefix: 'loc', canonical: 'wuhan' },
+  南京: { prefix: 'loc', canonical: 'nanjing' },
+  nanjing: { prefix: 'loc', canonical: 'nanjing' },
+  西安: { prefix: 'loc', canonical: 'xian' },
+  xian: { prefix: 'loc', canonical: 'xian' },
+  苏州: { prefix: 'loc', canonical: 'suzhou' },
+  suzhou: { prefix: 'loc', canonical: 'suzhou' },
+  新加坡: { prefix: 'loc', canonical: 'singapore' },
+  singapore: { prefix: 'loc', canonical: 'singapore' },
+  伦敦: { prefix: 'loc', canonical: 'london' },
+  london: { prefix: 'loc', canonical: 'london' },
+  香港: { prefix: 'loc', canonical: 'hongkong' },
+  hongkong: { prefix: 'loc', canonical: 'hongkong' },
+  台北: { prefix: 'loc', canonical: 'taipei' },
+  taipei: { prefix: 'loc', canonical: 'taipei' },
+  首尔: { prefix: 'loc', canonical: 'seoul' },
+  seoul: { prefix: 'loc', canonical: 'seoul' },
+  西雅图: { prefix: 'loc', canonical: 'seattle' },
+  seattle: { prefix: 'loc', canonical: 'seattle' },
+  // 过敏/饮食禁忌锚点（ZH <-> EN）
+  花生: { prefix: 'diet', canonical: 'peanut' },
+  peanut: { prefix: 'diet', canonical: 'peanut' },
+  peanuts: { prefix: 'diet', canonical: 'peanut' },
+  坚果: { prefix: 'diet', canonical: 'nut' },
+  nut: { prefix: 'diet', canonical: 'nut' },
+  nuts: { prefix: 'diet', canonical: 'nut' },
+  海鲜: { prefix: 'diet', canonical: 'seafood' },
+  seafood: { prefix: 'diet', canonical: 'seafood' },
+  贝壳: { prefix: 'diet', canonical: 'shellfish' },
+  shellfish: { prefix: 'diet', canonical: 'shellfish' },
+  虾蟹: { prefix: 'diet', canonical: 'shrimp' },
+  shrimp: { prefix: 'diet', canonical: 'shrimp' },
+  素食: { prefix: 'diet', canonical: 'vegetarian' },
+  vegetarian: { prefix: 'diet', canonical: 'vegetarian' },
+  vegan: { prefix: 'diet', canonical: 'vegetarian' },
+  牛奶: { prefix: 'diet', canonical: 'milk' },
+  milk: { prefix: 'diet', canonical: 'milk' },
+  dairy: { prefix: 'diet', canonical: 'milk' },
+  乳糖: { prefix: 'diet', canonical: 'lactose' },
+  lactose: { prefix: 'diet', canonical: 'lactose' },
+  麸质: { prefix: 'diet', canonical: 'gluten' },
+  gluten: { prefix: 'diet', canonical: 'gluten' },
+  小麦: { prefix: 'diet', canonical: 'wheat' },
+  wheat: { prefix: 'diet', canonical: 'wheat' },
+  大豆: { prefix: 'diet', canonical: 'soy' },
+  soy: { prefix: 'diet', canonical: 'soy' },
+  soybean: { prefix: 'diet', canonical: 'soy' },
+  芝麻: { prefix: 'diet', canonical: 'sesame' },
+  sesame: { prefix: 'diet', canonical: 'sesame' },
+  鸡蛋: { prefix: 'diet', canonical: 'egg' },
+  egg: { prefix: 'diet', canonical: 'egg' },
+  eggs: { prefix: 'diet', canonical: 'egg' },
+  芒果: { prefix: 'diet', canonical: 'mango' },
+  mango: { prefix: 'diet', canonical: 'mango' },
+  草莓: { prefix: 'diet', canonical: 'strawberry' },
+  strawberry: { prefix: 'diet', canonical: 'strawberry' },
+  咖啡: { prefix: 'diet', canonical: 'coffee' },
+  美式咖啡: { prefix: 'diet', canonical: 'coffee' },
+  冷萃咖啡: { prefix: 'diet', canonical: 'coffee' },
+  黑咖啡: { prefix: 'diet', canonical: 'coffee' },
+  coffee: { prefix: 'diet', canonical: 'coffee' },
+  espresso: { prefix: 'diet', canonical: 'coffee' },
+  拿铁: { prefix: 'diet', canonical: 'latte' },
+  latte: { prefix: 'diet', canonical: 'latte' },
+  酒精: { prefix: 'diet', canonical: 'alcohol' },
+  alcohol: { prefix: 'diet', canonical: 'alcohol' },
+  辣椒: { prefix: 'diet', canonical: 'chili' },
+  chili: { prefix: 'diet', canonical: 'chili' },
+  香菜: { prefix: 'diet', canonical: 'cilantro' },
+  cilantro: { prefix: 'diet', canonical: 'cilantro' },
+  coriander: { prefix: 'diet', canonical: 'cilantro' },
+  洋葱: { prefix: 'diet', canonical: 'onion' },
+  onion: { prefix: 'diet', canonical: 'onion' },
+  onions: { prefix: 'diet', canonical: 'onion' },
+  大蒜: { prefix: 'diet', canonical: 'garlic' },
+  garlic: { prefix: 'diet', canonical: 'garlic' },
+  // 常见技术栈等价词（ZH <-> EN / 别名归一）
+  postgres: { prefix: 'tech', canonical: 'postgresql' },
+  postgresql: { prefix: 'tech', canonical: 'postgresql' },
+  'node.js': { prefix: 'tech', canonical: 'node' },
+  nodejs: { prefix: 'tech', canonical: 'node' },
+  'next.js': { prefix: 'tech', canonical: 'nextjs' },
+  nextjs: { prefix: 'tech', canonical: 'nextjs' },
+  k8s: { prefix: 'tech', canonical: 'kubernetes' },
+  kubernetes: { prefix: 'tech', canonical: 'kubernetes' },
+  容器编排: { prefix: 'tech', canonical: 'kubernetes' },
+  微服务: { prefix: 'tech', canonical: 'microservice' },
+  microservice: { prefix: 'tech', canonical: 'microservice' },
+  microservices: { prefix: 'tech', canonical: 'microservice' },
+  消息队列: { prefix: 'tech', canonical: 'mq' },
+  负载均衡: { prefix: 'tech', canonical: 'loadbalancer' },
+  链路追踪: { prefix: 'tech', canonical: 'tracing' },
+}
 
 const RIPPLE_STOPWORDS = new Set([
   '用户', '我们', '自己', '已经', '目前', '现在', '以前', '曾经', '喜欢', '爱吃', '习惯',
@@ -55,6 +172,11 @@ const RIPPLE_STOPWORDS = new Set([
   '代码', '系统', '模式', '检查', '步骤', '偏好', '规则', '记录', '方案',
   'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'user', 'prefers', 'always',
   'usually', 'using', 'used', 'work', 'works', 'project', 'default', 'build', 'run',
+  'in', 'on', 'at', 'to', 'of', 'by', 'as', 'or', 'an', 'is', 'am', 'are', 'was', 'were', 'be', 'been',
+  'my', 'me', 'we', 'us', 'our', 'you', 'your', 'it', 'its', 'they', 'them', 'their', 'he', 'she',
+  'do', 'does', 'did', 'has', 'have', 'had', 'will', 'would', 'can', 'could', 'should',
+  'not', 'no', 'so', 'if', 'but', 'all', 'now', 'very', 'just', 'also', 'still', 'only',
+  'live', 'lives', 'living', 'move', 'moved', 'moving', 'like', 'likes', 'love', 'loves', 'every',
 ])
 
 const CJK_SPLIT_DELIMS = new RegExp([
@@ -110,6 +232,11 @@ function extractTypedEntityAnchors(fact: RippleAnchorSource): Set<string> {
   const addTyped = (prefix: string, raw: string): void => {
     const clean = raw.normalize('NFKC').trim().toLowerCase()
     if (clean.length < 2 || RIPPLE_STOPWORDS.has(clean)) return
+    const equiv = BILINGUAL_ANCHOR_EQUIV[clean]
+    if (equiv !== undefined && (prefix === 'term' || prefix === equiv.prefix || prefix === 'zh_tech' || prefix === 'phrase')) {
+      anchors.add(`${equiv.prefix}:${equiv.canonical}`)
+      return
+    }
     anchors.add(`${prefix}:${clean}`)
   }
 
@@ -150,7 +277,9 @@ function extractTypedEntityAnchors(fact: RippleAnchorSource): Set<string> {
     addTyped('ident', ident)
   }
   for (const zhCompound of normalized.match(RIPPLE_ZH_TECH_COMPOUND_RE) ?? []) {
-    if (!anchors.has(`ent:${zhCompound}`)) anchors.add(`zh_tech:${zhCompound}`)
+    const equiv = BILINGUAL_ANCHOR_EQUIV[zhCompound]
+    if (equiv !== undefined) anchors.add(`${equiv.prefix}:${equiv.canonical}`)
+    else if (!anchors.has(`ent:${zhCompound}`)) anchors.add(`zh_tech:${zhCompound}`)
   }
   for (const word of normalized.match(/[a-z][a-z0-9._-]{1,24}/giu) ?? []) {
     addTyped('term', word)
@@ -167,7 +296,9 @@ function extractTypedEntityAnchors(fact: RippleAnchorSource): Set<string> {
   const cjkFragments = normalized.replace(/[a-z0-9._-]+/giu, ' ').replace(CJK_SPLIT_DELIMS, ' ')
   for (const span of cjkFragments.match(/[\p{Script=Han}]{2,6}/gu) ?? []) {
     if (span.length <= 4 && !RIPPLE_STOPWORDS.has(span)) {
-      const hasNamedHit = anchors.has(`loc:${span}`) || anchors.has(`diet:${span}`) || anchors.has(`ent:${span}`)
+      const equiv = BILINGUAL_ANCHOR_EQUIV[span]
+      const hasNamedHit = (equiv !== undefined && anchors.has(`${equiv.prefix}:${equiv.canonical}`))
+        || anchors.has(`loc:${span}`) || anchors.has(`diet:${span}`) || anchors.has(`ent:${span}`)
       if (!hasNamedHit) anchors.add(`phrase:${span}`)
     }
   }
@@ -175,33 +306,57 @@ function extractTypedEntityAnchors(fact: RippleAnchorSource): Set<string> {
 }
 
 function extractTransitionFromAnchors(newText: string): string[] {
-  const results: string[] = []
+  const results = new Set<string>()
+  const pushEntity = (prefix: 'loc' | 'diet', raw: string): void => {
+    const clean = raw.normalize('NFKC').trim().toLowerCase()
+    if (clean.length < 2 || RIPPLE_STOPWORDS.has(clean)) return
+    const equiv = BILINGUAL_ANCHOR_EQUIV[clean]
+    if (equiv !== undefined && equiv.prefix === prefix) {
+      results.add(`${equiv.prefix}:${equiv.canonical}`)
+      return
+    }
+    results.add(`${prefix}:${clean}`)
+  }
   const pushToken = (raw: string): void => {
     const clean = raw.normalize('NFKC').trim().toLowerCase()
     if (clean.length < 2 || RIPPLE_STOPWORDS.has(clean)) return
+    const equiv = BILINGUAL_ANCHOR_EQUIV[clean]
+    if (equiv !== undefined) {
+      results.add(`${equiv.prefix}:${equiv.canonical}`)
+      return
+    }
     if (/^[a-z0-9._-]+$/u.test(clean)) {
-      results.push(`term:${clean}`, `tech:${clean}`)
+      results.add(`term:${clean}`)
+      results.add(`tech:${clean}`)
       return
     }
-    if (CJK_LOCATION_ENTITY_RE.test(clean)) {
-      CJK_LOCATION_ENTITY_RE.lastIndex = 0
-      results.push(`loc:${clean}`)
+    const locMatches = clean.match(CJK_LOCATION_ENTITY_RE) ?? []
+    for (const loc of locMatches) {
+      pushEntity('loc', loc)
+    }
+    const dietMatches = clean.match(CJK_DIET_ENTITY_RE) ?? []
+    for (const diet of dietMatches) {
+      pushEntity('diet', diet)
+    }
+    if (locMatches.length > 0 || dietMatches.length > 0) {
+      if (locMatches.length >= 1 && (locMatches.length > 1 || locMatches[0] !== clean)) {
+        results.add(`phrase:${clean}`)
+      }
+      if (locMatches.length === 1 && locMatches[0] !== clean) {
+        results.add(`loc:${clean}`)
+      }
+      if (dietMatches.length >= 1 && (dietMatches.length > 1 || dietMatches[0] !== clean)) {
+        results.add(`phrase:${clean}`)
+      }
       return
     }
-    CJK_LOCATION_ENTITY_RE.lastIndex = 0
-    if (CJK_DIET_ENTITY_RE.test(clean)) {
-      CJK_DIET_ENTITY_RE.lastIndex = 0
-      results.push(`diet:${clean}`)
-      return
-    }
-    CJK_DIET_ENTITY_RE.lastIndex = 0
-    results.push(`phrase:${clean}`)
+    results.add(`phrase:${clean}`)
   }
   const m1 = TRANSITION_FROM_RE.exec(newText)
   if (m1?.[1]) pushToken(m1[1])
   const m2 = INSTEAD_OF_RE.exec(newText)
   if (m2?.[1]) pushToken(m2[1])
-  return results
+  return [...results]
 }
 
 /**

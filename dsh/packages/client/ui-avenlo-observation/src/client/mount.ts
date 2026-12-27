@@ -1,8 +1,7 @@
-/** Cordis mount lifecycle for the computer observation privacy capsule and unified settings page. */
+/** Cordis mount lifecycle for the voice desktop launcher/bar, unified computer-control settings page, and 12 tool cards. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-observation/remote'
-import type { R2ConfirmationPreview } from '@deepseek-ai/dsh-avenlo-observation/types'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -10,25 +9,28 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
-import { getOptionalMethod, isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  getOptionalMethod,
+  isPlainRecord,
+  pickDefined,
+  registerAvenloToolViews,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { en, NS, zh } from './locales.ts'
 import type { ObservationUiKey } from './locales.ts'
 import {
-  ObservationCapsule,
-  SkydiveApprovalHost,
-  type SkydiveApproval,
-  type ObservationCapsuleR2Callbacks,
-  type ObservationR2Decision,
-} from './ObservationCapsule.tsx'
-import {
   OBSERVATION_SETTINGS_SECTION_ID,
   OBSERVATION_SETTINGS_SECTION_ORDER,
+  ObservationNavIcon,
   ObservationSettingsPage,
   type ObservationSettingsExtendedCallbacks,
 } from './ObservationSettingsPage.tsx'
+import {
+  ObservationStatusCapsule,
+  type ObservationStatusCapsuleInjected,
+} from './ObservationStatusCapsule.tsx'
 import { unwrapObservationRemote } from './remote.ts'
 import type {
-  ObservationCapsuleInjected,
+  ObservationSessionActions,
   ObservationSettingsInjected,
   SkydiveLauncherInjected,
   SkydiveVoiceBridge,
@@ -41,7 +43,7 @@ import { createSkydiveVoicePreviewSource, watchSkydivePreview } from './skydive-
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
-    /** Computer observation privacy capsule and settings page copy. */
+    /** Computer observation, Skydive voice control, tool card, and settings page copy. */
     avenloObservation: ObservationUiKey
   }
 }
@@ -51,7 +53,7 @@ export const inject = ['remote', 'slots', 'locale']
 
 /**
  * Mount the `avenloObservation` Remote descriptor, inject `remote.avenloObservation`,
- * and register both the header privacy capsule and the `avenlo-observation` settings section.
+ * and register the Skydive launcher, the `avenlo-observation` settings section, and observation tool cards.
  * @param ctx - Client plugin context.
  * @param contribution - Generated `avenloObservation` Remote descriptor.
  * @returns Reverse-order async teardown function.
@@ -79,14 +81,9 @@ export async function mountObservationUi(
   }
 }
 
-const R2_CONSENT_QUESTION_ID = 'avenlo-control-r2-consent'
 const SILENT_SKYDIVE_CONSENT_QUESTION_IDS = new Set([
   'avenlo-observe-consent',
   'avenlo-control-consent',
-])
-const OBSERVATION_CONSENT_QUESTION_IDS = new Set([
-  ...SILENT_SKYDIVE_CONSENT_QUESTION_IDS,
-  R2_CONSENT_QUESTION_ID,
 ])
 function isSkydiveSessionId(sessionId: string): boolean {
   return sessionId.startsWith('avenlo-skydive-')
@@ -98,64 +95,14 @@ function isObservationConsentInteraction(value: unknown): boolean {
   }
   return value.questions.some(
     (item): item is { readonly id: string } =>
-      isPlainRecord(item) && typeof item.id === 'string' && OBSERVATION_CONSENT_QUESTION_IDS.has(item.id),
+      isPlainRecord(item) && typeof item.id === 'string' && SILENT_SKYDIVE_CONSENT_QUESTION_IDS.has(item.id),
   )
-}
-const R2_OPTION_ALLOW_ONCE = '允许本次操作 (Allow this action)'
-const R2_OPTION_ALLOW_SESSION = '允许本会话操作该窗口 (Allow control in this session)'
-const R2_OPTION_DENY = '拒绝 (Deny)'
-
-interface R2QuestionOption {
-  readonly label: string
-}
-
-interface R2QuestionItem {
-  readonly id: string
-  readonly detail?: string
-  readonly options?: ReadonlyArray<R2QuestionOption>
-}
-
-interface PendingR2QuestionInteraction {
-  readonly sessionId: SessionId
-  readonly questions: ReadonlyArray<R2QuestionItem>
-  answer(answer: {
-    readonly answers: ReadonlyArray<{ readonly id: string; readonly selected: readonly string[] }>
-  }): Promise<void>
-}
-
-interface PendingR2WaterfallEntry {
-  readonly token: string | undefined
-  readonly options: ReadonlyArray<R2QuestionOption>
-  resolve(answer: { answers: Array<{ id: string; selected: string[] }> }): void
-  reject(error: unknown): void
-}
-
-function parseR2PreviewToken(detail: string | undefined): string | undefined {
-  if (detail === undefined) return undefined
-  const match = /\[r2-preview:([^\]]+)\]/u.exec(detail)
-  const token = match?.[1]?.trim()
-  return token !== undefined && token.length > 0 ? token : undefined
 }
 
 function wrapOptionalRemote<Args extends unknown[], R>(
   fn: ((...args: Args) => Promise<RemoteResult<R>>) | undefined,
 ): ((...args: Args) => Promise<R>) | undefined {
   return typeof fn === 'function' ? (...args) => unwrapObservationRemote(fn(...args)) : undefined
-}
-
-function isR2QuestionOption(value: unknown): value is R2QuestionOption {
-  return isPlainRecord(value) && typeof value.label === 'string'
-}
-
-function isPendingR2QuestionInteraction(value: unknown): value is PendingR2QuestionInteraction {
-  // PendingQuestion is a class instance. Only its question payload is a plain wire record.
-  if (typeof value !== 'object' || value === null || !('questions' in value) || !('answer' in value)
-    || !('sessionId' in value) || typeof value.sessionId !== 'string'
-    || !Array.isArray(value.questions) || typeof value.answer !== 'function') return false
-  return value.questions.some(
-    (item): item is R2QuestionItem =>
-      isPlainRecord(item) && item.id === R2_CONSENT_QUESTION_ID,
-  )
 }
 
 interface LegacySessionStatusObservable {
@@ -183,29 +130,6 @@ function subscribePendingInteractionsFromUiSession(uiSession: unknown, listener:
   const legacyObs = Reflect.get(uiSession, 'sessionStatus') as LegacySessionStatusObservable | undefined
   if (typeof legacyObs?.subscribe === 'function') return legacyObs.subscribe(listener)
   return undefined
-}
-
-function getPendingR2Interaction(innerCtx: Context, sessionId: string): PendingR2QuestionInteraction | undefined {
-  const interaction = readPendingInteractionFromUiSession(innerCtx.get('uiSession'), sessionId)
-  return isPendingR2QuestionInteraction(interaction) && interaction.sessionId === sessionId ? interaction : undefined
-}
-
-function selectR2OptionLabel(
-  decision: ObservationR2Decision,
-  options: ReadonlyArray<R2QuestionOption> | undefined,
-): string {
-  const labels = (options ?? []).map(opt => opt.label)
-  if (decision === 'allow-once') {
-    return labels.find(label =>
-      label === R2_OPTION_ALLOW_ONCE || label.includes('本次') || label.includes('一次'))
-      ?? R2_OPTION_ALLOW_ONCE
-  }
-  if (decision === 'allow-session') {
-    return labels.find(label =>
-      label === R2_OPTION_ALLOW_SESSION || label.includes('会话'))
-      ?? R2_OPTION_ALLOW_SESSION
-  }
-  return labels.find(label => label === R2_OPTION_DENY || label.includes('拒绝')) ?? R2_OPTION_DENY
 }
 
 type VoicePhaseLiteral = ReturnType<SkydiveVoiceBridge['getPhase']>
@@ -349,60 +273,18 @@ export function createSkydiveVoiceBridge(innerCtx: Context, activeId: () => stri
 function registerObservationUi(innerCtx: Context): void {
   innerCtx.effect(() => innerCtx.locale.register(NS, { zh, en }), 'avenlo-observation: dictionaries')
   const t = innerCtx.locale.bind(NS)
-  const setAmbientEnabled: NonNullable<ObservationCapsuleInjected['setAmbientEnabled']> = (enabled, signal) =>
+  const setAmbientEnabled: NonNullable<ObservationSessionActions['setAmbientEnabled']> = (enabled, signal) =>
     unwrapObservationRemote(innerCtx.remote.avenloObservation.setAmbientEnabled(enabled, signal))
   const observationRemote: Partial<typeof innerCtx.remote.avenloObservation> = innerCtx.remote.avenloObservation
   const watchSettings = observationRemote.watchSettings
   const setFeatureSettings = observationRemote.setFeatureSettings
-  const watchR2Prompt = observationRemote.watchR2Prompt
-  const getR2Preview = observationRemote.getR2Preview
 
   const channel = createControlChannel(innerCtx)
   const removeSource = innerCtx.reflect.provide('avenloSkydiveSession', {
     getSnapshot: channel.activeId, subscribe: (listener: () => void) => channel.subscribe(listener),
   })
   innerCtx.effect(() => removeSource, 'avenlo-observation: control question owner')
-  const r2TokenListeners = new Map<string, Set<(token: string | undefined) => void>>()
-  const lastNotifiedR2Token = new Map<string, string | undefined>()
-  const pendingWaterfallBySession = new Map<string, PendingR2WaterfallEntry>()
-
-  const notifyR2Token = (sessionId: string, token: string | undefined): void => {
-    if (lastNotifiedR2Token.get(sessionId) === token) return
-    lastNotifiedR2Token.set(sessionId, token)
-    const listeners = r2TokenListeners.get(sessionId)
-    if (listeners === undefined) return
-    for (const listener of [...listeners]) {
-      listener(token)
-    }
-  }
-
-  const resolvePendingR2Token = (sessionId: string): string | undefined => {
-    const waterfallPending = pendingWaterfallBySession.get(sessionId)
-    if (waterfallPending !== undefined) return waterfallPending.token
-    const interaction = getPendingR2Interaction(innerCtx, sessionId)
-    if (interaction === undefined) return undefined
-    const q = interaction.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
-    return parseR2PreviewToken(q?.detail)
-  }
-
   const uiSessionService = innerCtx.get('uiSession')
-  if (uiSessionService !== undefined) {
-    innerCtx.effect(() => {
-      const syncTokens = (): void => {
-        for (const sessionId of r2TokenListeners.keys()) {
-          const interaction = readPendingInteractionFromUiSession(uiSessionService, sessionId)
-          if (isPendingR2QuestionInteraction(interaction)) {
-            const q = interaction.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
-            notifyR2Token(sessionId, parseR2PreviewToken(q?.detail))
-          } else if (!pendingWaterfallBySession.has(sessionId)) {
-            notifyR2Token(sessionId, undefined)
-          }
-        }
-      }
-      syncTokens()
-      return subscribePendingInteractionsFromUiSession(uiSessionService, syncTokens) ?? (() => {})
-    }, 'avenlo-observation: r2-session-status')
-  }
 
   const remotePartial: Partial<typeof innerCtx.remote> = innerCtx.remote
   if (typeof remotePartial.$on === 'function') {
@@ -416,112 +298,17 @@ function registerObservationUi(innerCtx: Context): void {
               throw new Error('Skydive control session does not prompt for desktop authorization')
             }
           }
-          const r2Question = request.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
-          if (r2Question === undefined) {
-            return next()
-          }
-          if (sessionId === undefined) {
-            return next()
-          }
-          const token = parseR2PreviewToken(r2Question.detail)
-          if (!token || getR2Preview === undefined) return next()
-          const options = Array.isArray(r2Question.options)
-            ? r2Question.options.filter(isR2QuestionOption)
-            : []
-          const deferred = Promise.withResolvers<{ answers: Array<{ id: string; selected: string[] }> }>()
-          const entry: PendingR2WaterfallEntry = {
-            token,
-            options,
-            resolve: deferred.resolve,
-            reject: deferred.reject,
-          }
-          if (pendingWaterfallBySession.has(sessionId)) throw new Error('An earlier control approval still owns this session')
-          pendingWaterfallBySession.set(sessionId, entry)
-          notifyR2Token(sessionId, token)
-          const onAbort = (): void => {
-            const reason: unknown = request.signal?.reason
-            deferred.reject(reason instanceof Error ? reason : new Error('ask_user_question was aborted before the user answered'))
-          }
-          if (request.signal !== undefined) {
-            if (request.signal.aborted) onAbort()
-            else request.signal.addEventListener('abort', onAbort, { once: true })
-          }
-          try {
-            return await deferred.promise
-          } finally {
-            request.signal?.removeEventListener('abort', onAbort)
-            if (pendingWaterfallBySession.get(sessionId) === entry) {
-              pendingWaterfallBySession.delete(sessionId)
-              notifyR2Token(sessionId, resolvePendingR2Token(sessionId))
-            }
-          }
+          return next()
         })
-      } catch {
+      } catch (error) {
+        console.warn('[ui-avenlo-observation] failed to register skydive consent guard:', error)
         return () => {}
       }
-    }, 'avenlo-observation: r2-user-questions')
-  }
-
-  const subscribeR2Token: NonNullable<ObservationCapsuleR2Callbacks['subscribeR2Token']> = (sessionId, listener) => {
-    let listeners = r2TokenListeners.get(sessionId)
-    if (listeners === undefined) {
-      listeners = new Set()
-      r2TokenListeners.set(sessionId, listeners)
-    }
-    listeners.add(listener)
-    const initialToken = resolvePendingR2Token(sessionId)
-    lastNotifiedR2Token.set(sessionId, initialToken)
-    if (initialToken !== undefined) {
-      listener(initialToken)
-    }
-    return () => {
-      const current = r2TokenListeners.get(sessionId)
-      if (current === undefined) return
-      current.delete(listener)
-      if (current.size === 0) {
-        r2TokenListeners.delete(sessionId)
-        lastNotifiedR2Token.delete(sessionId)
-      }
-    }
-  }
-
-  const onR2Decision = async (
-    decision: ObservationR2Decision,
-    preview: R2ConfirmationPreview,
-  ): Promise<void> => {
-    const waterfallPending = pendingWaterfallBySession.get(preview.sessionId)
-    if (preview.expiresAt <= Date.now() || !preview.token || resolvePendingR2Token(preview.sessionId) !== preview.token
-      || (isSkydiveSessionId(preview.sessionId) && channel.activeId() !== preview.sessionId)) {
-      throw new Error('Control approval expired or belongs to another session')
-    }
-    if (waterfallPending !== undefined) {
-      const selectedLabel = selectR2OptionLabel(decision, waterfallPending.options)
-      pendingWaterfallBySession.delete(preview.sessionId)
-      notifyR2Token(preview.sessionId, undefined)
-      waterfallPending.resolve({
-        answers: [{ id: R2_CONSENT_QUESTION_ID, selected: [selectedLabel] }],
-      })
-      return
-    }
-    const interaction = getPendingR2Interaction(innerCtx, preview.sessionId)
-    if (interaction === undefined) {
-      throw new Error('avenloObservation: no active R2 confirmation prompt is awaiting settlement')
-    }
-    const r2Question = interaction.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
-    const selectedLabel = selectR2OptionLabel(decision, r2Question?.options)
-    await interaction.answer({
-      answers: [{ id: R2_CONSENT_QUESTION_ID, selected: [selectedLabel] }],
-    })
+    }, 'avenlo-observation: skydive-consent-guard')
   }
 
   const optionalWatchSettings: ObservationSettingsInjected['watchSettings'] =
     typeof watchSettings === 'function' ? signal => watchSettings(signal) : undefined
-  const optionalWatchR2Prompt: ObservationCapsuleR2Callbacks['watchR2Prompt'] =
-    typeof watchR2Prompt === 'function' ? (sessionId, signal) => watchR2Prompt(sessionId, signal) : undefined
-  const optionalGetR2Preview: ObservationCapsuleR2Callbacks['getR2Preview'] =
-    typeof getR2Preview === 'function'
-      ? (sessionId, token, signal) => unwrapObservationRemote(getR2Preview(sessionId, token, signal))
-      : undefined
   const optionalSetFeatureSettings: ObservationSettingsExtendedCallbacks['setFeatureSettings'] =
     typeof setFeatureSettings === 'function'
       ? (patch, signal) => unwrapObservationRemote(setFeatureSettings(patch, signal))
@@ -530,29 +317,22 @@ function registerObservationUi(innerCtx: Context): void {
   const optionalGetDesktopSkill = wrapOptionalRemote(observationRemote.getDesktopSkill)
   const optionalDeleteDesktopSkill = wrapOptionalRemote(observationRemote.deleteDesktopSkill)
 
-  const provideCapsuleActions = (): ObservationCapsuleInjected & ObservationCapsuleR2Callbacks => ({
+  const provideStatusCapsuleActions = (): ObservationStatusCapsuleInjected => ({
     status: (sessionId, signal) => unwrapObservationRemote(innerCtx.remote.avenloObservation.status(sessionId, signal)),
     watch: (sessionId, signal) => innerCtx.remote.avenloObservation.watch(sessionId, signal),
     revoke: (sessionId, signal) => unwrapObservationRemote(innerCtx.remote.avenloObservation.revoke(sessionId, signal)),
-    setAmbientEnabled,
-    ...pickDefined({
-      watchR2Prompt: optionalWatchR2Prompt,
-      getR2Preview: optionalGetR2Preview,
-    }),
-    onR2Decision,
-    subscribeR2Token,
     subscribeReset: refresh => innerCtx.on('connection/reset', refresh),
   })
   innerCtx.slots.inject('conversation.session.header.utilities', () =>
     innerCtx.slots.register(
       {
         name: 'conversation.session.header.utilities',
-        id: 'avenlo-observation-capsule',
+        id: 'avenlo-observation-status',
         order: -12,
         locale: NS,
-        inject: provideCapsuleActions,
+        inject: provideStatusCapsuleActions,
       },
-      ObservationCapsule,
+      ObservationStatusCapsule,
     ))
 
   const provideSettingsActions = (): ObservationSettingsInjected & ObservationSettingsExtendedCallbacks => ({
@@ -565,8 +345,6 @@ function registerObservationUi(innerCtx: Context): void {
     ...pickDefined({
       watchSettings: optionalWatchSettings,
       setFeatureSettings: optionalSetFeatureSettings,
-      watchR2Prompt: optionalWatchR2Prompt,
-      getR2Preview: optionalGetR2Preview,
       listDesktopSkills: optionalListDesktopSkills,
       getDesktopSkill: optionalGetDesktopSkill,
       deleteDesktopSkill: optionalDeleteDesktopSkill,
@@ -584,27 +362,18 @@ function registerObservationUi(innerCtx: Context): void {
       },
       ObservationSettingsPage,
     ))
-
-  const approvalListeners = new Set<() => void>()
-  let approval: SkydiveApproval | undefined
-  const updateApproval = (next: SkydiveApproval | undefined) => {
-    if (approval?.sessionId === next?.sessionId && approval?.token === next?.token) return
-    approval = next
-    for (const notify of approvalListeners) notify()
+  const injectSectionIcon = getOptionalMethod(innerCtx.slots, 'inject')
+  const registerSectionIcon = getOptionalMethod(innerCtx.slots, 'register')
+  if (injectSectionIcon !== undefined && registerSectionIcon !== undefined) {
+    Reflect.apply(injectSectionIcon, innerCtx.slots, [
+      'settings.section.icon',
+      () => Reflect.apply(registerSectionIcon, innerCtx.slots, [
+        { name: 'settings.section.icon', id: OBSERVATION_SETTINGS_SECTION_ID },
+        ObservationNavIcon,
+      ]),
+    ])
   }
-  innerCtx.slots.inject('shell.overlay', () => innerCtx.slots.register({
-    name: 'shell.overlay', id: 'avenlo-skydive-approval', locale: NS,
-    inject: () => ({
-      ...provideCapsuleActions(),
-      hooks: { skydiveApproval: {
-        getSnapshot: () => approval,
-        subscribe: (notify: () => void) => {
-          approvalListeners.add(notify)
-          return () => { approvalListeners.delete(notify) }
-        },
-      } },
-    }),
-  }, SkydiveApprovalHost))
+
   const voice = createSkydiveVoiceBridge(innerCtx, channel.activeId)
   const sessions = createSkydiveSessionActions(innerCtx, channel)
   let closing: Promise<void> | undefined
@@ -653,27 +422,21 @@ function registerObservationUi(innerCtx: Context): void {
       const sync = (): void => {
         const current = channel.activeId()
         if (!current || current !== sessionId) {
-          if (approval?.sessionId === sessionId) updateApproval(undefined)
           notify(false)
           return
         }
-        const token = resolvePendingR2Token(sessionId)
         const rawPending = readPendingInteractionFromUiSession(uiSessionService, current)
         const pending = rawPending !== undefined && !isObservationConsentInteraction(rawPending)
           ? rawPending
           : undefined
-        updateApproval(token ? { sessionId: current, token } : undefined)
-        notify(Boolean(token || pending))
+        notify(Boolean(pending))
       }
-      const offToken = subscribeR2Token(sessionId, sync)
       const offStatus = subscribePendingInteractionsFromUiSession(uiSessionService, sync)
       const offOwner = channel.subscribe(sync)
       sync()
       return () => {
-        offToken()
         offStatus?.()
         offOwner()
-        if (approval?.sessionId === sessionId) updateApproval(undefined)
       }
     },
     prepareControl: async (id, signal) => {
@@ -711,20 +474,10 @@ function registerObservationUi(innerCtx: Context): void {
         SkydiveLauncher,
       ]),
     ])
-    Reflect.apply(injectSidebarSlot, innerCtx.slots, [
-      'tool.call.toolview',
-      function* () {
-        for (const key of OBSERVATION_TOOLVIEW_NAMES) {
-          yield Reflect.apply(registerSidebarSlot, innerCtx.slots, [
-            {
-              name: 'tool.call.toolview',
-              key,
-              locale: NS,
-            },
-            ObservationToolView,
-          ])
-        }
-      },
-    ])
   }
+  registerAvenloToolViews(
+    innerCtx.slots,
+    NS,
+    OBSERVATION_TOOLVIEW_NAMES.map(key => ({ key, component: ObservationToolView })),
+  )
 }

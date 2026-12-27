@@ -1,4 +1,5 @@
 /** Source-safe registration boundary for owner controls and native projection. */
+import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import {
@@ -20,6 +21,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-avenlo-pet/remote'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { LEGACY_PET_ID, type PetVoiceControl } from './desktop-bridge.ts'
@@ -197,8 +199,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   let currentVoiceHotkey: string | undefined
   const syncProactiveVoiceFromView = (petId: string, frame: PetView): void => {
     const cfg = frame.profile.proactiveChat
-    const desiredHotkey = typeof cfg?.voiceHotkey === 'string' && cfg.voiceHotkey.trim().length > 0
-      ? cfg.voiceHotkey
+    const desiredHotkey = typeof cfg?.voiceHotkey === 'string'
+      ? cfg.voiceHotkey.trim()
       : 'Alt+Space'
     if (desiredHotkey !== currentVoiceHotkey) {
       currentVoiceHotkey = desiredHotkey
@@ -330,6 +332,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     chatAffectListeners,
   })
 
+  ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+    name: 'settings.section.icon', id: PET_PANEL_ID,
+  }, PetCompanionNavIcon))
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: PET_PANEL_ID, order: 40, locale: NS, label: () => t('navigation'),
     inject: (): PetPageInjected => ({
@@ -374,7 +379,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
             proactiveVoiceByPet.set(voiceTargetId, request.voiceEnabled)
           }
         }
-        const nextHotkey = typeof result.voiceHotkey === 'string' ? result.voiceHotkey : request.voiceHotkey
+        const rawNextHotkey = typeof result.voiceHotkey === 'string' ? result.voiceHotkey : request.voiceHotkey
+        const nextHotkey = rawNextHotkey === undefined ? undefined : rawNextHotkey.trim()
         if (nextHotkey !== undefined && nextHotkey !== currentVoiceHotkey) {
           currentVoiceHotkey = nextHotkey
           void desktop?.setVoiceHotkey?.(nextHotkey).catch(ignoreOptional('setVoiceHotkey degraded'))
@@ -429,6 +435,30 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     }),
   }, PetPage))
   registerPetToolViews(ctx)
+}
+
+function PetCompanionNavIcon({ size }: { size: number }) {
+  return createElement(
+    'svg',
+    {
+      viewBox: '0 0 24 24',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: '1.45',
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    createElement('circle', { cx: '4.8', cy: '11.5', r: '1.75' }),
+    createElement('circle', { cx: '9.1', cy: '6.5', r: '1.75' }),
+    createElement('circle', { cx: '14.9', cy: '6.5', r: '1.75' }),
+    createElement('circle', { cx: '19.2', cy: '11.5', r: '1.75' }),
+    createElement('path', {
+      d: 'M8.6 14.6C9.5 13 10.7 12.2 12 12.2c1.3 0 2.5.8 3.4 2.4l1.1 1.8c.9 1.5-.2 3.4-2 3.4-1 0-1.6-.5-2.5-.5s-1.5.5-2.5.5c-1.8 0-2.9-1.9-2-3.4l1.1-1.8Z',
+    }),
+  )
 }
 
 /**

@@ -243,11 +243,23 @@ it('broadcasts avenlo/panic-silent on panicSilence and skips redundant quantized
   const quantized = quantizeCompanionSnapshotForPluginState(exact)
   expect('current' in quantized.mood).toBe(false)
   expect('updatedAt' in quantized.mood).toBe(false)
+  expect('lastSource' in quantized.mood).toBe(false)
   expect(exact.mood.updatedAt).toBeGreaterThan(0)
+  expect(exact.mood.lastSource).not.toBeNull()
   expect(quantized.mood.label).toBe('微调')
   expect(quantized.vitals).toBeDefined()
   expect('current' in quantized.vitals!).toBe(false)
+  expect('updatedAt' in quantized.vitals!).toBe(false)
+  expect('lastSource' in quantized.vitals!).toBe(false)
+  expect(exact.vitals!.updatedAt).toBeGreaterThan(0)
   expect(quantized.vitals?.simulated).toBe(true)
+  // Changing volatile timestamps or lastSource alone produces byte-identical pluginState JSON (KV-Cache stable).
+  const mutatedVolatile = {
+    ...exact,
+    mood: { ...exact.mood, updatedAt: exact.mood.updatedAt + 60_000, lastSource: { sessionId: SessionId('other-root'), eventNo: 99 } },
+    vitals: { ...exact.vitals!, updatedAt: exact.vitals!.updatedAt + 60_000, lastSource: { sessionId: SessionId('other-root'), eventNo: 100 } },
+  }
+  expect(JSON.stringify(quantizeCompanionSnapshotForPluginState(mutatedVolatile))).toBe(JSON.stringify(quantized))
 
   // panicSilence persists silent=true, publishes once, and synchronously emits avenlo/panic-silent.
   const emitted: boolean[] = []

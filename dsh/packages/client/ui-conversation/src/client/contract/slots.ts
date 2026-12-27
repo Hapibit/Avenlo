@@ -680,6 +680,8 @@ export interface ComposerBarInjected {
   retryFileUpload: ((id: DraftAttachmentId) => void) | undefined
   toggleCommandMenu: ((selection: EditSelection) => void) | undefined
   stop: (() => void) | undefined
+  /** End the addressed Session's active voice call without changing the draft; absent without a session. */
+  hangUpVoice: (() => Promise<void>) | undefined
   /**
    * Submit empty input to retry the displayed failed generation.
    * @param failureSeq - sequence of the displayed failed turn/end.
@@ -687,6 +689,13 @@ export interface ComposerBarInjected {
   retry: ((failureSeq: SessionSeq) => void) | undefined
   /** Resume draining queued next-turn messages while idle; absent without a session. */
   resumeQueue: (() => Promise<void>) | undefined
+  /**
+   * Check whether at least one model is available to handle plain message submission.
+   * @returns false when the loaded model catalog has zero usable models; true otherwise.
+   */
+  hasAvailableModel?: (() => boolean) | undefined
+  /** Open Settings directly on the Models section so the user can configure a provider or API key. */
+  openModelSettings?: (() => void) | undefined
   hooks: {
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>
@@ -700,6 +709,12 @@ export interface ComposerBarInjected {
     notices: ObservableSnapshot<InputNotice | null>
     lexicon: ObservableSnapshot<ReadonlyMap<'/' | '@', readonly string[]>>
     menuLauncher: ObservableSnapshot<string | null>
+    /** True while the addressed Session has an active voice call that can be ended from the composer. */
+    voiceActive: ObservableSnapshot<boolean>
+    /** True while a voice control service (`composerVoiceControls`) is mounted for the composer. */
+    voiceAvailable: ObservableSnapshot<boolean>
+    /** True while the addressed Session's inline voice control displays an error popover. */
+    voiceHasError: ObservableSnapshot<boolean>
   }
 }
 

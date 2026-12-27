@@ -149,22 +149,37 @@ export function HomeCard({ title, subtitle, extra, children, className }: {
 }
 
 /** Keep form controls mounted across disclosure toggles, including unfinished edits and validation. */
-export function SettingsSection({ title, status, unsaved, children }: {
+export function SettingsSection({ title, status, action, unsaved, children }: {
   title: string
   status?: ReactNode
+  action?: ReactNode
   unsaved?: string | undefined
   children: ReactNode
 }) {
+  const hasAction = action !== undefined
   return <section className={css.settingsSection} aria-label={title}>
-    <details>
-      <summary>
-        <span className={css.settingsSectionTitle}>{title}</span>
-        {unsaved && <span className={css.unsavedMark} role="img" aria-label={unsaved} />}
-        {status}
-        <IconChevronDownOutlineRegular size={16} />
-      </summary>
-      <div className={css.settingsFields}>{children}</div>
-    </details>
+    <div className={css.settingsSectionWrap} data-has-action={hasAction ? 'true' : undefined}>
+      <details className={css.settingsDetails}>
+        <summary className={css.settingsSummary}>
+          <span className={css.settingsSectionTitle}>
+            {title}
+            {unsaved && <span className={css.unsavedMark} role="img" aria-label={unsaved} />}
+          </span>
+          <span className={css.settingsSummaryEnd}>
+            {status !== undefined && <span className={css.settingsSectionStatus}>{status}</span>}
+            <span className={css.settingsChevron} aria-hidden="true">
+              <IconChevronDownOutlineRegular size={16} />
+            </span>
+          </span>
+        </summary>
+        <div className={css.settingsFields}>{children}</div>
+      </details>
+      {hasAction && (
+        <div className={css.settingsSectionAside}>
+          {action}
+        </div>
+      )}
+    </div>
   </section>
 }
 
@@ -229,13 +244,13 @@ export function HomeChoices<Value extends string | number>({ label, hint, value,
  */
 export function HomeTabs<Value extends string>({ label, value, items, onChange, className }: {
   label: string
-  value: Value
+  value: Value | null
   items: readonly { value: Value; label: string; id: string; panelId: string; dirty?: boolean | undefined }[]
   onChange: (value: Value) => void
   className?: string | undefined
 }) {
   const navRef = useRef<HTMLDivElement>(null)
-  const indicator = useSlidingRect(navRef, '[role="tab"][aria-selected="true"]', `${value}:${items.map(i => i.value).join(',')}`)
+  const indicator = useSlidingRect(navRef, '[role="tab"][aria-selected="true"]', `${value ?? ''}:${items.map(i => i.value).join(',')}`)
   const hasIndicator = indicator.width > 0
   const keyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const next = event.key === 'ArrowRight' ? (index + 1) % items.length : event.key === 'ArrowLeft' ? (index + items.length - 1) % items.length
@@ -263,7 +278,10 @@ export function HomeTabs<Value extends string>({ label, value, items, onChange, 
     {items.map((item, index) => <button
       key={item.value} type="button" role="tab" id={item.id} aria-controls={item.panelId} aria-selected={value === item.value}
       data-dirty={item.dirty === true ? 'true' : undefined}
-      tabIndex={value === item.value ? 0 : -1} onClick={() => { onChange(item.value) }} onKeyDown={(event) => { keyDown(event, index) }}>
+      tabIndex={value === item.value || (value === null && index === 0) ? 0 : -1}
+      onClick={() => { onChange(item.value) }}
+      onKeyDown={(event) => { keyDown(event, index) }}
+    >
       {item.label}
       {item.dirty === true && <span className={css.unsavedMark} data-tab-dirty="true" aria-hidden="true" />}
     </button>)}

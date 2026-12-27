@@ -586,7 +586,7 @@ describe('observation tool audit P0/P1 regressions', () => {
     const loop = await mountChatAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('obs-w45-skydive-schema'), { provider: 'mock', model: 'mock' })
     agent.followup(createUserMessage({
-      source: { kind: 'user', rpcId: 'w45-skydive', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true },
       content: [{ type: 'text', text: '帮我点一下确定' }],
     }))
     await agent.whenIdle()

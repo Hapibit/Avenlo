@@ -1,5 +1,5 @@
 ---
-description: "Avenlo computer observation header capsule and unified observation/ambient settings page."
+description: "Avenlo Skydive voice control launcher/bar, unified observation settings page, and 12 observation tool cards."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Control desktop observation and live Skydive voice control from DSH without cluttering the conversation header. Use the observation settings page to toggle global Tier-2 mouse/keyboard control, enable L0 ambient scene sensing, view active session counts, or revoke all desktop grants in one click. Confirm high-risk (R2) actions in a dedicated session-scoped modal portal, and follow live read-only captions and status in the Skydive bar (backed by an isolated controller session).
+Control desktop observation and live Skydive voice control from DSH with minimal chrome. When a session holds active screen view/control grants or live streaming, an on-demand `ObservationStatusCapsule` appears in the conversation header with one-click revocation. Launch Skydive from `SkydiveLauncher` in the sidebar footer to open `SkydiveFloatingBar` with live read-only captions, media state badge, and voice controls (backed by an isolated controller session). Manage global desktop control, L0 ambient scene sensing, grounding, co-driving, saved desktop skills, and one-click revocation in `ObservationSettingsPage`, and inspect desktop tool executions through 12 dedicated `tool.call.toolview` cards.
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@ Control desktop observation and live Skydive voice control from DSH without clut
 <a id="live-stream-and-instant-revocation"></a>
 ## Live stream and instant revocation
 
-The plugin mounts `@deepseek-ai/dsh-avenlo-observation/remote` via `mountObservationUi` (`src/client/mount.ts`) and accesses `remote.avenloObservation` inside `ctx.inject(['remote:avenloObservation'])`. `ObservationCapsule` subscribes to live R2 confirmation prompts (`watchR2Prompt` / `getR2Preview`) and renders the high-risk confirmation modal portal when confirmation is required, leaving the conversation header utility bar free of status pills. Active `observe` / `control` grants are inspected and revoked via Skydive and `ObservationSettingsPage` (`revokeAllGlobal`).
+The plugin mounts `@deepseek-ai/dsh-avenlo-observation/remote` via `mountObservationUi` (`src/client/mount.ts`) and accesses `remote.avenloObservation` inside `ctx.inject(['remote:avenloObservation'])`. It leaves `shell.overlay` empty, registering the on-demand `ObservationStatusCapsule` on `conversation.session.header.utilities` (`id: 'avenlo-observation-status'`, `order: -12`), `SkydiveLauncher` on `sidebar.footer.action`, `ObservationSettingsPage` on `settings.section`, and 12 keyed tool cards (`OBSERVATION_TOOLVIEW_NAMES`, rendered by `ObservationToolView`) on `tool.call.toolview` via `registerAvenloToolViews`. `ObservationStatusCapsule` stays hidden (`null`) when the current session has no active `observe`/`control` grants, live vision, or in-flight control, and otherwise shows status plus one-click `revoke(sessionId)` without adding approval modals. Active `observe` / `control` grants are monitored via `watch` and revoked from `ObservationStatusCapsule`, `SkydiveLauncher` / `SkydiveFloatingBar`, or `ObservationSettingsPage` (`revokeAllGlobal`).
 
 ### Skydive control bar and controller session
 
@@ -37,7 +37,9 @@ The browser and desktop bars show live Skydive speech and assistant text for the
 <a id="observation-settings-page"></a>
 ## Observation settings page
 
-`ObservationSettingsPage` (`src/client/ObservationSettingsPage.tsx`) mounts under `settings.section` (`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`, order `48`) and consumes `getSettings`, `watchSettings`, `setControlEnabled`, `setAmbientEnabled`, and `revokeAllGlobal` (refreshing on `connection/reset`). Owners can hot-toggle global Tier-2 desktop mouse/keyboard control (`avenlo_observe_act`), toggle L0 zero-token ambient foreground rhythm sensing with a live classified scene indicator (`coding`, `terminal`, `browser`, `video`, `docs`, `chat`, `meeting`, `game`, `idle`, `blind`, `dnd`, `other`), inspect active observe/control session counts, and trigger global one-click revocation across all sessions.
+`ObservationSettingsPage` (`src/client/ObservationSettingsPage.tsx`) mounts under `settings.section` (`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`, order `48`) and consumes `getSettings`, `watchSettings`, `setControlEnabled`, `setAmbientEnabled`, `revokeAllGlobal`, optional `setFeatureSettings`, and desktop skill recipe callbacks (`ObservationSkillsPanel`, `src/client/ObservationSkillsPanel.tsx`), refreshing on `connection/reset`. Owners can hot-toggle global desktop mouse/keyboard control (`avenlo_observe_act`), toggle L0 zero-token ambient foreground rhythm sensing with a live classified scene indicator (`coding`, `terminal`, `browser`, `video`, `docs`, `chat`, `meeting`, `game`, `idle`, `blind`, `dnd`, `other`), configure Vision Grounder / Co-Driving / Spotlight settings, inspect active observe/control session counts, review or delete saved desktop skills, and trigger global one-click revocation across all sessions.
+
+`ObservationToolView` (`src/client/observation-toolviews.tsx`) renders 12 dedicated `tool.call.toolview` cards: `avenlo_observe_screen`, `avenlo_observe_zoom`, `avenlo_observe_act`, `avenlo_observe_ptc`, `avenlo_observe_windows`, `avenlo_observe_clear`, `avenlo_browser_act`, `avenlo_observe_list_skills`, `avenlo_observe_save_skill`, `avenlo_observe_replay_skill`, `avenlo_observe_l1`, and `avenlo_voice_hangup`. Cards resolve lifecycle status and strip opaque UUID/SHA-256 identifiers via `@deepseek-ai/dsh-client-ui-avenlo-kit/client` helpers (`resolveAvenloToolStatus`, `stripOpaqueIds`), lazily load image thumbnails via `loadImage`, and hide internal warning dumps and `<spoken>` prompt markup.
 
 Skydive takes commands by live call only. Captions are read-only. The bar has no text field, send queue or recorded-message submission. When real-time voice is unavailable, reconnect from the bar. Ordinary chat and dictation remain separate.
 
@@ -66,7 +68,7 @@ Revocation updates only the dynamic `runtime-context` tail via official `pluginS
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Session-scoped R2 confirmation modal** — `ObservationCapsule` stays mounted in `conversation.session.header.utilities` purely as an invisible host for the live R2 confirmation modal portal and renders no header status pill.
+- **No overlay approval host** — `ui-avenlo-observation` intentionally registers nothing on `shell.overlay`; `ObservationStatusCapsule` (`conversation.session.header.utilities`, `order: -12`) is strictly a read-only status indicator with one-click session revocation and never renders R2 confirmation dialogs.
 - **Coarse revocation actions** — revoking desktop access clears all active `observe` and `control` targets for the current Session (or globally in `ObservationSettingsPage`) rather than toggling individual window grants one by one.
 
 <a id="dev-note"></a>

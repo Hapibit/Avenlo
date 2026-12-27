@@ -29,6 +29,7 @@ import {
   executeTurnLlmWithFallbacks,
 } from './qq-llm-fallback.ts'
 import {
+  captureAssistantQqPromise,
   captureOwnerQqPromises,
   type OwnerQqPromiseInput,
 } from './qq-promise-capture.ts'
@@ -176,6 +177,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
   const ambientByGroup = new Map<string, GroupAmbientState>()
   const historyAnchorIdByScope = new Map<string, number>()
   const recentRepliesByGroup = new Map<string, Array<{ readonly text: string; readonly atMs: number }>>()
+  const inFlightMessageKeys = new Set<string>()
   const recentHarvestMs: number[] = []
   const harvestedBase64BySha: BoundedBase64Cache = createBoundedBase64Cache()
   let lastObservedOwnerEpoch = deps.memory.getOwnerEpoch()
@@ -199,6 +201,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     ambientByGroup.clear()
     historyAnchorIdByScope.clear()
     recentRepliesByGroup.clear()
+    inFlightMessageKeys.clear()
     recentHarvestMs.length = 0
   }
 
@@ -719,6 +722,16 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
         }
         if (principal.scopeKey === 'owner_main' && !isOwnerRevoked()) {
           recordOutboundOwnerVideoLinks(deps.surf, chatBody, sentTs, deps.log)
+          const replyRefId = activeBatch.map(m => m.messageId.trim()).filter(Boolean).join(',') || String(sentTs)
+          captureAssistantQqPromise({
+            replyText: deliveredBody || replyText,
+            replyRefId,
+            principal,
+            isOwnerRevoked,
+            recordOwnerPromise: deps.recordOwnerPromise,
+            nowMs: sentTs,
+            log: deps.log,
+          })
         }
         try {
           deps.memory.recordScopedMemory({
@@ -797,33 +810,77 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       if (deps.isSilent()) return { action: 'skipped', reason: 'silent_latch_active' }
       if (batch.length === 0) return { action: 'skipped', reason: 'empty_batch' }
 
-      const messageIds = batch.map(m => m.messageId.trim()).filter(Boolean)
-      let effectiveBatch = batch
-      if (messageIds.length > 0) {
-        const claimedIds = new Set(deps.memory.claimInboundMessageIds(principal.scopeKey, messageIds, now()))
-        effectiveBatch = batch.filter((m) => {
-          const cleanId = m.messageId.trim()
-          return !cleanId || claimedIds.has(cleanId)
-        })
-        if (effectiveBatch.length === 0) {
-          return { action: 'skipped', reason: 'duplicate_message_id' }
+      const reservedIds: string[] = []
+      const reservedKeys: string[] = []
+      const effectiveBatch: InboundQqMessage[] = []
+      for (const m of batch) {
+        const cleanId = m.messageId.trim()
+        if (!cleanId) {
+          effectiveBatch.push(m)
+          continue
+        }
+        const key = `${principal.scopeKey}\0${cleanId}`
+        if (inFlightMessageKeys.has(key) || deps.memory.hasProcessedMessageId(principal.scopeKey, cleanId)) {
+          continue
+        }
+        inFlightMessageKeys.add(key)
+        reservedIds.push(cleanId)
+        reservedKeys.push(key)
+        effectiveBatch.push(m)
+      }
+      if (effectiveBatch.length === 0) {
+        return { action: 'skipped', reason: 'duplicate_message_id' }
+      }
+
+      const releaseReserved = (): void => {
+        for (const key of reservedKeys) inFlightMessageKeys.delete(key)
+      }
+      const commitReserved = (): void => {
+        try {
+          if (reservedIds.length > 0 && !isPipelineDisposed()) {
+            deps.memory.claimInboundMessageIds(principal.scopeKey, reservedIds, now())
+          }
+        } finally {
+          releaseReserved()
         }
       }
 
       return scopeQueue.enqueue(
         principal.scopeKey,
-        turnCtx => executeSerializedTurn(effectiveBatch, principal, turnCtx.signal, turnCtx.isSuperseded),
+        async (turnCtx) => {
+          try {
+            const result = await executeSerializedTurn(effectiveBatch, principal, turnCtx.signal, turnCtx.isSuperseded)
+            if (result.action === 'replied' || result.action === 'suppressed') {
+              commitReserved()
+            } else {
+              releaseReserved()
+            }
+            return result
+          } catch (err) {
+            releaseReserved()
+            throw err
+          }
+        },
         () => {
-          if (isOwnerRevoked()) return { action: 'skipped' as const, reason: 'owner_rebound' }
+          if (isOwnerRevoked()) {
+            releaseReserved()
+            return { action: 'skipped' as const, reason: 'owner_rebound' }
+          }
           if (!isPipelineDisposed() && !deps.isSilent()) {
             recordInboundMessages(effectiveBatch, principal, [])
+            commitReserved()
+          } else {
+            releaseReserved()
           }
           return { action: 'skipped' as const, reason: 'superseded_by_newer_turn' }
         },
-        () => ({
-          action: 'skipped' as const,
-          reason: isPipelineDisposed() ? 'disposed' : (isOwnerRevoked() ? 'owner_rebound' : 'silent_latch_active'),
-        }),
+        () => {
+          releaseReserved()
+          return {
+            action: 'skipped' as const,
+            reason: isPipelineDisposed() ? 'disposed' : (isOwnerRevoked() ? 'owner_rebound' : 'silent_latch_active'),
+          }
+        },
       )
     },
   }

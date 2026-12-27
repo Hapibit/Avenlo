@@ -164,6 +164,18 @@
   border: none;
   border-radius: var(--dsw-radius-sm);
   cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
+}
+
+.iconButton:active {
+  transform: scale(0.97);
+}
+
+.iconButton:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .iconButton svg {
@@ -189,6 +201,11 @@
 }
 
 @media (pointer: coarse) {
+  .iconButton {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   /* Retain the footprint so hiding the control cannot change its room measurement. */
   .panelBody :global([data-dockkit-split-control]:has(> [data-dockkit-split-blocked])) {
     visibility: hidden;
@@ -298,6 +315,14 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .iconButton {
+    transition: none;
+  }
+
+  .iconButton:active {
+    transform: none;
+  }
+
   .panel :global([data-dockkit-pane][data-sidebar-right-flash])::after,
   .panel :global([data-dockkit-float][data-sidebar-right-flash]) {
     animation-timing-function: step-end;

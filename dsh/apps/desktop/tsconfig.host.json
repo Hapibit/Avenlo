@@ -7,6 +7,10 @@
   "include": [
     "src"
   ],
+  "files": [
+    "src/client/pet-motion/types.ts",
+    "src/client/pet-motion/work-area.ts"
+  ],
   "references": [
     {
       "path": "../../packages/avenlo/pet/tsconfig.host.json"

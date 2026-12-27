@@ -23,7 +23,8 @@ import { listRootAgents } from './agent-utils.ts'
 import { createLiveVisionDesktopPulse, hasSessionVisionConsent, LiveVisionStreamManager, resolveSessionVisionTarget } from './live-vision-stream.ts'
 import { isPtcGuiAvailable, registerPtcGuiTool } from './ptc-gui-bridge.ts'
 import { mountObservationRuntimeExtensions } from './runtime-extensions.ts'
-import { cancelQueuedSkydive, createSkydiveTraceRecorders, installSkydivePolicy, isSkydiveReadOnly } from './skydive-policy.ts'
+import { cancelQueuedSkydive, createSkydiveTraceRecorders, installSkydivePolicy, isSkydiveReadOnly, isTrustedSkydiveSource } from './skydive-policy.ts'
+import { isPlainObject } from './ui-tree-utils.ts'
 import { ObservationUiRemote } from './remote.ts'
 import { sanitizeFeatureSettingsPatch } from './remote-helpers.ts'
 import { parseScreenScope } from './screen-target.ts'
@@ -73,7 +74,7 @@ export const Config: z<Config> = z.object({
   commandTimeoutMs: z.number().step(1).min(500).max(30_000).default(5000),
   screenshotTimeoutMs: z.number().step(1).min(500).max(30_000).default(DEFAULT_SCREENSHOT_TIMEOUT_MS),
   maxStateBytes: z.number().step(1).min(512).max(OBSERVATION_MAX_BYTES).default(OBSERVATION_MAX_BYTES),
-  enableControl: z.boolean().default(true),
+  enableControl: z.boolean().default(false),
   ambientEnabled: z.boolean().default(false),
   ambientIntervalMs: z.number().step(1).min(5_000).max(120_000).default(DEFAULT_AMBIENT_POLL_MS),
 })
@@ -100,7 +101,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   })
 
   const settingsStore = new ObservationSettingsStore()
-  const bootDefaults = { enableControl: config.enableControl ?? true, ambientEnabled: config.ambientEnabled ?? false }
+  const bootDefaults = { enableControl: config.enableControl ?? false, ambientEnabled: config.ambientEnabled ?? false }
   const initialSettings: ObservationSettingsDocument = existsSync(settingsStore.filePath())
     ? await settingsStore.load(bootDefaults)
     : settingsStore.seedDefaults(bootDefaults)
@@ -147,8 +148,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     await skydiveTrace.flush()
   })
   ctx.effect(() => ctx.on('agent/inbox/claimed', ({ agent, message }) => {
-    const src = message.source as Record<string, unknown> | undefined
-    if (src?.skydive === true && typeof src.traceId === 'string') skydiveTrace.setActiveTraceId(agent.session.id, src.traceId)
+    const src: unknown = message.source
+    if (isTrustedSkydiveSource(src) && isPlainObject(src) && typeof src.traceId === 'string') {
+      skydiveTrace.setActiveTraceId(agent.session.id, src.traceId)
+    }
   }, { global: true }))
   ctx.effect(() => ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     skydiveTrace.recordAssistantStream(agent.session.id, frame)
@@ -461,15 +464,23 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       return next
     },
     redirectControl: redirectActiveControl,
-    dispatchSkydiveReflexKey: (sid, req, signal) => executeSkydiveReflexDispatch({
-      findAgent: id => listRootAgents(ctx.get('agents')).find(root => root.session.id === id),
-      isLifetimeAborted: () => lifetime.signal.aborted, isSkydiveUnavailable,
-      isDryRunDefault: () => resolveFastControlSettings(currentSettingsDoc()).dryRunDefault,
-      hasActiveVoiceCall, resolveReflexTarget, resolveBackend,
-      getCaptureStore: () => controllerRef.current?.getCaptureStore(),
-      getUiRemote: () => uiRemoteRef.current,
-      consent, kernel, redirector, threePlane, trace: skydiveTrace, beginExec: id => beginExec(id, true),
-    }, sid, req, signal),
+    dispatchSkydiveReflexKey: (sid, req, signal) => {
+      if (lifetime.signal.aborted || isSkydiveUnavailable(sid) || !kernel.canExecute(sid)) {
+        return Promise.resolve({ handled: false, reason: 'control_stopped' })
+      }
+      if (consent.isScreenShareAllowed(sid) === false) {
+        return Promise.resolve({ handled: false, reason: 'no_control_consent' })
+      }
+      return executeSkydiveReflexDispatch({
+        findAgent: id => listRootAgents(ctx.get('agents')).find(root => root.session.id === id),
+        isLifetimeAborted: () => lifetime.signal.aborted, isSkydiveUnavailable,
+        isDryRunDefault: () => resolveFastControlSettings(currentSettingsDoc()).dryRunDefault,
+        hasActiveVoiceCall, resolveReflexTarget, resolveBackend,
+        getCaptureStore: () => controllerRef.current?.getCaptureStore(),
+        getUiRemote: () => uiRemoteRef.current,
+        consent, kernel, redirector, threePlane, trace: skydiveTrace, beginExec: id => beginExec(id, true),
+      }, sid, req, signal)
+    },
     handleSkydivePlayControl: (sid, action) => {
       const gear = kernel.speedGearOf(sid)
       const granted = consent.activeTargets(sid, 'control').length > 0
@@ -510,41 +521,56 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       controllerRef.current?.getCaptureStore().setWebRtcViewport(sid, null)
       const epochBefore = currentControlEpoch(sid)
       consent.revokeControlSession(sid)
+      consent.clearScreenShareAllowed(sid)
       if (currentControlEpoch(sid) === epochBefore) revokeSkydive(sid)
     },
     setWebRtcViewport: (sid, viewport) => {
       controllerRef.current?.getCaptureStore().setWebRtcViewport(sid, viewport)
     },
     currentSkydiveControlEpoch: currentControlEpoch,
-    beginSkydiveCall: (sid, startedAtMs) => {
+    beginSkydiveCall: (sid, startedAtMs, options) => {
       if (!canRestoreSkydiveControl(sid, startedAtMs)) return
       kernel.send(sid, { type: 'CALL_START' })
-      if (!consent.hasSessionGrant(sid, 'control', 'screen')) consent.grantTarget(sid, 'control', 'screen')
+      const shareScreen = options?.shareScreen === true
+      consent.setScreenShareAllowed(sid, shareScreen)
+      if (!shareScreen) return
+      if (!consent.hasSessionGrant(sid, 'control', 'screen')) {
+        consent.grantTarget(sid, 'control', 'screen')
+      }
       uiRemoteRef.current?.beginCoDriveSession(sid)
       warmDefaultSkydiveWorker()
       threePlane.capabilities.prepare(sid)
     },
     prewarmSkydivePerception: (sid) => {
       if (!skydiveControlAvailable() || !kernel.canExecute(sid)) return
-      if (consent.hasSessionGrant(sid, 'control', 'screen')) uiRemoteRef.current?.beginCoDriveSession(sid)
+      if (consent.isScreenShareAllowed(sid) === false || !consent.hasSessionGrant(sid, 'control', 'screen')) return
+      uiRemoteRef.current?.beginCoDriveSession(sid)
       warmDefaultSkydiveWorker()
       threePlane.capabilities.prepare(sid)
     },
     isSkydiveTerseSpeechActive: sid => ctx.get('avenloSkydiveTurns')?.has(sid) === true
       || (skydiveSessions.has(sid) && kernel.canExecute(sid)),
-    captureSkydiveInitialFrame: (sid, sig, traceId) => captureSkydiveInitialFrame({
-      ctx, consent, states, resolveBackend, signal: lifetime.signal, warmCache: warmInitialFrameCache,
-      getCaptureStore: () => controllerRef.current?.getCaptureStore(), getGuardStore: () => controllerRef.current?.getGuardStore(),
-      getOcrProvider: () => extensions.getOcrProvider(), isPanicSilent: () => panicSilentActive,
-      isPrivacyPaused: id => liveVision.isPrivacyPaused(id), isSkydiveControlEnabled: skydiveControlAvailable,
-      onSecurityScanned: (id, targetLabel) => { threePlane.capabilities.prepare(id, { targetLabel }) },
-    }, sid, sig).then((res) => {
-      const resolvedTraceId = res !== undefined ? (traceId ?? skydiveTrace.getActiveTraceId(sid)) : undefined
-      if (res !== undefined && resolvedTraceId) {
-        skydiveTrace.write({ traceId: resolvedTraceId, sessionId: sid, stage: 'verify_result', ts: Date.now(), action: 'initial_frame', captureMs: res.captureMs })
+    captureSkydiveInitialFrame: (sid, sig, traceId) => {
+      if (
+        consent.isScreenShareAllowed(sid) === false
+        || (!consent.hasSessionGrant(sid, 'observe', 'screen') && !consent.hasSessionGrant(sid, 'control', 'screen'))
+      ) {
+        return Promise.resolve(undefined)
       }
-      return res
-    }),
+      return captureSkydiveInitialFrame({
+        ctx, consent, states, resolveBackend, signal: lifetime.signal, warmCache: warmInitialFrameCache,
+        getCaptureStore: () => controllerRef.current?.getCaptureStore(), getGuardStore: () => controllerRef.current?.getGuardStore(),
+        getOcrProvider: () => extensions.getOcrProvider(), isPanicSilent: () => panicSilentActive,
+        isPrivacyPaused: id => liveVision.isPrivacyPaused(id), isSkydiveControlEnabled: skydiveControlAvailable,
+        onSecurityScanned: (id, targetLabel) => { threePlane.capabilities.prepare(id, { targetLabel }) },
+      }, sid, sig).then((res) => {
+        const resolvedTraceId = res !== undefined ? (traceId ?? skydiveTrace.getActiveTraceId(sid)) : undefined
+        if (res !== undefined && resolvedTraceId) {
+          skydiveTrace.write({ traceId: resolvedTraceId, sessionId: sid, stage: 'verify_result', ts: Date.now(), action: 'initial_frame', captureMs: res.captureMs })
+        }
+        return res
+      })
+    },
   })
   if (ctx.get('avenloDesktopPulse') === undefined) {
     ctx.provide('avenloDesktopPulse', providedPulse)
@@ -761,7 +787,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         ) {
           kernel.send(agent.session.id, { type: 'CALL_START' })
         }
-        if (kernel.canExecute(agent.session.id) && skydiveControlAvailable()) {
+        if (
+          kernel.canExecute(agent.session.id)
+          && skydiveControlAvailable()
+          && consent.isScreenShareAllowed(agent.session.id) !== false
+        ) {
           uiRemoteRef.current?.beginCoDriveSession(agent.session.id)
           // Overlap process startup with the first model request. A real call still checks
           // consent, cancellation and the current foreground target at dispatch.
@@ -800,9 +830,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (installed.has(agent)) return
       if (!listRootAgents(scope.agents).includes(agent)) return
       trackedSessions.add(agent.session.id)
-      // Synchronously register static tools ONLY on the `chat` preset (zero observation tools in `standard`).
+      // Synchronously register static tools ONLY on `chat` and `super-agent` root presets (zero observation tools in `standard`).
       const agentPreset = agent.session.header.agentPreset ?? 'standard'
-      const disposeTools = agentPreset === 'chat' ? registerAgentObservationBundle(agent) : () => {}
+      const disposeTools = (agentPreset === 'chat' || agentPreset === 'super-agent')
+        ? registerAgentObservationBundle(agent)
+        : () => {}
       const disposeScopeEffect = agent.ctx.effect(() => async () => {
         await teardownAgent(agent)
       }, 'avenlo-observation:session-domain')

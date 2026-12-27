@@ -38,12 +38,7 @@ import {
 } from './controller-helpers.js'
 import { briefLiveDelegation, renderWorkerHandoff, type TranscriptLine } from './handoff.js'
 import { setWebRtcViewportForVoice } from './utterance-lifecycle.js'
-import {
-  installPendingReasoningRestore,
-  matchesBaselineHeader,
-  readRequestHeader,
-  type DowngradedReasoningBaseline,
-} from './controller-reasoning.js'
+import type { DowngradedReasoningBaseline } from './controller-reasoning.js'
 import type { LiveUiEvent } from './events.js'
 import {
   precipitateVoiceCallOnHangup,
@@ -125,6 +120,7 @@ export interface LiveCallStart extends VoiceCallIntent {
 /** 单个实时语音通话会话内部装配选项。 */
 export interface LiveCallSessionOptions {
   readonly skydive?: true
+  readonly shareScreen?: boolean
   callToken: string
   callId: string
   answer?: string
@@ -258,11 +254,6 @@ export function restoreCallModelAndReasoning(input: {
       input.setSwitchingSkydiveModel(false)
     }
   }
-  const baseline = input.downgradedBaseline
-  if ((!input.sessionOwned && input.skydive !== true) || baseline === undefined
-    || !baseline.headerRewritten || input.userChangedSelection) return
-  if (!matchesBaselineHeader(readRequestHeader(input.agent), baseline)) return
-  installPendingReasoningRestore(input.agent, baseline)
 }
 
 /** 将一条实时语音事件合入字幕状态、发射去重 UI 事件并按需沉淀至主会话。 */

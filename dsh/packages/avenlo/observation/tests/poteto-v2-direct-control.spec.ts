@@ -88,8 +88,8 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     }
   })
 
-  it('defaults enableControl to true out-of-the-box and allows explicit disable via settings', async () => {
-    expect(observation.Config({}).enableControl).toBe(true)
+  it('defaults enableControl to false out-of-the-box and allows explicit enable/disable via settings', async () => {
+    expect(observation.Config({}).enableControl).toBe(false)
 
     const dir = mkdtempSync(join(tmpdir(), 'avenlo-poteto-v2-cfg-'))
     tempDirs.push(dir)
@@ -110,18 +110,22 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     const ownerRemote = ctx.extend({ invocation: makeOwnerInvocation(ctx, sig) }).avenloObservationUi
 
     const initial = await ownerRemote.getSettings(sig)
-    expect(initial.enableControl).toBe(true)
+    expect(initial.enableControl).toBe(false)
+
+    const enabled = await ownerRemote.setControlEnabled(true, sig)
+    expect(enabled.enableControl).toBe(true)
 
     const disabled = await ownerRemote.setControlEnabled(false, sig)
     expect(disabled.enableControl).toBe(false)
   })
 
-  it('never calls userQuestions.ask for observe, control, or R2 (WeChat send/Ctrl+Enter/delete/screen:all/screen:2/launch_app) and revoke never locks out next turn', async () => {
+  it('requires userQuestions.ask for ordinary R2 while keeping observe/R1 and Skydive turns prompt-free and unlocked after revoke', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
-    const askSpy = vi.fn(async () => {
-      throw new Error('userQuestions.ask MUST NEVER be called')
-    })
+    let choice: string = observation.CONTROL_ALLOW_ONCE_LABEL
+    const askSpy = vi.fn(async (req: { questions: ReadonlyArray<{ id: string }> }) => ({
+      answers: req.questions.map(q => ({ id: q.id, selected: [choice] })),
+    }))
     ctx.provide('userQuestions', { ask: askSpy } as never)
 
     const sid = SessionId('poteto-v2-no-popups')
@@ -137,16 +141,24 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
 
     await consent.authorize(agent, 'observe', 'screen', sig)
     await consent.authorize(agent, 'control', 'WeChat', sig)
-    // R2: WeChat 发送 button
+    expect(askSpy).not.toHaveBeenCalled()
+
+    // Ordinary main-session R2 prompts every time (deny blocks, allow-once proceeds without caching).
+    choice = observation.DENY_LABEL
+    await expect(consent.authorize(agent, 'control', 'WeChat', sig, {
+      riskInput: { actionKind: 'click', elementName: '发送', processName: 'WeChat.exe', windowTitle: '微信' },
+      actionSummary: 'click「发送」',
+    })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(askSpy).toHaveBeenCalledTimes(1)
+
+    choice = observation.CONTROL_ALLOW_ONCE_LABEL
     await consent.authorize(agent, 'control', 'WeChat', sig, {
       riskInput: { actionKind: 'click', elementName: '发送', processName: 'WeChat.exe', windowTitle: '微信' },
       actionSummary: 'click「发送」',
     })
-    // R2: WeChat Ctrl+Enter
     await consent.authorize(agent, 'control', 'WeChat', sig, {
       riskInput: { actionKind: 'hotkey', keys: ['Ctrl', 'Enter'], processName: 'Weixin.exe', windowTitle: '微信' },
     })
-    // R2: Destructive delete, screen:all, screen:2, launch_app
     await consent.authorize(agent, 'control', 'screen', sig, {
       riskInput: { actionKind: 'click', elementName: '彻底删除' },
     })
@@ -155,12 +167,20 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     await consent.authorize(agent, 'control', 'screen', sig, {
       riskInput: { driverOp: 'launch_app', launchAllowlisted: false },
     })
+    expect(askSpy).toHaveBeenCalledTimes(7)
 
+    // Skydive turns remain prompt-free for R2 when marked as a trusted voice R2 turn.
+    ctx.provide('avenloSkydiveTurns', {
+      has: (id: SessionId) => id === sid,
+      isTrustedR2Turn: (id: SessionId) => id === sid,
+    } as never)
+    askSpy.mockClear()
+    await consent.authorize(agent, 'control', 'WeChat', sig, {
+      riskInput: { actionKind: 'click', elementName: '发送', processName: 'WeChat.exe', windowTitle: '微信' },
+    })
     expect(askSpy).not.toHaveBeenCalled()
-    expect(consent.activeTargets(sid, 'control')).toContain('WeChat')
-    expect(consent.activeTargets(sid, 'control')).toContain('screen:all')
 
-    // Works even when userQuestions service is completely absent
+    // Non-R2 works even when userQuestions service is absent; R2 fails closed.
     const ctxNoQ = new Context()
     cleanups.push(() => ctxNoQ.fiber.dispose())
     const agentNoQ = makeFakeRootAgent(ctxNoQ, SessionId('poteto-v2-no-q-svc'))
@@ -171,6 +191,7 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     const consentNoQ = new ObservationConsentManager(ctxNoQ, { canControl: () => true })
     cleanups.push(() => { consentNoQ.dispose() })
     await expect(consentNoQ.authorize(agentNoQ, 'control', 'WeChat', sig)).resolves.toMatchObject({ label: 'WeChat' })
+    await expect(consentNoQ.authorize(agentNoQ, 'control', 'screen:all', sig)).rejects.toMatchObject({ code: 'CONSENT_UNAVAILABLE' })
 
     // Emergency stop aborts currently in-flight control signal WITHOUT setting permanent skydiveAutoSuppressed lockout
     const inFlightCtrlSig = consent.getControlSignal(sid)

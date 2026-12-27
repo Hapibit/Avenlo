@@ -3,9 +3,10 @@ import type { AfterPackContext, BeforePackContext } from 'app-builder-lib'
 /** Electron-builder fields asserted by the Desktop release tests. */
 export interface DesktopElectronBuilderConfig {
   readonly appId: string
+  readonly productName: string
   readonly copyright: string
   readonly artifactName: string
-  readonly protocols: readonly [{ readonly name: 'DeepSeek Harness'; readonly schemes: readonly ['dsh'] }]
+  readonly protocols: readonly [{ readonly name: 'Avenlo'; readonly schemes: readonly ['dsh'] }]
   readonly directories: {
     readonly output: string
   }
@@ -32,11 +33,22 @@ export interface DesktopElectronBuilderConfig {
   }
   readonly win: {
     readonly forceCodeSigning: boolean
+    readonly target: readonly ('nsis' | 'msi')[]
     readonly signtoolOptions: {
       readonly publisherName: string | undefined
       readonly sign: ((configuration: { path: string, hash: string, isNest: boolean }) => Promise<void>) | undefined
       readonly signingHashAlgorithms: readonly string[]
     }
+  }
+  readonly msi: {
+    readonly oneClick: false
+    readonly perMachine: false
+    readonly createDesktopShortcut: true
+    readonly createStartMenuShortcut: true
+    readonly shortcutName: string
+    readonly runAfterFinish: true
+    readonly warningsAsErrors: false
+    readonly additionalLightArgs: readonly ['-sval']
   }
   readonly nsis: {
     readonly uninstallDisplayName: '${productName}'

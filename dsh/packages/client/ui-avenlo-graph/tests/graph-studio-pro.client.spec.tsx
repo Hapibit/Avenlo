@@ -415,4 +415,24 @@ describe('Graph Workbench Pro Studio: templates, multi-direction layout, and sho
     })
     expect(document.body.querySelector(`[role="dialog"][aria-label="${zh.shortcutsModalTitle}"]`)).toBeNull()
   })
+
+  it('renders a lightweight dismissible guide bar and auto-hides it when opening the template menu', () => {
+    localStorage.removeItem('avenlo.guide.seen')
+    const sid = 'studio-guide-overlay-isolation'
+    renderCanvas(sid, zh)
+
+    const guide = container.querySelector<HTMLElement>('[data-avenlo-graph-guide]')
+    expect(guide).not.toBeNull()
+    expect(guide?.textContent).toContain(zh.guideHint)
+    expect(guide?.textContent).not.toContain('时序图')
+    expect(zh.guideTemplate).not.toContain('时序图')
+
+    const templateBtn = container.querySelector<HTMLButtonElement>('[data-graph-template-trigger]')
+    expect(templateBtn).not.toBeNull()
+    act(() => { templateBtn?.click() })
+
+    expect(document.body.querySelector(`[role="menu"][aria-label="${zh.templateMenuTitle}"]`)).not.toBeNull()
+    expect(container.querySelector('[data-avenlo-graph-guide]')).toBeNull()
+    expect(localStorage.getItem('avenlo.guide.seen')).toBe('1')
+  })
 })

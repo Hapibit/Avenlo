@@ -28,3 +28,9 @@
     color: var(--dsw-alias-label-primary);
   }
 }
+
+@media (pointer: coarse) {
+  .openFileBtn {
+    min-height: 44px;
+  }
+}

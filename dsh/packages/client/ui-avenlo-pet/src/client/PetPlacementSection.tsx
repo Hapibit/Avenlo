@@ -1,4 +1,4 @@
-/** Collapsible desktop window placement coordinate editor for `PetPage`. */
+/** Desktop window placement coordinate editor for `PetPage`. */
 import { memo, useCallback, type ChangeEvent } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PetPlacement, PetUpdate } from '@deepseek-ai/dsh-avenlo-pet/types'
@@ -67,7 +67,7 @@ function PlacementAxisField({
 /**
  * Render the desktop placement (`x` / `y`) editor card inside `PetPage`.
  * @param props Placement draft state, save action, and locale translator.
- * @returns Collapsible placement details section.
+ * @returns Flat placement section.
  */
 export const PetPlacementSection = memo(function PetPlacementSection({
   fieldId,
@@ -80,7 +80,7 @@ export const PetPlacementSection = memo(function PetPlacementSection({
   setPlacementDraftText,
   update,
   t,
-}: PetPlacementSectionProps): React.JSX.Element {
+}: PetPlacementSectionProps): React.JSX.Element | null {
   const handleChangeField = useCallback((field: 'x' | 'y', raw: string) => {
     setPlacementDraftText({ ...placementDraftText, [field]: raw })
     const trimmed = raw.trim()
@@ -110,15 +110,14 @@ export const PetPlacementSection = memo(function PetPlacementSection({
     })
   }, [placement, setPlacement, setPlacementDraftText, update])
 
+  if (isWebCarrier) return null
+
   return (
-    <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier ? 'true' : undefined}>
-      <summary>
-        <span>{t('placement')}</span>
-        {isWebCarrier && (
-          <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-        )}
-      </summary>
-      <div className={css.detailsBody}>
+    <section className={css.flatSection}>
+      <div className={css.sectionHeader}>
+        <h3 className={css.sectionTitle}>{t('placement')}</h3>
+      </div>
+      <div className={css.sectionBody}>
         <span className={css.hint}>{t('placementHint')}</span>
         <div className={css.form}>
           {(['x', 'y'] as const).map(field => (
@@ -136,7 +135,7 @@ export const PetPlacementSection = memo(function PetPlacementSection({
         </div>
         <div className={css.toolbar}>
           <Button
-            size="sm" variant="primary"
+            size="sm" variant="outline"
             disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
               || placement.width <= 0 || placement.height <= 0}
             title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
@@ -146,6 +145,6 @@ export const PetPlacementSection = memo(function PetPlacementSection({
           </Button>
         </div>
       </div>
-    </details>
+    </section>
   )
 })

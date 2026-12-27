@@ -2,8 +2,9 @@
  * Header toolbar, teaching-style radiogroup, style-replay banner, runtime error banner,
  * and fullscreen lab toolbar for `ExplainWidgetCard`.
  */
-import { memo } from 'react'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
 import type * as React from 'react'
+import { createPortal } from 'react-dom'
 import { IconEllipsisOutlineRegular, Menu, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ExplainRuntimeError } from './bridge.ts'
 import {
@@ -202,6 +203,125 @@ export const ExplainRuntimeErrorBanner = memo(function ExplainRuntimeErrorBanner
   )
 })
 
+interface ExplainDevOverflowMenuProps {
+  readonly t: ExplainTranslate
+  readonly devMenuOpen: boolean
+  readonly onToggleDevMenu: () => void
+  readonly onCloseDevMenu: () => void
+  readonly devMenuItems: readonly MenuEntry[]
+  readonly onSelectDevMenuItem: (id: string) => void
+}
+
+interface ExpandedStageMenuPortalState {
+  readonly host: HTMLElement
+  readonly x: number
+  readonly y: number
+  readonly align: 'start' | 'end'
+}
+
+function ExplainDevOverflowMenu({
+  t,
+  devMenuOpen,
+  onToggleDevMenu,
+  onCloseDevMenu,
+  devMenuItems,
+  onSelectDevMenuItem,
+}: ExplainDevOverflowMenuProps): React.JSX.Element {
+  return (
+    <Menu
+      open={devMenuOpen}
+      onClose={onCloseDevMenu}
+      align="end"
+      portal
+      compact
+      items={devMenuItems}
+      onSelect={onSelectDevMenuItem}
+      anchor={(
+        <button
+          type="button"
+          className={css.iconActionBtn}
+          aria-label={t('moreActions')}
+          aria-haspopup="menu"
+          aria-expanded={devMenuOpen}
+          onClick={onToggleDevMenu}
+          data-avenlo-explain-more=""
+        >
+          <IconEllipsisOutlineRegular size={14} />
+        </button>
+      )}
+    />
+  )
+}
+
+function ExplainExpandedStageOverflowMenu({
+  t,
+  devMenuOpen,
+  onToggleDevMenu,
+  onCloseDevMenu,
+  devMenuItems,
+  onSelectDevMenuItem,
+}: ExplainDevOverflowMenuProps): React.JSX.Element {
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const [portalState, setPortalState] = useState<ExpandedStageMenuPortalState | null>(null)
+
+  useLayoutEffect(() => {
+    if (!devMenuOpen) {
+      setPortalState(null)
+      return
+    }
+    const trigger = triggerRef.current
+    if (trigger === null) return
+    const host = trigger.closest<HTMLElement>('[data-avenlo-explain-stage="expanded"]') ?? document.body
+    const updatePosition = (): void => {
+      const rect = trigger.getBoundingClientRect()
+      const hasLayoutBox = rect.width > 0 || rect.height > 0 || rect.right > 0 || rect.bottom > 0
+      const align: 'start' | 'end' = hasLayoutBox && rect.right < 200 ? 'start' : 'end'
+      const x = !hasLayoutBox
+        ? 0
+        : align === 'start'
+          ? Math.max(12, rect.left)
+          : Math.min(window.innerWidth - 12, rect.right)
+      const y = hasLayoutBox ? Math.max(0, rect.bottom) : 0
+      setPortalState({ host, x, y, align })
+    }
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    return () => { window.removeEventListener('resize', updatePosition) }
+  }, [devMenuOpen])
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={css.iconActionBtn}
+        aria-label={t('moreActions')}
+        aria-haspopup="menu"
+        aria-expanded={devMenuOpen}
+        onClick={onToggleDevMenu}
+        data-avenlo-explain-more=""
+      >
+        <IconEllipsisOutlineRegular size={14} />
+      </button>
+      {devMenuOpen && portalState !== null && createPortal(
+        <Menu
+          open
+          onClose={onCloseDevMenu}
+          align={portalState.align}
+          portal={false}
+          compact
+          items={devMenuItems}
+          onSelect={onSelectDevMenuItem}
+          anchor={null}
+          anchorRef={triggerRef}
+          anchorPoint={{ x: portalState.x, y: portalState.y }}
+        />,
+        portalState.host,
+      )}
+    </>
+  )
+}
+
 /** Props for {@link ExplainCardHeader}. */
 export interface ExplainCardHeaderProps {
   readonly t: ExplainTranslate
@@ -212,8 +332,6 @@ export interface ExplainCardHeaderProps {
   readonly isLabExpanded: boolean
   readonly onOpenLab: () => void
   readonly onCloseLab: () => void
-  readonly resetConfirming: boolean
-  readonly onReset: () => void
   readonly devMenuOpen: boolean
   readonly onToggleDevMenu: () => void
   readonly onCloseDevMenu: () => void
@@ -222,7 +340,7 @@ export interface ExplainCardHeaderProps {
 }
 
 /**
- * Card header displaying widget title/summary, teaching-style switcher, lab expand/collapse, reset, and overflow export/source menu.
+ * Card header displaying widget title/summary, teaching-style switcher, lab expand/collapse, and overflow menu (reset/export/source).
  * @param props - Header copy, control states, overflow menu entries, and action callbacks.
  * @returns Card header element.
  */
@@ -235,8 +353,6 @@ export const ExplainCardHeader = memo(function ExplainCardHeader({
   isLabExpanded,
   onOpenLab,
   onCloseLab,
-  resetConfirming,
-  onReset,
   devMenuOpen,
   onToggleDevMenu,
   onCloseDevMenu,
@@ -263,41 +379,13 @@ export const ExplainCardHeader = memo(function ExplainCardHeader({
         >
           {isLabExpanded ? t('collapseLab') : t('expandLab')}
         </button>
-        <button
-          type="button"
-          className={resetConfirming ? `${css.actionBtn} ${css.actionBtnConfirm}` : css.actionBtn}
-          title={resetConfirming ? t('resetWidgetConfirmHint') : t('resetWidgetHint')}
-          onClick={onReset}
-          data-avenlo-explain-reset=""
-          data-confirming={resetConfirming ? 'true' : undefined}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-            <path d="M3 3v5h5" />
-          </svg>
-          {resetConfirming ? t('resetWidgetConfirm') : t('resetWidget')}
-        </button>
-        <Menu
-          open={devMenuOpen}
-          onClose={onCloseDevMenu}
-          align="end"
-          portal
-          compact
-          items={devMenuItems}
-          onSelect={onSelectDevMenuItem}
-          anchor={(
-            <button
-              type="button"
-              className={css.iconActionBtn}
-              aria-label={t('moreActions')}
-              aria-haspopup="menu"
-              aria-expanded={devMenuOpen}
-              onClick={onToggleDevMenu}
-              data-avenlo-explain-more=""
-            >
-              <IconEllipsisOutlineRegular size={14} />
-            </button>
-          )}
+        <ExplainDevOverflowMenu
+          t={t}
+          devMenuOpen={!isLabExpanded && devMenuOpen}
+          onToggleDevMenu={onToggleDevMenu}
+          onCloseDevMenu={onCloseDevMenu}
+          devMenuItems={devMenuItems}
+          onSelectDevMenuItem={onSelectDevMenuItem}
         />
       </div>
     </div>
@@ -315,9 +403,12 @@ export interface ExplainLabToolbarProps {
   readonly hasRuntimeError: boolean
   readonly onToggleCompanionAsk: (triggerEl: HTMLButtonElement) => void
   readonly onRequestFix: () => void
-  readonly resetConfirming: boolean
-  readonly onReset: () => void
   readonly onCloseLab: () => void
+  readonly devMenuOpen: boolean
+  readonly onToggleDevMenu: () => void
+  readonly onCloseDevMenu: () => void
+  readonly devMenuItems: readonly MenuEntry[]
+  readonly onSelectDevMenuItem: (id: string) => void
 }
 
 /**
@@ -335,9 +426,12 @@ export const ExplainLabToolbar = memo(function ExplainLabToolbar({
   hasRuntimeError,
   onToggleCompanionAsk,
   onRequestFix,
-  resetConfirming,
-  onReset,
   onCloseLab,
+  devMenuOpen,
+  onToggleDevMenu,
+  onCloseDevMenu,
+  devMenuItems,
+  onSelectDevMenuItem,
 }: ExplainLabToolbarProps): React.JSX.Element {
   return (
     <div className={css.labToolbar}>
@@ -370,26 +464,20 @@ export const ExplainLabToolbar = memo(function ExplainLabToolbar({
         )}
         <button
           type="button"
-          className={resetConfirming ? `${css.actionBtn} ${css.actionBtnConfirm}` : css.actionBtn}
-          title={resetConfirming ? t('resetWidgetConfirmHint') : t('resetWidgetHint')}
-          onClick={onReset}
-          data-avenlo-explain-reset=""
-          data-confirming={resetConfirming ? 'true' : undefined}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-            <path d="M3 3v5h5" />
-          </svg>
-          {resetConfirming ? t('resetWidgetConfirm') : t('resetWidget')}
-        </button>
-        <button
-          type="button"
           className={css.actionBtn}
           onClick={onCloseLab}
           data-avenlo-explain-collapse=""
         >
           {t('collapseLab')}
         </button>
+        <ExplainExpandedStageOverflowMenu
+          t={t}
+          devMenuOpen={devMenuOpen}
+          onToggleDevMenu={onToggleDevMenu}
+          onCloseDevMenu={onCloseDevMenu}
+          devMenuItems={devMenuItems}
+          onSelectDevMenuItem={onSelectDevMenuItem}
+        />
       </div>
     </div>
   )

@@ -1,7 +1,7 @@
 /** 从所属 Session 已完成的工具事件中选择可核验的经历。 */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { MemoryHost } from './approval.ts'
 import { refuseDeniedWrite } from './authority.ts'
 import { distillProceduralSkill, experienceCandidates } from './experience.ts'
@@ -29,7 +29,7 @@ const output = {
  */
 export function registerExperienceTools(
   agent: Agent,
-  _store: MemoryStore,
+  store: MemoryStore,
   host: MemoryHost,
   lifetime: AbortSignal,
   observe: (sessionId: SessionId, signal: AbortSignal) => Promise<{
@@ -58,7 +58,7 @@ export function registerExperienceTools(
       }
       if (args.action === 'remember' && (typeof args.candidate_id !== 'string' || !/^\d+:\d+:\d+$/u.test(args.candidate_id)
         || args.candidate_id.length > 64 || (args.category !== 'ai_background' && args.category !== 'shared_experience'))) {
-        throw new Error('memory: 请选择有效候选和经历类别：candidate_id 必须为形如 "1:2:3"（三段非负整数，长度 <= 64）的候选 ID，且 category 必须为 "ai_background" 或 "shared_experience"。下一步建议：请先调用 avenlo_memory_experience({ action: "list" }) 获取当前会话可用候选及 allowsShared 标记（或用 avenlo_memory_search / avenlo_memory_index 查阅已有记忆）后重试。')
+        throw new ToolArgsError(['memory: 请选择有效候选和经历类别：candidate_id 必须为形如 "1:2:3"（三段非负整数，长度 <= 64）的候选 ID，且 category 必须为 "ai_background" 或 "shared_experience"。下一步建议：请先调用 avenlo_memory_experience({ action: "list" }) 获取当前会话可用候选及 allowsShared 标记（或用 avenlo_memory_search / avenlo_memory_index 查阅已有记忆）后重试。'])
       }
       const observation = await observe(agent.session.id, signal)
       let candidates: ReturnType<typeof experienceCandidates>
@@ -90,7 +90,7 @@ export function registerExperienceTools(
       }
       const category = args.category
       if (category === undefined) {
-        throw new Error('memory: 请选择有效候选和经历类别：category 必须为 "ai_background" 或 "shared_experience"。下一步建议：请先调用 avenlo_memory_experience({ action: "list" }) 查看候选的 allowsShared 标记后重试。')
+        throw new ToolArgsError(['memory: 请选择有效候选和经历类别：category 必须为 "ai_background" 或 "shared_experience"。下一步建议：请先调用 avenlo_memory_experience({ action: "list" }) 查看候选的 allowsShared 标记后重试。'])
       }
       const own = events.filter(event => event.seq >= inheritedEventCount)
       const end = own.find(event => event.type === 'turn/end' && event.seq === candidate.seqs[2])
@@ -108,12 +108,15 @@ export function registerExperienceTools(
       }
       const shared = args.category === 'shared_experience'
       const text = shared ? `用户与我在同一回合互动。${candidate.text}` : candidate.text
-      const view = memoryView(agent.ctx, agent.session.id)
+      const view = store.applySessionPolicyToView(memoryView(agent.ctx, agent.session.id))
+      if (view.lens === 'incognito') {
+        throw new Error('memory: 当前会话已开启无痕模式，禁止写入经历记忆。')
+      }
       const selected = args.scope ?? (view.workspaceId === undefined ? 'session' : 'workspace')
       let scope: MemoryScope
       if (selected === 'workspace') {
         if (view.workspaceId === undefined) {
-          throw new Error('memory: 当前会话未加入官方工作区，无法使用 scope="workspace"。下一步建议：请改用 scope="session" 或 scope="global"（扩大为 global 须用户确认），或省略 scope 自动选择。')
+          throw new ToolArgsError(['memory: 当前会话未加入官方工作区，无法使用 scope="workspace"。下一步建议：请改用 scope="session" 或 scope="global"（扩大为 global 须用户确认），或省略 scope 自动选择。'])
         }
         scope = { kind: 'workspace', workspaceId: view.workspaceId }
       } else scope = selected === 'global' ? { kind: 'global' } : { kind: 'session', sessionId: view.sessionId }

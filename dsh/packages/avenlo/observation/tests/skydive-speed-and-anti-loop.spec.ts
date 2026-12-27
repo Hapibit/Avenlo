@@ -184,8 +184,10 @@ async function createSkydiveLoopFixture() {
   await ctx.plugin(observation, { enableControl: true })
   const loop = await mountChatAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('skydive-speed-test'), { provider: 'mock', model: 'mock' })
-  const pulse = ctx.get('avenloDesktopPulse') as { beginSkydiveCall: (sid: string, startedAtMs?: number) => void }
-  pulse.beginSkydiveCall(String(agent.session.id), Date.now())
+  const pulse = ctx.get('avenloDesktopPulse') as {
+    beginSkydiveCall: (sid: string, startedAtMs?: number, options?: { readonly shareScreen?: boolean }) => void
+  }
+  pulse.beginSkydiveCall(String(agent.session.id), Date.now(), { shareScreen: true })
 
   let calls = 0
   const execute = (name: string, args: Record<string, unknown> = {}) => executeSingleTool(ctx, {

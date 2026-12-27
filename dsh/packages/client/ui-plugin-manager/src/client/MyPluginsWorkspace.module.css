@@ -26,7 +26,6 @@
   box-sizing: border-box;
   padding-inline: var(--mine-start-inset);
   min-width: 0;
-  container-type: inline-size;
   border-inline-end: 0.5px solid var(--mine-divider);
 }
 

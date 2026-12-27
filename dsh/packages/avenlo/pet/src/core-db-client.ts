@@ -21,12 +21,25 @@ const MAX_OPEN_PET_DB_HANDLES = 8
 const DEFAULT_PET_DB_IDLE_CLOSE_MS = 15_000
 const MAX_CACHED_STATEMENTS = 96
 
-/** Opaque SQLite version stamp combining connection `data_version`, process-local write sequence, and handle open generation. */
+/** Filesystem identity and snapshot metadata used for external SQLite file-replacement detection. */
+export interface PetCoreDbFileIdentity {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly birthtimeNs: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+}
+
+/**
+ * Opaque SQLite version stamp combining connection `data_version`, process-local write sequence,
+ * handle open generation, and file identity.
+ */
 export interface PetCoreDbVersionStamp {
   readonly source: 'pool' | 'port'
   readonly dataVersion: number
   readonly localSeq: number
   readonly openSeq: number
+  readonly fileIdentity?: PetCoreDbFileIdentity | undefined
 }
 
 /**
@@ -124,13 +137,7 @@ export function resolvePetCoreDbPath(targetPath: string): string {
   return resolved.endsWith('.sqlite') ? resolved : join(resolved, PET_CORE_DB_FILENAME)
 }
 
-interface FileIdentity {
-  readonly dev: bigint
-  readonly ino: bigint
-  readonly birthtimeNs: bigint
-  readonly size: bigint
-  readonly mtimeNs: bigint
-}
+type FileIdentity = PetCoreDbFileIdentity
 
 interface PooledDbHandle {
   readonly key: string
@@ -171,6 +178,19 @@ function readPortLocalWriteSeq(port: AvenloCoreDbPort): number | undefined {
   if (!hasLocalWriteSeq(port)) return undefined
   const seq = port.getLocalWriteSeq()
   return Number.isFinite(seq) ? seq : undefined
+}
+
+interface FileReplaceEvictCapable {
+  evictIfFileReplaced(): boolean
+}
+
+function hasFileReplaceEvict(port: AvenloCoreDbPort): port is AvenloCoreDbPort & FileReplaceEvictCapable {
+  return 'evictIfFileReplaced' in port && typeof port.evictIfFileReplaced === 'function'
+}
+
+function evictPortIfFileReplaced(port: AvenloCoreDbPort): boolean {
+  if (!hasFileReplaceEvict(port)) return false
+  return port.evictIfFileReplaced()
 }
 
 function canonicalDbKey(filePath: string): string {
@@ -625,10 +645,17 @@ export class PetCoreDb implements AvenloCoreDbPort {
   captureVersionStamp(): PetCoreDbVersionStamp | undefined {
     if (this.closed) return undefined
     if (this.port !== undefined) {
-      const localSeq = readPortLocalWriteSeq(this.port)
-      if (localSeq === undefined) return undefined
+      const localSeqBefore = readPortLocalWriteSeq(this.port)
+      if (localSeqBefore === undefined) return undefined
+      const fileIdentityBefore = readFileIdentity(this.dbPath)
+      if (fileIdentityBefore === undefined) return undefined
       const dataVersion = this.port.getSqliteDataVersion()
-      return dataVersion > 0 ? { source: 'port', dataVersion, localSeq, openSeq: 0 } : undefined
+      if (dataVersion <= 0) return undefined
+      const localSeqAfter = readPortLocalWriteSeq(this.port)
+      if (localSeqAfter === undefined || localSeqAfter !== localSeqBefore) return undefined
+      const fileIdentityAfter = readFileIdentity(this.dbPath)
+      if (fileIdentityAfter === undefined || !sameFileSnapshot(fileIdentityBefore, fileIdentityAfter)) return undefined
+      return { source: 'port', dataVersion, localSeq: localSeqAfter, openSeq: 0, fileIdentity: fileIdentityAfter }
     }
     const handle = petDbPool.get(this.pathKey) ?? acquirePooledHandle(this.dbPath, 'readonly', this.idleCloseMs)
     if (handle === undefined) return undefined
@@ -649,9 +676,22 @@ export class PetCoreDb implements AvenloCoreDbPort {
   isVersionStampCurrent(stamp: PetCoreDbVersionStamp): boolean {
     if (this.closed) return false
     if (this.port !== undefined) {
-      if (stamp.source !== 'port') return false
-      const localSeq = readPortLocalWriteSeq(this.port)
-      return localSeq !== undefined && localSeq === stamp.localSeq && this.port.getSqliteDataVersion() === stamp.dataVersion
+      if (stamp.source !== 'port' || stamp.fileIdentity === undefined) return false
+      const localSeqBefore = readPortLocalWriteSeq(this.port)
+      if (localSeqBefore === undefined) return false
+      if (localSeqBefore !== stamp.localSeq) {
+        evictPortIfFileReplaced(this.port)
+        return false
+      }
+      const currentIdentity = readFileIdentity(this.dbPath)
+      if (currentIdentity === undefined || !sameFileSnapshot(stamp.fileIdentity, currentIdentity)) {
+        evictPortIfFileReplaced(this.port)
+        return false
+      }
+      const dataVersion = this.port.getSqliteDataVersion()
+      if (dataVersion <= 0 || dataVersion !== stamp.dataVersion) return false
+      const localSeqAfter = readPortLocalWriteSeq(this.port)
+      return localSeqAfter !== undefined && localSeqAfter === stamp.localSeq
     }
     if (stamp.source !== 'pool') return false
     const handle = petDbPool.get(this.pathKey)

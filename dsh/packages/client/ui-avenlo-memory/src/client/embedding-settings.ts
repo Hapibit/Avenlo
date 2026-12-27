@@ -105,6 +105,8 @@ export interface MemoryProfileConfig {
 
 /** Projected state of the memory embedding settings form. */
 export interface MemoryEmbeddingSettingsState extends SettingsFormShell {
+  /** Underlying config form sync status (`loading`, `ready`, or `unavailable`). */
+  readonly formStatus?: 'loading' | 'ready' | 'unavailable' | undefined
   /** Selected retrieval mode (`'lexical'` | `'local'` | `'bailian'` | `'remote'`). */
   readonly mode: MemoryEmbeddingMode
   /** Committed retrieval mode from the saved profile (`'lexical'` when unset). */
@@ -618,6 +620,7 @@ export function createMemoryEmbeddingSettings(
 
     return {
       ...shell,
+      formStatus: profile.getSnapshot().status,
       mode,
       savedMode,
       recallStrategy,

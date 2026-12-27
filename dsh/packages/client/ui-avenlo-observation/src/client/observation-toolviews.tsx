@@ -2,7 +2,8 @@
 import { memo, useCallback, useMemo, type ReactNode } from 'react'
 import {
   AvenloKeyValueCard, AvenloScriptCard, AvenloVisualCaptureCard, extractFirstTextContent,
-  extractImageAttachments, isPlainRecord, parseToolJsonObject, truncateInline,
+  extractImageAttachments, isPlainRecord, parseToolJsonObject, resolveAvenloToolStatus,
+  stripOpaqueIds, truncateInline,
   type AvenloKeyValueField, type AvenloKeyValueListItem, type AvenloToolStatus,
   type AvenloVisualBadge, type AvenloVisualImageSource,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -83,8 +84,6 @@ const VISUAL_TOOL_NAMES = new Set(['avenlo_observe_screen', 'avenlo_observe_zoom
 const MAX_VISIBLE_WINDOWS = 12
 const MAX_PTC_OUTPUT_CHARS = 1200
 const PTC_EMPTY_SENTINEL_RE = /^\(avenlo_observe_ptc\s[^)]+\)$/u
-const UUID_RE = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/giu
-const HEX64_RE = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/giu
 
 const ICON_COMPONENTS: Readonly<Record<string, (props: IconProps) => ReactNode>> = {
   avenlo_observe_screen: IconScreenshotOutlineRegular, avenlo_observe_zoom: IconSearchOutlineRegular,
@@ -192,13 +191,6 @@ function readArgText(
   return readStr(args, ...keys) ?? readPartialArg(props, ...keys)?.trim()
 }
 
-function resolveStatus(props: ObservationToolViewProps): AvenloToolStatus {
-  if (props.phase === 'preparing') return 'preparing'
-  if (props.phase === 'start') return 'running'
-  if (props.block.error?.code === 'interrupted') return 'stopped'
-  return props.block.isError ? 'error' : 'done'
-}
-
 function sanitizeVisibleText(raw: string): string {
   return raw
     .replace(/<\/?spoken>/giu, '')
@@ -219,11 +211,7 @@ function truncateMultiline(raw: string, maxChars: number): string {
 function sanitizeErrorText(raw: string): string | undefined {
   const visible = sanitizeVisibleText(raw)
   if (visible.length === 0 || visible.startsWith('{') || visible.startsWith('[')) return undefined
-  const stripped = visible
-    .replace(UUID_RE, '')
-    .replace(HEX64_RE, '')
-    .replace(/\s+/gu, ' ')
-    .trim()
+  const stripped = stripOpaqueIds(visible).replace(/\s+/gu, ' ').trim()
   return stripped.length > 0 ? truncateInline(stripped, 240) : undefined
 }
 
@@ -616,7 +604,7 @@ function buildKeyValueCardModel({ props, status, args, resultObj, t }: ParsedToo
 export const ObservationToolView = memo(function ObservationToolView(props: ObservationToolViewProps) {
   const { expanded, toggle } = props.useDisclosure()
   const { toolName, phase, inspect, loadImage, t } = props
-  const status = resolveStatus(props)
+  const status = resolveAvenloToolStatus(phase, phase === 'result' ? props.block : undefined)
   const statusKey = STATUS_LABEL_KEYS[status]
   const statusLabel = statusKey !== undefined ? t(statusKey) : undefined
   const inspectLabel = t('toolInspect')

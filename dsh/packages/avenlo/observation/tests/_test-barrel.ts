@@ -80,7 +80,11 @@ export interface ChatAgentLoopTestHarness extends Omit<AgentLoopTestHarness, 'cr
   create(
     id: Parameters<AgentLoopTestHarness['create']>[0],
     options?: Parameters<AgentLoopTestHarness['create']>[1],
-    meta?: Parameters<AgentLoopTestHarness['create']>[2] & { readonly agentPreset?: 'standard' | 'chat' },
+    meta?: Parameters<AgentLoopTestHarness['create']>[2] & {
+      readonly agentPreset?: 'standard' | 'chat' | 'super-agent' | 'minimal'
+      readonly origin?: 'subagent'
+      readonly parentSession?: Parameters<AgentLoopTestHarness['create']>[0]
+    },
   ): ReturnType<AgentLoopTestHarness['create']>
 }
 

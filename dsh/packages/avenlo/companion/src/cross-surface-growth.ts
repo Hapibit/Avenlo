@@ -23,14 +23,16 @@ import { loadCoreTombstoneMatcher } from './core-tombstone-matcher.ts'
 import { inspectCoreTables, sanitizeCrossSurfaceSnippet } from './cross-surface-sanitize.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { CompanionGenerationFailure } from './generation.ts'
-import { extractJsonObject, runAuxiliaryTextCall } from './generation-silent-helpers.ts'
-import { DEFAULT_GROWTH_AUTO_EVOLVE_EVERY } from './growth-evolution-config.ts'
-import { isDesktopDndActive, isVoiceCallActive } from './life-scheduler-probes.ts'
 import {
-  extractReasoningModelCapabilities,
-  readDefaultModelSelectionService,
-  readLlmService,
-} from './service-contracts.ts'
+  createSilentDispatchStats,
+  extractJsonObject,
+  recordSilentDispatchUsage,
+  runAuxiliaryTextCall,
+  settleSilentTokenUsage,
+  type SilentDispatchStats,
+} from './generation-silent-helpers.ts'
+import { DEFAULT_GROWTH_AUTO_EVOLVE_EVERY } from './growth-evolution-config.ts'
+import { isDesktopDndActive, isVoiceCallActive, probeAuxiliaryModelCapabilities } from './life-scheduler-probes.ts'
 import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
   findIdleRootAgent,
@@ -41,9 +43,10 @@ import {
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 import type { CompanionStore } from './store.ts'
+import type {} from './token-usage.ts'
 import type { GrowthEvolutionResult } from './types.ts'
 
-import { subscribeAvenloMemoryChanged, subscribeAvenloMemoryUpdated } from '@deepseek-ai/dsh-plugin-state'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
 
 const AUTO_FAILURE_COOLDOWN_MS = 5 * 60_000
 
@@ -60,38 +63,32 @@ async function requestCrossSurfaceGrowthJson(
   prompt: string,
   signal: AbortSignal,
   timeoutMs: number,
-  onDispatchedTokens: (tokens: number) => void,
+  stats: SilentDispatchStats,
 ): Promise<Record<string, unknown>> {
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
   const combined = AbortSignal.any([signal, timeoutSignal])
-  let totalOutputText = ''
-  let dispatchedAttempts = 0
-  try {
-    const rawText = await raceAbortSignal(
-      runAuxiliaryTextCall({
-        ctx,
-        preferredAgent,
-        slot,
-        system: '请严格输出一个合法的 JSON 对象，不要包含任何代码块或多余解释。',
-        prompt,
-        tokenBudgets: [2048, 4096],
-        signal: combined,
-        errorPrefix: 'companion: 跨端成长演化失败',
-        noModelMessage: 'companion: 当前尚未配置可用的默认模型，无法执行跨端成长演化。',
-        truncatedMessage: 'companion: 跨端成长演化输出被截断，已跳过保存。',
-        onAttempt: () => { dispatchedAttempts += 1 },
-        onOutputText: (text) => { totalOutputText += text },
-      }),
-      combined,
-      'companion: 跨端成长演化超时。',
-    )
-    combined.throwIfAborted()
-    return extractJsonObject(rawText)
-  } finally {
-    if (dispatchedAttempts > 0) {
-      onDispatchedTokens(estimateCrossSurfaceTokens(prompt, totalOutputText, dispatchedAttempts))
-    }
-  }
+  const rawText = await raceAbortSignal(
+    runAuxiliaryTextCall({
+      ctx,
+      preferredAgent,
+      slot,
+      system: '请严格输出一个合法的 JSON 对象，不要包含任何代码块或多余解释。',
+      prompt,
+      tokenBudgets: [2048, 4096],
+      signal: combined,
+      errorPrefix: 'companion: 跨端成长演化失败',
+      noModelMessage: 'companion: 当前尚未配置可用的默认模型，无法执行跨端成长演化。',
+      truncatedMessage: 'companion: 跨端成长演化输出被截断，已跳过保存。',
+      onResolvedRoute: (route) => { stats.resolvedRoute = route },
+      onAttempt: () => { stats.attempts += 1 },
+      onOutputText: (text) => { stats.outputChars += Array.from(text).length },
+      onUsage: (usage) => { recordSilentDispatchUsage(stats, usage) },
+    }),
+    combined,
+    'companion: 跨端成长演化超时。',
+  )
+  combined.throwIfAborted()
+  return extractJsonObject(rawText)
 }
 
 /** 协调跨端对话轮数累计、后台自动成长演化触发与无会话全局手动成长演化。 */
@@ -188,13 +185,13 @@ export class CrossSurfaceGrowthCoordinator {
       }, { global: true }),
     )
     this.listeners.push(
-      subscribeAvenloMemoryUpdated(ctx, () => {
+      PluginState.subscribeAvenloMemoryUpdated(ctx, () => {
         if (this.isInactive()) return
         void this.enqueueTurnSync({ desktopDelta: 0 })
       }, { global: true }),
     )
     this.listeners.push(
-      subscribeAvenloMemoryChanged(ctx, () => {
+      PluginState.subscribeAvenloMemoryChanged(ctx, () => {
         if (this.isInactive()) return
         this.purgeTombstonedDesktopSnippets()
       }, { global: true }),
@@ -373,36 +370,27 @@ export class CrossSurfaceGrowthCoordinator {
     if (arbiter === undefined) {
       throw new CompanionGenerationFailure('companion: 缺少 AttentionArbiter，已拒绝后台自动成长演化。', 'BACKGROUND_PERMIT_DENIED')
     }
-    const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx)
-      ?? readDefaultModelSelectionService(this.ctx)
-    const selection = defaultModel?.currentSelection()
-    const provider = preferredAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
-    const modelId = preferredAgent?.options.model?.trim() || selection?.model?.trim() || ''
-    const llmSvc = readLlmService(preferredAgent?.ctx) ?? readLlmService(this.ctx)
-    if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
-      throw new CompanionGenerationFailure('companion: 无法校验跨端自动成长演化模型推理能力，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
-    }
-    let hasReasoningCapability = false
-    let reasoningEfforts: readonly string[] = []
-    try {
-      const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, signal))
-      if (typeof info !== 'object' || info === null) {
-        throw new CompanionGenerationFailure('companion: 跨端自动成长演化模型元数据缺失，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
-      }
-      const caps = extractReasoningModelCapabilities(info)
-      hasReasoningCapability = caps.hasReasoningCapability
-      reasoningEfforts = caps.reasoningEfforts
-    } catch (infoError: unknown) {
-      if (signal.aborted || infoError instanceof CompanionGenerationFailure) throw infoError
-      throw new CompanionGenerationFailure('companion: 跨端自动成长演化模型元数据解析失败，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    const probed = await probeAuxiliaryModelCapabilities({
+      ctx: this.ctx,
+      slot: this.growthSlot,
+      preferredAgent,
+      signal,
+    })
+    if (!probed.ok) {
+      const detail = probed.reason === 'missing-metadata'
+        ? 'companion: 跨端自动成长演化模型元数据缺失，已拒绝执行。'
+        : probed.reason === 'resolve-failed'
+          ? 'companion: 跨端自动成长演化模型元数据解析失败，已拒绝执行。'
+          : 'companion: 无法校验跨端自动成长演化模型推理能力，已拒绝执行。'
+      throw new CompanionGenerationFailure(detail, 'BACKGROUND_PERMIT_DENIED')
     }
     const lens = preferredAgent !== undefined ? readMemorySessionLens(this.ctx, preferredAgent.session.id) : 'full'
     const permit = arbiter.acquireBackgroundLlmPermit({
       kind: 'companion-growth',
       allowReasoningModels: false,
-      modelId,
-      hasReasoningCapability,
-      reasoningEfforts,
+      modelId: probed.modelId,
+      hasReasoningCapability: probed.hasReasoningCapability,
+      reasoningEfforts: probed.reasoningEfforts,
       lens,
       estimatedTokens,
       nowMs: Date.now(),
@@ -460,7 +448,7 @@ export class CrossSurfaceGrowthCoordinator {
       const estimatedPermitTokens = Math.max(1536, estimateCrossSurfaceTokens(prompt, '', 1))
       autoReservationId = await this.acquireAutoBackgroundPermit(preferredAgent, estimatedPermitTokens, signal)
     }
-    let dispatchedTokens = 0
+    const dispatchStats = createSilentDispatchStats()
     let parsed: Record<string, unknown>
     try {
       parsed = await requestCrossSurfaceGrowthJson(
@@ -470,15 +458,26 @@ export class CrossSurfaceGrowthCoordinator {
         prompt,
         signal,
         this.timeoutMs,
-        (tokens) => { dispatchedTokens = tokens },
+        dispatchStats,
       )
     } finally {
+      const settleNow = Date.now()
+      const settled = dispatchStats.attempts > 0
+        ? settleSilentTokenUsage({ kind: 'growth', activePrompt: prompt, stats: dispatchStats, nowMs: settleNow })
+        : { arbiterBilledTokens: 0, event: null }
       if (autoReservationId !== undefined) {
         const arbiter = this.arbiter ?? this.ctx.get('avenloAttentionArbiter')
-        if (dispatchedTokens > 0) {
-          arbiter?.recordBackgroundLlmUsage(dispatchedTokens, Date.now(), autoReservationId)
+        if (settled.arbiterBilledTokens > 0) {
+          arbiter?.recordBackgroundLlmUsage(settled.arbiterBilledTokens, settleNow, autoReservationId)
         } else {
-          arbiter?.releaseBackgroundLlmPermit?.(autoReservationId, Date.now())
+          arbiter?.releaseBackgroundLlmPermit?.(autoReservationId, settleNow)
+        }
+      }
+      if (settled.event !== null) {
+        try {
+          this.ctx.emit('avenlo/token-usage-recorded', settled.event)
+        } catch (emitError: unknown) {
+          this.ctx.logger.debug('companion: emit token-usage-recorded skipped: %s', emitError)
         }
       }
     }

@@ -100,6 +100,7 @@
   min-height: 72px;
   padding: 12px;
   overflow: auto;
+  overscroll-behavior: contain;
   background: var(--dsw-alias-bg-document-preview);
 }
 
@@ -131,6 +132,13 @@
   .studyChip:hover {
     color: var(--dsw-alias-label-primary);
     border-color: var(--dsw-alias-border-l2, var(--dsw-alias-border-l3));
+  }
+}
+
+@media (pointer: coarse) {
+  .citation,
+  .studyChip {
+    min-block-size: 44px;
   }
 }
 

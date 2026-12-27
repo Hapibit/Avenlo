@@ -16,7 +16,15 @@ import {
   checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService, restoreCheckpoint,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { DecodedSessionLog } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { AgentModel, modelSelectionProjectionDefinition } from '../src/model-selection.ts'
+import {
+  AgentModel,
+  classifyUserMessageSource,
+  isAuxiliaryUserMessageSource,
+  isHumanUserMessageSource,
+  modelSelectionProjectionDefinition,
+  readModelSelectionEffortSource,
+  withEffortSource,
+} from '../src/model-selection.ts'
 
 const INITIAL = { provider: 'alpha', model: 'a0' }
 const SIGNAL = new AbortController().signal
@@ -222,6 +230,65 @@ describe('Session model selection', () => {
     expect(old).toEqual(complete)
     expect(suffix).toEqual(complete)
     expect(model.current()).toEqual(ownSelection)
+  })
+
+  it('tracks optional effortSource attribution across select, header retirement, checkpoints, and options fallback', async () => {
+    const h = await harness({
+      provider: 'alpha',
+      model: 'a0',
+      reasoningEffort: brandString<ReasoningEffortId>('high'),
+      effortSource: 'default',
+    } as AgentOptions)
+    expect(h.current()).toEqual({
+      provider: 'alpha',
+      model: 'a0',
+      reasoningEffort: brandString<ReasoningEffortId>('high'),
+      effortSource: 'default',
+    })
+    expect(readModelSelectionEffortSource(h.current())).toBe('default')
+
+    const defaultChoice = withEffortSource({
+      provider: 'beta',
+      model: 'b1',
+      reasoningEffort: brandString<ReasoningEffortId>('high'),
+    }, 'default')
+    h.agent.model.select(defaultChoice)
+    expect(h.state().pending).toEqual(defaultChoice)
+
+    // Upgrading the same route+effort from 'default' to 'user' records a distinct model/selection event.
+    const userChoice = withEffortSource(defaultChoice, 'user')
+    h.agent.model.select(userChoice)
+    expect(h.session.snapshotEvents()).toHaveLength(2)
+    expect(h.state().pending).toEqual(userChoice)
+
+    // Matching request/header retires pending and carries effortSource onto lastUsed.
+    h.header({ provider: 'beta', model: 'b1', reasoningEffort: brandString<ReasoningEffortId>('high') })
+    expect(h.state()).toEqual({ lastUsed: userChoice, pending: null })
+    expect(h.current()).toEqual(userChoice)
+
+    // Subsequent same-route/same-effort header preserves lastUsed.effortSource and survives checkpoint restore.
+    h.header({ provider: 'beta', model: 'b1', reasoningEffort: brandString<ReasoningEffortId>('high') })
+    expect(h.state().lastUsed).toEqual(userChoice)
+    const rows = checkpointRowsOf(h.ctx, h.session)
+    const restored = restoreCheckpoint(h.ctx, rows, {
+      header: h.session.header,
+      events: h.session.snapshotEvents(),
+      inheritedEventCount: h.session.inheritedEventCount,
+      eventState: 'shared-frozen',
+    })
+    expect(restored.snapshot.values.modelSelection).toEqual({ lastUsed: userChoice, next: userChoice })
+  })
+})
+
+describe('model-selection user source classifiers', () => {
+  it('classifies human, auxiliary, and external user message sources consistently', () => {
+    expect(classifyUserMessageSource({ kind: 'user' })).toEqual({ category: 'human', kind: 'user' })
+    expect(isHumanUserMessageSource({ kind: 'user' })).toBe(true)
+    expect(isAuxiliaryUserMessageSource({ kind: 'user' })).toBe(false)
+    expect(isAuxiliaryUserMessageSource({ kind: 'runtime-context' })).toBe(true)
+    expect(isAuxiliaryUserMessageSource({ kind: 'model-selection', form: 'notice' })).toBe(true)
+    expect(isAuxiliaryUserMessageSource({ kind: 'plugin-x', form: 'recall' })).toBe(true)
+    expect(classifyUserMessageSource({ kind: 'external-hook' })).toEqual({ category: 'other', kind: 'external-hook' })
   })
 })
 

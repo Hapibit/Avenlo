@@ -70,16 +70,33 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
     return { ctx, loop, pluginFiber, createRoot }
   }
 
-  it('freezes static creation-time agentPreset: registers 0 explain tools on standard/omitted preset and registers synchronously on chat', async () => {
+  it('freezes static creation-time agentPreset: registers 0 explain tools on standard/minimal/omitted/subagent and registers synchronously on chat and super-agent', async () => {
     const host = await createHost()
     const standardHandle = await createPresetRootAgent(host.ctx, 'explain-standard-1', { cwd: workspaceDir, agentPreset: 'standard' })
+    const minimalHandle = await createPresetRootAgent(host.ctx, 'explain-minimal-1', { cwd: workspaceDir, agentPreset: 'minimal' })
     const defaultHandle = await createPresetRootAgent(host.ctx, 'explain-default-1', { cwd: workspaceDir })
     const chatHandle = await createPresetRootAgent(host.ctx, 'explain-chat-1', { cwd: workspaceDir, agentPreset: 'chat' })
-    cleanups.push(() => standardHandle.dispose(), () => defaultHandle.dispose(), () => chatHandle.dispose())
+    const superHandle = await createPresetRootAgent(host.ctx, 'explain-super-1', { cwd: workspaceDir, agentPreset: 'super-agent' })
+    const superSubHandle = await host.ctx.agents.create({
+      sessionId: SessionId('explain-super-sub-1'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { cwd: workspaceDir, agentPreset: 'super-agent', parentSession: superHandle.agent.session.id, origin: 'subagent' },
+    })
+    cleanups.push(
+      () => standardHandle.dispose(),
+      () => minimalHandle.dispose(),
+      () => defaultHandle.dispose(),
+      () => chatHandle.dispose(),
+      () => superHandle.dispose(),
+      () => superSubHandle.dispose(),
+    )
 
     expect(standardHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, standardHandle.agent)).toBeUndefined()
+    expect(minimalHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, minimalHandle.agent)).toBeUndefined()
     expect(defaultHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, defaultHandle.agent)).toBeUndefined()
+    expect(superSubHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, superSubHandle.agent)).toBeUndefined()
     expect(chatHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, chatHandle.agent)).toBeDefined()
+    expect(superHandle.agent.ctx.tools.get(EXPLAIN_TOOL_NAME, superHandle.agent)).toBeDefined()
   })
 
   it('registers avenlo_explain_widget on chat root Agents only, writes zero workspace files, and projects deterministic meta', async () => {

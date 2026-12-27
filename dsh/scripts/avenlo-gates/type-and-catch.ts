@@ -250,8 +250,19 @@ function classifyTrivialReturnExpression(
   catchParamName?: string,
 ): 'empty-block' | 'silent-return' | undefined {
   const inner = unwrapTypeWrappers(expr)
-  if (inner.kind === ts.SyntaxKind.NullKeyword) return 'silent-return'
+  if (
+    inner.kind === ts.SyntaxKind.NullKeyword
+    || inner.kind === ts.SyntaxKind.FalseKeyword
+    || inner.kind === ts.SyntaxKind.TrueKeyword
+  ) {
+    return 'silent-return'
+  }
   if (ts.isIdentifier(inner) && inner.text === 'undefined') return 'silent-return'
+  if ((ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) && inner.text === '') {
+    return 'silent-return'
+  }
+  if (ts.isNumericLiteral(inner) && Number(inner.text) === 0) return 'silent-return'
+  if (ts.isArrayLiteralExpression(inner) && inner.elements.length === 0) return 'silent-return'
   if (isPureVoidNoopExpression(inner)) {
     const arg = ts.isVoidExpression(inner) ? unwrapTypeWrappers(inner.expression) : undefined
     if (catchParamName !== undefined && arg !== undefined && ts.isIdentifier(arg) && arg.text === catchParamName) {
@@ -383,7 +394,7 @@ export function findEmptyCatchViolationsFromAst(
           file: norm,
           line: lineOf(sf, handler),
           rule: 'no-empty-catch-in-avenlo',
-          what: 'Avenlo source must not swallow rejections with .catch(() => undefined | null | void 0); narrow expected error codes or log explicitly',
+          what: "Avenlo source must not swallow rejections with .catch(() => undefined | null | void 0 | false | true | '' | 0 | []); narrow expected error codes or log explicitly",
         })
       } else if (
         handler !== undefined

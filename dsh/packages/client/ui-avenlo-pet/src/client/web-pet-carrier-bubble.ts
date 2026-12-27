@@ -2,67 +2,38 @@
 import type {
   PetBubbleAction,
   PetBubbleCapsule,
-  PetDesktopApi,
-  PetDesktopCommand,
   PetDesktopEvent,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
-
-/** Notice payload accepted by `PetDesktopApi.notice`. */
-export type PetDesktopNotice = Parameters<PetDesktopApi['notice']>[0]
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
-import type { PetKey } from './locales.ts'
 import { chooseEvent, chooseExplainReactionAction } from './schedule.ts'
 import { randomUUID } from './uuid.ts'
-import { resolveBubblePlacement } from './web-pet-carrier-layout.ts'
+import {
+  bubblePriority,
+  createBubbleCapsuleEl,
+  createBubbleCloseButton,
+  createBubbleSpeechBar,
+  formatFriendlyNotice,
+  MAX_WHISPER_TTL_MS,
+  REMINDER_TTL_MS,
+  WORK_STATE_LOCALE_KEYS,
+  type ActiveWorkState,
+  type PetCopy,
+  type PetDesktopNotice,
+  type PetWorkCommandState,
+} from './web-pet-carrier-bubble-dom.ts'
+import { getRightbarAvoidanceWidthFromDom } from './web-pet-carrier-geometry.ts'
+import { getComposerAvoidanceRect, resolveBubblePlacement } from './web-pet-carrier-layout.ts'
 
-/** Localized copy dictionary keyed by `PetKey`. */
-export type PetCopy = Record<PetKey, string>
-
-/** Work state values accepted by carrier `work` commands. */
-export type PetWorkCommandState = Extract<PetDesktopCommand, { kind: 'work' }>['state']
-
-/** Non-idle work states that display work status bubbles. */
-export type ActiveWorkState = Exclude<PetWorkCommandState, 'idle'>
-
-/** Maximum whisper bubble TTL in milliseconds. */
-export const MAX_WHISPER_TTL_MS = 6000
-
-/** Default reminder and todo bubble TTL in milliseconds. */
-export const REMINDER_TTL_MS = 10_000
-
-/** Locale keys corresponding to active work bubble states. */
-export const WORK_STATE_LOCALE_KEYS: Record<ActiveWorkState, PetKey> = {
-  thinking: 'webWorkThinking',
-  working: 'webWorkWorking',
-  result: 'webWorkResult',
-  waiting: 'webWorkWaiting',
-  success: 'webWorkSuccess',
-  error: 'webWorkError',
-}
-
-/**
- * Map raw voice/network notice errors to localized user-friendly copy.
- * @param raw Raw notice or error text.
- * @param copy Localized Web pet copy table.
- * @returns Trimmed user-facing copy, or empty string when input is blank.
- */
-export function formatFriendlyNotice(raw: string, copy: PetCopy): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  if (/api[\s_-]*key|dashscope|aliyun.*key|key\s+is\s+not\s+configured|not\s+configured.*key|\bunauthorized\b|\b401\b/i.test(trimmed)) {
-    return copy.webNoticeNeedApiKey
-  }
-  if (/workspace[\s_-]*id|workspace.*(?:missing|not\s+configured|required)/i.test(trimmed)) {
-    return copy.webNoticeNeedWorkspaceId
-  }
-  if (/notallowederror|permission\s+denied|notfounderror|requested\s+device\s+not\s+found|getusermedia|microphone/i.test(trimmed)) {
-    return copy.webNoticeNeedMicPermission
-  }
-  if (/^通话失败：\s*[\x20-\x7e]+$/u.test(trimmed) || /^(?:error:|typeerror:|networkerror|failed\s+to\s+fetch)/i.test(trimmed)) {
-    return copy.webNoticeVoiceUnavailable
-  }
-  return trimmed
-}
+export {
+  formatFriendlyNotice,
+  MAX_WHISPER_TTL_MS,
+  REMINDER_TTL_MS,
+  WORK_STATE_LOCALE_KEYS,
+  type ActiveWorkState,
+  type PetCopy,
+  type PetDesktopNotice,
+  type PetWorkCommandState,
+} from './web-pet-carrier-bubble-dom.ts'
 
 /** Interactive chip descriptor rendered inside a Web pet bubble. */
 export interface WebBubbleChipSpec {
@@ -102,6 +73,8 @@ export interface WebPetBubbleHost {
   openDock(): void
   scheduleCloseDock(delayMs?: number): void
   playClipAndReturnToBase(clipName: string): void
+  getLeftSidebarWidth?: () => number
+  getRightbarWidth?: () => number
   onStopSpeech?: () => void
   onReplaySpeech?: () => void
 }
@@ -122,16 +95,6 @@ export interface WebPetBubbleController {
   handleNotice(request: PetDesktopNotice, tokenField: string | undefined): void
   dispose(): void
 }
-
-function bubblePriority(kind: string | undefined): number {
-  if (kind === 'call') return 5
-  if (kind === 'interactive' || kind === 'todo' || kind === 'reminder') return 4
-  if (kind === 'speech') return 3
-  if (kind === 'work') return 1
-  return kind === undefined ? 0 : 2
-}
-
-const SVG_NS = 'http://www.w3.org/2000/svg'
 
 /**
  * Create the bubble DOM element, hover/hold tracking, and notice controller for one pet slot.
@@ -165,71 +128,46 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     if (parent === null) return
     const spriteEl = parent.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')
       ?? parent.querySelector<HTMLElement>('.avenlo-web-pet-stage')
-    const composer = typeof document !== 'undefined'
-      ? document.querySelector<HTMLElement>('[data-composer-card]')
-      : null
+    const bubbleRect = bubble.getBoundingClientRect()
     const resolved = resolveBubblePlacement({
       rootRect: parent.getBoundingClientRect(),
       spriteRect: spriteEl?.getBoundingClientRect(),
-      composerRect: composer?.getBoundingClientRect(),
+      composerRect: getComposerAvoidanceRect(),
+      bubbleRect: bubbleRect.width > 0 && bubbleRect.height > 0 ? bubbleRect : undefined,
       bubbleWidth: bubble.offsetWidth > 0 ? bubble.offsetWidth : 280,
       bubbleHeight: bubble.offsetHeight > 0 ? bubble.offsetHeight : 108,
       viewportWidth: typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280,
+      viewportHeight: typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800,
+      leftSidebarWidth: host.getLeftSidebarWidth?.(),
+      rightbarWidth: host.getRightbarWidth?.() ?? getRightbarAvoidanceWidthFromDom(),
     })
+    if (resolved.collapsed) bubble.dataset.composerBlocked = 'true'
+    else delete bubble.dataset.composerBlocked
     if (resolved.placement !== undefined) bubble.dataset.placement = resolved.placement
     else delete bubble.dataset.placement
     if (resolved.align !== undefined) bubble.dataset.align = resolved.align
     else delete bubble.dataset.align
-    if (resolved.sideRightPx !== undefined) {
-      bubble.style.setProperty('--avenlo-bubble-side-right', `${String(resolved.sideRightPx)}px`)
-    } else {
-      bubble.style.removeProperty('--avenlo-bubble-side-right')
-    }
-    if (resolved.sideLeftPx !== undefined) {
-      bubble.style.setProperty('--avenlo-bubble-side-left', `${String(resolved.sideLeftPx)}px`)
-    } else {
-      bubble.style.removeProperty('--avenlo-bubble-side-left')
-    }
+    if (resolved.sideRightPx !== undefined) bubble.style.setProperty('--avenlo-bubble-side-right', `${String(resolved.sideRightPx)}px`)
+    else bubble.style.removeProperty('--avenlo-bubble-side-right')
+    if (resolved.sideLeftPx !== undefined) bubble.style.setProperty('--avenlo-bubble-side-left', `${String(resolved.sideLeftPx)}px`)
+    else bubble.style.removeProperty('--avenlo-bubble-side-left')
   }
 
-  const createCloseButton = (): HTMLButtonElement => {
-    const btn = document.createElement('button')
-    btn.type = 'button'
-    btn.className = 'avenlo-web-pet-bubble-close'
-    btn.dataset.petBubbleClose = ''
-    btn.setAttribute('aria-label', copy.webBubbleClose)
-    const svg = document.createElementNS(SVG_NS, 'svg')
-    svg.setAttribute('aria-hidden', 'true')
-    svg.setAttribute('width', '10')
-    svg.setAttribute('height', '10')
-    svg.setAttribute('viewBox', '0 0 10 10')
-    svg.setAttribute('fill', 'none')
-    const path = document.createElementNS(SVG_NS, 'path')
-    path.setAttribute('d', 'M2.2 2.2L7.8 7.8M7.8 2.2L2.2 7.8')
-    path.setAttribute('stroke', 'currentColor')
-    path.setAttribute('stroke-width', '1.4')
-    path.setAttribute('stroke-linecap', 'round')
-    svg.appendChild(path)
-    btn.appendChild(svg)
-    btn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-    btn.addEventListener('click', (event) => {
-      event.stopPropagation()
-      const dismissedNoticeId = activeNoticeId?.trim()
-      if (bubble.dataset.kind === 'speech' || activeSpeechPhase !== 'idle') {
-        host.onStopSpeech?.()
-      }
-      hide()
-      if (dismissedNoticeId !== undefined && dismissedNoticeId.startsWith('proactive-')) {
-        host.emitWithOwner({
-          type: 'bubble-action',
-          generation: host.slotState.generation,
-          actionId: 'dismiss',
-          noticeId: dismissedNoticeId,
-        })
-      }
-    })
-    return btn
-  }
+  const createCloseButton = (): HTMLButtonElement => createBubbleCloseButton(copy.webBubbleClose, () => {
+    const dismissedNoticeId = activeNoticeId?.trim()
+    if (bubble.dataset.kind === 'speech' || activeSpeechPhase !== 'idle') {
+      host.onStopSpeech?.()
+    }
+    hide()
+    if (dismissedNoticeId !== undefined && dismissedNoticeId.startsWith('proactive-')) {
+      host.emitWithOwner({
+        type: 'bubble-action',
+        generation: host.slotState.generation,
+        actionId: 'dismiss',
+        noticeId: dismissedNoticeId,
+      })
+    }
+  })
 
   const removeSpeechBar = (): void => {
     if (speechBarEl !== undefined) {
@@ -247,71 +185,13 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
       || bubble.dataset.kind === 'work'
       || bubble.querySelector('[data-pet-bubble-action="replay-speech"]') !== null
     )) return
-    const bar = document.createElement('div')
-    bar.className = 'avenlo-web-pet-bubble-speechbar'
-    bar.dataset.petSpeechBar = phase
-    if (phase === 'preparing' || phase === 'speaking') {
-      const status = document.createElement('span')
-      status.className = 'avenlo-web-pet-bubble-speech-status'
-      if (phase === 'speaking') {
-        const wave = document.createElement('span')
-        wave.className = 'avenlo-web-pet-speech-wave'
-        wave.setAttribute('aria-hidden', 'true')
-        for (let i = 0; i < 3; i += 1) {
-          const barEl = document.createElement('span')
-          barEl.className = 'avenlo-web-pet-speech-wave-bar'
-          wave.appendChild(barEl)
-        }
-        const label = document.createElement('span')
-        label.textContent = copy.webSpeechSpeaking
-        status.append(wave, label)
-      } else {
-        const dot = document.createElement('span')
-        dot.className = 'avenlo-web-pet-bubble-speech-dot'
-        dot.setAttribute('aria-hidden', 'true')
-        const label = document.createElement('span')
-        label.textContent = copy.webSpeechPreparing
-        status.append(dot, label)
-      }
-      const stopBtn = document.createElement('button')
-      stopBtn.type = 'button'
-      stopBtn.className = 'avenlo-web-pet-btn avenlo-web-pet-bubble-speech-btn'
-      stopBtn.dataset.petSpeechStop = ''
-      const stopIcon = document.createElementNS(SVG_NS, 'svg')
-      stopIcon.setAttribute('aria-hidden', 'true')
-      stopIcon.setAttribute('width', '8')
-      stopIcon.setAttribute('height', '8')
-      stopIcon.setAttribute('viewBox', '0 0 8 8')
-      stopIcon.setAttribute('fill', 'currentColor')
-      const stopRect = document.createElementNS(SVG_NS, 'rect')
-      stopRect.setAttribute('x', '1')
-      stopRect.setAttribute('y', '1')
-      stopRect.setAttribute('width', '6')
-      stopRect.setAttribute('height', '6')
-      stopRect.setAttribute('rx', '1.4')
-      stopIcon.appendChild(stopRect)
-      const stopText = document.createElement('span')
-      stopText.textContent = copy.webSpeechStop
-      stopBtn.append(stopIcon, stopText)
-      stopBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      stopBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        host.onStopSpeech?.()
-      })
-      bar.append(status, stopBtn)
-    } else if (canReplay) {
-      const replayBtn = document.createElement('button')
-      replayBtn.type = 'button'
-      replayBtn.className = 'avenlo-web-pet-btn avenlo-web-pet-bubble-speech-btn'
-      replayBtn.dataset.petSpeechReplay = ''
-      replayBtn.textContent = copy.webSpeechReplay
-      replayBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      replayBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        host.onReplaySpeech?.()
-      })
-      bar.append(replayBtn)
-    }
+    const bar = createBubbleSpeechBar({
+      phase,
+      canReplay,
+      copy,
+      ...(host.onStopSpeech === undefined ? {} : { onStopSpeech: host.onStopSpeech }),
+      ...(host.onReplaySpeech === undefined ? {} : { onReplaySpeech: host.onReplaySpeech }),
+    })
     speechBarEl = bar
     bubble.appendChild(bar)
     syncBubblePlacement()
@@ -339,6 +219,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     delete bubble.dataset.workState
     delete bubble.dataset.placement
     delete bubble.dataset.align
+    delete bubble.dataset.composerBlocked
     bubble.style.removeProperty('--avenlo-bubble-side-right')
     bubble.style.removeProperty('--avenlo-bubble-side-left')
   }
@@ -351,15 +232,6 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
       bubbleTimer = undefined
       hide()
     }, durationMs)
-  }
-
-  const createCapsuleEl = (capsule: PetBubbleCapsule | undefined): HTMLSpanElement | undefined => {
-    if (capsule === undefined) return undefined
-    const badge = document.createElement('span')
-    badge.className = `avenlo-web-pet-bubble-capsule is-tone-${capsule.tone}`
-    badge.dataset.petBubbleCapsule = capsule.tone
-    badge.textContent = capsule.label
-    return badge
   }
 
   const show = (
@@ -377,7 +249,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     bubbleInteractiveLock = false
     visibleReminderId = undefined
     activeNoticeId = noticeId
-    const capsuleEl = createCapsuleEl(capsule)
+    const capsuleEl = createBubbleCapsuleEl(capsule)
     removeSpeechBar()
     const closeBtn = createCloseButton()
     if (capsuleEl !== undefined) {
@@ -629,7 +501,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     bubbleInteractiveLock = true
     const hasLockedVoiceCapture = chips.some(chip => chip.id === 'voice-reply-send' || chip.id === 'voice-reply-cancel')
     const closeBtn = hasLockedVoiceCapture ? undefined : createCloseButton()
-    const capsuleEl = createCapsuleEl(capsule)
+    const capsuleEl = createBubbleCapsuleEl(capsule)
     const content = document.createElement('span')
     content.className = 'avenlo-web-pet-bubble-text'
     content.textContent = formatFriendlyNotice(text, copy) || text

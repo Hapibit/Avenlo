@@ -341,6 +341,7 @@ export interface DshLlmServiceLike {
     readonly maxTokens: number
     readonly reasoningEffort?: string | undefined
     readonly systemPrompt?: string | undefined
+    readonly signal?: AbortSignal | undefined
   }): Promise<{ readonly text: string; readonly finishReason?: string | undefined; readonly reasoningTokens?: number | undefined }>
 }
 /** Host attachment admission gate ensuring multimodal payloads pass size/MIME checks. */

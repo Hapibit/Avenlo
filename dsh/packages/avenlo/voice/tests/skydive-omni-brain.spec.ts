@@ -614,7 +614,7 @@ describe('SkydiveOmniBrain (Omni-led tool admission)', () => {
       },
     }
     const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, ctx: hostCtx, turnSettleMs: 60 })
-    const call = await registry.start({ sessionId: 'omni-merged-and-greet', skydive: true })
+    const call = await registry.start({ sessionId: 'omni-merged-and-greet', skydive: true, shareScreen: true })
     const transcripts: Array<{ role: string; text: string; final: boolean }> = []
     const off = call.subscribe((ev) => {
       if (ev.type === 'transcript' && ev.transcript) transcripts.push(ev.transcript)

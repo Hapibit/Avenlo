@@ -21,6 +21,7 @@ import {
 } from './material.ts'
 import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
 import type { GraphSessionStore } from './session-store.ts'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
 const MINIMAP_MIN_WIDTH_PX = 880
@@ -265,7 +266,8 @@ export function useGraphCanvasInteractions(
         if (!addMaterial(makeFile(input, content), point, target, attachment) && isSameSessionTarget()) {
           store.setStatus({ key: 'attachmentFailed' })
         }
-      } catch {
+      } catch (error: unknown) {
+        reportOptionalGraphError('dropFiles', error, signal)
         if (!isAborted(signal) && isSameSessionTarget()) {
           store.setStatus({ key: 'attachmentFailed' })
         }

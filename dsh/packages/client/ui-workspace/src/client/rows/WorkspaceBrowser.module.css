@@ -235,6 +235,11 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+.searchExpanded:has(.searchInput:focus-visible) {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
 .searchButton {
   flex: none;
   display: inline-flex;
@@ -312,13 +317,19 @@
 }
 
 /* Rail variant (own .rail class from the wide owner prop — the region never
-   reads the shell's class names): the two icon controls stack as 36x36
-   circles matching the shell's rail rhythm. Both use the rail's shared base
-   left anchor so the outer shell can translate the whole region uniformly. */
+   reads the shell's class names): the two icon controls stack as 34x34
+   buttons matching the shell's two-pane rail rhythm. Both use the rail's shared
+   base left anchor so the outer shell can translate the whole region uniformly. */
+.root.rail {
+  width: 100%;
+  align-items: center;
+}
+
 .rail .sectionHeader {
+  height: 34px;
   gap: 0;
   padding-left: 0;
-  margin-bottom: 12px;
+  margin-bottom: 6px;
   justify-content: flex-start;
 }
 
@@ -327,36 +338,37 @@
 }
 
 .rail .iconButton {
-  width: 36px;
-  height: 36px;
-  /* Rail hovers share the shell rail's 12px rounding. */
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-primary);
+  width: 34px;
+  height: 34px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-menu-icon);
 }
 
 .rail .search {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   padding: 0;
-  margin: 0 0 12px;
+  margin: 0 0 6px;
   gap: 0;
   /* The collapsed search frame clips its button's hover, so it must carry the
-     rail's 12px rounding itself. */
-  border-radius: var(--dsw-radius-md);
+     rail's rounding itself. */
+  border-radius: var(--dsw-radius-sm);
   border-color: transparent;
   background: transparent;
 }
 
 .rail .searchButton {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-primary);
+  width: 34px;
+  height: 34px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-menu-icon);
 }
 
 @media (hover: hover) {
+  .rail .iconButton:hover,
   .rail .searchButton:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
   }
 }
 
@@ -614,6 +626,11 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.renameInput:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
 .renameInput:disabled {
   color: var(--dsw-alias-label-dimmed);
 }
@@ -649,6 +666,17 @@
 }
 
 @media (pointer: coarse) {
+  .rail .sectionHeader {
+    min-height: 44px;
+  }
+
+  .rail .iconButton,
+  .rail .search,
+  .rail .searchButton {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   .searchInput,
   .renameInput {
     font-size: 16px;

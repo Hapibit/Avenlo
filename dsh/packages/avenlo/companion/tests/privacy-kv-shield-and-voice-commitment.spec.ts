@@ -227,7 +227,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(JSON.stringify(normalExpr1)).toContain('深夜写代码时偏爱先听一段轻爵士')
     expect(JSON.stringify(normalExpr1?.['duePromises'])).toContain('跨会话主人界面到期承诺')
     expect(normalExpr1?.['relationship']).toBeDefined()
-    expect(digestReads).toBe(1)
+    expect(digestReads).toBe(0)
 
     // 2. Incognito root turn causes ZERO global pluginState rewrites, sees growth: [] in <current_plugin_state>,
     //    and strips subjectiveInsights, duePromises, relationship, & digest reads in <companion_expression>

@@ -1,6 +1,7 @@
 /** Profile draft state, validation, and optimistic save hook for the pet settings page. */
-import { useEffect, useMemo, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, type RefObject } from 'react'
 import type { PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
+import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { PetKey } from './locales.ts'
 import type { PetPageFeedbackScope } from './pet-page-handlers.ts'
 import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
@@ -11,6 +12,43 @@ import {
   type WhisperIntervalDraft,
 } from './PetProactiveSection.tsx'
 import type { PetCollectionView } from './types.ts'
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    /** Optimistic pet or collection revision does not match persisted state. */
+    'pet/revision-conflict': Record<string, never>
+  }
+}
+
+const PET_REVISION_CONFLICT_CODE = 'pet/revision-conflict'
+
+function hasPetRevisionConflictCode(value: unknown): boolean | undefined {
+  const remote = remoteErrorOf(value)
+  if (remote !== undefined) return remote.code === PET_REVISION_CONFLICT_CODE
+  if (typeof value === 'object' && value !== null && 'code' in value && typeof value.code === 'string') {
+    return value.code === PET_REVISION_CONFLICT_CODE
+  }
+  return undefined
+}
+
+/**
+ * Determine whether a failed pet mutation represents an optimistic revision conflict.
+ * Prefers the structured Typert Remote error code (`pet/revision-conflict`), including
+ * plain-record errors wrapped in `Error.cause`, and falls back to the legacy message
+ * only when no structured code is present.
+ * @param error - Unknown thrown error from a pet RPC call.
+ * @returns `true` when the error indicates a pet or collection revision conflict.
+ */
+export function isPetRevisionConflictError(error: unknown): boolean {
+  const direct = hasPetRevisionConflictCode(error)
+  if (direct !== undefined) return direct
+  if (typeof error === 'object' && error !== null && 'cause' in error) {
+    const caused = hasPetRevisionConflictCode(error.cause)
+    if (caused !== undefined) return caused
+  }
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return message.includes('revision conflict')
+}
 
 function sanitizeGreetingLine(raw: string): string {
   let cleaned = ''
@@ -51,13 +89,23 @@ export function usePetProfileDraft({
   run,
 }: UsePetProfileDraftOptions) {
   const [profileEdit, setProfileEdit] = usePetDraft<PetProfile | null>(petId, null)
-  const [profileBaseRevision, setProfileBaseRevision] = usePetDraft<number | null>(petId, null)
+  const [profileBaseRevision, setProfileBaseRevisionRaw] = usePetDraft<number | null>(petId, null)
   const [profileBaseSnapshot, setProfileBaseSnapshot] = usePetDraft<string | null>(petId, null)
   const [intervalEdit, setIntervalEdit] = usePetDraft<WhisperIntervalDraft | null>(petId, null)
   const [sizePxText, setSizePxTextDraft] = usePetDraft<string | null>(petId, null)
   const [numericProfileDrafts, setNumericProfileDrafts] = usePetDraft<Partial<Record<'sizePercent' | 'offsetX' | 'offsetY', string>>>(petId, {})
   const [gridDrafts, setGridDrafts] = usePetDraft<Partial<Record<string, string>>>(petId, {})
   const [followCompanion, setFollowCompanion] = usePetDraft<boolean>(petId, false)
+  const [rawRevisionConflict, setRevisionConflict] = usePetDraft<boolean>(petId, false)
+
+  const setProfileBaseRevision = useCallback((value: number | null): void => {
+    setProfileBaseRevisionRaw(value)
+    if (value === null) setRevisionConflict(false)
+  }, [setProfileBaseRevisionRaw, setRevisionConflict])
+
+  const clearRevisionConflict = useCallback((): void => {
+    setRevisionConflict(false)
+  }, [setRevisionConflict])
 
   const currentRevision = data?.revision ?? null
   const currentProfile = data?.profile
@@ -97,11 +145,12 @@ export function usePetProfileDraft({
       && currentRevision !== profileBaseRevision
       && currentProfileSnapshot === profileBaseSnapshot
     ) {
-      setProfileBaseRevision(currentRevision)
+      setProfileBaseRevisionRaw(currentRevision)
+      setRevisionConflict(false)
     }
   }, [
     currentRevision, currentProfileSnapshot, profileBaseRevision,
-    profileBaseSnapshot, setProfileBaseRevision,
+    profileBaseSnapshot, setProfileBaseRevisionRaw, setRevisionConflict,
   ])
 
   useEffect(() => {
@@ -233,23 +282,30 @@ export function usePetProfileDraft({
       : (profileBaseRevision ?? data.revision)
     const baseSnapshot = profileBaseSnapshot
     void run(async (signal) => {
+      setRevisionConflict(false)
       try {
         await writeProfile(profile, baseRevision, signal)
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
         const latest = latestDataRef.current
         if (
-          message.includes('revision conflict')
+          isPetRevisionConflictError(error)
           && latest !== undefined
           && baseSnapshot !== null
           && latest.revision !== baseRevision
           && JSON.stringify(latest.profile) === baseSnapshot
         ) {
-          await writeProfile(profile, latest.revision, signal)
+          try {
+            await writeProfile(profile, latest.revision, signal)
+          } catch (retryError) {
+            setRevisionConflict(isPetRevisionConflictError(retryError))
+            throw retryError
+          }
         } else {
+          setRevisionConflict(isPetRevisionConflictError(error))
           throw error
         }
       }
+      setRevisionConflict(false)
       if (profile.name !== companionNameValue) setFollowCompanion(false)
       setProfileEdit(null)
       setSizePxTextDraft(null)
@@ -266,6 +322,8 @@ export function usePetProfileDraft({
     setProfileEdit,
     profileBaseRevision,
     setProfileBaseRevision,
+    revisionConflict: rawRevisionConflict && profileBaseRevision !== null,
+    clearRevisionConflict,
     profileBaseSnapshot,
     setProfileBaseSnapshot,
     intervalEdit,

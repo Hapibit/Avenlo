@@ -3,17 +3,16 @@ import type { PetDesktopApi, PetDesktopAsset, PetDesktopEvent } from '@deepseek-
 import type { PetAsset, PetCompanionState, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { selectFeedingActionsForTreat, selectPreferredFeedingActions } from './schedule.ts'
-import { randomUUID } from './uuid.ts'
 import { watchPetWithRetry } from './watch-retry.ts'
+import { createPetBridgeBubbleActionsController } from './desktop-bridge-bubble-actions.ts'
 import { createPetBridgePlacementController } from './desktop-bridge-placement.ts'
 import { createPetBridgeRequestController } from './desktop-bridge-requests.ts'
-import { createPetBridgeSpeechController, prefillComposerFromExplainDraft } from './desktop-bridge-speech.ts'
+import { createPetBridgeSpeechController } from './desktop-bridge-speech.ts'
 import { createPetBridgeTactileController } from './desktop-bridge-tactile.ts'
 import { createPetBridgeTodoActionsController } from './desktop-bridge-todo-actions.ts'
 import { createPetBridgeVoiceController } from './desktop-bridge-voice.ts'
 import {
   buildCompanionStateCommand,
-  formatPetLocaleCopy,
   mapWithConcurrency,
   reportOptionalBridgeFailure,
   sanitizeNoticeText,
@@ -77,6 +76,70 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const isVideoMime = (mime: unknown): mime is PetAsset['mime'] => mime === 'video/webm' || mime === 'video/quicktime'
   const lifetime = new AbortController()
   const cancelled = () => lifetime.signal.aborted
+  interface CachedAssetEntry {
+    readonly promise: Promise<PetDesktopAsset>
+    readonly signal: AbortSignal
+    settled?: PetDesktopAsset
+  }
+  interface LazyProjectionAssets {
+    readonly header: {
+      readonly generation: number
+      readonly requestId: string
+      readonly appearanceId: string
+      readonly appearanceVersion: string
+      readonly appearanceRevision: number
+    }
+    readonly catalog: Awaited<ReturnType<typeof remote.catalog>>
+    readonly actionsByName: ReadonlyMap<string, Pick<PetDesktopAsset, 'name' | 'role'>>
+    readonly loaded: Map<string, PetDesktopAsset>
+    lazySeq: number
+    syncChain: Promise<void>
+  }
+  const assetCache = new Map<string, CachedAssetEntry>()
+  const lazyAssetsByProjection = new WeakMap<BridgeProjection, LazyProjectionAssets>()
+  const pendingLazyPrepare = new Map<string, { generation: number; revision: number; onPrepared: (ok: boolean) => void }>()
+  const pendingLazyActivate = new Map<string, { generation: number; revision: number; onActivated: (ok: boolean) => void }>()
+  const loadAssetCached = (
+    id: string,
+    version: string,
+    revision: number,
+    action: Pick<PetDesktopAsset, 'name' | 'role'>,
+    signal: AbortSignal,
+  ): Promise<PetDesktopAsset> => {
+    const cacheKey = `${id}\0${version}\0${String(revision)}\0${action.name}`
+    const existing = assetCache.get(cacheKey)
+    if (existing !== undefined) {
+      if (existing.settled !== undefined) {
+        const settled = existing.settled
+        return Promise.resolve(settled.role === action.role ? settled : { ...settled, role: action.role })
+      }
+      if (!existing.signal.aborted) {
+        return existing.promise.then(resolved => (
+          resolved.role === action.role ? resolved : { ...resolved, role: action.role }
+        ))
+      }
+    }
+    const promise = (async () => {
+      const asset = await remote.asset(id, version, action.name, signal)
+      if (!isVideoMime(asset.mime)) throw new Error('Unsupported pet video type')
+      const resolved: PetDesktopAsset = {
+        name: action.name,
+        role: action.role,
+        mime: asset.mime,
+        dataBase64: asset.dataBase64,
+        digest: asset.digest,
+      }
+      return resolved
+    })()
+    const entry: CachedAssetEntry = { signal, promise }
+    assetCache.set(cacheKey, entry)
+    void promise.then((resolved) => {
+      if (assetCache.get(cacheKey) === entry) entry.settled = resolved
+    }, () => {
+      if (assetCache.get(cacheKey) === entry) assetCache.delete(cacheKey)
+    })
+    return promise
+  }
   const voiceParticipant = petId === undefined ? undefined : voiceCoordinator?.participant(petId)
   let view: PetView | undefined
   let projection: BridgeProjection | undefined
@@ -303,11 +366,37 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     queryBalance,
     onError,
   })
+  const enterManualBubbleSleep = async (item: BridgeProjection | undefined): Promise<void> => {
+    if (item === undefined || !current(item) || !item.activated) return
+    manualBubbleSleep = true
+    if (softSleeping) return
+    softSleeping = true
+    speechCtrl.cancelWhisper()
+    void desktop.command({ kind: 'soft-sleep', generation: item.generation, sleeping: true }).catch(onError)
+    const submitSleep = remote.recordSleep
+    if (submitSleep !== undefined) {
+      const scope = selectedInteractionScope()
+      const nextOrdinal = (sleepOrdinalByGen.get(item.generation) ?? 0) + 1
+      sleepOrdinalByGen.set(item.generation, nextOrdinal)
+      await projectOptionalSessionInteraction(scope, item.generation, (session, signal) =>
+        submitSleep(session, item.generation, nextOrdinal, true, signal))
+    }
+  }
+  const bubbleActionsCtrl = createPetBridgeBubbleActionsController({
+    petId, fallbackPetId: LEGACY_PET_ID, desktop, remote, t, lifetimeSignal: lifetime.signal,
+    focusSessionOnQuickChat, cancelled, currentSession, openSession, prefillComposer,
+    selectedInteractionScope, todoActionsCtrl, speechCtrl, tactileCtrl, voiceCtrl, requestCtrl,
+    handleCallEvent, enterManualBubbleSleep, onError,
+  })
   const cancelProjection = (): void => {
     requestCtrl.cancelAll()
     voiceCtrl.cancelEphemeralVoiceTurn()
     speechCtrl.stopSpeech('pet projection retired')
     const old = projection
+    for (const pending of pendingLazyPrepare.values()) pending.onPrepared(false)
+    pendingLazyPrepare.clear()
+    for (const pending of pendingLazyActivate.values()) pending.onActivated(false)
+    pendingLazyActivate.clear()
     if (old?.sent && !old.activated && !old.activationRequested && !old.rejected) {
       void desktop.discard({ generation: old.generation, requestId: old.requestId, appearanceRevision: old.revision }).catch(onError)
     }
@@ -436,6 +525,73 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       onError(error)
     })
   }
+  const ensureLazyActionLoaded = async (item: BridgeProjection, actionName: string): Promise<boolean> => {
+    const lazy = lazyAssetsByProjection.get(item)
+    if (lazy === undefined) return true
+    if (lazy.loaded.has(actionName)) return true
+    const actionMeta = lazy.actionsByName.get(actionName)
+    if (actionMeta === undefined) return false
+    const asset = await loadAssetCached(item.id, item.version, item.revision, actionMeta, item.controller.signal)
+    if (!current(item)) return false
+    const hydrate = async (): Promise<boolean> => {
+      if (!current(item)) return false
+      if (lazy.loaded.has(actionName)) return true
+      lazy.loaded.set(actionName, asset)
+      const lazyRequestId = `lazy:${String(item.revision)}:${String(++lazy.lazySeq)}`
+      let settled = false
+      let resolveCompletion!: (ok: boolean) => void
+      const completion = new Promise<boolean>((resolve) => { resolveCompletion = resolve })
+      const finish = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        resolveCompletion(ok)
+      }
+      pendingLazyPrepare.set(lazyRequestId, {
+        generation: item.generation,
+        revision: item.revision,
+        onPrepared: (ok) => {
+          if (!ok || !current(item)) {
+            pendingLazyActivate.delete(lazyRequestId)
+            finish(false)
+            return
+          }
+          void desktop.activate({
+            generation: item.generation,
+            requestId: lazyRequestId,
+            appearanceRevision: item.revision,
+          }).catch((error: unknown) => {
+            pendingLazyActivate.delete(lazyRequestId)
+            finish(false)
+            if (current(item)) onError(error)
+          })
+        },
+      })
+      pendingLazyActivate.set(lazyRequestId, {
+        generation: item.generation,
+        revision: item.revision,
+        onActivated: (ok) => { finish(ok && current(item)) },
+      })
+      let ok = false
+      try {
+        await desktop.present({
+          ...lazy.header,
+          requestId: lazyRequestId,
+          assets: [...lazy.loaded.values()],
+          catalog: { actions: lazy.catalog.actions, scheduler: lazy.catalog.scheduler },
+        })
+        ok = current(item) ? await completion : false
+        return ok
+      } finally {
+        finish(false)
+        pendingLazyPrepare.delete(lazyRequestId)
+        pendingLazyActivate.delete(lazyRequestId)
+        if (!ok) lazy.loaded.delete(actionName)
+      }
+    }
+    const run = lazy.syncChain.then(hydrate, hydrate)
+    lazy.syncChain = run.then(() => undefined, () => undefined)
+    return run
+  }
   const syncCommand = (): void => {
     const item = projection, command = view?.command, appearance = view?.appearance
     if (item === undefined || !current(item) || !item.activated || !view?.renderer.ready
@@ -462,6 +618,18 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         appearanceVersion: appearance.version,
         name: command.name,
       }
+    if (!stopping) {
+      const lazy = lazyAssetsByProjection.get(item)
+      if (lazy !== undefined && !lazy.loaded.has(command.name) && lazy.actionsByName.has(command.name)) {
+        void ensureLazyActionLoaded(item, command.name)
+          .then((ready) => {
+            if (!ready || !current(item) || commandKey !== key) return
+            return desktop.command(message)
+          })
+          .catch((error: unknown) => { if (current(item)) fail(error) })
+        return
+      }
+    }
     void desktop.command(message).catch((error: unknown) => { if (current(item)) fail(error) })
   }
   const presentIfReady = (item: BridgeProjection): void => {
@@ -561,14 +729,27 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         if (!current(item)) return
         item.feedingActions = new Set(selectPreferredFeedingActions(catalog.actions).map(action => action.name))
         item.drinkActions = new Set(selectFeedingActionsForTreat(catalog.actions, 'drink').map(action => action.name))
-        const loadAsset = async (action: Pick<PetDesktopAsset, 'name' | 'role'>): Promise<PetDesktopAsset> => {
-          const asset = await remote.asset(item.id, item.version, action.name, item.controller.signal)
-          if (!isVideoMime(asset.mime)) throw new Error('Unsupported pet video type')
-          return { name: action.name, role: action.role, mime: asset.mime, dataBase64: asset.dataBase64, digest: asset.digest }
-        }
+        const loadAsset = (action: Pick<PetDesktopAsset, 'name' | 'role'>): Promise<PetDesktopAsset> =>
+          loadAssetCached(item.id, item.version, item.revision, action, item.controller.signal)
         const header = {
           generation: item.generation, requestId: item.requestId, appearanceId: item.id,
           appearanceVersion: item.version, appearanceRevision: item.revision,
+        }
+        if (!item.candidate && desktop.preview === undefined && appearance.actions.length > 1) {
+          const idleAction = appearance.actions.find(action => action.role === 'idle') ?? appearance.actions[0]
+          const initialAssets = idleAction === undefined ? [] : [await loadAsset(idleAction)]
+          if (!current(item)) return
+          lazyAssetsByProjection.set(item, {
+            header,
+            catalog,
+            actionsByName: new Map(appearance.actions.map(action => [action.name, action])),
+            loaded: new Map(initialAssets.map(asset => [asset.name, asset])),
+            lazySeq: 0,
+            syncChain: Promise.resolve(),
+          })
+          item.packet = { ...header, assets: initialAssets, catalog: { actions: catalog.actions, scheduler: catalog.scheduler } }
+          presentIfReady(item)
+          return
         }
         let idleAsset: PetDesktopAsset | undefined
         if (!item.candidate && frame.enabled && desktop.preview !== undefined && appearance.actions.length > 1) {
@@ -698,6 +879,16 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       return
     }
     if (event.type === 'prepared') {
+      const pendingPrepare = pendingLazyPrepare.get(event.requestId)
+      if (
+        pendingPrepare !== undefined
+        && pendingPrepare.generation === event.generation
+        && pendingPrepare.revision === event.appearanceRevision
+      ) {
+        pendingLazyPrepare.delete(event.requestId)
+        pendingPrepare.onPrepared(event.ok)
+        return
+      }
       if (item === undefined || !current(item) || !item.sent || item.confirming || item.prepared || item.rejected
         || event.requestId !== item.requestId || event.appearanceRevision !== item.revision) return
       item.confirming = true
@@ -734,6 +925,16 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       return
     }
     if (event.type === 'activated') {
+      const pendingActivate = pendingLazyActivate.get(event.requestId)
+      if (
+        pendingActivate !== undefined
+        && pendingActivate.generation === event.generation
+        && pendingActivate.revision === event.appearanceRevision
+      ) {
+        pendingLazyActivate.delete(event.requestId)
+        pendingActivate.onActivated(true)
+        return
+      }
       if (item === undefined || !current(item) || item.rejected || !item.activationRequested || item.activated
         || event.requestId !== item.requestId || event.appearanceRevision !== item.revision || item.committed === undefined) return
       item.activated = true
@@ -846,308 +1047,15 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       return
     }
     if (event.type === 'bubble-action') {
-      if (event.actionId.startsWith('complete-todo:')) {
-        await todoActionsCtrl.handleCompleteTodoAction(event.actionId, event.generation)
-        return
-      }
-      if (event.actionId === 'dismiss') {
-        const noticeId = event.noticeId?.trim()
-        if (noticeId !== undefined && noticeId.startsWith('proactive-') && remote.recordNoticeFeedback !== undefined) {
-          try {
-            await remote.recordNoticeFeedback({ outcome: 'dismissed', noticeId }, lifetime.signal)
-          } catch (error) {
-            reportOptionalBridgeFailure('notice dismissed calibration feedback skipped', error, lifetime.signal)
-          }
-        }
-        return
-      }
-      if (event.actionId === 'stop-speech') {
-        speechCtrl.stopSpeech('user stopped speech')
-        return
-      }
-      if (event.actionId === 'replay-speech') {
-        speechCtrl.replayLastSpeech(event.generation)
-        return
-      }
-      if (event.actionId === 'spark-chat') {
-        await tactileCtrl.handleSparkChat(event.generation)
-        return
-      }
-      if (event.actionId === 'voice-reply') {
-        await voiceCtrl.toggleVoiceReplyFromPrompt(
-          event.generation,
-          'voice-reply clicked',
-          '正在听你说，再点一次发送…',
-        )
-        return
-      }
-      if (event.actionId === 'voice-reply-send') {
-        await voiceCtrl.togglePushToTalk(event.generation, false, 'toggle')
-        return
-      }
-      if (event.actionId === 'voice-reply-cancel') {
-        voiceCtrl.cancelEphemeralVoiceTurn({ clearBubble: true, generation: event.generation })
-        return
-      }
-      if (event.actionId === 'start-call') {
-        await handleCallEvent({ type: 'call-request', generation: event.generation, requestId: randomUUID() })
-        return
-      }
-      if (
-        event.actionId === 'open-session'
-        || event.actionId === 'observe-once'
-        || event.actionId === 'quick-chat'
-        || event.actionId === 'ask-file'
-        || event.actionId === 'promote-session'
-      ) {
-        const targetSession = (event.sessionId !== undefined && event.sessionId.trim().length > 0
-          ? (event.sessionId.trim() as SessionId)
-          : undefined) ?? currentSession?.()
-        const shouldFocusMain = event.actionId === 'open-session'
-          || event.actionId === 'promote-session'
-          || (focusSessionOnQuickChat && (event.actionId === 'quick-chat' || event.actionId === 'ask-file'))
-        if (targetSession !== undefined && shouldFocusMain) {
-          try {
-            openSession?.(targetSession)
-          } catch (error) {
-            reportOptionalBridgeFailure('openSession navigation degraded on notice action', error)
-          }
-        }
-        if (event.actionId !== 'promote-session') {
-          const prefillText = speechCtrl.consumeExplainDraft(event.noticeId, event.draft)
-          if (prefillText !== undefined && shouldFocusMain) {
-            if (prefillComposer !== undefined) {
-              void Promise.resolve(prefillComposer(targetSession, prefillText))
-                .then((handled) => {
-                  if (handled === true) {
-                    if (typeof window !== 'undefined') {
-                      window.dispatchEvent(new CustomEvent('avenlo-pet:prefill-composer', {
-                        detail: { sessionId: targetSession, text: prefillText },
-                      }))
-                    }
-                    return
-                  }
-                  prefillComposerFromExplainDraft(targetSession, prefillText)
-                })
-                .catch((error: unknown) => {
-                  reportOptionalBridgeFailure('prefillComposer degraded to explain draft', error, lifetime.signal)
-                  prefillComposerFromExplainDraft(targetSession, prefillText)
-                })
-            } else {
-              prefillComposerFromExplainDraft(targetSession, prefillText)
-            }
-          }
-        }
-      } else if (event.actionId === 'feed' || event.actionId === 'drink') {
-        const treat = event.actionId === 'drink' ? 'drink' : 'meal'
-        const candidateActions = event.actionId === 'drink' ? item?.drinkActions : item?.feedingActions
-        const feedName = candidateActions !== undefined ? [...candidateActions][0] : undefined
-        const handledByClipReceipt = treat === 'meal'
-          && feedName !== undefined
-          && item?.feedingActions?.has(feedName) === true
-          && selectedInteractionScope().session !== undefined
-          && remote.recordFeeding !== undefined
-        if (feedName !== undefined) {
-          await tactileCtrl.playRequestedAction(feedName, event.generation, { skipFeedingReceipt: !handledByClipReceipt })
-        }
-        if (!handledByClipReceipt && remote.recordFeedingTreat !== undefined) {
-          await tactileCtrl.handleFeeding({ type: 'feeding', generation: event.generation, treat })
-        }
-      } else if (event.actionId === 'organize-file') {
-        const filePath = event.draft?.trim() ?? ''
-        await requestCtrl.handleOrganizeFiles(event.generation, filePath.length > 0 ? [filePath] : [])
-      } else if (event.actionId === 'open-organized') {
-        const entryId = event.draft?.trim() ?? ''
-        if (entryId.length === 0 || remote.openOrganizedEntry === undefined) {
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            text: '无法定位该归档文件，请稍后再试~',
-          }).catch(onError)
-          return
-        }
-        try {
-          const outcome = await remote.openOrganizedEntry({ entryId }, lifetime.signal)
-          if (!outcome.ok && !cancelled()) {
-            const cleanErr = sanitizeNoticeText((outcome.error ?? '').replace(/^pet:\s*/u, ''))
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: cleanErr || '找不到该文件的位置，可能已被移动~',
-            }).catch(onError)
-          }
-        } catch (err) {
-          if (!cancelled()) {
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: '打开文件位置失败，请稍后重试~',
-            }).catch(onError)
-            onError(err)
-          }
-        }
-      } else if (event.actionId === 'refile-organized') {
-        const rawDraft = event.draft?.trim() ?? ''
-        const pipeIndex = rawDraft.indexOf('|')
-        if (pipeIndex === -1) {
-          if (rawDraft.length === 0) {
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: '缺少归档记录标识，请重新整理后再改放~',
-            }).catch(onError)
-            return
-          }
-          let categories: readonly string[] = ['工作项目', '文档', '临时文件']
-          if (remote.listOrganizeCategories !== undefined) {
-            try {
-              const listed = await remote.listOrganizeCategories(lifetime.signal)
-              if (listed.length > 0) categories = listed
-            } catch (error) {
-              reportOptionalBridgeFailure('listOrganizeCategories degraded to defaults', error, lifetime.signal)
-            }
-          }
-          if (cancelled()) return
-          const quickChoices = categories.slice(0, 3)
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            text: '想把这份文件改放到哪个分类呀？',
-            priority: 'interactive',
-            capsule: { tone: 'dark', label: '改放位置' },
-            actions: quickChoices.map((category, index) => ({
-              id: 'refile-organized',
-              label: category,
-              ...(index === 0 ? { primary: true } : {}),
-              draft: `${rawDraft}|${category}`,
-            })),
-          }).catch(onError)
-          return
-        }
-        const entryId = rawDraft.slice(0, pipeIndex).trim()
-        const category = rawDraft.slice(pipeIndex + 1).trim()
-        if (entryId.length === 0 || category.length === 0 || remote.refileOrganizedEntry === undefined) {
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            text: '改放位置失败，请检查目标分类后重试~',
-          }).catch(onError)
-          return
-        }
-        try {
-          const outcome = await remote.refileOrganizedEntry({
-            ...(petId === undefined ? {} : { petId }),
-            entryId,
-            category,
-          }, lifetime.signal)
-          if (cancelled()) return
-          if (!outcome.ok) {
-            const cleanErr = sanitizeNoticeText((outcome.error ?? '').replace(/^pet:\s*/u, ''))
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: cleanErr || '改放位置失败，请稍后重试~',
-            }).catch(onError)
-            return
-          }
-          const updatedEntry = outcome.entry
-          const nextCategory = (updatedEntry?.category ?? category).trim() || category
-          const summary = updatedEntry !== undefined
-            ? formatPetLocaleCopy(t, 'organizeRefiledWithFile', { category: nextCategory, fileName: updatedEntry.fileName })
-            : formatPetLocaleCopy(t, 'organizeRefiledPlain', { category: nextCategory })
-          const payload = requestCtrl.buildOrganizedSummaryNotice(
-            updatedEntry ?? {
-              entryId,
-              petId: petId ?? LEGACY_PET_ID,
-              sourcePath: '',
-              targetPath: '',
-              fileName: '',
-              category: nextCategory,
-              reason: '',
-              status: 'refiled',
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
-            },
-            nextCategory,
-            summary,
-          )
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            ...payload,
-          }).catch(onError)
-        } catch (err) {
-          if (!cancelled()) {
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: '改放位置失败，请稍后重试~',
-            }).catch(onError)
-            onError(err)
-          }
-        }
-      } else if (event.actionId === 'undo-organized') {
-        const entryId = event.draft?.trim() ?? ''
-        if (entryId.length === 0 || remote.undoOrganizedEntry === undefined) {
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            text: '撤销通道暂不可用，请稍后重试~',
-          }).catch(onError)
-          return
-        }
-        try {
-          const outcome = await remote.undoOrganizedEntry({ entryId }, lifetime.signal)
-          if (cancelled()) return
-          if (!outcome.ok) {
-            const cleanErr = sanitizeNoticeText((outcome.error ?? '').replace(/^pet:\s*/u, ''))
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: cleanErr || '撤销归档失败，请稍后重试~',
-            }).catch(onError)
-            return
-          }
-          const restoredText = outcome.entry?.fileName
-            ? formatPetLocaleCopy(t, 'organizeRestoredWithFile', { fileName: outcome.entry.fileName })
-            : formatPetLocaleCopy(t, 'organizeRestoredPlain')
-          await desktop.notice({
-            generation: event.generation,
-            noticeId: `organize-reply-${randomUUID()}`,
-            text: sanitizeNoticeText(restoredText) || formatPetLocaleCopy(t, 'organizeRestoredPlain'),
-            capsule: { tone: 'dark', label: '已撤销' },
-          }).catch(onError)
-        } catch (err) {
-          if (!cancelled()) {
-            await desktop.notice({
-              generation: event.generation,
-              noticeId: `organize-reply-${randomUUID()}`,
-              text: '撤销归档失败，请稍后重试~',
-            }).catch(onError)
-            onError(err)
-          }
-        }
-      } else if (event.actionId === 'sleep') {
-        if (item !== undefined && current(item) && item.activated) {
-          manualBubbleSleep = true
-          if (!softSleeping) {
-            softSleeping = true
-            speechCtrl.cancelWhisper()
-            void desktop.command({ kind: 'soft-sleep', generation: item.generation, sleeping: true }).catch(onError)
-            const submitSleep = remote.recordSleep
-            if (submitSleep !== undefined) {
-              const scope = selectedInteractionScope()
-              const nextOrdinal = (sleepOrdinalByGen.get(item.generation) ?? 0) + 1
-              sleepOrdinalByGen.set(item.generation, nextOrdinal)
-              await projectOptionalSessionInteraction(scope, item.generation, (session, signal) =>
-                submitSleep(session, item.generation, nextOrdinal, true, signal))
-            }
-          }
-        }
-      }
+      await bubbleActionsCtrl.handleBubbleAction(event, item)
       return
     }
     if (event.type === 'action-request') {
+      if (item !== undefined && current(item) && lazyAssetsByProjection.get(item)?.actionsByName.has(event.name)) {
+        void ensureLazyActionLoaded(item, event.name).catch((error: unknown) => {
+          reportOptionalBridgeFailure('lazy action prefetch failed', error, item.controller.signal)
+        })
+      }
       await tactileCtrl.playRequestedAction(event.name, event.generation)
       return
     }

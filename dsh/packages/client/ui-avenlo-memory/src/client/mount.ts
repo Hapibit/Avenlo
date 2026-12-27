@@ -1,8 +1,9 @@
 /** Source-safe boundary between generated Remote contributions and the UI. */
+import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { QqUiAssembly } from './contract/qq-contract.ts'
-import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, registerAvenloToolViews, unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
@@ -27,7 +28,7 @@ import { ownerMemoryResourceProvider, memoryResourceProvider, lifestyleResourceP
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
-  MemoryChangeSubscription, MemoryEntryInjected, MemoryOwnerInjected, MemorySettingsInjected,
+  EntryActionResult, MemoryChangeSubscription, MemoryEntryInjected, MemoryLocaleHookFace, MemoryOwnerInjected, MemorySettingsInjected,
 } from './types.ts'
 import {
   callBestEffort,
@@ -146,7 +147,8 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   }
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: COMPANION_PANEL_ID, locale: NS,
-    inject: (): MemoryOwnerInjected => ({
+    inject: (): MemoryOwnerInjected & MemoryLocaleHookFace => ({
+      hooks: { locale: ctx.locale },
       ...(optionalCompanion(ctx) === undefined
         ? {}
         : { companionActions: {
@@ -178,6 +180,25 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       prepareMemory: async (command, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.prepareOwner(command, signal)),
       commitMemory: async (id, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.commitOwner(id, signal)),
       cancelMemory: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.cancelOwner(id, signal)) },
+      importOwnerMemory: async (item, signal) => {
+        if (getOptionalMethod(ctx.remote.avenloMemory, 'importOwnerMemory') !== undefined) {
+          return normalizeImportActionResult(
+            await callOptionalMethod(ctx.remote.avenloMemory, 'importOwnerMemory', item, signal),
+          )
+        }
+        if (hasRichImportMetadata(item)) {
+          throw new Error(LEGACY_HOST_IMPORT_METADATA_ERROR)
+        }
+        const plan = unwrapDynamicReply(await ctx.remote.avenloMemory.prepareOwner({
+          kind: 'remember',
+          text: item.text,
+          category: item.category,
+          ...(item.scope === undefined ? {} : { scope: item.scope }),
+          ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+        }, signal))
+        const committed = unwrapDynamicReply(await ctx.remote.avenloMemory.commitOwner(plan.id, signal))
+        return committed.write === undefined ? {} : { state: committed.write.state }
+      },
       removeRecent: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.removeOwnerRecent(id, signal)) },
       unshareRecent: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.unshareOwnerRecent(id, signal)) },
     }),
@@ -192,6 +213,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       ...entryActions(ctx, sessionId, liveExpression, qqAssembly),
       subscribeChanges,
       capsuleRuntime: createCapsuleRuntime(ctx, sessionId, liveExpression),
+      hooks: { locale: ctx.locale },
     }),
   }, MemoryEntry))
 
@@ -202,40 +224,29 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   const muteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
     await callOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession', sessionId, memoryId as MemoryId, signal)
   }
+  const unmuteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
+    await callOptionalMethod(ctx.remote.avenloMemory, 'unmuteRecordForSession', sessionId, memoryId as MemoryId, signal)
+  }
   const openMemoryPanel = (sessionId: SessionId): void => {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent('avenlo:open-memory-entry', { detail: { sessionId, open: true } }))
     }
   }
-  const slotInject = Reflect.get(ctx.slots, 'inject')
-  const slotRegister = Reflect.get(ctx.slots, 'register')
-  if (typeof slotInject === 'function' && typeof slotRegister === 'function') {
-    const injectToolView: unknown = Reflect.apply(slotInject, ctx.slots, [
-      'tool.call.toolview',
-      function* () {
-        for (const key of ['avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget']) {
-          yield Reflect.apply(slotRegister, ctx.slots, [
-            {
-              name: 'tool.call.toolview',
-              key,
-              locale: NS,
-              inject: (sessionId: SessionId) => ({ undoMemoryWrite, muteMemoryForSession, openMemoryPanel, sessionId }),
-            },
-            MemoryToolChip,
-          ])
-        }
-        for (const [key, Component] of [...Object.entries(MEMORY_TOOLVIEW_MAP), ...Object.entries(COMPANION_QQ_TOOLVIEW_MAP)]) {
-          yield Reflect.apply(slotRegister, ctx.slots, [
-            { name: 'tool.call.toolview', key, locale: NS },
-            Component,
-          ])
-        }
-      },
-    ])
-    if (typeof injectToolView === 'function') {
-      ctx.effect(() => injectToolView as () => void)
-    }
-  }
+  const memoryChipInject = (sessionId: SessionId) => ({
+    undoMemoryWrite,
+    muteMemoryForSession,
+    unmuteMemoryForSession,
+    openMemoryPanel,
+    sessionId,
+  })
+  registerAvenloToolViews(ctx.slots, NS, [
+    ...(['avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget'] as const).map(
+      key => ({ key, component: MemoryToolChip, inject: memoryChipInject }),
+    ),
+    ...[...Object.entries(MEMORY_TOOLVIEW_MAP), ...Object.entries(COMPANION_QQ_TOOLVIEW_MAP)].map(
+      ([key, component]) => ({ key, component }),
+    ),
+  ])
 
   const panic = createPanicController({
     setCompanionSilent: async (silent, signal) => {
@@ -351,6 +362,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     }
     return () => {
       bridgeAbort.abort()
+      recentSent.clear()
       offCordis()
       if (typeof window !== 'undefined') {
         window.removeEventListener('avenlo-explain:reaction', onWindowExplainReaction)
@@ -411,6 +423,10 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     const profile = settingsCtx.configForms.get<MemoryProfileConfig>('avenlo-memory')
     const embedding = createMemoryEmbeddingSettings(profile)
     settingsCtx.effect(() => embedding.dispose)
+    settingsCtx.slots.inject('settings.section.icon', () => settingsCtx.slots.register({
+      name: 'settings.section.icon',
+      id: 'avenlo-memory',
+    }, MemoryNavIcon))
     settingsCtx.slots.inject('settings.section', () => settingsCtx.slots.register({
       name: 'settings.section',
       id: 'avenlo-memory',
@@ -420,14 +436,35 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       inject: (): MemorySettingsInjected => ({
         embedding: embedding.actions,
         hooks: { embeddingSettings: embedding.store },
+        retryConfig: () => {
+          const describe = typeof settingsCtx.configForms.describe === 'function'
+            ? settingsCtx.configForms.describe()
+            : undefined
+          if (describe === undefined) return
+          void describe.ensure({ refresh: true }).catch((error: unknown) => {
+            logOptionalError(ctx.logger, 'configForms.describe.ensure', error)
+          })
+        },
         readStorageDir: async (signal?: AbortSignal) => {
+          const ownerOverview = getOptionalMethod(ctx.remote.avenloMemory, 'ownerOverview')
+          if (ownerOverview === undefined) {
+            throw new Error('avenloMemory.ownerOverview unavailable')
+          }
           try {
-            const raw = await ctx.remote.avenloMemory.ownerOverview('all', 0, 0, 0, 0, signal ?? new AbortController().signal)
+            const raw = await ownerOverview.call(
+              ctx.remote.avenloMemory,
+              'all',
+              0,
+              0,
+              0,
+              0,
+              signal ?? new AbortController().signal,
+            )
             const overview = unwrapDynamicReply(raw)
-            return nonEmptyString(overview.storageDir)
+            return isPlainRecord(overview) ? nonEmptyString(overview.storageDir) : undefined
           } catch (error: unknown) {
             logOptionalError(ctx.logger, 'avenloMemory.readStorageDir', error, signal)
-            return undefined
+            throw error
           }
         },
         warmVectors: async (signal?: AbortSignal) => {
@@ -440,6 +477,54 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       }),
     }, LazyMemorySettingsPage))
   })
+}
+
+function MemoryNavIcon({ size }: { size: number }) {
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    createElement('circle', { cx: '10.5', cy: '10.5', r: '7' }),
+    createElement('path', { d: 'M15.8 15.8L20.5 20.5' }),
+    createElement('path', {
+      d: 'M10.5 7.2l.8 2.5 2.5.8-2.5.8-.8 2.5-.8-2.5-2.5-.8 2.5-.8.8-2.5Z',
+      fill: 'currentColor',
+      stroke: 'none',
+    }),
+  )
+}
+
+const LEGACY_HOST_IMPORT_METADATA_ERROR =
+  '当前连接的 Host 版本不支持保留域、类型、主题、标签或置顶元数据的记忆备份导入，请升级 Host 后重试。'
+
+function hasRichImportMetadata(item: {
+  readonly domain?: unknown
+  readonly kind?: unknown
+  readonly topic?: unknown
+  readonly tags?: readonly unknown[] | undefined
+  readonly pinned?: unknown
+}): boolean {
+  return item.domain !== undefined
+    || item.kind !== undefined
+    || (typeof item.topic === 'string' && item.topic.trim().length > 0)
+    || (Array.isArray(item.tags) && item.tags.length > 0)
+    || item.pinned === true
+}
+
+function normalizeImportActionResult(raw: unknown): EntryActionResult {
+  if (!isPlainRecord(raw)) return {}
+  if (raw.cancelled === true) return { cancelled: true }
+  if (raw.state === 'active' || raw.state === 'draft') return { state: raw.state }
+  return {}
 }
 
 function entryActions(
@@ -469,6 +554,28 @@ function entryActions(
     },
     remember: async (text, category, scope, expiresAt, signal) =>
       unwrapDynamicReply(await memoryRemote.remember(sessionId, text, category, scope, expiresAt, signal)),
+    importBackupItem: async (item, scopeKind, signal) => {
+      if (getOptionalMethod(memoryRemote, 'importMemory') !== undefined) {
+        const payload = pickDefined({
+          text: item.body,
+          category: item.category,
+          scopeKind,
+          domain: item.domain,
+          kind: item.kind,
+          topic: item.topic,
+          tags: item.tags === undefined ? undefined : [...item.tags],
+          pinned: item.pinned,
+          expiresAt: item.expiresAt,
+        })
+        return normalizeImportActionResult(
+          await callOptionalMethod(memoryRemote, 'importMemory', sessionId, payload, signal),
+        )
+      }
+      if (hasRichImportMetadata(item)) {
+        throw new Error(LEGACY_HOST_IMPORT_METADATA_ERROR)
+      }
+      return unwrapDynamicReply(await memoryRemote.remember(sessionId, item.body, item.category, scopeKind, item.expiresAt, signal))
+    },
     correct: async (id, text, expiresAt, signal) =>
       unwrapDynamicReply(await memoryRemote.correct(sessionId, id, text, expiresAt, signal)),
     forget: async (ids, signal) => {

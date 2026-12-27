@@ -229,19 +229,19 @@ function peekSandboxPolicyService(ctx: Context): SandboxPolicyServiceLike | unde
 
 /**
  * Probe whether a mounted `ctx.sandbox` provides `enforcement === 'full'` for strict read-only
- * process execution (preventing broken `avenlo_readonly_ptc` registration on Windows `windows-acl`
- * or partial Landlock hosts). Returns `true` when no `sandbox` service is mounted so isolated
- * unit tests using a mock `ptcRuntime` continue to rely on `supportsStrictReadOnlyProcess`.
- * @param scope - Cordis context to inspect for an optional `sandbox` service.
+ * process execution (preventing broken `avenlo_readonly_ptc` registration on Windows `windows-acl`,
+ * partial Landlock hosts, or hosts without a mounted sandbox service). Fails closed when `sandbox`
+ * is absent or does not affirmatively report `enforcement === 'full'`.
+ * @param scope - Cordis context to inspect for a mounted `sandbox` service.
  * @param signal - Optional lifetime abort signal cancelling any confinement probe.
- * @returns `true` when full read-only confinement is available or no `sandbox` service is mounted.
+ * @returns `true` only when full read-only confinement is affirmatively verified.
  */
 export async function supportsFullReadonlySandbox(
   scope: Context,
   signal?: AbortSignal,
 ): Promise<boolean> {
   const candidate = getOptionalService(scope, 'sandbox')
-  if (typeof candidate !== 'object' || candidate === null) return true
+  if (typeof candidate !== 'object' || candidate === null) return false
   const record = candidate as Record<string, unknown>
   if (typeof record['status'] === 'function') {
     const status: unknown = (record['status'] as () => unknown).call(candidate)
@@ -271,7 +271,10 @@ export async function supportsFullReadonlySandbox(
       return false
     }
   }
-  return true
+  if (typeof record['enforcement'] === 'string') {
+    return record['enforcement'] === 'full'
+  }
+  return false
 }
 
 /** Read-only tool descriptor collected from active Agent tools for `avenlo_readonly_ptc`. */
@@ -521,6 +524,17 @@ export function registerReadonlyPtcTool(
         type: 'text' as const,
         text: value.output.length > 0 ? value.output : '(avenlo_readonly_ptc 执行完成，无输出)',
       }],
+      presentationMeta: (_args, value) => ({
+        toolCalls: value.toolCalls,
+        truncated: value.truncated,
+        ...(value.sandbox === undefined ? {} : {
+          sandbox: {
+            mode: value.sandbox.mode,
+            denied: value.sandbox.denied,
+            ...(value.sandbox.enforcement === undefined ? {} : { enforcement: value.sandbox.enforcement }),
+          },
+        }),
+      }),
     },
     presentCall: args => ({
       card: 'generic',

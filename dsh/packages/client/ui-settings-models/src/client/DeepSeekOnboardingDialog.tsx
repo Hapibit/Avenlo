@@ -9,9 +9,10 @@ import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytic
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsRuntime, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ModelsSettingsState, ModelsSettingsStore } from './store.ts'
-import { onboardingReadiness } from './store.ts'
+import { onboardingReadiness, providerUsable } from './store.ts'
 import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 import { ProviderEditor } from './ProviderEditor.tsx'
@@ -59,12 +60,19 @@ function assertNever(_value: never): never {
  * @returns the onboarding modal or null when onboarding needs no intervention.
  */
 export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): ReactNode {
-  const { complete, controller, useModels, useAutomatic, operations, schema, t, renderSlot, track, explicit = false } = props
+  const { complete, openSection, controller, useModels, useAutomatic, operations, schema, t, renderSlot, track, explicit = false } = props
   const [apiKey, setApiKey] = useState(explicit)
   const automaticOnMount = useAutomatic(value => value)
   const [automatic] = useState(automaticOnMount)
   const state = useModels(snapshot => snapshot)
   const readiness = onboardingReadiness(state)
+  const hasOtherConfigurableProvider = state.status === 'ready'
+    && state.writable
+    && !state.rows.some(providerUsable)
+    && state.rows.some(candidate =>
+      candidate.entry.provider !== 'deepseek-official' && candidate.entry.settingsNs !== '')
+  const fallbackModelGuide = automatic && !explicit && hasOtherConfigurableProvider
+    && (readiness.kind === 'adapter-absent' || (readiness.kind === 'unavailable' && readiness.reason === 'provider-inactive'))
 
   useEffect(() => {
     if ((automatic || explicit) && state.status === 'idle') void controller.load()
@@ -73,11 +81,11 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
   useEffect(() => {
     if (
       (!automatic && !explicit)
-      || readiness.kind === 'adapter-absent'
+      || (!fallbackModelGuide && readiness.kind === 'adapter-absent')
       || (!explicit && readiness.kind === 'provider-ready')
-      || readiness.kind === 'unavailable'
+      || (!fallbackModelGuide && readiness.kind === 'unavailable')
     ) complete()
-  }, [complete, readiness.kind, explicit, automatic])
+  }, [complete, readiness.kind, explicit, automatic, fallbackModelGuide])
 
   const finishCredential = useCallback((changed: boolean): void => {
     if (!changed) {
@@ -87,9 +95,26 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
     void controller.load()
   }, [complete, controller])
 
+  const openModelsSettings = useCallback((): void => {
+    complete()
+    openSection('models')
+  }, [complete, openSection])
+
   const onSubmitCredential = useCallback((): void => { track?.('api_key_save_click', {}) }, [track])
 
   if (!automatic && !explicit) return null
+
+  if (fallbackModelGuide) {
+    return (
+      <OnboardingModal title={t('onboardingTitle')} focusTitle>
+        <p className={styles.description}>{t('onboardingAnyProviderDescription')}</p>
+        <div className={styles.fallbackActions}>
+          <Button variant="outline" onClick={complete}>{t('onboardingLater')}</Button>
+          <Button variant="primary" onClick={openModelsSettings}>{t('onboardingOpenModels')}</Button>
+        </div>
+      </OnboardingModal>
+    )
+  }
 
   switch (readiness.kind) {
     case 'loading':
@@ -137,6 +162,11 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
           submitBusyLabelKey="onboardingSaving"
           onClose={finishCredential}
         />
+      </div>
+      <div className={styles.alternateProvider}>
+        <Button variant="outline" size="sm" onClick={openModelsSettings}>
+          {t('onboardingOpenModels')}
+        </Button>
       </div>
     </OnboardingModal>
   )

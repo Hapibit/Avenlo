@@ -89,15 +89,20 @@ button.action {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.dialog { max-height: 100%; overflow: auto; }
+.dialog { max-height: min(100%, 100dvh); overflow: auto; overscroll-behavior: contain; }
 .dialog h2 { overflow-wrap: anywhere; text-wrap: balance; }
 .dialog button.danger {
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 74%, var(--dsw-alias-label-primary));
-  color: var(--dsw-alias-label-primary-foreground);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 44%, transparent);
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
 }
 @media (hover: hover) {
   button.action:hover:not(:disabled), button.reload:hover:not(:disabled) { background-clip: padding-box; }
-  .dialog button.danger:hover { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-label-primary)); }
+  .dialog button.danger:hover:not(:disabled) {
+    border-color: var(--dsw-alias-state-error-primary);
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 20%, transparent);
+    color: var(--dsw-alias-state-error-primary);
+  }
 }
 @container devices (width < 552px) {
   .collection { --identity-indent: 23px; padding-inline: 12px; }

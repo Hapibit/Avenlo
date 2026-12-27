@@ -29,6 +29,8 @@ export interface RelationshipSummaryInput {
   readonly sharedMemoryCount?: number
   /** 可选：跨面活跃互动天数（桌面/QQ/语音累计），让真实陪伴自然推进关系而无需手刷摸头。 */
   readonly activeInteractionDays?: number
+  /** 可选：真实电脑端用户聊天累计轮次，让桌面日常交流稳步推进关系成长。 */
+  readonly desktopChatTurns?: number
   /** 可选：跨面 QQ 主人私聊有效互动轮次。 */
   readonly qqInteractionCount?: number
   /** 可选：跨面实时语音有效通话/互动次数。 */
@@ -257,17 +259,21 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
     typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
   const sharedMemoryCount = nonNegInt(input.sharedMemoryCount)
   const activeInteractionDays = nonNegInt(input.activeInteractionDays)
+  const desktopChatTurns = nonNegInt(input.desktopChatTurns)
   const qqInteractionCount = nonNegInt(input.qqInteractionCount)
   const voiceInteractionCount = nonNegInt(input.voiceInteractionCount)
-  const intimacyPoints = (intimacy / MAX_INTIMACY) * 45
-  const daysPoints = Math.min(20, elapsedDays * (20 / 30))
-  const diaryPoints = Math.min(15, diaryCount * 1.5)
-  const promisePoints = Math.min(20, promisesKept * 4)
+  const intimacyPoints = (intimacy / MAX_INTIMACY) * 25
+  const daysPoints = Math.min(18, elapsedDays * (18 / 30))
+  const diaryPoints = Math.min(12, diaryCount * 1.5)
+  const promisePoints = Math.min(18, promisesKept * 4)
   const gentlePoints = Math.min(8, gentleCount * 0.5)
-  const memoryPoints = Math.min(16, sharedMemoryCount * 0.8)
+  const memoryPoints = Math.min(15, sharedMemoryCount * 0.8)
   const crossSurfaceWarmthPoints = Math.min(
-    20,
-    activeInteractionDays * 1.5 + qqInteractionCount * 0.5 + voiceInteractionCount * 1.5,
+    30,
+    activeInteractionDays * 1.5
+      + desktopChatTurns * 0.5
+      + qqInteractionCount * 0.5
+      + voiceInteractionCount * 1.5,
   )
 
   const score = clampBounded(
@@ -312,6 +318,7 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
     || companionDays >= 2
     || sharedMemoryCount > 0
     || activeInteractionDays > 0
+    || desktopChatTurns > 0
     || qqInteractionCount > 0
     || voiceInteractionCount > 0
 

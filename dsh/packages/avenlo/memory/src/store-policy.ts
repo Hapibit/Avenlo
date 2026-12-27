@@ -30,7 +30,7 @@ import type {
   SessionMemoryLens,
   SessionMemoryPolicy,
 } from './types.ts'
-import type { WriteGateSnapshot } from './write-gate.ts'
+import type { ExpectedRecordRevCheck, WriteGateSnapshot } from './write-gate.ts'
 
 /** 产品近期上限；配置只能下调，包含输出包装和元数据。 */
 export const RECENT_HARD_BYTES = 4096
@@ -764,6 +764,7 @@ export type RememberWriteOptions = {
   expectedRev?: number
   policyEpoch?: number
   writeGate?: WriteGateSnapshot
+  readonly expectedRecordRev?: ExpectedRecordRevCheck | undefined
 }
 
 /** 暂存待审记忆草稿的可选参数。 */

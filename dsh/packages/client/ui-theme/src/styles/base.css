@@ -11,10 +11,21 @@
   --dsh-font-family-code-default: 'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas,
     'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei';
   --ds-font-family-code: var(--dsh-font-family-code-default);
+  --dsw-tracking-display: -0.025em;
+  --dsw-tracking-heading: -0.015em;
+  --dsw-tracking-ui: -0.006em;
   --ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --dsw-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dsw-ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --dsw-ease-spring: cubic-bezier(0.34, 1.38, 0.64, 1);
+  --dsw-ease-tactile: cubic-bezier(0.2, 0, 0, 1);
   --ds-transition-duration: 0.2s;
   --ds-transition-duration-fast: 0.1s;
   --ds-transition-duration-slow: 0.3s;
+  --dsw-duration-micro: 110ms;
+  --dsw-duration-fast: 150ms;
+  --dsw-duration-base: 210ms;
+  --dsw-duration-sheet: 250ms;
   --dsw-radius-xs: 4px;
   --dsw-radius-sm: 8px;
   --dsw-radius-md: 12px;
@@ -29,11 +40,25 @@
 body {
   --dsw-font-family: var(--dsh-font-family-text, var(--dsh-font-family-text-default)), var(--dsh-font-family-text-default);
   --ds-font-family-code: var(--dsh-font-family-code, var(--dsh-font-family-code-default)), var(--dsh-font-family-code-default);
-  --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-2);
-  --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l4);
 }
 
 [data-dsh-automatic-focus]:focus,
 [data-dsh-automatic-focus]:focus:focus-visible {
   outline: none;
+}
+
+/* Freeze transitions and animations during the single palette-switch frame so
+   dark/light tokens paint atomically without light-card flashes or fading sidebar labels. */
+:root[data-theme-switching],
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  transition: none !important;
+}
+
+:root[data-theme-switching],
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  animation: none !important;
 }

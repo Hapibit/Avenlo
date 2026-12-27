@@ -157,7 +157,13 @@ describe('avenlo_kb_* tool.call.toolview cards and KnowledgeFileRows virtualizat
         }),
       },
       slots: {
-        inject: (_name: string, fn: () => unknown) => fn(),
+        inject: (_name: string, fn: () => unknown) => {
+          const result = fn()
+          if (result !== null && typeof result === 'object' && Symbol.iterator in result) {
+            return [...(result as Iterable<unknown>)]
+          }
+          return result
+        },
         register: (options: { readonly name?: string; readonly key?: string; readonly locale?: string }, component: unknown) => {
           if (options.name === 'tool.call.toolview' && options.key !== undefined) {
             registeredToolviews.set(options.key, {

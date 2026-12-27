@@ -1,8 +1,10 @@
 /** 原始消息证据与极性/实体锚定规则；防止无依据改写或极性反转写错长期记忆。 */
 import type { MemoryRecord } from './types.ts'
-import { inferMemoryMetadata } from './confirmation-policy.ts'
 import { includesPlan, literal, refuseSecrets, sameFact } from './evolution.ts'
-import { extractDeterministicSlotKey } from './fsrs.ts'
+import {
+  GENERIC_REPLACEMENT_STOP_UNITS, hasMeaningfulUnslottedOverlap, inferReplacementSlots,
+  PROTECTED_HEALTH_SAFETY_GLOBAL_RE, PROTECTED_HEALTH_SAFETY_RE,
+} from './authority-replacement-guards.ts'
 
 const DENIED_WRITE_RE = new RegExp([
   String.raw`别记|不要记|不许记|别保存|不要保存|do not (?:remember|save)|don't (?:remember|save)|`,
@@ -631,10 +633,6 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
   return false
 }
 
-const GENERIC_REPLACEMENT_STOP_UNITS = new Set([
-  '喜欢', '偏好', '习惯', '用户', '本人', '项目', '使用', '工作', '可以', '不要', '需要', '应该', '目前', '当前', '现在', '一直', '非常', '比较', '这个', '那个', '以后',
-])
-
 const NEGATED_CORRECTION_INTENT_RE = new RegExp([
   String.raw`(?:不要|别|勿|不许|无需|不用|不是要|并非要|并不是要|没要|没打算|\b(?:don't|do\s+not|never)\b)\s*`,
   String.raw`(?:(?:把|将)[^，,。；;！？!?\r\n]{0,24})?`,
@@ -646,12 +644,6 @@ const EXPLICIT_CORRECTION_INTENT_RE = new RegExp([
   String.raw`\b(?:update|correct|change|replace|switch(?:ed)?)\b)`,
 ].join(''), 'iu')
 
-const HEALTH_SAFETY_TERM_PATTERN =
-  '(?:过敏|禁忌|忌口|哮喘|病史|病历|诊断|疾病|血压|血糖|确诊|患有|住院|用药|药物|急救药|青霉素|癫痫|胰岛素|心脏病|糖尿病|高血压|血型'
-  + '|\\b(?:allergy|allergic|medical|diagnosis|medication|asthma|diabetes|epilepsy|penicillin|insulin|blood\\s+pressure|blood\\s+sugar)\\b)'
-
-const PROTECTED_HEALTH_SAFETY_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'iu')
-const PROTECTED_HEALTH_SAFETY_GLOBAL_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'giu')
 const GENERIC_HEALTH_LABEL_RE = new RegExp(
   '(?:过敏|禁忌|忌口|病史|病历|诊断|疾病|确诊|患有|住院|用药|药物|急救药|记录|史'
   + '|\\b(?:allergy|allergic|medical|diagnosis|medication|history|severe|mild|has|have|user|owner'
@@ -687,46 +679,6 @@ function extractSpecificHealthTerms(text: string): string[] {
     if (!ENGLISH_STOP_WORDS.has(word)) terms.add(word)
   }
   return [...terms]
-}
-
-const PERSONAL_REPLACEMENT_SLOTS: readonly { readonly slot: string; readonly pattern: RegExp }[] = [
-  { slot: 'residence', pattern: /(?:住在|居住(?:在)?|定居(?:在)?|生活在|常住(?:在)?|搬到|搬去|迁到|移居|\b(?:live|lives|living|moved|relocated|based)\s+(?:in|to)\b)/iu },
-  { slot: 'drink', pattern: /(?:喝|饮品|饮料|咖啡|美式|拿铁|卡布奇诺|浓缩|摩卡|手冲|乌龙茶|绿茶|红茶|普洱|奶茶|抹茶|花茶|茉莉花茶|白茶|黑茶|可乐|苏打水|气泡水|豆浆|牛奶|果汁|啤酒|红酒|白酒|威士忌|清酒|\b(?:coffee|espresso|latte|americano|tea|oolong|matcha|cola|soda|juice|milk|drink|drinks|drinking|beverage)\b)/iu },
-  { slot: 'nickname', pattern: /(?:叫我|称呼我|名字|姓名|昵称|称呼|\b(?:call\s+me|nickname|name\s+is)\b)/iu },
-  { slot: 'food', pattern: /(?:吃|饮食|美食|主食|早餐|午餐|晚餐|夜宵|忌口|口味|辣|甜|素食|\b(?:eat|eating|food|diet|vegetarian|vegan|spicy|meal)\b)/iu },
-  { slot: 'tool-preference', pattern: /(?:包管理器|编辑器|\bide\b|终端|浏览器|操作系统|编程语言|主力语言|构建工具|测试框架|数据库|\borm\b|\b(?:pnpm|npm|yarn|bun|vscode|cursor|neovim|vim|emacs|intellij|webstorm|zed|chrome|firefox|edge|safari|arc|rust|typescript|python|golang|java|vite|webpack|vitest|jest|postgres|mysql|sqlite|drizzle|prisma)\b)/iu },
-  { slot: 'theme', pattern: /(?:深色|浅色|暗黑|亮色|夜间|护眼|主题|外观|\b(?:dark|light)\s*(?:mode|theme)\b)/iu },
-  { slot: 'reply-style', pattern: /(?:回复|回答|交流|语言|风格|口吻|语气|简洁|详细|通俗|中文|英文|英语|日语|\b(?:reply|replies|response|tone|concise|verbose|chinese|english)\b)/iu },
-  { slot: 'schedule', pattern: /(?:作息|早睡|晚睡|熬夜|起床|睡觉|午休|时区|\b(?:timezone|sleep|wake\s+up|schedule)\b)/iu },
-  { slot: 'health-allergy', pattern: PROTECTED_HEALTH_SAFETY_RE },
-  { slot: 'pet', pattern: /(?:养了|宠物|小猫|小狗|猫咪|狗狗|猫|狗|\b(?:pet|cat|dog)\b)/iu },
-  { slot: 'employer-role', pattern: /(?:公司|就职|入职|离职|跳槽|岗位|职位|职业|团队|\b(?:company|employer|job|role|team|work\s+at)\b)/iu },
-]
-
-function inferReplacementSlots(
-  text: string,
-  record?: Pick<MemoryRecord, 'domain' | 'kind' | 'slotKey' | 'topic' | 'category' | 'scope'>,
-): ReadonlySet<string> {
-  const slots = new Set<string>()
-  if (record?.slotKey !== undefined && record.slotKey.length > 0) {
-    slots.add(`slot:${record.slotKey}`)
-  }
-  const detSlot = extractDeterministicSlotKey(text, record?.domain, record?.kind)
-    ?? extractDeterministicSlotKey(text)
-  if (detSlot !== undefined) slots.add(`slot:${detSlot}`)
-  const inferredMeta = inferMemoryMetadata({
-    text,
-    ...(record?.category === undefined ? {} : { category: record.category }),
-    ...(record?.scope === undefined ? {} : { scopeKind: record.scope.kind }),
-  })
-  const explicitTopic = record?.topic?.trim().toLocaleLowerCase()
-  if (explicitTopic !== undefined && explicitTopic.length >= 2) slots.add(`topic:${explicitTopic}`)
-  const inferredTopic = inferredMeta.topic?.trim().toLocaleLowerCase()
-  if (inferredTopic !== undefined && inferredTopic.length >= 2) slots.add(`topic:${inferredTopic}`)
-  for (const rule of PERSONAL_REPLACEMENT_SLOTS) {
-    if (rule.pattern.test(text)) slots.add(`personal:${rule.slot}`)
-  }
-  return slots
 }
 
 /**
@@ -784,25 +736,26 @@ export function isRelatedReplacementTarget(
       if (oldSlots.has(slot)) return true
     }
   }
-  if (isDirectSafeCandidate()) {
-    const oldPersonalSlots = [...oldSlots].filter(slot => slot.startsWith('personal:'))
-    const proposedPersonalSlots = [...proposedSlots].filter(slot => slot.startsWith('personal:'))
-    const hasDisjointPersonalSlots = oldPersonalSlots.length > 0
-      && !proposedPersonalSlots.some(slot => oldSlots.has(slot))
-    if (!hasDisjointPersonalSlots) return true
-  }
   const oldMetaText = [oldRecord.text, oldRecord.topic ?? '', ...(oldRecord.tags ?? [])].join(' ')
   const oldAnchors = new Set(extractTechnicalAnchors(oldMetaText, true))
   const candidateAnchors = [
     ...extractTechnicalAnchors(sourceText, true),
     ...extractTechnicalAnchors(proposed, true),
   ]
-  if (candidateAnchors.some(anchor => oldAnchors.has(anchor))) return true
   const oldUnits = new Set(contentUnits(oldMetaText).filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)))
-  if (oldUnits.size === 0) return false
   const candidateUnits = new Set(
     [...contentUnits(sourceText), ...contentUnits(proposed)].filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)),
   )
+  if (isDirectSafeCandidate()) {
+    const oldPersonalSlots = [...oldSlots].filter(slot => slot.startsWith('personal:'))
+    if (oldPersonalSlots.length === 0) {
+      return hasMeaningfulUnslottedOverlap({
+        oldAnchors, candidateAnchors, oldUnits, candidateUnits, englishStopWords: ENGLISH_STOP_WORDS,
+      })
+    }
+  }
+  if (candidateAnchors.some(anchor => oldAnchors.has(anchor))) return true
+  if (oldUnits.size === 0) return false
   const minUnitHits = Math.min(2, oldUnits.size)
   let unitHits = 0
   for (const unit of candidateUnits) {

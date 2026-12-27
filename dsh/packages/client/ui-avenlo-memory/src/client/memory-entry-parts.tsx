@@ -6,7 +6,11 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
 import type { MemoryOwnerFilter, MemoryOwnerQuery } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { MemoryKey, NS } from './locales.ts'
-import type { ImportedMemoryCandidate, MemoryBackupParseErrorCode } from './memory-export.ts'
+import type {
+  ImportedMemoryCandidate,
+  MemoryBackupParseErrorCode,
+  MemoryImportScopeSkipReason,
+} from './memory-export.ts'
 import css from './MemoryEntry.module.css'
 
 type TranslateFn = PropsLocale<typeof NS>['t']
@@ -63,10 +67,20 @@ export const MEMORY_IMPORT_ERROR_KEYS: Readonly<Record<MemoryBackupParseErrorCod
 
 const MEMORY_IMPORT_PREVIEW_CAP = 20
 
+/** One preview entry annotated with optional pre-confirmation scope skip reason. */
+export interface MemoryImportPreviewEntry {
+  readonly item: ImportedMemoryCandidate
+  readonly skipReason?: MemoryImportScopeSkipReason | undefined
+}
+
 /** Pending JSON backup import summary awaiting confirmation. */
 export interface MemoryImportPreviewState {
   readonly filename: string
   readonly unique: readonly ImportedMemoryCandidate[]
+  readonly entries?: readonly MemoryImportPreviewEntry[] | undefined
+  readonly actionableCount?: number | undefined
+  readonly skippedWorkspaceCount?: number | undefined
+  readonly skippedSessionCount?: number | undefined
   readonly duplicateCount: number
   readonly skippedInvalidCount: number
 }
@@ -115,8 +129,13 @@ export function MemoryImportPreviewModal({
   const sensitiveCount = importPreview === null
     ? 0
     : importPreview.unique.filter(item => needsSensitiveConfirmation(item.body)).length
-  const previewItems = importPreview === null ? [] : importPreview.unique.slice(0, MEMORY_IMPORT_PREVIEW_CAP)
-  const hiddenCount = importPreview === null ? 0 : importPreview.unique.length - previewItems.length
+  const allEntries: readonly MemoryImportPreviewEntry[] = importPreview === null
+    ? []
+    : (importPreview.entries ?? importPreview.unique.map(item => ({ item })))
+  const previewEntries = allEntries.slice(0, MEMORY_IMPORT_PREVIEW_CAP)
+  const hiddenCount = importPreview === null ? 0 : allEntries.length - previewEntries.length
+  const skippedWorkspaceCount = importPreview?.skippedWorkspaceCount ?? 0
+  const skippedSessionCount = importPreview?.skippedSessionCount ?? 0
 
   return (
     <Modal
@@ -152,6 +171,16 @@ export function MemoryImportPreviewModal({
               {t('memoryImportSkippedInvalid', { count: importPreview.skippedInvalidCount })}
             </p>
           )}
+          {skippedWorkspaceCount > 0 && (
+            <p className={css.alert} role="note">
+              {t('memoryImportMissingWorkspaceNotice', { count: skippedWorkspaceCount })}
+            </p>
+          )}
+          {skippedSessionCount > 0 && (
+            <p className={css.alert} role="note">
+              {t('memoryImportMissingSessionNotice', { count: skippedSessionCount })}
+            </p>
+          )}
           {sensitiveCount > 0 && (
             <p className={css.alert} role="note">
               {t('memoryImportSensitiveNotice', { count: sensitiveCount })}
@@ -162,16 +191,22 @@ export function MemoryImportPreviewModal({
           ) : (
             <>
               <ul className={`${css.list} ${css.importPreviewList}`} aria-label={t('memoryImportPreviewListLabel')}>
-                {previewItems.map((item, idx) => (
-                  <li key={`${String(idx)}-${item.category}-${item.scopeKind}`} className={css.importPreviewItem}>
+                {previewEntries.map((entry, idx) => (
+                  <li key={`${String(idx)}-${entry.item.category}-${entry.item.scopeKind}`} className={css.importPreviewItem}>
                     <div className={css.importPreviewMeta}>
-                      <Tag>{t(item.category)}</Tag>
-                      <Tag>{t(item.scopeKind)}</Tag>
-                      {needsSensitiveConfirmation(item.body) && (
+                      <Tag>{t(entry.item.category)}</Tag>
+                      <Tag>{t(entry.item.scopeKind)}</Tag>
+                      {entry.skipReason === 'missing-workspace-context' && (
+                        <Tag tone="warning">{t('memoryImportSkipWorkspaceTag')}</Tag>
+                      )}
+                      {entry.skipReason === 'missing-session-context' && (
+                        <Tag tone="warning">{t('memoryImportSkipSessionTag')}</Tag>
+                      )}
+                      {needsSensitiveConfirmation(entry.item.body) && (
                         <Tag tone="warning">{t('memoryImportSensitiveTag')}</Tag>
                       )}
                     </div>
-                    <p className={css.importPreviewText}>{item.body}</p>
+                    <p className={css.importPreviewText}>{entry.item.body}</p>
                   </li>
                 ))}
               </ul>

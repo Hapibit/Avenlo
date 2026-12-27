@@ -1,39 +1,65 @@
 .root {
   position: relative;
   min-width: 0;
+  max-width: 100%;
 }
 
-/* Figma 313:14108 ToggleButton: 13/20 regular secondary label, 4px gap,
-   12px caption chevron; 28px chip height matches the sibling Plan /
-   Read-only selects in the same tool row. */
+/* Avenlo capsule trigger chip: 28px rounded pill showing model name · effort
+   without a resting dropdown chevron. */
 .trigger {
   anchor-name: var(--dsh-model-anchor);
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 0;
+  flex: 0 1 auto;
   min-width: 0;
   /* Preferred width: the composer measures this expanded seat against the
-     space the other controls leave, so the cap must not shrink with the row.
-     A row-relative cap would let the measured demand fall with the available
-     width, and the expanded text would then always fit. */
+     space the other controls leave, so the cap must not shrink with the row. */
   max-width: 360px;
   height: 28px;
-  padding: 0 4px 0 8px;
+  padding: 0 9px;
   border: none;
-  /* Rounded chip chrome, matching the sibling permission trigger. */
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 999px;
+  corner-shape: round;
   outline: none;
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;
   font-weight: 400;
   cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trigger:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (pointer: coarse) {
+  .trigger {
+    min-height: 44px;
+  }
 }
 
 @media (hover: hover) {
   .trigger:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.triggerOpen {
+  background: var(--avenlo-gradient-primary-soft, var(--dsw-alias-interactive-bg-hover-solid));
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  .triggerOpen:hover:not(:disabled) {
+    background: var(--avenlo-gradient-primary-soft, var(--dsw-alias-interactive-bg-hover-solid));
+    color: var(--dsw-alias-label-primary);
   }
 }
 
@@ -46,7 +72,7 @@
   cursor: default;
 }
 
-/* The composer hides both kinds of text when the controls no longer fit. */
+/* The composer hides text when the controls no longer fit. */
 .triggerLabel,
 .triggerCaption {
   display: var(--dsh-composer-model-text-display, block);
@@ -56,10 +82,34 @@
   white-space: nowrap;
 }
 
+.triggerLabel {
+  flex: 0 1 auto;
+}
+
+.triggerLabel > [data-provider-id] {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.triggerSep {
+  display: var(--dsh-composer-model-text-display, inline);
+  flex: 0 0 auto;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: pre;
+}
+
 /* Shorten the effort before the model name. */
-.trigger:not(.teamMode) .triggerCaption {
-  flex-shrink: 1000;
-  color: var(--dsw-alias-label-caption);
+.triggerCaption {
+  flex: 0 1000 auto;
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 500;
+}
+
+.trigger:disabled .triggerCaption,
+.trigger:disabled .triggerSep {
+  color: inherit;
 }
 
 /* The compact glyph replaces the text when the composer row cannot fit it. */
@@ -69,40 +119,29 @@
   line-height: 0;
 }
 
-/* Auto columns keep short labels and icons at their natural width. */
 .teamMode {
   display: grid;
   grid-auto-flow: column;
+  align-items: center;
+  gap: 2px;
 }
 
 .teamIcon {
-  display: var(--dsh-composer-model-text-display, contents);
+  display: var(--dsh-composer-model-text-display, inline-flex);
+  align-items: center;
+  margin-left: 4px;
 }
 
-.teamMode:not(:disabled) :is(.teamIcon, .triggerCaption, .triggerIcon, .chevron) {
-  color: var(--dsw-alias-button-info-fill);
+.teamMode:not(:disabled) :is(.teamIcon, .triggerCaption, .triggerIcon) {
+  color: var(--dsw-alias-link);
 }
 
-.chevron {
-  flex: 0 0 auto;
-  color: var(--dsw-alias-label-caption);
-  transition: transform 120ms ease;
-}
-
-.chevronOpen {
-  transform: rotate(180deg);
-}
-
-/* The body portal escapes overflow ancestors. CSS anchors keep the card above
-   its trigger; layout viewport bounds do not shrink during pinch zoom. */
+/* Body portal escapes overflow ancestors; CSS anchors track sticky triggers.
+   Material fill and backdrop blur are owned by MenuSurface/ui-theme. */
 .menu {
   box-sizing: border-box;
   position: fixed;
   position-anchor: var(--dsh-model-anchor);
-  /* Insets stay auto and margins hold the 8px gap and the window edges: WebKit
-     keeps a card in a `display: contents` portal on a sticky trigger that moves
-     while the transcript grows only when position-area places it; anchor()
-     insets, with or without fallbacks, leave it behind. */
   position-area: top span-left;
   margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 0 8px 12px;
   align-self: safe end;
@@ -111,46 +150,46 @@
   z-index: 1100;
   display: flex;
   flex-direction: column;
-  /* Rows size the card up to its visible bounds; longer names ellipsize. The
-     percentage bound keeps a wider row inside the placement area left of the
-     trigger's right edge: a row that overflowed it would select a fallback,
-     and Chromium keeps a selected fallback after the row narrows again. */
-  width: fit-content;
   height: fit-content;
-  min-width: min(240px, calc(100vw - 24px));
-  max-width: min(420px, calc(100vw - 24px), calc(100% - 12px));
-  max-height: min(360px, calc(100dvh - 96px));
+  max-width: min(380px, calc(100vw - 24px), calc(100% - 12px));
+  max-height: min(440px, calc(100dvh - 96px));
   overflow: hidden;
-  padding: 4px;
-  /* Surface tokens match the Menu primitive card (ui-primitives
-   * Menu.module.css) so every dropdown reads as the same material. */
   border: 0;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-xl);
+  --dsw-elevation-stroke-color: light-dark(var(--dsw-alias-border-l2), var(--dsw-alias-border-l3));
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
-  /* Elevated surface: the scrollbar thumb takes the l2 elevation tokens.
-     Declared here rather than on the scrolling `.groups` child so the
-     elevation choice sits with the surface; the custom properties inherit
-     down to whichever descendant actually scrolls (see ui-theme
-     styles/scrollbar.css for the rebinding contract). */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  transform-origin: 100% 100%;
+  animation: avenlo-card-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.settingsMenu {
-  width: min(240px, calc(100vw - 24px));
+/* Compact capsule effort card aligned to the trigger's trailing edge with
+   tighter vertical padding so 5 stops (Off / Low / High / XHigh / Max) clear
+   the hero headline above. */
+.menuSlider {
+  position-area: top span-left;
+  justify-self: safe end;
+  margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 0 6px 12px;
+  width: min(292px, calc(100vw - 24px));
+  padding: 10px 14px;
+  overflow: visible;
 }
 
-/* Fallbacks keep the card inside the window: above or below the trigger on its
-   right or left edge, then over it on its right edge, then anywhere in the
-   window. The last option always fits, so a resize never keeps an earlier
-   choice. Chromium stops trying after five fallbacks once it remembers an
-   earlier choice, so the list holds five. */
+/* Provider-grouped model switcher list. */
+.menuModels,
+.menuDetail {
+  width: min(304px, calc(100vw - 24px));
+  max-height: min(400px, calc(100dvh - 96px));
+  padding: 6px;
+}
+
 @position-try --dsh-model-tall {
   position-area: span-all span-left;
   margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 0 12px 12px;
   align-self: safe start;
-  max-height: min(360px, calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))));
+  max-height: min(440px, calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))));
 }
 
 @position-try --dsh-model-viewport {
@@ -158,12 +197,279 @@
   margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px;
   align-self: safe start;
   justify-self: safe start;
-  max-height: min(360px, calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))));
+  max-height: min(440px, calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))));
+}
+
+@keyframes avenlo-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.96);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.effortMain {
+  display: flex;
+  flex-direction: column;
+}
+
+.effortMainBack {
+  animation: avenlo-pane-back 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modelPane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.modelPaneAnimated {
+  animation: avenlo-pane-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes avenlo-pane-in {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes avenlo-pane-back {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.effortHead {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  text-align: center;
+  margin-bottom: 6px;
+}
+
+.effortEyebrow {
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.effortNowRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.effortNow {
+  display: block;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--dsw-alias-state-business-primary);
+  animation: avenlo-effort-label-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.effortNowMax {
+  background: linear-gradient(
+    100deg,
+    var(--dsw-alias-label-deep-diving),
+    light-dark(var(--dsw-alias-button-primary-hover), var(--dsw-alias-label-deep-diving-shimmer)),
+    var(--dsw-alias-label-deep-diving)
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation:
+    avenlo-effort-label-in 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    avenlo-max-text-shimmer 2.8s ease-in-out infinite;
+}
+
+@keyframes avenlo-effort-label-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes avenlo-reduced-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes avenlo-max-text-shimmer {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+
+.effortModel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 2px;
+  padding: 2px 9px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-interactive-bg-hover);
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.effortModel:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .effortModel:hover {
+    background: var(--dsw-alias-interactive-bg-active);
+    border-color: var(--dsw-alias-border-l4);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.effortModel:focus-visible {
+  background: var(--dsw-alias-interactive-bg-active);
+  border-color: var(--dsw-alias-border-l4);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.effortModelName {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.effortModelSep {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.effortModelGroup {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.effortModelChevron {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Optional plugin-owned footer rows (e.g., agent team switch). */
+.optionsSlot {
+  display: flex;
+  flex-direction: column;
+  margin: 8px -6px -4px;
+  padding: 6px 6px 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.optionsSlot:empty {
+  display: none;
+}
+
+.optionsSlotModel {
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+}
+
+/* Model switcher header with back button. */
+.modelHead {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.modelBack {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modelBack:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .modelBack:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.modelBack:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
 .status,
 .empty {
-  padding: 8px;
+  padding: 8px 10px;
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
@@ -175,13 +481,13 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 3px;
-  padding: 6px 7px;
+  margin: 2px 4px 4px;
+  padding: 6px 8px;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-interactive-bg-hover-danger);
   color: var(--dsw-alias-state-error-primary);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 17px;
 }
 
 .warning {
@@ -203,16 +509,16 @@
 .searchRow {
   position: relative;
   flex-shrink: 0;
-  margin: 2px 0 3px;
+  margin: 2px 4px 6px;
 }
 
 .searchRow .search {
   display: flex;
-  height: auto;
-  padding: 5px 7px;
+  min-height: 30px;
+  padding: 3px 10px;
   border: 0 solid transparent;
   border-radius: var(--dsw-radius-md);
-  background: transparent;
+  background: var(--dsw-specific-selector);
 }
 
 .searchRow .searchWithQuery {
@@ -238,8 +544,15 @@
   cursor: pointer;
 }
 
+@media (pointer: coarse) {
+  .searchClear {
+    width: 34px;
+    height: 34px;
+  }
+}
+
 .searchClear:focus-visible {
-  outline: none;
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
@@ -252,11 +565,12 @@
 
 .searchRow .search:focus-within {
   border-color: transparent;
+  box-shadow: 0 0 0 1.5px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
 .searchRow .search input {
   padding: 0;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: normal;
 }
 
@@ -272,6 +586,7 @@
 
 .groups:not([hidden]) {
   min-height: 0;
+  max-height: min(264px, calc(100dvh - 180px));
   overflow-x: hidden;
   overflow-y: auto;
 }
@@ -280,18 +595,23 @@
   box-sizing: border-box;
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: auto;
-  min-width: 100%;
-  min-height: 34px;
-  padding: 5px 7px;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
   border: none;
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   outline: none;
   background: transparent;
-  color: inherit;
+  color: var(--dsw-alias-label-primary);
   text-align: left;
   cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .option {
+    min-height: 44px;
+  }
 }
 
 .option:focus-visible,
@@ -299,18 +619,20 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
+.option:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
 .modelOption {
   max-width: 100%;
 }
 
 @media (hover: hover) {
-  .option:not(.modelOption):hover:not(:disabled) {
+  .option:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
-/* Selection marker is the trailing check, not a fill — matches the Menu
- * primitive's selected treatment. */
 .selected {
   background: transparent;
 }
@@ -323,7 +645,6 @@
 .optionCopy {
   display: flex;
   flex: 1;
-  flex-direction: column;
   min-width: 0;
 }
 
@@ -335,25 +656,6 @@
   font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.badgedName {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  gap: 4px;
-  vertical-align: baseline;
-  white-space: nowrap;
-}
-
-.badgedNameText {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.badge {
-  flex: none;
 }
 
 .check {
@@ -368,55 +670,313 @@
   height: 14px;
 }
 
-/* Two-level root cells use the same compact rhythm as the model rows. */
-.cell {
-  box-sizing: border-box;
+.effortControl {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  width: auto;
-  min-width: 100%;
-  height: 34px;
-  padding: 0 8px;
-  border: none;
-  border-radius: var(--dsw-radius-md);
-  background: transparent;
-  color: var(--dsw-alias-label-primary);
-  font-size: 13px;
-  line-height: 20px;
-  cursor: pointer;
-  text-align: left;
+  flex-direction: column;
+}
+
+/* Tactile GPU-composited capsule slider track + 1:1 linear drag + crisp snap easing. */
+.effortSlider {
+  --r: 1;
+  position: relative;
+  height: 32px;
+  cursor: grab;
+  touch-action: none;
   outline: none;
+  user-select: none;
 }
 
-.cell:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-@media (hover: hover) {
-  .cell:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
+@media (pointer: coarse) {
+  .effortSlider {
+    height: 44px;
   }
 }
 
-.cellLabel {
-  flex: 0 0 auto;
-  white-space: nowrap;
+.effortSliderDragging {
+  cursor: grabbing;
 }
 
-.cellValue {
-  flex: 1 1 auto;
-  min-width: 0;
+.effortSliderInner {
+  container-type: inline-size;
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.effortSliderBusy {
+  cursor: progress;
+  opacity: 0.72;
+}
+
+.effortTrack {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 28px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-specific-selector);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: right;
-  color: var(--dsw-alias-label-tertiary);
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3);
 }
 
-.cellChevron {
-  flex: 0 0 auto;
-  width: 12px;
-  height: 12px;
-  color: var(--dsw-alias-label-tertiary);
+.effortFill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 100%;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--avenlo-gradient-effort);
+  transform: translate3d(calc((100cqw - 30px) * (var(--r) - 1)), 0, 0);
+}
+
+.effortFillMax {
+  background: var(--avenlo-gradient-effort-max);
+}
+
+.effortFillMax::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 44%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--dsw-alias-label-on-color) 18%, transparent) 50%,
+    transparent 100%
+  );
+  transform: translateX(-140%) skewX(-22deg);
+  animation: avenlo-max-sweep 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.effortTick {
+  position: absolute;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-border-l4);
+  pointer-events: none;
+  transition: background-color 150ms ease, transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.effortTickOn {
+  background: color-mix(in srgb, var(--dsw-alias-label-on-color) 70%, transparent);
+}
+
+.effortTickPulse {
+  transform: scale(1.7);
+}
+
+.maxBurst {
+  position: absolute;
+  top: 50%;
+  left: calc(100% - 15px);
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.maxShockwave,
+.maxShockwaveOuter {
+  position: absolute;
+  top: -15px;
+  left: -15px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  corner-shape: round;
+  box-sizing: border-box;
+  border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 72%, transparent);
+  animation: avenlo-max-shockwave 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.maxShockwaveOuter {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 54%, transparent);
+  animation-duration: 640ms;
+  animation-delay: 70ms;
+}
+
+.maxSpark {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--dsw-alias-state-business-primary);
+  animation: avenlo-max-spark 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.maxSpark1 { --sx: 24px; --sy: -14px; }
+.maxSpark2 { --sx: 28px; --sy: 2px; animation-delay: 25ms; }
+.maxSpark3 { --sx: 21px; --sy: 18px; animation-delay: 40ms; }
+.maxSpark4 { --sx: -5px; --sy: -24px; animation-delay: 15ms; }
+.maxSpark5 { --sx: -8px; --sy: 22px; animation-delay: 35ms; }
+.maxSpark6 {
+  --sx: 11px;
+  --sy: -24px;
+  background: var(--dsw-alias-label-on-color);
+  animation-delay: 50ms;
+}
+
+.effortThumb {
+  --thumb-scale: 1;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  position: absolute;
+  top: calc(50% - 12px);
+  left: 3px;
+  width: 24px;
+  height: 24px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-switch-thumb-on);
+  box-shadow:
+    var(--dsw-elevation-stroke),
+    var(--dsw-shadow-lv1),
+    0 0 6px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
+  pointer-events: none;
+  transform: translate3d(calc((100cqw - 30px) * var(--r)), 0, 0) scale(var(--thumb-scale));
+  transition: border-color 180ms ease;
+}
+
+.effortThumbMax {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 68%, transparent);
+  box-shadow:
+    var(--dsw-shadow-lv2),
+    0 0 10px color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
+}
+
+.effortThumbMax::after {
+  content: '';
+  position: absolute;
+  inset: -2.5px;
+  border-radius: 50%;
+  corner-shape: round;
+  border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 48%, transparent);
+  pointer-events: none;
+  animation: avenlo-max-halo 2.4s ease-in-out infinite;
+}
+
+.effortSliderSnapping .effortThumb {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
+}
+
+.effortSliderSnapping .effortFill {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.effortSliderDragging .effortFill,
+.effortSliderDragging .effortThumb {
+  transition: none;
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .effortSlider:hover:not(.effortSliderBusy) .effortThumb:not(.effortThumbMax) {
+    --thumb-scale: 1.04;
+  }
+}
+
+.effortThumbActive {
+  --thumb-scale: 1.06;
+}
+
+.effortSlider:focus-visible .effortThumb {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@keyframes avenlo-max-sweep {
+  0% { transform: translateX(-140%) skewX(-22deg); }
+  45%, 100% { transform: translateX(360%) skewX(-22deg); }
+}
+
+@keyframes avenlo-max-shockwave {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.9);
+  }
+
+  100% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+}
+
+@keyframes avenlo-max-spark {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) rotate(45deg) scale(1.1);
+  }
+
+  70% {
+    opacity: 0.85;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate(var(--sx, 20px), var(--sy, -14px)) rotate(180deg) scale(0);
+  }
+}
+
+@keyframes avenlo-max-halo {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.96);
+  }
+
+  50% {
+    opacity: 0.8;
+    transform: scale(1.1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger,
+  .effortModel,
+  .modelBack {
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease,
+      opacity 120ms ease;
+  }
+
+  .trigger:active:not(:disabled),
+  .effortModel:active:not(:disabled),
+  .modelBack:active:not(:disabled) {
+    transform: none;
+  }
+
+  .menu,
+  .effortNow,
+  .effortNowMax,
+  .effortMainBack,
+  .modelPaneAnimated {
+    animation: avenlo-reduced-fade 120ms ease;
+  }
+
+  .effortTick {
+    transition: background-color 120ms ease;
+  }
+
+  .effortThumb,
+  .effortThumbMax::after,
+  .effortFill,
+  .effortFillMax::after,
+  .maxShockwave,
+  .maxShockwaveOuter,
+  .maxSpark {
+    transition: none;
+    animation: none;
+  }
 }

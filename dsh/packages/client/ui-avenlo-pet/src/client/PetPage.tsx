@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PetOrganizeUserRules, PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { LEGACY_PET_ID } from './desktop-bridge.ts'
 import type { NS, PetKey } from './locales.ts'
@@ -210,6 +210,7 @@ function PetPageBody({
   const fieldId = useId()
   const greetingHelpId = useId()
   const ready = data !== undefined && !busy && collectionTargetId !== petId
+  const clearRevisionConflictRef = useRef<() => void>(() => {})
 
   const run = async (
     action: (signal: AbortSignal) => Promise<unknown>,
@@ -219,6 +220,7 @@ function PetPageBody({
     if (!ready || requests.current.has(petId) || collectionTarget.current === petId) return false
     const controller = new AbortController()
     requests.current.set(petId, controller); setBusy(true); setFeedbackScope(scope)
+    if (scope === 'page') clearRevisionConflictRef.current()
     setFeedback(null); setFailed(false); setFailureDetail(null)
     try {
       await action(controller.signal)
@@ -262,10 +264,11 @@ function PetPageBody({
     setConfirmedSettingsView,
     run,
   })
+  clearRevisionConflictRef.current = draft.clearRevisionConflict
 
   const handleResumeFromPanicSilence = async (): Promise<void> => {
     if (resumeFromPanicSilence === undefined || resumingPanic) return
-    setResumingPanic(true); setFeedbackScope('page')
+    setResumingPanic(true); setFeedbackScope('page'); draft.clearRevisionConflict()
     setFeedback(null); setFailed(false); setFailureDetail(null)
     try {
       const resumed = await resumeFromPanicSilence()
@@ -463,14 +466,11 @@ function PetPageBody({
     {data === undefined && collectionStatus !== 'failed' && <p role="status">
       {t(collectionStatus === 'loading' ? 'collectionLoading' : collectionStatus === 'legacy' ? 'loading' : 'switchingPet')}
     </p>}
-    {feedbackScope === 'page' && feedback !== null && !(feedback === 'submitted' && data?.pendingAppearance === null) && (
+    {data === undefined && feedbackScope === 'page' && feedback !== null && (
       <p role={failed ? 'alert' : 'status'} className={css.feedback}>{t(feedback)}</p>
     )}
-    {feedbackScope === 'page' && failureDetail !== null && (
+    {data === undefined && feedbackScope === 'page' && failureDetail !== null && (
       <p role="alert" className={css.feedback} data-pet-failure-detail="">{failureDetail}</p>
-    )}
-    {feedbackScope === 'page' && draft.profileBaseRevision !== null && failureDetail?.includes('revision conflict') && (
-      <p className={css.hint}>{t('profileConflictHint')}</p>
     )}
     {data !== undefined && <>
       <section className={css.card}>
@@ -502,13 +502,6 @@ function PetPageBody({
         </div>}
         {data.appearance === null && <p className={css.empty}>{t('empty')}</p>}
         {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
-        {collection === undefined && <><div className={css.kindTabs}>
-          <span className={css.kindTabActive}>{t('builtin')}</span>
-        </div>
-        <div className={css.petTabs}>
-          <span className={css.tabsLabel}>{t('petList')}</span>
-          <span className={css.petTabActive}>{t('petTabLabel', { name: data.profile.name })}</span>
-        </div></>}
         {draft.profileDraft !== null && <>
           <PetProfileIdentityHeader
             petId={petId}
@@ -560,7 +553,9 @@ function PetPageBody({
               savedAutomatic={draft.savedAutomatic}
               currentIntervalEdit={draft.currentIntervalEdit} automatic={draft.automatic}
               validAutomaticInterval={draft.validAutomaticInterval} profileBaseRevision={draft.profileBaseRevision}
-              profileEdit={draft.profileEdit} setIntervalEdit={draft.setIntervalEdit} setWhisperInterval={pageHandlers.onSetWhisperInterval}
+              profileEdit={draft.profileEdit}
+              setIntervalEdit={draft.setIntervalEdit}
+              setWhisperInterval={pageHandlers.onSetWhisperInterval}
               setProfileBaseRevision={draft.setProfileBaseRevision} setProfileEdit={draft.setProfileEdit}
               writeProfile={pageHandlers.onWriteProfile} run={pageHandlers.onRun} setProactiveSettings={setProactiveSettings}
               {...pickDefined({
@@ -570,22 +565,32 @@ function PetPageBody({
               onProactiveSettingsConfirmed={pageHandlers.onProactiveSettingsConfirmed}
             />
 
-            <div className={css.settingItem}>
-              <div className={css.checkGrid}>
-                {([
-                  { key: 'workEnabled', labelKey: 'workFeature', checked: draft.profileDraft.workEnabled, onChange: pageHandlers.onWorkEnabledChange },
-                  { key: 'fixed', labelKey: 'fixedFeature', checked: draft.profileDraft.fixed, onChange: pageHandlers.onFixedChange },
-                ] as const).map(item => (
-                  <Checkbox
-                    key={item.key}
+            {([
+              {
+                key: 'workEnabled',
+                labelKey: 'workFeature',
+                checked: draft.profileDraft.workEnabled,
+                onChange: pageHandlers.onWorkEnabledChange,
+              },
+              {
+                key: 'fixed',
+                labelKey: 'fixedFeature',
+                checked: draft.profileDraft.fixed,
+                onChange: pageHandlers.onFixedChange,
+              },
+            ] as const).map(item => (
+              <div key={item.key} className={css.settingItem}>
+                <div className={css.switchRow}>
+                  <span className={css.switchTitle}>{t(item.labelKey)}</span>
+                  <Switch
                     label={t(item.labelKey)}
                     checked={item.checked}
                     disabled={!ready}
                     onChange={item.onChange}
                   />
-                ))}
+                </div>
               </div>
-            </div>
+            ))}
           </div>
 
           <PetStartupGreetingDetails
@@ -662,8 +667,28 @@ function PetPageBody({
           update={pageHandlers.onUpdate}
           t={t}
         />
-      </div>
 
+        {isWebCarrier === true && (
+          <section className={css.flatSection} data-pet-desktop-only="true">
+            <div className={css.sectionHeader}>
+              <h3 className={css.sectionTitle}>{t('webDesktopOnlySummaryTitle')}</h3>
+              <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+            </div>
+            <p className={css.hint}>{t('webDesktopOnlySummaryBody')}</p>
+          </section>
+        )}
+      </div>
+    </>}
+    {data !== undefined && <>
+      {feedbackScope === 'page' && feedback !== null && !(feedback === 'submitted' && data.pendingAppearance === null) && (
+        <p role={failed ? 'alert' : 'status'} className={css.feedback}>{t(feedback)}</p>
+      )}
+      {feedbackScope === 'page' && failureDetail !== null && (
+        <p role="alert" className={css.feedback} data-pet-failure-detail="">{failureDetail}</p>
+      )}
+      {feedbackScope === 'page' && failed && feedback === 'writeFailed' && draft.revisionConflict && (
+        <p className={css.hint}>{t('profileConflictHint')}</p>
+      )}
       <PetSaveBar
         hasUnsavedChanges={draft.hasUnsavedChanges}
         ready={ready}

@@ -579,33 +579,34 @@ describe('QqLedgerPanel transparent watched-video list, safe links & platform fi
     expect(row1.textContent).toContain('UP主 老巷厨房')
     expect(row1.textContent).toContain('12-24 21:15')
     expect(row1.textContent).toContain('3:45')
-    expect(row1.textContent).toContain('抽帧 4 张 · 视觉观看')
+    expect(row1.textContent).toContain('看了 4 张画面')
     expect(row1.textContent).toContain('心情：嘴馋')
     expect(row1.textContent).toContain('已分享给主人')
-    expect(row1.textContent).toContain('采样帧：0:18 · 0:42 · 1:05 · 1:30')
-    expect(screen.getByText('今日已用约 180 / 12000 token')).toBeTruthy()
-    expect(surfT.methodReadout(4)).toContain('视频画面截图')
+    expect(row1.textContent).toContain('查看时间点：0:18 · 0:42 · 1:05 · 1:30')
+    expect(screen.getByText('今日浏览额度已用 180 / 12000')).toBeTruthy()
+    expect(surfT.methodReadout(4)).toContain('画面截图')
     expect(surfT.methodReadout(4)).not.toContain('雪碧图')
+    expect(surfT.frameCountLabel).not.toContain('抽帧')
 
     // Row 2 (Bilibili videoshot_only with javascript: URL): NO link rendered!
     const row2 = rows[1]!
     expect(within(row2).queryByRole('link')).toBeNull()
-    expect(row2.textContent).toContain('抽帧 2 张 · 仅简介（无视觉模型）')
-    expect(row2.textContent).toContain('采样帧：0:15 · 1:15')
+    expect(row2.textContent).toContain('仅读简介（2 张未识图）')
+    expect(row2.textContent).toContain('查看时间点：0:15 · 1:15')
 
-    // Row 3 (Douyin chat_link with https URL): safe link + 作者 + 聊天链接解析.
+    // Row 3 (Douyin chat_link with https URL): safe link + 作者 + 聊天链接记录.
     const row3 = rows[2]!
     const link3 = within(row3).getByRole('link', { name: surfT.openOriginalLink })
     expect(link3.getAttribute('href')).toBe('https://www.douyin.com/video/7390001')
     expect(row3.textContent).toContain('抖音')
     expect(row3.textContent).toContain('作者 街头美食记')
     expect(row3.textContent).toContain('0:45')
-    expect(row3.textContent).toContain('聊天链接解析')
+    expect(row3.textContent).toContain('聊天链接记录')
 
-    // Row 4 (Douyin metadata_only with http: URL): NO link rendered + 仅标题简介（0 帧）.
+    // Row 4 (Douyin metadata_only with http: URL): NO link rendered + 仅标题简介.
     const row4 = rows[3]!
     expect(within(row4).queryByRole('link')).toBeNull()
-    expect(row4.textContent).toContain('仅标题简介（0 帧）')
+    expect(row4.textContent).toContain('仅标题简介')
 
     // Platform filter uses SegmentedControl (tablist/tab) switching visible items accurately.
     const filterGroup = screen.getByRole('tablist', { name: surfT.filterGroupAria })

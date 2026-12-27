@@ -8,7 +8,8 @@ import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-sessi
 import { createBM25Index } from './bm25.ts'
 import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
-import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
+import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
+import { CORE_UPDATE_HEADER, type CoreUpdateBudgetEntry } from './prestep-token-budget.ts'
 import { formatProspectiveReminderBlock, type ProspectiveMatchContext } from './prospective-memory.ts'
 import {
   computeAdoptedMemoryIds, computeAdoptionBlameWeights, type CausalOutcomeTracker, type RetrievalFeedbackKind,
@@ -16,6 +17,7 @@ import {
 import type { MemoryStore } from './store.ts'
 import { isAgentInReadOnlyPlanMode, isLiveNonSubagentRoot } from './subagent-bridge.ts'
 export { isAgentInReadOnlyPlanMode }
+import { isSycophanticFiller } from './surprise-fade.ts'
 import type {
   MemoryContradictionPair, MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView, SessionMemoryLens,
 } from './types.ts'
@@ -24,7 +26,9 @@ import { memoryView } from './workspace.ts'
 
 /** 未归一化原始词法分低于此阈值时触发 `LOW_EVIDENCE_ABSTAIN`。 */
 export const LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD = 1.2
-/** 缺少原始词法分时的安全回退得分门槛。 */
+/** 混合/语义通道原始余弦相似度低于此阈值且词法证据不足时触发 `LOW_EVIDENCE_ABSTAIN`（高于 `0.25` 向量噪声下限）。 */
+export const LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD = 0.45
+/** 缺少原始词法与语义分时的安全回退得分门槛。 */
 export const LOW_EVIDENCE_FALLBACK_SCORE_THRESHOLD = 0.05
 
 /** 缺少 `sessionQuery` 时单会话内存观察事件镜像硬顶；超限即释放缓冲并按来源不完整 Fail-Closed。 */
@@ -33,17 +37,26 @@ export const MAX_FALLBACK_OBSERVED_EVENTS = 2_000
 const TRIVIAL_PRE_RECALL_QUERIES = new Set([
   '继续', '继续吧', '好的', '好', '嗯', '嗯嗯', '行', '是的', '对', '收到', '谢谢', '可以',
   'ok', 'okay', 'yes', 'yep', 'sure', 'continue', 'go on', 'thanks', 'thx', 'nice', 'cool',
+  'thanks a lot', 'thanks so much', 'thank you so much', 'thank you very much', 'many thanks',
 ])
 
-/** 判断用户输入是否为无需触发跨轮检索与前瞻富化的极短应答/连接词。 */
+const TRIVIAL_GRATITUDE_ACK_RE = new RegExp([
+  String.raw`^(?:(?:got\s+it|ok(?:ay)?|sure|sounds?\s+good|noted|copy\s+that|roger|`,
+  String.raw`thanks?(?:\s+you)?(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|many\s+thanks|appreciate\s+it|`,
+  String.raw`收到|明白(?:了|啦)?|了解|知道(?:了|啦)?|好的|谢谢(?:你|啦|了)?|感谢|多谢)[，,、!！。.~？?\s]*)+$`,
+].join(''), 'iu')
+
+/** 判断用户输入是否为无需触发跨轮检索与前瞻富化的极短应答、连接词或致谢确认。 */
 export function isTrivialPreRecallQuery(text: string): boolean {
   const normalized = text.trim().replaceAll(/[。，,！!？?.…~～\s]+$/gu, '').toLowerCase()
-  return normalized.length < 2 || TRIVIAL_PRE_RECALL_QUERIES.has(normalized)
+  return normalized.length < 2
+    || TRIVIAL_PRE_RECALL_QUERIES.has(normalized)
+    || TRIVIAL_GRATITUDE_ACK_RE.test(normalized)
 }
 
-/** 统一判定 `agent/pre-step` 是否应执行历史记忆预召回与 V3 富化检索（无痕模式、空文本或极短应答一律短路）。 */
+/** 统一判定 `agent/pre-step` 是否应执行历史记忆预召回与 V3 富化检索（无痕模式、空文本、极短应答或寒暄奉承一律短路）。 */
 export function shouldRunPreStepRecall(lens: SessionMemoryLens, text: string): boolean {
-  return lens !== 'incognito' && text.length > 0 && !isTrivialPreRecallQuery(text)
+  return lens !== 'incognito' && text.length > 0 && !isTrivialPreRecallQuery(text) && !isSycophanticFiller(text)
 }
 
 /** 将 `getPetDigest` 可选参数归一化为稳定缓存键 `(maxItems:windowDays)`，与 `buildPetDigestSnapshot` 边界严格一致。 */
@@ -178,18 +191,35 @@ export function settleTurnEndFeedbackAndPromotion(params: {
 }
 
 /**
- * 解析 `pre-step` 元认知门控所需的最高命中分与低证据弃权阈值：优先使用未归一化 `topRawLexicalScore`（阈值 `1.2`），缺失时安全回退至 `topScore`（`0.05`）。
- * @param recalledOutcome - 本轮预召回结果（含命中 ID、可选 `topScore` 与 `topRawLexicalScore`）。
+ * 解析 `pre-step` 元认知门控所需的最高命中分与低证据弃权阈值：
+ * 优先校验未归一化 `topRawLexicalScore`（阈值 `1.2`）与可选 `topSemanticScore`（阈值 `0.45`）——
+ * 任一通道达标即放行，两者均偏弱时强制保留未归一化低分以防 `baseFactor = 0.5` 归一化击穿 `LOW_EVIDENCE_ABSTAIN`；
+ * 二者均缺失时安全回退至 `topScore`（`0.05`）。
+ * @param recalledOutcome - 本轮预召回结果（含命中 ID、可选 `topScore`、`topRawLexicalScore` 与 `topSemanticScore`）。
  * @returns 传入 `buildPreStepEnrichment` 的 `topHitScore` 与 `minHitScore`；无命中时返回空对象。
  */
 export function resolvePreStepAbstainScore(recalledOutcome: {
   readonly ids: readonly MemoryId[]
   readonly topScore?: number | undefined
   readonly topRawLexicalScore?: number | undefined
+  readonly topSemanticScore?: number | undefined
 }): { readonly topHitScore?: number; readonly minHitScore?: number } {
   if (recalledOutcome.ids.length === 0) return {}
-  if (typeof recalledOutcome.topRawLexicalScore === 'number' && Number.isFinite(recalledOutcome.topRawLexicalScore)) {
-    return { topHitScore: recalledOutcome.topRawLexicalScore, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  const lex = recalledOutcome.topRawLexicalScore
+  const sem = recalledOutcome.topSemanticScore
+  const hasLex = typeof lex === 'number' && Number.isFinite(lex)
+  const hasSem = typeof sem === 'number' && Number.isFinite(sem)
+  if (hasLex && lex >= LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD) {
+    return { topHitScore: lex, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  }
+  if (hasSem && sem >= LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD) {
+    return { topHitScore: sem, minHitScore: LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD }
+  }
+  if (hasLex) {
+    return { topHitScore: lex, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  }
+  if (hasSem) {
+    return { topHitScore: sem, minHitScore: LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD }
   }
   if (typeof recalledOutcome.topScore === 'number' && Number.isFinite(recalledOutcome.topScore)) {
     return { topHitScore: recalledOutcome.topScore, minHitScore: LOW_EVIDENCE_FALLBACK_SCORE_THRESHOLD }
@@ -216,6 +246,7 @@ export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
     readonly ids: readonly MemoryId[]
     readonly topScore?: number | undefined
     readonly topRawLexicalScore?: number | undefined
+    readonly topSemanticScore?: number | undefined
   }
 }): Promise<PreStepV3Enrichment> {
   const { store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName, recalledOutcome } = params
@@ -521,9 +552,10 @@ export function resolveInvalidationVerb(
   replacement: ReturnType<MemoryStore['findActiveReplacement']>,
 ): string {
   if (replacement !== undefined) {
+    const safeSnippet = escapeXmlAngles(replacement.snippet)
     return reason === 'undo' || reason === 'revert'
-      ? `已撤回并恢复为：「${replacement.snippet}」`
-      : `已更正为：「${replacement.snippet}」`
+      ? `已撤回并恢复为：「${safeSnippet}」`
+      : `已更正为：「${safeSnippet}」`
   }
   if (view.mutedIds?.has(id) === true) return '本会话已临时忽略'
   if (reason === 'undo' || reason === 'revert') return '已撤回'
@@ -621,6 +653,7 @@ export function buildRootCorePreStepDeltas(params: {
 }): {
   readonly invalidationBlock: string
   readonly coreUpdateBlock: string
+  readonly coreUpdateEntries: readonly CoreUpdateBudgetEntry<MemoryId>[]
   readonly effectiveDeliveredIds: Set<MemoryId>
   readonly effectiveTruncatedIds: Set<MemoryId>
   readonly pendingRemovedIds: readonly MemoryId[]
@@ -636,6 +669,7 @@ export function buildRootCorePreStepDeltas(params: {
   const pendingRemovedIds: MemoryId[] = []
   const pendingClearedInvalidationIds: MemoryId[] = []
   const pendingAddedEntries: AddedDeltaEntry[] = []
+  const coreUpdateEntries: CoreUpdateBudgetEntry<MemoryId>[] = []
   let invalidationBlock = ''
   let coreUpdateBlock = ''
 
@@ -660,7 +694,7 @@ export function buildRootCorePreStepDeltas(params: {
         pendingAddedEntries.push(liveReplacement)
       }
       const verb = resolveInvalidationVerb(store, id, view, reason, liveReplacement)
-      invalidationItems.push(`${id}(${verb})`)
+      invalidationItems.push(`${escapeXmlAngles(id)}(${escapeXmlAngles(verb)})`)
     }
     if (invalidationItems.length > 0) {
       invalidationBlock = '<memory_invalidation>\n以下先前注入 <core_memory> 的条目已被撤销或更正，请勿继续沿用：'
@@ -676,15 +710,16 @@ export function buildRootCorePreStepDeltas(params: {
         if (item.truncated) effectiveTruncatedIds.add(item.id)
         else effectiveTruncatedIds.delete(item.id)
         pendingAddedEntries.push({ id: item.id, snippet: item.text, truncated: item.truncated })
+        const line = `[${escapeXmlAngles(item.category)}/${escapeXmlAngles(item.scope)}] ${escapeXmlAngles(item.text)}`
+        coreUpdateEntries.push({ id: item.id, line })
       }
-      const lines = newlyAddedCore.map(item => `[${item.category}/${item.scope}] ${item.text}`)
-      coreUpdateBlock = '<memory_update>\n以下本会话中途新增或更正的核心记忆已生效（为保护前缀缓存未改写前文 <core_memory>）：'
-        + `${lines.join('；')}\n</memory_update>`
+      coreUpdateBlock = `<memory_update>\n${CORE_UPDATE_HEADER}\n${coreUpdateEntries.map(entry => entry.line).join('\n')}\n</memory_update>`
     }
   }
   return {
     invalidationBlock,
     coreUpdateBlock,
+    coreUpdateEntries,
     effectiveDeliveredIds,
     effectiveTruncatedIds,
     pendingRemovedIds,
@@ -731,7 +766,7 @@ export function renderVoiceAndRecentForSession(
     const summary = store.renderVoiceSummary(view, 10, 900)
     const sepChars = summary.length > 0 ? 1 : 0
     const remainingChars = maxTotalChars - summary.length - sepChars
-    if (remainingChars <= 0) return summary.slice(0, maxTotalChars)
+    if (remainingChars <= 0) return sliceSafeUtf16(summary, maxTotalChars)
     const summaryBytes = Buffer.byteLength(summary, 'utf8')
     const remainingBytes = Math.max(0, Math.min(maxTotalBytes - summaryBytes - sepChars, remainingChars * 3))
     const renderOpts = { excludeDomains: ['project', 'study'] as const }

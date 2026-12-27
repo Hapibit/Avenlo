@@ -1,13 +1,12 @@
 vi.mock('../src/web-document.ts', () => ({
   serveWebDocument: vi.fn(), forwardWebRequest: vi.fn(), removeLegacyHostCookies: async () => {},
 }))
-/** Welcome startup uses the Host before transitioning to the workspace. */
+/** Avenlo desktop startup enters the workspace directly without an upstream welcome login window. */
 
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
 import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const state = vi.hoisted(() => ({
@@ -15,7 +14,7 @@ const state = vi.hoisted(() => ({
   dialogLocale: undefined as (() => DesktopLocale) | undefined,
   beforeRead: vi.fn(async () => {}),
   beforeWelcome: vi.fn(async () => {}),
-  copy: vi.fn(),
+  openExternal: vi.fn(async () => {}),
   expiryListener: undefined as (() => void) | undefined,
   accountListener: undefined as ((value: AccountView) => void) | undefined,
   accountState: vi.fn<() => Promise<AccountView>>().mockResolvedValue({
@@ -30,21 +29,15 @@ const state = vi.hoisted(() => ({
   focusWorkspace: vi.fn(),
   moveTopWorkspace: vi.fn(),
   openDevTools: vi.fn(),
-  closeWelcome: vi.fn(),
-  welcomeClose: vi.fn(),
   workspaceClose: vi.fn(),
-  welcomeContents: { mainFrame: {}, send: vi.fn() },
-  minimizeWelcome: vi.fn(),
-  welcomeLocale: undefined as DesktopLocale | undefined,
   preference: 'zh',
   themePreference: 'system',
   hasApiKey: false,
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   listeners: new Map<string, (...args: unknown[]) => void>(),
-  contents: undefined as { mainFrame: { url: string } } | undefined,
+  contents: undefined as { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> } | undefined,
   windowOptions: undefined as BrowserWindowConstructorOptions | undefined,
   menu: vi.fn(),
-  operations: undefined as WelcomeOperations | undefined,
   nativeTheme: { themeSource: 'system', shouldUseDarkColors: false, on: vi.fn(), removeListener: vi.fn() },
 }))
 
@@ -54,7 +47,7 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
   pruneCrashReports: vi.fn(async () => {}),
 }))
 vi.mock('electron', () => ({
-  clipboard: { writeText: state.copy, readText: vi.fn(() => '') },
+  clipboard: { writeText: vi.fn(), readText: vi.fn(() => '') },
   globalShortcut: { register: vi.fn(() => true), unregister: vi.fn(), isRegistered: vi.fn(() => false) },
   net: { fetch: vi.fn((...args: Parameters<typeof fetch>) => fetch(...args)) },
   Notification: Object.assign(class { show = vi.fn(); close = vi.fn(); on = vi.fn() }, { isSupported: () => false }),
@@ -69,7 +62,7 @@ vi.mock('electron', () => ({
     getDisplayMatching: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
     getCursorScreenPoint: () => ({ x: 0, y: 0 }),
   },
-  shell: { openExternal: vi.fn(async () => {}), showItemInFolder: vi.fn() },
+  shell: { openExternal: state.openExternal, showItemInFolder: vi.fn() },
   WebContentsView: class {
     webContents = { mainFrame: { url: '' }, setWindowOpenHandler: vi.fn(), on: vi.fn(), once: vi.fn(), send: vi.fn(), loadURL: vi.fn(async () => {}), close: vi.fn() }
     setBounds = vi.fn()
@@ -192,19 +185,24 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
   dispose = vi.fn()
 } }))
 vi.mock('../src/welcome-window.ts', () => ({
-  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations) => {
-    state.welcomeLocale = locale
-    state.operations = operations
+  openWelcomeWindow: async () => {
     await state.beforeWelcome()
-    return { on: (name: string, callback: () => void) => {
-      if (name === 'close') state.welcomeClose.mockImplementation(callback)
-    }, once: vi.fn(), minimize: state.minimizeWelcome, close: state.closeWelcome, isDestroyed: () => false,
-    isVisible: () => true, isMinimized: () => false, restore: vi.fn(),
-    show: vi.fn(), focus: vi.fn(), webContents: state.welcomeContents }
+    throw new Error('Avenlo must enter workspace directly instead of opening the upstream welcome login window')
   },
 }))
 
 afterEach(() => {
+  state.beforeRead.mockReset()
+  state.beforeRead.mockResolvedValue(undefined)
+  state.appListeners.clear()
+  state.handlers.clear()
+  state.listeners.clear()
+  state.contents = undefined
+  state.windowOptions = undefined
+  state.dialogLocale = undefined
+  state.expiryListener = undefined
+  state.accountListener = undefined
+  state.workspaceClose.mockReset()
   vi.clearAllTimers()
   vi.useRealTimers()
   vi.unstubAllEnvs()
@@ -212,13 +210,12 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts welcome onboarding without carrying update focus into login or skip (%s, updated=%s)', async (platform, updated) => {
+it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('enters workspace directly on startup without opening welcome login window (%s, updated=%s)', async (platform, updated) => {
   vi.resetModules()
   vi.clearAllMocks()
   state.preference = 'zh'
   state.themePreference = updated ? 'dark' : 'light'
   state.hasApiKey = false
-  state.operations = undefined
   state.accountState.mockResolvedValue({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
   vi.stubGlobal('process', { ...process, platform, argv: updated ? ['desktop', '--updated'] : ['desktop'] })
   vi.useFakeTimers()
@@ -233,138 +230,95 @@ it.each([['darwin', false], ['linux', false], ['win32', true]] as const)('starts
   vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
   vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
   const reading = Promise.withResolvers<undefined>()
-  const loading = Promise.withResolvers<undefined>()
+  state.beforeRead.mockReset()
   state.beforeRead.mockReturnValueOnce(reading.promise)
-  state.beforeWelcome.mockImplementationOnce(async () => {
-    expect(state.nativeTheme.themeSource).toBe(state.themePreference)
-    await loading.promise
-  })
+  state.beforeRead.mockResolvedValue(undefined)
   const activate = () => {
-    state.appListeners.get('second-instance')!()
-    state.appListeners.get('open-url')!({ preventDefault: vi.fn() }, 'dsh://open')
+    state.appListeners.get('second-instance')?.()
+    state.appListeners.get('open-url')?.({ preventDefault: vi.fn() }, 'dsh://open')
   }
-  await import('../src/main.ts')
-  await vi.waitFor(() => { expect(state.beforeRead).toHaveBeenCalledOnce() })
   try {
+    await import('../src/main.ts')
+    await vi.waitFor(() => { expect(state.beforeRead).toHaveBeenCalledOnce() })
+    // Activation before startup completes must not reveal the workspace prematurely.
     activate()
     expect(state.showWorkspace).not.toHaveBeenCalled()
     reading.resolve(undefined)
-    await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledOnce() })
-    activate()
-    expect(state.showWorkspace).not.toHaveBeenCalled()
+    await vi.waitFor(() => { expect(state.showWorkspace).toHaveBeenCalledOnce() })
   } finally {
     reading.resolve(undefined)
-    loading.resolve(undefined)
+    state.beforeRead.mockReset()
+    state.beforeRead.mockResolvedValue(undefined)
   }
-  await vi.waitFor(() => { expect(state.operations).toBeDefined() })
+  expect(state.beforeWelcome).not.toHaveBeenCalled()
   expect(state.startHost).toHaveBeenCalledOnce()
+  expect(state.nativeTheme.themeSource).toBe(state.themePreference)
+  expect(state.dialogLocale?.().id).toBe('zh-CN')
   expect(state.loadWorkspace).toHaveBeenCalledExactlyOnceWith('dsh-app://app/')
-  expect(state.showWorkspace).not.toHaveBeenCalled()
-  state.loadWorkspace.mockClear()
-  expect(state.welcomeLocale).toMatchObject({ id: 'zh-CN' })
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  expect(state.dialogLocale!().id).toBe('zh-CN')
-  const attemptId = 'login' as NonNullable<AccountView['attempt']>['id']
-  const account: AccountView = { status: 'signed-out', links: { usageUrl: '', topUpUrl: '' },
-    attempt: { id: attemptId, phase: 'waiting-browser', authorizeUrl: 'https://example.test/login' } }
-  state.accountState.mockResolvedValue(account)
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenCalledExactlyOnceWith('https://example.test/login?theme=light')
-  state.nativeTheme.shouldUseDarkColors = true
-  await state.operations!.copySignInLink(attemptId)
-  expect(state.copy).toHaveBeenLastCalledWith('https://example.test/login?theme=dark')
-  state.nativeTheme.shouldUseDarkColors = false
-  await expect(state.operations!.copySignInLink('stale' as typeof attemptId)).rejects.toThrow('login link is unavailable')
-  state.accountState.mockResolvedValue({ ...account, attempt: { id: attemptId, phase: 'expired' } })
-  await expect(state.operations!.copySignInLink(attemptId)).rejects.toThrow('login link is unavailable')
-  expect(state.copy).toHaveBeenCalledTimes(2)
-  if (platform === 'linux') {
-    const sender = state.welcomeContents
-    const caption = state.listeners.get(DESKTOP_IPC.linuxCaption)!
-    caption({ sender, senderFrame: {} }, 'dismiss')
-    expect(state.minimizeWelcome).not.toHaveBeenCalled()
-    caption({ sender, senderFrame: sender.mainFrame }, 'dismiss')
-    expect(state.minimizeWelcome).toHaveBeenCalledOnce()
-    expect(state.quit).not.toHaveBeenCalled()
-    const preventDefault = vi.fn()
-    state.welcomeClose({ preventDefault })
-    expect(preventDefault).toHaveBeenCalledOnce()
-    expect(state.quit).toHaveBeenCalledOnce()
-    state.quit.mockClear()
+  if (updated) {
+    expect(state.moveTopWorkspace).toHaveBeenCalledOnce()
+    expect(state.focusWorkspace).toHaveBeenCalledOnce()
+  } else {
+    expect(state.moveTopWorkspace).not.toHaveBeenCalled()
+    expect(state.focusWorkspace).not.toHaveBeenCalled()
   }
-  await state.operations!.skip()
+  expect(state.openDevTools).not.toHaveBeenCalled()
+  expect(state.windowOptions).toMatchObject({
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 18 }, vibrancy: 'sidebar' } : {}),
+    webPreferences: { contextIsolation: true, sandbox: true },
+  })
+
   if (platform === 'linux') {
     const preventDefault = vi.fn()
-    state.welcomeClose({ preventDefault })
-    expect(preventDefault).not.toHaveBeenCalled()
-    expect(state.quit).not.toHaveBeenCalled()
     state.workspaceClose({ preventDefault })
     expect(preventDefault).toHaveBeenCalledOnce()
     expect(state.quit).toHaveBeenCalledOnce()
     state.quit.mockClear()
   }
-  expect(state.loadWorkspace).not.toHaveBeenCalled()
-  expect(state.showWorkspace).toHaveBeenCalledOnce()
-  expect(state.moveTopWorkspace).not.toHaveBeenCalled()
-  expect(state.focusWorkspace).not.toHaveBeenCalled()
-  expect(state.windowOptions).toMatchObject({
-    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 18 }, vibrancy: 'sidebar' } : {}),
-    webPreferences: { contextIsolation: true, sandbox: true },
-  })
-  expect(state.closeWelcome).toHaveBeenCalledOnce()
+
+  state.showWorkspace.mockClear()
+  state.focusWorkspace.mockClear()
   activate()
-  expect(state.showWorkspace).toHaveBeenCalledTimes(3)
+  expect(state.showWorkspace).toHaveBeenCalledTimes(2)
+  expect(state.focusWorkspace).toHaveBeenCalledTimes(2)
   expect(state.quit).not.toHaveBeenCalled()
   expect(state.stopHost).not.toHaveBeenCalled()
-  const contents = state.contents as { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> }
-  expect(contents.send).toHaveBeenCalledWith(DESKTOP_IPC.enterWorkspace)
+
+  const contents = state.contents
+  if (contents === undefined) throw new Error('expected workspace webContents')
   const event = { sender: contents, senderFrame: contents.mainFrame }
-  const bootstrap = state.handlers.get(DESKTOP_IPC.localeBootstrap)!
+  const bootstrap = state.handlers.get(DESKTOP_IPC.localeBootstrap)
+  if (bootstrap === undefined) throw new Error('expected localeBootstrap IPC handler')
   expect(await bootstrap(event)).toEqual({ languages: ['en-US'], preference: 'zh' })
   state.preference = 'en'
   expect(await bootstrap(event)).toEqual({ languages: ['en-US'], preference: 'en' })
-  const changed = state.listeners.get(DESKTOP_IPC.localeChanged)!
+  const changed = state.listeners.get(DESKTOP_IPC.localeChanged)
+  if (changed === undefined) throw new Error('expected localeChanged IPC listener')
   const initialMenus = state.menu.mock.calls.length
   changed({ ...event, senderFrame: {} }, 'en')
   changed(event, 42)
   expect(state.menu).toHaveBeenCalledTimes(initialMenus)
   changed(event, 'en')
-  expect(state.dialogLocale!().id).toBe('en')
+  expect(state.dialogLocale?.().id).toBe('en')
   expect(state.menu).toHaveBeenCalledTimes(initialMenus + 1)
   expect(await bootstrap(event)).toEqual({ languages: ['en-US'], preference: 'en' })
-  const welcomeCount = state.beforeWelcome.mock.calls.length
-  state.hasApiKey = true
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  state.expiryListener!()
-  await vi.advanceTimersByTimeAsync(0)
-  expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.hasApiKey = false
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  state.expiryListener!()
-  await vi.waitFor(() => { expect(state.beforeWelcome).toHaveBeenCalledTimes(welcomeCount + 1) })
-  expect(await state.operations!.takeNotice()).toBe('session-expired')
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  await vi.advanceTimersByTimeAsync(0)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: null })
-  state.accountListener!({ ...account, status: 'signed-out', attempt: null })
-  await vi.advanceTimersByTimeAsync(0)
-  expect(await state.operations!.takeNotice()).toBeUndefined()
+
+  // Account expiry stays in the main workspace without opening any DeepSeek welcome window.
+  const attemptId = 'login' as NonNullable<AccountView['attempt']>['id']
+  const account: AccountView = {
+    status: 'signed-out',
+    links: { usageUrl: '', topUpUrl: '' },
+    attempt: { id: attemptId, phase: 'waiting-browser', authorizeUrl: 'https://example.test/login' },
+  }
   state.showWorkspace.mockClear()
   state.focusWorkspace.mockClear()
-  vi.stubEnv('DSH_DESKTOP_OPEN_DEVTOOLS', '1')
-  state.accountListener!({ ...account, status: 'credential-stored', attempt: { id: attemptId, phase: 'succeeded' } })
-  await vi.waitFor(() => { expect(state.showInactiveWorkspace).toHaveBeenCalledOnce() })
-  expect(state.showWorkspace).not.toHaveBeenCalled()
-  expect(state.focusWorkspace).not.toHaveBeenCalled()
-  expect(state.moveTopWorkspace).not.toHaveBeenCalled()
-  expect(state.openDevTools).not.toHaveBeenCalled()
-  state.appListeners.get('open-url')!({ preventDefault: vi.fn() }, 'dsh://open')
+  state.accountListener?.(account)
+  expect(state.openExternal).toHaveBeenCalledExactlyOnceWith('https://example.test/login?theme=light')
+  state.accountListener?.({ ...account, attempt: { id: attemptId, phase: 'expired' } })
   expect(state.showWorkspace).toHaveBeenCalledOnce()
   expect(state.focusWorkspace).toHaveBeenCalledOnce()
-
-})
+  state.expiryListener?.()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(state.beforeWelcome).not.toHaveBeenCalled()
+  expect(state.showInactiveWorkspace).not.toHaveBeenCalled()
+}, 15_000)

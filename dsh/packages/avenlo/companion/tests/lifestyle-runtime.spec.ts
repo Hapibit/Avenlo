@@ -316,15 +316,15 @@ it('keeps model edits within their source and permits editing a full-length visi
   const edit = { kind: 'diary-edit', id: owned.id, date, expectedText: longText, text: '已编辑的模拟记录' }
   expect((await h.send('avenlo_companion_life', { action: 'write', command: edit })).isError).not.toBe(true)
   expect((await h.call('avenlo_companion_life', { action: 'write', command: { ...edit, id: human.id, expectedText: human.text } })).isError).toBe(true)
-  // Verified non-isolated root session can fulfill & remove visible owner-ui global promises
-  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-status', id: ownerPromise.id, status: 'done' } })).isError).not.toBe(true)
-  expect((await h.reopen()).lifeOverview(date).promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('done')
-  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-remove', id: ownerPromise.id } })).isError).not.toBe(true)
+  // AI model tools cannot mutate or delete promises; only human UI clicks can settle/remove promises
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-status', id: ownerPromise.id, status: 'done' } })).isError).toBe(true)
+  expect((await h.reopen()).lifeOverview(date).promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('pending')
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-remove', id: ownerPromise.id } })).isError).toBe(true)
   const after = (await h.reopen()).lifeOverview(date)
   expect(after.diary.find(entry => entry.id === owned.id)?.text).toBe('已编辑的模拟记录')
   expect(after.diary.find(entry => entry.id === human.id)?.text).toBe('主人私有日记')
-  expect(after.promises.find(entry => entry.id === ownerPromise.id)).toBeUndefined()
-  expect(h.publications()).toBe(4)
+  expect(after.promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('pending')
+  expect(h.publications()).toBe(2)
 })
 
 it('allows a simulated first-person role report without weakening growth fact rejection', async () => {
@@ -484,7 +484,7 @@ it('omits unsafe persisted body notes on reads and actions without exposing thei
   dispose()
 })
 
-it('persists all supported simulated life operations through the model loop', async () => {
+it('persists all supported simulated life operations through the model loop and keeps promise settlement human-only', async () => {
   const h = await fixture()
   const write = async (command: object) => {
     const result = await h.send('avenlo_companion_life', { action: 'write', command })
@@ -492,10 +492,19 @@ it('persists all supported simulated life operations through the model loop', as
     expect(JSON.stringify(result.content)).toContain('saved')
   }
   await write({ kind: 'promise', text: '角色答应下次继续读书' })
-  const id = h.store.lifeOverview(date).promises[0]!.id
-  await write({ kind: 'promise-status', id, status: 'done' })
+  const created = h.store.lifeOverview(date).promises[0]!
+  expect(created).toMatchObject({ conversation: '', source: 'desktop_owner_chat', status: 'pending' })
+  // Cross-session visibility: another root session reads the AI-created promise via get
+  expect(JSON.stringify(parsed(await h.call('avenlo_companion_life', { action: 'get' }, h.b)))).toContain('角色答应下次继续读书')
+  // AI cannot settle or remove promises through the model tool
+  expect((await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'promise-status', id: created.id, status: 'done' } })).isError).toBe(true)
+  expect((await h.send('avenlo_companion_life', { action: 'write', command: { kind: 'promise-remove', id: created.id } })).isError).toBe(true)
+  // Human owner can mark done, undo to pending, and remove
+  await h.store.applyLife({ kind: 'promise-status', id: created.id, status: 'done' }, { human: true }, signal())
   expect((await h.reopen()).lifeOverview(date).promises[0]!.status).toBe('done')
-  await write({ kind: 'promise-remove', id })
+  await h.store.applyLife({ kind: 'promise-status', id: created.id, status: 'pending' } as never, { human: true }, signal())
+  expect((await h.reopen()).lifeOverview(date).promises[0]!.status).toBe('pending')
+  await h.store.applyLife({ kind: 'promise-remove', id: created.id }, { human: true }, signal())
   await write({ kind: 'review', date, period: 'daily', text: '模拟复盘' })
   await write({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '角色作息' })
   await write({ kind: 'dayplan', date, title: '角色日程', mood: '平静', items: [item] })
@@ -505,7 +514,7 @@ it('persists all supported simulated life operations through the model loop', as
   expect(view.reviews[0]).toMatchObject({ text: '模拟复盘', meta: { source: h.a.session.id, turn } })
   expect(view.schedule).toMatchObject({ note: '角色作息', source: h.a.session.id })
   expect(view.today).toMatchObject({ title: '角色日程', source: h.a.session.id })
-  expect(h.publications()).toBe(6)
+  expect(h.publications()).toBe(4)
 })
 
 it('does not treat a Session named owner-ui as the reserved human source', async () => {
@@ -665,20 +674,16 @@ it.each([
 
 it.each([
   { instruction: '添加承诺：周一浇花', operation: 'promise' },
-  { instruction: '删除承诺：现有承诺', operation: 'promise-remove' },
-  { instruction: '完成承诺：现有承诺', operation: 'done' },
-  { instruction: '标记承诺为未完成：现有承诺', operation: 'missed' },
   { instruction: '编辑日记：现有日记', operation: 'diary-edit' },
 ] as const)('accepts a matching independent $operation instruction during a trial', async ({ instruction, operation }) => {
   const h = await fixture()
   const actor = { human: false, sessionId: h.a.session.id } as const
   await h.store.applyLife({ kind: 'promise', text: '现有承诺' }, actor, signal())
   await h.store.applyLife({ kind: 'diary', date, text: '现有日记' }, actor, signal())
-  const before = h.store.lifeOverview(date), promise = before.promises[0]!, diary = before.diary[0]!
-  const command = operation === 'promise' ? { kind: operation, text: '周一浇花' }
-    : operation === 'promise-remove' ? { kind: operation, id: promise.id }
-      : operation === 'diary-edit' ? { kind: operation, id: diary.id, date, text: '独立指令已编辑', expectedText: diary.text }
-        : { kind: 'promise-status', id: promise.id, status: operation }
+  const before = h.store.lifeOverview(date), diary = before.diary[0]!
+  const command = operation === 'promise'
+    ? { kind: operation, text: '周一浇花' }
+    : { kind: operation, id: diary.id, date, text: '独立指令已编辑', expectedText: diary.text }
   h.adapter.onRequest = (_request, index) => {
     if (index === 0) {
       h.a.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instruction }] }))
@@ -693,9 +698,7 @@ it.each([
   expect(results[1]?.data.message.isError).not.toBe(true)
   const after = (await h.reopen()).lifeOverview(date)
   if (operation === 'promise') expect(after.promises.some(item => item.text === '周一浇花')).toBe(true)
-  else if (operation === 'promise-remove') expect(after.promises).toEqual([])
-  else if (operation === 'diary-edit') expect(after.diary[0]?.text).toBe('独立指令已编辑')
-  else expect(after.promises[0]?.status).toBe(operation)
+  else expect(after.diary[0]?.text).toBe('独立指令已编辑')
   expect(h.publications()).toBe(1)
 })
 

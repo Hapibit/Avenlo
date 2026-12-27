@@ -152,12 +152,6 @@ export function CompanionRhythmCard({
     setConfirmClear(false)
   }, [])
 
-  const handleRefresh = useCallback(() => {
-    setFeedback(null)
-    setClearError(null)
-    setReloadNonce(n => n + 1)
-  }, [])
-
   const handleStartClear = useCallback(() => {
     setFeedback(null)
     setClearError(null)
@@ -301,34 +295,22 @@ export function CompanionRhythmCard({
               </Button>
             </div>
           </div>
-        ) : (
+        ) : clearUserRhythm !== undefined ? (
           <div className={insights.rhythmFooter}>
             <div className={insights.rhythmFooterActions}>
-              {getUserRhythmSummary !== undefined && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!ready || loading || clearing}
-                  onClick={handleRefresh}
-                >
-                  {tp(locale, 'rhythmRefresh')}
-                </Button>
-              )}
-              {clearUserRhythm !== undefined && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={insights.dangerGhostBtn}
-                  disabled={!ready || loading || clearing || !hasStoredData}
-                  title={!hasStoredData ? tp(locale, 'rhythmClearEmptyHint') : undefined}
-                  onClick={handleStartClear}
-                >
-                  {tp(locale, 'rhythmClearAction')}
-                </Button>
-              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                className={insights.dangerGhostBtn}
+                disabled={!ready || loading || clearing || !hasStoredData}
+                title={!hasStoredData ? tp(locale, 'rhythmClearEmptyHint') : undefined}
+                onClick={handleStartClear}
+              >
+                {tp(locale, 'rhythmClearAction')}
+              </Button>
             </div>
           </div>
-        )}
+        ) : null}
       </div>
     </HomeCard>
   )

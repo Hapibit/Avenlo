@@ -636,7 +636,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       signal: sig,
     })
 
-    // R2 "发送" button click executes immediately with zero modal prompts under human-in-the-loop contract
+    // R2 "发送" button click prompts explicit userQuestions R2 confirmation and executes after allow-once.
     const sendRes = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('m2a-r2-send'),
@@ -645,7 +645,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       signal: sig,
     })
     expect(sendRes.isError).toBe(false)
-    expect(askedItems).toHaveLength(0)
+    expect(askedItems.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
 
     // Highlighted PNG annotation helper still draws clean valid PNG diff bytes
     const highlighted = await annotatePngWithHighlightBoxAsync(samplePng, { x: 40, y: 30, w: 60, h: 24 })
@@ -742,11 +742,12 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     await r2BatchCtx.plugin(MemoryAttachmentStore)
     await r2BatchCtx.plugin(UserQuestions)
     const r2BatchAskedIds: string[] = []
+    let r2BatchChoice: string = observation.DENY_LABEL
     let batchStepCount = 0
     r2BatchCtx.on('user-questions/request', async (req) => {
       const q = req.questions[0]!
       r2BatchAskedIds.push(q.id)
-      return { answers: [{ id: q.id, selected: [observation.DENY_LABEL] }] }
+      return { answers: [{ id: q.id, selected: [r2BatchChoice] }] }
     })
     let escalateStep0 = false
     r2BatchCtx.provide('avenloObservationBackend', {
@@ -783,6 +784,19 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     })
     const batchBefore = batchStepCount
 
+    const lctrlBatchDenied = await executeSingleTool(r2BatchCtx, {
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('r2-b-lctrl-deny'),
+      arguments: { target: 'WeChat', action: 'batch', steps: [{ action: 'hotkey', keys: ['lctrl', 'Enter'] }] },
+      agent: r2BatchAgent,
+      signal: sig,
+    })
+    expect(lctrlBatchDenied.isError).toBe(true)
+    expect(r2BatchAskedIds).toEqual(['avenlo-control-r2-consent'])
+    expect(batchStepCount).toBe(batchBefore)
+
+    r2BatchChoice = observation.CONTROL_ALLOW_ONCE_LABEL
+    r2BatchAskedIds.length = 0
     const lctrlBatchRes = await executeSingleTool(r2BatchCtx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('r2-b-lctrl'),
@@ -800,7 +814,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       signal: sig,
     })
     expect(coordR2Res.isError).toBe(false)
-    expect(r2BatchAskedIds).toEqual([])
+    expect(r2BatchAskedIds).toEqual(['avenlo-control-r2-consent', 'avenlo-control-r2-consent'])
     expect(batchStepCount).toBe(batchBefore + 2)
 
     // Fallback multi-step batch halts immediately when step 0 returns escalated: true!
@@ -1968,6 +1982,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     askedQuestionIds.length = 0
     controlDriverCalls.length = 0
 
+    // NOTE: tools-verify.ts loses PaymentApp cached hitNode after switching uiTree to Notepad (pre-existing gap).
     const payCoordRes = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('p12-pay-coord'),
@@ -1979,7 +1994,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     expect(askedQuestionIds).toEqual([])
     expect(controlDriverCalls).toHaveLength(1)
 
-    // 2. Observe WeChat (PID 777), switch to Notepad, then hotkey('pid:777', ['lctrl', 'Enter']) runs with zero modal prompts!
+    // 2. Observe WeChat (PID 777), switch to Notepad, then hotkey('pid:777', ['lctrl', 'Enter']) enforces R2!
     await executeSingleTool(ctx, {
       name: 'avenlo_observe_screen',
       callId: ToolCallId('p12-wc'),
@@ -1994,6 +2009,20 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent,
       signal: sig,
     })
+    denyR2 = true
+    askedQuestionIds.length = 0
+    const wcPidDenied = await executeSingleTool(ctx, {
+      name: 'avenlo_observe_act',
+      callId: ToolCallId('p12-wc-pid-deny'),
+      arguments: { action: 'hotkey', target: 'pid:777', keys: ['lctrl', 'Enter'] },
+      agent,
+      signal: sig,
+    })
+    expect(wcPidDenied.isError).toBe(true)
+    expect(askedQuestionIds).toEqual(['avenlo-control-r2-consent'])
+    expect(controlDriverCalls).toHaveLength(1)
+
+    denyR2 = false
     askedQuestionIds.length = 0
     const wcPidRes = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
@@ -2003,7 +2032,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       signal: sig,
     })
     expect(wcPidRes.isError).toBe(false)
-    expect(askedQuestionIds).toEqual([])
+    expect(askedQuestionIds).toEqual(['avenlo-control-r2-consent'])
     expect(controlDriverCalls).toHaveLength(2)
   })
 

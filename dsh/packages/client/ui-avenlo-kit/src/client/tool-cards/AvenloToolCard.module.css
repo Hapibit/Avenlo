@@ -27,38 +27,45 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1px 8px;
+  padding: 0;
   border-radius: 999px;
   corner-shape: round;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-secondary);
+  border: 0.5px solid transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 17px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 .statusPill[data-status='preparing'],
 .statusPill[data-status='running'] {
+  padding: 1px 8px;
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 26%, var(--dsw-alias-border-l2));
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-state-business-primary);
+  font-weight: 500;
 }
 .statusPill[data-status='done'] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 28%, var(--dsw-alias-border-l2));
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, var(--dsw-alias-bg-layer-1));
-  color: var(--dsw-alias-state-success-primary);
+  color: var(--dsw-alias-label-tertiary);
+}
+.statusPill[data-status='done'] > :first-child {
+  display: none;
 }
 .statusPill[data-status='error'] {
+  padding: 1px 8px;
   border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, var(--dsw-alias-border-l2));
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-state-error-primary);
+  font-weight: 500;
 }
 .statusPill[data-status='stopped'] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 28%, var(--dsw-alias-border-l2));
+  padding: 1px 8px;
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 30%, var(--dsw-alias-border-l2));
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 9%, var(--dsw-alias-bg-layer-1));
-  color: var(--dsw-alias-state-warn-label);
+  color: var(--dsw-alias-state-warn-primary);
+  font-weight: 500;
 }
 .statusDotOnly { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
 .inspectButton { margin: 0; flex: 0 0 auto; }

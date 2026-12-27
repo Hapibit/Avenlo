@@ -137,38 +137,45 @@ export function TextArea({ label, value, onChange, disabled, maxLength, rows = 3
   )
 }
 
+/** 指标进度条语义预警级别，仅在越过真实阈值时着色。 */
+export type MeterAlertLevel = 'warn' | 'error'
+
 /**
  * 渲染无障碍语义 `<meter>` 与按百分比缩放的视觉填充条。
- * @param props - 指标名称、0–100 数值、可选色调与可选告警读数标记。
+ * @param props - 指标名称、0–100 数值、可选色调、语义预警级别及样式扩展。
  * @returns 包含标签、轨道及数字读数的指标条组件。
  */
-export function Meter({ label, value, tone = 'blue', alert = false, metricKey, percent = false, vital }: {
+export function Meter({ label, value, tone = 'blue', alert = false, alertLevel, metricKey, percent = false, vital, className }: {
   label: string
   value: number
   tone?: MeterTone | undefined
   alert?: boolean | undefined
+  alertLevel?: MeterAlertLevel | undefined
   metricKey?: string | undefined
   percent?: boolean
   vital?: 'satiety' | 'hydration' | 'energy'
+  className?: string | undefined
 }): React.JSX.Element {
   const clampedValue = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : 0
   const level = vital === undefined ? undefined : clampedValue <= 35 ? 'low' : clampedValue >= 70 ? 'high' : 'mid'
   const displayedTone = vital === undefined ? tone : physicalVitalTone(clampedValue)
   const warning = alert || (vital !== undefined && clampedValue < 30)
+  const rootClass = className === undefined ? css.meter : `${css.meter} ${className}`
   return (
-    <div className={css.meter} data-tone={displayedTone} data-metric={metricKey} data-vital={vital}
-      data-level={level} data-percent={percent || undefined}>
-      <span className={css.meterLabel}>{label}</span>
-      <span className={css.track}>
+    <div className={rootClass} data-tone={displayedTone} data-metric={metricKey} data-vital={vital}
+      data-level={level} data-percent={percent || undefined} data-alert-level={alertLevel}>
+      <span className={css.meterLabel} data-meter-part="label">{label}</span>
+      <span className={css.track} data-meter-part="track">
         <meter className={homeCss.srMeter} min={0} max={100} value={clampedValue} aria-label={label} aria-valuenow={clampedValue} />
         <span
           className={css.fill}
+          data-meter-part="fill"
           data-nonzero={clampedValue > 0 ? 'true' : undefined}
           style={{ transform: `scaleX(${clampedValue / 100})` }}
           aria-hidden="true"
         />
       </span>
-      <span className={css.value} data-alert={warning || undefined}>{percent ? `${clampedValue}%` : clampedValue}</span>
+      <span className={css.value} data-meter-part="value" data-alert={warning || undefined}>{percent ? `${clampedValue}%` : clampedValue}</span>
     </div>
   )
 }
