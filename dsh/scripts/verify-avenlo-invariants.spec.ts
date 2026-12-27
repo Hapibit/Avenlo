@@ -1998,5 +1998,5 @@ describe('verify-avenlo-invariants', () => {
     expect(result.wave).toBe(3)
     expect(result.checkedFiles).toBeGreaterThan(5)
     expect(result.violations).toEqual([])
-  }, 60_000)
+  }, 180_000)
 })

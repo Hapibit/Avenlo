@@ -338,11 +338,11 @@ describe('control-avenlo CLI', () => {
 
       const compactionCheck = doctor.checks.find(c => c.id === 'compaction-probes')
       expect(compactionCheck?.passed).toBe(true)
-      expect(compactionCheck?.detail).toContain('6/6 passed')
+      expect(compactionCheck?.detail).toContain('8/8 passed')
 
       const memoryCheck = doctor.checks.find(c => c.id === 'memory-sota')
       expect(memoryCheck?.passed).toBe(true)
-      expect(memoryCheck?.detail).toContain('6/6 passed')
+      expect(memoryCheck?.detail).toContain('9/9 passed')
       expect(memoryCheck?.detail).toContain('networkCalls=0')
 
       // Mutate packages/core/ inside the isolated git sandbox and verify CLI diff-audit blocks unwaived
