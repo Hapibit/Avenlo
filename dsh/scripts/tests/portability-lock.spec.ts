@@ -64,7 +64,7 @@ function createCleanSyntheticWorkspace(): string {
   )
   writeFixtureFile(
     root,
-    'apps/desktop/src/preload-skydive.ts',
+    'apps/desktop/src/client/pet-action-choreography.ts',
     'import { mountVoiceCloud } from \'@deepseek-ai/dsh-client-ui-primitives/src/voice-cloud.ts\'\nexport { mountVoiceCloud }\n',
   )
   writeFixtureFile(
@@ -279,12 +279,12 @@ describe('CI portability red-light locks', () => {
     )).toEqual([])
 
     expect(findDeepSrcImportViolations(
-      'apps/desktop/src/preload-skydive.ts',
+      'apps/desktop/src/client/pet-action-choreography.ts',
       'import { mountVoiceCloud } from \'@deepseek-ai/dsh-client-ui-primitives/src/voice-cloud.ts\'\n',
     )).toEqual([])
 
     const grownDesktop = findDeepSrcImportViolations(
-      'apps/desktop/src/preload-skydive.ts',
+      'apps/desktop/src/client/pet-action-choreography.ts',
       [
         'import { mountVoiceCloud } from \'@deepseek-ai/dsh-client-ui-primitives/src/voice-cloud.ts\'',
         'import { Toast } from \'@deepseek-ai/dsh-client-ui-primitives/src/Toast.tsx\'',

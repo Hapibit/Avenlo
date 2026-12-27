@@ -58,7 +58,6 @@ export const PINNED_DEEP_SRC_IMPORT_CEILINGS: Readonly<Record<string, number>> =
   'apps/desktop/src/client/pet-motion-runner.ts': 1,
   'apps/desktop/src/client/pet-tactile-reactions.ts': 1,
   'apps/desktop/src/client/welcome.tsx': 2,
-  'apps/desktop/src/preload-skydive.ts': 1,
   'packages/experimental/webworker-packer/src/pack.ts': 1,
   'packages/sandbox/sandbox-local/src/index.ts': 1,
   'packages/test-support/client-runtime/src/assembly/roster.ts': 1,
@@ -723,7 +722,6 @@ export function findPortabilityLockViolations(
     }
   }
 
-  // 1. packages/core/*/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts,css}
   const coreFiles = collectSourceFiles(dshRoot, ['packages/core/*/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts,css}'])
   if (coreFiles.length === 0) {
     violations.push({
@@ -740,7 +738,6 @@ export function findPortabilityLockViolations(
     }
   }
 
-  // 2. packages/client/ui-primitives/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts,css}
   const uiPrimitivesFiles = collectSourceFiles(dshRoot, ['packages/client/ui-primitives/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts,css}'])
   if (uiPrimitivesFiles.length === 0) {
     violations.push({
@@ -756,7 +753,6 @@ export function findPortabilityLockViolations(
     }
   }
 
-  // 3. packages/client/tsdown.client.ts
   const tsdownRel = 'packages/client/tsdown.client.ts'
   const tsdownAbs = resolve(dshRoot, tsdownRel)
   if (!existsSync(tsdownAbs)) {
@@ -770,7 +766,6 @@ export function findPortabilityLockViolations(
     violations.push(...findTsdownClientAvenloViolations(readFileSync(tsdownAbs, 'utf8'), tsdownRel))
   }
 
-  // 4. Cross-package /src/ deep imports in packages/**/src and apps/**/src
   const deepScanFiles = collectSourceFiles(dshRoot, [
     'packages/*/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts}',
     'packages/*/*/src/**/*.{ts,tsx,js,jsx,mjs,mts,cjs,cts}',

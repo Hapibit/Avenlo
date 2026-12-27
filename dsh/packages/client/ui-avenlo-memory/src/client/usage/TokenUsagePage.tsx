@@ -20,7 +20,7 @@ import {
   formatReferenceCost,
   formatSourceLabel,
 } from './format.ts'
-import { TOKEN_USAGE_PANEL_ID, type TOKEN_USAGE_NS } from './locales.ts'
+import { TOKEN_USAGE_PANEL_ID, type TOKEN_USAGE_NS } from './token-usage-locales.ts'
 import { TokenBreakdownTables } from './TokenBreakdownTables.tsx'
 import { TokenDayDetailPanel } from './TokenDayDetailPanel.tsx'
 import { TokenHeatmapGrid } from './TokenHeatmapGrid.tsx'
@@ -134,7 +134,6 @@ export function TokenUsagePage({
     return () => { ctrl.abort() }
   }, [available, subscribeChanges])
 
-  // Load overview whenever range, source filter, or revision changes.
   useEffect(() => {
     if (!available) {
       setLoading(false)

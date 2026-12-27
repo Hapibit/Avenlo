@@ -30,7 +30,7 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** Internal voice delegation handoff issued by `avenlo-voice`. */
     'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
-    /** Read-only legacy voice handoff marker kept for pre-rename session logs. */
+    /** Read-only voice handoff marker for historical `dsh-livevoice` session logs. */
     'dsh-livevoice': { kind: 'dsh-livevoice' }
     /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice`. */
     'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
@@ -103,7 +103,7 @@ const output = {
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }],
 } as const
 
-// Adapted from Mneme d9947ec tools.js:178–194, 251–273 and 445–451. The render text stays stable.
+// Adapted from Mneme tool output schemas; render text stays stable.
 const writeOutput = {
   ...output,
   schema: { ...output.schema, properties: { ...output.schema.properties,

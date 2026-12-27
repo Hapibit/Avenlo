@@ -120,11 +120,6 @@ const localDayString = (now = Date.now()): string => new Date(now).toLocaleDateS
 /** 读取中止信号的当前状态。 */
 export function isSignalAborted(signal: AbortSignal): boolean { return signal.aborted }
 
-/** 将同步或异步读取回调包装为 Promise，确保异常以 rejected Promise 返回。 */
-export function resolvedCall<T>(read: () => T | Promise<T>): Promise<T> {
-  return new Promise((resolve) => { resolve(read()) })
-}
-
 /**
  * 从巩固模型原始输出中提取并校验结构化候选记忆 JSON 数组，拦截伪造引文、越批 ID 与同槽冲突写入。
  * @param rawText - 远端模型返回的原始文本（允许包含 Markdown 代码围栏）。

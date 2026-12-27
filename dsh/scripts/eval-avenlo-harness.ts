@@ -742,7 +742,6 @@ function createEvalTasks(
 ): readonly EvalTaskDefinition[] {
   const shellTool = process.platform === 'win32' ? 'pwsh' : 'bash'
   return [
-    // ── Domain 1: Static Preset Isolation & Session-Immutable KV-Cache (T01-T04) ──
     {
       id: 'T01',
       domain: 'preset-isolation',
@@ -909,7 +908,6 @@ function createEvalTasks(
       },
     },
 
-    // ── Domain 2: Memory Bi-Temporal 2-Hop Conflict & SkillBank (T05-T08) ──
     {
       id: 'T05',
       domain: 'memory-sota',
@@ -1044,7 +1042,6 @@ function createEvalTasks(
       },
     },
 
-    // ── Domain 3: Knowledge Native TOC Outline, BM25F & Citations (T09-T12) ──
     {
       id: 'T09',
       domain: 'knowledge-sota',
@@ -1100,7 +1097,6 @@ function createEvalTasks(
       },
     },
 
-    // ── Domain 4: KV-Cache, Single-Source CJK Pricing & Adaptive Routing (T13-T16) ──
     {
       id: 'T13',
       domain: 'kv-cache-and-routing',
@@ -1235,7 +1231,6 @@ function createEvalTasks(
       },
     },
 
-    // ── Domain 5: Desktop GUI Hybrid UIA Control & Verification (T17-T20) ──
     {
       id: 'T17',
       domain: 'observation-uia',
@@ -1317,7 +1312,6 @@ function createEvalTasks(
       },
     },
 
-    // ── Domain 6: Compaction Masking, Explain Sanitizer & Graph Patch (T21-T24) ──
     {
       id: 'T21',
       domain: 'harness-safety',

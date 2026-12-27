@@ -210,8 +210,7 @@ export interface ChangedFileEntry {
   readonly path: string
 }
 
-/** Ephemeral build/eval paths that `cleanup --apply` is allowed to remove. */
-export const SAFE_CLEANUP_TARGETS = [
+const SAFE_CLEANUP_TARGETS = [
   '.dsh-build/avenlo-eval',
 ] as const
 
@@ -554,10 +553,7 @@ async function runTsxScriptGateAsync(dshRoot: string, spec: RepoScriptGateSpec):
   }
 }
 
-/**
- * Run curated repository verification gates (`avenlo`, `docs`, or `full`) concurrently.
- */
-export async function runGatesCommand(
+async function runGatesCommand(
   scope: GateScope,
   dshRoot: string = DEFAULT_DSH_ROOT,
   options: { readonly excludeIds?: ReadonlySet<string> } = {},
@@ -1026,7 +1022,6 @@ export async function runDoctorCommand(
   const diffAuditRoot = options.diffAuditRoot ?? dshRoot
   const quick = options.quick === true
 
-  // 1. Node runtime check
   const nodeStart = performance.now()
   const nodeCheck = checkNodeRuntimeVersion(process.version)
   const nodeOutcome: ControlCheckOutcome = {
@@ -1149,7 +1144,6 @@ export async function runDoctorCommand(
     : runGatesCommand('full', dshRoot, { excludeIds: new Set(['verify-avenlo-invariants']) })
       .then(report => report.gates)
 
-  // 2. Direct in-process Avenlo AST & bundle invariants
   const invStart = performance.now()
   let invOutcome: ControlCheckOutcome
   try {

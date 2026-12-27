@@ -1,15 +1,14 @@
 /** Settings-section entry for the pet owner's controls. */
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PetOrganizeUserRules, PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { LEGACY_PET_ID } from './desktop-bridge.ts'
 import type { NS, PetKey } from './locales.ts'
 import {
   PetAppearanceSection,
-  PetAvatarPreview,
   PetBuiltinBox,
   synthesizeStage2Manifest,
   usePetAppearanceController,
@@ -17,13 +16,10 @@ import {
 } from './PetAppearanceSection.tsx'
 import {
   applyConfirmedProactiveToProfile,
-  DEFAULT_WHISPER_INTERVAL,
   PetProactiveSection,
   type ConfirmedProactiveSettingsPatch,
   type PetProactiveSettingsSummary,
   type PetVibePresetChoice,
-  type WhisperInterval,
-  type WhisperIntervalDraft,
 } from './PetProactiveSection.tsx'
 import { PetPlacementSection } from './PetPlacementSection.tsx'
 import {
@@ -32,10 +28,16 @@ import {
   PetSizeAndMarginsDetails,
   PetStartupGreetingDetails,
 } from './PetPageDetailsSections.tsx'
-import { PetSelectMenu } from './PetSelectMenu.tsx'
+import {
+  PetNumericFieldGrid,
+  PetProfileIdentityHeader,
+  PetSaveBar,
+  type PetNumericGridFieldSpec,
+} from './PetProfileSections.tsx'
 import { createPetPageHandlers, type PetPageFeedbackScope as FeedbackScope } from './pet-page-handlers.ts'
 import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
 import { formatPetFailureDetail } from './pet-error.ts'
+import { usePetProfileDraft } from './usePetProfileDraft.ts'
 import type { PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
 
@@ -90,64 +92,6 @@ export type PetPageProps = PropsRuntime<'settings.section'>
   }
 
 const subscribeEmpty = (): (() => void) => () => {}
-
-function sanitizeGreetingLine(raw: string): string {
-  let cleaned = ''
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw.charAt(i)
-    const code = raw.charCodeAt(i)
-    if (ch === '\t') cleaned += ' '
-    else if (code >= 32 && code !== 127) cleaned += ch
-  }
-  return cleaned.trim()
-}
-
-const PetNumericGridField = memo(function PetNumericGridField({
-  fieldKey,
-  id,
-  label,
-  value,
-  min,
-  max,
-  step,
-  disabled,
-  onFieldChange,
-  onFieldBlur,
-}: {
-  readonly fieldKey: string
-  readonly id: string
-  readonly label: string
-  readonly value: string
-  readonly min?: number | undefined
-  readonly max?: number | undefined
-  readonly step?: number | undefined
-  readonly disabled: boolean
-  readonly onFieldChange: (fieldKey: string, raw: string) => void
-  readonly onFieldBlur: (fieldKey: string) => void
-}): React.JSX.Element {
-  const handleChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    onFieldChange(fieldKey, event.target.value)
-  }, [fieldKey, onFieldChange])
-  const handleBlur = useCallback(() => {
-    onFieldBlur(fieldKey)
-  }, [fieldKey, onFieldBlur])
-  return (
-    <label htmlFor={id} className={css.field}>
-      <span className={css.fieldLabel}>{label}</span>
-      <Input
-        id={id}
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        disabled={disabled}
-        onChange={handleChange}
-        onBlur={handleBlur}
-      />
-    </label>
-  )
-})
 
 function PetPageBody({
   t, openSection, usePetView, usePetCollection, useCollectionStatus, useSelectedPet, useDesktopError,
@@ -214,17 +158,10 @@ function PetPageBody({
   const [failed, setFailed] = usePetDraft(petId, false)
   const [failureDetail, setFailureDetail] = usePetDraft<string | null>(petId, null)
   const [placement, setPlacement] = usePetDraft<PetPlacement | null>(petId, null)
+  const [placementDraftText, setPlacementDraftText] = usePetDraft<Partial<Record<'x' | 'y', string>>>(petId, {})
   const latestDataRef = useRef(data)
   latestDataRef.current = data
-  const [profileEdit, setProfileEdit] = usePetDraft<PetProfile | null>(petId, null)
-  const [profileBaseRevision, setProfileBaseRevision] = usePetDraft<number | null>(petId, null)
-  const [profileBaseSnapshot, setProfileBaseSnapshot] = usePetDraft<string | null>(petId, null)
-  const [intervalEdit, setIntervalEdit] = usePetDraft<WhisperIntervalDraft | null>(petId, null)
-  const [sizePxText, setSizePxTextDraft] = usePetDraft<string | null>(petId, null)
-  const [numericProfileDrafts, setNumericProfileDrafts] = usePetDraft<Partial<Record<'sizePercent' | 'offsetX' | 'offsetY', string>>>(petId, {})
-  const [gridDrafts, setGridDrafts] = usePetDraft<Partial<Record<string, string>>>(petId, {})
-  const [placementDraftText, setPlacementDraftText] = usePetDraft<Partial<Record<'x' | 'y', string>>>(petId, {})
-  const [followCompanion, setFollowCompanion] = usePetDraft<boolean>(petId, false)
+
   const subscribeCompanionName = useCallback(
     (listener: () => void) => (companionName ? companionName.subscribe(listener) : subscribeEmpty()),
     [companionName],
@@ -245,6 +182,7 @@ function PetPageBody({
     getPanicHiddenSnapshot,
     getPanicHiddenSnapshot,
   )
+
   const [adding, setAdding] = usePetDraft(petId, false)
   const [newPetName, setNewPetDraftName] = usePetDraft(petId, '')
   const [confirmingPetRemoval, setConfirmingPetRemoval] = usePetDraft(petId, false)
@@ -269,141 +207,8 @@ function PetPageBody({
     }
   }, [])
 
-  const currentRevision = data?.revision ?? null
-  const currentProfile = data?.profile
-  const currentProfileSnapshot = useMemo(
-    () => (currentProfile === undefined ? null : JSON.stringify(currentProfile)),
-    [currentProfile],
-  )
-  const profileDraft = profileEdit ?? data?.profile ?? null
   const fieldId = useId()
   const greetingHelpId = useId()
-  const greetingDraft = profileDraft?.startupGreeting
-  const greetingMode = greetingDraft?.mode
-    ?? (greetingDraft?.enabled === false ? 'off' : profileDraft?.voiceBroadcast === false ? 'display' : 'speak')
-  const greetingLines = greetingDraft?.lines?.map(sanitizeGreetingLine).filter(Boolean)
-  const greetingLineError = (greetingLines?.length ?? 0) > 20 ? 'startupGreetingTooMany'
-    : greetingLines?.some(line => new TextEncoder().encode(line).byteLength > 240) ? 'startupGreetingLineTooLong' : undefined
-
-  const setProfileDraft = (value: PetProfile): void => {
-    if (profileBaseRevision === null && data !== undefined) {
-      setProfileBaseRevision(data.revision)
-      setProfileBaseSnapshot(JSON.stringify(data.profile))
-    }
-    setProfileEdit(value)
-  }
-  const setSizePxText = (value: string | null): void => {
-    if (profileBaseRevision === null && data !== undefined) {
-      setProfileBaseRevision(data.revision)
-      setProfileBaseSnapshot(JSON.stringify(data.profile))
-    }
-    setSizePxTextDraft(value)
-  }
-
-  useEffect(() => {
-    if (
-      profileBaseRevision !== null
-      && profileBaseSnapshot !== null
-      && currentRevision !== null
-      && currentRevision !== profileBaseRevision
-      && currentProfileSnapshot === profileBaseSnapshot
-    ) {
-      setProfileBaseRevision(currentRevision)
-    }
-  }, [
-    currentRevision, currentProfileSnapshot, profileBaseRevision,
-    profileBaseSnapshot, setProfileBaseRevision,
-  ])
-  useEffect(() => {
-    if (!followCompanion || !companionNameValue || profileDraft === null) return
-    if (profileDraft.name !== companionNameValue) {
-      if (profileBaseRevision === null && data !== undefined) {
-        setProfileBaseRevision(data.revision)
-        setProfileBaseSnapshot(JSON.stringify(data.profile))
-      }
-      setProfileEdit({ ...profileDraft, name: companionNameValue })
-    }
-  }, [
-    followCompanion, companionNameValue, profileDraft, profileBaseRevision,
-    data, setProfileBaseRevision, setProfileBaseSnapshot, setProfileEdit,
-  ])
-
-  const savedSizePx = profileDraft?.sizePx ?? DEFAULT_PET_SIZE_PX
-  const displayedSizeText = sizePxText ?? String(savedSizePx)
-  const parsedSizePx = sizePxText === null
-    ? savedSizePx
-    : (sizePxText.trim().length > 0 ? Number(sizePxText.trim()) : Number.NaN)
-  const validSizePx = Number.isInteger(parsedSizePx) && parsedSizePx >= 1 && parsedSizePx <= 2048
-  const validSizePercent = profileDraft !== null
-    && Number.isFinite(profileDraft.sizePercent)
-    && profileDraft.sizePercent >= 1
-    && profileDraft.sizePercent <= 100
-  const validOffsetX = profileDraft !== null && Number.isFinite(profileDraft.offsetX)
-  const validOffsetY = profileDraft !== null && Number.isFinite(profileDraft.offsetY)
-  const validPhysics = profileDraft !== null
-    && Number.isFinite(profileDraft.physics.gravity) && profileDraft.physics.gravity >= 0
-    && Number.isFinite(profileDraft.physics.elasticity) && profileDraft.physics.elasticity >= 0 && profileDraft.physics.elasticity <= 1
-    && Number.isFinite(profileDraft.physics.friction) && profileDraft.physics.friction >= 0
-    && Number.isFinite(profileDraft.physics.force) && profileDraft.physics.force >= 0
-  const validFrequency = profileDraft !== null
-    && Number.isFinite(profileDraft.frequency.idle) && profileDraft.frequency.idle >= 0
-    && Number.isFinite(profileDraft.frequency.turn) && profileDraft.frequency.turn >= 0
-    && Number.isFinite(profileDraft.frequency.move) && profileDraft.frequency.move >= 0
-    && Number.isFinite(profileDraft.frequency.action) && profileDraft.frequency.action >= 0
-  const validPetName = profileDraft !== null && profileDraft.name.trim().length > 0
-  const validNumericProfile = validSizePercent && validOffsetX && validOffsetY && validPhysics && validFrequency
-  const savedAutomatic = data?.profile.automaticWhisper
-  const serverMinMinutes = savedAutomatic?.minMinutes ?? DEFAULT_WHISPER_INTERVAL.minMinutes
-  const serverMaxMinutes = savedAutomatic?.maxMinutes ?? DEFAULT_WHISPER_INTERVAL.maxMinutes
-  const currentIntervalEdit = intervalEdit !== null
-    && intervalEdit.baseMin === serverMinMinutes
-    && intervalEdit.baseMax === serverMaxMinutes
-    && (
-      intervalEdit.interval.minMinutes !== serverMinMinutes
-      || intervalEdit.interval.maxMinutes !== serverMaxMinutes
-      || !Number.isSafeInteger(intervalEdit.interval.minMinutes)
-      || !Number.isSafeInteger(intervalEdit.interval.maxMinutes)
-    )
-    ? intervalEdit
-    : null
-  const hasUnsavedChanges = profileEdit !== null || sizePxText !== null || currentIntervalEdit !== null
-  const automatic = currentIntervalEdit?.interval ?? savedAutomatic ?? DEFAULT_WHISPER_INTERVAL
-  const validAutomaticInterval = Number.isSafeInteger(automatic.minMinutes)
-    && Number.isSafeInteger(automatic.maxMinutes) && automatic.minMinutes >= 2
-    && automatic.maxMinutes <= 35791 && automatic.minMinutes < automatic.maxMinutes
-  const setWhisperInterval = (interval: WhisperInterval): void => {
-    if (data === undefined) return
-    setIntervalEdit({
-      baseMin: currentIntervalEdit?.baseMin ?? serverMinMinutes,
-      baseMax: currentIntervalEdit?.baseMax ?? serverMaxMinutes,
-      interval,
-    })
-  }
-  const editNumericProfileField = (field: 'sizePercent' | 'offsetX' | 'offsetY', raw: string): void => {
-    if (profileDraft === null) return
-    setNumericProfileDrafts({ ...numericProfileDrafts, [field]: raw })
-    const trimmed = raw.trim()
-    const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN
-    setProfileDraft({ ...profileDraft, [field]: parsed })
-  }
-  const blurNumericProfileField = (field: 'sizePercent' | 'offsetX' | 'offsetY'): void => {
-    const raw = numericProfileDrafts[field]
-    if (raw === undefined) return
-    const trimmed = raw.trim()
-    if (trimmed.length > 0 && Number.isFinite(Number(trimmed))) {
-      setNumericProfileDrafts({
-        ...(field !== 'sizePercent' && numericProfileDrafts.sizePercent !== undefined
-          ? { sizePercent: numericProfileDrafts.sizePercent }
-          : {}),
-        ...(field !== 'offsetX' && numericProfileDrafts.offsetX !== undefined
-          ? { offsetX: numericProfileDrafts.offsetX }
-          : {}),
-        ...(field !== 'offsetY' && numericProfileDrafts.offsetY !== undefined
-          ? { offsetY: numericProfileDrafts.offsetY }
-          : {}),
-      })
-    }
-  }
   const ready = data !== undefined && !busy && collectionTargetId !== petId
 
   const run = async (
@@ -446,6 +251,18 @@ function PetPageBody({
       : configurePet(petId, value, revision, signal), success, scope)
   }
 
+  const draft = usePetProfileDraft({
+    petId,
+    data,
+    collection,
+    companionNameValue,
+    latestDataRef,
+    configure,
+    configurePet,
+    setConfirmedSettingsView,
+    run,
+  })
+
   const handleResumeFromPanicSilence = async (): Promise<void> => {
     if (resumeFromPanicSilence === undefined || resumingPanic) return
     setResumingPanic(true); setFeedbackScope('page')
@@ -477,67 +294,6 @@ function PetPageBody({
     ...(removeCustomAppearance === undefined ? {} : { removeCustomAppearance }),
   })
 
-  const writeProfile = async (profile: Partial<PetProfile>, revision: number, signal: AbortSignal): Promise<number> => {
-    const saved = collection === undefined
-      ? await configure({ profile }, revision, signal)
-      : await configurePet(petId, { profile }, revision, signal)
-    signal.throwIfAborted()
-    setConfirmedSettingsView(saved)
-    return saved.revision
-  }
-
-  const validProfile = validPetName && validSizePx && validNumericProfile && validAutomaticInterval && greetingLineError === undefined
-  const saveProfile = (): void => {
-    if (profileDraft === null || data === undefined || !validProfile) return
-    const profile: PetProfile = {
-      ...profileDraft,
-      name: profileDraft.name.trim(),
-      sizePx: parsedSizePx,
-      ...(greetingDraft === undefined ? {} : {
-        startupGreeting: {
-          ...greetingDraft,
-          ...(greetingLines === undefined ? {} : { lines: greetingLines }),
-        },
-      }),
-    }
-    if (currentIntervalEdit !== null) {
-      profile.automaticWhisper = { ...currentIntervalEdit.interval, enabled: savedAutomatic?.enabled ?? false }
-    }
-    const baseRevision = currentRevision !== null
-      && profileBaseSnapshot !== null
-      && currentProfileSnapshot === profileBaseSnapshot
-      ? currentRevision
-      : (profileBaseRevision ?? data.revision)
-    const baseSnapshot = profileBaseSnapshot
-    void run(async (signal) => {
-      try {
-        await writeProfile(profile, baseRevision, signal)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        const latest = latestDataRef.current
-        if (
-          message.includes('revision conflict')
-          && latest !== undefined
-          && baseSnapshot !== null
-          && latest.revision !== baseRevision
-          && JSON.stringify(latest.profile) === baseSnapshot
-        ) {
-          await writeProfile(profile, latest.revision, signal)
-        } else {
-          throw error
-        }
-      }
-      if (profile.name !== companionNameValue) setFollowCompanion(false)
-      setProfileEdit(null)
-      setSizePxTextDraft(null)
-      setNumericProfileDrafts({})
-      setGridDrafts({})
-      setProfileBaseRevision(null)
-      setProfileBaseSnapshot(null)
-      setIntervalEdit(null)
-    }, 'saved')
-  }
-
   const choosePet = (nextId: string): void => {
     try {
       selectPet(nextId)
@@ -547,6 +303,7 @@ function PetPageBody({
       setCollectionFailure(formatPetFailureDetail(error, t('petCollectionFailed')))
     }
   }
+
   const runCollectionAction = async (action: (signal: AbortSignal) => Promise<void>): Promise<void> => {
     if (collection === undefined || data === undefined
       || collectionRequest.current !== null || requests.current.has(petId)) return
@@ -566,6 +323,7 @@ function PetPageBody({
       }
     }
   }
+
   const addSelectedPet = async (): Promise<void> => {
     if (collection === undefined || !newPetName.trim()) return
     await runCollectionAction(async (signal) => {
@@ -578,6 +336,7 @@ function PetPageBody({
       }
     })
   }
+
   const removeSelectedPet = async (): Promise<void> => {
     if (collection === undefined || collection.pets.length <= 1) return
     await runCollectionAction(async (signal) => {
@@ -591,25 +350,16 @@ function PetPageBody({
     })
   }
 
-  type GridField = {
-    readonly key: string
-    readonly labelKey: PetKey
-    readonly id: string
-    readonly value: number
-    readonly min?: number | undefined
-    readonly max?: number | undefined
-    readonly step?: number | undefined
-  }
   const desktopReady = !desktopFailed && desktopAvailable && data?.renderer.ready === true
-  const physics = profileDraft?.physics
-  const frequency = profileDraft?.frequency
-  const physicsFields = useMemo<readonly GridField[]>(() => (physics === undefined ? [] : [
+  const physics = draft.profileDraft?.physics
+  const frequency = draft.profileDraft?.frequency
+  const physicsFields = useMemo<readonly PetNumericGridFieldSpec[]>(() => (physics === undefined ? [] : [
     { key: 'gravity', labelKey: 'gravity', id: 'gravity', value: physics.gravity, min: 0 },
     { key: 'elasticity', labelKey: 'elasticity', id: 'elasticity', value: physics.elasticity, min: 0, max: 1, step: 0.01 },
     { key: 'friction', labelKey: 'friction', id: 'friction', value: physics.friction, min: 0, step: 0.1 },
     { key: 'force', labelKey: 'totalForce', id: 'total-force', value: physics.force, min: 0, step: 0.1 },
   ]), [physics])
-  const frequencyFields = useMemo<readonly GridField[]>(() => (frequency === undefined ? [] : [
+  const frequencyFields = useMemo<readonly PetNumericGridFieldSpec[]>(() => (frequency === undefined ? [] : [
     { key: 'idle', labelKey: 'idleFrequency', id: 'freq-idle', value: frequency.idle, min: 0 },
     { key: 'turn', labelKey: 'turnFrequency', id: 'freq-turn', value: frequency.turn, min: 0 },
     { key: 'move', labelKey: 'moveFrequency', id: 'freq-move', value: frequency.move, min: 0 },
@@ -622,18 +372,18 @@ function PetPageBody({
     { value: 'bottom-right', label: t('bottomRight') },
   ], [t])
 
-  const pageActionsRef = useRef({
+  const pageActionsSnapshot = {
     petId,
     data,
-    profileDraft,
-    profileEdit,
-    profileBaseSnapshot,
+    profileDraft: draft.profileDraft,
+    profileEdit: draft.profileEdit,
+    profileBaseSnapshot: draft.profileBaseSnapshot,
     confirmedProactive,
-    followCompanion,
+    followCompanion: draft.followCompanion,
     companionNameValue,
-    greetingDraft,
-    greetingLines,
-    gridDrafts,
+    greetingDraft: draft.greetingDraft,
+    greetingLines: draft.greetingLines,
+    gridDrafts: draft.gridDrafts,
     setConfirmingPetRemoval,
     setCollectionFailure,
     setNewPetDraftName,
@@ -643,92 +393,35 @@ function PetPageBody({
     removeSelectedPet,
     toggleEnabled,
     handleResumeFromPanicSilence,
-    setFollowCompanion,
-    setProfileDraft,
-    setProfileEdit,
-    setSizePxText,
-    setSizePxTextDraft,
-    setNumericProfileDrafts,
-    setGridDrafts,
-    setProfileBaseRevision,
-    setProfileBaseSnapshot,
-    setIntervalEdit,
+    setFollowCompanion: draft.setFollowCompanion,
+    setProfileDraft: draft.setProfileDraft,
+    setProfileEdit: draft.setProfileEdit,
+    setSizePxText: draft.setSizePxText,
+    setSizePxTextDraft: draft.setSizePxTextDraft,
+    setNumericProfileDrafts: draft.setNumericProfileDrafts,
+    setGridDrafts: draft.setGridDrafts,
+    setProfileBaseRevision: draft.setProfileBaseRevision,
+    setProfileBaseSnapshot: draft.setProfileBaseSnapshot,
+    setIntervalEdit: draft.setIntervalEdit,
     setConfirmedProactive,
-    editNumericProfileField,
-    blurNumericProfileField,
-    setWhisperInterval,
-    writeProfile,
+    editNumericProfileField: draft.editNumericProfileField,
+    blurNumericProfileField: draft.blurNumericProfileField,
+    setWhisperInterval: draft.setWhisperInterval,
+    writeProfile: draft.writeProfile,
     update,
-    saveProfile,
-    run,
-    previewStartupGreeting,
-  })
-  pageActionsRef.current = {
-    petId,
-    data,
-    profileDraft,
-    profileEdit,
-    profileBaseSnapshot,
-    confirmedProactive,
-    followCompanion,
-    companionNameValue,
-    greetingDraft,
-    greetingLines,
-    gridDrafts,
-    setConfirmingPetRemoval,
-    setCollectionFailure,
-    setNewPetDraftName,
-    setAdding,
-    choosePet,
-    addSelectedPet,
-    removeSelectedPet,
-    toggleEnabled,
-    handleResumeFromPanicSilence,
-    setFollowCompanion,
-    setProfileDraft,
-    setProfileEdit,
-    setSizePxText,
-    setSizePxTextDraft,
-    setNumericProfileDrafts,
-    setGridDrafts,
-    setProfileBaseRevision,
-    setProfileBaseSnapshot,
-    setIntervalEdit,
-    setConfirmedProactive,
-    editNumericProfileField,
-    blurNumericProfileField,
-    setWhisperInterval,
-    writeProfile,
-    update,
-    saveProfile,
+    saveProfile: draft.saveProfile,
     run,
     previewStartupGreeting,
   }
+  const pageActionsRef = useRef(pageActionsSnapshot)
+  pageActionsRef.current = pageActionsSnapshot
 
   const pageHandlers = useMemo(() => createPetPageHandlers(pageActionsRef), [])
   const handleRestoreDefaultSize = useCallback(() => {
     pageActionsRef.current.setSizePxText(String(DEFAULT_PET_SIZE_PX))
   }, [])
 
-  const renderGridFields = (fields: readonly GridField[]): React.JSX.Element => <div className={css.fieldGrid}>
-    {fields.map(field => (
-      <PetNumericGridField
-        key={field.key}
-        fieldKey={field.key}
-        id={`${fieldId}-${field.id}`}
-        label={t(field.labelKey)}
-        value={gridDrafts[field.key] ?? (Number.isFinite(field.value) ? String(field.value) : '')}
-        min={field.min}
-        max={field.max}
-        step={field.step}
-        disabled={!ready}
-        onFieldChange={pageHandlers.onGridFieldChange}
-        onFieldBlur={pageHandlers.onGridFieldBlur}
-      />
-    ))}
-  </div>
-
-  return <div className={css.host} data-pet-theme={themeColorScheme}><main className={css.page} data-dirty={hasUnsavedChanges ? 'true' : undefined}>
+  return <div className={css.host} data-pet-theme={themeColorScheme}><main className={css.page} data-dirty={draft.hasUnsavedChanges ? 'true' : undefined}>
     <header className={css.pageHeader}>
       <div>
         <h1>{t('title')}</h1>
@@ -776,7 +469,7 @@ function PetPageBody({
     {feedbackScope === 'page' && failureDetail !== null && (
       <p role="alert" className={css.feedback} data-pet-failure-detail="">{failureDetail}</p>
     )}
-    {feedbackScope === 'page' && profileBaseRevision !== null && failureDetail?.includes('revision conflict') && (
+    {feedbackScope === 'page' && draft.profileBaseRevision !== null && failureDetail?.includes('revision conflict') && (
       <p className={css.hint}>{t('profileConflictHint')}</p>
     )}
     {data !== undefined && <>
@@ -816,74 +509,36 @@ function PetPageBody({
           <span className={css.tabsLabel}>{t('petList')}</span>
           <span className={css.petTabActive}>{t('petTabLabel', { name: data.profile.name })}</span>
         </div></>}
-        {profileDraft !== null && <>
-          <div className={css.topRow}>
-            <PetAvatarPreview data={data} controller={appearance} t={t} />
-            <div className={css.profileStack}>
-              <div className={css.field}>
-                <div className={css.fieldHeaderRow}>
-                  <label htmlFor={`${fieldId}-pet-name`} className={css.fieldLabel}>{t('petName')}</label>
-                  <Checkbox
-                    label={t('followCompanionName')}
-                    checked={followCompanion}
-                    disabled={!ready || !companionNameValue}
-                    onChange={pageHandlers.onFollowCompanionChange}
-                  />
-                </div>
-                <Input
-                  id={`${fieldId}-pet-name`}
-                  aria-invalid={!validPetName || undefined}
-                  value={profileDraft.name}
-                  disabled={!ready}
-                  onChange={pageHandlers.onPetNameChange}
-                />
-              </div>
-              <div className={css.profileFields}>
-                <div className={css.field}>
-                  <div className={css.fieldHeaderRow}>
-                    <label htmlFor={`pet-size-${petId}`} className={css.fieldLabel}>{t('petSize')}</label>
-                    <button
-                      type="button"
-                      className={css.inlineLinkBtn}
-                      disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
-                      onClick={handleRestoreDefaultSize}
-                    >
-                      {t('restoreDefaultSize')}
-                    </button>
-                  </div>
-                  <div className={css.unitInputRow}>
-                    <Input
-                      id={`pet-size-${petId}`}
-                      className={css.unitInput ?? ''}
-                      type="number"
-                      min={1}
-                      max={2048}
-                      value={displayedSizeText}
-                      disabled={!ready}
-                      onChange={pageHandlers.onSizePxChange}
-                    />
-                    <span className={css.inputUnit} aria-hidden="true">{t('sizeUnitPx')}</span>
-                  </div>
-                  {!validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
-                </div>
-                <PetSelectMenu<PetProfile['anchor']>
-                  label={t('positionCorner')}
-                  value={profileDraft.anchor}
-                  disabled={!ready}
-                  onChange={pageHandlers.onAnchorChange}
-                  options={anchorOptions}
-                />
-              </div>
-            </div>
-          </div>
+        {draft.profileDraft !== null && <>
+          <PetProfileIdentityHeader
+            petId={petId}
+            fieldId={fieldId}
+            data={data}
+            profileDraft={draft.profileDraft}
+            appearance={appearance}
+            ready={ready}
+            followCompanion={draft.followCompanion}
+            companionNameValue={companionNameValue}
+            validPetName={draft.validPetName}
+            displayedSizeText={draft.displayedSizeText}
+            parsedSizePx={draft.parsedSizePx}
+            validSizePx={draft.validSizePx}
+            anchorOptions={anchorOptions}
+            t={t}
+            onFollowCompanionChange={pageHandlers.onFollowCompanionChange}
+            onPetNameChange={pageHandlers.onPetNameChange}
+            onSizePxChange={pageHandlers.onSizePxChange}
+            onRestoreDefaultSize={handleRestoreDefaultSize}
+            onAnchorChange={pageHandlers.onAnchorChange}
+          />
 
           <PetSizeAndMarginsDetails
             fieldId={fieldId}
-            profileDraft={profileDraft}
-            numericProfileDrafts={numericProfileDrafts}
-            validSizePercent={validSizePercent}
-            validOffsetX={validOffsetX}
-            validOffsetY={validOffsetY}
+            profileDraft={draft.profileDraft}
+            numericProfileDrafts={draft.numericProfileDrafts}
+            validSizePercent={draft.validSizePercent}
+            validOffsetX={draft.validOffsetX}
+            validOffsetY={draft.validOffsetY}
             ready={ready}
             t={t}
             onSizePercentChange={pageHandlers.onSizePercentChange}
@@ -902,11 +557,11 @@ function PetPageBody({
               isWebCarrier={isWebCarrier === true}
               {...(openSection === undefined ? {} : { openSection })}
               feedbackScope={feedbackScope} feedback={feedback} failed={failed} failureDetail={failureDetail}
-              savedAutomatic={savedAutomatic}
-              currentIntervalEdit={currentIntervalEdit} automatic={automatic}
-              validAutomaticInterval={validAutomaticInterval} profileBaseRevision={profileBaseRevision}
-              profileEdit={profileEdit} setIntervalEdit={setIntervalEdit} setWhisperInterval={pageHandlers.onSetWhisperInterval}
-              setProfileBaseRevision={setProfileBaseRevision} setProfileEdit={setProfileEdit}
+              savedAutomatic={draft.savedAutomatic}
+              currentIntervalEdit={draft.currentIntervalEdit} automatic={draft.automatic}
+              validAutomaticInterval={draft.validAutomaticInterval} profileBaseRevision={draft.profileBaseRevision}
+              profileEdit={draft.profileEdit} setIntervalEdit={draft.setIntervalEdit} setWhisperInterval={pageHandlers.onSetWhisperInterval}
+              setProfileBaseRevision={draft.setProfileBaseRevision} setProfileEdit={draft.setProfileEdit}
               writeProfile={pageHandlers.onWriteProfile} run={pageHandlers.onRun} setProactiveSettings={setProactiveSettings}
               {...pickDefined({
                 previewOrganizeFiles, previewOrganizePlan, organizeFiles,
@@ -918,8 +573,8 @@ function PetPageBody({
             <div className={css.settingItem}>
               <div className={css.checkGrid}>
                 {([
-                  { key: 'workEnabled', labelKey: 'workFeature', checked: profileDraft.workEnabled, onChange: pageHandlers.onWorkEnabledChange },
-                  { key: 'fixed', labelKey: 'fixedFeature', checked: profileDraft.fixed, onChange: pageHandlers.onFixedChange },
+                  { key: 'workEnabled', labelKey: 'workFeature', checked: draft.profileDraft.workEnabled, onChange: pageHandlers.onWorkEnabledChange },
+                  { key: 'fixed', labelKey: 'fixedFeature', checked: draft.profileDraft.fixed, onChange: pageHandlers.onFixedChange },
                 ] as const).map(item => (
                   <Checkbox
                     key={item.key}
@@ -931,16 +586,16 @@ function PetPageBody({
                 ))}
               </div>
             </div>
-
           </div>
+
           <PetStartupGreetingDetails
             petId={petId}
             ready={ready}
             desktopAvailable={desktopAvailable}
-            greetingMode={greetingMode}
-            greetingLines={greetingDraft?.lines ?? []}
+            greetingMode={draft.greetingMode}
+            greetingLines={draft.greetingDraft?.lines ?? []}
             greetingHelpId={greetingHelpId}
-            greetingLineError={greetingLineError}
+            greetingLineError={draft.greetingLineError}
             startupStatus={startupStatuses[petId]}
             t={t}
             onGreetingModeChange={pageHandlers.onGreetingModeChange}
@@ -960,13 +615,33 @@ function PetPageBody({
         />
 
         <PetPhysicsAndGlobalDetails
-          profileDraft={profileDraft}
-          validPhysics={validPhysics}
-          validFrequency={validFrequency}
+          profileDraft={draft.profileDraft}
+          validPhysics={draft.validPhysics}
+          validFrequency={draft.validFrequency}
           ready={ready}
           isWebCarrier={isWebCarrier === true}
-          physicsGrid={renderGridFields(physicsFields)}
-          frequencyGrid={renderGridFields(frequencyFields)}
+          physicsGrid={
+            <PetNumericFieldGrid
+              fields={physicsFields}
+              fieldId={fieldId}
+              gridDrafts={draft.gridDrafts}
+              ready={ready}
+              t={t}
+              onFieldChange={pageHandlers.onGridFieldChange}
+              onFieldBlur={pageHandlers.onGridFieldBlur}
+            />
+          }
+          frequencyGrid={
+            <PetNumericFieldGrid
+              fields={frequencyFields}
+              fieldId={fieldId}
+              gridDrafts={draft.gridDrafts}
+              ready={ready}
+              t={t}
+              onFieldChange={pageHandlers.onGridFieldChange}
+              onFieldBlur={pageHandlers.onGridFieldBlur}
+            />
+          }
           t={t}
           onTopBounceChange={pageHandlers.onTopBounceChange}
           onCollisionShakeChange={pageHandlers.onCollisionShakeChange}
@@ -989,30 +664,15 @@ function PetPageBody({
         />
       </div>
 
-      <section className={css.saveBar} data-dirty={hasUnsavedChanges || undefined} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>
-        {hasUnsavedChanges && (
-          <>
-            <span className={css.hint}>{t('unsavedChangesTitle')}</span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!ready}
-              onClick={pageHandlers.onDiscardChanges}
-            >
-              {t('discardChanges')}
-            </Button>
-          </>
-        )}
-        <Button
-          variant="primary"
-          className={css.saveProfile}
-          disabled={!ready || profileDraft === null || !validProfile}
-          title={validProfile ? undefined : t('disabledHintFixInvalidFields')}
-          onClick={pageHandlers.onSaveProfile}
-        >
-          {t('save')}
-        </Button>
-      </section>
+      <PetSaveBar
+        hasUnsavedChanges={draft.hasUnsavedChanges}
+        ready={ready}
+        hasProfileDraft={draft.profileDraft !== null}
+        validProfile={draft.validProfile}
+        t={t}
+        onDiscardChanges={pageHandlers.onDiscardChanges}
+        onSaveProfile={pageHandlers.onSaveProfile}
+      />
     </>}
   </main></div>
 }

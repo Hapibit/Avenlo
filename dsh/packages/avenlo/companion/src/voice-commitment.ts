@@ -521,16 +521,6 @@ export function normalizeCommitmentKey(text: string): string {
   return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').trim()
 }
 
-/** 对口头承诺文本做 NFKC、小写化并剥离标点空白，生成稳定归一化文本键。 */
-export function normalizeVoiceCommitmentText(raw: string): string {
-  return normalizeCommitmentKey(raw)
-}
-
-/** 剥离中英文情态词、时间槽位、完成态助词与趋向补语，提取核心「动作+对象」词干。 */
-export function extractVoiceCommitmentCoreStem(raw: string): string {
-  return parseVoiceCommitment(raw).coreStem
-}
-
 /**
  * 四门八步结构化判定两条承诺文本是否指向同一约定：
  * 1. 显式时间槽冲突门（`daySlot` / `periodSlot` / `clockSlot` 双侧存在且不等即拒绝）；

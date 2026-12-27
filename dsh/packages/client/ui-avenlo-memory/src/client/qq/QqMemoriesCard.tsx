@@ -19,6 +19,7 @@ import type {
 import qqCss from './QqCompanionPane.module.css'
 import memCss from './QqMemoriesCard.module.css'
 import proCss from './QqProactiveAndMemories.module.css'
+import { SelectChevron } from './SelectChevron.tsx'
 
 const MEMORY_VIRTUAL_THRESHOLD = 30
 const MEMORY_ROW_ESTIMATE_PX = 84
@@ -44,25 +45,6 @@ interface ExtractTargetOption {
   readonly scopeKey: string
   readonly displayName: string
   readonly scopeType: 'owner_main' | 'social_dm' | 'social_group'
-}
-
-function SelectChevron(): React.JSX.Element {
-  return (
-    <svg
-      className={proCss.selectChevron}
-      width={12}
-      height={12}
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4.5 6 7.5 9 4.5" />
-    </svg>
-  )
 }
 
 function inferScopeType(convo: QqConversationSummary): 'owner_main' | 'social_dm' | 'social_group' {
@@ -464,7 +446,7 @@ export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
                     </option>
                   ))}
                 </select>
-                <SelectChevron />
+                <SelectChevron className={proCss.selectChevron} />
               </span>
             </div>
             <Button

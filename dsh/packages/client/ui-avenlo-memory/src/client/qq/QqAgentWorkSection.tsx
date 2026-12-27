@@ -15,27 +15,9 @@ import type {
 import type { QqSettingsDraft } from './qq-ui-controller.ts'
 import qqCss from './QqCompanionPane.module.css'
 import proCss from './QqProactiveAndMemories.module.css'
+import { SelectChevron } from './SelectChevron.tsx'
 
 const OWNER_AGENT_MODES: readonly QqOwnerAgentMode[] = ['off', 'explicit', 'auto']
-
-function SelectChevron(): React.JSX.Element {
-  return (
-    <svg
-      className={proCss.selectChevron}
-      width={12}
-      height={12}
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4.5 6 7.5 9 4.5" />
-    </svg>
-  )
-}
 
 function taskStatusTone(status: QqOwnerAgentTaskState): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
   switch (status) {
@@ -195,7 +177,7 @@ export function QqAgentWorkSection(props: QqAgentWorkSectionProps): React.JSX.El
                   <option value={selectedSessionValue}>{copy.missingSavedSessionOption(selectedSessionValue)}</option>
                 )}
               </select>
-              <SelectChevron />
+              <SelectChevron className={proCss.selectChevron} />
             </span>
           </div>
 

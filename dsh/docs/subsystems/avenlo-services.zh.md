@@ -1345,7 +1345,7 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote remember( agent: Agent, text: string, category: MemoryCategory, scope: MemoryScope['kind'] | undefined, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
 
 /**
- * 用户更正可见条目并保留演化历史（默认沿用状态变迁 `change` 兼容旧调用方）。
+ * 用户更正可见条目并保留演化历史（默认演化意图为 `change`）。
  * @param agent - 当前操作所属的主会话 Agent。
  * @param id - 待更正的现有记忆 ID。
  * @param text - 更正后的记忆正文。
@@ -2137,178 +2137,141 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
 原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。
 
 ```ts cordis-catalog
-/**
- * 读取拥有者的个人待办。
+/** 读取拥有者的个人待办。
  * @param signal 当前界面请求取消信号。
- * @returns 当前待办快照。
- */
+ * @returns 当前待办快照。 */
 @Remote async listTodos(signal: AbortSignal): Promise<TodoRecord[]>
 
-/**
- * 汇总当前桌宠待办、搭子约定与记忆约定的每日简报条目。
+/** 汇总当前桌宠待办、搭子约定与记忆约定的每日简报条目。
  * @param request - 可选会话过滤标识与最大条目数上限。
  * @param signal - 当前界面请求取消信号。
- * @returns 统一排序后的只读每日简报条目列表。
- */
+ * @returns 统一排序后的只读每日简报条目列表。 */
 @Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>
 
-/**
- * 新建个人待办。
+/** 新建个人待办。
  * @param input 正文与可选到期时间。
  * @param signal 当前界面请求取消信号。
- * @returns 新建的待办。
- */
+ * @returns 新建的待办。 */
 @Remote async addTodo(input: { text: string; dueAt: number | null }, signal: AbortSignal): Promise<TodoRecord>
 
-/**
- * 更新个人待办。
+/** 更新个人待办。
  * @param id 待办身份。
  * @param patch 正文、期限或完成状态变更。
  * @param expectedUpdatedAt 界面持有的版本。
  * @param signal 当前界面请求取消信号。
- * @returns 更新后的待办；不存在或版本不符时为 null。
- */
+ * @returns 更新后的待办；不存在或版本不符时为 null。 */
 @Remote async updateTodo(id: string, patch: TodoPatch, expectedUpdatedAt: number, signal: AbortSignal): Promise<TodoRecord | null>
 
-/**
- * 删除个人待办。
+/** 删除个人待办。
  * @param id 待办身份。
  * @param expectedUpdatedAt 界面持有的版本。
  * @param signal 当前界面请求取消信号。
- * @returns 删除数量。
- */
+ * @returns 删除数量。 */
 @Remote async removeTodo(id: string, expectedUpdatedAt: number, signal: AbortSignal): Promise<number>
 
-/**
- * 争抢当前版本的有限期提醒租约。
+/** 争抢当前版本的有限期提醒租约。
  * @param version - 待办身份与版本。
  * @param durationMs - 租约时长。
  * @param signal - 当前界面请求取消信号。
- * @returns 租约；已有其他租约时为 null。
- */
+ * @returns 租约；已有其他租约时为 null。 */
 @Remote async acquireTodoReminder(version: ReminderVersion, durationMs: number, signal: AbortSignal): Promise<ReminderLease | null>
 
-/**
- * 展示前复核租约与待办版本。
+/** 展示前复核租约与待办版本。
  * @param lease 租约。
  * @param signal 当前界面请求取消信号。
- * @returns 租约与待办版本是否仍然有效。
- */
+ * @returns 租约与待办版本是否仍然有效。 */
 @Remote async validateTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>
 
-/**
- * 仅在实际显示后确认，并持锁重验待办版本。
+/** 仅在实际显示后确认，并持锁重验待办版本。
  * @param lease 租约。
  * @param signal 当前界面请求取消信号。
- * @returns 是否确认成功。
- */
+ * @returns 是否确认成功。 */
 @Remote async confirmTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>
 
-/**
- * 取消或失败后释放租约。
+/** 取消或失败后释放租约。
  * @param lease 租约。
  * @param signal 当前界面请求取消信号。
- * @returns 是否释放成功。
- */
+ * @returns 是否释放成功。 */
 @Remote async releaseTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean>
 
-/**
- * 合成任意宠物播报文本，返回 24 kHz 单声道 PCM16 的 base64。
+/** 合成任意宠物播报文本，返回 24 kHz 单声道 PCM16 的 base64。
  * @param text 播报正文。
  * @param signal 当前界面请求取消信号。
- * @returns base64 编码的 PCM16。
- */
+ * @returns base64 编码的 PCM16。 */
 @Remote async synthesizeSpeech(text: string, signal: AbortSignal): Promise<string>
 
-/**
- * 流式合成宠物播报音频，逐块推送 24 kHz 单声道 PCM16 的 base64 编码分片以降低首音延迟。
+/** 流式合成宠物播报音频，逐块推送 24 kHz 单声道 PCM16 的 base64 编码分片以降低首音延迟。
  * @param text 播报正文。
  * @param signal 当前界面请求取消信号。
- * @returns 偶数长度对齐的 base64 编码 PCM16 分片流。
- */
+ * @returns 偶数长度对齐的 base64 编码 PCM16 分片流。 */
 @Remote({ mode: 'stream' }) synthesizeSpeechStream(text: string, signal: AbortSignal): AsyncIterable<string>
 
-/**
- * 使用已配置的语音合成提醒，返回 24 kHz 单声道 PCM16 的 base64。
+/** 使用已配置的语音合成提醒，返回 24 kHz 单声道 PCM16 的 base64。
  * @param text 提醒正文。
  * @param signal 当前界面请求取消信号。
- * @returns base64 编码的 PCM16。
- */
+ * @returns base64 编码的 PCM16。 */
 @Remote async synthesizeTodoReminder(text: string, signal: AbortSignal): Promise<string>
 
-/**
- * 单句转写桌宠轻量对讲音频（16 kHz 单声道 PCM16 base64 -> 文本），不开启实时电话或新建会话。
+/** 单句转写桌宠轻量对讲音频（16 kHz 单声道 PCM16 base64 -> 文本），不开启实时电话或新建会话。
  * @param pcm16Base64 - 客户端采样的 16 kHz 单声道 PCM16 base64 字符串。
  * @param signal - 请求取消信号。
- * @returns 识别后的纯净文本（未检测到语音时为空串）。
- */
+ * @returns 识别后的纯净文本（未检测到语音时为空串）。 */
 @Remote async transcribeSpeech(pcm16Base64: string, signal: AbortSignal): Promise<string>
 
 /** 查询默认模型服务商的账户余额；仅owner界面可用。
  * @param signal 查询取消。
- * @returns 默认模型服务商的余额或明确不可用原因。
- */
+ * @returns 默认模型服务商的余额或明确不可用原因。 */
 @Remote async queryBalance(signal: AbortSignal): Promise<PetBalanceResult>
 
 /** 订阅Store变更，持续推送当前原始PetView。
  * @param signal 流与插件卸载取消。
- * @returns 首帧及每次Store变更后的原始PetView，非平面读取。
- */
+ * @returns 首帧及每次Store变更后的原始PetView，非平面读取。 */
 @Remote({ mode: 'stream' }) watch(signal: AbortSignal): AsyncIterable<PetView>
 
 /** 订阅Store变更，持续推送拥有者可见的多宠集合视图。
  * @param signal 流与插件卸载取消。
- * @returns 拥有者可见的多宠摘要及集合修订。
- */
+ * @returns 拥有者可见的多宠摘要及集合修订。 */
 @Remote({ mode: 'stream' }) watchPets(signal: AbortSignal): AsyncIterable<PetCollectionView>
 
 /** 订阅指定宠物的独立视图流，删除后保持到客户端关闭。
  * @param petId 目标宠物。
  * @param signal 流与插件卸载取消。
- * @returns 该宠的独立当前视图。
- */
+ * @returns 该宠的独立当前视图。 */
 @Remote({ mode: 'stream' }) watchPet(petId: string, signal: AbortSignal): AsyncIterable<PetView>
 
 /** 持续推送此宠已归因的短句；推送不代表已显示。
  * @param petId 目标宠物。
  * @param signal 流与插件卸载取消。
- * @returns 此宠已归因的短句；不表示已显示。
- */
+ * @returns 此宠已归因的短句；不表示已显示。 */
 @Remote({ mode: 'stream' }) watchWhisper(petId: string, signal: AbortSignal): AsyncIterable<PetWhisperView | null>
 
 /** 持续推送桌宠快捷聊天完成后的精简回复摘要（仅限 `source.kind === 'avenlo-pet'`）。
  * @param signal 流与插件卸载取消。
- * @returns 每次快捷聊天轮次正常结束后的精简回复视图。
- */
+ * @returns 每次快捷聊天轮次正常结束后的精简回复视图。 */
 @Remote({ mode: 'stream' }) watchChatReplies(signal: AbortSignal): AsyncIterable<PetChatReplyView>
 
-/**
- * 解析原根会话后，发起不会写入会话的临时短句生成。
+/** 解析原根会话后，发起不会写入会话的临时短句生成。
  * @param petId 目标宠物。
  * @param sessionId 当前原根会话。
  * @param requestId 本次触发身份。
  * @param imageName 可选的内置图片名称。
  * @param signal 入队前取消。
- * @returns 请求受理回执；不代表已生成或已展示。
- */
+ * @returns 请求受理回执；不代表已生成或已展示。 */
 @Remote async requestWhisper( petId: string, sessionId: SessionId, requestId: string, imageName: string | undefined, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>
 
-/**
- * 自动触发要求共享配置允许且取得同机唯一租约，静默状态在生成和发布前复查。
+/** 自动触发要求共享配置允许且取得同机唯一租约，静默状态在生成和发布前复查。
  * @param petId 目标桌宠身份。
  * @param sessionId 原属主会话。
  * @param requestId 本次触发身份。
  * @param signal 入队前取消。
- * @returns 请求受理回执；不代表已生成或已展示。
- */
+ * @returns 请求受理回执；不代表已生成或已展示。 */
 @Remote async requestAutomaticWhisper( petId: string, sessionId: SessionId, requestId: string, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>
 
 /** 撤销尚未生效的短句请求。
  * @param petId 目标宠物。
  * @param requestId 待撤销的触发身份。
  * @param signal 请求取消。
- * @returns 是否撤销了尚有效的请求。
- */
+ * @returns 是否撤销了尚有效的请求。 */
 @Remote cancelWhisper(petId: string, requestId: string, signal: AbortSignal): boolean
 
 /** 按模板新建宠物，并校验集合修订。
@@ -2316,16 +2279,14 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param name 新宠名称。
  * @param expectedRevision 集合修订。
  * @param signal 请求取消。
- * @returns 新宠身份和最新集合。
- */
+ * @returns 新宠身份和最新集合。 */
 @Remote async addPet( templatePetId: string, name: string, expectedRevision: number, signal: AbortSignal, ): Promise<{ petId: PetId; collection: PetCollectionView }>
 
 /** 按集合修订删除宠物；共享素材保留。
  * @param petId 需删除的宠物身份。
  * @param expectedRevision 集合修订。
  * @param signal 请求取消。
- * @returns 最新集合；不删除共享素材。
- */
+ * @returns 最新集合；不删除共享素材。 */
 @Remote async removePet(petId: string, expectedRevision: number, signal: AbortSignal): Promise<PetCollectionView>
 
 /** 按该宠修订提交用户设定。
@@ -2333,8 +2294,7 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param update 用户设定。
  * @param expectedRevision 该宠修订。
  * @param signal 请求取消。
- * @returns 该宠最新视图。
- */
+ * @returns 该宠最新视图。 */
 @Remote async configurePet(petId: string, update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>
 
 /** 为该宠导入素材清单与文件，返回待确认形象。
@@ -2343,29 +2303,25 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param files 素材文件。
  * @param expectedRevision 该宠修订。
  * @param signal 请求取消。
- * @returns 待确认形象。
- */
+ * @returns 待确认形象。 */
 @Remote async importPetAppearance( petId: string, manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal, ): Promise<PetView>
 
 /** 用户主动选择随包提供的原版形象；需完成桌面准备确认。
  * @param petId 目标宠物。
  * @param expectedRevision 该宠修订。
  * @param signal 请求取消。
- * @returns 待确认的内置形象视图。
- */
+ * @returns 待确认的内置形象视图。 */
 @Remote async importBuiltinPetAppearance(petId: string, expectedRevision: number, signal: AbortSignal): Promise<PetView>
 
 /** 读取拥有者已安装的自定义形象库。
  * @param signal 请求取消。
- * @returns 已安装版本标识、容量及占用状态，不返回磁盘路径。
- */
+ * @returns 已安装版本标识、容量及占用状态，不返回磁盘路径。 */
 @Remote async listCustomAppearances(signal: AbortSignal): Promise<PetCustomAppearance[]>
 
 /** 用户明确删除一个自定义版本。Host 在集合写锁下核对所有引用。
  * @param id 安装形象身份。
  * @param version 精确版本。
- * @param signal 文件移出前有效的取消信号。
- */
+ * @param signal 文件移出前有效的取消信号。 */
 @Remote async removeCustomAppearance(id: string, version: string, signal: AbortSignal): Promise<void>
 
 /** 读取指定宠已准入形象的动作目录。
@@ -2373,8 +2329,7 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param appearanceId 已准入形象。
  * @param version 版本。
  * @param signal 请求取消。
- * @returns 动作目录。
- */
+ * @returns 动作目录。 */
 @Remote catalogPet(petId: string, appearanceId: string, version: string, signal: AbortSignal): PetCatalog
 
 /** 读取指定宠已准入形象的单个素材。
@@ -2383,8 +2338,7 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param version 版本。
  * @param name 动作名称。
  * @param signal 请求取消。
- * @returns 素材。
- */
+ * @returns 素材。 */
 @Remote async assetPet(petId: string, appearanceId: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset>
 
 /** 提交该宠候选形象的实际解码结论。
@@ -2393,8 +2347,7 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param success 实际解码结果。
  * @param reason 失败原因。
  * @param signal 请求取消。
- * @returns 最新视图。
- */
+ * @returns 最新视图。 */
 @Remote async confirmPetAppearance(petId: string, requestId: string, success: boolean, reason: string, signal: AbortSignal): Promise<PetView>
 
 /** 登记该宠renderer代次就绪状态。
@@ -2402,169 +2355,127 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param sessionId 绑定Session。
  * @param generation 窗口代次。
  * @param signal 请求取消。
- * @returns 就绪状态。
- */
+ * @returns 就绪状态。 */
 @Remote rendererPetReady(petId: string, sessionId: SessionId | null, generation: number, signal: AbortSignal): PetView
 
 /** 登记该宠renderer代次断开，返回最新视图。
  * @param petId 目标宠物。
  * @param generation 窗口代次。
  * @param signal 请求取消。
- * @returns 最新视图。
- */
+ * @returns 最新视图。 */
 @Remote async rendererPetDetached(petId: string, generation: number, signal: AbortSignal): Promise<PetView | null>
 
 /** 核对该宠动作回执身份并返回受理结论。
  * @param petId 目标宠物。
  * @param receipt 动作回执。
  * @param signal 请求取消。
- * @returns 身份核对结果。
- */
+ * @returns 身份核对结果。 */
 @Remote reportPet(petId: string, receipt: PetPlaybackReceipt, signal: AbortSignal): PlaybackOutcome
 
-/**
- * Forward a performed sleep or wake gesture to the companion's own simulated state.
+/** Forward a performed sleep or wake gesture to the companion's own simulated state.
  * @param petId - Pet whose renderer performed the explicit user gesture.
  * @param sessionId - Exact selected live root when the gesture was made, or `null` when no root session is open.
  * @param generation - Ready renderer generation.
  * @param interactionId - Positive per-renderer monotonic sequence, retained on retry.
  * @param sleeping - True for successful sleep, false for successful wake.
  * @param signal - Cancellation before the companion commits its state.
- * @returns Whether the companion accepted the current interaction.
- */
+ * @returns Whether the companion accepted the current interaction. */
 @Remote async recordPetSleep( petId: string, sessionId: SessionId | null, generation: number, interactionId: number, sleeping: boolean, signal: AbortSignal, ): Promise<boolean>
 
-/**
- * Forward an explicit tactile gesture with monotonic per-renderer deduplication.
+/** Forward an explicit tactile gesture with monotonic per-renderer deduplication.
  * @param petId - Pet whose renderer recognized the tactile gesture.
  * @param sessionId - Exact selected live root when the gesture was made, or `null` when no root session is open.
  * @param generation - Ready renderer generation.
  * @param gestureId - Positive per-renderer monotonic gesture sequence.
  * @param kind - Tactile gesture kind (`'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking'`).
  * @param signal - Cancellation before the companion commits its state.
- * @returns Whether the companion accepted this gesture.
- */
+ * @returns Whether the companion accepted this gesture. */
 @Remote async recordPetGesture( petId: string, sessionId: SessionId | null, generation: number, gestureId: number, kind: 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking', signal: AbortSignal, ): Promise<boolean>
 
-/**
- * Record a tactile or transient pet gesture (`petting` / `poke` / `tickle` / `soothe` / `tail-slap` / `sulking`)
- * from owner UI surfaces.
+/** Record a tactile or transient pet gesture (`petting` / `poke` / `tickle` / `soothe` / `tail-slap` / `sulking`) from owner UI.
  * @param request - Optional `petId`/`sessionId` and explicit gesture kind.
  * @param signal - Request cancellation signal.
- * @returns `true` when the gesture was recorded locally or accepted by `avenloCompanion`.
- */
-@Remote async recordGesture( request: { petId?: string sessionId?: SessionId | null gesture: 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking' }, signal: AbortSignal, ): Promise<boolean>
+ * @returns `true` when the gesture was recorded locally or accepted by `avenloCompanion`. */
+@Remote async recordGesture( request: { petId?: string; sessionId?: SessionId | null; gesture: 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking' }, signal: AbortSignal, ): Promise<boolean>
 
-/**
- * Forward a completed owner-requested feeding clip OR an immediate `{ petId?, treat? }` meal/drink/token treat.
+/** Forward a completed owner-requested feeding clip OR an immediate `{ petId?, treat? }` meal/drink/token treat.
  * @param petId - Target pet identifier string (legacy 5-arg form) or `{ petId?, treat? }` object.
  * @param sessionId - Optional live root Session (legacy positional form).
  * @param generation - Optional ready renderer generation (legacy positional form).
  * @param playbackId - Optional ended playback identifier (legacy positional form).
  * @param signal - Cancellation signal before the companion commits its state.
- * @returns Whether the feeding or hydration treat was accepted.
- */
-@Remote async recordPetFeeding( petId: | string | { petId?: string sessionId?: SessionId | null generation?: number playbackId?: string treat?: 'meal' | 'drink' | 'token' }, sessionId?: SessionId | null, generation?: number, playbackId?: string, signal?: AbortSignal, ): Promise<boolean>
+ * @returns Whether the feeding or hydration treat was accepted. */
+@Remote async recordPetFeeding( petId: string | { petId?: string; sessionId?: SessionId | null; generation?: number; playbackId?: string; treat?: 'meal' | 'drink' | 'token' }, sessionId?: SessionId | null, generation?: number, playbackId?: string, signal?: AbortSignal, ): Promise<boolean>
 
-/**
- * Read the authoritative persisted proactive chat preset, opt-in state, ambient sight flag, and daily usage.
+/** Read the authoritative persisted proactive chat preset, opt-in state, ambient sight flag, and daily usage.
  * @param request - Optional `{ petId }` selector (defaults to legacy or first available pet).
  * @param signal - Request cancellation signal.
- * @returns Persisted proactive settings and usage counters.
- */
-@Remote getProactiveSettings( request: { petId?: string }, signal: AbortSignal, ): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
+ * @returns Persisted proactive settings and usage counters. */
+@Remote getProactiveSettings(request: { petId?: string }, signal: AbortSignal): { enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }
 
-/**
- * Update proactive chat vibe preset, opt-in flag, optional ceilings, voice settings, and ambient sight toggle,
- * returning the full committed proactive state.
+/** Update proactive chat preset, opt-in flag, ceilings, voice settings, and ambient sight toggle.
  * @param request - Desired proactive chat settings patch.
  * @param signal - Request cancellation signal.
- * @returns Updated proactive state and daily usage counters.
- */
+ * @returns Updated proactive state and daily usage counters. */
 @Remote async setProactiveSettings( request: { petId?: string enabled?: boolean vibePreset?: PetVibePreset ambientSightEnabled?: boolean voiceEnabled?: boolean voiceHotkey?: string dailyMaxTurns?: number dailyMaxTokens?: number desktopWatchEnabled?: boolean warehouseDir?: string organizeRules?: PetOrganizeUserRules edgePeekEnabled?: boolean windowSupervisorEnabled?: boolean }, signal: AbortSignal, ): Promise<{ ok: boolean enabled: boolean vibePreset: PetVibePreset ambientSightEnabled: boolean voiceEnabled: boolean voiceHotkey: string desktopWatchEnabled: boolean warehouseDir: string organizeRules: NormalizedOrganizeUserRules edgePeekEnabled: boolean windowSupervisorEnabled: boolean dailyTurnsUsed: number dailyTokensUsed: number dailyMaxTurns: number dailyMaxTokens: number }>
 
-/**
- * Record user feedback on a desktop proactive bubble (such as explicit `dismissed`)
- * so Pro-Memory cooldown calibration and host `AttentionGate` self-adjust immediately.
+/** Record user feedback on a desktop proactive bubble so cooldown calibration and `AttentionGate` self-adjust.
  * @param request - Observed feedback outcome (`replied` / `dismissed` / `ignored` / `silenced_after`) and optional `noticeId` / `kind`.
  * @param signal - Owner invocation cancellation signal.
- * @returns Updated calibration snapshot, or `{ ok: false }` when the proactive engine is absent.
- */
-@Remote recordNoticeFeedback( request: { outcome: 'replied' | 'dismissed' | 'ignored' | 'silenced_after' noticeId?: string kind?: string }, signal: AbortSignal, ): { ok: boolean kind?: string cooldownMultiplier?: number consecutiveNegative?: number }
+ * @returns Updated calibration snapshot, or `{ ok: false }` when the proactive engine is absent. */
+@Remote recordNoticeFeedback( request: { outcome: 'replied' | 'dismissed' | 'ignored' | 'silenced_after'; noticeId?: string; kind?: string }, signal: AbortSignal, ): { ok: boolean; kind?: string; cooldownMultiplier?: number; consecutiveNegative?: number }
 
-/**
- * Validate and deliver dropped files, inline images, or rich text to a live root Session (`mode: 'ask'`)
- * or workspace knowledge base (`mode: 'kb'`).
+/** Validate and deliver dropped files, inline images, or rich text to a live root Session (`ask`) or knowledge base (`kb`).
  * @param request - Target `sessionId`, local file `paths`, `inlineImages`, `inlineText`, and delivery `mode`.
  * @param signal - Request cancellation signal.
- * @returns Delivery status receipt `{ ok, mode, error? }`.
- */
+ * @returns Delivery status receipt `{ ok, mode, error? }`. */
 @Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: 'ask' | 'kb' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }>
 
-/**
- * Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
- * Bypasses LLM sessions (`0` tokens) and never deletes original files.
+/** Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
  * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.
  * @param signal - Request cancellation signal.
- * @returns Batch organization result containing moved ledger entries and per-file failure reasons.
- */
+ * @returns Batch organization result containing moved ledger entries and per-file failure reasons. */
 @Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>
 
-/**
- * Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
- * Uses the pet's saved warehouse folder and custom organizer rules unless overridden in `request`.
+/** Preview planned file organization moves and skips without creating folders, opening SQLite, or mutating disk.
  * @param request - Target pet identifier, candidate absolute local file paths (max 200), and optional warehouse/rule overrides.
  * @param signal - Request cancellation signal.
- * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`).
- */
+ * @returns Read-only list of discriminated dry-run preview outcomes (`move` or `skip`). */
 @Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>
 
-/**
- * Build a structured R1 exact-undo preview plan without creating folders or moving files on disk.
+/** Build a structured R1 exact-undo preview plan without creating folders or moving files on disk.
  * @param request - Target pet identifier, candidate absolute paths, and optional warehouse or rule overrides.
  * @param signal - Request cancellation signal.
- * @returns Structured dry-run file organization preview plan.
- */
+ * @returns Structured dry-run file organization preview plan. */
 @Remote async previewOrganizePlan( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<FileOrganizePreviewPlan>
 
-/**
- * Move an organized ledger entry to another category folder without losing the original source path.
+/** Move an organized ledger entry to another category folder without losing the original source path.
  * @param request - Ledger entry identifier, target category, and optional pet/warehouse overrides.
  * @param signal - Request cancellation signal.
- * @returns Outcome envelope with updated ledger entry or sanitized error message.
- */
+ * @returns Outcome envelope with updated ledger entry or sanitized error message. */
 @Remote async refileOrganizedEntry( request: { petId?: string; entryId: string; category: string; warehouseDir?: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>
 
-/**
- * Revert an organized file back to its original path (or safe non-overwriting sibling name).
+/** Revert an organized file back to its original path (or safe non-overwriting sibling name).
  * @param request - Ledger entry identifier to restore.
  * @param signal - Request cancellation signal.
- * @returns Outcome envelope with reverted ledger entry or sanitized error message.
- */
+ * @returns Outcome envelope with reverted ledger entry or sanitized error message. */
 @Remote async undoOrganizedEntry( request: { entryId: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>
 
-/**
- * Open the organized file's location in the OS file explorer (Windows `explorer.exe /select`).
+/** Open the organized file's location in the OS file explorer (Windows `explorer.exe /select`).
  * @param request - Ledger entry identifier to reveal.
  * @param signal - Request cancellation signal.
- * @returns Outcome envelope with located ledger entry or sanitized error message.
- */
+ * @returns Outcome envelope with located ledger entry or sanitized error message. */
 @Remote async openOrganizedEntry( request: { entryId: string }, signal: AbortSignal, ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>
 
-/**
- * Return all built-in warehouse organization category names.
+/** Return all built-in warehouse organization category names.
  * @param signal - Request cancellation signal.
- * @returns Read-only list of built-in category labels.
- */
+ * @returns Read-only list of built-in category labels. */
 @Remote listOrganizeCategories(signal: AbortSignal): readonly string[]
 
-/**
- * Query organized file ledger entries newest-first with optional status, category, and limit filters
- * without creating or mutating SQLite or disk state.
+/** Query organized file ledger entries newest-first without creating or mutating SQLite or disk state.
  * @param request - Optional filter criteria (`limit` clamped to `1..200`, `status`, and `category`).
  * @param signal - Request cancellation signal.
- * @returns Read-only newest-first list of matching organized ledger entries.
- */
+ * @returns Read-only newest-first list of matching organized ledger entries. */
 @Remote async listOrganizedEntries( request: { limit?: number; status?: 'moved' | 'undone' | 'all'; category?: string } | undefined, signal: AbortSignal, ): Promise<readonly PetOrganizedEntry[]>
 
 /** 以owner会话受理该宠动作请求，返回动作记录。
@@ -2572,23 +2483,20 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param name 动作名称。
  * @param appearanceRevision 形象修订。
  * @param signal 请求取消。
- * @returns 动作受理记录。
- */
+ * @returns 动作受理记录。 */
 @Remote playPet(petId: string, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>
 
 /** 请求停止该宠当前动作，返回停止记录。
  * @param petId 目标宠物。
  * @param signal 请求取消。
- * @returns 停止请求记录。
- */
+ * @returns 停止请求记录。 */
 @Remote stopPet(petId: string, signal: AbortSignal): PlaybackRecord | null
 
 /** 按CAS修订提交用户设定，返回提交或待确认状态。
  * @param update 用户设定。
  * @param expectedRevision CAS修订。
  * @param signal 提交前取消。
- * @returns 提交或待确认状态。
- */
+ * @returns 提交或待确认状态。 */
 @Remote async configure(update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView>
 
 /** 导入形象声明与素材，返回解码确认前的候选。
@@ -2596,16 +2504,14 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param files 受控相对路径素材。
  * @param expectedRevision CAS修订。
  * @param signal 提交前取消。
- * @returns 解码确认前的候选。
- */
-@Remote async importAppearance( manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal, ): Promise<PetView>
+ * @returns 解码确认前的候选。 */
+@Remote async importAppearance(manifestJson: string, files: PetImportFile[], expectedRevision: number, signal: AbortSignal): Promise<PetView>
 
 /** 读取指定形象的完整机械动作目录。
  * @param appearanceId 当前或候选形象。
  * @param version 版本。
  * @param signal 读取取消。
- * @returns 完整机械动作目录，仅供已认证owner界面调度。
- */
+ * @returns 完整机械动作目录，仅供已认证owner界面调度。 */
 @Remote catalog(appearanceId: string, version: string, signal: AbortSignal): PetCatalog
 
 /** 读取指定形象的单个素材。
@@ -2613,8 +2519,7 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param version 版本。
  * @param name 已准入动作名。
  * @param signal 读取取消。
- * @returns 单素材摘要与内容。
- */
+ * @returns 单素材摘要与内容。 */
 @Remote async asset(appearanceId: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset>
 
 /** 提交renderer对候选形象的实际解码结论。
@@ -2622,44 +2527,38 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param success renderer实际解码结论。
  * @param reason 失败原因。
  * @param signal 提交前取消。
- * @returns 有效形态状态。
- */
+ * @returns 有效形态状态。 */
 @Remote async confirmAppearance(requestId: string, success: boolean, reason: string, signal: AbortSignal): Promise<PetView>
 
 /** 登记renderer对当前绑定会话的代次就绪状态。
  * @param sessionId 当前绑定身份；未绑定载体为null，不唤醒冷Agent。
  * @param generation Host代次。
  * @param signal 请求取消。
- * @returns 载体就绪状态；不授予动作权限。
- */
+ * @returns 载体就绪状态；不授予动作权限。 */
 @Remote rendererReady(sessionId: SessionId | null, generation: number, signal: AbortSignal): PetView
 
 /** 登记renderer代次断开，旧回调不影响后继。
  * @param generation 断开的Host代次。
  * @param signal 请求取消。
- * @returns 旧回调不会关闭后继。
- */
+ * @returns 旧回调不会关闭后继。 */
 @Remote rendererDetached(generation: number, signal: AbortSignal): PetView
 
 /** 核对完整动作回执，返回接受、重复或拒绝结论。
  * @param receipt 完整身份回执。
  * @param signal 请求取消。
- * @returns 接受、重复或拒绝结论。
- */
+ * @returns 接受、重复或拒绝结论。 */
 @Remote report(receipt: PetPlaybackReceipt, signal: AbortSignal): PlaybackOutcome
 
 /** 受理owner界面本地动作请求，不伪造Session。
  * @param name 当前动作名。
  * @param appearanceRevision 当前形态修订。
  * @param signal 解析及受理前取消。
- * @returns 官方恢复后的确切live根动作受理记录，不表示实际播放。
- */
+ * @returns 官方恢复后的确切live根动作受理记录，不表示实际播放。 */
 @Remote play(name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord>
 
 /** 请求owner界面停止当前动作，不唤醒冷Agent。
  * @param signal 请求取消。
- * @returns owner仅请求停止，不为停止唤醒冷Agent，实际完成由报告表达。
- */
+ * @returns owner仅请求停止，不为停止唤醒冷Agent，实际完成由报告表达。 */
 @Remote stop(signal: AbortSignal): PlaybackRecord | null
 
 /** 校验原根会话与请求身份后，将桌宠输入入队为用户消息。
@@ -2667,17 +2566,14 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
  * @param text 桌宠输入。
  * @param requestId 本次输入身份。
  * @param signal 入队前取消。
- * @returns 仅已排队回执，不伪造user来源。
- */
+ * @returns 仅已排队回执，不伪造user来源。 */
 @Remote async sendInput( sessionId: SessionId, text: string, requestId: string, signal: AbortSignal, ): Promise<{ queued: true; requestId: string }>
 
-/**
- * 桌边无状态单轮即时反应（仅用于物理触觉/喂食/轻互动反馈，不维持伪历史、不劫持任务意图、不污染主会话）。
+/** 桌边无状态单轮即时反应（仅用于物理触觉/喂食/轻互动反馈，不维持伪历史、不劫持任务意图、不污染主会话）。
  * @param request 桌宠标识、触发提示、请求幂等身份与可选会话线索。
  * @param signal 请求取消信号。
- * @returns 精简回复文本；失败时返回可展示的错误信息。
- */
-@Remote async sendEphemeralChat( request: { petId?: string text: string requestId: string sessionId?: string synthetic?: boolean displayUserText?: string }, signal: AbortSignal, ): Promise<{ ok: boolean reply?: string error?: string }>
+ * @returns 精简回复文本；失败时返回可展示的错误信息。 */
+@Remote async sendEphemeralChat( request: { petId?: string; text: string; requestId: string; sessionId?: string; synthetic?: boolean; displayUserText?: string }, signal: AbortSignal, ): Promise<{ ok: boolean; reply?: string; error?: string }>
 ```
 
 Types: [SessionId](core.zh.md)

@@ -10,7 +10,7 @@ import type {
   TokenUsageOverviewQuery,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { LazyTokenUsagePage } from '../memory-lazy-panels.tsx'
-import { TOKEN_USAGE_NS, TOKEN_USAGE_PANEL_ID, en, zh } from './locales.ts'
+import { TOKEN_USAGE_NS, TOKEN_USAGE_PANEL_ID, en, zh } from './token-usage-locales.ts'
 import { TokenUsageIcon } from './TokenUsageIcon.tsx'
 import type { TokenUsagePageInjected } from './TokenUsagePage.tsx'
 

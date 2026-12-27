@@ -74,36 +74,6 @@ function isPlanModeBlocked(agent: Agent): boolean {
   return false
 }
 
-interface ToolDeferralRegistrar {
-  registerAgentTool(
-    agent: Agent,
-    definition: ToolDefinition,
-    options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
-  ): unknown
-}
-
-function isToolDeferralRegistrar(value: unknown): value is ToolDeferralRegistrar {
-  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
-}
-
-function isDisposerFn(value: unknown): value is () => void {
-  return typeof value === 'function'
-}
-
-function registerKnowledgeToolWithDeferral(
-  agent: Agent,
-  definition: ToolDefinition,
-  options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
-): () => void {
-  const reader: OptionalKnowledgeServiceReader = agent.ctx
-  const deferral = reader.get('avenloToolDeferral')
-  if (isToolDeferralRegistrar(deferral)) {
-    const disposer = deferral.registerAgentTool(agent, definition, options)
-    return isDisposerFn(disposer) ? () => { disposer() } : () => {}
-  }
-  return agent.ctx.tools.register(definition)
-}
-
 function withRagflowReadAliases(tool: ToolDefinition): ToolDefinition {
   const normalize = (rawArgs: unknown): unknown => {
     if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) return rawArgs
@@ -131,7 +101,6 @@ const MAX_DIAGNOSTIC_ROWS = 20
 const MAX_OUTLINE_FALLBACK_BYTES = 100 * 1024 * 1024
 const MAX_OUTLINE_FILE_SCAN = 2000
 const VISUAL_DENSE_PDF_HINT = '该页可能含图表/公式或为扫描页，请结合原文坐标谨慎核对细节'
-const DEFERRED_KB_ADMIN_KEYWORDS = ['知识库', '同步', '状态', 'kb', 'sync', 'status'] as const
 
 async function resolveFallbackOutline(
   store: WorkspaceKnowledgeAccess,
@@ -698,10 +667,7 @@ export function registerKnowledgeTools(
     }),
   ]
 
-  const eagerToolNames = new Set(['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline'])
-  const disposers = definitions.map(definition => (eagerToolNames.has(definition.name)
-    ? registerKnowledgeToolWithDeferral(agent, definition, { eager: true, category: 'knowledge' })
-    : registerKnowledgeToolWithDeferral(agent, definition, { category: 'knowledge', keywords: DEFERRED_KB_ADMIN_KEYWORDS })))
+  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
   let disposed = false
   return () => {
     if (disposed) return

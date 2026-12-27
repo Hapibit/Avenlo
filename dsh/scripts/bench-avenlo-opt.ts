@@ -70,13 +70,14 @@ import { benchRound4 } from './bench-avenlo-opt-r4.ts'
 import { benchRound5 } from './bench-avenlo-opt-r5.ts'
 import { benchRound6 } from './bench-avenlo-opt-r6.ts'
 import { benchRound7 } from './bench-avenlo-opt-r7.ts'
+import { benchRound8 } from './bench-avenlo-opt-r8.ts'
 
 const DSH_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 /** Statistical summary for one measured benchmark metric. */
 export interface MetricSummary {
   readonly name: string
-  readonly unit: 'ms' | 'us' | 'ops/s' | 'bytes' | 'ratio'
+  readonly unit: 'ms' | 'us' | 'ops/s' | 'bytes' | 'ratio' | 'lines' | 'count'
   readonly samples: number
   readonly median: number
   readonly p95: number
@@ -1136,6 +1137,9 @@ async function main(): Promise<void> {
       break
     case 7:
       metrics = await benchRound7(summarize)
+      break
+    case 8:
+      metrics = benchRound8(summarize)
       break
     default:
       throw new Error(`bench-avenlo-opt: round ${String(round)} is not wired yet`)

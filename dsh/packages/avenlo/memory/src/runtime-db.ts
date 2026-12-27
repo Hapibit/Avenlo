@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import {
-  closeAllCoreDbs, closeCoreDb, DEFAULT_CORE_DB_IDLE_CLOSE_MS, evictCoreDbIfMissing, getCoreDbPoolStats, hasSqliteTable,
+  closeAllCoreDbs, closeCoreDb, evictCoreDbIfMissing, getCoreDbPoolStats, hasSqliteTable,
   MAX_OPEN_CORE_DB_HANDLES, openCoreDb, resolveCoreDbPath, type AvenloCoreDbService, type CoreDbPoolStats,
 } from './core-db.ts'
 import { memoryId, parseBeliefState } from './durable.ts'
@@ -265,8 +265,6 @@ export function runBipartitePPR(
 
 /** 持久 SQLite 核心连接池允许同时保持打开的最大句柄数。 */
 export const MAX_OPEN_RUNTIME_DB_HANDLES = MAX_OPEN_CORE_DB_HANDLES
-/** 单个池化 SQLite 句柄的默认空闲自动关闭阈值（毫秒）。 */
-export const DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS = DEFAULT_CORE_DB_IDLE_CLOSE_MS
 
 /** `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行统计快照。 */
 export type RuntimeDbPoolStats = CoreDbPoolStats

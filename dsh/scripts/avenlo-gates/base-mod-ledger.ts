@@ -120,6 +120,8 @@ export const AVENLO_OWNED_DESKTOP_EXACT_PATHS: ReadonlySet<string> = new Set([
   'apps/desktop/src/main-updates.ts',
   'apps/desktop/src/main-window-factory.ts',
   'apps/desktop/src/memory-hygiene.ts',
+  'apps/desktop/src/pet-desktop-assets.ts',
+  'apps/desktop/src/pet-desktop-ipc.ts',
   'apps/desktop/src/pet-desktop.ts',
   'apps/desktop/src/pet-ipc-validators.ts',
   'apps/desktop/src/pet-ipc.ts',

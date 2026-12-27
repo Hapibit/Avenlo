@@ -5,14 +5,14 @@ import {
 } from './aliyun/voices-catalog.js'
 
 /** 所有内置阿里云 Omni 实时语音音色选项。 */
-export const LIVE_VOICE_OPTIONS = QWEN_OMNI_VOICES.map(({ value, name }) => ({
+const LIVE_VOICE_OPTIONS = QWEN_OMNI_VOICES.map(({ value, name }) => ({
   value,
   label: `${name}（${value}）`,
 }))
 
 export type LiveVoice = string
 
-export const LIVE_VOICE_VALUES = LIVE_VOICE_OPTIONS.map(({ value }) => value)
+const LIVE_VOICE_VALUES = LIVE_VOICE_OPTIONS.map(({ value }) => value)
 
 export const DEFAULT_LIVE_VOICE: LiveVoice = QWEN_OMNI_DEFAULT_VOICE
 

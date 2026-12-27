@@ -390,7 +390,7 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   /**
-   * 用户更正可见条目并保留演化历史（默认沿用状态变迁 `change` 兼容旧调用方）。
+   * 用户更正可见条目并保留演化历史（默认演化意图为 `change`）。
    * @param agent - 当前操作所属的主会话 Agent。
    * @param id - 待更正的现有记忆 ID。
    * @param text - 更正后的记忆正文。

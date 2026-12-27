@@ -19,6 +19,7 @@ import type {
 } from './qq-contract.ts'
 import chatCss from './QqChatPanel.module.css'
 import qqCss from './QqCompanionPane.module.css'
+import { SelectChevron } from './SelectChevron.tsx'
 
 const MESSAGE_FETCH_LIMIT = 60
 const CONVERSATION_VIRTUAL_THRESHOLD = 40
@@ -31,25 +32,6 @@ const MESSAGE_VIEWPORT_HEIGHT_PX = 380
 interface VirtualPosition {
   readonly index: number
   readonly start: number
-}
-
-function SelectChevron(): React.JSX.Element {
-  return (
-    <svg
-      className={chatCss.selectChevron}
-      width={12}
-      height={12}
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4.5L6 7.5L9 4.5" />
-    </svg>
-  )
 }
 
 function normalizeTrustValue(raw: string): QqContactTrustStatus | null {
@@ -521,7 +503,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
               <option value="allowlisted">{copy.trustAllowlisted}</option>
               <option value="blocked">{copy.trustBlocked}</option>
             </select>
-            <SelectChevron />
+            <SelectChevron className={chatCss.selectChevron} />
           </span>
         </div>
       </li>

@@ -311,7 +311,7 @@ export const inject = ['slots', 'locale', 'uiConversation']
  * @param ctx - Client application context.
  * @param event - Validated session-scoped reaction payload.
  */
-export function dispatchExplainReaction(ctx: Context, event: ExplainReactionEvent): void {
+function dispatchExplainReaction(ctx: Context, event: ExplainReactionEvent): void {
   ctx.emit('avenlo/explain-reaction', event)
   if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent(EXPLAIN_REACTION_WIRE_KIND, { detail: event }))

@@ -68,20 +68,6 @@ function graphWorkingDirectory(agent: Agent): string | undefined {
 
 const getOptionalService = (ctx: { get(name: string, strict?: boolean): unknown }, name: string): unknown => ctx.get(name)
 
-interface GraphToolDeferralRegistrar {
-  registerAgentTool(
-    agent: Agent,
-    definition: ToolDefinition,
-    options: { readonly category: string; readonly keywords: readonly string[] },
-  ): unknown
-}
-
-function isGraphToolDeferralRegistrar(value: unknown): value is GraphToolDeferralRegistrar {
-  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
-}
-
-const isDisposerFn = (value: unknown): value is () => void => typeof value === 'function'
-
 function withGraphKeyAliases(
   tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string,
   transform?: (next: Record<string, unknown>) => void,
@@ -858,15 +844,6 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       },
     }), { nodeId: 'node_id' }, GRAPH_READ_MATERIAL_TOOL),
   ]
-  const rawDeferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
-  const deferral = isGraphToolDeferralRegistrar(rawDeferral) ? rawDeferral : undefined
-  const deferralOpts = { category: 'graph', keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'] }
-  const disposers = definitions.map((definition) => {
-    if (deferral !== undefined) {
-      const disposer = deferral.registerAgentTool(agent, definition, deferralOpts)
-      return isDisposerFn(disposer) ? () => { disposer() } : () => {}
-    }
-    return agent.ctx.tools.register(definition)
-  })
+  const disposers = definitions.map(definition => agent.ctx.tools.register(definition))
   return () => { for (const dispose of disposers) dispose() }
 }

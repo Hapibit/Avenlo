@@ -6,7 +6,7 @@ import type {
   TokenUsageHeatmapCell,
   TokenUsageOverview,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { zh, type TokenUsageKey } from '../src/client/usage/locales.ts'
+import { zh, type TokenUsageKey } from '../src/client/usage/token-usage-locales.ts'
 import { TokenUsagePage, type TokenUsagePageProps } from '../src/client/usage/TokenUsagePage.tsx'
 
 afterEach(() => {

@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-avenlo-kit/README.md
 /:
-  en: 3fde5991e24f62e3
-  zh: 036936e66e176530
+  en: 3b7bf5964e161ebc
+  zh: 47a3c69c4076226c
 /deepseek-ai-dsh-client-ui-avenlo-kit:
   en: f1bd020c0d7ce57d
   zh: 96c235ad03b5b34e
 /deepseek-ai-dsh-client-ui-avenlo-kit/summary:
-  en: 35a4d58d1b214286
-  zh: 4630c0c826703f25
+  en: 6ecc191433ac2cb4
+  zh: f88a6863ea4c051c
 /deepseek-ai-dsh-client-ui-avenlo-kit/table-of-contents:
   en: e3061183a3cb2b0f
   zh: a3084bbc9f5c0172
 /deepseek-ai-dsh-client-ui-avenlo-kit/exports-and-styling:
-  en: d9da48ebf6ba31d6
-  zh: e90fe3a565ebf02e
+  en: f1a89256c08a1608
+  zh: aefcdbbe4a8561f5
 /deepseek-ai-dsh-client-ui-avenlo-kit/model-experience:
   en: 7a2c97526b337d9f
   zh: 2380e8ded74050ed

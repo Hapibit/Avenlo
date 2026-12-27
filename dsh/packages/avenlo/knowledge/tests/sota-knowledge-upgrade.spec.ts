@@ -3,11 +3,9 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { strToU8, zipSync } from 'fflate'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -705,14 +703,14 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     ).toBe(true)
   })
 
-  it('supports optional ctx.avenloToolDeferral (3 core eager + 2 admin deferred) and falls back cleanly when absent', async () => {
+  it('registers all 5 knowledge tools directly on agent.ctx.tools and omits sync in readOnly mode', async () => {
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     ctx.llm.registerAdapter(['mock'], new NoopAdapter())
     const loop = await mountAgentLoopTestHarness(ctx)
     disposables.push(() => ctx.fiber.dispose())
 
-    const agentWithoutDeferral = await loop.create(SessionId('kb-no-deferral'), { provider: 'mock', model: 'mock' })
+    const rootAgent = await loop.create(SessionId('kb-direct-register'), { provider: 'mock', model: 'mock' })
     const lifetime = new AbortController()
     const dummyManager: WorkspaceKnowledgeAccessManager = {
       forCanonicalWorkspace: () => {
@@ -720,8 +718,7 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       },
     }
 
-    // 1. Without avenloToolDeferral: all 5 tools register directly on agent.ctx.tools.
-    const disposeDirect = registerKnowledgeTools(agentWithoutDeferral, dummyManager, lifetime.signal, 'raglite')
+    const disposeDirect = registerKnowledgeTools(rootAgent, dummyManager, lifetime.signal, 'raglite')
     for (const toolName of [
       'avenlo_kb_status',
       'avenlo_kb_sync',
@@ -729,64 +726,19 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       'avenlo_kb_read',
       'avenlo_kb_outline',
     ]) {
-      expect(agentWithoutDeferral.ctx.tools.get(toolName, agentWithoutDeferral)).toBeDefined()
+      expect(rootAgent.ctx.tools.get(toolName, rootAgent)).toBeDefined()
     }
     disposeDirect()
-    expect(agentWithoutDeferral.ctx.tools.get('avenlo_kb_outline', agentWithoutDeferral)).toBeUndefined()
+    expect(rootAgent.ctx.tools.get('avenlo_kb_outline', rootAgent)).toBeUndefined()
 
-    // 2. With avenloToolDeferral: 3 core tools pass eager: true; 2 admin tools pass deferred keywords.
-    const recorded: Array<{
-      readonly agent: Agent
-      readonly name: string
-      readonly options?: {
-        readonly category?: string
-        readonly keywords?: readonly string[]
-        readonly eager?: boolean
-      }
-      disposed: boolean
-    }> = []
-    ctx.provide('avenloToolDeferral', {
-      registerAgentTool(
-        targetAgent: Agent,
-        definition: ToolDefinition,
-        options?: {
-          readonly category?: string
-          readonly keywords?: readonly string[]
-          readonly eager?: boolean
-        },
-      ) {
-        const entry = {
-          agent: targetAgent,
-          name: definition.name,
-          ...(options === undefined ? {} : { options }),
-          disposed: false,
-        }
-        recorded.push(entry)
-        return () => {
-          entry.disposed = true
-        }
-      },
-    })
-
-    const agentWithDeferral = await loop.create(SessionId('kb-with-deferral'), { provider: 'mock', model: 'mock' })
-    const disposeDeferred = registerKnowledgeTools(agentWithDeferral, dummyManager, lifetime.signal, 'raglite')
-
-    expect(recorded).toHaveLength(5)
-    expect(recorded.every(item => item.agent === agentWithDeferral)).toBe(true)
-
-    const byName = new Map(recorded.map(item => [item.name, item]))
-    for (const coreName of ['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline']) {
-      expect(byName.get(coreName)?.options).toEqual({ eager: true, category: 'knowledge' })
+    const readOnlyAgent = await loop.create(SessionId('kb-readonly-register'), { provider: 'mock', model: 'mock' })
+    const disposeReadOnly = registerKnowledgeTools(readOnlyAgent, dummyManager, lifetime.signal, 'raglite', { readOnly: true })
+    for (const toolName of ['avenlo_kb_status', 'avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline']) {
+      expect(readOnlyAgent.ctx.tools.get(toolName, readOnlyAgent)).toBeDefined()
     }
-    for (const adminName of ['avenlo_kb_status', 'avenlo_kb_sync']) {
-      expect(byName.get(adminName)?.options).toEqual({
-        category: 'knowledge',
-        keywords: ['知识库', '同步', '状态', 'kb', 'sync', 'status'],
-      })
-    }
-
-    disposeDeferred()
-    expect(recorded.every(item => item.disposed)).toBe(true)
+    expect(readOnlyAgent.ctx.tools.get('avenlo_kb_sync', readOnlyAgent)).toBeUndefined()
+    disposeReadOnly()
+    expect(readOnlyAgent.ctx.tools.get('avenlo_kb_search', readOnlyAgent)).toBeUndefined()
   })
 
   it('rejects deeply nested OOXML archives exceeding MAX_OFFICE_XML_DEPTH cleanly', async () => {

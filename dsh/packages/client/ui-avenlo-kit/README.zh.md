@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 共享浏览器 UI 套件，提供 Mermaid 预览、SelectMenu、ActionMenu、RangeField、KaTeX 辅助、Avenlo 控件与客户端 Hook。"
+description: "Avenlo 共享浏览器 UI 套件，提供 Mermaid 预览、SelectMenu、ActionMenu、RangeField、KaTeX 辅助、基础原语与客户端 Hook。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包集中承接 Avenlo 自研的浏览器端 UI 组件、Hook 与运行时工具函数，从而使上游 `@deepseek-ai/dsh-client-ui-primitives` 保持零改动。它以 `immediately: true` Web 插件行形式在 `./client` 上导出 `MermaidBlock`、`SelectMenu`、`ActionMenu`、`RangeField`、`AvenloButton`、`AvenloSwitch`、`renderTexToReact`、`useAnchoredPosition`、`useAbortableResource`、`isImeComposing`、`observeComposition` 及 `dynamic-rpc` 辅助函数。本包仅提供浏览器端 UI 能力，不发起模型请求。
+本包集中承接 Avenlo 自研的浏览器端 UI 组件、Hook 与运行时工具函数，从而使上游 `@deepseek-ai/dsh-client-ui-primitives` 保持零改动。它以 `immediately: true` Web 插件行形式在 `./client` 上导出 `MermaidBlock`、`SelectMenu`、`ActionMenu`、`RangeField`、`kit-primitives`（`DisclosurePanel`、`EmptyState`、`InlineConfirmBar`、`MetricStrip`、`StatusPill`）、`renderTexToReact`、`useAnchoredPosition`、`useAbortableResource`、`isImeComposing`、`observeComposition` 及 `dynamic-rpc` 辅助函数。本包仅提供浏览器端 UI 能力，不发起模型请求。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 
 全部运行时原语均由 `@deepseek-ai/dsh-client-ui-avenlo-kit/client` 导出，包根入口仅提供空实现的 Host `apply()`，确保源码启动的 Node Host 不会加载浏览器 CSS Modules。`MermaidBlock` 按需异步加载 `mermaid` 分片（`lib/client.*.js`），使用独立的 `MermaidBlock.module.css`，并将经安全校验的 SVG 渲染为对象 URL 图片。`renderTexToReact` 不重复导入 `katex/dist/katex.min.css`，直接复用 `@deepseek-ai/dsh-client-ui-primitives` 已加载的单份 KaTeX 样式表与字体。
 
-`AvenloButton` 与 `AvenloSwitch` 基于 `--dsw-*` 与 `--avenlo-*` 主题令牌实现 Avenlo 风格的高亮与层级表现，无需改动上游基础原语包。
+共享控件与基础原语基于 `--dsw-*` 与 `--avenlo-*` 主题令牌实现 Avenlo 风格的表面与层级表现，无需改动上游基础原语包。
 
 -----
 

@@ -334,7 +334,6 @@ export function createPetActionPicker(host: WebPetActionPickerHost): WebPetActio
 
     countEl.textContent = copy.webActionPickerCount.replace('{count}', String(visibleActions.length))
 
-    // Render category tabs
     const tabNodes: HTMLButtonElement[] = []
     for (const group of groups) {
       const tab = document.createElement('button')
@@ -359,7 +358,6 @@ export function createPetActionPicker(host: WebPetActionPickerHost): WebPetActio
     }
     tabsEl.replaceChildren(...tabNodes)
 
-    // Render action chips
     if (visibleActions.length === 0) {
       const empty = document.createElement('p')
       empty.className = 'avenlo-web-pet-ap-empty'

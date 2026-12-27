@@ -69,6 +69,14 @@ function footerAction(container: HTMLElement, label: string): HTMLButtonElement 
 
 function unboundSlotHook(): never { throw new Error('Explain widget fixture has no backing source for this Slot hook') }
 
+function runInlineBridge(code: string, globals: Readonly<Record<string, unknown>>): void {
+  const names = Object.keys(globals)
+  const values = Object.values(globals)
+  // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline sandboxed scripts with fake globals
+  const runner = new Function(...names, code) as (...args: unknown[]) => void
+  runner(...values)
+}
+
 const standard: GlobalStandardProps = {} as GlobalStandardProps
 
 const sessionHooks: Omit<SessionStandardProps, 'sessionId' | 'useInput' | 'inputActions'> = {
@@ -640,13 +648,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
         body: fakeBody,
       }
       const bridgeBody = scriptMatch?.[1] ?? ''
-      // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline sandboxed script emitted by buildExplainFrameDoc
-      const runBridge = new Function('window', 'parent', 'document', bridgeBody) as (
-        win: typeof fakeWindow,
-        par: typeof fakeParent,
-        doc: typeof fakeDocument,
-      ) => void
-      runBridge(fakeWindow, fakeParent, fakeDocument)
+      runInlineBridge(bridgeBody, { window: fakeWindow, parent: fakeParent, document: fakeDocument })
       expect(registeredTypes).toEqual(['error', 'unhandledrejection', 'message'])
       expect(messageListeners).toHaveLength(1)
       const onThemeMessage = messageListeners[0]
@@ -744,14 +746,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       currentScript: fakeScriptNode,
     }
     const fakeActivation = { isActive: false }
-    // oxlint-disable-next-line typescript/no-implied-eval -- test verifies bridge userActivation gate with controlled globals
-    const runGatedBridge = new Function('window', 'parent', 'document', 'navigator', bridgeCode) as (
-      win: typeof fakeWindow,
-      par: typeof fakeParent,
-      doc: typeof fakeDocument,
-      nav: { userActivation: typeof fakeActivation },
-    ) => void
-    runGatedBridge(fakeWindow, fakeParent, fakeDocument, { userActivation: fakeActivation })
+    runInlineBridge(bridgeCode, {
+      window: fakeWindow,
+      parent: fakeParent,
+      document: fakeDocument,
+      navigator: { userActivation: fakeActivation },
+    })
     expect(fakeScriptNode.parentNode.removeChild).toHaveBeenCalledWith(fakeScriptNode)
     expect(fakeWindow.avenloExplain?.fillPrompt('这段直接帮我写完')).toBe(false)
     expect(fakeWindow.avenloExplain?.sendPrompt('这段直接帮我写完')).toBe(false)
@@ -1127,14 +1127,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       getElementById: (id: string) => (id === 'avenlo-explain-inner' ? fakeInnerEl : null),
       currentScript: { parentNode: { removeChild: vi.fn() } },
     }
-    // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline shell relay script
-    const runShell = new Function('window', 'document', 'navigator', relayCode) as (
-      win: typeof fakeWindow,
-      doc: typeof fakeDoc,
-      nav: { userActivation?: { isActive: boolean } },
-    ) => void
     const shellActivation = { isActive: true }
-    runShell(fakeWindow, fakeDoc, { userActivation: shellActivation })
+    runInlineBridge(relayCode, {
+      window: fakeWindow,
+      document: fakeDoc,
+      navigator: { userActivation: shellActivation },
+    })
     const relayHandler = messageHandlers[0]
     if (relayHandler === undefined) throw new Error('Expected shell message handler')
 
@@ -1287,14 +1285,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       body: document.createElement('body'),
       currentScript: { parentNode: { removeChild: vi.fn() } },
     }
-    // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline sandboxed script
-    const execBridge = new Function('window', 'parent', 'document', 'navigator', bridgeCode) as (
-      win: typeof fakeWin,
-      par: typeof fakeParent,
-      doc: typeof fakeDoc,
-      nav: { userActivation: typeof fakeActivation },
-    ) => void
-    execBridge(fakeWin, fakeParent, fakeDoc, { userActivation: fakeActivation })
+    runInlineBridge(bridgeCode, {
+      window: fakeWin,
+      parent: fakeParent,
+      document: fakeDoc,
+      navigator: { userActivation: fakeActivation },
+    })
 
     // 1. Blocked without userActivation
     expect(fakeWin.avenloExplain?.reportReaction({ kind: 'explored', topic: '参数滑块' })).toBe(false)
@@ -1497,14 +1493,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       body: document.createElement('body'),
       currentScript: { parentNode: { removeChild: vi.fn() } },
     }
-    // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline error capture script
-    const runErrBridge = new Function('window', 'parent', 'document', 'navigator', bridgeCode) as (
-      win: typeof fakeWin,
-      par: typeof fakeParent,
-      doc: typeof fakeDoc,
-      nav: { userActivation: { isActive: boolean } },
-    ) => void
-    runErrBridge(fakeWin, fakeParent, fakeDoc, { userActivation: { isActive: false } })
+    runInlineBridge(bridgeCode, {
+      window: fakeWin,
+      parent: fakeParent,
+      document: fakeDoc,
+      navigator: { userActivation: { isActive: false } },
+    })
 
     const onErr = handlers.get('error')
     const onReject = handlers.get('unhandledrejection')
@@ -1984,14 +1978,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
         body: fakeBody,
         currentScript: { parentNode: { removeChild: vi.fn() } },
       }
-      // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline sandboxed state bridge
-      const execBridge = new Function('window', 'parent', 'document', 'navigator', bridgeCode) as (
-        win: typeof fakeWin,
-        par: typeof fakeParent,
-        doc: typeof fakeDoc,
-        nav: { userActivation: { isActive: boolean } },
-      ) => void
-      execBridge(fakeWin, fakeParent, fakeDoc, { userActivation: { isActive: false } })
+      runInlineBridge(bridgeCode, {
+        window: fakeWin,
+        parent: fakeParent,
+        document: fakeDoc,
+        navigator: { userActivation: { isActive: false } },
+      })
 
       // 1. Automatic DOM fallback fires on input/change/click without explicit setState, userActivation, or leaked token
       expect(docSource).not.toContain('tok-state')

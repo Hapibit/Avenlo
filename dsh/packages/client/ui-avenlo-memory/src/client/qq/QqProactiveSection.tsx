@@ -18,27 +18,9 @@ import {
 } from './qq-ui-controller.ts'
 import qqCss from './QqCompanionPane.module.css'
 import proCss from './QqProactiveAndMemories.module.css'
+import { SelectChevron } from './SelectChevron.tsx'
 
 const HOURS_24: readonly number[] = Array.from({ length: 24 }, (_, idx) => idx)
-
-function SelectChevron(): React.JSX.Element {
-  return (
-    <svg
-      className={proCss.selectChevron}
-      width={12}
-      height={12}
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4.5 6 7.5 9 4.5" />
-    </svg>
-  )
-}
 
 function sliderPercent(value: number, min: number, max: number): number {
   if (max <= min) return 0
@@ -310,7 +292,7 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
                       <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
                     ))}
                   </select>
-                  <SelectChevron />
+                  <SelectChevron className={proCss.selectChevron} />
                 </span>
                 <span className={proCss.quietSep} aria-hidden="true">{copy.quietSeparator}</span>
                 <span className={proCss.selectWrap}>
@@ -329,7 +311,7 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
                       <option key={hour} value={String(hour)}>{copy.hourOptionLabel(hour)}</option>
                     ))}
                   </select>
-                  <SelectChevron />
+                  <SelectChevron className={proCss.selectChevron} />
                 </span>
               </div>
               <p className={proCss.fieldHint}>{quietEqual ? copy.quietEqualHint : copy.quietRangeHint}</p>

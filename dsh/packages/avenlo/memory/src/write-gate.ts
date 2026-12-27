@@ -451,18 +451,4 @@ export function isCorrectionEvolution(input: {
   return input.evolutionIntent === 'correct'
 }
 
-/**
- * 收窄任意对象是否为 `WriteGateStaleOutcome`。
- * @param value - 待判断的值。
- * @returns 若具有 `state === 'stale'` 与合法 `reason` 则返回 `true`。
- */
-export function isWriteGateStaleOutcome(value: unknown): value is WriteGateStaleOutcome {
-  if (typeof value !== 'object' || value === null) return false
-  const rec = value
-  return 'state' in rec
-    && rec.state === 'stale'
-    && 'reason' in rec
-    && (rec.reason === 'policy-epoch-mismatch' || rec.reason === 'rev-drift')
-}
-
 export type { MemoryRecord, MemoryView }

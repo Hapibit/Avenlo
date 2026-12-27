@@ -2,9 +2,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { app, globalShortcut, net, type MenuItemConstructorOptions } from 'electron'
+import { app, globalShortcut, net } from 'electron'
 import { SCHEME } from './ipc.ts'
-import type { resolveDesktopLocale } from './locale.ts'
 import { type DesktopHibernateReason } from './memory-hygiene.ts'
 import { type DesktopPetBroker } from './pet-desktop.ts'
 import { forwardWebRequest, serveWebDocument } from './web-document.ts'
@@ -191,27 +190,4 @@ export function resolveProtocolRequest(
     return forwardWebRequest(request, urlValue, cookieValue)
   }
   return Promise.resolve(new Response(null, { status: 404 }))
-}
-
-/** Build the localized Edit menu entries dispatched to desktop editing controls. */
-export function buildEditMenuItems(
-  messages: ReturnType<typeof resolveDesktopLocale>['messages'],
-  sendEditingKey: (keyCode: string, modifiers: Array<'control'>) => void,
-): MenuItemConstructorOptions[] {
-  const editItem = (label: string, keyCode: string, modifiers: Array<'control'>, accelerator?: string): MenuItemConstructorOptions => ({
-    label,
-    ...(accelerator === undefined ? {} : { accelerator }),
-    click: () => { sendEditingKey(keyCode, modifiers) },
-  })
-  return [
-    editItem(messages.undo, 'Z', ['control'], 'Ctrl+Z'),
-    editItem(messages.redo, 'Y', ['control'], 'Ctrl+Y'),
-    { type: 'separator' },
-    editItem(messages.cut, 'X', ['control'], 'Ctrl+X'),
-    editItem(messages.copy, 'C', ['control'], 'Ctrl+C'),
-    editItem(messages.paste, 'V', ['control'], 'Ctrl+V'),
-    editItem(messages.delete, 'Delete', []),
-    { type: 'separator' },
-    editItem(messages.selectAll, 'A', ['control'], 'Ctrl+A'),
-  ]
 }

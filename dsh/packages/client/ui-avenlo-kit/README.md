@@ -1,5 +1,5 @@
 ---
-description: "Shared Avenlo browser UI kit providing Mermaid preview, SelectMenu, ActionMenu, RangeField, KaTeX helper, Avenlo controls, and client hooks."
+description: "Shared Avenlo browser UI kit providing Mermaid preview, SelectMenu, ActionMenu, RangeField, KaTeX helper, kit primitives, and client hooks."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This package isolates Avenlo-owned browser UI components, hooks, and runtime helpers so upstream `@deepseek-ai/dsh-client-ui-primitives` remains untouched. It ships `MermaidBlock`, `SelectMenu`, `ActionMenu`, `RangeField`, `AvenloButton`, `AvenloSwitch`, `renderTexToReact`, `useAnchoredPosition`, `useAbortableResource`, `isImeComposing`, `observeComposition`, and `dynamic-rpc` helpers on `./client` as an `immediately: true` Web plugin row. It contributes browser UI utilities only and adds no model requests.
+This package isolates Avenlo-owned browser UI components, hooks, and runtime helpers so upstream `@deepseek-ai/dsh-client-ui-primitives` remains untouched. It ships `MermaidBlock`, `SelectMenu`, `ActionMenu`, `RangeField`, `kit-primitives` (`DisclosurePanel`, `EmptyState`, `InlineConfirmBar`, `MetricStrip`, `StatusPill`), `renderTexToReact`, `useAnchoredPosition`, `useAbortableResource`, `isImeComposing`, `observeComposition`, and `dynamic-rpc` helpers on `./client` as an `immediately: true` Web plugin row. It contributes browser UI utilities only and adds no model requests.
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ This package isolates Avenlo-owned browser UI components, hooks, and runtime hel
 
 All runtime primitives are exported from `@deepseek-ai/dsh-client-ui-avenlo-kit/client`, while the package root exports an inert Host `apply()` entry so source-launched Node Hosts never evaluate browser CSS Modules. `MermaidBlock` lazily loads `mermaid` into a split chunk (`lib/client.*.js`) and renders sanitized SVG diagrams as object-URL images using its own standalone `MermaidBlock.module.css`. `renderTexToReact` intentionally omits importing `katex/dist/katex.min.css`, reusing the single KaTeX stylesheet already loaded by `@deepseek-ai/dsh-client-ui-primitives`.
 
-`AvenloButton` and `AvenloSwitch` provide Avenlo high-emphasis surfaces and elevation using `--dsw-*` and `--avenlo-*` theme tokens without editing upstream primitives.
+Shared controls and kit primitives style their surfaces and elevation using `--dsw-*` and `--avenlo-*` theme tokens without editing upstream primitives.
 
 -----
 

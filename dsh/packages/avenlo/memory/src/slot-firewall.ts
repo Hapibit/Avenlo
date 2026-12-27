@@ -1,7 +1,7 @@
 /**
  * Pure 0-LLM deterministic tech-stack slot extractor, cached workspace manifest reader (P1),
- * P0 > P1 > P2 > P3 active slot profile resolver, and global-record recall firewall (R2).
- * Strictly acyclic: imports only `node:fs`, `node:path`, and `./types.ts`.
+ * P0 > P1 > P2 > P3 active slot profile resolver, and global-record recall firewall.
+ * Strictly acyclic: imports only `node:fs`, `node:path`, `./internal-helpers.ts`, and `./types.ts`.
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'

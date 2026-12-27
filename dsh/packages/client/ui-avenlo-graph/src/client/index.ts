@@ -122,8 +122,7 @@ export const NS = 'avenloGraph'
 const TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph'
 const TAB_KIND = 'avenlo-graph'
 const EXEC_TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph:execution-graph'
-/** Right-sidebar tab kind registered for the real-time Execution Graph. */
-export const EXEC_TAB_KIND = 'avenlo-execution-graph'
+const EXEC_TAB_KIND = 'avenlo-execution-graph'
 const HOT_INJECT_SLOT_ID = 'avenlo-hot-inject'
 const PANEL_ID = 'avenlo-graph-panel'
 

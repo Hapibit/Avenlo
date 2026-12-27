@@ -272,16 +272,6 @@ export function buildTemporalEvolveBounds(
   }
 }
 
-/** 获取四大安全双时态演化原语的确定性语义描述。 */
-export function describeEvolutionPrimitive(primitive: MemoryEvolutionPrimitive): string {
-  switch (primitive) {
-    case 'correct': return '纠错取代旧记忆（支持原子 undo 回滚并触发因果波纹复核）'
-    case 'evolve': return '时间演进闭合旧事实有效期（保留历史时间线可读并触发因果波纹）'
-    case 'refine_rescope': return '合并精炼或升格作用域（保留 sourceIds/historyFrom 溯源）'
-    case 'forget': return '双文件原子级联遗忘并生成零明文哈希墓碑防复活'
-  }
-}
-
 /** 计算作用域特异性优先级：`session (3) > workspace (2) > global (1)`。 */
 export function scopeSpecificityRank(scope: MemoryScope): 1 | 2 | 3 {
   if (scope.kind === 'session') return 3

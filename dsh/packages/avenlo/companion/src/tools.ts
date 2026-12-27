@@ -20,7 +20,7 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice` (legacy `dsh-livevoice`). */
+    /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice`. */
     'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
   }
 }

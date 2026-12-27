@@ -6,8 +6,3 @@
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
-
-/** Return `value` narrowed to a record when it is a non-null, non-array object, else `undefined`. */
-export function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
-  return isPlainRecord(value) ? value : undefined
-}

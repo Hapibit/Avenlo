@@ -29,7 +29,7 @@ import {
 } from './selection-types.ts'
 import type { GraphSelectionRegistry, GraphSelectionState } from './selection.ts'
 import {
-  hashBytes, isRecord, lruSet, mapWithConcurrency, parseValidatedGraphAttachmentRef,
+  hashBytes, isErrnoException, isRecord, lruSet, lstatOptional, mapWithConcurrency, parseValidatedGraphAttachmentRef,
   pickDefined, readCheckedRegularFileBytes, relativePosixPath, tryReadRegularFileBytes,
   validateAttachmentNameSuffix, withSortedFileLocks,
 } from './shared.ts'
@@ -365,7 +365,11 @@ export class GraphUiRemote extends TypertRemoteService {
       combined.throwIfAborted()
       const listed = await mapWithConcurrency(level, GRAPH_SCAN_CONCURRENCY, async current => ({
         current,
-        entries: await readdir(current.abs, { withFileTypes: true }).catch(() => undefined),
+        entries: await readdir(current.abs, { withFileTypes: true }).catch((error: unknown) => {
+          if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
+          debugGraphFallback(this.ctx, 'graph: directory scan skipped (%s)', error)
+          return undefined
+        }),
       }))
       const nextLevel: typeof level = []
       for (const { current, entries } of listed) {
@@ -378,7 +382,11 @@ export class GraphUiRemote extends TypertRemoteService {
           let isDir = entry.isDirectory()
           let isFile = entry.isFile()
           if (!isDir && !isFile) {
-            const stats = await lstat(full).catch(() => undefined)
+            const stats = await lstat(full).catch((error: unknown) => {
+              if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
+              debugGraphFallback(this.ctx, 'graph: entry stat skipped during scan (%s)', error)
+              return undefined
+            })
             if (stats === undefined || stats.isSymbolicLink()) continue
             isDir = stats.isDirectory()
             isFile = stats.isFile()
@@ -407,9 +415,16 @@ export class GraphUiRemote extends TypertRemoteService {
     const paths = await this.listGraphs(sessionId, combined)
     const rawSummaries = await mapWithConcurrency(paths, GRAPH_SCAN_CONCURRENCY, async (relPath): Promise<GraphSummaryItem | undefined> => {
       combined.throwIfAborted()
-      const targetAbs = await resolveCanonicalInside(scope.directory, relPath).catch(() => undefined)
+      const targetAbs = await resolveCanonicalInside(scope.directory, relPath).catch((error: unknown) => {
+        debugGraphFallback(this.ctx, 'graph: summary path resolution skipped (%s)', error)
+        return undefined
+      })
       if (targetAbs === undefined) return undefined
-      const stats = await lstat(targetAbs).catch(() => undefined)
+      const stats = await lstat(targetAbs).catch((error: unknown) => {
+        if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
+        debugGraphFallback(this.ctx, 'graph: summary stat skipped (%s)', error)
+        return undefined
+      })
       if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return undefined
       const mtimeMs = Number.isFinite(stats.mtimeMs) ? stats.mtimeMs : 0
       const ctimeMs = Number.isFinite(stats.ctimeMs) ? stats.ctimeMs : 0
@@ -422,7 +437,11 @@ export class GraphUiRemote extends TypertRemoteService {
       }
       this.summaryCacheMisses += 1
       if (stats.size > MAX_CHILD_GRAPH_BYTES) return { filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt }
-      const rawText = await readFile(targetAbs, { encoding: 'utf8', signal: combined }).catch(() => undefined)
+      const rawText = await readFile(targetAbs, { encoding: 'utf8', signal: combined }).catch((error: unknown) => {
+        if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
+        debugGraphFallback(this.ctx, 'graph: summary read fallback (%s)', error)
+        return undefined
+      })
       if (rawText === undefined) return { filePath: relPath, nodeCount: 0, edgeCount: 0, updatedAt }
 
       let summaryBody: Omit<GraphSummaryItem, 'filePath' | 'updatedAt'> = { nodeCount: 0, edgeCount: 0 }
@@ -466,7 +485,7 @@ export class GraphUiRemote extends TypertRemoteService {
       if (rawChild === '' || !isSafeRelativeSourcePath(rawChild) || !/\.graph\.json$|\.json$/iu.test(rawChild)) return undefined
       const childAbs = await resolveCanonicalInside(workspaceDir, rawChild)
       if (childAbs === parentAbs) return undefined
-      const childStat = await lstat(childAbs).catch(() => undefined)
+      const childStat = await lstatOptional(childAbs)
       if (childStat === undefined || childStat.isSymbolicLink() || !childStat.isFile() || childStat.size > MAX_CHILD_GRAPH_BYTES) {
         return undefined
       }
@@ -555,10 +574,7 @@ export class GraphUiRemote extends TypertRemoteService {
         || (await resolveCanonicalInside(scope.directory, normalizedChildRel)) !== childAbs) {
         throw new Error('graph: 创建子图期间目标路径校验发生变化。')
       }
-      const existingChild = await lstat(childAbs).catch((error: unknown) => {
-        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
-        throw error
-      })
+      const existingChild = await lstatOptional(childAbs)
       if (existingChild !== undefined) throw new Error(`graph: 目标子图已存在：${normalizedChildRel}`)
       const parentBytes = await readCheckedRegularFileBytes(parentAbs, MAX_CHILD_GRAPH_BYTES, {
         missing: `图文件不存在：${parentAbs}`,
@@ -813,10 +829,7 @@ export class GraphUiRemote extends TypertRemoteService {
 
       let failedLinkedPaths: string[] = []
       if (targetAbs !== currentAbs) {
-        const collision = await lstat(targetAbs).catch((error: unknown) => {
-          if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
-          throw error
-        })
+        const collision = await lstatOptional(targetAbs)
         if (collision !== undefined) throw new Error(`graph: 目标图文件已存在：${targetRel}`)
         await mkdir(dirname(targetAbs), { recursive: true })
         if ((await resolveCanonicalInside(scope.directory, targetRel)) !== targetAbs) {

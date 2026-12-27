@@ -123,7 +123,7 @@ export function sanitizeSpeechSegment(segment: string): string {
  * @param raw - 待清洗的口语候选片段。
  * @returns 剥离结构化 Markdown 后的纯口语文本。
  */
-export function stripSpokenMarkdown(raw: string): string {
+function stripSpokenMarkdown(raw: string): string {
   const withoutCode = raw.replace(CODE_BLOCK, '\n').replace(SPOKEN_TAG_TOKEN, ' ')
   const cleanLines: string[] = []
   for (const line of withoutCode.split(/\r?\n/u)) {

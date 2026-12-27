@@ -8,58 +8,54 @@ import {
   useReactFlow,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef } from 'react'
 import type * as React from 'react'
 import { EMPTY_GRAPH_FLOW_HIGHLIGHT, GraphCanvasActions, GraphFlowHighlightContext } from './canvas-actions.ts'
-import type { EdgeRoutingMode } from './edge-path.ts'
 import {
   DEFAULT_EDGE_OPTIONS, EdgeDraggingContext, FlowHighlightStoreContext,
   MINIMAP_STYLE, PAN_ON_DRAG, useGraphDragState, useImperativeFlowHighlight,
 } from './flow-highlight-store.ts'
 import { EdgeRoutingContext, GraphEdgeView } from './GraphEdgeView.tsx'
 import { GraphFrameView } from './GraphFrameView.tsx'
-import { GraphInspector, type GraphInspectorNodePatch } from './GraphInspector.tsx'
+import { GraphInspector } from './GraphInspector.tsx'
 import { GraphMaterialView } from './GraphMaterialView.tsx'
 import { GraphNodeView } from './GraphNodeView.tsx'
-import type { ReaderMaterial } from './GraphReader.tsx'
 import {
   GraphCanvasChromeOverlays,
   GraphTabFloatingMenus,
   GraphTopBanners,
   GraphWorkspaceLeadOverlays,
 } from './GraphTabOverlays.tsx'
+import { GraphTabEmptyStage, GraphTabFooter } from './GraphTabStageChrome.tsx'
 import { GraphToolbar } from './GraphToolbar.tsx'
-import { reportStorageFallback } from './session-store-helpers.ts'
 import { useCollapsedFrameProjection } from './useCollapsedFrameProjection.ts'
 import {
-  buildGraphTemplate,
-  GRAPH_TEMPLATES,
-  type GraphTemplateId,
-} from './graph-templates.ts'
-import {
-  isMaterialNode, linkedWorkspaceGraph, parseGraph,
-  type AnyGraphNode, type GraphEdge, type GraphNodeData,
+  isMaterialNode, linkedWorkspaceGraph,
+  type AnyGraphNode, type GraphEdge,
 } from './graph.ts'
-import { TemplateIcon } from './icons.tsx'
 import {
-  computeAutoLayoutGraph,
   computeFlowHighlight,
   computeViewNodes,
-  FIT_DELAY,
   FIT_VIEW_OPTIONS,
   formatStatus,
   isGraphStatusError,
   isGraphStatusWarning,
-  isSafeGraphRelPath,
 } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
-import { storedGraphAttachment } from './material.ts'
-import { searchGraph } from './search.ts'
-import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
+import type { GraphSelectionRemote } from './selection-remote.ts'
 import { useGraphSessionStore } from './session-store.ts'
-import { templateGraph, type DiagramTemplateId } from './templates.ts'
+import {
+  buildGraphToolbarOverlaysProps,
+  useGraphCanvasCallbacks,
+  useGraphTabUiState,
+} from './useGraphCanvasCallbacks.ts'
 import { useGraphCanvasEditing } from './useGraphCanvasEditing.ts'
 import { useGraphCanvasInteractions } from './useGraphCanvasInteractions.ts'
+import {
+  useGraphCarriedParent,
+  useGraphReaderTemplates,
+  useGraphViewportFit,
+} from './useGraphReaderTemplates.ts'
 import { useGraphSessionActions } from './useGraphSessionActions.ts'
 import { useGraphWorkspaceSync } from './useGraphWorkspaceSync.ts'
 import css from './GraphTab.module.css'
@@ -130,67 +126,24 @@ function GraphCanvasBody({
   const workspaceRef = useRef<HTMLDivElement>(null)
   const topBannersRef = useRef<HTMLDivElement>(null)
 
-  const [routingMode, setRoutingMode] = useState<EdgeRoutingMode>('orthogonal')
-  const [menu, setMenu] = useState<{ x: number; y: number; nodeId: string } | undefined>(undefined)
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const [hitIndex, setHitIndex] = useState(0)
-  const [readerId, setReaderId] = useState<string | undefined>(undefined)
-  const [shapeMenu, setShapeMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [layoutMenu, setLayoutMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [layoutDirection, setLayoutDirection] = useState<'auto' | 'TB' | 'LR'>('auto')
-  const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [templateMenu, setTemplateMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [shortcutsOpen, setShortcutsOpen] = useState(false)
-  const [edgeMenu, setEdgeMenu] = useState<{ x: number; y: number; edgeId: string } | undefined>(undefined)
-  const [pendingReplace, setPendingReplace] = useState<{ run: () => void } | undefined>(undefined)
-  const [sendMenu, setSendMenu] = useState<{ x: number; y: number } | undefined>(undefined)
-  const [sendTargetId, setSendTargetId] = useState<string>(sessionId)
+  const ui = useGraphTabUiState(sessionId)
+  const {
+    routingMode, menu, setMenu, searchOpen, setSearchOpen, query, setQuery, hitIndex, setHitIndex,
+    readerId, setReaderId, shapeMenu, setShapeMenu, layoutMenu, setLayoutMenu, setLayoutDirection,
+    exportMenu, setExportMenu, moreMenu, setMoreMenu, templateMenu, setTemplateMenu,
+    shortcutsOpen, setShortcutsOpen, edgeMenu, setEdgeMenu, pendingReplace, setPendingReplace,
+    sendMenu, setSendMenu, sendTargetId, setSendTargetId, showGuide, setShowGuide,
+  } = ui
   const { isDraggingNode, updateDraggingNode } = useGraphDragState()
-  const [showGuide, setShowGuide] = useState(() => {
-    try { return localStorage.getItem('avenlo.guide.seen') === null } catch { return false }
+
+  const { parentGraphPath, parentNodeId, seedCarriedForEmptyCanvas } = useGraphCarriedParent({
+    nodes,
+    store,
+    documentParentGraph: sessionState.documentMeta.parentGraph,
+    documentParentNodeId: sessionState.documentMeta.parentNodeId,
+    baseParentGraph: sessionState.baseGraph?.parentGraph,
+    baseParentNodeId: sessionState.baseGraph?.parentNodeId,
   })
-
-  const carriedMeta = useMemo(() => {
-    for (const node of nodes) {
-      const carried = node.data.carried
-      if (carried !== undefined && (carried.parentGraph !== undefined || carried.parentNodeId !== undefined)) {
-        return carried
-      }
-    }
-    return undefined
-  }, [nodes])
-
-  const parentGraphPath = useMemo(
-    () => isSafeGraphRelPath(
-      sessionState.documentMeta.parentGraph ?? carriedMeta?.parentGraph ?? sessionState.baseGraph?.parentGraph,
-    ),
-    [carriedMeta?.parentGraph, sessionState.baseGraph?.parentGraph, sessionState.documentMeta.parentGraph],
-  )
-
-  const parentNodeId = useMemo(() => {
-    const raw = sessionState.documentMeta.parentNodeId
-      ?? carriedMeta?.parentNodeId
-      ?? sessionState.baseGraph?.parentNodeId
-    const trimmed = raw?.trim()
-    return trimmed !== undefined && trimmed !== '' ? trimmed : undefined
-  }, [carriedMeta?.parentNodeId, sessionState.baseGraph?.parentNodeId, sessionState.documentMeta.parentNodeId])
-
-  const seedCarriedForEmptyCanvas = useCallback((): Pick<GraphNodeData, 'carried'> => {
-    const current = store.getState()
-    if (current.nodes.length > 0 || parentGraphPath === undefined) return {}
-    const baseName = current.baseGraph?.name
-    const baseType = current.graphType
-    return {
-      carried: {
-        ...(baseName === undefined ? {} : { name: baseName }),
-        ...(baseType === undefined ? {} : { graphType: baseType }),
-        parentGraph: parentGraphPath,
-        ...(parentNodeId === undefined ? {} : { parentNodeId }),
-      },
-    }
-  }, [parentGraphPath, parentNodeId, store])
 
   const linkedNode = nodes.find(node => node.selected === true)
   const linkedGraph = linkedNode === undefined ? undefined : linkedWorkspaceGraph(linkedNode)
@@ -228,29 +181,16 @@ function GraphCanvasBody({
     graphMenu,
     setGraphMenu,
     renameTarget,
-    setRenameTarget,
-    renaming,
     workspaceSavePath,
-    setWorkspaceSavePath,
-    workspaceSaving,
     breadcrumbAncestors,
     immediateParent,
-    treeGraphSummaries,
     displayTitle,
     listWorkspaceGraphs,
     openLinkedGraph,
     openLinkedGraphRef,
     createChildGraphForSelected,
-    openRenameDialog,
-    submitRenameDialog,
-    handleCreateBlankGraph,
     save,
-    openFile,
     uploadFile,
-    handleLoadExternal,
-    handleKeepLocal,
-    handleWorkspaceSaveSubmit,
-    handlePromptWorkspaceSave,
   } = workspaceSync
 
   const selectOnly = useCallback((id: string) => {
@@ -285,80 +225,85 @@ function GraphCanvasBody({
     explainSelectionInteractive,
     askAboutSource,
     applyPendingDistillMerge,
-    copyForAi,
-    handleExportAction,
   } = sessionActions
 
-  const fitTimer = useRef<number | undefined>(undefined)
-  const fitWhenSettled = useCallback(() => {
-    window.clearTimeout(fitTimer.current)
-    fitTimer.current = window.setTimeout(() => {
-      void fitView(FIT_VIEW_OPTIONS)
-      fitTimer.current = window.setTimeout(() => { void fitView(FIT_VIEW_OPTIONS) }, 320)
-    }, FIT_DELAY)
-  }, [fitView])
-  useEffect(() => () => { window.clearTimeout(fitTimer.current) }, [])
-
-  useEffect(
-    () => store.bindViewportReader(() => (viewportInitialized ? getViewport() : undefined)),
-    [getViewport, store, viewportInitialized],
-  )
-
-  // A write can load the store before its tab mounts. Each viewport still needs to fit that revision.
-  const fitRevision = store.fitRevision
-  const activeWorkspacePath = sessionState.workspaceFilePath
-  useEffect(() => {
-    if (!viewportInitialized) return
-    void activeWorkspacePath
-    const saved = store.workspaceViewport()
-    if (saved !== undefined) {
-      window.clearTimeout(fitTimer.current)
-      void setViewport(saved)
-    } else if (fitRevision > 0) fitWhenSettled()
-  }, [activeWorkspacePath, fitWhenSettled, fitRevision, setViewport, store, viewportInitialized])
+  const { fitTimer, fitWhenSettled } = useGraphViewportFit({
+    store,
+    viewportInitialized,
+    activeWorkspacePath: sessionState.workspaceFilePath,
+    fitView,
+    getViewport,
+    setViewport,
+  })
 
   const canExport = nodes.length > 0
   useEffect(() => {
     if (!canExport) setExportMenu(undefined)
   }, [canExport])
 
-  const hits = useMemo(() => (query.trim() === '' ? [] : searchGraph(nodes, query)), [nodes, query])
-  const hitIds = useMemo(() => new Set(hits.map(hit => hit.nodeId)), [hits])
-  const activeHitId = hits[hitIndex]?.nodeId
-  const materials = useMemo(() => nodes.filter(isMaterialNode), [nodes])
-  const readerIndex = materials.findIndex(node => node.id === readerId)
-  const readerNode = readerIndex >= 0 ? materials[readerIndex] : undefined
-  const originalAttachment = useMemo(
-    () => storedGraphAttachment(readerNode?.data.carried?.node?.attachment),
-    [readerNode?.data.carried?.node?.attachment],
-  )
+  const pushHistory = useCallback(() => { store.pushHistory() }, [store])
+  const markDirty = useCallback(() => { store.markDirty() }, [store])
+  const undo = useCallback(() => {
+    inspectorHistory.current = false
+    store.undo()
+  }, [store])
+  const redo = useCallback(() => {
+    inspectorHistory.current = false
+    store.redo()
+  }, [store])
 
-  const downloadAttachment = useCallback(async (): Promise<void> => {
-    if (originalAttachment === undefined || selection?.readAttachment === undefined) return
-    const signal = rpcSignal()
-    try {
-      const original = await selectionResult(selection.readAttachment(sessionId, originalAttachment, signal))
-      if (signal.aborted) return
-      const url = URL.createObjectURL(new Blob([original.data], { type: 'application/octet-stream' }))
-      const link = document.createElement('a')
-      link.href = url
-      link.download = original.name
-      link.click()
-      window.setTimeout(() => { URL.revokeObjectURL(url) }, 0)
-    } catch {
-      if (!signal.aborted) store.setStatus({ key: 'attachmentFailed' })
+  const beginInspectorEdit = useCallback(() => {
+    if (!inspectorHistory.current) {
+      pushHistory()
+      inspectorHistory.current = true
+      notifyGraphCoEdited('编辑右侧思维图节点内容')
     }
-  }, [originalAttachment, rpcSignal, selection, sessionId, store])
+  }, [notifyGraphCoEdited, pushHistory])
 
-  const readerMaterial: ReaderMaterial | undefined = readerNode === undefined ? undefined : {
-    id: readerNode.id,
-    label: readerNode.data.label,
-    material: readerNode.data.material,
-    ...(readerNode.data.content === undefined ? {} : { content: readerNode.data.content }),
-    ...(readerNode.data.href === undefined ? {} : { href: readerNode.data.href }),
-    ...(readerNode.data.fileName === undefined ? {} : { fileName: readerNode.data.fileName }),
-    ...(readerNode.data.mime === undefined ? {} : { mime: readerNode.data.mime }),
-  }
+  const {
+    hits,
+    hitIds,
+    activeHitId,
+    materials,
+    readerIndex,
+    originalAttachment,
+    readerMaterial,
+    downloadAttachment,
+    saveReaderContent,
+    stepReader,
+    importGraphText,
+    importFromClipboard,
+    loadTemplate,
+    applyQuickTemplate,
+    stepHit,
+    autoLayout,
+    closeSearch,
+    dismissGuide,
+  } = useGraphReaderTemplates({
+    sessionId,
+    store,
+    nodes,
+    t: graphKey,
+    selection,
+    rpcSignal,
+    canvasRef: canvas,
+    searchButtonRef,
+    query,
+    hitIndex,
+    readerId,
+    setSearchOpen,
+    setQuery,
+    setHitIndex,
+    setReaderId,
+    setLayoutDirection,
+    setShowGuide,
+    guardReplace,
+    pushHistory,
+    fitWhenSettled,
+    fitView,
+    getViewport,
+    setCenter,
+  })
 
   const projected = useCollapsedFrameProjection(nodes, edges, isDraggingNode)
   const {
@@ -389,25 +334,6 @@ function GraphCanvasBody({
   const hasBreadcrumb = breadcrumbAncestors.length > 0 && immediateParent !== undefined
   const hasDistillBanner = pendingDistill !== undefined
   const topBannerCount = (hasBreadcrumb ? 1 : 0) + (hasDistillBanner ? 1 : 0)
-
-  const pushHistory = useCallback(() => { store.pushHistory() }, [store])
-  const markDirty = useCallback(() => { store.markDirty() }, [store])
-  const undo = useCallback(() => {
-    inspectorHistory.current = false
-    store.undo()
-  }, [store])
-  const redo = useCallback(() => {
-    inspectorHistory.current = false
-    store.redo()
-  }, [store])
-
-  const beginInspectorEdit = useCallback(() => {
-    if (!inspectorHistory.current) {
-      pushHistory()
-      inspectorHistory.current = true
-      notifyGraphCoEdited('编辑右侧思维图节点内容')
-    }
-  }, [notifyGraphCoEdited, pushHistory])
 
   const {
     nodesChange,
@@ -440,117 +366,6 @@ function GraphCanvasBody({
     markDirty,
     notifyGraphCoEdited,
   })
-
-  const saveReaderContent = useCallback((content: string) => {
-    const id = readerId
-    if (id === undefined) return
-    pushHistory()
-    store.setNodes(current => current.map(node => node.id === id && isMaterialNode(node)
-      ? { ...node, data: { ...node.data, content } }
-      : node), { markDirty: true })
-    store.setStatus({ key: 'readerSaved' })
-  }, [pushHistory, readerId, store])
-
-  const stepReader = useCallback((delta: number) => {
-    if (materials.length === 0) return
-    const current = materials.findIndex(node => node.id === readerId)
-    const next = (current + delta + materials.length) % materials.length
-    const target = materials[next]
-    if (target === undefined) return
-    setReaderId(target.id)
-  }, [materials, readerId])
-
-  const importGraphText = useCallback((text: string): boolean => {
-    const graph = parseGraph(text)
-    if (graph === null) return false
-    guardReplace(() => {
-      store.replaceWithGraph(graph, t('fileName'), { key: 'opened' })
-    })
-    return true
-  }, [guardReplace, store, t])
-
-  const importFromClipboard = useCallback(async () => {
-    try {
-      if (!importGraphText(await navigator.clipboard.readText())) store.setStatus({ key: 'invalid' })
-    } catch {
-      canvas.current?.focus({ preventScroll: true })
-      store.setStatus({ key: 'pasteGraphOnCanvas' })
-    }
-  }, [importGraphText, store])
-
-  const applyTemplate = useCallback((id: DiagramTemplateId) => {
-    const graph = templateGraph(id)
-    store.replaceWithGraph(graph, graph.name ?? t('fileName'), undefined)
-  }, [store, t])
-
-  const loadTemplate = useCallback((id: DiagramTemplateId) => {
-    guardReplace(() => { applyTemplate(id) })
-  }, [applyTemplate, guardReplace])
-
-  const applyQuickTemplate = useCallback((templateId: GraphTemplateId) => {
-    const locale = /[\u4e00-\u9fff]/u.test(t('title')) ? 'zh' : 'en'
-    const built = buildGraphTemplate(templateId, locale)
-    store.replaceWithGraph(built.graph, built.title, { key: 'templateAppliedUndoHint' })
-  }, [store, t])
-
-  const focusHit = useCallback((index: number) => {
-    const hit = hits[index]
-    if (hit === undefined) return
-    const node = store.getState().nodes.find(item => item.id === hit.nodeId)
-    if (node === undefined) return
-    void setCenter(node.position.x + 260, node.position.y + 110, { zoom: 0.9 })
-  }, [hits, setCenter, store])
-
-  const stepHit = useCallback((delta: number) => {
-    if (hits.length === 0) return
-    const next = (hitIndex + delta + hits.length) % hits.length
-    setHitIndex(next)
-    focusHit(next)
-  }, [focusHit, hitIndex, hits.length])
-
-  const autoLayout = useCallback((direction: 'auto' | 'TB' | 'LR' = 'auto') => {
-    setLayoutDirection(direction)
-    const currentState = store.getState()
-    if (currentState.nodes.length === 0) return
-    const { nodesChanged, edgesChanged, nextNodes, nextEdges } = computeAutoLayoutGraph(
-      currentState.nodes,
-      currentState.edges,
-      currentState.graphType,
-      direction,
-    )
-    if (!nodesChanged && !edgesChanged) {
-      fitWhenSettled()
-      return
-    }
-    pushHistory()
-    if (nodesChanged) store.setNodes(nextNodes, { markDirty: true })
-    if (edgesChanged) store.setEdges(nextEdges, { markDirty: true })
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          void fitView(FIT_VIEW_OPTIONS).then(() => {
-            store.rememberWorkspaceViewport(getViewport())
-          })
-        })
-      })
-    } else {
-      fitWhenSettled()
-    }
-  }, [fitView, fitWhenSettled, getViewport, pushHistory, store])
-
-  const closeSearch = useCallback(() => {
-    setSearchOpen(false)
-    setQuery('')
-    setHitIndex(0)
-    searchButtonRef.current?.focus({ preventScroll: true })
-  }, [])
-
-  const dismissGuide = useCallback(() => {
-    setShowGuide(false)
-    try { localStorage.setItem('avenlo.guide.seen', '1') } catch (error: unknown) {
-      reportStorageFallback('dismissGuide', error)
-    }
-  }, [])
 
   const hasOpenOverlay = menu !== undefined
     || edgeMenu !== undefined
@@ -602,42 +417,6 @@ function GraphCanvasBody({
     onToggleShortcuts: () => { setShortcutsOpen(current => !current) },
   })
 
-  const renameNode = useCallback((id: string) => {
-    selectOnly(id)
-    updateInspectorCollapsed(false)
-    window.setTimeout(() => labelInput.current?.focus(), 60)
-  }, [selectOnly, updateInspectorCollapsed])
-
-  const onNodeDragStart = useCallback((ev: unknown, node: AnyGraphNode) => {
-    updateDraggingNode(true); handleDragStart(ev, node)
-  }, [handleDragStart, updateDraggingNode])
-  const onNodeDragStop = useCallback(() => { updateDraggingNode(false); handleDragStop() }, [handleDragStop, updateDraggingNode])
-  const handleMoveStart = useCallback((e: MouseEvent | TouchEvent | null) => {
-    if (e !== null) window.clearTimeout(fitTimer.current)
-  }, [])
-  const handleMoveEnd = useCallback((e: MouseEvent | TouchEvent | null, vp: { x: number; y: number; zoom: number }) => {
-    if (e !== null) store.rememberWorkspaceViewport(vp)
-  }, [store])
-  const handlePaneClick = useCallback(() => {
-    setMenu(undefined)
-    clearFlowHover()
-  }, [clearFlowHover])
-  const handleEdgeContextMenu = useCallback((e: React.MouseEvent, edge: GraphEdge) => {
-    e.preventDefault(); edgeLabelHistory.current = false; setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id })
-  }, [])
-  const handleNodeContextMenu = useCallback((e: React.MouseEvent, n: AnyGraphNode) => {
-    e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, nodeId: n.id })
-  }, [])
-  const handleNodeDoubleClick = useCallback((_: React.MouseEvent, node: AnyGraphNode) => {
-    if (isMaterialNode(node)) { setReaderId(node.id); return }
-    const childPath = linkedWorkspaceGraph(node)
-    if (selection !== undefined && childPath !== undefined && childPath !== sessionState.workspaceFilePath) {
-      void openLinkedGraph(childPath, 'down', undefined, node.id)
-      return
-    }
-    renameNode(node.id)
-  }, [openLinkedGraph, renameNode, selection, sessionState.workspaceFilePath])
-
   const selected = nodes.find(node => node.selected)
   const selectedId = selected?.id
   useEffect(() => {
@@ -647,18 +426,6 @@ function GraphCanvasBody({
   const menuChildGraph = menuNode !== undefined && !isMaterialNode(menuNode)
     ? linkedWorkspaceGraph(menuNode)
     : undefined
-
-  const updateSelected = useCallback((patch: GraphInspectorNodePatch) => {
-    if (selected === undefined) return
-    store.setNodes(current => current.map((node) => {
-      if (node.id !== selected.id) return node
-      const nextData = { ...node.data, ...patch }
-      if ('certainty' in patch && patch.certainty === undefined) {
-        delete (nextData as Record<string, unknown>).certainty
-      }
-      return { ...node, data: nextData } as AnyGraphNode
-    }), { markDirty: true })
-  }, [selected, store])
 
   const selectedCount = nodes.filter(node => node.selected).length + edges.filter(edge => edge.selected).length
   const selectedHierarchyNodes = nodes.filter(node => node.selected && !isMaterialNode(node))
@@ -675,94 +442,59 @@ function GraphCanvasBody({
     && sessionState.workspaceFilePath !== undefined
   const activeNotice = autoSaveSaving ? graphKey('autoSaveSaving') : status
 
-  const closeGraphMenu = useCallback(() => { setGraphMenu(undefined) }, [setGraphMenu])
-  const closeLayoutMenu = useCallback(() => { setLayoutMenu(undefined) }, [])
-  const closeExportMenu = useCallback(() => { setExportMenu(undefined) }, [])
-  const closeMoreMenu = useCallback(() => { setMoreMenu(undefined) }, [])
-  const closeSendMenu = useCallback(() => { setSendMenu(undefined) }, [])
-  const closeEdgeMenu = useCallback(() => { setEdgeMenu(undefined) }, [])
-  const closeTemplateMenu = useCallback(() => { setTemplateMenu(undefined) }, [])
-  const closeShapeMenu = useCallback(() => { setShapeMenu(undefined) }, [])
-  const closeNodeMenu = useCallback(() => { setMenu(undefined) }, [])
-  const closeShortcuts = useCallback(() => { setShortcutsOpen(false) }, [])
-  const handlePrevMaterial = useCallback(() => { stepReader(-1) }, [stepReader])
-  const handleNextMaterial = useCallback(() => { stepReader(1) }, [stepReader])
-  const handleDownloadAttachmentClick = useCallback(() => { void downloadAttachment() }, [downloadAttachment])
-  const handleToggleGraphMenu = useCallback((x: number, y: number) => {
-    if (graphMenu === undefined) {
-      listWorkspaceGraphs()
-      setGraphMenu({ x, y })
-    } else {
-      setGraphMenu(undefined)
-    }
-  }, [graphMenu, listWorkspaceGraphs, setGraphMenu])
-  const handleToggleShapeMenu = useCallback((x: number, y: number) => {
-    setShapeMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleToggleTemplateMenu = useCallback((x: number, y: number) => {
-    setTemplateMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleOpenLinkedGraphNav = useCallback(
-    (path: string, nav: 'down' | 'back' | 'switch', parentIdx?: number, focusId?: string) => {
-      void openLinkedGraph(path, nav, parentIdx, focusId)
-    },
-    [openLinkedGraph],
-  )
-  const handleCreateChildGraphClick = useCallback(() => { void createChildGraphForSelected() }, [createChildGraphForSelected])
-  const handleAutoLayoutClick = useCallback(() => { autoLayout('auto') }, [autoLayout])
-  const handleToggleLayoutMenu = useCallback((x: number, y: number) => {
-    setLayoutMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleOpenOrCloseSearch = useCallback(() => {
-    if (searchOpen) closeSearch()
-    else setSearchOpen(true)
-  }, [closeSearch, searchOpen])
-  const handleSaveClick = useCallback(() => { void save(false) }, [save])
-  const handleToggleExportMenu = useCallback((x: number, y: number) => {
-    setExportMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleToggleSendMenu = useCallback((x: number, y: number) => {
-    setSendMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleToggleMoreMenu = useCallback((x: number, y: number) => {
-    setMoreMenu(current => (current !== undefined ? undefined : { x, y }))
-  }, [])
-  const handleSearchQueryChange = useCallback((value: string) => { setQuery(value); setHitIndex(0) }, [])
-  const handleNextHit = useCallback(() => { stepHit(1) }, [stepHit])
-  const handlePreviousHit = useCallback(() => { stepHit(-1) }, [stepHit])
-  const handleFitView = useCallback(() => { void fitView(FIT_VIEW_OPTIONS) }, [fitView])
-  const handleOpenSubgraphDown = useCallback((childGraph: string, nodeId?: string) => {
-    void openLinkedGraph(childGraph, 'down', undefined, nodeId)
-  }, [openLinkedGraph])
-  const handleExpandSubgraphNode = useCallback((nodeId: string) => {
-    void expandSubgraphWithAi(nodeId)
-  }, [expandSubgraphWithAi])
-  const handleAskSelectionClick = useCallback(() => { void askAboutSelection() }, [askAboutSelection])
-  const handleInteractiveExplainClick = useCallback(() => { void explainSelectionInteractive() }, [explainSelectionInteractive])
-  const handleAlignLeft = useCallback(() => { arrangeSelection('left') }, [arrangeSelection])
-  const handleAlignTop = useCallback(() => { arrangeSelection('top') }, [arrangeSelection])
-  const handleDistribute = useCallback(() => { arrangeSelection('distribute') }, [arrangeSelection])
-  const handleApplyDistillClick = useCallback(() => { void applyPendingDistillMerge() }, [applyPendingDistillMerge])
-  const handleDismissDistillClick = useCallback(
-    () => { dismissPendingDistill(sessionId) },
-    [dismissPendingDistill, sessionId],
-  )
-  const handleResetInspectorHistory = useCallback(() => { inspectorHistory.current = false }, [inspectorHistory])
-  const handleCreateChildGraphNode = useCallback((nodeId: string) => {
-    void createChildGraphForSelected(nodeId)
-  }, [createChildGraphForSelected])
-  const handleExplainInteractiveNode = useCallback((nodeId: string) => {
-    void explainSelectionInteractive(nodeId)
-  }, [explainSelectionInteractive])
-  const handleAskAboutSourceClick = useCallback((nodeId: string, source: Parameters<typeof askAboutSource>[1]) => {
-    void askAboutSource(nodeId, source)
-  }, [askAboutSource])
-  const handleSendPick = useCallback((intent: Parameters<typeof sendGraphToSession>[0]) => {
-    void sendGraphToSession(intent)
-  }, [sendGraphToSession])
-  const handleDuplicateNodeById = useCallback((nodeId: string) => {
-    duplicateNodes(store.getState().nodes.filter(node => node.id === nodeId))
-  }, [duplicateNodes, store])
+  const callbacks = useGraphCanvasCallbacks({
+    sessionId,
+    store,
+    selection,
+    workspaceFilePath: sessionState.workspaceFilePath,
+    selected,
+    searchOpen,
+    graphMenu,
+    labelInputRef: labelInput,
+    fitTimerRef: fitTimer,
+    edgeLabelHistoryRef: edgeLabelHistory,
+    inspectorHistoryRef: inspectorHistory,
+    setMenu,
+    setEdgeMenu,
+    setGraphMenu,
+    setLayoutMenu,
+    setExportMenu,
+    setMoreMenu,
+    setSendMenu,
+    setTemplateMenu,
+    setShapeMenu,
+    setShortcutsOpen,
+    setSearchOpen,
+    setQuery,
+    setHitIndex,
+    setReaderId,
+    selectOnly,
+    updateInspectorCollapsed,
+    updateDraggingNode,
+    handleDragStart,
+    handleDragStop,
+    clearFlowHover,
+    listWorkspaceGraphs,
+    openLinkedGraph,
+    createChildGraphForSelected,
+    autoLayout,
+    closeSearch,
+    save,
+    stepReader,
+    downloadAttachment,
+    stepHit,
+    fitView,
+    expandSubgraphWithAi,
+    askAboutSelection,
+    explainSelectionInteractive,
+    arrangeSelection,
+    applyPendingDistillMerge,
+    dismissPendingDistill,
+    askAboutSource,
+    sendGraphToSession,
+    duplicateNodes,
+    undo,
+  })
 
   return (
     <section ref={shell} className={css.root} aria-label={graphKey('title')}>
@@ -780,10 +512,10 @@ function GraphCanvasBody({
           materialCount={materials.length}
           canDownloadAttachment={originalAttachment !== undefined && selection?.readAttachment !== undefined}
           onCloseReader={clearReader}
-          onPreviousMaterial={handlePrevMaterial}
-          onNextMaterial={handleNextMaterial}
+          onPreviousMaterial={callbacks.handlePrevMaterial}
+          onNextMaterial={callbacks.handleNextMaterial}
           onSaveReaderContent={saveReaderContent}
-          onDownloadAttachment={handleDownloadAttachmentClick}
+          onDownloadAttachment={callbacks.handleDownloadAttachmentClick}
         />
         <div
           className={css.canvas}
@@ -828,21 +560,21 @@ function GraphCanvasBody({
             canExport={canExport}
             canUndo={canUndo}
             canRedo={canRedo}
-            onToggleGraphMenu={handleToggleGraphMenu}
+            onToggleGraphMenu={callbacks.handleToggleGraphMenu}
             onAddNode={addNode}
-            onOpenShapeMenu={handleToggleShapeMenu}
-            onOpenTemplateMenu={handleToggleTemplateMenu}
-            onOpenLinkedGraph={handleOpenLinkedGraphNav}
-            onCreateChildGraph={handleCreateChildGraphClick}
+            onOpenShapeMenu={callbacks.handleToggleShapeMenu}
+            onOpenTemplateMenu={callbacks.handleToggleTemplateMenu}
+            onOpenLinkedGraph={callbacks.handleOpenLinkedGraphNav}
+            onCreateChildGraph={callbacks.handleCreateChildGraphClick}
             onUndo={undo}
             onRedo={redo}
-            onAutoLayout={handleAutoLayoutClick}
-            onToggleLayoutMenu={handleToggleLayoutMenu}
-            onOpenSearch={handleOpenOrCloseSearch}
-            onSave={handleSaveClick}
-            onToggleExportMenu={handleToggleExportMenu}
-            onOpenSendMenu={handleToggleSendMenu}
-            onToggleMoreMenu={handleToggleMoreMenu}
+            onAutoLayout={callbacks.handleAutoLayoutClick}
+            onToggleLayoutMenu={callbacks.handleToggleLayoutMenu}
+            onOpenSearch={callbacks.handleOpenOrCloseSearch}
+            onSave={callbacks.handleSaveClick}
+            onToggleExportMenu={callbacks.handleToggleExportMenu}
+            onOpenSendMenu={callbacks.handleToggleSendMenu}
+            onToggleMoreMenu={callbacks.handleToggleMoreMenu}
           />
           <GraphCanvasActions.Provider value={canvasActions}>
             <GraphFlowHighlightContext.Provider value={EMPTY_GRAPH_FLOW_HIGHLIGHT}>
@@ -850,8 +582,8 @@ function GraphCanvasBody({
                 <EdgeDraggingContext.Provider value={isDraggingNode}>
                   <EdgeRoutingContext.Provider value={routingMode}>
                     <ReactFlow<AnyGraphNode, GraphEdge>
-                      onMoveStart={handleMoveStart}
-                      onMoveEnd={handleMoveEnd}
+                      onMoveStart={callbacks.handleMoveStart}
+                      onMoveEnd={callbacks.handleMoveEnd}
                       nodes={viewNodes}
                       edges={viewEdges}
                       nodeTypes={nodeTypes}
@@ -861,15 +593,15 @@ function GraphCanvasBody({
                       onConnect={connect}
                       onConnectEnd={connectEnd}
                       connectionMode={ConnectionMode.Loose}
-                      onNodeDragStart={onNodeDragStart}
+                      onNodeDragStart={callbacks.onNodeDragStart}
                       onNodeDrag={handleDrag}
-                      onNodeDragStop={onNodeDragStop}
+                      onNodeDragStop={callbacks.onNodeDragStop}
                       onNodeMouseEnter={handleNodeMouseEnter}
                       onNodeMouseLeave={handleNodeMouseLeave}
-                      onPaneClick={handlePaneClick}
-                      onEdgeContextMenu={handleEdgeContextMenu}
-                      onNodeContextMenu={handleNodeContextMenu}
-                      onNodeDoubleClick={handleNodeDoubleClick}
+                      onPaneClick={callbacks.handlePaneClick}
+                      onEdgeContextMenu={callbacks.handleEdgeContextMenu}
+                      onNodeContextMenu={callbacks.handleNodeContextMenu}
+                      onNodeDoubleClick={callbacks.handleNodeDoubleClick}
                       selectionOnDrag
                       selectionMode={SelectionMode.Partial}
                       panOnDrag={PAN_ON_DRAG}
@@ -898,26 +630,26 @@ function GraphCanvasBody({
             query={query}
             hitCount={hits.length}
             activeHitIndex={hitIndex}
-            onQueryChange={handleSearchQueryChange}
-            onNextHit={handleNextHit}
-            onPreviousHit={handlePreviousHit}
+            onQueryChange={callbacks.handleSearchQueryChange}
+            onNextHit={callbacks.handleNextHit}
+            onPreviousHit={callbacks.handlePreviousHit}
             onCloseSearch={closeSearch}
-            onFitView={handleFitView}
+            onFitView={callbacks.handleFitView}
             selectedCount={selectedCount}
             selection={selection}
             workspaceFilePath={sessionState.workspaceFilePath}
             singleHierarchyNode={singleHierarchyNode}
             singleHierarchyChildGraph={singleHierarchyChildGraph}
             hasSelectedHierarchyNodes={selectedHierarchyNodes.length > 0}
-            onOpenSubgraph={handleOpenSubgraphDown}
-            onExpandSubgraph={handleExpandSubgraphNode}
-            onAskSelection={handleAskSelectionClick}
-            onInteractiveExplain={handleInteractiveExplainClick}
+            onOpenSubgraph={callbacks.handleOpenSubgraphDown}
+            onExpandSubgraph={callbacks.handleExpandSubgraphNode}
+            onAskSelection={callbacks.handleAskSelectionClick}
+            onInteractiveExplain={callbacks.handleInteractiveExplainClick}
             onDuplicateSelected={duplicateSelected}
             onDeleteSelected={deleteSelected}
-            onAlignLeft={handleAlignLeft}
-            onAlignTop={handleAlignTop}
-            onDistribute={handleDistribute}
+            onAlignLeft={callbacks.handleAlignLeft}
+            onAlignTop={callbacks.handleAlignTop}
+            onDistribute={callbacks.handleDistribute}
           />
         </div>
         <GraphTopBanners
@@ -927,9 +659,9 @@ function GraphCanvasBody({
           immediateParent={immediateParent}
           breadcrumbAncestors={breadcrumbAncestors}
           pendingDistill={pendingDistill}
-          onOpenLinkedGraph={handleOpenLinkedGraphNav}
-          onApplyDistill={handleApplyDistillClick}
-          onDismissDistill={handleDismissDistillClick}
+          onOpenLinkedGraph={callbacks.handleOpenLinkedGraphNav}
+          onApplyDistill={callbacks.handleApplyDistillClick}
+          onDismissDistill={callbacks.handleDismissDistillClick}
         />
         {selected !== undefined && (
           <GraphInspector
@@ -942,146 +674,86 @@ function GraphCanvasBody({
             sessionId={sessionId}
             workspaceFilePath={sessionState.workspaceFilePath}
             onToggleCollapsed={updateInspectorCollapsed}
-            onResetEditHistory={handleResetInspectorHistory}
+            onResetEditHistory={callbacks.handleResetInspectorHistory}
             onBeginEdit={beginInspectorEdit}
-            onUpdateSelected={updateSelected}
-            onOpenLinkedGraph={handleOpenSubgraphDown}
-            onExpandSubgraphWithAi={handleExpandSubgraphNode}
-            onCreateChildGraph={handleCreateChildGraphNode}
-            onExplainInteractive={handleExplainInteractiveNode}
-            onAskAboutSource={handleAskAboutSourceClick}
+            onUpdateSelected={callbacks.updateSelected}
+            onOpenLinkedGraph={callbacks.handleOpenSubgraphDown}
+            onExpandSubgraphWithAi={callbacks.handleExpandSubgraphNode}
+            onCreateChildGraph={callbacks.handleCreateChildGraphNode}
+            onExplainInteractive={callbacks.handleExplainInteractiveNode}
+            onAskAboutSource={callbacks.handleAskAboutSourceClick}
           />
         )}
       </div>
-      {nodes.length === 0 ? (
-        <div
-          className={css.emptyStage}
-          role="region"
-          aria-label={graphKey('quickStartTemplatesTitle')}
-          data-avenlo-empty-templates=""
-        >
-          <p className={css.emptyLead}>{graphKey('empty')}</p>
-          <div className={css.emptyTemplateStrip}>
-            <span className={css.emptyTemplateHeading}>{graphKey('quickStartTemplatesTitle')}</span>
-            <div className={css.emptyTemplateGrid}>
-              {GRAPH_TEMPLATES.map(template => (
-                <button
-                  key={template.id}
-                  type="button"
-                  className={css.emptyTemplateBtn}
-                  title={graphKey(template.descriptionKey)}
-                  data-quick-template={template.id}
-                  onClick={() => { applyQuickTemplate(template.id) }}
-                >
-                  <span className={css.emptyTemplateIcon} aria-hidden="true"><TemplateIcon size={14} /></span>
-                  <span className={css.emptyTemplateTitle}>{graphKey(template.titleKey)}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : (nodes.length === 1 && edges.length === 0 && nodes[0]?.id === 'start') && (
-        <p className={css.empty}>{graphKey('empty')}</p>
-      )}
+      <GraphTabEmptyStage
+        t={graphKey}
+        nodeCount={nodes.length}
+        edgeCount={edges.length}
+        firstNodeId={nodes[0]?.id}
+        onApplyQuickTemplate={applyQuickTemplate}
+      />
       <GraphTabFloatingMenus
         t={graphKey}
         sessionId={sessionId}
         selection={selection}
         workspaceFilePath={sessionState.workspaceFilePath}
-        toolbarOverlays={{
+        toolbarOverlays={buildGraphToolbarOverlaysProps({
           t: graphKey,
           fieldIdPrefix,
           selection,
           workspaceFilePath: sessionState.workspaceFilePath,
-          workspacePathInput: workspaceSavePath,
-          workspaceSaving,
-          pendingReplace: pendingReplace !== undefined,
           externalText,
           casConflict: statusNotice?.key === 'externalConflict',
           conflictDetails,
           conflictPreview,
-          graphMenu,
-          layoutMenu,
-          layoutDirection,
-          exportMenu,
-          moreMenu,
+          canExport,
+          selectedCount,
+          ui,
+          workspaceSync,
+          sessionActions,
+          store,
           graphButtonRef,
           layoutButtonRef,
           exportButtonRef,
           moreButtonRef,
-          canExport,
-          treeGraphSummaries,
-          selectedCount,
-          routingMode,
-          renameTarget,
-          renaming,
-          onWorkspacePathChange: setWorkspaceSavePath,
-          onWorkspaceSaveSubmit: handleWorkspaceSaveSubmit,
-          onWorkspaceSaveCancel: () => { setWorkspaceSavePath(undefined) },
-          onConfirmPendingReplace: () => {
-            if (pendingReplace === undefined) return
-            const action = pendingReplace.run
-            setPendingReplace(undefined)
-            action()
-          },
-          onCancelPendingReplace: () => { setPendingReplace(undefined) },
-          onLoadExternal: handleLoadExternal,
-          onAcceptNonConflicting: () => { store.acceptNonConflictingChanges() },
-          onKeepLocal: handleKeepLocal,
-          onCloseGraphMenu: closeGraphMenu,
-          onCloseLayoutMenu: closeLayoutMenu,
-          onCloseExportMenu: closeExportMenu,
-          onCloseMoreMenu: closeMoreMenu,
-          onRunExportAction: (action) => { void handleExportAction(action) },
-          onSwitchGraph: (filePath) => { void openLinkedGraph(filePath, 'switch') },
-          onOpenRenameDialog: openRenameDialog,
-          onCreateBlankGraph: handleCreateBlankGraph,
-          onOpenFile: () => { void openFile() },
-          onPromptWorkspaceSave: handlePromptWorkspaceSave,
-          onSaveAs: () => { void save(true) },
-          onImportClipboard: () => { void importFromClipboard() },
-          onCopyForAi: () => { void copyForAi() },
-          onAddFrame: addFrame,
-          onAutoLayout: autoLayout,
-          onApplyQuickTemplate: applyQuickTemplate,
-          onOpenShortcuts: () => { setShortcutsOpen(true) },
-          onToggleRoutingMode: () => { setRoutingMode(current => (current === 'orthogonal' ? 'smooth' : 'orthogonal')) },
-          onDuplicateSelected: duplicateSelected,
-          onDeleteSelected: deleteSelected,
-          onChangeRenameTarget: setRenameTarget,
-          onSubmitRename: () => { void submitRenameDialog() },
-        }}
+          closeGraphMenu: callbacks.closeGraphMenu,
+          closeLayoutMenu: callbacks.closeLayoutMenu,
+          closeExportMenu: callbacks.closeExportMenu,
+          closeMoreMenu: callbacks.closeMoreMenu,
+          importFromClipboard,
+          addFrame,
+          autoLayout,
+          applyQuickTemplate,
+          duplicateSelected,
+          deleteSelected,
+        })}
         sendMenu={sendMenu} sendBoundEdit={sendBoundEdit} sendTargetId={sendTargetId}
         useSessions={useSessions} useWorkspaces={useWorkspaces}
-        onSendTargetChange={setSendTargetId} onCloseSendMenu={closeSendMenu}
-        onSendPick={handleSendPick}
+        onSendTargetChange={setSendTargetId} onCloseSendMenu={callbacks.closeSendMenu}
+        onSendPick={callbacks.handleSendPick}
         edgeMenu={edgeMenu} edges={edges}
-        onEdgeLabelChange={updateEdgeLabel} onEdgePickKind={applyEdgeKind} onCloseEdgeMenu={closeEdgeMenu}
-        templateMenu={templateMenu} onPickTemplate={loadTemplate} onCloseTemplateMenu={closeTemplateMenu}
-        shapeMenu={shapeMenu} onPickShape={addShape} onCloseShapeMenu={closeShapeMenu}
+        onEdgeLabelChange={updateEdgeLabel} onEdgePickKind={applyEdgeKind} onCloseEdgeMenu={callbacks.closeEdgeMenu}
+        templateMenu={templateMenu} onPickTemplate={loadTemplate} onCloseTemplateMenu={callbacks.closeTemplateMenu}
+        shapeMenu={shapeMenu} onPickShape={addShape} onCloseShapeMenu={callbacks.closeShapeMenu}
         nodeMenu={menu} menuNode={menuNode} menuChildGraph={menuChildGraph}
-        onRenameNode={renameNode} onCopyNodeText={copyNodeText} onOpenReader={setReaderId}
-        onOpenSubgraph={handleOpenSubgraphDown}
-        onExpandSubgraphAi={handleExpandSubgraphNode}
-        onCreateBlankSubgraph={handleCreateChildGraphNode}
-        onInteractiveExplainNode={handleExplainInteractiveNode}
-        onDuplicateNode={handleDuplicateNodeById}
-        onDeleteNode={deleteNode} onCloseNodeMenu={closeNodeMenu}
-        shortcutsOpen={shortcutsOpen} onCloseShortcuts={closeShortcuts}
+        onRenameNode={callbacks.renameNode} onCopyNodeText={copyNodeText} onOpenReader={setReaderId}
+        onOpenSubgraph={callbacks.handleOpenSubgraphDown}
+        onExpandSubgraphAi={callbacks.handleExpandSubgraphNode}
+        onCreateBlankSubgraph={callbacks.handleCreateChildGraphNode}
+        onInteractiveExplainNode={callbacks.handleExplainInteractiveNode}
+        onDuplicateNode={callbacks.handleDuplicateNodeById}
+        onDeleteNode={deleteNode} onCloseNodeMenu={callbacks.closeNodeMenu}
+        shortcutsOpen={shortcutsOpen} onCloseShortcuts={callbacks.closeShortcuts}
       />
-      <footer className={css.footer}>
-        <span
-          role={activeNotice === undefined ? undefined : 'status'}
-          aria-live={activeNotice === undefined ? undefined : 'polite'}
-          className={statusIsError ? css.statusError : statusIsWarning ? css.statusWarning : undefined}
-        >{activeNotice ?? graphKey('help')}</span>
-        {(statusNotice?.key === 'deletedNodesUndoHint' || statusNotice?.key === 'deletedSingleNodeUndoHint') && canUndo && (
-          <button type="button" className={css.footerUndoBtn} onClick={() => { undo(); store.setStatus(undefined) }}>
-            {graphKey('undo')}
-          </button>
-        )}
-        {dirty && <span className={css.dirty}>{graphKey('unsaved')}</span>}
-      </footer>
+      <GraphTabFooter
+        t={graphKey}
+        activeNotice={activeNotice}
+        statusIsError={statusIsError}
+        statusIsWarning={statusIsWarning}
+        showDeleteUndo={(statusNotice?.key === 'deletedNodesUndoHint' || statusNotice?.key === 'deletedSingleNodeUndoHint') && canUndo}
+        dirty={dirty}
+        onUndoDelete={callbacks.handleUndoDelete}
+      />
       <input
         ref={upload} className={css.upload} type="file" accept=".json,.graph.json,application/json"
         onChange={(event) => { void uploadFile(event.target.files?.[0]); event.target.value = '' }}

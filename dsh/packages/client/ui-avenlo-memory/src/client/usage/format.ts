@@ -2,7 +2,7 @@
  * Pure formatting and calendar-week alignment helpers for Avenlo's Token Statistics & Heatmap UI.
  */
 import type { TokenUsageHeatmapCell, TokenUsageSource } from '@deepseek-ai/dsh-avenlo-companion/types'
-import type { TokenUsageKey, TokenUsageTranslate } from './locales.ts'
+import type { TokenUsageKey, TokenUsageTranslate } from './token-usage-locales.ts'
 
 /** One calendar week column (Monday=0 .. Sunday=6) aligned for GitHub-style heatmap rendering. */
 export interface HeatmapWeekColumn {

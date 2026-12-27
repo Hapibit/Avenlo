@@ -6,7 +6,7 @@ import { LIVE_HEAR_COMMAND, LIVE_SAY_COMMAND } from './ids.js'
 
 export type TranscriptSession = Pick<Session, 'append' | 'snapshotEvents'>
 
-export function compactLiveText(text: string): string {
+function compactLiveText(text: string): string {
   return text.replaceAll(/\s+/g, '')
 }
 

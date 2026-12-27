@@ -24,6 +24,7 @@ import qqCss from './QqCompanionPane.module.css'
 import ledgerCss from './QqLedgerPanel.module.css'
 import { BiliLoginSection } from './QqLoginCard.tsx'
 import { QqMemoriesCard } from './QqMemoriesCard.tsx'
+import { SelectChevron } from './SelectChevron.tsx'
 import type { QqLoginSession } from './use-qq-login.ts'
 
 const PLATFORM_FILTERS: readonly QqSurfPlatformFilter[] = ['all', 'bilibili', 'douyin']
@@ -35,25 +36,6 @@ const LEDGER_VIEWPORT_HEIGHT_PX = 480
 interface VirtualPosition {
   readonly index: number
   readonly start: number
-}
-
-function SelectChevron(): React.JSX.Element {
-  return (
-    <svg
-      className={ledgerCss.selectChevron}
-      width={12}
-      height={12}
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 4.5 6 7.5 9 4.5" />
-    </svg>
-  )
 }
 
 /** Props accepted by `QqLedgerPanel`. */
@@ -418,7 +400,7 @@ export function QqLedgerPanel(props: QqLedgerPanelProps): React.JSX.Element {
                     </option>
                   ))}
                 </select>
-                <SelectChevron />
+                <SelectChevron className={ledgerCss.selectChevron} />
               </span>
             </div>
           </div>

@@ -52,7 +52,7 @@ kind: "package-bundle"
 
 #### 模型看到什么
 
-根会话通过可选 `ctx.avenloToolDeferral` 以 `{ eager: true }` 注册 `avenlo_kb_search`、`avenlo_kb_read` 与 `avenlo_kb_outline`，并以延迟模式注册 `avenlo_kb_status` 与 `avenlo_kb_sync`（在默认 `strictEagerAllowlist: true` 下经 `avenlo_tools_search` 或自然语言预热按需激活，配置 `eagerTools` 或 `strictEagerAllowlist: false` 时首轮常驻）。在默认 `./raglite` 后端下，`avenlo_kb_outline` 在深读前返回文档目录与章节结构，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片、复合规则跨分片时的相邻 `supportingHits`，以及确定性引文片段核验（查询含数值/条款时的 `queryTokenGrounding` 与向 `avenlo_kb_read` 传入 `verify_claim` 时的 `citationVerification`）；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。纯远端 `./ragflow` 返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
+根会话直接在 `agent.ctx.tools` 上注册 `avenlo_kb_search`、`avenlo_kb_read`、`avenlo_kb_outline`、`avenlo_kb_status` 与 `avenlo_kb_sync`（只读子代理作用域不注册 `avenlo_kb_sync`）。在默认 `./raglite` 后端下，`avenlo_kb_outline` 在深读前返回文档目录与章节结构，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片、复合规则跨分片时的相邻 `supportingHits`，以及确定性引文片段核验（查询含数值/条款时的 `queryTokenGrounding` 与向 `avenlo_kb_read` 传入 `verify_claim` 时的 `citationVerification`）；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。纯远端 `./ragflow` 返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
 
 #### Token 影响
 

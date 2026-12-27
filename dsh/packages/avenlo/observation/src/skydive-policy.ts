@@ -85,7 +85,7 @@ export function resetSkydiveTurnConsecutiveUnchanged(ctx: Context, sessionId: Se
   ctx.get('avenloSkydiveTurns')?.resetConsecutiveUnchanged?.(sessionId)
 }
 
-export function isSkydiveTool(name: string): boolean {
+function isSkydiveTool(name: string): boolean {
   return GUI_TOOLS.has(name)
 }
 

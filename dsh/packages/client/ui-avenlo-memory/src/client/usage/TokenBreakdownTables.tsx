@@ -19,7 +19,7 @@ import {
   formatReferenceCost,
   formatSourceLabel,
 } from './format.ts'
-import type { TokenUsageTranslate } from './locales.ts'
+import type { TokenUsageTranslate } from './token-usage-locales.ts'
 import css from './TokenUsagePage.module.css'
 
 /** Props for {@link TokenBreakdownTables}. */

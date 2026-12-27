@@ -1,17 +1,15 @@
 /**
  * `packages/avenlo/memory` 内部共用基础工具：
  * 统一纯记录守卫、严格 `exactOptionalPropertyTypes` 字段过滤、LRU 淘汰、
- * 单向 Markdown 导出原子文本写入、错误归一化与修订指纹计算。
+ * 错误归一化与修订指纹计算。
  */
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
 import type {
   MemoryDomain, MemoryId, MemoryIndexEntry, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier,
 } from './types.ts'
 
 /** 记忆信任等级排序表（数字越大信任度越高）。 */
-export const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
+const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
   T0_OWNER: 3,
   T1_CONFIRMED: 2,
   T2_CONSOLIDATED: 1,
@@ -157,33 +155,6 @@ export function touchLruSet(set: Set<string>, key: string, maxEntries: number): 
     const oldestKey = set.keys().next().value
     if (oldestKey === undefined) break
     set.delete(oldestKey)
-  }
-}
-
-/**
- * 以 `0o600` 文件权限与 `0o700` 目录权限原子写入 UTF-8 文本文件（仅用于只读 Markdown 卡片导出）。
- * @param filePath - 目标文件路径。
- * @param content - 待写入的完整文本内容。
- */
-export async function writeTextAtomic(
-  filePath: string,
-  content: string,
-  options: { readonly ensureDir?: boolean } = {},
-): Promise<void> {
-  if (options.ensureDir !== false) {
-    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-  }
-  const tmpPath = `${filePath}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`
-  await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
-  try {
-    await rename(tmpPath, filePath)
-  } catch (err) {
-    try {
-      await rm(tmpPath, { force: true })
-    } catch (cleanupErr) {
-      console.warn('[avenlo-memory] writeTextAtomic tmp cleanup skipped:', errorMessage(cleanupErr))
-    }
-    throw err
   }
 }
 

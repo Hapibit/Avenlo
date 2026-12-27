@@ -493,12 +493,10 @@ export function findPotetoBoundaryViolationsFromAst(
 ): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
 
-  // 1. Dominance-checked preset-isolated planMode guard (P1-H3)
   if (norm.startsWith('packages/avenlo/') || norm.startsWith('packages/api/session-controller/src/')) {
     violations.push(...findPlanModeViolationsFromAst(norm, sf))
   }
 
-  // 2. WebRTC fixed-timeout unmute guard (P1-V5)
   if (norm.startsWith('packages/avenlo/voice/src/')) {
     const scanTimers = (node: ts.Node): void => {
       if (ts.isCallExpression(node)) {
@@ -536,7 +534,6 @@ export function findPotetoBoundaryViolationsFromAst(
     scanTimers(sf)
   }
 
-  // 3. Exhaustive MemoryRecord content-key coverage guard (P1-M2)
   if (norm === 'packages/avenlo/memory/src/store-usage.ts') {
     const keyState = { hasExhaustiveCheck: false }
     const scanExhaustive = (node: ts.Node): void => {
@@ -565,7 +562,6 @@ export function findPotetoBoundaryViolationsFromAst(
     }
   }
 
-  // 4. Cross-service Reflect.apply ban (Phase A lesson)
   if (classifyAvenloFile(norm) === 'host' && !norm.includes('/__tests__/') && !REFLECT_APPLY_ALLOWLIST.has(norm)) {
     const scanReflectApply = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && isReflectApplyCall(node)) {

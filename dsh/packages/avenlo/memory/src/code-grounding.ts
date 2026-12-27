@@ -1,6 +1,6 @@
 /**
- * 零 LLM、确定性代码锚定记忆提取与本地文件系统活性检测（R1）。
- * 严格遵循单向无环依赖：仅依赖 `node:fs`、`node:path` 与 `./types.ts`，绝不导入 `store.ts`。
+ * 零 LLM、确定性代码锚定记忆提取与本地文件系统活性检测。
+ * 严格遵循单向无环依赖：不导入 `store.ts`。
  */
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { lstat as lstatAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises'

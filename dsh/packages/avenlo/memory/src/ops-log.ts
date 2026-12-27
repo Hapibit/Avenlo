@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import { openCoreDb, type AvenloCoreDbService } from './core-db.ts'
+import { openCoreDb } from './core-db.ts'
 import { isAbortError } from './internal-helpers.ts'
 import type { MemoryId, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier } from './types.ts'
 
@@ -129,29 +129,6 @@ export function readCommitHeadFromStmt(prepare: (sql: string) => StatementSync):
     updatedAt: map.get('commit_updated_at') ?? '',
     lastTxId: map.get('last_tx_id') ?? '',
     instanceId: map.get('instance_id') ?? '',
-  }
-}
-
-/**
- * 同步读取指定核心数据库的权威提交头水位线（库缺失时零落盘返回 `undefined`）。
- * @param coreDb - 核心 SQLite 服务实例。
- * @returns 已解析的提交头信息或 `undefined`。
- */
-export function readCommitHeadSync(coreDb: AvenloCoreDbService): MemoryCommitHead | undefined {
-  return coreDb.withRead((_db, prepare) => readCommitHeadFromStmt(prepare), undefined)
-}
-
-/**
- * 读取权威跨进程水位线；数据库缺失或尚无提交时返回 `undefined`。
- * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
- * @returns 解析到的提交头信息或 `undefined`。
- */
-export function readCommitHead(dirOrDbPath: string): Promise<MemoryCommitHead | undefined> {
-  try {
-    return Promise.resolve(readCommitHeadSync(openCoreDb(dirOrDbPath)))
-  } catch (error) {
-    reportMemoryUnexpectedFallback('readCommitHead fallback', error, 'fs-or-json')
-    return Promise.resolve(undefined)
   }
 }
 
