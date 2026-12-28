@@ -15,10 +15,10 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="Watch the Avenlo 2.0 Official Launch Film (01:03)" />
+  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="Watch the Avenlo 2.0 Official Launch Film (00:48)" />
 </a>
 
-<sub>Click the cover to watch or download the Avenlo 2.0 official launch film (01:03 · cinematic hardware compositing, live Avenlo 2.0 desktop demos, narration &amp; 48kHz studio mix)</sub>
+<sub>Click the cover to watch or download the Avenlo 2.0 official launch film (00:48 · 1080p 30fps screen-native 3D motion, live Avenlo native demos &amp; 48kHz beat-synced sound design)</sub>
 
 </div>
 
@@ -29,21 +29,21 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 <table>
   <tr>
     <td colspan="2" align="center">
-      <img src="docs/assets/showcase-v2/home-thinking-light.png" alt="Avenlo 2.0 pure-white workspace, 5-level reasoning card, and living 2D pet (Light)" />
+      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="Live graph workbench alongside chat (Dark)" />
       <br />
-      <sub><b>Pure-White Workspace &amp; 5-Level Reasoning Card</b> · Dial reasoning across <code>Off / Low / High / XHigh / Max</code> with grouped model switching and smart-avoidance 2D pet</sub>
+      <sub><b>Live Graph Workbench</b> · Chat on the left, co-edit full architecture and knowledge maps on the right in soft-graphite dark mode with local JSON persistence</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="Interactive explainer workbench in chat (Light)" />
+      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="Interactive offline explainer workbench in chat (Light)" />
       <br />
-      <sub><b>Interactive Explainer Workbench</b> · Tweak parameters live and offline inside chat to explore algorithms and systems</sub>
+      <sub><b>Interactive Offline Explainer Workbench</b> · Tweak parameters live and offline inside chat to explore algorithms and systems</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="Live graph workbench alongside chat (Dark)" />
+      <img src="docs/assets/showcase-v2/knowledge-base-dark.png" alt="Local private knowledge base with built-in offline OCR and citation search (Dark)" />
       <br />
-      <sub><b>Live Graph Workbench</b> · Chat on the left, co-edit architecture and knowledge maps on the right in soft-graphite dark mode</sub>
+      <sub><b>Local Private Knowledge Base · Offline OCR</b> · Built-in scanned-PDF OCR, native TOC reading, and verified line/page citation search</sub>
     </td>
   </tr>
   <tr>
@@ -85,8 +85,8 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 - **Release Page**: [Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
 - **Windows Full Installer**: [`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi) (`444.2 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
   - SHA-256: `4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
-- **Official Launch Film**: [`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) (`720p · 8.88 MiB · 01:03`, cinematic hardware compositing &amp; live Avenlo 2.0 demos)
-  - SHA-256: `76ed0698eaf3e40c594122ca6368c0724f188aa1a1f912455d87d3d13cc58b43`
+- **Official Launch Film**: [`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) (`1080p 30fps · 8.96 MiB · 00:48`, screen-native 3D motion &amp; live Avenlo native demos)
+  - SHA-256: `86255a78d6ed9a88ba5ccf9434bfe5503019b8a99fb77a0173d30c5f37afcf20`
 - **Checksums**: [`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
 
 > This open-source installer is currently unsigned. If Windows SmartScreen appears, verify that the SHA-256 checksum matches above and choose **Run anyway**. Once opened, click **Settings** in the bottom-left corner and add a DeepSeek or Alibaba Cloud Model Studio (Bailian) API key to get started.

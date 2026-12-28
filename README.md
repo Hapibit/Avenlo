@@ -15,10 +15,10 @@
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="观看 Avenlo 2.0 官方宣传片 (01:03)" />
+  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="观看 Avenlo 2.0 官方宣传片 (00:48)" />
 </a>
 
-<sub>点击封面观看 / 下载 Avenlo 2.0 官方电影级发布宣传片（01:03 · 实拍硬件贴屏 × Avenlo 2.0 实机动态交互 × 中文旁白与 48kHz 录音棚混音）</sub>
+<sub>点击封面观看 / 下载 Avenlo 2.0 官方发布宣传片（00:48 · 1080p 30fps 第一视角屏内 3D 动效 × Avenlo 六大原生实机交互 × 48kHz 节拍音效混音）</sub>
 
 </div>
 
@@ -29,21 +29,21 @@
 <table>
   <tr>
     <td colspan="2" align="center">
-      <img src="docs/assets/showcase-v2/home-thinking-light.png" alt="Avenlo 2.0 纯白主界面、5 档推理强度卡片与 2D 活体桌宠（浅色）" />
+      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="Avenlo 2.0 边聊边画的图工作台全景架构（深色）" />
       <br />
-      <sub><b>纯白极简主界面 · 5 档推理强度卡片</b> · 支持 <code>Off / Low / High / XHigh / Max</code> 五档精确调节、分组模型直切与智能避让 2D 桌宠</sub>
+      <sub><b>边聊边画 · 图工作台</b> · 软石墨深色主题下左侧对话、右侧实时共编全景架构与知识脉络，本地 JSON 持久化</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="对话内交互式图解实验台（浅色）" />
+      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="对话内交互式离线图解实验台（浅色）" />
       <br />
-      <sub><b>交互式图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
+      <sub><b>交互式离线图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
+      <img src="docs/assets/showcase-v2/knowledge-base-dark.png" alt="本地私有知识库与内置离线 OCR 引文溯源（深色）" />
       <br />
-      <sub><b>边聊边画的图工作台</b> · 软石墨深色主题下左侧对话、右侧实时共编架构与知识脉络</sub>
+      <sub><b>本地私有知识库 · 离线 OCR</b> · 内置扫描件识别、原生目录先读与带行号页码的原页引文核验</sub>
     </td>
   </tr>
   <tr>
@@ -85,8 +85,8 @@
 - **发布页**：[Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
 - **Windows 完整版安装包**：[`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi)（`444.2 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
   - SHA-256：`4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
-- **官方宣传片**：[`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4)（`720p · 8.88 MiB · 01:03`，电影级硬件贴屏 × Avenlo 2.0 实机动态交互）
-  - SHA-256：`76ed0698eaf3e40c594122ca6368c0724f188aa1a1f912455d87d3d13cc58b43`
+- **官方宣传片**：[`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4)（`1080p 30fps · 8.96 MiB · 00:48`，第一视角屏内 3D 动效 × Avenlo 六大原生实机交互）
+  - SHA-256：`86255a78d6ed9a88ba5ccf9434bfe5503019b8a99fb77a0173d30c5f37afcf20`
 - **校验清单**：[`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
 
 > 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
