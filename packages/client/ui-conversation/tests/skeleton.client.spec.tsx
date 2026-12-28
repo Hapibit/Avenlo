@@ -158,6 +158,7 @@ function mount(
     headerOnly?: boolean
     /** Render the content as an embedded occurrence instead of the main one. */
     embedded?: boolean
+    mainPanel?: typeof ConversationMainPanel
   } = {},
 ) {
   const sessionId = 'sessionId' in options ? options.sessionId : SID
@@ -434,7 +435,8 @@ function mount(
     inputActions,
   }
   const props: ConversationSlotProps = { ...runtimeProps, renderSlot, renderFactorySlot }
-  const view = render(<ConversationMainPanel {...props} />)
+  const MainPanel = options.mainPanel ?? ConversationMainPanel
+  const view = render(<MainPanel {...props} />)
   return {
     view, store, wiring, sink, retargetWorkspace, moveDraft, session, conversation, slotCalls, headerFactory, lineageOwners, seatOwners,
     open,
@@ -445,7 +447,7 @@ function mount(
       if (actionsOwner === undefined) throw new Error('View actions not rendered')
       return actionsOwner
     },
-    rerender: () => { view.rerender(<ConversationMainPanel {...props} />) },
+    rerender: () => { view.rerender(<MainPanel {...props} />) },
   }
 }
 
@@ -631,6 +633,29 @@ describe('ConversationRoot resident composer', () => {
     const fallback = b.view.container.querySelector('[data-chain-overlay-fallback="conversation.composer"]')
     expect(seat?.contains(takeover)).toBe(true)
     expect(seat?.contains(fallback)).toBe(true)
+  })
+
+  it('keeps the active conversation usable when the summary chunk fails to load', async () => {
+    vi.stubGlobal('innerWidth', 1280)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const loadSummary = vi.fn(() => { throw new TypeError('Failed to load client.SessionAggregateCard.js') })
+    vi.resetModules()
+    vi.doMock('../src/client/skeleton/SessionAggregateCard.tsx', loadSummary)
+    try {
+      const { ConversationMainPanel: mainPanel } = await import('../src/client/skeleton/ConversationMainPanel.tsx')
+      const b = mount(sessionSnapshotOf(), undefined, undefined, { mainPanel })
+
+      await act(async () => { await vi.dynamicImportSettled() })
+
+      expect(loadSummary).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith('Conversation summary unavailable', expect.any(Error))
+      expect(b.view.getByTestId('view-chat')).toBeTruthy()
+      expect(b.view.container.querySelector('[data-session-aggregate-card]')).toBeNull()
+      fireEvent.keyDown(b.view.getByRole('textbox'), { key: 'Enter' })
+      expect(b.sink).toHaveBeenCalledWith('ordinary draft', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    } finally {
+      vi.doUnmock('../src/client/skeleton/SessionAggregateCard.tsx')
+    }
   })
 
   it('hero phase: keeps sidebar controls accessible while hiding conversation chrome', () => {

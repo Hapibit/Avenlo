@@ -12,7 +12,12 @@ import css from './ConversationRoot.module.css'
 
 const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
 const LazySessionAggregateCard = lazy(() =>
-  import('./SessionAggregateCard.tsx').then(mod => ({ default: mod.SessionAggregateCard })),
+  import('./SessionAggregateCard.tsx')
+    .then(mod => ({ default: mod.SessionAggregateCard }))
+    .catch((error: unknown) => {
+      console.warn('Conversation summary unavailable', error)
+      return { default: () => null }
+    }),
 )
 
 /**

@@ -655,6 +655,15 @@ it('requires Node profile configuration and both execution bootstraps in the pub
   }
 })
 
+it('rejects a conversation package that drops the lazy session summary', () => {
+  const dir = 'packages/client/ui-conversation'
+  const manifest = JSON.parse(readFileSync(new URL(`../${dir}/package.json`, import.meta.url), 'utf8')) as WorkspaceManifest['manifest']
+  expect(checkWorkspaceManifest({ dir, manifest })).toEqual([])
+  const files = manifest.files?.filter(file => file !== 'lib/client.*.js') ?? []
+  expect(checkWorkspaceManifest({ dir, manifest: { ...manifest, files } }))
+    .toEqual([expect.stringContaining('package.json files must be')])
+})
+
 it('requires the Inspector Worker, Client chunks, and mirrored DevTools resources in the published payload', () => {
   const dir = 'packages/experimental/inspector'
   const manifest = JSON.parse(readFileSync(new URL(`../${dir}/package.json`, import.meta.url), 'utf8')) as WorkspaceManifest['manifest']
