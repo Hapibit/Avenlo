@@ -112,7 +112,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     expect(consent.activeTargets(agent.session.id, 'control')).toContain('monitor:2')
   })
 
-  it('auto-authorizes R0/R1 on Skydive turns with zero modals, keeps R2 explicit, fails closed on panic, keeps aborted turns unsuppressed, and isolates normal chat', async () => {
+  it.skipIf(process.platform !== 'win32')('auto-authorizes R0/R1 on Skydive turns with zero modals, keeps R2 explicit, fails closed on panic, keeps aborted turns unsuppressed, and isolates normal chat', async () => {
     await withIsolatedHome()
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })

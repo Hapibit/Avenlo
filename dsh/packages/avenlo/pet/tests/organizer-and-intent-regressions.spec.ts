@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, normalize } from 'node:path'
+import { join, normalize, win32 } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -136,7 +136,7 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
     const redirectedDocs = [winHome, 'OneDrive - 某某科技', '文档'].join('\\')
     const redirectedDesktop = [winHome, 'OneDrive - 某某科技', '桌面'].join('\\')
 
-    expect(parseWindowsKnownFolderPathOutput(`\uFEFF${redirectedDocs}\r\n`)).toBe(normalize(redirectedDocs))
+    expect(parseWindowsKnownFolderPathOutput(`\uFEFF${redirectedDocs}\r\n`)).toBe(redirectedDocs)
     expect(buildRegQueryUtf16CmdArgs('Personal').slice(0, 3)).toEqual(['/d', '/u', '/c'])
 
     // Reject \uFFFD replacement characters across both PowerShell and reg.exe parsers
@@ -149,13 +149,13 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
     // UTF-16LE Buffer decoding from cmd.exe /d /u /c reg.exe query (with and without BOM)
     const regText = [
       'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders',
-      '    Personal    REG_EXPAND_SZ    %USERPROFILE%\\OneDrive - 某某科技\\文档',
+      '    Personal    REG_EXPAND_SZ    %USERPROFILE%/OneDrive - 某某科技\\文档',
     ].join('\r\n')
     const utf16WithBom = Buffer.from(`\uFEFF${regText}`, 'utf16le')
     const utf16WithoutBom = Buffer.from(regText, 'utf16le')
     expect(decodeWindowsRegQueryStdout(utf16WithBom)).toBe(regText)
-    expect(parseWindowsUserShellDocumentsOutput(utf16WithBom, { USERPROFILE: winHome })).toBe(normalize(redirectedDocs))
-    expect(parseWindowsUserShellDocumentsOutput(utf16WithoutBom, { USERPROFILE: winHome })).toBe(normalize(redirectedDocs))
+    expect(parseWindowsUserShellDocumentsOutput(utf16WithBom, { USERPROFILE: winHome })).toBe(redirectedDocs)
+    expect(parseWindowsUserShellDocumentsOutput(utf16WithoutBom, { USERPROFILE: winHome })).toBe(redirectedDocs)
 
     const psDesktop = await resolveDefaultDesktopDir({
       platform: 'win32',
@@ -165,7 +165,7 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
         return `${redirectedDesktop}\r\n`
       },
     })
-    expect(psDesktop).toBe(normalize(redirectedDesktop))
+    expect(psDesktop).toBe(redirectedDesktop)
 
     // PowerShell mojibake falls through to UTF-16LE reg.exe Buffer fallback cleanly
     const regFallbackWarehouse = await resolveDefaultWarehouseDir({
@@ -178,7 +178,7 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
         return utf16WithBom
       },
     }, isRestrictedOrganizerPath)
-    expect(regFallbackWarehouse).toBe(normalize(join(redirectedDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME)))
+    expect(regFallbackWarehouse).toBe(win32.join(redirectedDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME))
 
     // Instance-scoped WindowsDesktopEnvironment isolation & pathExists verification seam
     let envAPsCalls = 0
@@ -202,17 +202,17 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
 
     const resolvedA1 = await envA.resolveDefaultWarehouseDir({ useCache: true }, isRestrictedOrganizerPath)
     const resolvedA2 = await envA.resolveDefaultWarehouseDir({ useCache: true }, isRestrictedOrganizerPath)
-    expect(resolvedA1).toBe(normalize(join(redirectedDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME)))
+    expect(resolvedA1).toBe(win32.join(redirectedDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME))
     expect(resolvedA2).toBe(resolvedA1)
     expect(envAPsCalls).toBe(1)
-    expect(envA.getCachedKnownFolder('MyDocuments')).toBe(normalize(redirectedDocs))
+    expect(envA.getCachedKnownFolder('MyDocuments')).toBe(redirectedDocs)
     expect(envA.resolveDefaultWarehouseDirSync(undefined, isRestrictedOrganizerPath)).toBe(resolvedA1)
 
     // envB and standalone helpers do NOT see envA's cached folder (zero module-level cache leakage)
     expect(envB.getCachedKnownFolder('MyDocuments')).toBeUndefined()
-    expect(defaultPetWarehouseDir(otherHome)).toBe(join(otherHome, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME))
+    expect(defaultPetWarehouseDir(otherHome)).toBe(win32.join(otherHome, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME))
     const resolvedB = await envB.resolveDefaultWarehouseDir({ useCache: true }, isRestrictedOrganizerPath)
-    expect(resolvedB).toBe(normalize(join(otherDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME)))
+    expect(resolvedB).toBe(win32.join(otherDocs, DEFAULT_PET_WAREHOUSE_DIR_NAME))
 
     // Non-existent ghost parent fails pathExists check and is NOT cached inside WindowsDesktopEnvironment
     const ghostEnv = new WindowsDesktopEnvironment({
@@ -223,7 +223,7 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
       runRegQuery: async () => '    Personal    REG_SZ    C:\\Users\\不存在目录\\Documents\r\n',
     })
     const ghostFallback = await ghostEnv.resolveDefaultWarehouseDir({ useCache: true }, isRestrictedOrganizerPath)
-    expect(ghostFallback).toBe(normalize(join(winHome, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME)))
+    expect(ghostFallback).toBe(win32.join(winHome, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME))
     expect(ghostEnv.getCachedKnownFolder('MyDocuments')).toBeUndefined()
 
     // Redirected path pointing to sensitive .dsh falls back safely to homedir()/Documents/Avenlo大肥鱼仓库
@@ -315,11 +315,13 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
 
     const movedStat = await stat(entry.targetPath)
     expect(Math.abs(movedStat.mtimeMs - beforeStat.mtimeMs)).toBeLessThan(50)
+    expect(Math.abs(movedStat.atimeMs - beforeStat.atimeMs)).toBeLessThan(50)
 
     const undone = await organizer.undoEntry(entry.entryId)
     expect(undone.status).toBe('undone')
     const restoredStat = await stat(undone.targetPath)
     expect(Math.abs(restoredStat.mtimeMs - beforeStat.mtimeMs)).toBeLessThan(50)
+    expect(Math.abs(restoredStat.atimeMs - beforeStat.atimeMs)).toBeLessThan(50)
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const denySrc = join(sourceDir, 'readonly-utimes.txt')

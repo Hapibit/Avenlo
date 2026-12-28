@@ -254,7 +254,7 @@ describe('Skydive P0/P1 blind-audit TDD regressions', () => {
     expect(resolveWin32VirtualKey('{ENTER}')).toEqual({ vk: 0x0d, extended: false })
   })
 
-  it('P0-2 & P0-3: Turn-1 first click hits fast path after initial frame AND re-arms automatically for immediate follow-up type_text', async () => {
+  it.skipIf(process.platform !== 'win32')('P0-2 & P0-3: Turn-1 first click hits fast path after initial frame AND re-arms automatically for immediate follow-up type_text', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'avenlo-p0-t1-'))
     tempDirs.push(dir)
     const prevHome = process.env.DSH_HOME

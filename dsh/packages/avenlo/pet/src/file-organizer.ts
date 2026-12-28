@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import type { StatementSync } from 'node:sqlite'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { z } from 'zod'
@@ -17,6 +17,7 @@ import {
   assertSafeRestoreDirRealPath,
   assertSafeWarehouseRealPath,
   atomicSafeMoveFile,
+  classifyRestrictedPath,
   isUncOrDevicePath,
   lstatOptional,
   pathDedupKey,
@@ -33,7 +34,7 @@ import {
   sniffFilenameOnly,
   sniffLocalFile,
 } from './file-organizer-sniff.ts'
-import { hasAsciiControl, isRecord, isSensitiveCredentialPath } from './shared.ts'
+import { hasAsciiControl, isRecord } from './shared.ts'
 import type {
   PetFileSniffResult,
   PetListOrganizedEntriesRequest,
@@ -61,6 +62,7 @@ import {
 
 export {
   PET_ORGANIZE_CATEGORIES,
+  classifyRestrictedPath,
   classifySniffedFile,
   pathDedupKey,
   resolveDefaultWarehouseDir,
@@ -93,9 +95,6 @@ function clampOrganizedEntriesLimit(limit: number | undefined): number {
   if (limit === Number.NEGATIVE_INFINITY) return 1
   return Math.max(1, Math.min(MAX_ORGANIZED_ENTRIES_LIMIT, Math.trunc(limit)))
 }
-
-const TRANSIENT_FILE_EXTS = new Set(['.crdownload', '.part', '.tmp', '.opdownload', '.download'])
-const SYSTEM_SKIP_BASENAMES = new Set(['desktop.ini', 'thumbs.db', '.ds_store'])
 
 interface FileIdentity {
   readonly dev: string
@@ -188,27 +187,6 @@ export async function warmWindowsCloudPlaceholderCache(
   await Promise.all(regularFiles.map(entry => env.isCloudPlaceholder(entry.filePath, entry.hint, signal)))
 }
 
-export function classifyRestrictedPath(filePath: string): 'restricted' | 'transient' | undefined {
-  const normalized = normalize(filePath)
-  const lower = basename(normalized).toLowerCase()
-  if (SYSTEM_SKIP_BASENAMES.has(lower) || lower.startsWith('.env') || isSensitiveCredentialPath(normalized)) {
-    return 'restricted'
-  }
-  const ext = extname(lower)
-  if (process.platform === 'win32') {
-    const winLower = normalized.toLowerCase()
-    const afterDrive = /^[a-z]:/.test(winLower) ? winLower.slice(2) : winLower
-    if (afterDrive.includes(':')) {
-      return 'restricted'
-    }
-    if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|programdata)(?:\\|$)/.test(winLower)) {
-      return 'restricted'
-    }
-  }
-  if (lower.startsWith('~$') || TRANSIENT_FILE_EXTS.has(ext)) return 'transient'
-  return undefined
-}
-
 /**
  * Return whether `filePath` is a sensitive credential/key path or OS internal metadata file.
  * @param filePath - Local file path to evaluate.
@@ -246,11 +224,12 @@ async function safeMoveFile(
   destDir: string,
   preferredName: string,
   moveOps?: AtomicSafeMoveFsOps,
+  sourceAtime?: Date,
 ): Promise<string> {
   if (isUncOrDevicePath(srcPath) || isUncOrDevicePath(destDir)) {
     throw new Error('pet: invalid UNC or device path')
   }
-  return atomicSafeMoveFile(srcPath, destDir, preferredName, moveOps)
+  return atomicSafeMoveFile(srcPath, destDir, preferredName, moveOps, sourceAtime)
 }
 
 const ORGANIZER_CLEANUP_CODES = new Set(['ENOENT'])
@@ -328,6 +307,7 @@ export type CandidateEvaluation =
     readonly reason: string
     readonly matchedCustomRule: boolean
     readonly latestStat: Awaited<ReturnType<typeof lstat>>
+    readonly sourceAtime: Date
   }
 
 function skipCandidate(
@@ -480,6 +460,7 @@ export async function evaluateOrganizeCandidate(
     reason: target.reason,
     matchedCustomRule: target.matchedCustomRule,
     latestStat,
+    sourceAtime: initialStat.atime,
   }
 }
 
@@ -790,7 +771,7 @@ export class PetFileOrganizer {
           )
           options.signal?.throwIfAborted()
           this.assertOpen()
-          destPath = await safeMoveFile(candidate, safeDestDir, basename(candidate), this.options.moveOps)
+          destPath = await safeMoveFile(candidate, safeDestDir, basename(candidate), this.options.moveOps, evaluated.sourceAtime)
         } catch (err) {
           if (options.signal?.aborted === true || this.closed) throw err
           failed.push({ path: candidate, reason: err instanceof Error ? err.message : '移动文件失败' })

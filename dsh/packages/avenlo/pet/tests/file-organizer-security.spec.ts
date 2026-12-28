@@ -1,5 +1,5 @@
 import { constants, existsSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -304,7 +304,7 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     const srcPath = join(srcDir, 'archive.txt')
     await writeFile(srcPath, 'atomic-cross-volume-payload', 'utf8')
 
-    // Simulate cross-volume EXDEV on link(src, dest), followed by EXDEV on link(temp, dest) -> rename(temp, dest)
+    // Force the cross-volume copy and exclusive publication paths by failing both hard links.
     const exdev = (): never => {
       throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' })
     }
@@ -317,7 +317,7 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     expect(await readdir(destDir)).toEqual(['archive.txt'])
   })
 
-  it('throws on zero-progress writes and uses COPYFILE_EXCL to prevent TOCTOU clobber on non-hardlink fallback', async () => {
+  it('throws on zero-progress writes and exclusively opens the destination when hard links fail', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-org-c6-'))
     cleanups.push(() => rm(root, { recursive: true, force: true }))
 
@@ -346,25 +346,26 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     expect(existsSync(srcPath)).toBe(true)
     expect(await readdir(destDir)).toEqual([])
 
-    // 2. Cross-process race creating destPath just before non-hardlink copyFile(..., COPYFILE_EXCL):
-    //    must NOT clobber the racing file, must bump to `report (2).txt`, and must clean up .tmp.
+    // A file created just before the exclusive open keeps its contents and name.
     let racedOnce = false
-    const seenModes: Array<number | undefined> = []
+    const seenFlags: Array<number | string | undefined> = []
     const moved = await atomicSafeMoveFile(srcPath, destDir, 'report.txt', {
       link: async () => enotsup(),
-      copyFile: async (src, dest, mode) => {
-        seenModes.push(mode)
-        if (!racedOnce) {
-          racedOnce = true
-          // Simulate another process creating report.txt concurrently right before placement.
-          await writeFile(String(dest), 'other-process-payload', 'utf8')
+      open: async (path, flags, mode) => {
+        if (!String(path).endsWith('.tmp')) {
+          seenFlags.push(flags)
+          if (!racedOnce) {
+            racedOnce = true
+            await writeFile(path, 'other-process-payload', 'utf8')
+          }
         }
-        return copyFile(src, dest, mode)
+        return open(path, flags, mode)
       },
     })
 
-    expect(seenModes.length).toBeGreaterThanOrEqual(2)
-    expect(seenModes.every(m => ((m ?? 0) & constants.COPYFILE_EXCL) !== 0)).toBe(true)
+    expect(seenFlags).toHaveLength(2)
+    const exclusive = constants.O_CREAT | constants.O_EXCL
+    expect(seenFlags.every(flags => typeof flags === 'number' && (flags & exclusive) === exclusive)).toBe(true)
     expect(existsSync(srcPath)).toBe(false)
     expect(moved).toBe(join(destDir, 'report (2).txt'))
     expect(await readFile(join(destDir, 'report.txt'), 'utf8')).toBe('other-process-payload')

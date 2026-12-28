@@ -5,10 +5,9 @@
  */
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize, parse, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
-import { isUncOrDevicePath } from './file-organizer-security.ts'
+import { isUncOrDevicePath, organizerPathApi } from './file-organizer-security.ts'
 import { hasAsciiControl } from './shared.ts'
 import {
   CHILD_KILL_CODES,
@@ -60,6 +59,14 @@ const FALLBACK_SUBDIR_BY_FOLDER: Readonly<Record<WindowsKnownFolder, string>> = 
   MyDocuments: 'Documents',
 }
 
+function warehouseInside(documentsDir: string): string {
+  return organizerPathApi(documentsDir).join(documentsDir, DEFAULT_PET_WAREHOUSE_FOLDER_NAME)
+}
+
+function fallbackKnownFolder(homeDir: string, folder: WindowsKnownFolder): string {
+  return organizerPathApi(homeDir).join(homeDir, FALLBACK_SUBDIR_BY_FOLDER[folder])
+}
+
 /** Shared injectable OS/filesystem hooks for Windows KnownFolder resolution. */
 export interface WindowsKnownFolderRunnerHooks {
   readonly platform?: NodeJS.Platform | undefined
@@ -91,14 +98,7 @@ function isValidResolvedWindowsFolderPath(candidate: string): boolean {
   if (!candidate || candidate.includes('\uFFFD') || hasAsciiControl(candidate)) {
     return false
   }
-  return /^[a-zA-Z]:[\\/]/u.test(candidate) || candidate.startsWith('\\\\') || isAbsolute(candidate)
-}
-
-function parentAndRootOf(candidate: string): { readonly parent: string; readonly root: string } {
-  if (/^[a-zA-Z]:[\\/]/u.test(candidate) || candidate.startsWith('\\\\')) {
-    return { parent: win32.dirname(candidate), root: win32.parse(candidate).root }
-  }
-  return { parent: dirname(candidate), root: parse(candidate).root }
+  return organizerPathApi(candidate).isAbsolute(candidate)
 }
 
 async function verifyFolderOrParentExists(
@@ -106,7 +106,9 @@ async function verifyFolderOrParentExists(
   checkExists: (targetPath: string) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   if (await checkExists(candidate)) return true
-  const { parent, root } = parentAndRootOf(candidate)
+  const pathApi = organizerPathApi(candidate)
+  const parent = pathApi.dirname(candidate)
+  const { root } = pathApi.parse(candidate)
   if (!parent || parent === candidate || parent.toLowerCase() === root.toLowerCase()) {
     return false
   }
@@ -182,7 +184,7 @@ export function parseWindowsUserShellFolderOutput(
   if (!regType || !raw || raw.includes('\uFFFD')) return undefined
   const candidate = regType === 'REG_EXPAND_SZ' ? expandWindowsRegExpandSz(raw, env) : raw
   if (candidate === undefined || !isValidResolvedWindowsFolderPath(candidate)) return undefined
-  return normalize(candidate)
+  return organizerPathApi(candidate).normalize(candidate)
 }
 
 /** Parse `reg.exe query` output for Windows `User Shell Folders\Desktop` and expand `REG_EXPAND_SZ` placeholders. */
@@ -208,7 +210,7 @@ export function parseWindowsKnownFolderPathOutput(stdout: string): string | unde
   const lines = stripped.split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0)
   const lastLine = lines.at(-1)
   if (lastLine === undefined || !isValidResolvedWindowsFolderPath(lastLine)) return undefined
-  return normalize(lastLine)
+  return organizerPathApi(lastLine).normalize(lastLine)
 }
 
 /** Build the UTF-8 safe PowerShell one-liner querying `[Environment]::GetFolderPath(folder)`. */
@@ -233,7 +235,7 @@ function isSafeWarehouseCandidate(
     || candidate.includes('\uFFFD')
     || hasAsciiControl(candidate)
     || isUncOrDevicePath(candidate)
-    || !isAbsolute(candidate)
+    || !organizerPathApi(candidate).isAbsolute(candidate)
   ) {
     return false
   }
@@ -312,7 +314,7 @@ export class WindowsDesktopEnvironment {
     const callOpts = normalizeResolverOptions(signalOrOptions)
     const platform = callOpts.platform ?? this.options.platform ?? process.platform
     const baseHome = callOpts.homeDir ?? this.options.homeDir ?? homedir()
-    const fallback = normalize(join(baseHome, FALLBACK_SUBDIR_BY_FOLDER[folder]))
+    const fallback = fallbackKnownFolder(baseHome, folder)
     if (platform !== 'win32') return fallback
 
     const useCache = this.canCacheKnownFolder(callOpts)
@@ -399,9 +401,9 @@ export class WindowsDesktopEnvironment {
   ): Promise<string> {
     const callOpts = normalizeResolverOptions(signalOrOptions)
     const baseHome = callOpts.homeDir ?? this.options.homeDir ?? homedir()
-    const fallback = normalize(join(baseHome, 'Documents', DEFAULT_PET_WAREHOUSE_FOLDER_NAME))
+    const fallback = warehouseInside(fallbackKnownFolder(baseHome, 'MyDocuments'))
     const docsDir = await this.resolveDefaultDocumentsDir(callOpts)
-    const candidate = normalize(join(docsDir, DEFAULT_PET_WAREHOUSE_FOLDER_NAME))
+    const candidate = warehouseInside(docsDir)
     return isSafeWarehouseCandidate(candidate, isRestricted) ? candidate : fallback
   }
 
@@ -411,14 +413,14 @@ export class WindowsDesktopEnvironment {
     isRestricted?: (candidatePath: string) => boolean,
   ): string {
     if (homeDirectory !== undefined) {
-      return join(homeDirectory, 'Documents', DEFAULT_PET_WAREHOUSE_FOLDER_NAME)
+      return warehouseInside(fallbackKnownFolder(homeDirectory, 'MyDocuments'))
     }
     const cachedDocs = this.knownFolderCache.get('MyDocuments')
     if (cachedDocs !== undefined) {
-      const candidate = normalize(join(cachedDocs, DEFAULT_PET_WAREHOUSE_FOLDER_NAME))
+      const candidate = warehouseInside(cachedDocs)
       if (isSafeWarehouseCandidate(candidate, isRestricted)) return candidate
     }
-    return join(this.options.homeDir ?? homedir(), 'Documents', DEFAULT_PET_WAREHOUSE_FOLDER_NAME)
+    return warehouseInside(fallbackKnownFolder(this.options.homeDir ?? homedir(), 'MyDocuments'))
   }
 
   /**
@@ -501,10 +503,7 @@ export function resolveDefaultWarehouseDirSync(
   env?: WindowsDesktopEnvironment,
 ): string {
   if (env !== undefined) return env.resolveDefaultWarehouseDirSync(homeDirectory, isRestricted)
-  if (homeDirectory !== undefined) {
-    return join(homeDirectory, 'Documents', DEFAULT_PET_WAREHOUSE_FOLDER_NAME)
-  }
-  return join(homedir(), 'Documents', DEFAULT_PET_WAREHOUSE_FOLDER_NAME)
+  return warehouseInside(fallbackKnownFolder(homeDirectory ?? homedir(), 'MyDocuments'))
 }
 
 /**

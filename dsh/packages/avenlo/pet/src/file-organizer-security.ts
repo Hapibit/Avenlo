@@ -4,16 +4,55 @@
  */
 import { randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
-import { copyFile, link, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
+import { link, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises'
+import path, { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep, win32 } from 'node:path'
 import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
-import { errnoCode, hasAsciiControl } from './shared.ts'
+import { errnoCode, hasAsciiControl, isSensitiveCredentialPath } from './shared.ts'
 
 const SAFE_MOVE_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EPERM', 'EACCES', 'EMLINK', 'ENOSYS'])
 const DATASYNC_FALLBACK_CODES = new Set(['EINVAL', 'ENOSYS', 'ENOTSUP', 'EPERM', 'EACCES'])
 const UNLINK_ENOENT_CODES = new Set(['ENOENT'])
 const LSTAT_OPTIONAL_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'])
 const COPY_CHUNK_BYTES = 262_144
+const EXCLUSIVE_COPY_FLAGS = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR
+const TRANSIENT_FILE_EXTS = new Set(['.crdownload', '.part', '.tmp', '.opdownload', '.download'])
+const SYSTEM_SKIP_BASENAMES = new Set(['desktop.ini', 'thumbs.db', '.ds_store'])
+
+/**
+ * Select Windows path operations for drive and network paths even on a non-Windows host.
+ * @param filePath - Path to interpret.
+ * @returns Windows path operations for Windows paths, or the host's operations for other paths.
+ */
+export function organizerPathApi(filePath: string): typeof win32 {
+  return /^[a-z]:[\\/]/iu.test(filePath) || filePath.startsWith('\\\\') || filePath.startsWith('//') ? win32 : path
+}
+
+/**
+ * Classify system and sensitive paths separately from transient downloads and lock files.
+ * @param filePath - Path to evaluate.
+ * @returns Skip reason for protected and transient paths, or `undefined` otherwise.
+ */
+export function classifyRestrictedPath(filePath: string): 'restricted' | 'transient' | undefined {
+  const pathApi = organizerPathApi(filePath)
+  const normalized = pathApi.normalize(filePath)
+  const lower = pathApi.basename(normalized).toLowerCase()
+  if (SYSTEM_SKIP_BASENAMES.has(lower) || lower.startsWith('.env') || isSensitiveCredentialPath(normalized)) {
+    return 'restricted'
+  }
+  const ext = extname(lower)
+  if (pathApi === win32) {
+    const winLower = normalized.toLowerCase()
+    const afterDrive = /^[a-z]:/.test(winLower) ? winLower.slice(2) : winLower
+    if (afterDrive.includes(':')) {
+      return 'restricted'
+    }
+    if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|programdata)(?:\\|$)/.test(winLower)) {
+      return 'restricted'
+    }
+  }
+  if (lower.startsWith('~$') || TRANSIENT_FILE_EXTS.has(ext)) return 'transient'
+  return undefined
+}
 
 /**
  * Probe a path with `lstat`, returning `undefined` on expected missing/inaccessible filesystem
@@ -313,11 +352,14 @@ function candidateDestName(stem: string, ext: string, preferredName: string, idx
 async function copyIntoExclusiveHandle(
   srcPath: string,
   destHandle: Awaited<ReturnType<typeof open>>,
-  setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>,
-): Promise<void> {
+  setHandleTimes?: AtomicSafeMoveFsOps['setHandleTimes'],
+  sourceTimes?: { readonly atime?: Date | undefined; readonly mtime?: Date },
+): Promise<Pick<Stats, 'atime' | 'mtime'>> {
   const srcHandle = await open(srcPath, 'r')
   try {
     const srcInfo = await srcHandle.stat()
+    const atime = sourceTimes?.atime ?? srcInfo.atime
+    const mtime = sourceTimes?.mtime ?? srcInfo.mtime
     const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES)
     let offset = 0
     while (true) {
@@ -344,13 +386,14 @@ async function copyIntoExclusiveHandle(
     }
     try {
       if (setHandleTimes !== undefined) {
-        await setHandleTimes(destHandle, srcInfo.atime, srcInfo.mtime)
+        await setHandleTimes(destHandle, atime, mtime)
       } else {
-        await destHandle.utimes(srcInfo.atime, srcInfo.mtime)
+        await destHandle.utimes(atime, mtime)
       }
     } catch (utimesError: unknown) {
       reportPetUnexpectedFallback('organizer-cross-volume-utimes', utimesError)
     }
+    return { atime, mtime }
   } finally {
     await srcHandle.close().catch((error: unknown) => {
       if (!UNLINK_ENOENT_CODES.has(errnoCode(error) ?? '')) {
@@ -375,7 +418,6 @@ async function unlinkBestEffort(filePath: string): Promise<void> {
  */
 export interface AtomicSafeMoveFsOps {
   readonly link?: typeof link
-  readonly copyFile?: typeof copyFile
   readonly open?: typeof open
   readonly setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>
 }
@@ -385,17 +427,23 @@ export interface AtomicSafeMoveFsOps {
  * - Serializes same-directory targets via an in-process mutex.
  * - Uses same-volume `link(src, dest)` + `unlink(src)` retrying with incremented suffix on `EEXIST`.
  * - Falls back cross-volume (`EXDEV` / `ENOTSUP` / etc.) by streaming into an exclusive temporary file
- *   inside `destDir`, verifying copied size, then publishing via non-overwriting `link` or `COPYFILE_EXCL`
+ *   inside `destDir`, verifying copied size, then publishing via non-overwriting `link` or an exclusive file handle
  *   so concurrent writers never clobber an existing target file.
+ * @param srcPath - Source file to move.
+ * @param destDir - Destination directory.
+ * @param preferredName - Desired name before collision handling.
+ * @param ops - Optional filesystem overrides for tests.
+ * @param sourceAtime - Source access time before reading the file to classify it, if available.
+ * @returns Path of the published file.
  */
 export async function atomicSafeMoveFile(
   srcPath: string,
   destDir: string,
   preferredName: string,
   ops?: AtomicSafeMoveFsOps,
+  sourceAtime?: Date,
 ): Promise<string> {
   const linkFn = ops?.link ?? link
-  const copyFileFn = ops?.copyFile ?? copyFile
   const openFn = ops?.open ?? open
   return withTargetDirMutex(destDir, async () => {
     await mkdir(destDir, { recursive: true })
@@ -437,8 +485,8 @@ export async function atomicSafeMoveFile(
     let tempClosed = false
 
     try {
-      tempHandle = await openFn(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR)
-      await copyIntoExclusiveHandle(srcPath, tempHandle, ops?.setHandleTimes)
+      tempHandle = await openFn(tempPath, EXCLUSIVE_COPY_FLAGS)
+      const sourceTimes = await copyIntoExclusiveHandle(srcPath, tempHandle, ops?.setHandleTimes, { atime: sourceAtime })
       await tempHandle.close()
       tempClosed = true
 
@@ -453,13 +501,24 @@ export async function atomicSafeMoveFile(
             continue
           }
           if (SAFE_MOVE_FALLBACK_CODES.has(code)) {
+            let destHandle: Awaited<ReturnType<typeof open>>
             try {
-              await copyFileFn(tempPath, destPath, constants.COPYFILE_EXCL)
-            } catch (copyPlaceErr) {
-              if (errnoCode(copyPlaceErr) === 'EEXIST') {
+              destHandle = await openFn(destPath, EXCLUSIVE_COPY_FLAGS)
+            } catch (openPlaceErr) {
+              if (errnoCode(openPlaceErr) === 'EEXIST') {
                 idx += 1
                 continue
               }
+              throw openPlaceErr
+            }
+            try {
+              try {
+                await copyIntoExclusiveHandle(tempPath, destHandle, ops?.setHandleTimes, sourceTimes)
+              } finally {
+                await destHandle.close()
+              }
+            } catch (copyPlaceErr) {
+              await unlinkBestEffort(destPath)
               throw copyPlaceErr
             }
           } else {
