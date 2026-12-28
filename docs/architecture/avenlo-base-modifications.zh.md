@@ -298,3 +298,5 @@
 | `apps/desktop/packaging/README.md` | Wave 3 | 把打包参考链接指向归档的上游工作流。 | 保留 Avenlo 的发布入口与安装程序配置。 | `scripts/verify-md-links.ts` |
 | `apps/desktop/packaging/README.zh.md` | Wave 3 | 把打包参考链接指向归档的上游工作流。 | 保留 Avenlo 的发布入口与安装程序配置。 | `scripts/verify-md-links.ts` |
 | `apps/desktop/packaging/README.i18n.yaml` | Wave 3 | 把打包参考链接指向归档的上游工作流。 | 保留 Avenlo 的发布入口与安装程序配置。 | `scripts/verify-md-links.ts` |
+| `apps/desktop/tests/desktop-publish-local-preflight.spec.ts` | Wave 3 | 从上游工作流参考目录读取桌面发布配置。 | 保留执行顺序、发布审批和恢复检查。 | `apps/desktop/tests/desktop-publish-local-preflight.spec.ts` |
+| `apps/desktop/tests/desktop-rollout.spec.ts` | Wave 3 | 从上游工作流参考目录读取桌面发布配置。 | 保留执行顺序、发布审批和恢复检查。 | `apps/desktop/tests/desktop-rollout.spec.ts` |
