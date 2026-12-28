@@ -8,17 +8,17 @@
 
 Chat, interactive explainers, co-edited graphs & execution observability, a private knowledge base, bi-temporal memory, live voice screen assistance, and a living 2D desktop companion in one native workspace—every file stays on your drive, and every boundary stays under your control.
 
-[Download for Windows (v2.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0) · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](dsh/docs/subsystems/avenlo-services.md)
+**[Download for Windows (v2.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)** · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](dsh/docs/subsystems/avenlo-services.md)
 
 [简体中文](README.md) | English
 
 <br />
 
 <a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="Watch the Avenlo 2.0 Official Launch Film (00:48)" />
+  <img src="docs/assets/showcase-v2/promo-cover-en.jpg" width="100%" alt="Watch the Avenlo 2.0 Official Launch Film (00:46)" />
 </a>
 
-<sub>Click the cover to watch or download the Avenlo 2.0 official launch film (00:48 · 1080p 30fps screen-native 3D motion, live Avenlo native demos &amp; 48kHz beat-synced sound design)</sub>
+<sub>Click the cover to watch or download the Avenlo 2.0 official launch film (00:46 · 1080p 30fps · BT.709 · screen-native 3D motion, live Avenlo native demos &amp; 48kHz beat-synced sound design)</sub>
 
 </div>
 
@@ -64,19 +64,21 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 
 ## Core Features
 
-- **5-Level Reasoning Effort, Grouped Model Cards & Dual-Theme Visual System**: Powered by `DeepSeek Harness 0.4` with five reasoning effort levels (`Off / Low / High / XHigh / Max`), grouped model cards, and a pure-white / soft-graphite dual-theme visual system with atomic single-frame theme switching and responsive mobile layouts.
+- **5-Level Reasoning Effort & Dual-Theme Workspace**: Powered by `DeepSeek Harness 0.4` with five reasoning levels (`Off / Low / High / XHigh / Max`) and grouped model cards; pure-white and soft-graphite themes switch cleanly in a single frame with responsive narrow-viewport support.
 
-- **Interactive Explainer Workbench**: When an algorithm, data structure, or system gets hard to follow, Avenlo builds a pure-offline hands-on interactive experiment right inside chat so you can tweak parameters in real time and observe behavior directly.
+- **Interactive Explainer Workbench**: When an algorithm, data structure, or system gets hard to follow, Avenlo builds a pure-offline interactive lab right inside chat so you can tweak parameters live and watch state evolve.
 
-- **Live Graph Workbench & Execution Graph Observability**: Open a co-edited canvas beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk, then click any node to explore further; includes live execution-graph observability for multi-step tool chains and subagent runs.
+- **Live Graph Workbench & Execution Observability**: Open a co-edited canvas beside your conversation to map architectures, flows, and knowledge as you talk, then click any node to dig deeper; includes an execution graph view for multi-step tools and subagent runs.
 
-- **Local Private Knowledge Base**: Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection for targeted reading, bundled offline scanned-PDF OCR, 100 MB-scale streaming file slicing, bilingual adaptive BM25 + vector RRF hybrid recall, concurrent search isolation, and exact page-level citation verification.
+- **Local Private Knowledge Base & Offline OCR**: Drop in papers, scanned PDFs, Office files, notes, or code to ask questions immediately. Inspects native PDF tables of contents before jumping to target pages, bundles offline OCR for scans, streams 100 MB-scale files, and pairs bilingual hybrid retrieval with exact page-and-line citations.
 
-- **Bi-Temporal Long-Term Memory & AI Companion**: Combines end-to-end 3-tier `MemoryLens` privacy isolation, bi-temporal validity windows, a P1 workspace stack firewall, persistent SQLite evolving beliefs, ACE anti-collapse merge curation, and 2-hop dependency staleness flags (`stale_suspect`) for millisecond recall across 1,000+ active memories—with explicit review for sensitive updates and one-click undo. The AI companion features rotating 7-day daily routines, growth milestones, colorful status bars, and unified personality/relationship expression.
+- **Bi-Temporal Memory, Skill Cards & AI Companion**: Stores evolving long-term memory and reusable procedural skill cards in a single local database, with 3-tier privacy lenses (`Full / Work / Incognito`) and automatic conflict flagging; sensitive updates require review before saving and support one-click undo. Your AI companion carries 7-day routines, growth milestones, multi-color vitals, and customizable personality.
 
-- **Live Voice & Skydive Screen Assistance**: Connects text chat and low-latency streaming voice via single-model `qwen3.8-omni-flash`; supports local frame encoding and real video-state perception for live screen sharing, plus Windows UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, secret redaction, and instant mute/stop or hangup.
+- **Live Voice & Tiered Screen Assistance**: Bridges text chat and low-latency streaming voice with on-demand, tiered screen awareness. On Windows, authorized desktop assistance verifies each step, automatically skips password fields, redacts sensitive receipts, and lets you mute, stop, or hang up instantly.
 
-- **Long-Context Offloading, Parallel MCP Read Cache, QQ Channel & Living 2D Desktop Companion**: Freezes static tool definitions per preset and pairs proactive hysteresis image offloading, reversible spill-to-disk micro-compaction, and zero-KV-cache-miss tail task anchors for durable long-horizon sessions. Adds parallel read-only MCP execution with a 15s read cache (including in-flight deduplication and automatic write/reconnect invalidation), lossless tool argument normalization, and visibility-scoped fuzzy tool-name correction. Bridges mobile and desktop through a cross-surface QQ companion channel (OneBot v11 + social tool allowlist + 3-tier `MemoryLens` isolation), alongside a living 2D Web/Desktop companion that smartly avoids sidebars and composers plus one-click desk tidy—moving only, never deleting, with instant restore.
+- **Stable Long-Context Caching & Parallel MCP**: Keeps long sessions fast and cost-efficient by offloading redundant visual history while preserving KV-Cache reuse. Read-only MCP tools run in parallel with a short-lived read cache that invalidates automatically on writes or reconnects.
+
+- **Cross-Surface QQ Companion, Living 2D Pet & One-Click Desk Tidy**: Continue conversations between mobile and desktop over QQ under the same 3-tier privacy boundaries, paired with a living 2D desktop companion that avoids sidebars and composers plus one-click desk tidy—moving only, never deleting, with instant restore.
 
 ---
 
@@ -85,8 +87,8 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 - **Release Page**: [Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
 - **Windows Full Installer**: [`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi) (`444.2 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
   - SHA-256: `4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
-- **Official Launch Film**: [`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) (`1080p 30fps · 8.96 MiB · 00:48`, screen-native 3D motion &amp; live Avenlo native demos)
-  - SHA-256: `86255a78d6ed9a88ba5ccf9434bfe5503019b8a99fb77a0173d30c5f37afcf20`
+- **Official Launch Film**: [`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) (`1080p 30fps · BT.709 · 19.5 MiB · 00:46`, screen-native 3D motion &amp; live Avenlo native demos)
+  - SHA-256: `9d332bc5ff50682163261c275617a698ef22aa27646f47a671f3d07ac04ffec2`
 - **Checksums**: [`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
 
 > This open-source installer is currently unsigned. If Windows SmartScreen appears, verify that the SHA-256 checksum matches above and choose **Run anyway**. Once opened, click **Settings** in the bottom-left corner and add a DeepSeek or Alibaba Cloud Model Studio (Bailian) API key to get started.
