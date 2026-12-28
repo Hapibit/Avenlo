@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 it.each(['macos-package.yml', 'macos-intel-package.yml', 'cua-helper-package-macos.yml'])(
   'queues %s without replacing pending Mac builds',
   (filename) => {
-    const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, `../.github/workflows/${filename}`), 'utf8'))
+    const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, `../.github/upstream-workflows/${filename}`), 'utf8'))
     expect(workflow).toMatchObject({
       concurrency: { group: 'macos-desktop-package', queue: 'max', 'cancel-in-progress': false },
     })
@@ -16,7 +16,7 @@ it.each(['macos-package.yml', 'macos-intel-package.yml', 'cua-helper-package-mac
 
 describe.each(['arm64', 'x64'])('macOS %s packaging', (arch) => {
   const filename = arch === 'arm64' ? 'macos-package.yml' : 'macos-intel-package.yml'
-  const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, `../.github/workflows/${filename}`), 'utf8')) as {
+  const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, `../.github/upstream-workflows/${filename}`), 'utf8')) as {
     on: Record<string, unknown>
     permissions: Record<string, string>
     jobs: Record<string, {

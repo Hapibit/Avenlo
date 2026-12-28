@@ -3,7 +3,7 @@ import yaml from 'js-yaml'
 import { expect, it } from 'vitest'
 
 it('packages selected Linux releases and archives the verified attempt on its original Linux runner', () => {
-  const workflow = yaml.load(readFileSync(new URL('../.github/workflows/linux-package.yml', import.meta.url), 'utf8')) as {
+  const workflow = yaml.load(readFileSync(new URL('../.github/upstream-workflows/linux-package.yml', import.meta.url), 'utf8')) as {
     on: { workflow_dispatch: { inputs: Record<string, unknown> } }
     permissions: Record<string, string>
     jobs: Record<string, { if?: string; permissions?: Record<string, string>; concurrency?: Record<string, unknown>; env: Record<string, string>; 'runs-on': string[]; steps: Array<{ id?: string; uses?: string; with?: Record<string, unknown> }> }>
@@ -39,7 +39,7 @@ it('packages selected Linux releases and archives the verified attempt on its or
 })
 
 it('shares the workspace store across jobs and reserves packaging caches for the build', () => {
-  const { jobs } = yaml.load(readFileSync(new URL('../.github/workflows/linux-package.yml', import.meta.url), 'utf8')) as {
+  const { jobs } = yaml.load(readFileSync(new URL('../.github/upstream-workflows/linux-package.yml', import.meta.url), 'utf8')) as {
     jobs: Record<string, { steps: Array<{ env?: Record<string, string>; uses?: string; run?: string }> }>
   }
   for (const name of ['package', 'upload-artifact']) {

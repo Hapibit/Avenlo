@@ -263,7 +263,7 @@ describe('CI workflow', () => {
   })
 
   it('passes the experimental compiler switch to every workflow from one repository variable', () => {
-    const files = readdirSync(resolve(root, '.github/workflows')).filter(file => /\.ya?ml$/.test(file))
+    const files = readdirSync(workflowFixturePath('.github/workflows')).filter(file => /\.ya?ml$/.test(file))
     expect(files).toEqual(expect.arrayContaining(['ci.yml', 'ci-windows.yml', 'ci-master.yml', 'ci-standby.yml', 'release-publish.yml']))
     for (const file of files) {
       const workflow = loadWorkflow(`.github/workflows/${file}`)
@@ -571,7 +571,7 @@ describe('CI workflow', () => {
     const files = ['.github/workflows/ci.yml', '.github/workflows/ci-windows.yml', '.github/workflows/ci-master.yml', '.github/workflows/ci-standby.yml']
     const setups: Array<{ jobName: string; step: unknown }> = []
     for (const file of files) {
-      const workflow: unknown = yaml.load(readFileSync(resolve(root, file), 'utf8'))
+      const workflow: unknown = yaml.load(readFileSync(workflowFixturePath(file), 'utf8'))
       if (!isRecord(workflow) || !isRecord(workflow.jobs)) throw new TypeError(`${file} must define jobs`)
       for (const [jobName, job] of Object.entries(workflow.jobs)) {
         if (!isRecord(job) || !Array.isArray(job.steps)) continue
@@ -635,7 +635,7 @@ describe('CI workflow', () => {
   )
 
   it('isolates the python SDK exe pnpm setup destination per job', () => {
-    const workflow: unknown = yaml.load(readFileSync(resolve(root, '.github/workflows/build-exe-for-python-sdk.yml'), 'utf8'))
+    const workflow: unknown = yaml.load(readFileSync(workflowFixturePath('.github/workflows/build-exe-for-python-sdk.yml'), 'utf8'))
     if (!isRecord(workflow) || !isRecord(workflow.jobs)) throw new TypeError('build-exe-for-python-sdk.yml must define jobs')
     const setups: Array<{ step: unknown }> = []
     for (const job of Object.values(workflow.jobs)) {
@@ -2817,7 +2817,7 @@ describe('Documentation site publication', () => {
 
 describe('Git hooks', () => {
   it('leaves frozen Agent Note sidecars to the archive verifier', () => {
-    const lefthook = loadWorkflow('lefthook.yml')
+    const lefthook = loadWorkflow('.github/upstream-lefthook.yml')
 
     for (const hookName of ['pre-commit', 'pre-merge-commit']) {
       const hook = lefthook[hookName]
@@ -2833,7 +2833,7 @@ describe('Git hooks', () => {
   })
 
   it('repeats the pre-commit whitespace check in CI over the pull request or master-push range, with the history that range needs', () => {
-    const preCommit = loadWorkflow('lefthook.yml')['pre-commit']
+    const preCommit = loadWorkflow('.github/upstream-lefthook.yml')['pre-commit']
     if (!isRecord(preCommit) || !Array.isArray(preCommit.jobs)) throw new TypeError('lefthook must define pre-commit jobs')
     expect(preCommit.jobs).toContainEqual({ name: 'whitespace (staged)', run: 'git diff --cached --check' })
 
@@ -2860,8 +2860,12 @@ describe('Git hooks', () => {
   })
 })
 
+function workflowFixturePath(path: string): string {
+  return resolve(root, path.replace(/^\.github\/workflows(?=\/|$)/u, '.github/upstream-workflows'))
+}
+
 function loadWorkflow(path: string): Record<string, unknown> {
-  const workflow: unknown = yaml.load(readFileSync(resolve(root, path), 'utf8'))
+  const workflow: unknown = yaml.load(readFileSync(workflowFixturePath(path), 'utf8'))
   if (!isRecord(workflow)) throw new TypeError(`${path} must define a workflow`)
   return workflow
 }

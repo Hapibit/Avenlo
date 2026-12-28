@@ -28,11 +28,11 @@ interface CompatibilityJob {
   steps: Step[]
 }
 
-const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/workflows/ci.yml'), 'utf8')) as {
+const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/upstream-workflows/ci.yml'), 'utf8')) as {
   jobs: { 'node-compat': CompatibilityJob }
 }
 // Python keeps its own required verdict in ci-python.yml.
-const pythonWorkflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/workflows/ci-python.yml'), 'utf8')) as {
+const pythonWorkflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/upstream-workflows/ci-python.yml'), 'utf8')) as {
   jobs: { 'python-sdk': { 'runs-on': string } }
 }
 const job = workflow.jobs['node-compat']

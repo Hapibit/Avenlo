@@ -9,7 +9,7 @@ import { parse } from 'yaml'
 import { z } from 'zod'
 import { commandOptions } from '../src/process.ts'
 
-const yaml = readFileSync(new URL('../../../.github/workflows/review-workbench.yml', import.meta.url), 'utf8')
+const yaml = readFileSync(new URL('../../../.github/upstream-workflows/review-workbench.yml', import.meta.url), 'utf8')
 const job = z.object({
   'runs-on': z.string(),
   'cache-mode': z.string(),

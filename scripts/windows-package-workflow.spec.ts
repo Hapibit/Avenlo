@@ -29,7 +29,7 @@ interface Workflow {
 }
 
 function windowsWorkflow(arch: string, filename: string) {
-  const workflow = yaml.load(readFileSync(resolve(root, '.github/workflows', filename), 'utf8')) as Workflow
+  const workflow = yaml.load(readFileSync(resolve(root, '.github/upstream-workflows', filename), 'utf8')) as Workflow
   return { arch, workflow, job: workflow.jobs.package! }
 }
 
@@ -37,7 +37,7 @@ const x64 = windowsWorkflow('x64', 'windows-package.yml')
 const workflows = [x64, windowsWorkflow('arm64', 'windows-arm64-package.yml')]
 
 it.each(workflows)('Windows $arch: serializes Linux and Windows packaging jobs on the same host', ({ job }) => {
-  const linux = yaml.load(readFileSync(resolve(root, '.github/workflows/linux-package.yml'), 'utf8')) as Workflow
+  const linux = yaml.load(readFileSync(resolve(root, '.github/upstream-workflows/linux-package.yml'), 'utf8')) as Workflow
   expect(linux.jobs.package!.concurrency).toEqual(job.concurrency)
   expect(linux.jobs.package!['runs-on']).toEqual(['self-hosted', 'Linux', 'X64', 'dsh-linux-package'])
   expect(Object.keys(linux.on)).toEqual(['workflow_dispatch'])
