@@ -8,17 +8,17 @@
 
 Chat, interactive explainers, co-edited graphs & execution observability, a private knowledge base, bi-temporal memory, live voice screen assistance, and a living 2D desktop companion in one native workspace—every file stays on your drive, and every boundary stays under your control.
 
-[Download for Windows (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](dsh/docs/subsystems/avenlo-services.md)
+[Download for Windows (v2.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0) · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](dsh/docs/subsystems/avenlo-services.md)
 
 [简体中文](README.md) | English
 
 <br />
 
-<a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
-  <img src="dsh/docs/assets/showcase/promo-cover.jpg" width="100%" alt="Watch the Avenlo 1.0 Official Launch Film (00:59)" />
+<a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
+  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="Watch the Avenlo 2.0 Official Launch Film (01:03)" />
 </a>
 
-<sub>Click the cover to watch or download the new official launch film (00:59 · cinematic hardware shots, live Windows desktop demos, narration & studio score)</sub>
+<sub>Click the cover to watch or download the Avenlo 2.0 official launch film (01:03 · cinematic hardware compositing, live Avenlo 2.0 desktop demos, narration &amp; 48kHz studio mix)</sub>
 
 </div>
 
@@ -28,27 +28,34 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="Interactive explainer workbench in chat (Light)" />
+    <td colspan="2" align="center">
+      <img src="docs/assets/showcase-v2/home-thinking-light.png" alt="Avenlo 2.0 pure-white workspace, 5-level reasoning card, and living 2D pet (Light)" />
       <br />
-      <sub><b>Interactive Explainer Workbench</b> · Tweak parameters live and offline inside chat to explore algorithms and systems</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/graph-workbench-dark.png" alt="Live graph workbench alongside chat (Dark)" />
-      <br />
-      <sub><b>Live Graph Workbench</b> · Chat on the left, co-edit architecture and knowledge maps on the right</sub>
+      <sub><b>Pure-White Workspace &amp; 5-Level Reasoning Card</b> · Dial reasoning across <code>Off / Low / High / XHigh / Max</code> with grouped model switching and smart-avoidance 2D pet</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/companion-light.png" alt="AI companion personality, mood, and daily rhythm (Light)" />
+      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="Interactive explainer workbench in chat (Light)" />
       <br />
-      <sub><b>AI Companion with Personality &amp; Rhythm</b> · Customize tone, atmosphere, and daily schedule freely</sub>
+      <sub><b>Interactive Explainer Workbench</b> · Tweak parameters live and offline inside chat to explore algorithms and systems</sub>
     </td>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/memory-control-dark.png" alt="Bi-temporal long-term memory and health console (Dark)" />
+      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="Live graph workbench alongside chat (Dark)" />
       <br />
-      <sub><b>Bi-Temporal Long-Term Memory</b> · Tracks how your thinking evolves over time; review sensitive updates before saving, or undo in one click</sub>
+      <sub><b>Live Graph Workbench</b> · Chat on the left, co-edit architecture and knowledge maps on the right in soft-graphite dark mode</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase-v2/companion-vitals-light.png" alt="AI companion multi-color vitals, milestones, and 2D pet (Light)" />
+      <br />
+      <sub><b>AI Companion with Personality &amp; Rhythm</b> · Multi-color vitals, growth milestones, daily schedule, and living 2D companion</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase-v2/memory-control-dark.png" alt="Unified SQLite bi-temporal long-term memory and procedural skill cards (Dark)" />
+      <br />
+      <sub><b>Bi-Temporal Long-Term Memory &amp; Skill Cards</b> · Tracks evolving beliefs and reusable troubleshooting steps; review sensitive updates before saving, or undo in one click</sub>
     </td>
   </tr>
 </table>
@@ -75,11 +82,12 @@ Chat, interactive explainers, co-edited graphs & execution observability, a priv
 
 ## Download (Windows x64 · `.msi`)
 
-- **Release Page**: [Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **Windows Full Installer**: [`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi) (`439.7 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
-  - SHA-256: `8e4ea8de4e70969eb88a04c849a6d3ef00b834fd617c819038f63ac76d9c434e`
-- **Official Launch Film**: [`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) (`720p · 8.31 MB · 00:59`, cinematic hardware shots & live desktop demos)
-  - SHA-256: `8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
+- **Release Page**: [Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
+- **Windows Full Installer**: [`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi) (`444.2 MiB`, Windows Installer `.msi` with bundled offline scanned-PDF OCR)
+  - SHA-256: `4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
+- **Official Launch Film**: [`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) (`720p · 8.88 MiB · 01:03`, cinematic hardware compositing &amp; live Avenlo 2.0 demos)
+  - SHA-256: `76ed0698eaf3e40c594122ca6368c0724f188aa1a1f912455d87d3d13cc58b43`
+- **Checksums**: [`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
 
 > This open-source installer is currently unsigned. If Windows SmartScreen appears, verify that the SHA-256 checksum matches above and choose **Run anyway**. Once opened, click **Settings** in the bottom-left corner and add a DeepSeek or Alibaba Cloud Model Studio (Bailian) API key to get started.
 

@@ -8,17 +8,17 @@
 
 对话、交互式图解、共编图谱与执行观测、本地私有知识库、双时态记忆、实时语音看屏与活体桌面伴侣原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
 
-[下载 Windows 安装包 (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) · [宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) · [界面预览](#桌面界面预览) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [架构文档](dsh/docs/subsystems/avenlo-services.zh.md)
+[下载 Windows 安装包 (v2.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0) · [宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) · [界面预览](#桌面界面预览) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [架构文档](dsh/docs/subsystems/avenlo-services.zh.md)
 
 简体中文 | [English](README.en.md)
 
 <br />
 
-<a href="https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4">
-  <img src="dsh/docs/assets/showcase/promo-cover.jpg" width="100%" alt="观看 Avenlo 1.0 官方宣传片 (00:59)" />
+<a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
+  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="观看 Avenlo 2.0 官方宣传片 (01:03)" />
 </a>
 
-<sub>点击封面观看 / 下载全新电影级官方宣传片（00:59 · AI 实拍运镜 × Windows 旗舰实机动态交互 × 中文旁白与商用配乐）</sub>
+<sub>点击封面观看 / 下载 Avenlo 2.0 官方电影级发布宣传片（01:03 · 实拍硬件贴屏 × Avenlo 2.0 实机动态交互 × 中文旁白与 48kHz 录音棚混音）</sub>
 
 </div>
 
@@ -28,27 +28,34 @@
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/explain-practice-light.png" alt="对话内交互式图解实验台（浅色）" />
+    <td colspan="2" align="center">
+      <img src="docs/assets/showcase-v2/home-thinking-light.png" alt="Avenlo 2.0 纯白主界面、5 档推理强度卡片与 2D 活体桌宠（浅色）" />
       <br />
-      <sub><b>交互式图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
-      <br />
-      <sub><b>边聊边画的图工作台</b> · 左侧对话、右侧实时共编架构与知识脉络</sub>
+      <sub><b>纯白极简主界面 · 5 档推理强度卡片</b> · 支持 <code>Off / Low / High / XHigh / Max</code> 五档精确调节、分组模型直切与智能避让 2D 桌宠</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/companion-light.png" alt="AI 搭子性格心情与生活节律（浅色）" />
+      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="对话内交互式图解实验台（浅色）" />
       <br />
-      <sub><b>有性格与作息的 AI 搭子</b> · 自由定制说话风格、相处氛围与日常节律</sub>
+      <sub><b>交互式图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
     </td>
     <td width="50%" align="center">
-      <img src="dsh/docs/assets/showcase/memory-control-dark.png" alt="双时态长期记忆与健康控制台（深色）" />
+      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="边聊边画的图工作台（深色）" />
       <br />
-      <sub><b>双时态长期记忆</b> · 洞悉每一次思想演进，敏感更新先审阅确认，随时更正或一键撤回</sub>
+      <sub><b>边聊边画的图工作台</b> · 软石墨深色主题下左侧对话、右侧实时共编架构与知识脉络</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase-v2/companion-vitals-light.png" alt="AI 搭子多彩状态、里程碑与 2D 桌宠（浅色）" />
+      <br />
+      <sub><b>有性格与作息的 AI 搭子</b> · 多彩生理状态、成长里程碑、日常节律与 2D 活体伴侣</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/showcase-v2/memory-control-dark.png" alt="单一 SQLite 双时态长期记忆与经验技能卡（深色）" />
+      <br />
+      <sub><b>双时态长期记忆与技能卡</b> · 洞悉思想演进与可复用排错步骤，敏感更新先审阅确认，随时更正或一键撤回</sub>
     </td>
   </tr>
 </table>
@@ -75,11 +82,12 @@
 
 ## 下载安装（Windows x64 · `.msi`）
 
-- **发布页**：[Avenlo v1.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0)
-- **Windows 完整版安装包**：[`Avenlo-1.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0.0-win-x64.msi)（`439.7 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
-  - SHA-256：`8e4ea8de4e70969eb88a04c849a6d3ef00b834fd617c819038f63ac76d9c434e`
-- **官方宣传片**：[`Avenlo-1.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4)（`720p · 8.31 MB · 00:59`，电影级实拍运镜 × 实机动态交互）
-  - SHA-256：`8937cbc2292a38c0c102ddca9160d548d4304575f1877d3327326f002bdadeda`
+- **发布页**：[Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
+- **Windows 完整版安装包**：[`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi)（`444.2 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
+  - SHA-256：`4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
+- **官方宣传片**：[`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4)（`720p · 8.88 MiB · 01:03`，电影级硬件贴屏 × Avenlo 2.0 实机动态交互）
+  - SHA-256：`76ed0698eaf3e40c594122ca6368c0724f188aa1a1f912455d87d3d13cc58b43`
+- **校验清单**：[`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
 
 > 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
 
