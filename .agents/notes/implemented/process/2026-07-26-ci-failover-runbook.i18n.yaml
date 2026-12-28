@@ -1,0 +1,40 @@
+# Bilingual-pair consistency record for 2026-07-26-ci-failover-runbook.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/process/2026-07-26-ci-failover-runbook.md
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool:
+  en: 677b522817e84e2f
+  zh: f8518a7033b0fd54
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/problem:
+  en: be0a164fa71f9a18
+  zh: c2dd868385f4c7c6
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/decision:
+  en: 119fa9b08d0efa9c
+  zh: 1913cb4ff38c1946
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/decision/release-rehearsals-share-the-linux-switch:
+  en: f280176bd12a28e0
+  zh: b65b7e819c9f6c3c
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/decision/what-the-in-house-pool-is:
+  en: 00d8934ed30e838c
+  zh: bdb5584fbaf27c7d
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/decision/what-the-in-house-pool-is/windows-pool:
+  en: f395af725d1deaf1
+  zh: 896cedbb36c13758
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/decision/switch-any-repository-writer-1-minute-no-merge:
+  en: a2b41fd9c74e186f
+  zh: eb1e401b1844fc08
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/capacity-during-failover:
+  en: 91ebc66c4636c6b4
+  zh: 29a165dd1bcf48be
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/capacity-during-failover/switch-back:
+  en: 63cf911019db8d2f
+  zh: 5eb3903b0ceb30db
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/capacity-during-failover/trust-boundary:
+  en: c05bc0ceba304ff0
+  zh: 19ae9a2d70f25d33
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/alternatives-considered:
+  en: e68b70d7caca52f1
+  zh: e6f0be792105a9e6
+/agent-note-ci-failover-runbook-hosted-pools-in-house-pool/consequences:
+  en: 959a4d6c752b1bf2
+  zh: 6564dc71c7b6ec7b

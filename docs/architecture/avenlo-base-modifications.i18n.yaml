@@ -1,0 +1,13 @@
+# Bilingual-pair consistency record for avenlo-base-modifications.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/architecture/avenlo-base-modifications.md
+/avenlo-base-modifications-ledger:
+  en: 27b0e9ac2a81bd96
+  zh: c43c5dcf3527a4ba
+/avenlo-base-modifications-ledger/hard-baselines:
+  en: 7a865d76f5959f7f
+  zh: 63911874ee597e52
+/avenlo-base-modifications-ledger/registered-modifications:
+  en: af6ae5698a8f489a
+  zh: 287d4aae0a24d649

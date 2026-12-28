@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="dsh/apps/desktop/resources/icon.svg" width="84" height="84" alt="Avenlo" />
+<img src="apps/desktop/resources/icon.svg" width="84" height="84" alt="Avenlo" />
 
 # Avenlo
 
@@ -8,7 +8,7 @@
 
 Avenlo 是开源桌面 AI 助手。把论文和扫描件拖入知识库，边聊边画流程图，或在需要时用语音请它看屏协助。
 
-**[下载 Windows x64](https://github.com/Hapibit/Avenlo/releases/latest)** · [观看演示](#演示) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [English](README.en.md)
+**[下载 Windows x64](https://github.com/Hapibit/Avenlo/releases/latest)** · [观看演示](#演示) · [核心功能](#核心功能) · [源码导航](docs/source.zh.md) · [从源码构建](#从源码构建) · [English](README.en.md)
 
 </div>
 
@@ -39,12 +39,13 @@ Avenlo 是开源桌面 AI 助手。把论文和扫描件拖入知识库，边聊
   <p><img src="docs/assets/showcase-v2/companion-vitals-light.png" width="49%" alt="搭子的状态、成长里程碑和桌宠" /> <img src="docs/assets/showcase-v2/memory-control-dark.png" width="49%" alt="长期记忆与技能卡" /></p>
 </details>
 
+<a id="run-from-source"></a>
+
 ## 从源码构建
 
 环境要求：Node `^24.22.3 || >=26.13.1`、`pnpm@11.28.5`。
 
 ```bash
-cd dsh
 pnpm install --frozen-lockfile
 pnpm run control-avenlo -- doctor
 pnpm run build
@@ -53,12 +54,12 @@ pnpm run start:desktop
 
 Avenlo 基于 DeepSeek Harness 的会话运行时与 Cordis 插件架构。服务目录收录记忆、伴侣、知识库和桌面协助等模块的接口。
 
-[服务目录](dsh/docs/subsystems/avenlo-services.zh.md) · [整体架构](dsh/docs/architecture.zh.md) · [开发指南](dsh/docs/development.zh.md) · [桌面打包](dsh/apps/desktop/packaging/README.zh.md)
+[服务目录](docs/subsystems/avenlo-services.zh.md) · [整体架构](docs/architecture.zh.md) · [开发指南](docs/development.zh.md) · [桌面打包](apps/desktop/packaging/README.zh.md)
 
 ## 致谢
 
 - 感谢 **Google Antigravity（反重力）** 协作开发、架构设计与自动化验证。
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 提供会话运行时与插件架构。
 - [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) 提供桌宠播放与提醒功能参考，代码采用 MIT 许可。内置示范角色动画采用 CC BY-NC-SA 4.0，原作 **溟月 / 上善无形**，形象设计 **ZipZipPipe**。
-- [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，作者 xingzhu）为搭子风格、情感和作息提供参考。
+- [dsh-dafeiyu-home](packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，作者 xingzhu）为搭子风格、情感和作息提供参考。
 - [dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize)（BSD-3-Clause）为对话内的可视化卡片提供设计参考。

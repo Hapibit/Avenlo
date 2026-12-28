@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for source.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/source.md
+/avenlo-source:
+  en: fcf551b7f58439e2
+  zh: b1a13304a83e680f
+/avenlo-source/directory-guide:
+  en: 2c9ab043998b92d5
+  zh: d5033abf60967b87
+/avenlo-source/run-from-source:
+  en: 8b0c79dea2fb144b
+  zh: 93741efec82a4361
+/avenlo-source/build-files:
+  en: 2ba25bf92aac4aca
+  zh: fecd06fe568681c2
+/avenlo-source/citation:
+  en: 6704e9e5a8d49a91
+  zh: 85c9cdd8d56f8e9d
+/avenlo-source/license:
+  en: ac378011640c0ac2
+  zh: 40c921f4112885d7

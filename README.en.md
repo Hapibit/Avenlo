@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="dsh/apps/desktop/resources/icon.svg" width="84" height="84" alt="Avenlo" />
+<img src="apps/desktop/resources/icon.svg" width="84" height="84" alt="Avenlo" />
 
 # Avenlo
 
@@ -8,7 +8,7 @@
 
 Avenlo is an open-source desktop AI assistant. Drop papers and scans into your knowledge base, draw diagrams as you chat, or ask for screen assistance by voice when you need it.
 
-**[Download for Windows x64](https://github.com/Hapibit/Avenlo/releases/latest)** · [See the demo](#demo) · [Features](#features) · [Build from source](#build-from-source) · [简体中文](README.md)
+**[Download for Windows x64](https://github.com/Hapibit/Avenlo/releases/latest)** · [See the demo](#demo) · [Features](#features) · [Source map](docs/source.md) · [Build from source](#build-from-source) · [简体中文](README.md)
 
 </div>
 
@@ -39,12 +39,13 @@ Knowledge base files and long-term memories are stored on your device, and OCR f
   <p><img src="docs/assets/showcase-v2/companion-vitals-light.png" width="49%" alt="Companion status, milestones, and desktop pet" /> <img src="docs/assets/showcase-v2/memory-control-dark.png" width="49%" alt="Long-term memories and skill cards" /></p>
 </details>
 
+<a id="run-from-source"></a>
+
 ## Build from source
 
 Use Node `^24.22.3 || >=26.13.1` and `pnpm@11.28.5`.
 
 ```bash
-cd dsh
 pnpm install --frozen-lockfile
 pnpm run control-avenlo -- doctor
 pnpm run build
@@ -53,12 +54,12 @@ pnpm run start:desktop
 
 Avenlo uses the DeepSeek Harness session runtime and Cordis plugin architecture. The service catalog documents the interfaces for memory, companion, knowledge base, and desktop assistance.
 
-[Service catalog](dsh/docs/subsystems/avenlo-services.md) · [Architecture](dsh/docs/architecture.md) · [Development guide](dsh/docs/development.md) · [Desktop packaging](dsh/apps/desktop/packaging/README.md)
+[Service catalog](docs/subsystems/avenlo-services.md) · [Architecture](docs/architecture.md) · [Development guide](docs/development.md) · [Desktop packaging](apps/desktop/packaging/README.md)
 
 ## Acknowledgments
 
 - **Google Antigravity** for engineering collaboration, architecture, and automated verification.
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) for the session runtime and plugin architecture.
 - [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) for MIT-licensed desktop pet playback and reminder references. Bundled demo character animations are licensed under CC BY-NC-SA 4.0. Original work by **溟月 / 上善无形**, character design by **ZipZipPipe**.
-- [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md) by xingzhu (MIT) for companion style, mood, and daily routine references.
+- [dsh-dafeiyu-home](packages/avenlo/companion/THIRD_PARTY_NOTICES.md) by xingzhu (MIT) for companion style, mood, and daily routine references.
 - [dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize) (BSD-3-Clause) for inline visualization card design references.

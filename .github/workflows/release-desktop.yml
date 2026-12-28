@@ -51,7 +51,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: dsh
+        working-directory: .
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -65,7 +65,7 @@ jobs:
         with:
           node-version: '^24.22.3'
           cache: 'pnpm'
-          cache-dependency-path: dsh/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: |
@@ -106,7 +106,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: dsh
+        working-directory: .
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -121,7 +121,7 @@ jobs:
         with:
           node-version: '^24.22.3'
           cache: 'pnpm'
-          cache-dependency-path: dsh/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: |
@@ -217,7 +217,7 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: avenlo-win-x64-${{ inputs.win_format || 'msi' }}-${{ inputs.ocr_mode || 'full' }}-${{ github.run_id }}
-          path: dsh/release-staging/
+          path: release-staging/
           if-no-files-found: error
           retention-days: 14
 
