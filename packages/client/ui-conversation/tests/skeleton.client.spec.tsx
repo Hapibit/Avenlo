@@ -621,9 +621,8 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).toContain('conversation.session.header.actions')
     expect(b.slotCalls).toContain('conversation.session.header.utilities')
     expect(b.slotCalls).toContain('conversation.session.header.corner')
-    expect(b.headerFactory).toHaveBeenCalledWith('contextMenu.button', expect.objectContaining({
-      target: { kind: 'sessionHeader', value: { sessionId: SID } }, label: zh['header.more'], size: 'sm',
-    }))
+    // The pre-0.4 header renders no context-menu factory button; utilities own their controls.
+    expect(b.headerFactory).not.toHaveBeenCalled()
   })
 
   it('sticky composer seat wraps the whole overlay chain, not only the fallback stack', () => {
@@ -633,29 +632,6 @@ describe('ConversationRoot resident composer', () => {
     const fallback = b.view.container.querySelector('[data-chain-overlay-fallback="conversation.composer"]')
     expect(seat?.contains(takeover)).toBe(true)
     expect(seat?.contains(fallback)).toBe(true)
-  })
-
-  it('keeps the active conversation usable when the summary chunk fails to load', async () => {
-    vi.stubGlobal('innerWidth', 1280)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const loadSummary = vi.fn(() => { throw new TypeError('Failed to load client.SessionAggregateCard.js') })
-    vi.resetModules()
-    vi.doMock('../src/client/skeleton/SessionAggregateCard.tsx', loadSummary)
-    try {
-      const { ConversationMainPanel: mainPanel } = await import('../src/client/skeleton/ConversationMainPanel.tsx')
-      const b = mount(sessionSnapshotOf(), undefined, undefined, { mainPanel })
-
-      await act(async () => { await vi.dynamicImportSettled() })
-
-      expect(loadSummary).toHaveBeenCalledTimes(1)
-      expect(warn).toHaveBeenCalledWith('Conversation summary unavailable', expect.any(Error))
-      expect(b.view.getByTestId('view-chat')).toBeTruthy()
-      expect(b.view.container.querySelector('[data-session-aggregate-card]')).toBeNull()
-      fireEvent.keyDown(b.view.getByRole('textbox'), { key: 'Enter' })
-      expect(b.sink).toHaveBeenCalledWith('ordinary draft', [], 'queue', expect.any(AbortSignal), expect.any(Function))
-    } finally {
-      vi.doUnmock('../src/client/skeleton/SessionAggregateCard.tsx')
-    }
   })
 
   it('hero phase: keeps sidebar controls accessible while hiding conversation chrome', () => {
@@ -813,9 +789,9 @@ describe('ConversationRoot resident composer', () => {
   })
 
   it('keeps Chat outside at the narrowest width even when it registers after other Views', () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(180)
     const viewTabs = ['trajectory', 'timeline', 'chat', 'notes'].map(id => ({ id, label: id }))
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true })
-    act(() => { fireResize(b.view.getByRole('tablist').parentElement!, 180) })
     expect(within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['chat'])
     fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
     expect(b.actionsOwner().entries.map(entry => entry.id)).toEqual(['trajectory', 'timeline', 'notes'])
@@ -825,13 +801,14 @@ describe('ConversationRoot resident composer', () => {
     expect(b.actionsOwner().entries.find(entry => entry.id === 'trajectory')?.active).toBe(true)
   })
 
-  it('keeps every preferred View outside when ResizeObserver is unavailable', () => {
+  it('calculates the initial tab budget when ResizeObserver is unavailable', () => {
     vi.stubGlobal('ResizeObserver', undefined)
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(300)
     const viewTabs = ['chat', 'trajectory', 'timeline'].map(id => ({ id, label: id }))
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true, headerOnly: true })
-    expect(within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['chat', 'trajectory', 'timeline'])
+    expect(within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['chat', 'trajectory'])
     fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
-    expect(b.actionsOwner().entries).toEqual([])
+    expect(b.actionsOwner().entries.map(entry => entry.id)).toEqual(['timeline'])
   })
 
   it('keeps an unpinned View selected without exposing its tab', () => {
@@ -885,7 +862,8 @@ describe('ConversationRoot resident composer', () => {
   })
 
   it('reuses the width budget on View roster and selection changes without a window resize listener', () => {
-    const readWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000)
+    let width = 480
+    const readWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
     const viewTabs: ViewTab[] = [
       { id: 'chat', label: 'Chat' },
       { id: 'trajectory', label: 'Trajectory' },
@@ -894,10 +872,6 @@ describe('ConversationRoot resident composer', () => {
     ]
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true })
     const external = () => within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent)
-    const row = b.view.getByRole('tablist').parentElement!
-    // Every preferred View stays outside until the first delivery; the budget never reads layout.
-    expect(external()).toEqual(['Chat', 'Trajectory', 'Timeline', 'Inspector'])
-    act(() => { fireResize(row, 480) })
     expect(external()).toEqual(['Chat', 'Trajectory', 'Timeline'])
     fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
     expect(b.actionsOwner().entries.map(entry => entry.id)).toEqual(['inspector'])
@@ -905,34 +879,37 @@ describe('ConversationRoot resident composer', () => {
     expect(external()).toEqual(['Chat', 'Trajectory', 'Timeline'])
     expect(b.actionsOwner().entries.find(entry => entry.id === 'inspector')?.active).toBe(true)
     expect(b.view.getByRole('button', { name: zh['session.moreViews'] })).toBeTruthy()
+    const reads = readWidth.mock.calls.length
+    width = 1000
     fireEvent(window, new Event('resize'))
     act(() => { b.store.actions.setView('timeline') })
+    expect(readWidth).toHaveBeenCalledTimes(reads)
     expect(external()).toEqual(['Chat', 'Trajectory', 'Timeline'])
     viewTabs.splice(1, 1)
     act(() => { b.store.actions.setView('chat') })
     expect(external()).toEqual(['Chat', 'Timeline', 'Inspector'])
-    expect(readWidth.mock.contexts).not.toContain(row)
+    expect(readWidth).toHaveBeenCalledTimes(reads)
     expect(b.actionsOwner().entries).toEqual([])
     expect(b.setPinned).not.toHaveBeenCalled()
   })
 
   it('folds and restores Views on container resize without changing selection, and disconnects on unmount', () => {
-    const liveWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000)
+    let width = 1000
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
     const viewTabs = ['chat', 'trajectory', 'timeline', 'inspector', 'notes'].map(id => ({ id, label: id }))
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true })
     const row = b.view.getByRole('tablist').parentElement!
     const external = () => within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent)
     expect(external()).toEqual(viewTabs.map(tab => tab.label))
     act(() => { b.store.actions.setView('notes') })
-    liveWidth.mockClear()
-    // 287.6px rounds to 288px (two Views); do not re-read a changed DOM during delivery.
-    act(() => { fireResize(row, 287.6) })
+    width = 300
+    act(() => { fireResize(row) })
     expect(external()).toEqual(['chat', 'trajectory'])
     fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
     expect(b.actionsOwner().entries.map(entry => entry.id)).toEqual(['timeline', 'inspector', 'notes'])
     expect(b.actionsOwner().entries.find(entry => entry.id === 'notes')?.active).toBe(true)
-    act(() => { fireResize(row, 1000) })
-    expect(liveWidth.mock.contexts).not.toContain(row)
+    width = 1000
+    act(() => { fireResize(row) })
     expect(external()).toEqual(viewTabs.map(tab => tab.label))
     expect(b.view.getByRole('tab', { name: 'notes' }).getAttribute('aria-selected')).toBe('true')
     expect(b.actionsOwner().entries).toEqual([])
@@ -944,12 +921,14 @@ describe('ConversationRoot resident composer', () => {
   })
 
   it('keeps all five Views outside when the sampled width budget is sufficient', () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000)
     const viewTabs = ['chat', 'trajectory', 'timeline', 'inspector', 'notes'].map(id => ({ id, label: id }))
     const b = mount(sessionSnapshotOf(), undefined, undefined, { viewTabs, entryActions: true })
-    act(() => { fireResize(b.view.getByRole('tablist').parentElement!, 1000) })
     expect(within(b.view.getByRole('tablist')).getAllByRole('tab').map(tab => tab.textContent))
       .toEqual(viewTabs.map(tab => tab.label))
-    fireEvent.click(b.view.getByRole('button', { name: zh['session.moreViews'] }))
+    const more = b.view.getByRole('button', { name: zh['session.moreViews'] })
+    expect(more.getAttribute('data-views-more-mode')).toBe('add')
+    fireEvent.click(more)
     expect(b.actionsOwner().entries).toEqual([])
   })
 
@@ -1099,23 +1078,26 @@ describe('ConversationRoot resident composer', () => {
     expect(content.getAttribute('data-conversation-variant')).toBe('main')
   })
 
-  it('publishes the column width as a px variable on the body for the shared width axis', () => {
+  it('publishes the column width as a px variable for the shared width axis', () => {
     const b = mount(sessionSnapshotOf())
     const content = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
-    const readWidth = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
-    act(() => { fireResize(content, 1199.75) })
-    expect(content.style.getPropertyValue('--dsh-conversation-column-width')).toBe('1200px')
-    expect(readWidth.mock.contexts).not.toContain(content)
+    const root = content.parentElement as HTMLElement
+    // jsdom offsetWidth is 0 until faked: the observer publishes whatever the
+    // layout reports, and the CSS clamp() floors the axis at 680px either way.
+    Object.defineProperty(content, 'offsetWidth', { value: 1200, configurable: true })
+    act(() => { fireResize(content) })
+    expect(root.style.getPropertyValue('--dsh-conversation-column-width')).toBe('1200px')
     // No dragged preference: the user-width override stays absent so the
     // adaptive clamp term applies.
-    expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('')
+    expect(root.style.getPropertyValue('--dsh-chat-user-width')).toBe('')
   })
 
   it('drag → persist → window clamp round-trip on a width handle', () => {
     const b = mount(sessionSnapshotOf())
     const content = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
+    const root = content.parentElement as HTMLElement
     Object.defineProperty(content, 'offsetWidth', { value: 1600, configurable: true })
-    act(() => { fireResize(content, 1600) })
+    act(() => { fireResize(content) })
     const handle = b.view.container.querySelector('[data-width-handle="right"]') as HTMLElement
     expect(handle).not.toBeNull()
     // jsdom lacks pointer capture: emulate per-element so hasPointerCapture
@@ -1129,32 +1111,32 @@ describe('ConversationRoot resident composer', () => {
     Element.prototype.releasePointerCapture = function () { captured.delete(this) }
     Element.prototype.hasPointerCapture = function () { return captured.has(this) }
     try {
-      // Base resolves from the adaptive clamp: min(1600*0.64, 880) = 880.
-      // Dragging the right handle outward by 25px widens by 2×25 = 50 → 930,
+      // Base resolves from the adaptive clamp: min(1600*0.64, 920) = 920.
+      // Dragging the right handle outward by 25px widens by 2×25 = 50 → 970,
       // inside both bounds (max = 1600 − 176 = 1424 keeps the handles on-column).
       fireEvent.pointerDown(handle, { pointerId: 1, clientX: 800, clientY: 300 })
       fireEvent.pointerMove(handle, { pointerId: 1, clientX: 825, clientY: 300 })
       expect(handle.style.getPropertyValue('--dsh-width-handle-pointer-y')).toBe('300px')
       fireEvent.pointerUp(handle, { pointerId: 1, clientX: 825, clientY: 300 })
       expect(handle.hasAttribute('data-dragging')).toBe(false)
-      expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('930px')
-      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('930')
+      expect(root.style.getPropertyValue('--dsh-chat-user-width')).toBe('970px')
+      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('970')
       // Window shrinks: the displayed width re-clamps (900 − 176 = 724) but the
       // preference stays.
       Object.defineProperty(content, 'offsetWidth', { value: 900, configurable: true })
-      act(() => { fireResize(content, 900) })
-      expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('724px')
-      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('930')
+      act(() => { fireResize(content) })
+      expect(root.style.getPropertyValue('--dsh-chat-user-width')).toBe('724px')
+      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('970')
       // A press without travel (a real double-click delivers two such
       // press/release rounds) must not commit the clamped display value over
       // the stored preference.
       fireEvent.pointerDown(handle, { pointerId: 1, clientX: 800, clientY: 300 })
       fireEvent.pointerUp(handle, { pointerId: 1, clientX: 800, clientY: 300 })
-      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('930')
-      expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('724px')
+      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('970')
+      expect(root.style.getPropertyValue('--dsh-chat-user-width')).toBe('724px')
       // No reset affordance on the handle: double-click leaves the preference alone.
       fireEvent.doubleClick(handle)
-      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('930')
+      expect(localStorage.getItem('dsh.conversation.contentWidth')).toBe('970')
     } finally {
       for (const [name, descriptor] of originals) {
         if (descriptor === undefined) Reflect.deleteProperty(Element.prototype, name)
@@ -1163,43 +1145,6 @@ describe('ConversationRoot resident composer', () => {
     }
   })
 
-  it('changes the width by the pointer travel, not twice it, while the scrollport pads its end for a reserve', () => {
-    const b = mount(sessionSnapshotOf())
-    const content = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
-    const scrollport = content.querySelector('[data-conversation-scroll]') as HTMLElement
-    Object.defineProperty(content, 'offsetWidth', { value: 1600, configurable: true })
-    act(() => { fireResize(content, 1600) })
-    const handle = b.view.container.querySelector('[data-width-handle="left"]') as HTMLElement
-    const names = ['setPointerCapture', 'releasePointerCapture', 'hasPointerCapture'] as const
-    const originals = names.map(name =>
-      [name, Object.getOwnPropertyDescriptor(Element.prototype, name)] as const)
-    const captured = new Set<Element>()
-    Element.prototype.setPointerCapture = function () { captured.add(this) }
-    Element.prototype.releasePointerCapture = function () { captured.delete(this) }
-    Element.prototype.hasPointerCapture = function () { return captured.has(this) }
-    // The end inset as the layout resolves it; jsdom computes none.
-    let inset = '176px'
-    const computed = globalThis.getComputedStyle
-    vi.spyOn(globalThis, 'getComputedStyle').mockImplementation((element, pseudo) => element === scrollport
-      ? { paddingInlineEnd: inset } as CSSStyleDeclaration
-      : computed(element, pseudo))
-    try {
-      // The reserve holds the column's end edge: 25px outward on the start handle moves the start edge 25px → 880 + 25.
-      fireEvent.pointerDown(handle, { pointerId: 1, clientX: 400, clientY: 300 })
-      fireEvent.pointerUp(handle, { pointerId: 1, clientX: 375, clientY: 300 })
-      expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('905px')
-      // Without the inset the column is centered and both edges move: 905 + 2 × 10.
-      inset = '0px'
-      fireEvent.pointerDown(handle, { pointerId: 1, clientX: 400, clientY: 300 })
-      fireEvent.pointerUp(handle, { pointerId: 1, clientX: 390, clientY: 300 })
-      expect(content.style.getPropertyValue('--dsh-chat-user-width')).toBe('925px')
-    } finally {
-      for (const [name, descriptor] of originals) {
-        if (descriptor === undefined) Reflect.deleteProperty(Element.prototype, name)
-        else Object.defineProperty(Element.prototype, name, descriptor)
-      }
-    }
-  })
 
   it('publishes the composer height and the scrollport height on the scrollport, and its width on the body', () => {
     const b = mount(sessionSnapshotOf())

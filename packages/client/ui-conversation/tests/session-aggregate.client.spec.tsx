@@ -230,8 +230,9 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
     const view = render(<SessionAggregateCard {...cardProps} t={makeTranslate(zh, commonZh)} />)
 
     try {
-      // Knowledge section appears once indexed files exist; empty sections stay hidden.
-      expect(view.container.querySelector('[data-aggregate-section="knowledge"]')).toBeNull()
+      // The pre-0.4 card always renders all five sections; an empty section shows its own empty row.
+      expect(view.container.querySelector('[data-aggregate-section="knowledge"]')).not.toBeNull()
+      expect(view.getByText('管理工作区知识库')).toBeTruthy()
 
       // Live knowledge count bridge reveals and updates the Knowledge section label.
       act(() => {
@@ -278,7 +279,7 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
     }
   })
 
-  it('hides empty sections and renders a single-line empty state when all five sections are empty', () => {
+  it('renders all five sections with their own empty rows instead of a single empty state', () => {
     setSessionAggregateCardOpen(SID, true, true)
     const emptySnapshot: SessionAggregateSnapshot = {
       outputs: [],
@@ -302,9 +303,12 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
       />,
     )
 
-    expect(view.container.querySelectorAll('[data-aggregate-section]')).toHaveLength(0)
-    expect(view.container.querySelector('[data-aggregate-empty]')).not.toBeNull()
-    expect(view.getByText('本会话暂无摘要内容')).toBeTruthy()
+    expect(view.container.querySelectorAll('[data-aggregate-section]')).toHaveLength(5)
+    expect(view.container.querySelector('[data-aggregate-empty]')).toBeNull()
+    expect(view.getByText('暂无输出文件')).toBeTruthy()
+    expect(view.getByText('暂无子智能体')).toBeTruthy()
+    expect(view.getByText('暂无来源')).toBeTruthy()
+    expect(view.getByText('管理工作区知识库')).toBeTruthy()
   })
 })
 

@@ -1338,7 +1338,6 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'an entry in \'conversation.composer.bar\' (client-ui-conversation), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-graph HotInjectDock',
       'client-ui-chat ActivityPill id \'activity\'',
       'client-ui-chat UsagePill id \'usage\'',
     ],
@@ -3020,7 +3019,6 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     declaredBy: 'an entry in \'conversation.session.header\' (client-ui-conversation), so it exists while that entry is mounted',
     occupants: [
       'client-ui-avenlo-graph GraphButton id \'avenlo-graph-entry\'',
-      'client-ui-avenlo-graph ExecutionGraphButton id \'avenlo-execution-graph-entry\'',
       'client-ui-avenlo-knowledge KnowledgeEntry id \'avenlo-knowledge-entry\'',
       'client-ui-avenlo-memory MemoryEntry id \'avenlo-memory-entry\'',
       'client-ui-avenlo-observation ObservationStatusCapsule id \'avenlo-observation-status\'',
@@ -7057,7 +7055,6 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     declaredBy: 'an entry in \'rightbar.session\' (client-ui-sidebar-right), so it exists while that entry is mounted',
     occupants: [
       'client-ui-avenlo-graph GraphTabEntry',
-      'client-ui-avenlo-graph ExecutionGraphTab',
       'client-ui-deliverables ReviewTab',
       'client-ui-plan PlanPreview',
       'client-ui-schedule ScheduleTaskTab',

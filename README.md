@@ -14,8 +14,8 @@ Avenlo 是开源桌面 AI 助手。把论文和扫描件拖入知识库，边聊
 
 ## 安装
 
-1. 打开 [最新发布页](https://github.com/Hapibit/Avenlo/releases/latest)，在 **Assets** 中下载 Windows x64 的 `Avenlo-*-win-x64.msi` 和 `SHA256SUMS.txt`。完整安装包含扫描版 PDF 的离线 OCR。
-2. 在下载目录打开 PowerShell，用 `Get-FileHash -Algorithm SHA256 .\Avenlo-*-win-x64.msi` 计算安装包的校验值，与清单中同名文件的 SHA-256 比对。确认一致后运行安装包。安装包未签名，Windows 可能显示 SmartScreen 提示。
+1. 打开 [最新发布页](https://github.com/Hapibit/Avenlo/releases/latest)，在 **Assets** 中下载 Windows x64 安装包。选择 `*-Setup.exe` 可在首页点击「选择安装位置」。若该版本只提供 `.msi`，首次安装时可选「所有用户」后更改目录。完整版包含扫描版 PDF 的离线 OCR。
+2. 下载同一版本中列有该安装包的 SHA-256 清单。在下载目录打开 PowerShell，用 `Get-FileHash -Algorithm SHA256 .\实际安装包文件名` 核对哈希，一致后运行安装包。未签名版本可能触发 Windows SmartScreen 提示。
 3. 打开 Avenlo，在「设置」中添加 DeepSeek 或阿里云百炼 API Key，即可使用相应模型。
 
 知识库文件和长期记忆存储在本地，扫描版 PDF 的 OCR 也在本地执行。使用云端模型回答问题时，模型会收到当前请求所需的上下文，可能包含相关资料的摘录。语音与 QQ 是可选功能，使用各自配置的联网服务。桌宠也可按需开启。

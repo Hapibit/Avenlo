@@ -3,11 +3,9 @@
  * component suite cannot show that the dock probe is 1px wide exactly from
  * the gutter that holds the docked panel, or that marked rows get one
  * geometry; this reads the declarations and evaluates the docking ones for
- * gutters around that boundary. The reserve maximum the probe mirrors is read
- * from ui-conversation's stylesheet as well, so changing either declaration
- * alone fails. The environment row's own stylesheet is read for the rule
- * that keeps its edit button shown, together with the panel rule it overrides
- * and the order the package's stylesheets are installed in.
+ * gutters around that boundary. The environment row's own stylesheet is read
+ * for the rule that keeps its edit button shown, together with the panel rule
+ * it overrides and the order the package's stylesheets are installed in.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -15,9 +13,6 @@ import { describe, expect, it } from 'vitest'
 
 const css = readFileSync(fileURLToPath(new URL('../src/client/SessionPanel.module.css', import.meta.url)), 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
-const conversationRootCss = readFileSync(
-  fileURLToPath(new URL('../../ui-conversation/src/client/skeleton/ConversationRoot.module.css', import.meta.url)), 'utf8',
-).replace(/\/\*[\s\S]*?\*\//g, ' ')
 const environmentRowCss = readFileSync(fileURLToPath(new URL('../src/client/ProjectEnvironmentRow.module.css', import.meta.url)), 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
 const projectRowCss = readFileSync(fileURLToPath(new URL('../src/client/ProjectRow.module.css', import.meta.url)), 'utf8')
@@ -56,22 +51,6 @@ function rulesWith(selector: string): { at: number; declarations: Record<string,
   })
   if (rules.length === 0) throw new Error(`SessionPanel.module.css has no rule listing \`${selector}\``)
   return rules
-}
-
-/** One custom-property value exactly as authored, with whitespace normalized around its tokens. */
-function rawDeclaration(block: string, property: string): string {
-  const start = block.indexOf(`${property}:`)
-  if (start < 0 || block.indexOf(`${property}:`, start + 1) >= 0) throw new Error(`expected one \`${property}\` declaration`)
-  let depth = 0
-  let end = start + property.length + 1
-  for (; end < block.length; end++) {
-    const character = block[end]
-    if (character === '(') depth++
-    else if (character === ')') depth--
-    else if (character === ';' && depth === 0) break
-  }
-  if (depth !== 0) throw new Error(`unbalanced \`${property}\` declaration`)
-  return block.slice(start + property.length + 1, end).replace(/\s+/g, ' ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').trim()
 }
 
 const px = (value: string | undefined): number => {
@@ -117,37 +96,6 @@ describe('SessionPanel.module.css docking geometry', () => {
       + ' var(--dsh-session-panel-reserve-room))',
     )
     expect(probe['max-width']).toBe('1px')
-  })
-
-  it('mirrors the reserve maximum ui-conversation declares, replacing only its published inputs', () => {
-    const body = new RegExp('(?:^|})\\s*\\.body\\s*\\{([^{}]*)\\}').exec(conversationRootCss)
-    if (body === null) throw new Error('ConversationRoot.module.css has no `.body` rule')
-    const maximum = rawDeclaration(body[1] ?? '', '--dsh-chat-end-reserve-max')
-    expect(maximum.startsWith('calc(') && maximum.endsWith(')')).toBe(true)
-    // The probe repeats the body's own expression, with each input the body keeps to itself replaced by what the aside inherits.
-    const publishedInputs = new Map([
-      ['var(--dsh-conversation-viewport-width)', 'round(nearest, 100cqw, 1px)'],
-      ['var(--dsh-chat-content-width-resolved)', 'var(--dsh-chat-content-width, 0px)'],
-      ['var(--dsh-composer-side-clearance)', 'var(--dsh-composer-side-clearance, 16px)'],
-    ])
-    let inherited = maximum.slice('calc('.length, -1)
-    for (const [published, local] of publishedInputs) {
-      expect(inherited.split(published)).toHaveLength(2)
-      inherited = inherited.replace(published, local)
-    }
-    // What follows the maximum is the panel's own share and the step; its three lengths come from the metrics rule above.
-    const panelShare = Object.keys(metrics).filter(name => name.startsWith('--panel-')).map(name => `var(${name})`)
-    expect(panelShare).toHaveLength(3)
-    expect(declarationsOf(MAIN_PROBE)['--dsh-session-panel-reserve-room']).toBe(
-      `clamp(0px, calc((${inherited} - ${panelShare.join(' - ')}) * 10000000 + 1px), 1px)`,
-    )
-    // The probe is the only declaration of the step. Nothing publishes it from the
-    // Conversation body or resets it in the message flow, so flipping it restyles the probe alone.
-    expect(css.match(/--dsh-session-panel-reserve-room:/g)).toHaveLength(1)
-    expect(css).not.toContain('--dsh-chat-end-reserve-max')
-    expect(css.replace(/\s+/g, ' ')).toContain(
-      "@property --dsh-session-panel-reserve-room { syntax: '<length>'; inherits: false; initial-value: 0px; }",
-    )
   })
 
   it('keeps the probe step at its registered initial value in an embedded Conversation and outside one', () => {

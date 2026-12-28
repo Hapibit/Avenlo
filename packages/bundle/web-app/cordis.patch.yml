@@ -522,8 +522,11 @@
 
     # Session panel: the header toggle and the floating panel over the main
     # Conversation body, with the Environment section other plugins extend.
+    # Avenlo keeps the pre-0.4 main Conversation surface: the panel and its
+    # header toggle stay unmounted while the package remains in the workspace.
     - id: ui-session-panel
       name: '@deepseek-ai/dsh-client-ui-session-panel'
+      disabled: true
 
     # Goal surface: GoalBar in the input dock over the goal session projection.
     - id: ui-goal

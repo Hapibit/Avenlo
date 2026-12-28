@@ -3,13 +3,10 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PreparingToolCall, StartedToolCall, ToolResultNode } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult, RemoteStreamHandle, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { act, useCallback, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { executionGraphEn, executionGraphZh } from '../src/client/execution-graph-locales.ts'
-import { ExecutionGraphTab } from '../src/client/ExecutionGraphTab.tsx'
 import {
   GRAPH_TOOLVIEW_REGISTRATIONS,
   GraphPatchToolView,
@@ -25,21 +22,6 @@ import {
   graphToolviewZh,
   type GraphToolviewKey,
 } from '../src/client/locales/graph-toolviews.ts'
-import {
-  assistantMessage,
-  createObservable,
-  makeSessionProps,
-  makeSessionSnapshot,
-  makeTranslator,
-  makeWindow,
-  mockTabInfo,
-  standardGlobalProps,
-  stepStart,
-  toolCallEvent,
-  toolResultEvent,
-  turnStart,
-  userMessage,
-} from './execution-graph-test-fixtures.client.ts'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined
@@ -195,7 +177,7 @@ async function mountPluginWithToolviewSlot() {
   return ctx
 }
 
-describe('avenlo_graph_* tool.call.toolview cards and ExecutionGraphTab drawer polish', () => {
+describe('avenlo_graph_* tool.call.toolview cards', () => {
   let container: HTMLDivElement
   let root: Root
 
@@ -500,88 +482,4 @@ describe('avenlo_graph_* tool.call.toolview cards and ExecutionGraphTab drawer p
     expect(fullText).not.toMatch(SHA256_RE)
   })
 
-  it('ExecutionGraphTab detail drawer formats JSON, folds long payloads in <details>, and copies args/result/error', async () => {
-    const writeText = vi.fn(async () => {})
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    })
-
-    const sid = SessionId('exec-drawer-polish')
-    const sessionObs = createObservable(makeSessionSnapshot(sid))
-    const longJsonArgs = JSON.stringify({
-      path: '.avenlo/graphs/huge.graph.json',
-      ops: Array.from({ length: 5 }, (_, idx) => ({
-        op: 'add_node',
-        node: { id: `node-${idx}`, label: `Service Layer ${idx}`, description: 'Detailed description payload' },
-      })),
-    })
-    const longResult = JSON.stringify({
-      status: 'partial',
-      items: Array.from({ length: 10 }, (_, idx) => ({ id: `item-${idx}`, summary: 'Long output row text' })),
-    })
-    const entries = [
-      turnStart(1, 1000, 1),
-      userMessage(2, 1005, 'Inspect tool payload'),
-      stepStart(3, 1010, 1, 1),
-      assistantMessage(4, 1020, 1, 1, {
-        calls: [{ id: 'call-long', name: 'avenlo_graph_patch', args: longJsonArgs }],
-      }),
-      toolCallEvent(5, 1025, 1, 1, 'call-long', 'avenlo_graph_patch', longJsonArgs),
-      toolResultEvent(6, 1180, 1, 1, 'call-long', longResult, { isError: true, reason: 'Conflict while patching graph' }),
-    ]
-
-    const renderTab = (locale: 'zh' | 'en') => {
-      act(() => {
-        root.render(
-          <ExecutionGraphTab
-            {...standardGlobalProps}
-            {...makeSessionProps(sid, sessionObs)}
-            useTabInfo={() => mockTabInfo}
-            t={makeTranslator(locale === 'zh' ? executionGraphZh : executionGraphEn) as never}
-            eventSource={createObservable(makeWindow(entries))}
-            tokenUsageSource={createObservable(undefined)}
-          />,
-        )
-      })
-    }
-
-    renderTab('en')
-    const toolNodeBtn = container.querySelector('[data-execution-node-id="tool:call-long"] button') as HTMLButtonElement | null
-    expect(toolNodeBtn).not.toBeNull()
-    act(() => { toolNodeBtn?.click() })
-
-    const drawer = container.querySelector('[data-execution-detail-drawer]')
-    expect(drawer).not.toBeNull()
-
-    // Long JSON args and result are folded behind native <details> with pretty-printed content inside.
-    const argsFold = drawer?.querySelector('details[data-drawer-fold="args"]') as HTMLDetailsElement | null
-    const resultFold = drawer?.querySelector('details[data-drawer-fold="result"]') as HTMLDetailsElement | null
-    expect(argsFold).not.toBeNull()
-    expect(resultFold).not.toBeNull()
-    expect(argsFold?.open).toBe(false)
-    expect(argsFold?.querySelector('pre')?.textContent).toContain('\n  "path": ".avenlo/graphs/huge.graph.json"')
-
-    // Short error reason renders directly (not folded) and still has a copy button.
-    expect(drawer?.querySelector('details[data-drawer-fold="error"]')).toBeNull()
-    const argsCopyBtn = drawer?.querySelector('[data-drawer-copy="args"]') as HTMLButtonElement | null
-    const errorCopyBtn = drawer?.querySelector('[data-drawer-copy="error"]') as HTMLButtonElement | null
-    const resultCopyBtn = drawer?.querySelector('[data-drawer-copy="result"]') as HTMLButtonElement | null
-    expect(argsCopyBtn).not.toBeNull()
-    expect(errorCopyBtn).not.toBeNull()
-    expect(resultCopyBtn).not.toBeNull()
-
-    await act(async () => {
-      errorCopyBtn?.click()
-      await Promise.resolve()
-    })
-    expect(writeText).toHaveBeenCalledWith('Conflict while patching graph')
-    expect(errorCopyBtn?.getAttribute('data-copied')).toBe('true')
-
-    await act(async () => {
-      argsCopyBtn?.click()
-      await Promise.resolve()
-    })
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('"path": ".avenlo/graphs/huge.graph.json"'))
-  })
 })

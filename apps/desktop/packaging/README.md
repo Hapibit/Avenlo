@@ -69,6 +69,12 @@ pnpm --dir apps/desktop run package:win:x64 --build-version 0.1.6-alpha.1.202609
 
 A production release uses the product version and takes no `--build-version`. Use `dshBuildCommit` and `dshBuildDirty` in each artifact manifest to trace the source commit and working tree state.
 
+An unsigned local build that must install under an application version other than the bundled dsh product version passes `--app-version`. The flag is rejected for signed and preparation-only builds; the bundled dsh runtime and its verification keep the manifest version, while the installer DisplayVersion, `app.getVersion()`, and artifact names use the override:
+
+```sh
+pnpm run package:desktop:win:x64:unsigned -- --app-version 2.0.0
+```
+
 The installer embeds `DSH_DESKTOP_UPDATE_CHANNEL` (`stable` by default, or `develop` or `nightly`) independently of version and deployment as the packaged channel marker; at runtime, [Desktop settings](../README.md#local-desktop-settings) select the channel, using the develop marker to default to `develop` when no channel is saved and otherwise defaulting to `stable`. Only `nightly` requires unlock eligibility, and publication workflows select target channels independently of this embedded marker. Operators select target channels independently of version suffixes; all three channels accept release and prerelease versions. A stable product can produce a `-test.<date>.<sequence>` build, but that version ranks below the stable base and cannot upgrade an already installed higher version. Keep automatic downgrade disabled; stable corrective releases require a product version bump. CI version selection and publication are documented in [CI publication](../publishing/ci/README.md#package-and-publish).
 
 <a id="configuration-and-local-builds"></a>

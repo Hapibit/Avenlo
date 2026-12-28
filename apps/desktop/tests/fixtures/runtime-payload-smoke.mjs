@@ -19,11 +19,6 @@ assert.equal(process.platform, descriptor.platform)
 assert.equal(process.arch, descriptor.arch)
 const resourcesRuntime = process.argv[3] ?? join(dirname(root), 'runtime')
 const requireRuntime = createRequire(join(root, 'package.json'))
-const conversationLib = join(root, 'node_modules', '@deepseek-ai', 'dsh-client-ui-conversation', 'lib')
-const conversationEntry = readFileSync(join(conversationLib, 'client.js'), 'utf8')
-const summaryChunk = 'client.SessionAggregateCard.js'
-assert.ok(conversationEntry.includes(summaryChunk), 'Expected the conversation summary import in the client bundle')
-assert.ok(readFileSync(join(conversationLib, summaryChunk)).length > 0, 'Missing packaged conversation summary')
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-runtime-payload-'))
 
 /** Spawn only a fixed Node program and await the terminal's drained exit event. */

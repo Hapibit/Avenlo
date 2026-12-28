@@ -246,6 +246,13 @@ Function InstallerBrowsePath
     nsDialogs::SelectFolderDialog "$(INSTALLER_CHOOSE_PATH)" "$InstallerPath"
     Pop $0
     ${If} $0 != "error"
+        ; A drive is a location for the app directory, never the installation directory itself.
+        StrLen $1 $0
+        StrCpy $2 $0 2 1
+        ${If} $1 == 3
+        ${AndIf} $2 == ":\"
+            StrCpy $0 "$0${APP_FILENAME}"
+        ${EndIf}
         ${NSD_SetText} $InstallerEdit "$0"
         Call InstallerValidateEditedPath
     ${EndIf}

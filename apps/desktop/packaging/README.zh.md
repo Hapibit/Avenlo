@@ -69,6 +69,12 @@ pnpm --dir apps/desktop run package:win:x64 --build-version 0.1.6-alpha.1.202609
 
 production 发布使用产品版本本身，不传 `--build-version`。上传完成后，可通过产物清单中的 `dshBuildCommit` 和 `dshBuildDirty` 追溯源码及工作区状态。
 
+未签名本地构建如果必须以不同于内置 dsh 产品版本的版本号安装，可传入 `--app-version`。该参数拒绝签名构建和 prepare-only 构建；内置 dsh 运行时及其校验仍使用清单版本，只有安装器 DisplayVersion、`app.getVersion()` 和产物文件名使用覆盖值：
+
+```sh
+pnpm run package:desktop:win:x64:unsigned -- --app-version 2.0.0
+```
+
 安装包独立于版本和发布环境内置 `DSH_DESKTOP_UPDATE_CHANNEL`（默认 `stable`，也可选择 `develop` 或 `nightly`）作为包内渠道标记；运行时由[桌面设置](../README.zh.md#local-desktop-settings)选择渠道。未保存渠道时，develop 包默认使用 `develop`，其他包默认使用 `stable`，仅 `nightly` 要求解锁资格，发布工作流也独立于该包内标记选择发布目标渠道。操作人员独立于版本后缀选择目标渠道；三个渠道均接受正式版本和预发布版本。稳定产品可生成 `-test.<date>.<sequence>` 构建，但该版本低于稳定基准，不能升级已安装的更高版本。保持自动降级关闭；稳定修复版需要提升产品版本。CI 版本选择与发布见 [CI 发布](../publishing/ci/README.zh.md#package-and-publish)。
 
 <a id="configuration-and-local-builds"></a>

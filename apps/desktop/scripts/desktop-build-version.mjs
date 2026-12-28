@@ -28,6 +28,9 @@ import { parse } from 'semver'
 /** Environment variable that carries the build version through one packaging and upload run. */
 export const DESKTOP_BUILD_VERSION_ENV = 'DSH_DESKTOP_BUILD_VERSION'
 
+/** Environment variable that carries an installed-app version override through one unsigned packaging run. */
+export const DESKTOP_APP_VERSION_ENV = 'DSH_DESKTOP_APP_VERSION'
+
 /** Prerelease field that opens a test build's suffix on a stable product version. */
 const STABLE_TEST_FIELD = 'test'
 
@@ -90,6 +93,27 @@ export function resolveDesktopBuildVersion(env, productVersion) {
   const buildVersion = env[DESKTOP_BUILD_VERSION_ENV]?.trim()
   if (buildVersion === undefined || buildVersion === '') return productVersion
   return validateDesktopBuildVersion(buildVersion, productVersion)
+}
+
+/**
+ * Validate an explicit installed-app version, which may leave the dsh product release line.
+ * @param {string} version - Version the application and installer will carry.
+ * @returns {string} The version as semver normalizes it.
+ */
+export function validateDesktopAppVersion(version) {
+  return parseVersion(version, 'app version').version
+}
+
+/**
+ * Resolve the installed-app version: an explicit override, otherwise the build version.
+ * @param {NodeJS.ProcessEnv} env - Packaging environment.
+ * @param {string} buildVersion - Version the build publishes.
+ * @returns {string} The version electron-builder stamps on the application and installer.
+ */
+export function resolveDesktopAppVersion(env, buildVersion) {
+  const appVersion = env[DESKTOP_APP_VERSION_ENV]?.trim()
+  if (appVersion === undefined || appVersion === '') return buildVersion
+  return validateDesktopAppVersion(appVersion)
 }
 
 /**

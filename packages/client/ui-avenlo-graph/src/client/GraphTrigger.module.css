@@ -1,4 +1,4 @@
-/* Compact header action button shared by GraphButton and ExecutionGraphButton. */
+/* Compact header action button for the graph workbench header entry. */
 .trigger {
   display: inline-flex;
   align-items: center;

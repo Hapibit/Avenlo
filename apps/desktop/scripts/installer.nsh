@@ -55,7 +55,7 @@ ManifestDPIAware true
   StrCpy $hasPerMachineInstallation 0
   StrCpy $hasPerUserInstallation 1
   StrCpy $InstallerPath $INSTDIR
-  StrCpy $InstallerTheme "auto"
+  StrCpy $InstallerTheme "light"
   ${GetParameters} $0
   ${GetOptions} $0 "/THEME=" $1
   ${IfNot} ${Errors}

@@ -14,8 +14,8 @@ Avenlo is an open-source desktop AI assistant. Drop papers and scans into your k
 
 ## Install
 
-1. Open the [latest release](https://github.com/Hapibit/Avenlo/releases/latest). Under **Assets**, download `Avenlo-*-win-x64.msi` and `SHA256SUMS.txt`. The full installer includes offline OCR for scanned PDFs.
-2. In the download folder, run `Get-FileHash -Algorithm SHA256 .\Avenlo-*-win-x64.msi` in PowerShell and match the result against the entry for that installer in the checksum file. Then run the MSI. The installer is unsigned, so Windows may show a SmartScreen prompt.
+1. Open the [latest release](https://github.com/Hapibit/Avenlo/releases/latest). Under **Assets**, choose the Windows x64 `*-Setup.exe` to select a folder on the welcome screen. For MSI-only releases, choose **Install for all users** on a fresh install to change the folder. The full installer includes offline OCR for scanned PDFs.
+2. Download the SHA-256 list for the same installer. In PowerShell, run `Get-FileHash -Algorithm SHA256 .\INSTALLER_FILENAME` using the actual filename. Verify the hash before opening the installer. Windows SmartScreen may prompt for unsigned builds.
 3. Open Avenlo and add a DeepSeek or Alibaba Cloud Model Studio API key in **Settings** to start chatting.
 
 Knowledge base files and long-term memories are stored on your device, and OCR for scanned PDFs runs locally. The cloud model you configure receives the context needed to answer your request, which can include excerpts from relevant documents. Voice and QQ are optional and use their configured online services. You can also enable the desktop pet separately.

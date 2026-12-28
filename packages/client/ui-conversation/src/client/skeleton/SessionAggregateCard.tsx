@@ -1,15 +1,14 @@
 /**
- * Unified 5-section Session Summary Card (lazy-loaded via `import()` from ConversationMainPanel):
- * 1. Outputs: files created/edited or presented in this Session (capped inline + paginated modal)
- * 2. Subagents: overlapping status dots + inline summary count + bounded preview + searchable/paginated directory
- * 3. Memory (+): single-line recall/write summary bridging to MemoryEntry popover
- * 4. Sources: web searches/fetches and knowledge citations + dedicated Session Sources modal
- * 5. Knowledge base (+): dedicated workspace knowledge entry dispatching `avenlo:open-knowledge-entry`
+ * Unified 4-section Session Summary Card — 1:1 faithful to Avenlo `main_final_v2.png`
+ * and `expanded_final_v2.png`:
+ * 1. 输出内容 (+): files created/edited or presented in this Session (capped inline + paginated modal)
+ * 2. 子智能体: overlapping pastel status dots + inline summary count + bounded preview + searchable/paginated directory
+ * 3. 记忆 (+): single-line `本次召回 N 条 · 新写入 M 条` bridging to MemoryEntry popover
+ * 4. 来源 (+): `网页搜索 · N 条` + `查看全部` opening a dedicated Session Sources modal (decoupled from Workspace KB)
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import clsx from 'clsx'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { fileAddressFor } from '@deepseek-ai/dsh-util-workspace-path'
 import type { ConversationSlotProps } from '../contract/slots.ts'
@@ -53,16 +52,25 @@ const MODAL_PAGE_SIZE = 20
 
 type ExplorerModalKind = 'outputs' | 'subagents' | 'sources' | null
 type SubagentFilterStatus = 'all' | 'running' | 'completed' | 'error'
-type TranslateFn = (key: ConversationKey, params?: Record<string, string | number>) => string
 
-function formatSourceTitle(source: SessionAggregateSourceItem, tr: TranslateFn): string {
-  if (source.kind !== 'knowledge' || source.title.length === 0) return source.title
-  // Older snapshots carry the page in the key and append it to the title.
-  const page = source.page ?? Number(/^kb:.+#(\d+)$/u.exec(source.key)?.[1])
-  if (!Number.isInteger(page) || page <= 0) return source.title
-  const name = source.page === undefined ? source.title.replace(/ · p\.\d+$/u, '') : source.title
-  return name.length > 0 ? tr('aggregate.sourcesKnowledgeCitationWithPage', { name, page }) : source.title
+function formatSourceTitle(
+  source: SessionAggregateSourceItem,
+  tr: (key: ConversationKey, params?: Record<string, string | number>) => string,
+): string {
+  if (source.kind === 'knowledge') {
+    const m = /^kb:.+#(\d+)$/u.exec(source.key)
+    const page = m !== null ? Number(m[1]) : 0
+    if (Number.isInteger(page) && page > 0) {
+      const name = source.title.replace(/ · p\.\d+$/u, '')
+      if (name.length > 0) {
+        return tr('aggregate.sourcesKnowledgeCitationWithPage', { name, page: String(page) })
+      }
+    }
+  }
+  return source.title
 }
+
+type TranslateFn = (key: ConversationKey, params?: Record<string, string | number>) => string
 
 function fallbackTranslate(key: ConversationKey, params?: Record<string, string | number>): string {
   const useEn = typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en')
@@ -93,15 +101,28 @@ function formatLocalizedDuration(ms: number, tr: TranslateFn): string {
   const minutes = totalMinutes % 60
   const seconds = totalSeconds % 60
   if (hours > 0) {
-    return tr('aggregate.subagentDurationHours', { hours, minutes: String(minutes).padStart(2, '0') })
+    return tr('aggregate.subagentDurationHours', {
+      hours,
+      minutes: String(minutes).padStart(2, '0'),
+    })
   }
   if (totalMinutes > 0) {
-    return tr('aggregate.subagentDurationMinutes', { minutes: totalMinutes, seconds: String(seconds).padStart(2, '0') })
+    return tr('aggregate.subagentDurationMinutes', {
+      minutes: totalMinutes,
+      seconds: String(seconds).padStart(2, '0'),
+    })
   }
   return tr('aggregate.subagentDurationSeconds', { seconds })
 }
 
-function anchorRectFor(card: HTMLElement | null, trigger: HTMLElement | null) {
+function anchorRectFor(card: HTMLElement | null, trigger: HTMLElement | null): {
+  top: number
+  right: number
+  bottom: number
+  left: number
+  width: number
+  height: number
+} | undefined {
   const cardRect = card?.getBoundingClientRect()
   const triggerRect = trigger?.getBoundingClientRect()
   if (cardRect !== undefined && cardRect.width > 0) {
@@ -125,12 +146,6 @@ function anchorRectFor(card: HTMLElement | null, trigger: HTMLElement | null) {
     }
   }
   return undefined
-}
-
-function isSafeExternalUrl(raw: string | undefined): raw is string {
-  if (raw === undefined || !URL.canParse(raw)) return false
-  const parsed = new URL(raw)
-  return parsed.protocol === 'http:' || parsed.protocol === 'https:'
 }
 
 function PlusGlyph() {
@@ -168,6 +183,16 @@ function ChevronRightGlyph({
       <path d="M7.75 5L12.75 10L7.75 15" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
+}
+
+function isSafeExternalUrl(raw: string | undefined): raw is string {
+  if (raw === undefined) return false
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 function DocumentGlyph() {
@@ -268,7 +293,7 @@ export interface SessionAggregateCardProps {
 }
 
 /**
- * Render the 5-section Session summary card either as a docked right column
+ * Render the 4-section Session summary card either as a docked 285px desktop right card
  * (`>= 1240px`) or as a dismissible floating popover on narrower viewports.
  */
 export function SessionAggregateCard({
@@ -323,7 +348,9 @@ export function SessionAggregateCard({
     setModalPage(1)
   }
 
-  const closeExplorerModal = useCallback((): void => { setActiveModal(null) }, [])
+  const closeExplorerModal = useCallback((): void => {
+    setActiveModal(null)
+  }, [])
   const onPrevModalPage = useCallback((): void => { setModalPage(prev => Math.max(1, prev - 1)) }, [])
   const onNextModalPage = useCallback((): void => {
     setModalPage(prev => Math.min(modalTotalPagesRef.current, prev + 1))
@@ -397,6 +424,7 @@ export function SessionAggregateCard({
 
   const visibleOutputs = aggregate.outputs.slice(0, INLINE_OUTPUT_LIMIT)
   const hasMoreOutputs = aggregate.outputs.length > INLINE_OUTPUT_LIMIT
+
   const totalSubagents = subagents.items.length
   const visibleInlineSubagents = subagents.items.slice(0, INLINE_SUBAGENT_LIMIT)
   const hasMoreSubagents = totalSubagents > INLINE_SUBAGENT_LIMIT
@@ -430,11 +458,6 @@ export function SessionAggregateCard({
   const knowledgeRowLabel = knowledgeFileCount > 0
     ? tr('aggregate.knowledgeIndexed', { count: knowledgeFileCount })
     : tr('aggregate.knowledgeManage')
-  const hasOutputs = visibleOutputs.length > 0
-  const hasSubagents = totalSubagents > 0
-  const hasSources = totalSourcesCount > 0
-  const hasKnowledge = knowledgeFileCount > 0
-  const hasAnySection = hasOutputs || hasSubagents || hasMemoryActivity || hasSources || hasKnowledge
 
   const openRightbarFiles = (path?: string): void => {
     if (typeof window === 'undefined') return
@@ -464,7 +487,11 @@ export function SessionAggregateCard({
 
   const openSubagent = (item: AggregateSubagentItem, event: MouseEvent<HTMLButtonElement>): void => {
     if (typeof window === 'undefined' || item.mode === 'external') return
-    const address = { parentSessionId: sessionId, childSessionId: item.id, mode: item.mode }
+    const address = {
+      parentSessionId: sessionId,
+      childSessionId: item.id,
+      mode: item.mode,
+    }
     const eventName = event.shiftKey || event.metaKey || event.ctrlKey
       ? AVENLO_OPEN_SUBAGENT_MAIN_EVENT
       : AVENLO_OPEN_SUBAGENT_ASIDE_EVENT
@@ -519,9 +546,13 @@ export function SessionAggregateCard({
           <span className={css.subagentMain}>
             <span className={css.subagentTitleLine}>
               <span className={css.subagentTitle} title={item.title}>{item.title}</span>
-              {modeLabel !== undefined && <span className={css.subagentModeTag}>{modeLabel}</span>}
+              {modeLabel !== undefined && (
+                <span className={css.subagentModeTag}>{modeLabel}</span>
+              )}
             </span>
-            {subtitle.length > 0 && <span className={css.subagentSubtitle} title={subtitle}>{subtitle}</span>}
+            {subtitle.length > 0 && (
+              <span className={css.subagentSubtitle} title={subtitle}>{subtitle}</span>
+            )}
           </span>
           {(tokenLabel !== undefined || durationLabel !== undefined) && (
             <span className={css.subagentMetrics}>
@@ -547,9 +578,16 @@ export function SessionAggregateCard({
   const safeModalPage = Math.min(modalPage, modalTotalPages)
   const pageStartIndex = (safeModalPage - 1) * MODAL_PAGE_SIZE
   const pageEndIndex = Math.min(activeListCount, pageStartIndex + MODAL_PAGE_SIZE)
-  const pagedOutputs = activeModal === 'outputs' ? filteredModalOutputs.slice(pageStartIndex, pageEndIndex) : []
-  const pagedSubagents = activeModal === 'subagents' ? filteredModalSubagents.slice(pageStartIndex, pageEndIndex) : []
-  const pagedSources = activeModal === 'sources' ? filteredModalSources.slice(pageStartIndex, pageEndIndex) : []
+
+  const pagedOutputs = activeModal === 'outputs'
+    ? filteredModalOutputs.slice(pageStartIndex, pageEndIndex)
+    : []
+  const pagedSubagents = activeModal === 'subagents'
+    ? filteredModalSubagents.slice(pageStartIndex, pageEndIndex)
+    : []
+  const pagedSources = activeModal === 'sources'
+    ? filteredModalSources.slice(pageStartIndex, pageEndIndex)
+    : []
 
   const modalTitle = activeModal === 'outputs'
     ? tr('aggregate.outputsModalTitle')
@@ -575,18 +613,32 @@ export function SessionAggregateCard({
   const explorerModalFooter = activeListCount > 0 ? (
     <div className={css.modalFooter}>
       <span className={css.modalRangeText}>
-        {tr('aggregate.modalRangeSummary', { start: pageStartIndex + 1, end: pageEndIndex, total: activeListCount })}
+        {tr('aggregate.modalRangeSummary', {
+          start: pageStartIndex + 1,
+          end: pageEndIndex,
+          total: activeListCount,
+        })}
       </span>
       <div className={css.modalFooterActions}>
         {modalTotalPages > 1 && (
           <div className={css.modalPagination}>
-            <Button variant="outline" size="sm" disabled={safeModalPage <= 1} onClick={onPrevModalPage}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={safeModalPage <= 1}
+              onClick={onPrevModalPage}
+            >
               {tr('aggregate.modalPrevPage')}
             </Button>
             <span className={css.modalPageText}>
               {tr('aggregate.modalPageIndicator', { page: safeModalPage, pages: modalTotalPages })}
             </span>
-            <Button variant="outline" size="sm" disabled={safeModalPage >= modalTotalPages} onClick={onNextModalPage}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={safeModalPage >= modalTotalPages}
+              onClick={onNextModalPage}
+            >
               {tr('aggregate.modalNextPage')}
             </Button>
           </div>
@@ -609,7 +661,9 @@ export function SessionAggregateCard({
       <div className={css.modalBodyWrap} data-aggregate-modal={activeModal ?? undefined}>
         {showModalSearch && (
           <div className={css.modalSearchBar}>
-            <span className={css.modalSearchIcon} aria-hidden="true"><SearchGlyph /></span>
+            <span className={css.modalSearchIcon} aria-hidden="true">
+              <SearchGlyph />
+            </span>
             <input
               type="search"
               data-modal-autofocus=""
@@ -680,7 +734,9 @@ export function SessionAggregateCard({
                         closeExplorerModal()
                       }}
                     >
-                      <span className={css.fileGlyphWrap} aria-hidden="true"><DocumentGlyph /></span>
+                      <span className={css.fileGlyphWrap} aria-hidden="true">
+                        <DocumentGlyph />
+                      </span>
                       <span className={css.modalItemMain}>
                         <span className={css.modalItemTitle}>{item.name}</span>
                         <span className={css.modalItemSub}>{item.path}</span>
@@ -725,8 +781,16 @@ export function SessionAggregateCard({
                   return (
                     <li key={source.key} className={css.modalListItem}>
                       {safeUrl ? (
-                        <a className={css.modalSourceRow} href={source.url} target="_blank" rel="noopener noreferrer" title={source.url}>
-                          <span className={css.sourceGlyph} aria-hidden="true"><SourceGlyph /></span>
+                        <a
+                          className={css.modalSourceRow}
+                          href={source.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={source.url}
+                        >
+                          <span className={css.sourceGlyph} aria-hidden="true">
+                            <SourceGlyph />
+                          </span>
                           <span className={css.modalItemMain}>
                             <span className={css.modalItemTitleLine}>
                               <span className={css.modalItemTitle}>{displayTitle}</span>
@@ -737,7 +801,9 @@ export function SessionAggregateCard({
                         </a>
                       ) : (
                         <div className={css.modalSourceStaticRow} title={displayTitle}>
-                          <span className={css.sourceGlyph} aria-hidden="true"><SourceGlyph /></span>
+                          <span className={css.sourceGlyph} aria-hidden="true">
+                            <SourceGlyph />
+                          </span>
                           <span className={css.modalItemMain}>
                             <span className={css.modalItemTitleLine}>
                               <span className={css.modalItemTitle}>{displayTitle}</span>
@@ -780,211 +846,252 @@ export function SessionAggregateCard({
         </div>
       )}
       <div className={css.cardSections}>
-        {!hasAnySection ? (
-          <div className={css.emptyCard} data-aggregate-empty="">
-            <p className={css.emptyRow}>{tr('aggregate.empty')}</p>
+        {/* 1. Outputs */}
+        <section className={css.section} aria-label={tr('aggregate.outputsTitle')} data-aggregate-section="outputs">
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{tr('aggregate.outputsTitle')}</h3>
+            <button
+              type="button"
+              className={css.addButton}
+              aria-label={tr('aggregate.outputsOpenFiles')}
+              title={tr('aggregate.outputsOpenFiles')}
+              onClick={() => { openRightbarFiles() }}
+            >
+              <FolderGlyph />
+            </button>
           </div>
-        ) : (
-          <>
-            {/* 1. Outputs */}
-            {hasOutputs && (
-              <section className={css.section} aria-label={tr('aggregate.outputsTitle')} data-aggregate-section="outputs">
-                <div className={css.sectionHeader}>
-                  <h3 className={css.sectionTitle}>{tr('aggregate.outputsTitle')}</h3>
-                  <button
-                    type="button"
-                    className={css.addButton}
-                    aria-label={tr('aggregate.outputsOpenFiles')}
-                    title={tr('aggregate.outputsOpenFiles')}
-                    onClick={() => { openRightbarFiles() }}
-                  >
-                    <FolderGlyph />
-                  </button>
-                </div>
-                <ul className={css.fileList}>
-                  {visibleOutputs.map(item => (
-                    <li key={item.path}>
-                      <button type="button" className={css.srow} title={item.path} onClick={() => { openRightbarFiles(item.path) }}>
-                        <span className={css.fileGlyphWrap} aria-hidden="true"><DocumentGlyph /></span>
-                        <span className={css.srowText}>{item.name}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                {hasMoreOutputs && (
-                  <button type="button" className={css.expandLink} onClick={() => { openExplorerModal('outputs') }}>
-                    {tr('aggregate.outputsViewAll', { count: aggregate.outputs.length })}
-                  </button>
-                )}
-              </section>
-            )}
-
-            {/* 2. Subagents */}
-            {hasSubagents && (
-              <section className={css.section} aria-label={tr('aggregate.subagentsTitle')} data-aggregate-section="subagents">
-                <div className={css.sectionHeader}>
-                  <h3 className={css.sectionTitle}>{tr('aggregate.subagentsTitle')}</h3>
-                  {hasMoreSubagents && (
-                    <button type="button" className={css.headerActionBtn} onClick={() => { openExplorerModal('subagents') }}>
-                      {tr('aggregate.subagentsHeaderAll', { count: totalSubagents })}
+          {visibleOutputs.length === 0 ? (
+            <p className={css.emptyRow}>{tr('aggregate.outputsEmpty')}</p>
+          ) : (
+            <>
+              <ul className={css.fileList}>
+                {visibleOutputs.map(item => (
+                  <li key={item.path}>
+                    <button
+                      type="button"
+                      className={css.srow}
+                      title={item.path}
+                      onClick={() => { openRightbarFiles(item.path) }}
+                    >
+                      <span className={css.fileGlyphWrap} aria-hidden="true">
+                        <DocumentGlyph />
+                      </span>
+                      <span className={css.srowText}>{item.name}</span>
                     </button>
-                  )}
-                </div>
+                  </li>
+                ))}
+              </ul>
+              {hasMoreOutputs && (
                 <button
                   type="button"
-                  className={clsx(css.srow, css.subagentSummary)}
-                  aria-expanded={subagentsExpanded}
-                  aria-label={tr(subagentsExpanded ? 'aggregate.subagentsCollapse' : 'aggregate.subagentsExpand')}
-                  onClick={() => { setSubagentsExpanded(prev => !prev) }}
+                  className={css.expandLink}
+                  onClick={() => { openExplorerModal('outputs') }}
                 >
-                  <span className={css.dotRow} aria-hidden="true">
-                    {visibleDots.map(item => (
-                      <span
-                        key={item.id}
-                        data-subagent-dot={item.status}
-                        className={clsx(
-                          css.dot,
-                          item.status === 'running' && css.dotRunning,
-                          item.status === 'completed' && css.dotCompleted,
-                          item.status === 'error' && css.dotError,
-                        )}
-                      />
-                    ))}
-                    {dotOverflow > 0 && <span className={css.dotOverflow}>+{dotOverflow}</span>}
-                  </span>
-                  <span className={clsx(css.srowText, css.subagentCountText)}>{subagentStatSummary}</span>
-                  <span className={css.srowEnd}><ChevronRightGlyph expanded={subagentsExpanded} /></span>
+                  {tr('aggregate.outputsViewAll', { count: aggregate.outputs.length })}
                 </button>
-                {subagentsExpanded && (
-                  <>
-                    <ul className={css.subagentList}>
-                      {visibleInlineSubagents.map(item => renderSubagentRow(item, false))}
-                    </ul>
-                    {hasMoreSubagents && (
-                      <button type="button" className={css.expandLink} onClick={() => { openExplorerModal('subagents') }}>
-                        {tr('aggregate.subagentsViewAll', { count: totalSubagents })}
-                      </button>
-                    )}
-                  </>
-                )}
-              </section>
-            )}
+              )}
+            </>
+          )}
+        </section>
 
-            {/* 3. Memory (+) */}
-            {hasMemoryActivity && (
-              <section className={css.section} aria-label={tr('aggregate.memoryTitle')} data-aggregate-section="memory">
-                <div className={css.sectionHeader}>
-                  <h3 className={css.sectionTitle}>{tr('aggregate.memoryTitle')}</h3>
-                  <button
-                    type="button"
-                    className={css.addButton}
-                    aria-label={tr('aggregate.memoryAdd')}
-                    title={tr('aggregate.memoryAdd')}
-                    onClick={(event) => { openMemoryEntry(event, 'add') }}
-                  >
-                    <PlusGlyph />
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className={css.srow}
-                  data-memory-state="active"
-                  aria-label={memorySummary}
-                  onClick={(event) => { openMemoryEntry(event, 'list') }}
-                >
-                  <span className={css.srowText}>{memorySummary}</span>
-                  <span className={css.srowEnd}><ChevronRightGlyph /></span>
-                </button>
-              </section>
+        {/* 2. Subagents */}
+        <section className={css.section} aria-label={tr('aggregate.subagentsTitle')} data-aggregate-section="subagents">
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{tr('aggregate.subagentsTitle')}</h3>
+            {hasMoreSubagents && (
+              <button
+                type="button"
+                className={css.headerActionBtn}
+                onClick={() => { openExplorerModal('subagents') }}
+              >
+                {tr('aggregate.subagentsHeaderAll', { count: totalSubagents })}
+              </button>
             )}
-
-            {/* 4. Sources */}
-            {hasSources && (
-              <section className={css.section} aria-label={tr('aggregate.sourcesTitle')} data-aggregate-section="sources">
-                <div className={css.sectionHeader}>
-                  <h3 className={css.sectionTitle}>{tr('aggregate.sourcesTitle')}</h3>
-                  {hasMoreSources && (
-                    <button type="button" className={css.headerActionBtn} onClick={() => { openExplorerModal('sources') }}>
-                      {tr('aggregate.sourcesHeaderAll', { count: totalSourcesCount })}
-                    </button>
-                  )}
-                </div>
-                <div className={css.sourcesStack}>
-                  <button
-                    type="button"
-                    className={css.srow}
-                    aria-label={sourcesSummaryLabel}
-                    aria-expanded={aggregate.sources.items.length > 0 ? sourcesExpanded : undefined}
-                    onClick={() => {
-                      if (aggregate.sources.items.length > 0) setSourcesExpanded(prev => !prev)
-                    }}
-                  >
-                    <span className={css.sourceGlyph} aria-hidden="true">
-                      {effectiveWebCount > 0 ? <GlobeGlyph /> : <BookGlyph />}
-                    </span>
-                    <span className={css.srowText}>{sourcesSummaryLabel}</span>
-                    {aggregate.sources.items.length > 0 && (
-                      <span className={css.srowEnd}><ChevronRightGlyph expanded={sourcesExpanded} /></span>
-                    )}
-                  </button>
-                  {sourcesExpanded && aggregate.sources.items.length > 0 && (
-                    <>
-                      <ul className={css.sourceLinkList}>
-                        {visibleInlineSources.map((source) => {
-                          const displayTitle = formatSourceTitle(source, tr)
-                          return (
-                            <li key={source.key}>
-                              {isSafeExternalUrl(source.url) ? (
-                                <a className={css.sourceLink} href={source.url} target="_blank" rel="noopener noreferrer" title={source.url}>
-                                  {displayTitle}
-                                </a>
-                              ) : (
-                                <span className={css.sourceQueryText} title={displayTitle}>{displayTitle}</span>
-                              )}
-                            </li>
-                          )
-                        })}
-                      </ul>
-                      {hasMoreSources && (
-                        <button type="button" className={css.expandLink} onClick={() => { openExplorerModal('sources') }}>
-                          {tr('aggregate.sourcesViewAllMore', { count: aggregate.sources.items.length })}
-                        </button>
+          </div>
+          {totalSubagents === 0 ? (
+            <p className={css.emptyRow}>{tr('aggregate.subagentsEmpty')}</p>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={clsx(css.srow, css.subagentSummary)}
+                aria-expanded={subagentsExpanded}
+                aria-label={tr(subagentsExpanded ? 'aggregate.subagentsCollapse' : 'aggregate.subagentsExpand')}
+                onClick={() => { setSubagentsExpanded(prev => !prev) }}
+              >
+                <span className={css.dotRow} aria-hidden="true">
+                  {visibleDots.map(item => (
+                    <span
+                      key={item.id}
+                      data-subagent-dot={item.status}
+                      className={clsx(
+                        css.dot,
+                        item.status === 'running' && css.dotRunning,
+                        item.status === 'completed' && css.dotCompleted,
+                        item.status === 'error' && css.dotError,
                       )}
-                    </>
+                    />
+                  ))}
+                  {dotOverflow > 0 && <span className={css.dotOverflow}>+{dotOverflow}</span>}
+                </span>
+                <span className={clsx(css.srowText, css.subagentCountText)}>{subagentStatSummary}</span>
+                <span className={css.srowEnd}>
+                  <ChevronRightGlyph expanded={subagentsExpanded} />
+                </span>
+              </button>
+              {subagentsExpanded && (
+                <>
+                  <ul className={css.subagentList}>
+                    {visibleInlineSubagents.map(item => renderSubagentRow(item, false))}
+                  </ul>
+                  {hasMoreSubagents && (
+                    <button
+                      type="button"
+                      className={css.expandLink}
+                      onClick={() => { openExplorerModal('subagents') }}
+                    >
+                      {tr('aggregate.subagentsViewAll', { count: totalSubagents })}
+                    </button>
                   )}
-                </div>
-              </section>
-            )}
+                </>
+              )}
+            </>
+          )}
+        </section>
 
-            {/* 5. Knowledge Base */}
-            {hasKnowledge && (
-              <section className={css.section} aria-label={tr('aggregate.knowledgeTitle')} data-aggregate-section="knowledge">
-                <div className={css.sectionHeader}>
-                  <h3 className={css.sectionTitle}>{tr('aggregate.knowledgeTitle')}</h3>
-                  <button
-                    type="button"
-                    className={css.addButton}
-                    aria-label={tr('aggregate.sourcesOpenKnowledge')}
-                    title={tr('aggregate.sourcesOpenKnowledge')}
-                    onClick={openKnowledgeEntry}
-                  >
-                    <PlusGlyph />
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className={css.srow}
-                  aria-label={knowledgeRowLabel}
-                  onClick={openKnowledgeEntry}
-                >
-                  <span className={css.sourceGlyph} aria-hidden="true"><BookGlyph /></span>
-                  <span className={css.srowText}>{knowledgeRowLabel}</span>
-                  <span className={css.srowEnd}><ChevronRightGlyph /></span>
-                </button>
-              </section>
+        {/* 3. Memory (+) — opens pure Memory popover; + jumps directly into manual add */}
+        <section className={css.section} aria-label={tr('aggregate.memoryTitle')} data-aggregate-section="memory">
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{tr('aggregate.memoryTitle')}</h3>
+            <button
+              type="button"
+              className={css.addButton}
+              aria-label={tr('aggregate.memoryAdd')}
+              title={tr('aggregate.memoryAdd')}
+              onClick={(event) => { openMemoryEntry(event, 'add') }}
+            >
+              <PlusGlyph />
+            </button>
+          </div>
+          <button
+            type="button"
+            className={clsx(css.srow, !hasMemoryActivity && css.srowMuted)}
+            data-memory-state={hasMemoryActivity ? 'active' : 'empty'}
+            aria-label={memorySummary}
+            onClick={(event) => { openMemoryEntry(event, 'list') }}
+          >
+            <span className={css.srowText}>{memorySummary}</span>
+            <span className={css.srowEnd}>
+              <ChevronRightGlyph />
+            </span>
+          </button>
+        </section>
+
+        {/* 4. Sources — calm 1-line empty state; shows real web/KB citations when referenced */}
+        <section className={css.section} aria-label={tr('aggregate.sourcesTitle')} data-aggregate-section="sources">
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{tr('aggregate.sourcesTitle')}</h3>
+            {hasMoreSources && (
+              <button
+                type="button"
+                className={css.headerActionBtn}
+                onClick={() => { openExplorerModal('sources') }}
+              >
+                {tr('aggregate.sourcesHeaderAll', { count: totalSourcesCount })}
+              </button>
             )}
-          </>
-        )}
+          </div>
+          {totalSourcesCount === 0 ? (
+            <p className={css.emptyRow}>{tr('aggregate.sourcesEmpty')}</p>
+          ) : (
+            <div className={css.sourcesStack}>
+              <button
+                type="button"
+                className={css.srow}
+                aria-label={sourcesSummaryLabel}
+                aria-expanded={aggregate.sources.items.length > 0 ? sourcesExpanded : undefined}
+                onClick={() => {
+                  if (aggregate.sources.items.length > 0) setSourcesExpanded(prev => !prev)
+                }}
+              >
+                <span className={css.sourceGlyph} aria-hidden="true">
+                  {effectiveWebCount > 0 ? <GlobeGlyph /> : <BookGlyph />}
+                </span>
+                <span className={css.srowText}>{sourcesSummaryLabel}</span>
+                {aggregate.sources.items.length > 0 && (
+                  <span className={css.srowEnd}>
+                    <ChevronRightGlyph expanded={sourcesExpanded} />
+                  </span>
+                )}
+              </button>
+              {sourcesExpanded && aggregate.sources.items.length > 0 && (
+                <>
+                  <ul className={css.sourceLinkList}>
+                    {visibleInlineSources.map((source) => {
+                      const displayTitle = formatSourceTitle(source, tr)
+                      return (
+                        <li key={source.key}>
+                          {isSafeExternalUrl(source.url) ? (
+                            <a
+                              className={css.sourceLink}
+                              href={source.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={source.url}
+                            >
+                              {displayTitle}
+                            </a>
+                          ) : (
+                            <span className={css.sourceQueryText} title={displayTitle}>{displayTitle}</span>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                  {hasMoreSources && (
+                    <button
+                      type="button"
+                      className={css.expandLink}
+                      onClick={() => { openExplorerModal('sources') }}
+                    >
+                      {tr('aggregate.sourcesViewAllMore', { count: aggregate.sources.items.length })}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* 5. Workspace Knowledge Base — dedicated, transparent entry decoupled from web sources */}
+        <section className={css.section} aria-label={tr('aggregate.knowledgeTitle')} data-aggregate-section="knowledge">
+          <div className={css.sectionHeader}>
+            <h3 className={css.sectionTitle}>{tr('aggregate.knowledgeTitle')}</h3>
+            <button
+              type="button"
+              className={css.addButton}
+              aria-label={tr('aggregate.sourcesOpenKnowledge')}
+              title={tr('aggregate.sourcesOpenKnowledge')}
+              onClick={openKnowledgeEntry}
+            >
+              <PlusGlyph />
+            </button>
+          </div>
+          <button
+            type="button"
+            className={clsx(css.srow, knowledgeFileCount === 0 && css.srowMuted)}
+            aria-label={knowledgeRowLabel}
+            onClick={openKnowledgeEntry}
+          >
+            <span className={css.sourceGlyph} aria-hidden="true">
+              <BookGlyph />
+            </span>
+            <span className={css.srowText}>{knowledgeRowLabel}</span>
+            <span className={css.srowEnd}>
+              <ChevronRightGlyph />
+            </span>
+          </button>
+        </section>
       </div>
     </div>
   )

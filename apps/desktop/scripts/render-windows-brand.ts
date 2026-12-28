@@ -5,19 +5,19 @@ import sharp from 'sharp'
 import { packIco, renderTrayIconEntries, TRAY_ICON_PATHS } from './render-tray-icon.ts'
 
 const APPLICATION_ICONS = ['icon', 'icon-windows', 'icon-macos'] as const
-const WELCOME_WORDMARK = new URL('../renderer/assets/welcome-brand.svg', import.meta.url)
+const INSTALLER_WORDMARK = new URL('../installer/brand-wordmark.svg', import.meta.url)
 const INSTALLER_ASSETS = new URL('../installer/assets/', import.meta.url)
 
 /**
  * Render the existing Avenlo mark and letter outlines at the installer's fixed artwork dimensions.
- * @param wordmark - The welcome SVG, containing the Avenlo mark followed by six letter paths.
+ * @param wordmark - The installer SVG, containing the two mark paths and six letter paths.
  * @param dark - Select the existing installer theme.
  * @param scale - Raster scale for the native page's normal and high-DPI assets.
  * @returns PNG bytes with an alpha channel.
  */
 export async function renderInstallerBrand(wordmark: string, dark: boolean, scale: 1 | 2): Promise<Buffer> {
   const paths = [...wordmark.matchAll(/<path\b[^>]*\sd="([\w\s.,-]+)"[^>]*\/>/gu)].map(match => match[1] ?? '')
-  if (paths.length !== 7 || paths.includes('')) throw new Error('The Avenlo welcome SVG must supply the mark and six letters')
+  if (paths.length !== 8 || paths.includes('')) throw new Error('The Avenlo installer SVG must supply the mark and six letters')
   const outlines = (data: readonly string[]) => data.map(d => `<path d="${d}" fill-rule="evenodd"/>`).join('')
   const palette = dark
     ? { ink: '#f4f6fa', top: '#30333b', bottom: '#22242b' }
@@ -33,11 +33,11 @@ export async function renderInstallerBrand(wordmark: string, dark: boolean, scal
       </filter>
     </defs>
     <circle cx="300" cy="76" r="60" fill="url(#tile)" filter="url(#shadow)"/>
-    <g transform="translate(300 76) scale(4.6) translate(-11.58 -8.52)" fill="${palette.ink}">
-      ${outlines(paths.slice(0, 1))}
+    <g transform="translate(300 76) scale(3.9) translate(-11.58 -12.18)" fill="${palette.ink}">
+      ${outlines(paths.slice(0, 2))}
     </g>
     <g transform="translate(300 174) scale(1.8) translate(-82.7 -12)" fill="${palette.ink}">
-      ${outlines(paths.slice(1))}
+      ${outlines(paths.slice(2))}
     </g>
   </svg>`
   return sharp(Buffer.from(svg), { density: 72 * scale }).png().toBuffer()
@@ -46,7 +46,7 @@ export async function renderInstallerBrand(wordmark: string, dark: boolean, scal
 async function main(): Promise<void> {
   const [icon, wordmark] = await Promise.all([
     readFile(TRAY_ICON_PATHS.source),
-    readFile(WELCOME_WORDMARK, 'utf8'),
+    readFile(INSTALLER_WORDMARK, 'utf8'),
   ])
   await Promise.all([
     ...APPLICATION_ICONS.map(async (name) => {

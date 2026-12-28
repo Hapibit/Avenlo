@@ -2,7 +2,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import graphRemote from '@deepseek-ai/dsh-avenlo-graph/remote'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionBinding, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import { registerAvenloToolViews } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -13,13 +12,10 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import { createElement, lazy, Suspense, type ComponentProps, type JSX } from 'react'
-import { ExecutionGraphButton, type ExecutionGraphButtonInjected } from './ExecutionGraphButton.tsx'
-import { ExecutionGraphTab, type ExecutionGraphTabInjected } from './ExecutionGraphTab.tsx'
 import { GraphButton, type GraphButtonInjected } from './GraphButton.tsx'
 import { GraphIcon } from './GraphIcon.tsx'
 import { GraphSelectionChip } from './GraphSelectionChip.tsx'
 import { GRAPH_TOOLVIEW_REGISTRATIONS } from './graph-toolviews.tsx'
-import { HotInjectDock, type HotInjectDockInjected } from './HotInjectDock.tsx'
 import type { GraphPanel as GraphPanelComponent } from './GraphPanel.tsx'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 import { sendToSession, setSessionDrafter, setSessionSender } from './session-send.ts'
@@ -36,13 +32,6 @@ import {
   DISTILL_GRAPH_EVENT,
   recordPendingDistillContext,
 } from './distill-context.ts'
-import {
-  EXEC_GRAPH_NS,
-  executionGraphEn,
-  executionGraphZh,
-  type ExecutionGraphKey,
-} from './execution-graph-locales.ts'
-import type { HotInjectQueueItemId } from './hot-inject-state.ts'
 import { en, zh, type GraphKey } from './locales.ts'
 import {
   ensureMemoryGraphQueueInstalled,
@@ -70,12 +59,6 @@ export {
 } from './graph-templates.ts'
 
 export {
-  EXEC_GRAPH_NS,
-  executionGraphEn,
-  executionGraphZh,
-  type ExecutionGraphKey,
-} from './execution-graph-locales.ts'
-export {
   computeKvCacheMetrics,
   foldExecutionCapsuleView,
   foldExecutionGraph,
@@ -93,8 +76,6 @@ export {
   type KvCacheMetrics,
   type PositionedExecutionNode,
 } from './execution-graph-model.ts'
-export { ExecutionGraphButton, type ExecutionGraphButtonInjected } from './ExecutionGraphButton.tsx'
-export { ExecutionGraphTab, type ExecutionGraphTabInjected, type ExecutionGraphTabProps } from './ExecutionGraphTab.tsx'
 export {
   GRAPH_TOOLVIEW_REGISTRATIONS,
   GraphPatchToolView,
@@ -104,27 +85,11 @@ export {
   type GraphToolCallViewProps,
   type GraphToolUseDisclosure,
 } from './graph-toolviews.tsx'
-export { HotInjectDock, type HotInjectDockInjected, type HotInjectDockProps } from './HotInjectDock.tsx'
-export {
-  canSubmitHotInject,
-  parseInboxProjection,
-  reconcileRevokeMap,
-  shouldShowHotInjectDock,
-  type HotInjectQueueAction,
-  type HotInjectQueueItem,
-  type HotInjectQueueItemId,
-  type HotInjectRevokeEntry,
-  type HotInjectRevokeMap,
-  type HotInjectSendState,
-} from './hot-inject-state.ts'
 
 /** Locale namespace owned by this plugin. */
 export const NS = 'avenloGraph'
 const TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph'
 const TAB_KIND = 'avenlo-graph'
-const EXEC_TAB_ID = '@deepseek-ai/dsh-client-ui-avenlo-graph:execution-graph'
-const EXEC_TAB_KIND = 'avenlo-execution-graph'
-const HOT_INJECT_SLOT_ID = 'avenlo-hot-inject'
 const PANEL_ID = 'avenlo-graph-panel'
 
 const LazyGraphTab = lazy(() => import('./GraphTab.tsx').then(mod => ({ default: mod.GraphTab })))
@@ -142,8 +107,6 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Graph workbench copy. */
     avenloGraph: GraphKey
-    /** Real-time Execution Graph and HotInject copy. */
-    avenloExecutionGraph: ExecutionGraphKey
   }
 }
 
@@ -303,12 +266,7 @@ function registerGraphUi(ctx: Context): void {
     getThemeColorScheme,
   })
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'avenlo-graph: dictionaries')
-  ctx.effect(
-    () => ctx.locale.register(EXEC_GRAPH_NS, { zh: executionGraphZh, en: executionGraphEn }),
-    'avenlo-execution-graph: dictionaries',
-  )
   const t = ctx.locale.bind(NS)
-  const te = ctx.locale.bind(EXEC_GRAPH_NS)
   setSessionSender(async (sessionId, text) => {
     await ctx.sessions.using(sessionId as SessionId, { source: 'avenloGraph' }, async (reference) => {
       const result = await reference.binding.session.prompt([{ type: 'text', text }], 'queue')
@@ -392,12 +350,6 @@ function registerGraphUi(ctx: Context): void {
     priority: 'builtin',
     title: () => t('title'),
   }), 'avenlo-graph: tab type')
-  ctx.effect(() => ctx.sidebarRightTabs.register({
-    id: EXEC_TAB_ID,
-    kind: EXEC_TAB_KIND,
-    priority: 'builtin',
-    title: () => te('tabTitle'),
-  }), 'avenlo-execution-graph: tab type')
   ctx.effect(() => superviseGraphWrites(ctx, selection, () => t('fileName'), () => {
     ctx.sidebarRight.openTab(TAB_KIND)
   }), 'avenlo-graph: watch Session writes')
@@ -433,60 +385,9 @@ function registerGraphUi(ctx: Context): void {
       window.removeEventListener('avenlo:open-graph-tab', onOpenGraphTab)
     }
   }, 'avenlo-graph: open sidebar on explain distill')
-  const resolveBinding = (sessionId: SessionId): SessionBinding | undefined => (
-    typeof ctx.sessions.binding === 'function' ? ctx.sessions.binding(sessionId) : undefined
-  )
-  const subscribeBinding = (sessionId: SessionId, listener: () => void): (() => void) => {
-    const disposers: Array<() => void> = []
-    if (typeof ctx.sessions.retainInfo === 'function') {
-      disposers.push(ctx.sessions.retainInfo(sessionId).subscribe(listener))
-    }
-    if (typeof ctx.sessions.list.subscribe === 'function') {
-      let prevBinding = resolveBinding(sessionId)
-      disposers.push(ctx.sessions.list.subscribe(() => {
-        const nextBinding = resolveBinding(sessionId)
-        if (nextBinding !== prevBinding) {
-          prevBinding = nextBinding
-          listener()
-        }
-      }))
-    }
-    return () => {
-      for (const dispose of disposers) dispose()
-    }
-  }
-  const resolveSession = (sessionId: SessionId): SessionFace | undefined => resolveBinding(sessionId)?.session
-  const executionGraphInjected = (): ExecutionGraphTabInjected => ({
-    resolveBinding,
-    subscribeBinding,
-  })
-  const hotInjectInjected = (): HotInjectDockInjected => ({
-    resolveSession,
-    sendSteer: async (sessionId: SessionId, text: string) => {
-      const bound = resolveSession(sessionId)
-      if (bound !== undefined) {
-        return bound.prompt([{ type: 'text', text }], 'steer')
-      }
-      return ctx.sessions.using(sessionId, { source: 'avenloGraph' }, reference => (
-        reference.binding.session.prompt([{ type: 'text', text }], 'steer')
-      ))
-    },
-    revokeItem: async (sessionId: SessionId, itemId: HotInjectQueueItemId) => {
-      const bound = resolveSession(sessionId)
-      if (bound !== undefined) {
-        return bound.updateQueue(itemId, { kind: 'remove' })
-      }
-      return ctx.sessions.using(sessionId, { source: 'avenloGraph' }, reference => (
-        reference.binding.session.updateQueue(itemId, { kind: 'remove' })
-      ))
-    },
-  })
   ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS, inject: selectionInjected,
   }, GraphTabEntry))
-  ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-    name: 'sidebar.right.pane.tab', key: EXEC_TAB_ID, locale: EXEC_GRAPH_NS, inject: executionGraphInjected,
-  }, ExecutionGraphTab))
   // A left-sidebar entry above More, opening the same workbench on the main column.
   const currentSession = ctx.uiSession.adapter.current
   const mountedSession = {
@@ -503,26 +404,14 @@ function registerGraphUi(ctx: Context): void {
     openGraph: () => { ctx.sidebarRight.openTab(TAB_KIND) },
     t: (key: GraphKey) => t(key),
   })
-  const injectExecutionButton = (): ExecutionGraphButtonInjected => ({
-    openExecutionGraph: () => { ctx.sidebarRight.openTab(EXEC_TAB_KIND) },
-    t: (key: ExecutionGraphKey) => te(key),
-  })
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities', id: 'avenlo-graph-entry', order: -7, locale: NS,
     inject: injectButton,
   }, GraphButton))
-  ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-    name: 'conversation.session.header.utilities', id: 'avenlo-execution-graph-entry', order: -5, locale: EXEC_GRAPH_NS,
-    inject: injectExecutionButton,
-  }, ExecutionGraphButton))
   // A compact, session-scoped reminder of the selection already projected to the model.
   ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
     name: 'conversation.input.left', id: 'avenlo-graph-selection', order: 26, locale: NS,
     inject: selectionInjected,
   }, GraphSelectionChip))
-  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-    name: 'conversation.composer.dock', id: HOT_INJECT_SLOT_ID, order: 10, locale: EXEC_GRAPH_NS,
-    inject: hotInjectInjected,
-  }, HotInjectDock))
   registerAvenloToolViews(ctx.slots, NS, GRAPH_TOOLVIEW_REGISTRATIONS)
 }

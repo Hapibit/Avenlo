@@ -20,7 +20,7 @@ import { resolveWindowsPackageSettings } from './windows-package-settings.mjs'
 import { packagingErrorDetails, packagingStep } from './packaging-step.mjs'
 import { notarizeMacOS } from './notarize-macos.mjs'
 import { resolveMacOSNotarizationEnvironment } from './desktop-release-environment.mjs'
-import { DESKTOP_BUILD_VERSION_ENV, resolveDesktopBuildVersion, validateDesktopBuildVersion } from './desktop-build-version.mjs'
+import { DESKTOP_APP_VERSION_ENV, DESKTOP_BUILD_VERSION_ENV, resolveDesktopBuildVersion, validateDesktopAppVersion, validateDesktopBuildVersion } from './desktop-build-version.mjs'
 import { suggestDesktopBuildVersion } from './desktop-build-version-discovery.ts'
 import { desktopBuildCommitEnvironment, readDesktopBuildCommit, resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
 import { hasDotnetSdk, requireDesktopToolchain } from './desktop-toolchain-preflight.ts'
@@ -214,6 +214,8 @@ interface DesktopPackageInvocation {
   readonly check: boolean
   /** Build identifier to publish under, when this build does not publish the product version. */
   readonly requestedBuildVersion: string | undefined
+  /** Installed-app version for an unsigned build that differs from the bundled dsh product version. */
+  readonly appVersion: string | undefined
 }
 
 function hostTargetName(platform: NodeJS.Platform, arch: string): DesktopBuildTarget {
@@ -246,6 +248,7 @@ export function parseDesktopPackageInvocation(
       'skip-notarization': { type: 'boolean', default: false },
       check: { type: 'boolean', default: false },
       'build-version': { type: 'string' },
+      'app-version': { type: 'string' },
     },
   })
   if (positionals.length > 1) throw new Error('desktop package: expected at most one target')
@@ -258,6 +261,13 @@ export function parseDesktopPackageInvocation(
   if (values['build-version'] !== undefined && (requestedBuildVersion === undefined || requestedBuildVersion === '')) {
     throw new Error('desktop package: --build-version requires a value')
   }
+  const appVersion = values['app-version']?.trim()
+  if (values['app-version'] !== undefined && (appVersion === undefined || appVersion === '')) {
+    throw new Error('desktop package: --app-version requires a value')
+  }
+  if (appVersion !== undefined && (!values.unsigned || values['prepare-only'])) {
+    throw new Error('desktop package: --app-version requires an unsigned build without --prepare-only')
+  }
   return {
     target: resolveDesktopPackageTarget(name, hostPlatform, hostArch),
     directory: values.dir,
@@ -266,6 +276,7 @@ export function parseDesktopPackageInvocation(
     skipNotarization: values['skip-notarization'],
     check: values.check,
     requestedBuildVersion,
+    appVersion,
   }
 }
 
@@ -367,14 +378,16 @@ async function main(): Promise<void> {
   // argument; the environment variable below only carries it to the child processes that build.
   const buildVersion = await resolveRequestedBuildVersion(invocation, productVersion, environment)
   environment[DESKTOP_BUILD_VERSION_ENV] = buildVersion
+  const appVersion = invocation.appVersion === undefined ? undefined : validateDesktopAppVersion(invocation.appVersion)
+  if (appVersion !== undefined) environment[DESKTOP_APP_VERSION_ENV] = appVersion
   const toolchainEnv = { ...environment, DSH_DESKTOP_TARGET_ARCH: target.arch }
   if (invocation.check) {
     validateDesktopPackageEnvironment(environment, target, invocation)
     await requireDesktopToolchain(target.platform, toolchainEnv, { unsigned: invocation.unsigned })
-    process.stdout.write(`desktop package: ${target.name} would build ${buildVersion}; local configuration and toolchain valid, signing and notarization were not attempted\n`)
+    process.stdout.write(`desktop package: ${target.name} would build ${buildVersion}${appVersion === undefined ? '' : ` with app version ${appVersion}`}; local configuration and toolchain valid, signing and notarization were not attempted\n`)
     return
   }
-  process.stdout.write(`desktop package: ${target.name} builds ${buildVersion}${buildVersion === productVersion ? '' : ` for product version ${productVersion}`}\n`)
+  process.stdout.write(`desktop package: ${target.name} builds ${buildVersion}${buildVersion === productVersion ? '' : ` for product version ${productVersion}`}${appVersion === undefined ? '' : ` with app version ${appVersion}`}\n`)
   const packaged = readDesktopBuildCommit(REPOSITORY_ROOT)
   Object.assign(environment, desktopBuildCommitEnvironment(packaged))
   const secrets = Object.entries(environment).filter(([name]) => /KEY|SECRET|TOKEN|PASSWORD|APPLE_ID/iu.test(name)).map(([, value]) => value ?? '')

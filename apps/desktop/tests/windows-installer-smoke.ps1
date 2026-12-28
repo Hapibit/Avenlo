@@ -60,10 +60,15 @@ function Click-Control([Diagnostics.Process]$Process, [string]$Text) {
 function Dismiss([Diagnostics.Process]$Process, [string]$Text) {
     $control = Wait-Control $Process $Text -Dialog
     $dialog = [InstallerCapture]::TopLevel($control)
-    [InstallerCapture]::Click([InstallerCapture]::GetDlgItem($dialog, 2))
+    $dismissButton = [InstallerCapture]::GetDlgItem($dialog, 2)
+    if (-not [InstallerCapture]::IsWindowVisible($dismissButton)) {
+        $dismissButton = [InstallerCapture]::GetDlgItem($dialog, 1)
+    }
+    if (-not [InstallerCapture]::IsWindowVisible($dismissButton)) { throw "No visible Cancel or OK button for '$Text'" }
+    [InstallerCapture]::Click($dismissButton)
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ([InstallerCapture]::IsWindow($dialog)) {
-        if ($timer.Elapsed.TotalSeconds -gt 10) { throw 'Dialog did not close' }
+        if ($timer.Elapsed.TotalSeconds -gt 10) { throw "Dialog did not close: $Text" }
         Start-Sleep -Milliseconds 25
     }
 }

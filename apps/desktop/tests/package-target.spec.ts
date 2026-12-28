@@ -73,6 +73,18 @@ describe('desktop package target', () => {
       .toThrow(/--build-version requires a value/u)
   })
 
+  it('parses an installed-app version only for unsigned builds that are not preparation-only', () => {
+    expect(parseDesktopPackageInvocation(['win-x64', '--unsigned', '--app-version', '2.0.0'], 'win32', 'x64'))
+      .toMatchObject({ appVersion: '2.0.0', unsigned: true })
+    expect(parseDesktopPackageInvocation(['win-x64', '--unsigned'], 'win32', 'x64').appVersion).toBeUndefined()
+    expect(parseDesktopPackageInvocation(['win-x64', '--unsigned', '--', '--app-version', '2.0.0'], 'win32', 'x64').appVersion)
+      .toBe('2.0.0')
+    expect(() => parseDesktopPackageInvocation(['win-x64', '--unsigned', '--app-version', '  '], 'win32', 'x64'))
+      .toThrow(/--app-version requires a value/u)
+    expect(() => parseDesktopPackageInvocation(['win-x64', '--app-version', '2.0.0'], 'win32', 'x64'))
+      .toThrow(/--app-version requires an unsigned build/u)
+  })
+
   it('keeps electron-builder publishing disabled for the separate validated upload', () => {
     const target = resolveDesktopPackageTarget('mac-arm64', 'darwin', 'arm64')
     expect(desktopElectronBuilderArguments(target, false)).toEqual([

@@ -802,7 +802,7 @@ describe('Graph Workbench UX, subgraphs, autosave, and Client Integration', () =
 
     try {
       await ctx.plugin(graphUi)
-      await vi.waitFor(() => { expect(registerTab).toHaveBeenCalledTimes(2) })
+      await vi.waitFor(() => { expect(registerTab).toHaveBeenCalledTimes(1) })
       const inputLeftEntries = ctx.slots.entries('conversation.input.left')
       expect(inputLeftEntries.some(entry => entry.options.id === 'avenlo-graph-input')).toBe(false)
       expect(inputLeftEntries.map(entry => entry.component)).toEqual([GraphSelectionChip])

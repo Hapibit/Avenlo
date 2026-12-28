@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DESKTOP_APP_VERSION_ENV,
   DESKTOP_BUILD_VERSION_ENV,
   desktopBuildVersionPrefix,
+  resolveDesktopAppVersion,
   resolveDesktopBuildVersion,
+  validateDesktopAppVersion,
   validateDesktopBuildVersion,
 } from '../scripts/desktop-build-version.mjs'
 
@@ -62,4 +65,28 @@ describe('desktop build version', () => {
     'opens %s build versions with %s', (productVersion, prefix) => {
       expect(desktopBuildVersionPrefix(productVersion)).toBe(prefix)
     })
+})
+
+describe('desktop app version override', () => {
+  it('publishes the build version when no override is present', () => {
+    expect(resolveDesktopAppVersion({}, PRERELEASE)).toBe(PRERELEASE)
+    expect(resolveDesktopAppVersion({ [DESKTOP_APP_VERSION_ENV]: '  ' }, PRERELEASE)).toBe(PRERELEASE)
+  })
+
+  it('accepts an installed-app version on another release line', () => {
+    expect(resolveDesktopAppVersion({ [DESKTOP_APP_VERSION_ENV]: '2.0.0' }, PRERELEASE)).toBe('2.0.0')
+    expect(resolveDesktopAppVersion({ [DESKTOP_APP_VERSION_ENV]: '2.0.0-rc.1' }, PRERELEASE)).toBe('2.0.0-rc.1')
+  })
+
+  it('normalizes what the installer carries, as the build version does', () => {
+    expect(validateDesktopAppVersion('v2.0.0')).toBe('2.0.0')
+  })
+
+  it.each(['', 'nightly', '2.0'])('rejects %j as an app version', (appVersion) => {
+    expect(() => validateDesktopAppVersion(appVersion)).toThrow(/is not a version/u)
+  })
+
+  it('rejects build metadata, which does not affect updater precedence', () => {
+    expect(() => validateDesktopAppVersion('2.0.0+build')).toThrow(/build metadata/u)
+  })
 })

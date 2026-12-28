@@ -55,4 +55,17 @@ describe('packaged runtime verification', () => {
     await config.afterPack(CONTEXT as never)
     expect(verifyDesktopRuntime.mock.calls[0]?.[1]).toBe(productVersion)
   })
+
+  it('lets an installed-app version change the installer version without changing the runtime version', async () => {
+    const productVersion = (JSON.parse(
+      await import('node:fs/promises').then(async fs => fs.readFile(new URL('../package.json', import.meta.url), 'utf8')),
+    ) as { version: string }).version
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    verifyDesktopRuntime.mockClear()
+    const config = createElectronBuilderConfig(
+      { ...ENVIRONMENT, DSH_DESKTOP_APP_VERSION: '2.0.0' }, 'win32', 'x64')
+    expect(config.extraMetadata).toMatchObject({ version: '2.0.0' })
+    await config.afterPack(CONTEXT as never)
+    expect(verifyDesktopRuntime.mock.calls[0]?.[1]).toBe(productVersion)
+  })
 })

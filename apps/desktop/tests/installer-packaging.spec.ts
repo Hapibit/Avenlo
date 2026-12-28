@@ -143,6 +143,28 @@ describe('installer preparation preserves application dependencies', () => {
     expect(config.artifactName).toBe('Avenlo-${version}-${os}-${arch}-unsigned.${ext}')
   })
 
+  it('uses the custom folder picker and the current build’s installer assets for NSIS', async () => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const buildRoot = resolve('custom avenlo build')
+    const config = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_BUILD_ROOT: buildRoot,
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+    }, 'win32', 'x64')
+    const ui = join(buildRoot, 'targets', 'win-x64', 'installer-ui')
+    expect(config.win.target).toEqual(['nsis'])
+    expect(config.nsis).toMatchObject({
+      oneClick: false, allowToChangeInstallationDirectory: false, include: join(ui, 'avenlo-installer.nsh'),
+    })
+    await config.beforeBuild()
+    expect(write).toHaveBeenCalledWith(config.nsis.include, expect.stringContaining(`!define INSTALLER_BUILD_DIR "${ui}"`), 'utf8')
+    const page = readFileSync(new URL('../installer/pages.nsh', import.meta.url), 'utf8')
+    expect(page).toContain('${NSD_OnClick} $InstallerChoose InstallerExpandPath')
+    expect(page).toContain('${NSD_OnClick} $InstallerBrowse InstallerBrowsePath')
+  })
+
   it('supports DSH_DESKTOP_WIN_TARGET=msi, DSH_DESKTOP_BUILD_ROOT, Avenlo branding, and OCR/pet packaging', async () => {
     execute.mockClear()
     write.mockClear()

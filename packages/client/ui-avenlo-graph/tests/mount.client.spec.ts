@@ -7,12 +7,9 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { RemoteResult, RemoteStreamHandle, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { describe, expect, it, vi } from 'vitest'
-import { ExecutionGraphButton } from '../src/client/ExecutionGraphButton.tsx'
-import { ExecutionGraphTab } from '../src/client/ExecutionGraphTab.tsx'
 import { GraphButton } from '../src/client/GraphButton.tsx'
 import { GraphIcon } from '../src/client/GraphIcon.tsx'
 import { GraphSelectionChip } from '../src/client/GraphSelectionChip.tsx'
-import { HotInjectDock } from '../src/client/HotInjectDock.tsx'
 import * as graphUi from '../src/client/index.ts'
 import type { GraphSelectionRemote } from '../src/client/selection-remote.ts'
 import { draftInSession } from '../src/client/session-send.ts'
@@ -211,7 +208,7 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
     } } as never)
     try {
       await f.ctx.plugin(graphUi)
-      await vi.waitFor(() => { expect(f.registerTabType).toHaveBeenCalledTimes(2) })
+      await vi.waitFor(() => { expect(f.registerTabType).toHaveBeenCalledTimes(1) })
       await expect(draftInSession('edit-draft', 'Edit instructions', { allowSendFallback: false })).rejects.toThrow(/composer.*draft/u)
       expect(requestDraftInitialization).toHaveBeenCalledOnce()
       expect(f.sessionPrompt).not.toHaveBeenCalled()
@@ -226,7 +223,6 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
       await vi.waitFor(() => {
         expect(f.events).toEqual([
           `mount:${graphRemote.package}`,
-          'register:tab-type',
           'register:tab-type',
         ])
       })
@@ -300,36 +296,22 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
         .find(entry => entry.component === GraphIcon)
       expect(navIcon).toBeDefined()
 
-      // Verify ExecutionGraphTab, ExecutionGraphButton, and HotInjectDock registrations coexist cleanly.
-      const execTabEntry = f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab')
-        .find(entry => entry.component === ExecutionGraphTab)
-      expect(execTabEntry).toBeDefined()
-      const execHeaderButton = f.ctx.slots.entries('conversation.session.header.utilities')
-        .find(entry => entry.component === ExecutionGraphButton)
-      expect(execHeaderButton).toBeDefined()
-      expect(execHeaderButton?.options.order).toBe(-5)
-      const execButtonInjected = Reflect.apply(execHeaderButton!.inject!, undefined, []) as { openExecutionGraph(): void }
-      execButtonInjected.openExecutionGraph()
-      expect(f.openTab).toHaveBeenCalledWith('avenlo-execution-graph')
-      const hotInjectEntry = f.ctx.slots.entries('conversation.composer.dock')
-        .find(entry => entry.component === HotInjectDock)
-      expect(hotInjectEntry).toBeDefined()
+      // The main conversation surface carries only the graph workbench entries.
+      expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab')).toHaveLength(1)
+      expect(f.ctx.slots.entries('conversation.session.header.utilities')
+        .filter(entry => entry.options.id === 'avenlo-execution-graph-entry')).toHaveLength(0)
+      expect(f.ctx.slots.entries('conversation.composer.dock')).toHaveLength(0)
 
       // Dispose plugin and verify reverse-order teardown and full slot withdrawal.
       await fiber.dispose()
       expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab').some(entry => entry.options.key === '@deepseek-ai/dsh-client-ui-avenlo-graph')).toBe(false)
-      expect(f.ctx.slots.entriesOfSlot('sidebar.right.pane.tab').some(entry => entry.component === ExecutionGraphTab)).toBe(false)
       expect(f.ctx.slots.entriesOfSlot('main').some(entry => entry.options.key === 'avenlo-graph-panel')).toBe(false)
       expect(f.ctx.slots.entries('conversation.input.left').some(entry => entry.component === GraphSelectionChip)).toBe(false)
-      expect(f.ctx.slots.entries('conversation.composer.dock').some(entry => entry.component === HotInjectDock)).toBe(false)
       expect(f.ctx.slots.entries('conversation.session.header.utilities').some(entry => entry.component === GraphButton)).toBe(false)
-      expect(f.ctx.slots.entries('conversation.session.header.utilities').some(entry => entry.component === ExecutionGraphButton)).toBe(false)
       expect(f.ctx.slots.entriesOfSlot('sidebar.panellist').some(entry => entry.component === GraphIcon)).toBe(false)
       expect(f.events).toEqual([
         `mount:${graphRemote.package}`,
         'register:tab-type',
-        'register:tab-type',
-        'dispose:tab-type',
         'dispose:tab-type',
         `dispose:${graphRemote.package}`,
       ])
@@ -496,7 +478,7 @@ describe('ui-avenlo-graph Cordis mount and remote:avenloGraph injection', () => 
     try {
       const fiber = f.ctx.plugin(graphUi)
       await fiber
-      await vi.waitFor(() => { expect(f.registerTabType).toHaveBeenCalledTimes(2) })
+      await vi.waitFor(() => { expect(f.registerTabType).toHaveBeenCalledTimes(1) })
       win.dispatchEvent(new CustomEvent('avenlo-explain:distill-graph', {
         detail: { sessionId: 'sess-distill-1', title: '状态转移实验', state: 'step=2, lr=0.1' },
       }))
