@@ -18,7 +18,12 @@ import {
   joinNonCompanionText, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
-import { inferRecallQueryDomain } from './retrieval-harness.ts'
+import { CORE_UPDATE_HEADER } from './prestep-token-budget.ts'
+import {
+  buildPitfallGuidanceDelta, extractRecentlyFailedToolsFromMessages, filterCoreUpdateEntriesForActiveKbTurn,
+  getOptionalAvenloKnowledge, trimPreRecallForActiveKbTurn,
+} from './procedural-skill-lifecycle.ts'
+import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, inferRecallQueryDomain } from './retrieval-harness.ts'
 import { isSkydiveContinuation } from './sources.ts'
 import type { MemoryStore } from './store.ts'
 import { detectScopedHitContradictions } from './store-health.ts'
@@ -295,9 +300,61 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         rootProj, maxInvalidationDelta: MAX_INVALIDATION_DELTA, maxCoreUpdateDelta: MAX_CORE_UPDATE_DELTA,
       })
     const {
-      invalidationBlock, coreUpdateBlock, coreUpdateEntries, effectiveDeliveredIds, effectiveTruncatedIds,
+      invalidationBlock, effectiveDeliveredIds, effectiveTruncatedIds,
       pendingRemovedIds, pendingClearedInvalidationIds, pendingAddedEntries,
     } = deltaState
+    const hasActiveKbTurn = getOptionalAvenloKnowledge(ctx)?.hasActiveKbTurnContext?.(String(agent.session.id)) === true
+    const surfaceMessages = agent.session.deriveMessages()
+    const recentlyFailedTools = extractRecentlyFailedToolsFromMessages(
+      surfaceMessages.length > 0 ? surfaceMessages : messages,
+    )
+    const pitfallExcludeIds = new Set<MemoryId>(
+      recentlyFailedTools.length > 0 ? [] : (rootProj?.deliveredCoreIds ?? []),
+    )
+    if (view.mutedIds !== undefined) for (const mutedId of view.mutedIds) pitfallExcludeIds.add(mutedId)
+    const pitfallGuidance = currentLens === 'incognito'
+      ? { block: '', ids: [] as readonly MemoryId[] }
+      : buildPitfallGuidanceDelta({
+        lens: currentLens,
+        query: latestUserText,
+        recentlyFailedTools,
+        approvedRecords: store.listApproved(view),
+        excludeIds: pitfallExcludeIds,
+        hasWorkspace: view.workspaceId !== undefined,
+        isPinned: id => store.isPinned(id),
+        utilityScoreOf: id => store.utilityScoreOf(id),
+        isCodeDrifted: rec => store.isRecordCodeDrifted(rec),
+        circuitBreakScore: AUTO_RECALL_CIRCUIT_BREAK_SCORE,
+      })
+    const pitfallIdSet = new Set<MemoryId>(pitfallGuidance.ids)
+    const dedupedCoreUpdateEntries = pitfallIdSet.size > 0
+      ? deltaState.coreUpdateEntries.filter(entry => !pitfallIdSet.has(entry.id))
+      : deltaState.coreUpdateEntries
+    const dedupedCoreUpdateBlock = pitfallIdSet.size === 0
+      ? deltaState.coreUpdateBlock
+      : dedupedCoreUpdateEntries.length === 0
+        ? ''
+        : `<memory_update>\n${CORE_UPDATE_HEADER}\n${dedupedCoreUpdateEntries.map(e => e.line).join('\n')}\n</memory_update>`
+    const filteredCoreUpdate = hasActiveKbTurn && dedupedCoreUpdateEntries.length > 0
+      ? filterCoreUpdateEntriesForActiveKbTurn({
+        entries: dedupedCoreUpdateEntries,
+        getRecord: id => store.get(id, view),
+        isPinned: id => store.isPinned(id),
+        utilityScoreOf: id => store.utilityScoreOf(id),
+      })
+      : { entries: dedupedCoreUpdateEntries, block: dedupedCoreUpdateBlock }
+    const coreUpdateEntries = filteredCoreUpdate.entries
+    const coreUpdateBlock = filteredCoreUpdate.block
+    const filteredCoreUpdateIdSet = new Set<MemoryId>(coreUpdateEntries.map(entry => entry.id))
+    const kbDroppedCoreIds = new Set<MemoryId>()
+    if (hasActiveKbTurn) {
+      for (const entry of dedupedCoreUpdateEntries) {
+        if (!filteredCoreUpdateIdSet.has(entry.id)) {
+          kbDroppedCoreIds.add(entry.id)
+          effectiveDeliveredIds.delete(entry.id)
+        }
+      }
+    }
 
     let studyDue = '', v3Block = ''
     let recallExecuted = false, rawRecalledBlock = ''
@@ -311,6 +368,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       const recallLimit = store.getHarnessKnobs(inferRecallQueryDomain(recallQuery)).recommendedLimit
       const nonTruncatedDelivered = new Set<MemoryId>()
       for (const id of effectiveDeliveredIds) if (!effectiveTruncatedIds.has(id)) nonTruncatedDelivered.add(id)
+      for (const id of pitfallGuidance.ids) nonTruncatedDelivered.add(id)
       if (view.mutedIds !== undefined) for (const mutedId of view.mutedIds) nonTruncatedDelivered.add(mutedId)
       const recalledOutcome = await store.renderRecalledContextAsyncDetailed(
         agent.session.id, visibleSeqs, recallQuery, view, undefined, recallLimit, maxRecentBytes, combinedSignal,
@@ -321,6 +379,18 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       recallExecuted = true
       rawRecalledBlock = recalledOutcome.text
       rawRecalledIds = recalledOutcome.ids
+      if (hasActiveKbTurn && rawRecalledBlock.length > 0) {
+        const trimmedKbRecall = trimPreRecallForActiveKbTurn({
+          recalledBlock: rawRecalledBlock,
+          recalledIds: rawRecalledIds,
+          topScore: recalledOutcome.topScore,
+          getRecord: id => store.get(id, view),
+          isPinned: id => store.isPinned(id),
+          utilityScoreOf: id => store.utilityScoreOf(id),
+        })
+        rawRecalledBlock = trimmedKbRecall.block
+        rawRecalledIds = trimmedKbRecall.ids
+      }
       studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
         ? store.renderDueStudyContext(view, 3) : ''
 
@@ -372,10 +442,25 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       }
     }
 
+    if (pitfallGuidance.ids.length > 0) {
+      const readOnlyStep = isAgentInReadOnlyPlanMode(ctx, agent)
+      if (rootProj !== undefined) for (const id of pitfallGuidance.ids) rootProj.deliveredRecalledIds.add(id)
+      recordSessionSearchHits(agent.session.id, pitfallGuidance.ids)
+      const prevPending = pendingTurnRecalledIdsBySession.get(agent.session.id) ?? []
+      touchLruMap(
+        pendingTurnRecalledIdsBySession,
+        agent.session.id,
+        [...new Set([...pitfallGuidance.ids, ...prevPending])].slice(0, 5),
+        256,
+      )
+      if (!readOnlyStep) addHelpfulCandidates(agent.session.id, pitfallGuidance.ids)
+    }
+
+    const coreDeltaInner = [invalidationBlock, budgeted.coreUpdateBlock, pitfallGuidance.block].filter(Boolean).join('\n')
+    const memoryDeltaBlock = coreDeltaInner.length > 0 ? `<memory_delta>\n${coreDeltaInner}\n</memory_delta>` : ''
     const injectedText = [
       policyBlock,
-      invalidationBlock,
-      budgeted.coreUpdateBlock,
+      memoryDeltaBlock,
       budgeted.recalledBlock,
       budgeted.studyDueBlock,
       budgeted.v3Block,
@@ -386,10 +471,10 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       source: budgeted.recalledBlock.length > 0
         ? { kind: pluginName, form: 'recall' } : { kind: pluginName, form: 'notice', summary: 'root core memory delta' },
     })
-    const coreUpdateIdSet = new Set<MemoryId>(coreUpdateEntries.map(entry => entry.id))
-    const keptCoreUpdateIdSet = new Set<MemoryId>(budgeted.keptCoreUpdateIds)
+    const coreUpdateIdSet = new Set<MemoryId>(deltaState.coreUpdateEntries.map(entry => entry.id))
+    const keptCoreUpdateIdSet = new Set<MemoryId>([...budgeted.keptCoreUpdateIds, ...pitfallIdSet])
     const deliveredAddedEntries = pendingAddedEntries.filter(
-      entry => !coreUpdateIdSet.has(entry.id) || keptCoreUpdateIdSet.has(entry.id),
+      entry => !kbDroppedCoreIds.has(entry.id) && (!coreUpdateIdSet.has(entry.id) || keptCoreUpdateIdSet.has(entry.id)),
     )
     const hasPendingRootDelta = pendingRemovedIds.length > 0
       || pendingClearedInvalidationIds.length > 0

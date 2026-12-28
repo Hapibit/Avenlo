@@ -304,45 +304,45 @@ export interface ObservationToolControllerContract {
 }
 
 const ANNOTATE_ONLY_PARAMETERS = {
-  annotation_shape: { type: 'string', enum: ['circle', 'arrow', 'box', 'step_pin'], description: 'annotate：点击穿透标注形状。' },
-  annotation_accent: { type: 'string', enum: ['sky', 'amber', 'emerald', 'rose'], description: 'annotate：标注高亮色。' },
-  annotation_step: { type: 'number', description: 'annotate：步骤序号（1–9）。' },
-  annotation_note: { type: 'string', description: 'annotate：简短指引文字（<=80 字）。' },
-  from_x: { type: 'number', description: 'annotate(arrow) 起点 X。' },
-  from_y: { type: 'number', description: 'annotate(arrow) 起点 Y。' },
+  annotation_shape: { type: 'string', enum: ['circle', 'arrow', 'box', 'step_pin'], description: '标注形状。' },
+  annotation_accent: { type: 'string', enum: ['sky', 'amber', 'emerald', 'rose'], description: '标注高亮色。' },
+  annotation_step: { type: 'number', description: '步骤序号（1–9）。' },
+  annotation_note: { type: 'string', description: '指引文字（<=80字）。' },
+  from_x: { type: 'number', description: 'arrow 起点 X。' },
+  from_y: { type: 'number', description: 'arrow 起点 Y。' },
 } as const
 
 const PRESS_KEY_EXAMPLES: string[] = ['Enter', 'Escape', 'Tab', 'Space', 'PageDown', 'ArrowDown', 'F5']
 
 const ATOMIC_ACT_SHARED_PARAMETERS = {
-  target: { type: 'string', description: '目标窗口标题、进程名或 "screen"（默认 "screen"，传 element_id 时默认继承其窗口）。' },
-  element_id: { type: 'string', description: '最近一次 uiTree 的控件编号（如 "e3"），自动解析坐标或 UIA 选择器。' },
-  element_token: { type: 'string', description: 'cua-driver 快照返回的实时元素句柄令牌。' },
-  snapshot_id: { type: 'string', description: '与 element_token 绑定的 UIA 快照 ID。' },
-  from_zoom: { type: 'boolean', description: '坐标是否来自 avenlo_observe_zoom 局部放大图。' },
-  zoom_id: { type: 'string', description: 'avenlo_observe_zoom 返回的局部放大标识 zoomId。' },
-  delivery_mode: { type: 'string', enum: ['background', 'foreground'], description: '投递模式：Windows 默认 "foreground"；不抢焦点可设为 "background"。' },
-  x: { type: 'number', description: 'click/hover/drag 起点或 scroll 横坐标。' },
-  y: { type: 'number', description: 'click/hover/drag 起点或 scroll 纵坐标。' },
-  to_x: { type: 'number', description: 'drag 终点横坐标。' },
-  to_y: { type: 'number', description: 'drag 终点纵坐标。' },
-  coordinate_space: { type: 'string', enum: ['screen', 'image'], description: '坐标系：默认 "screen"（物理屏幕/UIA）；截图 PNG 像素须传 "image"。' },
-  button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按键，默认 left。' },
-  delta_x: { type: 'number', description: 'scroll 水平滚轮格数（每格 120）。' },
-  delta_y: { type: 'number', description: 'scroll 垂直滚轮格数（正上负下，每格 120）。' },
-  text: { type: 'string', description: 'type_text 输入或 set_value 写入 UIA 的文本。' },
+  target: { type: 'string', description: '目标窗口标题、进程名或 "screen"（默认）。' },
+  element_id: { type: 'string', description: 'uiTree 控件编号（如 "e3"）。' },
+  element_token: { type: 'string', description: 'cua-driver 实时元素令牌。' },
+  snapshot_id: { type: 'string', description: 'element_token 对应的快照 ID。' },
+  from_zoom: { type: 'boolean', description: '坐标是否来自 zoom 放大图。' },
+  zoom_id: { type: 'string', description: 'zoom 返回的 zoomId。' },
+  delivery_mode: { type: 'string', enum: ['background', 'foreground'], description: '投递模式：默认 "foreground"；不抢焦点用 "background"。' },
+  x: { type: 'number', description: '操作横坐标。' },
+  y: { type: 'number', description: '操作纵坐标。' },
+  to_x: { type: 'number', description: 'drag 终点 X。' },
+  to_y: { type: 'number', description: 'drag 终点 Y。' },
+  coordinate_space: { type: 'string', enum: ['screen', 'image'], description: '默认 "screen"；截图像素传 "image"。' },
+  button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标键，默认 left。' },
+  delta_x: { type: 'number', description: '水平滚轮格数（每格 120）。' },
+  delta_y: { type: 'number', description: '垂直滚轮格数（正上负下）。' },
+  text: { type: 'string', description: 'type_text / set_value 文本。' },
   key: {
     type: 'string',
     examples: PRESS_KEY_EXAMPLES,
-    description: 'press_key 单键名（Enter/Escape/Tab/Space/Backspace/Delete/Home/End/PageUp/PageDown/Arrow*/F1–F16 或单字符；组合键如 Ctrl+S 用 hotkey+keys）。',
+    description: '单键名（Enter/Escape/Tab/Space/PageUp/PageDown/Arrow*/F1–F16；组合键如 Ctrl+S 用 hotkey）。',
   },
-  keys: { type: 'array', items: { type: 'string' }, description: 'hotkey 顺序按下并反向释放的 1–5 个按键（如 ["Ctrl","Shift","S"]）。' },
-  url: { type: 'string', description: 'open_url 在默认浏览器打开的公网 https:// 网址。' },
-  duration_ms: { type: 'integer', description: 'wait 等待毫秒数（整数 50..5000，可中断）。' },
-  automation_id: { type: 'string', description: 'invoke_element / set_value 目标 UIA AutomationId（<=120 字符）。' },
-  name: { type: 'string', description: 'invoke_element / set_value 目标可访问名称（<=120 字符）。' },
-  control_type: { type: 'string', description: 'invoke_element / set_value 控件角色过滤（如 "button"、"edit"）。' },
-  pattern: { type: 'string', enum: ['invoke', 'toggle', 'select', 'expand'], description: 'invoke_element 指定的 UIA 交互 Pattern。' },
+  keys: { type: 'array', items: { type: 'string' }, description: 'hotkey 1–5 键数组（如 ["Ctrl","Shift","S"]）。' },
+  url: { type: 'string', description: 'open_url 公网 https:// 网址。' },
+  duration_ms: { type: 'integer', description: 'wait 毫秒数（50..5000）。' },
+  automation_id: { type: 'string', description: 'UIA AutomationId（<=120字）。' },
+  name: { type: 'string', description: 'UIA 可访问名（<=120字）。' },
+  control_type: { type: 'string', description: 'UIA 角色过滤（如 button/edit）。' },
+  pattern: { type: 'string', enum: ['invoke', 'toggle', 'select', 'expand'], description: 'invoke_element 交互 Pattern。' },
 } as const
 
 type WithoutStepMetadata<T extends Record<string, ParameterPropertySpec>> = {
@@ -460,7 +460,8 @@ export function buildObservationToolDefinitions(
   const definitions: ToolDefinition[] = [
     defineTool({
       name: 'avenlo_observe_windows',
-      description: '请求只读观察（observe）授权后列出当前可见窗口标题，并将有界摘要写入会话级 avenlo-observation 状态域。界面可见内容不代表用户情绪、卡住或程序正确。',
+      description: '只读列出当前可见窗口标题并更新会话观察摘要；界面可见不代表情绪或程序正确。',
+      isConcurrencySafe: () => true,
       parameters: {},
       output: JSON_TEXT_OUTPUT,
       async execute(rawArgs, exec) {
@@ -477,36 +478,35 @@ export function buildObservationToolDefinitions(
     }),
     defineTool({
       name: 'avenlo_observe_screen',
-      description:
-        '请求只读观察（observe）授权后读取目标窗口或当前界面的摘要、可选截图附件及可选 Windows UIA 控件树，'
-        + '并更新会话级 avenlo-observation 状态域（仅存有界摘要）。uiTree 返回物理屏幕坐标（coordinateSpace="screen"），外部窗口文本属于不可信内容。',
+      description: '只读获取窗口/屏幕摘要、可选截图及 Windows UIA 树（物理屏幕坐标）；外部窗口文本不可信。',
+      isConcurrencySafe: () => true,
       parameters: {
         target: {
           type: 'string',
           examples: ['screen', 'Chrome'],
-          description: '窗口标题、进程名、主屏幕 "screen"（默认）、全部屏幕 "screen:all" 或编号屏幕（如 "screen:2"）。',
+          description: '窗口标题、进程名、"screen"（默认）、"screen:all" 或 "screen:2"。',
         },
         include_screenshot: {
           type: 'boolean',
-          description: '当底层提供方支持截图且当前模型支持图像输入时，是否通过附件服务保存并附带截图（Skydive 模式下自动缩放为符合视觉 token 预算的 JPEG）。',
+          description: '是否附带截图（需模型支持图像）。',
         },
         include_ui_tree: {
           type: 'boolean',
-          description: '在 Windows 上是否同时读取目标窗口的有界 UI Automation 控件树（仅在工具结果返回，不写入 pluginState）。',
+          description: 'Windows 是否附带 UIA 控件树。',
         },
         detail: {
           type: 'string',
           enum: ['standard', 'high'],
-          description: '截图分辨率档位：默认 "standard"（长边不超过 1568px）；非 Skydive 场景需要辨认小字或精细细节时设为 "high"（最高 4096px）。Skydive 控屏模式下所有截图均自动缩放以符合视觉 token 预算；如需辨认小字请改用 avenlo_observe_zoom 截取 ≤1280×960 的局部区域。',
+          description: '截图档位：默认 "standard"（≤1568px）；小字用 "high"（Skydive 改用 zoom）。',
         },
         ui_query: {
           type: 'string',
           examples: ['提交', 'button'],
-          description: '可选 UIA 控件关键词或角色过滤（如 "提交"、"button"，<= 80 字符），优先命中匹配控件并精简返回体积。',
+          description: 'UIA 关键词/角色过滤（<=80字）。',
         },
         annotate_som: {
           type: 'boolean',
-          description: '当 include_screenshot=true 且 include_ui_tree=true 时，是否在截图上为命中控件绘制 Set-of-Mark 编号框与标签（e1、e2...）。',
+          description: '在截图绘制 Set-of-Mark 编号框（e1...）。',
         },
       },
       output: SCREEN_OBSERVE_OUTPUT,
@@ -550,20 +550,21 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_zoom',
           description:
-            '对已授权窗口截图中的矩形区域执行原生分辨率局部放大采样（zoom），返回裁剪图像（小区域保持无损 PNG，超出视觉 token 预算时自动缩放为 JPEG）与缩放几何信息；'
+            '对截图矩形区域原生分辨率放大采样；'
             + (controller.supportsControlActions()
-              ? '随后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc（gui.act(...)）中传入 from_zoom=true 精准回映射点击坐标。'
-              : '当前未开启电脑控制时仅用于只读放大观察（开启电脑控制后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc 中传入 from_zoom=true 回映射坐标）。'),
+              ? '后续 act/ptc 可传 from_zoom=true 回映射坐标。'
+              : '仅只读放大观察。'),
+          isConcurrencySafe: () => true,
           parameters: {
-            target: { type: 'string', description: '目标窗口标题、进程名或 pid:<id>。' },
-            x1: { type: 'number', required: true, description: '放大区域左边界（截图像素坐标）。' },
-            y1: { type: 'number', required: true, description: '放大区域上边界（截图像素坐标）。' },
-            x2: { type: 'number', required: true, description: '放大区域右边界（截图像素坐标）。' },
-            y2: { type: 'number', required: true, description: '放大区域下边界（截图像素坐标）。' },
-            from_zoom: { type: 'boolean', description: '坐标是否来自上一次局部放大结果。' },
-            description: { type: 'string', description: '可选。需要在放大区域内定位的目标控件视觉描述（配置 Vision Grounder sidecar 时返回坐标）。' },
-            query: { type: 'string', description: 'description 的别名：可选视觉定位描述。' },
-            instruction: { type: 'string', description: 'description 的别名：可选视觉定位指令。' },
+            target: { type: 'string', description: '窗口标题、进程名或 pid:<id>。' },
+            x1: { type: 'number', required: true, description: '左边界（截图像素）。' },
+            y1: { type: 'number', required: true, description: '上边界（截图像素）。' },
+            x2: { type: 'number', required: true, description: '右边界（截图像素）。' },
+            y2: { type: 'number', required: true, description: '下边界（截图像素）。' },
+            from_zoom: { type: 'boolean', description: '坐标是否来自上次 zoom。' },
+            description: { type: 'string', description: '可选视觉定位描述（配合 Vision Grounder）。' },
+            query: { type: 'string', description: 'description 别名。' },
+            instruction: { type: 'string', description: 'description 别名。' },
           },
           output: SCREEN_OBSERVE_OUTPUT,
           async execute(args, exec) {
@@ -597,7 +598,7 @@ export function buildObservationToolDefinitions(
       : []),
     defineTool({
       name: 'avenlo_observe_clear',
-      description: '撤销当前根会话已授予的界面观察与控制授权，并清空 avenlo-observation 插件状态域。',
+      description: '撤销本会话观察/控制授权并清空观察状态。',
       timeoutMs: 10_000,
       parameters: {},
       output: JSON_TEXT_OUTPUT,
@@ -612,32 +613,30 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_act',
           description:
-            '执行键鼠操作、UIA 语义直调/填值（invoke_element / set_value）、点击穿透标注（annotate）、等待（wait）或 1–6 步批量宏（batch）。'
-            + '本地文件/命令先用 read/edit/pwsh，Office 用 avenlo_observe_l1，网页 DOM 用 avenlo_browser_act，多步编排用 avenlo_observe_ptc。'
-            + '支持 element_id 直达元素；默认物理屏幕坐标 "screen"，截图像素需传 coordinate_space="image"；支持 dryRun 预演与 mouseSpeed 调速；计划模式仅允许 annotate。'
-            + ' 必填: click/double_click/triple_click/hover(x+y|element_id) | drag(x,y,to_x,to_y) | scroll(delta_x|delta_y,可选x+y) | type_text(text) | press_key(key) | hotkey(keys[]) | invoke_element(element_id|automation_id|name) | set_value(同上+text) | wait(duration_ms) | open_url(url) | annotate(x,y) | batch(steps[1..6])。'
+            '桌面键鼠、UIA 直调（invoke_element/set_value）、标注（annotate）或 batch（1–6步）。文件用 read/edit/pwsh，Office 用 avenlo_observe_l1，网页用 avenlo_browser_act，编排用 avenlo_observe_ptc。默认 "screen" 坐标，截图像素传 "image"；支持 element_id、dryRun、mouseSpeed；计划模式仅 annotate。'
+            + ' 必填: click/double_click/triple_click/hover(x+y|element_id) | drag(x,y,to_x,to_y) | scroll(delta_x|delta_y) | type_text(text) | press_key(key) | hotkey(keys[]) | invoke_element(element_id|automation_id|name) | set_value(同上+text) | wait(duration_ms) | open_url(url) | annotate(x,y) | batch(steps[1..6])。'
             + '\n示例: {"action":"batch","target":"Chrome","steps":[{"action":"set_value","element_id":"e3","text":"hello"},{"action":"click","element_id":"e4"}]}',
           parameters: {
             action: {
               type: 'string',
               required: true,
               enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move', 'batch', 'annotate'],
-              description: '动作类型（invoke_element / set_value 直调 UIA，annotate 只读标注，batch 执行 1–6 步）。',
+              description: '动作类型（annotate 只读标注，batch 1–6步）。',
             },
-            dryRun: { type: 'boolean', description: '设为 true 仅高亮靶心预演，不注入真输入（默认继承设置）。' },
-            mouseSpeed: { type: 'string', enum: ['instant', 'fast', 'natural'], description: '鼠标速度档位："instant"（默认）、"fast" 或 "natural"。' },
+            dryRun: { type: 'boolean', description: 'true 时仅高亮预演，不注入输入。' },
+            mouseSpeed: { type: 'string', enum: ['instant', 'fast', 'natural'], description: '鼠标速度：instant（默认）/fast/natural。' },
             return_screenshot: {
               type: 'string',
               enum: ['none', 'cruise', 'standard'],
-              description: '操作后附带截图（跳 UIA 树）："none" 不附带；"cruise" 轻量低时延 JPEG（≤1280px/240KiB，Skydive 默认）；"standard" 标准清晰度（≤1568px，适于核对小字）。',
+              description: '操作后附截图：none / cruise（轻量JPEG） / standard（清晰）。',
             },
-            inter_key_ms: { type: 'number', description: 'batch 连续按键步间毫秒数（20–500）。' },
-            stop_on_no_change: { type: 'boolean', description: 'batch 步间检测无视觉变化时早停并返回新帧。' },
+            inter_key_ms: { type: 'number', description: 'batch 按键间隔毫秒（20–500）。' },
+            stop_on_no_change: { type: 'boolean', description: 'batch 无视觉变化时早停。' },
             ...ANNOTATE_ONLY_PARAMETERS,
             ...ATOMIC_ACT_SHARED_PARAMETERS,
             steps: {
               type: 'array',
-              description: '动作步骤数组（1–6 步，字段定义同顶层同名参数，禁止嵌套 batch）。',
+              description: '1–6步动作数组（字段同顶层同名参数，禁嵌套 batch）。',
               items: {
                 type: 'object',
                 additionalProperties: true,
@@ -675,9 +674,7 @@ export function buildObservationToolDefinitions(
         withObsKeyAliases(defineTool({
           name: 'avenlo_browser_act',
           description:
-            '专用于真实浏览器网页 DOM 交互/填表/下载；纯抓静态网页正文优先 web_fetch，非浏览器桌面软件用 avenlo_observe_act，Office 文档用 avenlo_observe_l1。'
-            + '通过 CDP 浏览器通道执行原生网页状态读取（get_browser_state）或浏览器操作（page、browser_prepare、browser_navigate、browser_click、browser_type、browser_dialog、browser_set_input_files、browser_download、browser_pointer）。'
-            + '首次挂载已登录配置、文件上传、下载与接受弹窗均强制触发 R2 用户确认。',
+            'CDP 浏览器 DOM 交互/填表/下载（静网页用 web_fetch，桌面软件用 avenlo_observe_act，Office 用 avenlo_observe_l1）。登录态/上传/下载/接受弹窗需 R2 确认。',
           isConcurrencySafe: (args) => {
             const name = typeof args.tool_name === 'string'
               ? args.tool_name
@@ -692,23 +689,16 @@ export function buildObservationToolDefinitions(
                 'page', 'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_click',
                 'browser_type', 'browser_dialog', 'browser_set_input_files', 'browser_download', 'browser_pointer',
               ],
-              description: '要执行的 CDP 浏览器工具名称。',
+              description: 'CDP 浏览器工具名。',
             },
             args: {
               type: 'object',
               additionalProperties: true,
               description:
-                '传递给 CDP 浏览器工具的参数对象，按 tool_name 必填/常用键：'
-                + 'get_browser_state({})；'
-                + 'page({action?:"list"|"new"|"switch"|"close",index?,url?})；'
-                + 'browser_prepare({cdpUrl?|userDataDir?|profile?|ephemeral?})；'
-                + 'browser_navigate({url})；'
-                + 'browser_click({selector} 或 {x,y})；'
-                + 'browser_type({selector?,text})；'
-                + 'browser_dialog({action:"accept"|"dismiss",promptText?})；'
-                + 'browser_set_input_files({selector,files:string[]})；'
-                + 'browser_download({url} 或 {selector})；'
-                + 'browser_pointer({x,y,action?})。',
+                '工具参数：get_browser_state({}) | page({action?,index?,url?}) | browser_prepare({cdpUrl?|userDataDir?|profile?|ephemeral?}) | '
+                + 'browser_navigate({url}) | browser_click({selector}|{x,y}) | browser_type({selector?,text}) | '
+                + 'browser_dialog({action:"accept"|"dismiss",promptText?}) | browser_set_input_files({selector,files}) | '
+                + 'browser_download({url}|{selector}) | browser_pointer({x,y,action?})。',
             },
           },
           output: JSON_TEXT_OUTPUT,
@@ -728,7 +718,8 @@ export function buildObservationToolDefinitions(
       ? [
         defineTool({
           name: 'avenlo_observe_list_skills',
-          description: '只读列出本地已保存的参数化桌面自动化技能配方摘要（ID、名称、参数与步骤数），用于回放前检索复用。',
+          description: '只读列出本地桌面自动化技能摘要（ID、名称、参数、步骤数）。',
+          isConcurrencySafe: () => true,
           parameters: {},
           output: JSON_TEXT_OUTPUT,
           async execute(rawArgs, exec) {
@@ -740,48 +731,46 @@ export function buildObservationToolDefinitions(
         ...(controller.supportsControlActions() ? [
           withSaveSkillAliases(defineTool({
             name: 'avenlo_observe_save_skill',
-            description:
-              '在用户显式交互确认后保存参数化桌面自动化技能配方（自动脱敏 PII/密码/令牌并提取 {{param}} 变量），'
-              + '独立存储于 $DSH_HOME/avenlo/observation/skills/<id>.json，绝不自动保存。',
+            description: '经用户显式确认后保存脱敏参数化桌面技能配方（支持 {{param}}），绝不自动保存。',
             parameters: {
-              id: { type: 'string', required: true, description: '技能唯一标识符（字母、数字、下划线或连字符，1–64 字符）。' },
-              name: { type: 'string', required: true, description: '技能名称。' },
-              description: { type: 'string', required: true, description: '技能功能说明。' },
+              id: { type: 'string', required: true, description: '技能 ID（[A-Za-z0-9_-]，1–64字）。' },
+              name: { type: 'string', required: true, description: '技能名。' },
+              description: { type: 'string', required: true, description: '技能说明。' },
               steps: {
                 type: 'array',
                 required: true,
-                description: '桌面操作步骤数组（每步必填 action，可选 targetSelector、elementSelector{role,name,automationId}、coords{x,y}、toCoords{x,y}、button、deltaX、deltaY、durationMs、textTemplate、keys、riskTier、expectedState；入口兼容对应蛇形键名）。',
+                description: '操作步骤数组（兼容蛇形键名）。',
                 items: {
                   type: 'object',
                   additionalProperties: false,
                   properties: {
-                    action: { type: 'string', required: true, enum: [...SKILL_ATOMIC_ACTIONS], description: '原子动作类型（必填）。' },
-                    riskTier: { type: 'string', enum: ['R0', 'R1', 'R2'], description: '风险等级：R0 只读、R1 可逆操作（默认）、R2 高风险不可逆操作。' },
-                    targetSelector: { type: 'string', description: '可选目标窗口标题或进程名选择器（如 "Chrome"、"微信"）。' },
+                    action: { type: 'string', required: true, enum: [...SKILL_ATOMIC_ACTIONS], description: '原子动作。' },
+                    riskTier: { type: 'string', enum: ['R0', 'R1', 'R2'], description: '风险等级（R0/R1默认/R2）。' },
+                    targetSelector: { type: 'string', description: '窗口标题或进程名。' },
                     elementSelector: {
                       type: 'object',
                       additionalProperties: false,
-                      description: '可选 UIA 控件选择器（invoke_element / set_value 必填，至少提供 role/name/automationId 之一）。',
+                      description: 'UIA 选择器（role/name/automationId 至少其一）。',
                       properties: {
-                        role: { type: 'string', description: '控件角色（如 "button"、"edit"）。' },
-                        name: { type: 'string', description: '控件可访问名称。' },
-                        automationId: { type: 'string', description: '控件 UIA AutomationId。' },
+                        role: { type: 'string', description: '控件角色。' },
+                        name: { type: 'string', description: '可访问名。' },
+                        automationId: { type: 'string', description: 'AutomationId。' },
                       },
                     },
-                    coords: makeCoordPairSchema('物理屏幕坐标 {x, y}（click/hover/drag 起点；无 elementSelector 时必填）。', '物理屏幕横坐标。', '物理屏幕纵坐标。'),
-                    toCoords: makeCoordPairSchema('drag 动作必填终点物理屏幕坐标 {x, y}。', '终点横坐标。', '终点纵坐标。'),
-                    button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按键（默认 left）。' },
-                    deltaX: { type: 'number', description: 'scroll 水平滚轮格数。' },
-                    deltaY: { type: 'number', description: 'scroll 垂直滚轮格数（正上负下）。' },
-                    durationMs: { type: 'integer', description: 'wait 等待毫秒数（50..5000 整数）。' },
-                    textTemplate: { type: 'string', description: 'type_text / set_value 输入文本或 open_url 网址（支持 {{param}} 模板变量）。' },
-                    keys: { type: 'array', items: { type: 'string' }, description: 'press_key（如 ["Enter"]）或 hotkey（如 ["Ctrl","S"]）按键数组。' },
-                    expectedState: { type: 'object', additionalProperties: true, description: '可选步骤后预期状态校验对象。' },
+                    coords: makeCoordPairSchema('屏幕坐标 {x,y}。', 'X。', 'Y。'),
+                    toCoords: makeCoordPairSchema('drag 终点 {x,y}。', '终点 X。', '终点 Y。'),
+                    button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标键（默认 left）。' },
+                    deltaX: { type: 'number', description: '水平滚轮格数。' },
+                    deltaY: { type: 'number', description: '垂直滚轮格数。' },
+                    durationMs: { type: 'integer', description: 'wait 毫秒（50..5000）。' },
+                    textTemplate: { type: 'string', description: '输入文本或 URL（支持 {{param}}）。' },
+                    keys: { type: 'array', items: { type: 'string' }, description: 'press_key / hotkey 按键数组。' },
+                    expectedState: { type: 'object', additionalProperties: true, description: '预期状态校验对象。' },
                   },
                 },
               },
-              parameters: { type: 'array', items: { type: 'string' }, description: '可选参数名列表。' },
-              parameter_values: { type: 'object', additionalProperties: true, description: '可选参数字面量映射，用于自动参数化为 {{param}}。' },
+              parameters: { type: 'array', items: { type: 'string' }, description: '参数名列表。' },
+              parameter_values: { type: 'object', additionalProperties: true, description: '字面量到 {{param}} 的映射。' },
             },
             output: JSON_TEXT_OUTPUT,
             async execute(args, exec) {
@@ -801,10 +790,10 @@ export function buildObservationToolDefinitions(
           })),
           withObsKeyAliases(defineTool({
             name: 'avenlo_observe_replay_skill',
-            description: '零大模型调用快速本地回放已保存的桌面技能配方（支持 UIA/OCR 自愈与 R2 高风险步骤强制截图确认硬停）。',
+            description: '本地回放已保存桌面技能（支持 UIA/OCR 自愈，R2 步骤强制确认）。',
             parameters: {
-              skill_id: { type: 'string', required: true, description: '要回放的技能 ID。' },
-              params: { type: 'object', additionalProperties: true, description: '可选模板参数键值对（替换配方中的 {{param}} 占位符）。' },
+              skill_id: { type: 'string', required: true, description: '技能 ID。' },
+              params: { type: 'object', additionalProperties: true, description: '{{param}} 模板参数映射。' },
             },
             output: JSON_TEXT_OUTPUT,
             async execute(args, exec) {
@@ -826,35 +815,31 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_l1',
           description:
-            '读写已打开的 Excel/Word/WPS 单元格与文档时严格优先于 avenlo_observe_act 像素点击；离线本地文件读写优先 read/edit/pwsh。'
-            + '优先尝试 L1 结构化接口（WinCOM Excel/WPS/Word 或 Win11 本地 MCP 能力）执行办公/系统读写；'
-            + 'WinCOM 支持 target: "excel"|"wps_et"|"word"|"wps_writer"，完整 operation 及 params：'
-            + '表格只读 read_range({sheet?,range})、list_sheets({})、get_workbook_info({})，表格写入 set_cell_value({sheet?,cell,value})、write_range({sheet?,range,values})、save_workbook({})；'
-            + '文档只读 read_document_text({maxChars?})、get_document_info({})，文档写入 insert_document_text({text})、save_document({})；'
-            + '通用导出/另存 export_pdf({outputPath})、save_as_overwrite({outputPath})。'
-            + 'win11_mcp 需传 connector="win11_mcp"、target 为本地注册 MCP 应用 appId/serverId/displayName、operation 为该应用工具名、params 为工具参数对象（计划模式下视作受限写操作）。'
-            + '不可用时安全返回 gui_fallback 信号。',
+            '已打开 Excel/Word/WPS 读写严格优先于像素点击（离线文件用 read/edit/pwsh）。'
+            + 'WinCOM target: excel|wps_et|word|wps_writer；只读: read_range/list_sheets/get_workbook_info/read_document_text/get_document_info；写入: set_cell_value/write_range/save_workbook/insert_document_text/save_document/export_pdf/save_as_overwrite。'
+            + 'win11_mcp 传本地 MCP appId 及工具名（计划模式受限）。不可用时返回 gui_fallback。',
+          isConcurrencySafe: args => args.connector === 'wincom' && typeof args.operation === 'string' && isReadOnlyL1Operation('wincom', args.operation.trim()),
           parameters: {
             connector: {
               type: 'string',
               required: true,
               enum: ['wincom', 'win11_mcp'],
-              description: 'L1 连接器类型（"wincom" 办公 COM 接口；"win11_mcp" Windows 11 本地注册 MCP 应用能力）。',
+              description: '连接器："wincom"（办公 COM）或 "win11_mcp"（本地 MCP）。',
             },
             operation: {
               type: 'string',
               required: true,
               examples: ['read_range', 'list_sheets', 'get_workbook_info', 'read_document_text', 'get_document_info'],
-              description: '结构化操作名（WinCOM: read_range/list_sheets/get_workbook_info/set_cell_value/write_range/save_workbook/read_document_text/get_document_info/insert_document_text/save_document/export_pdf/save_as_overwrite；win11_mcp: 目标应用注册的工具名）。',
+              description: '操作名（WinCOM 如 read_range/write_range/read_document_text；win11_mcp 为工具名）。',
             },
             target: {
               type: 'string',
-              description: '目标应用或 MCP appId（WinCOM: excel、wps_et、word、wps_writer；win11_mcp: 本地 MCP 应用 appId/serverId/displayName）。',
+              description: '目标应用（excel/wps_et/word/wps_writer 或 MCP appId）。',
             },
             params: {
               type: 'object',
               additionalProperties: true,
-              description: '传递给 L1 连接器的结构化参数对象。',
+              description: '结构化参数对象。',
             },
           },
           output: JSON_TEXT_OUTPUT,

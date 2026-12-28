@@ -588,9 +588,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'tasks in declaration order.',
       },
       {
-        signature: 'previewAutomatic( catalog: ReadonlyMap<string, readonly { id: string }[] | null>, ): { provider: string; model: string } | \'primary\' | null',
+        signature: 'previewAutomatic( catalog: ReadonlyMap<string, readonly { id: string }[] | null>, primary?: { readonly provider: string; readonly model: string }, ): { provider: string; model: string } | \'primary\' | null',
         description: 'Preview Automatic against already loaded provider listings without contacting a provider.',
-        parameters: [{ name: 'catalog', description: 'advertised models by provider. A null list marks a provider lookup failure.' }],
+        parameters: [{ name: 'catalog', description: 'advertised models by provider. A null list marks a provider lookup failure.' }, { name: 'primary', description: 'optional primary route for previewing opt-in same-provider sibling routing.' }],
         returns: 'the first listed route, \'primary\' after exhausting the candidates, or null on a blocked lookup.',
       },
       {
@@ -1209,6 +1209,25 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Read buffered MAD keyframes (or capture one on-demand frame) strictly gated by active Tier-1 `observe` consent.',
         parameters: [{ name: 'options', description: 'Session identity, optional target selector, and abort signal.' }],
         returns: 'Captured or buffered keyframes visible to the consented session.',
+      },
+    ],
+  },
+  {
+    key: 'avenloKnowledge',
+    summary: 'Read-only service contract provided on Cordis `ctx.avenloKnowledge` for sibling Host plugins.',
+    description: 'Read-only service contract provided on Cordis `ctx.avenloKnowledge` for sibling Host plugins.',
+    methods: [
+      {
+        signature: 'hasActiveKbTurnContext(sessionId: string): boolean',
+        description: 'Return whether KB search or read returned evidence in the active turn of a session.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier to query.' }],
+        returns: '`true` when KB retrieval is active in the current turn of `sessionId`.',
+      },
+      {
+        signature: 'matchesRecentKbExcerpt(sessionId: string, candidateText: string): boolean',
+        description: 'Return whether candidate text reproduces or lightly paraphrases a recent KB excerpt in a session.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier whose recent KB excerpt ring is inspected.' }, { name: 'candidateText', description: 'Candidate memory or cue text to check for KB echo overlap.' }],
+        returns: '`true` when `candidateText` echoes a recent KB excerpt from `sessionId`.',
       },
     ],
   },
@@ -9260,6 +9279,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'info', description: 'Committed root Session identity and generated artifact kind.' }],
   },
   {
+    name: 'avenlo/companion-relationship-changed',
+    mode: 'emit',
+    signature: '\'avenlo/companion-relationship-changed\'(event: { readonly stageId: string readonly stageIndex: number readonly stageLabel: string readonly score: number readonly companionDays: number readonly unlockedMilestoneIds: readonly string[] }): void',
+    summary: 'Broadcast once per stage/milestone advancement when persisted companion state progresses the relationship.',
+    description: 'Broadcast once per stage/milestone advancement when persisted companion state progresses the relationship.',
+    parameters: [{ name: 'event', description: 'Current relationship stage index/id/label, score, companion days, and unlocked milestone IDs.' }],
+  },
+  {
     name: 'avenlo/companion-updated',
     mode: 'emit',
     signature: '\'avenlo/companion-updated\'(detail: { readonly kind: AvenloCompanionUpdatedKind }): void',
@@ -14013,7 +14040,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryDreamHygieneResult',
-    declaration: 'export interface MemoryDreamHygieneResult {\n    readonly report: MemoryHealthReport;\n    readonly stagedDrafts: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n        readonly mergeIds: readonly MemoryId[];\n    }[];\n    readonly skippedExisting: number;\n    readonly flakyProceduralIds?: readonly MemoryId[];\n    readonly expiredShortTermIds?: readonly MemoryId[];\n}',
+    declaration: 'export interface MemoryDreamHygieneResult {\n    readonly report: MemoryHealthReport;\n    readonly stagedDrafts: readonly {\n        readonly id: MemoryId;\n        readonly text: string;\n        readonly mergeIds: readonly MemoryId[];\n    }[];\n    readonly skippedExisting: number;\n    readonly flakyProceduralIds?: readonly MemoryId[];\n    readonly demotedFlakyProceduralIds?: readonly MemoryId[];\n    readonly expiredShortTermIds?: readonly MemoryId[];\n}',
   },
   {
     name: 'MemoryDuplicateCluster',

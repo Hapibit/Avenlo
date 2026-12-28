@@ -54,9 +54,11 @@ it('runs a background memory review in the live root Session without touching th
   const generate = spyEphemeralLlm(ctx, async () => '- 建议：合并两条相近偏好')
   expect(await remote.requestReview(agent, signal())).toEqual({ text: '- 建议：合并两条相近偏好' })
   expect(generate).toHaveBeenCalledOnce()
-  const prompt = generate.mock.calls[0]![0].prompt
-  expect(prompt).toContain('长期记忆')
-  expect(prompt).toContain('不要编造用户事实')
+  const call = generate.mock.calls[0]![0]
+  expect(call.sessionId).toBe(SessionId('avenlo-bg:memory:review'))
+  expect(call.sessionId).not.toBe(agent.session.id)
+  expect(call.system).toContain('不要编造用户事实')
+  expect(call.prompt).toContain('长期记忆')
   expect(store.listApproved()).toEqual([])
   expect(agent.session.seq).toBe(before)
   const stranger = await ctx.agents.create({ sessionId: SessionId('stranger') })

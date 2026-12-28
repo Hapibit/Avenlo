@@ -108,6 +108,21 @@ function scopeContainmentViolation(
   return undefined
 }
 
+/** 复制单条既有记忆的结构化元数据字段，并对数组字段执行浅拷贝以避免共享可变引用。 */
+export function inheritRecordMetadata(
+  record: Pick<MemoryRecord, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths'>,
+): Pick<MemoryProposal, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths'> {
+  return pickDefined({
+    domain: record.domain,
+    kind: record.kind,
+    topic: record.topic,
+    tags: record.tags === undefined ? undefined : [...record.tags],
+    globs: record.globs === undefined ? undefined : [...record.globs],
+    artifactRef: record.artifactRef,
+    anchoredPaths: record.anchoredPaths === undefined ? undefined : [...record.anchoredPaths],
+  })
+}
+
 /** 剥离文档中所有记录的易变使用统计字段，用于比对内容级快照是否发生实质变化。 */
 function stripUsage(document: MemoryDocument): Omit<MemoryDocument, 'records'> & {
   readonly records: ReturnType<typeof contentRevision>[]
@@ -537,19 +552,18 @@ function prepareOwnerCommandInDocument(params: {
       ? (resolveWorkspaceRoot?.(scope.workspaceId) ?? workspaceRoot)
       : workspaceRoot
     if (old !== undefined) checkSafeWorkspacePaths(old, targetWorkspaceRoot)
+    const preserveOldMeta = command.kind === 'correct' || command.kind === 'changeScope'
     const input: MemoryProposal = {
       text, category, scope, source,
-      ...pickDefined({
-        replaces: old?.id,
-        expiresAt,
-        domain: rememberMeta?.domain,
-        kind: rememberMeta?.kind,
-        topic: rememberMeta?.topic,
-        tags: rememberMeta?.tags === undefined ? undefined : [...rememberMeta.tags],
-        globs: command.kind === 'changeScope' ? old?.globs : undefined,
-        artifactRef: command.kind === 'changeScope' ? old?.artifactRef : undefined,
-        anchoredPaths: command.kind === 'changeScope' ? old?.anchoredPaths : undefined,
-      }),
+      ...pickDefined({ replaces: old?.id, expiresAt }),
+      ...(preserveOldMeta && old !== undefined
+        ? inheritRecordMetadata(old)
+        : pickDefined({
+          domain: rememberMeta?.domain,
+          kind: rememberMeta?.kind,
+          topic: rememberMeta?.topic,
+          tags: rememberMeta?.tags === undefined ? undefined : [...rememberMeta.tags],
+        })),
     }
     const evolvedProposal = resolveEvolution(next, input, scope, undefined, true)
     after = [structuredClone(attachExtractedAnchoredPaths(evolvedProposal, scope, targetWorkspaceRoot))]
@@ -669,7 +683,10 @@ export function applyCausalRollbackInDocument(params: {
       && (existing.factId === old.factId || conflictsWith(existing, old, old.scope, resolvedView)),
     )
     if (hasActiveConflict) continue
-    const { supersededBy: _s, invalidatedBy: _i, validTo: _vt, ...base } = old
+    const { supersededBy: _s, invalidatedBy: _i, validTo: _vt, supersededAt: _sa, ...base } = old
+    if (base.occurredTo !== undefined && (base.occurredTo === old.validTo || base.occurredTo === old.supersededAt)) {
+      delete base.occurredTo
+    }
     const restoredRow: MemoryRecord = {
       ...structuredClone(base),
       id: memoryId(randomUUID()),
@@ -860,7 +877,7 @@ export function applyMoveOrPromoteInDocument(params: {
     : classifyTransferability({ text: nextText, kind: inferred.kind })
   const textChanged = update.text !== undefined && update.text.trim().length > 0 && update.text.trim() !== old.text
   const extractedAnchoredPaths = isReverifyOnly
-    ? old.anchoredPaths
+    ? (old.anchoredPaths === undefined ? undefined : [...old.anchoredPaths])
     : extractAnchoredWorkspacePaths({
       text: nextText, anchoredPaths: textChanged ? undefined : old.anchoredPaths, globs: old.globs,
       artifactRef: old.artifactRef, domain: inferred.domain, kind: inferred.kind, workspaceRoot: effectiveWorkspaceRoot,

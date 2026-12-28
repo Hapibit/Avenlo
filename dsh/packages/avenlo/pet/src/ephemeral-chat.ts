@@ -10,6 +10,7 @@ import {
   createAssistantMessage, type ConfigureCall, type LlmCallControls, type LlmResolvedModelInfo,
   type RequestMessage, type ReasoningEffortId, type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { wrapAttentionGateService, type AmbientAttentionGate } from './ambient-replan-dispatcher.ts'
 import {
   extractReasoningModelCapabilities, isMandatoryReasoningModel, readAttentionArbiterPort,
@@ -333,6 +334,26 @@ function isLlmErrorCode(error: unknown, code: string): boolean {
   return typeof error === 'object' && error !== null && Reflect.get(error, 'code') === code
 }
 
+/** 桌宠临时/后台 LLM 调用的用途分桶（隔离主会话 Prompt Cache 路由桶，按用途复用静态系统前缀）。 */
+export type PetBackgroundCacheBucket = 'ephemeral-chat' | 'pet-proactive' | 'pet-whisper'
+
+/**
+ * 为桌宠自由聊、主动开聊与碎碎念派生独立隔离的 `sessionId`，绝不复用主会话 `sessionId`。
+ * @param bucket - 桌宠后台调用用途分桶。
+ * @param originSessionIds - 可选需要确保不冲突的来源主会话 ID 列表。
+ * @returns 隔离后的 `SessionId`。
+ */
+export function derivePetBackgroundSessionId(
+  bucket: PetBackgroundCacheBucket = 'ephemeral-chat',
+  ...originSessionIds: readonly (string | null | undefined)[]
+): SessionId {
+  const candidate = SessionId(`avenlo-bg:pet:${bucket}`)
+  const collides = originSessionIds.some(
+    origin => typeof origin === 'string' && origin.trim().length > 0 && origin === String(candidate),
+  )
+  return collides ? SessionId(`avenlo-bg:pet:${bucket}:isolated`) : candidate
+}
+
 /** Options for {@link runPetLlmFallbackStream}. */
 export interface PetLlmFallbackStreamOptions {
   readonly ctx: Context
@@ -341,6 +362,7 @@ export interface PetLlmFallbackStreamOptions {
   readonly messages: RequestMessage[]
   readonly budgets: readonly number[]
   readonly signal: AbortSignal
+  readonly cacheBucket?: PetBackgroundCacheBucket
   readonly shouldContinue?: () => boolean
   readonly acceptMaxTokensFinish?: boolean
   readonly allowUnfinishedText?: boolean
@@ -407,6 +429,11 @@ export async function runPetLlmFallbackStream(
     }
     ownedReservationId = permit.reservationId
   }
+  const bgSessionId = derivePetBackgroundSessionId(
+    options.cacheBucket ?? options.backgroundPermit?.kind ?? 'ephemeral-chat',
+    agent?.session.id,
+    options.backgroundPermit?.sessionId,
+  )
   let attempts = 0
   let lastErrorDetail = ''
   let exhaustedMaxTokens = false
@@ -442,7 +469,13 @@ export async function runPetLlmFallbackStream(
             return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
           }
           if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) break
-          stream = prepared.stream({ ...prepared.config, system: options.system, messages: options.messages, signal })
+          stream = prepared.stream({
+            ...prepared.config,
+            sessionId: bgSessionId,
+            system: options.system,
+            messages: options.messages,
+            signal,
+          })
         } catch (prepareError: unknown) {
           if (isAborted()) return { attempts, lastErrorDetail, exhaustedMaxTokens }
           if (isLlmErrorCode(prepareError, 'NO_ADAPTER')) {
@@ -450,6 +483,7 @@ export async function runPetLlmFallbackStream(
             stream = llm.stream({
               provider: resolved.provider,
               model: resolved.model,
+              sessionId: bgSessionId,
               maxTokens: budget,
               system: options.system,
               messages: options.messages,
@@ -464,6 +498,7 @@ export async function runPetLlmFallbackStream(
         stream = llm.stream({
           provider: resolved.provider,
           model: resolved.model,
+          sessionId: bgSessionId,
           maxTokens: budget,
           system: options.system,
           messages: options.messages,
@@ -567,7 +602,16 @@ export async function generateFallbackEphemeralChat(
   }
   messages.push({ role: 'user', content: [{ type: 'text', text: userText }] })
   try {
-    const res = await runPetLlmFallbackStream({ ctx, agent, system, messages, budgets: [1024, 2048], signal, allowUnfinishedText: true })
+    const res = await runPetLlmFallbackStream({
+      ctx,
+      agent,
+      system,
+      messages,
+      budgets: [1024, 2048],
+      signal,
+      cacheBucket: 'ephemeral-chat',
+      allowUnfinishedText: true,
+    })
     if (res.missingLlm) return { kind: 'unavailable', reason: '模型服务暂未就绪，请稍后再试～' }
     if (res.missingModel) return { kind: 'unavailable', reason: '尚未配置默认模型，请先在设置中选好模型哦～' }
     if (res.text !== undefined) return { kind: 'text', text: res.text }

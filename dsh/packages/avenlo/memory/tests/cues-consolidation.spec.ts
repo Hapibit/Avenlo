@@ -555,10 +555,10 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       ])
       const storeA = await MemoryStore.open(memoryDir)
       try {
-        ephSpy.mockImplementationOnce(async ({ prompt }) => {
+        ephSpy.mockImplementationOnce(async ({ system, prompt }) => {
           expect(prompt).not.toContain('别记')
           expect(prompt).not.toContain('secret-token-99999')
-          expect(prompt).toContain('严禁输出 "scope":"session"')
+          expect(system).toContain('严禁输出 "scope":"session"')
           return JSON.stringify([
             { category: 'user_fact', text: '平时喜欢喝乌龙茶', seqs: [0], scope: 'global' },
             { category: 'user_fact', text: '平时喜欢喝绿茶', seqs: [1], scope: 'global' },

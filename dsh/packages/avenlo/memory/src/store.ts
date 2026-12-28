@@ -285,14 +285,21 @@ export class MemoryStore {
       : this.mutateDraftOnly(change, signal, options?.beforeCommit, options?.writeGate)
   }
 
-  /** 从已验证的工具纠错恢复链原子暂存一条可审阅 `pitfall` 草稿。 */
+  /** 从已验证的工具纠错恢复链原子暂存一条可审阅 `pitfall` 草稿；二次独立恢复自动晋升为活跃工作区/会话技能。 */
   async stageAutonomousRecoveryDraft(
     input: AutonomousRecoveryDraftInput, view: MemoryView, signal?: AbortSignal, beforeCommit?: () => void,
   ): Promise<MemoryDraft | undefined> {
-    return stageAutonomousRecoveryDraftInStore({
+    const promotionState = { promoted: false }
+    const staged = await stageAutonomousRecoveryDraftInStore({
       input, view, resolveView: v => this.resolve(v),
-      mutateDraft: change => this.mutateDraftOnly(change, signal, beforeCommit),
+      isTombstoned: (text, scope) => this.persistence.v3.isTombstoned(text, scope, {
+        sessionId: String(view.sessionId), ...pickDefined({ workspaceId: view.workspaceId ? String(view.workspaceId) : undefined }),
+      }),
+      onPromoted: () => { promotionState.promoted = true },
+      mutateDraft: change => this.persistence.mutate(change, signal, beforeCommit),
     })
+    if (promotionState.promoted) this.onMemoryUpdated?.({ kind: 'approve' })
+    return staged
   }
 
   /** 用户入口独占谨慎模式开关。 */

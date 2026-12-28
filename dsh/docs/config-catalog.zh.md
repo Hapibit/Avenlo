@@ -492,6 +492,8 @@ export interface Config {
   reasoningEffort: Volatile<string | undefined>
   /** Deployment order for Automatic. Missing entries allow the next candidate. */
   candidates: readonly Route[]
+  /** Opt-in fast-tier sibling model IDs per provider, queried only under the active primary provider. */
+  sameProviderSiblings?: Readonly<Record<string, readonly string[]>>
 }
 
 type Route = Pick<LlmCallConfig, 'provider' | 'model'>

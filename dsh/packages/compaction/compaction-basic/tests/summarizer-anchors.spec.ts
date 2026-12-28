@@ -9,6 +9,7 @@ import {
   codePointLength,
   extractStructuredAnchors,
   formatStructuredAnchors,
+  isTransientContextMessage,
   MAX_ANCHOR_BLOCK_CHARS,
   truncateCodePoints,
   type StructuredCheckpointAnchors,
@@ -22,9 +23,16 @@ import {
   createMessage,
   createToolResultMessage,
   createUserMessage,
+  type ContextFormed,
   type RequestMessage,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'repeat-tool-reminder': { kind: 'repeat-tool-reminder' } & ContextFormed
+  }
+}
 
 const MODEL = 'mock-model'
 
@@ -351,6 +359,43 @@ describe('anchor extraction accuracy (Windows paths, CJK lines, error non-cleari
     // Spill locators extracted cleanly with metadata stripped and duplicates removed.
     const spills = anchors.spillLocators ?? []
     expect(spills).toEqual([winSpillA, 'spill://artifact/dedup-01', winSpillB])
+  })
+
+  it('excludes repeat-tool-reminder injected messages from compaction anchor extraction', () => {
+    const reminderMsg = createUserMessage({
+      content: [{
+        type: 'text',
+        text: [
+          '<task_anchor>',
+          'Unverified edits: packages/noise/guard-injected.ts (last check failed: bash)',
+          'FAIL tests/guard-injected.spec.ts: AssertionError: transient guard text',
+          'Full output saved: /tmp/guard-transient-spill.log',
+          'Must never leak `GuardTransientSymbol` into extracted anchors.',
+          '</task_anchor>',
+        ].join('\n'),
+      }],
+      source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'task anchor step 6' },
+    })
+    const realUserMsg = createUserMessage({
+      content: [{
+        type: 'text',
+        text: 'Please inspect packages/core/real-target.ts and must preserve backwards compatibility.',
+      }],
+      source: { kind: 'user' },
+    })
+
+    expect(isTransientContextMessage(reminderMsg)).toBe(true)
+    expect(isTransientContextMessage(realUserMsg)).toBe(false)
+
+    const anchors = extractStructuredAnchors([reminderMsg, realUserMsg])
+    expect(anchors.filePaths).toEqual(['packages/core/real-target.ts'])
+    expect(anchors.filePaths).not.toContain('packages/noise/guard-injected.ts')
+    expect(anchors.openErrors).toHaveLength(0)
+    expect(anchors.spillLocators).toBeUndefined()
+    expect(anchors.symbolsAndIdentifiers).toBeUndefined()
+    expect(anchors.constraintsAndDecisions).toEqual([
+      'Please inspect packages/core/real-target.ts and must preserve backwards compatibility.',
+    ])
   })
 })
 

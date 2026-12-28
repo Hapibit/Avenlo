@@ -8,7 +8,8 @@ import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-tools'
 import { isPlainRecord, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
-import type { MemoryDomain, MemoryId } from './types.ts'
+import { isProceduralSkillAdoptedByTools } from './procedural-skill-lifecycle.ts'
+import type { MemoryDomain, MemoryId, ProceduralSkillSpec } from './types.ts'
 
 /** Maximum negative decay reachable via passive `hit_unadopted` feedback alone. */
 export const UNADOPTED_UTILITY_FLOOR = -2.0
@@ -429,39 +430,35 @@ export function computeAdoptedMemoryIds(
     readonly text: string
     readonly topic?: string
     readonly tags?: readonly string[]
+    readonly proceduralSkill?: ProceduralSkillSpec
   }[],
+  options?: { readonly succeededToolNames?: readonly string[] },
 ): { readonly adoptedIds: readonly MemoryId[]; readonly unadoptedIds: readonly MemoryId[] } {
   const combinedResponse = [assistantText, ...toolArgTexts].join('\n')
   const responseTokens = extractAdoptionTokens(combinedResponse)
   const responseLower = combinedResponse.toLowerCase()
+  const succeededToolNames = options?.succeededToolNames ?? []
   const adoptedIds: MemoryId[] = []
   const unadoptedIds: MemoryId[] = []
   for (const item of candidates) {
     let adopted = false
-    if (item.topic !== undefined) {
+    if (item.proceduralSkill !== undefined && succeededToolNames.length > 0) {
+      adopted = isProceduralSkillAdoptedByTools(item, succeededToolNames)
+    }
+    if (!adopted && item.topic !== undefined) {
       const cleanTopic = item.topic.trim().toLowerCase()
       if (cleanTopic.length >= 2 && responseLower.includes(cleanTopic)) adopted = true
     }
     if (!adopted && item.tags !== undefined) {
       for (const tag of item.tags) {
         const cleanTag = tag.trim().toLowerCase()
-        if (cleanTag.length >= 2 && responseLower.includes(cleanTag)) {
-          adopted = true
-          break
-        }
+        if (cleanTag.length >= 2 && responseLower.includes(cleanTag)) { adopted = true; break }
       }
     }
     if (!adopted && responseTokens.size > 0) {
-      const recordTokens = extractAdoptionTokens(item.text)
       let overlap = 0
-      for (const tok of recordTokens) {
-        if (responseTokens.has(tok)) {
-          overlap += 1
-          if (overlap >= 2) {
-            adopted = true
-            break
-          }
-        }
+      for (const tok of extractAdoptionTokens(item.text)) {
+        if (responseTokens.has(tok) && ++overlap >= 2) { adopted = true; break }
       }
     }
     if (adopted) adoptedIds.push(item.id)

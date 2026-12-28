@@ -32,7 +32,7 @@ function systemText(call: GenerateOptions): string {
 function input(skydive: boolean, kind: 'user' | 'avenlo-voice' = 'user', voice = false) {
   const skydiveFlag = skydive ? { skydive: true as const } : {}
   const source = kind === 'avenlo-voice'
-    ? { kind, ...skydiveFlag }
+    ? { kind, callToken: 'test', transcriptId: 'test', ...skydiveFlag }
     : voice
       ? { kind, form: 'voice-final' as const, callToken: 'test', transcriptId: 'test', ...skydiveFlag }
       : { kind, rpcId: 'test', ...skydiveFlag }
@@ -164,38 +164,60 @@ it('keeps the operational constraint under a complete preset with optional conte
   expect(call.tools?.some(tool => tool.name === 'avenlo_observe_act')).toBe(true)
 })
 
-it('rejects bare user rpc skydive: true spoofing and allows trusted avenlo-voice skydive: true regardless of voice presence state', async () => {
+it('rejects bare user rpc and bare avenlo-voice skydive: true spoofing and requires callToken, transcriptId, and voice presence for trusted R2 turns', async () => {
   const { ctx, agent, recorder, execute } = await fixture()
   const presence = ctx.get('avenloVoicePresence') as { currentSkydiveInstruction: (sid: string, msgId: string) => string | undefined }
+  const turns = ctx.get('avenloSkydiveTurns') as { isTrustedR2Turn: (sid: SessionId) => boolean }
   const origCheck = presence.currentSkydiveInstruction
   presence.currentSkydiveInstruction = () => undefined
   try {
-    let forgedTurnActive: boolean | undefined
+    let forgedUserTurnActive: boolean | undefined
+    let forgedVoiceTurnActive: boolean | undefined
+    let unverifiedVoiceR2Trusted: boolean | undefined
     recorder.beforeReply = async (call) => {
-      if (call === 1) forgedTurnActive = isSkydiveTurn(agent)
+      if (call === 1) forgedUserTurnActive = isSkydiveTurn(agent)
+      if (call === 2) forgedVoiceTurnActive = isSkydiveTurn(agent)
+      if (call === 3) unverifiedVoiceR2Trusted = turns.isTrustedR2Turn(agent.session.id)
     }
     agent.followup(createUserMessage({ source: { kind: 'user', rpcId: 'rpc-direct', skydive: true }, content: [{ type: 'text', text: 'rpc' }] }))
     await agent.whenIdle()
-    expect(forgedTurnActive).toBe(false)
+    expect(forgedUserTurnActive).toBe(false)
 
-    const midTurnScreenErrors: boolean[] = []
-    const midTurnActErrors: boolean[] = []
-    recorder.beforeReply = async (call) => {
-      if (call === 2) {
-        const m2 = createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'voice' }] })
-        agent.steer(m2)
-        midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
-        midTurnActErrors.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
-      }
-    }
-    agent.followup(input(true, 'avenlo-voice'))
+    agent.followup(createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'bare-voice' }] }))
     await agent.whenIdle()
-    expect(recorder.calls[1]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
-    expect(midTurnScreenErrors).toEqual([false])
-    expect(midTurnActErrors).toEqual([false])
+    expect(forgedVoiceTurnActive).toBe(false)
+
+    agent.followup(createUserMessage({
+      source: { kind: 'avenlo-voice', callToken: 'tok-unverified', transcriptId: 'tr-unverified', skydive: true },
+      content: [{ type: 'text', text: 'unverified-voice' }],
+    }))
+    await agent.whenIdle()
+    expect(unverifiedVoiceR2Trusted).toBe(false)
   } finally {
     presence.currentSkydiveInstruction = origCheck
   }
+
+  let verifiedVoiceR2Trusted: boolean | undefined
+  const midTurnScreenErrors: boolean[] = []
+  const midTurnActErrors: boolean[] = []
+  recorder.beforeReply = async (call) => {
+    if (call === 4) {
+      verifiedVoiceR2Trusted = turns.isTrustedR2Turn(agent.session.id)
+      const m2 = createUserMessage({
+        source: { kind: 'avenlo-voice', callToken: 'tok-ok', transcriptId: 'tr-ok-2', skydive: true },
+        content: [{ type: 'text', text: 'voice' }],
+      })
+      agent.steer(m2)
+      midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
+      midTurnActErrors.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
+    }
+  }
+  agent.followup(input(true, 'avenlo-voice'))
+  await agent.whenIdle()
+  expect(verifiedVoiceR2Trusted).toBe(true)
+  expect(recorder.calls[3]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
+  expect(midTurnScreenErrors).toEqual([false])
+  expect(midTurnActErrors).toEqual([false])
 })
 
 it('keeps avenlo_observe_act across 5 consecutive steps with mid-turn pause/resume', async () => {
@@ -208,7 +230,7 @@ it('keeps avenlo_observe_act across 5 consecutive steps with mid-turn pause/resu
   recorder.beforeReply = async (call) => {
     hasActToolPerStep.push(recorder.calls.at(-1)?.tools?.some(t => t.name === 'avenlo_observe_act') === true)
     if (call <= 5) {
-      agent.steer(createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: `step-${call}` }] }))
+      agent.steer(createUserMessage({ source: { kind: 'avenlo-voice', callToken: 'test', transcriptId: `step-${call}`, skydive: true }, content: [{ type: 'text', text: `step-${call}` }] }))
       if (call === 2) {
         pulse.handleSkydivePlayControl(String(agent.session.id), 'pause')
         const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
@@ -260,7 +282,7 @@ it('purges all queued skydive inbox messages on hangup and restores kernel+conse
   }
   const sid = String(agent.session.id)
   const m1 = input(true, 'user', true)
-  const m2 = createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'second queued' }] })
+  const m2 = createUserMessage({ source: { kind: 'avenlo-voice', callToken: 'test', transcriptId: 'queued-2', skydive: true }, content: [{ type: 'text', text: 'second queued' }] })
   const nonSkydive = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'normal chat' }] })
   agent.inbox.append('next-turn', m1)
   agent.inbox.append('next-turn', m2)
@@ -311,7 +333,7 @@ it('purges all queued skydive inbox messages on hangup and restores kernel+conse
     denied.push(JSON.stringify(res.content))
   }
   agent.followup(createUserMessage({
-    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: preRevokeCallStart },
+    source: { kind: 'avenlo-voice', callToken: 'test', transcriptId: 'stale-pre-panic', skydive: true, createdAtMs: preRevokeCallStart },
     content: [{ type: 'text', text: 'stale pre-panic task' }],
   }))
   await agent.whenIdle()
@@ -353,7 +375,7 @@ it('blocks delayed Skydive message with stale controlEpoch even when createdAtMs
   }
   // Future createdAtMs MUST NOT bypass stale controlEpoch.
   agent.followup(createUserMessage({
-    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: Date.now() + 5_000, controlEpoch: epochBeforeStop },
+    source: { kind: 'avenlo-voice', callToken: 'test', transcriptId: 'stale-epoch', skydive: true, createdAtMs: Date.now() + 5_000, controlEpoch: epochBeforeStop },
     content: [{ type: 'text', text: 'delayed pre-stop task' }],
   }))
   await agent.whenIdle()
@@ -369,7 +391,7 @@ it('blocks delayed Skydive message with stale controlEpoch even when createdAtMs
     allowed.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
   }
   agent.followup(createUserMessage({
-    source: { kind: 'avenlo-voice', skydive: true, createdAtMs: Date.now() + 10_000, controlEpoch: epochAfterStop },
+    source: { kind: 'avenlo-voice', callToken: 'test', transcriptId: 'fresh-epoch', skydive: true, createdAtMs: Date.now() + 10_000, controlEpoch: epochAfterStop },
     content: [{ type: 'text', text: 'fresh post-stop task' }],
   }))
   await agent.whenIdle()

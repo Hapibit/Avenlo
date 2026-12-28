@@ -2,7 +2,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { estimateMemoryTokenCount, reserveBackgroundExtraCall, type BudgetLedger } from './budget-ledger.ts'
-import { pickLowReasoningEffort, runBoundedEphemeralLlmCall } from './ephemeral-llm-call.ts'
+import {
+  pickLowReasoningEffort,
+  runBoundedEphemeralLlmCall,
+  type MemoryBackgroundCallPurpose,
+} from './ephemeral-llm-call.ts'
 import { pickDefined } from './internal-helpers.ts'
 
 export { pickLowReasoningEffort }
@@ -20,7 +24,11 @@ async function backgroundTextInternal(
   prompt: string,
   signal: AbortSignal,
   softStreamFailure: boolean,
-  reserveFallback?: () => boolean,
+  options?: {
+    readonly system?: string
+    readonly purpose?: MemoryBackgroundCallPurpose
+    readonly reserveFallback?: () => boolean
+  },
 ): Promise<string | undefined> {
   const outcome = await runBoundedEphemeralLlmCall({
     ctx,
@@ -38,7 +46,11 @@ async function backgroundTextInternal(
     throwOnStreamError: !softStreamFailure,
     checkBudgetBeforeAvailability: true,
     overflowBehavior: 'throw',
-    ...pickDefined({ onBeforeFallback: reserveFallback }),
+    ...pickDefined({
+      system: options?.system,
+      purpose: options?.purpose,
+      onBeforeFallback: options?.reserveFallback,
+    }),
   })
   return outcome.status === 'ok' ? outcome.text : undefined
 }
@@ -49,8 +61,12 @@ export async function backgroundText(
   agent: Agent,
   prompt: string,
   signal: AbortSignal,
+  options?: {
+    readonly system?: string
+    readonly purpose?: MemoryBackgroundCallPurpose
+  },
 ): Promise<string> {
-  const result = await backgroundTextInternal(ctx, agent, prompt, signal, false)
+  const result = await backgroundTextInternal(ctx, agent, prompt, signal, false, options)
   if (result === undefined) throw new Error('memory: 后台整理没有返回文本。')
   return result
 }
@@ -59,9 +75,9 @@ export async function backgroundText(
  * 软失败后台文本生成（流式失败、配额耗尽或超时返回 `undefined`）。
  * @param ctx - Cordis 运行时上下文。
  * @param agent - 所属主会话或隔离后台代理实例。
- * @param prompt - 发送给模型的完整提示词。
+ * @param prompt - 发送给模型的动态用户消息内容。
  * @param signal - 外部中止信号。
- * @param budgetOptions - 可选后台额外调用预算 ledger、目录与窗口覆写参数。
+ * @param budgetOptions - 可选后台额外调用预算 ledger、目录、窗口覆写与静态系统前缀/用途分桶参数。
  * @returns 模型返回的清洗文本；受预算上限拦截、流失败或超时时返回 `undefined`。
  */
 export async function tryBackgroundText(
@@ -75,9 +91,14 @@ export async function tryBackgroundText(
     readonly store?: object
     readonly window?: string
     readonly creditId?: string
+    readonly system?: string
+    readonly purpose?: MemoryBackgroundCallPurpose
   },
 ): Promise<string | undefined> {
-  const estimatedCost = estimateMemoryTokenCount(prompt) + 1_024
+  const estimatedCost =
+    estimateMemoryTokenCount(budgetOptions?.system ?? '')
+    + estimateMemoryTokenCount(prompt)
+    + 1_024
   const reserveAttempt = (creditId: string | undefined) => reserveBackgroundExtraCall({
     ctx,
     estimatedCost,
@@ -92,5 +113,11 @@ export async function tryBackgroundText(
   const reservation = reserveAttempt(budgetOptions?.creditId)
   if (!reservation.allowed) return undefined
   const fallbackCreditId = budgetOptions?.creditId === undefined ? undefined : `${budgetOptions.creditId}:fallback`
-  return backgroundTextInternal(ctx, agent, prompt, signal, true, () => reserveAttempt(fallbackCreditId).allowed)
+  return backgroundTextInternal(ctx, agent, prompt, signal, true, {
+    ...pickDefined({
+      system: budgetOptions?.system,
+      purpose: budgetOptions?.purpose,
+    }),
+    reserveFallback: () => reserveAttempt(fallbackCreditId).allowed,
+  })
 }

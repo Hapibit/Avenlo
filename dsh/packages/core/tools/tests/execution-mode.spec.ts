@@ -130,6 +130,42 @@ describe('ToolExecutionPipeline.executionMode', () => {
     expect(seen).toEqual({ anything: 1 })
   })
 
+  it('passes normalized arguments to isConcurrencySafe matching execute', async () => {
+    const ctx = await setup()
+    let seenByClassifier: unknown
+    let seenByExecute: unknown
+    ctx.tools.register(defineContentToolFixture({
+      name: 'norm-safe',
+      description: 'checks normalized args',
+      parameters: {
+        readOnly: { type: 'boolean', required: true },
+        note: { type: 'string' },
+      },
+      isConcurrencySafe(args) {
+        seenByClassifier = args
+        return args.readOnly
+      },
+      async execute(args) {
+        seenByExecute = args
+        return []
+      },
+    }))
+    const p = pipeline(ctx)
+    const rawArgs = { readOnly: 'false', note: null }
+    expect(p.executionMode(exec('norm-safe', rawArgs))).toEqual({ kind: 'exclusive' })
+    expect(seenByClassifier).toEqual({ readOnly: false })
+    expect(seenByClassifier).not.toHaveProperty('note')
+    const prepared = await p.prepare(exec('norm-safe', rawArgs))
+    expect(prepared.kind).toBe('dispatch')
+    if (prepared.kind === 'dispatch') {
+      await p.dispatch(prepared.exec)
+    }
+    expect(seenByExecute).toEqual(seenByClassifier)
+    expect(p.executionMode(exec('norm-safe', { readOnly: 'true', note: null }))).toEqual({ kind: 'parallel' })
+    expect(seenByClassifier).toEqual({ readOnly: true })
+    expect(seenByClassifier).not.toHaveProperty('note')
+  })
+
   it('isConcurrencySafe never reaches the model-facing schema projection', async () => {
     const ctx = await setup()
     ctx.tools.register(defineContentToolFixture({

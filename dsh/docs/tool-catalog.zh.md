@@ -2625,7 +2625,7 @@ subagent_oar 工具在为外部提供方配置的别名之间选择。本目录�
 
 ### `wait_agent`
 
-等待下一步可处理的输入，包括 Agent 消息、完成通知和用户引导。有新的待处理输入时立即返回。`timedOut: false` 表示有新输入待处理。待处理输入会在代码执行结束后交付给模型。
+等待下一步可处理的输入，包括 Agent 消息、完成通知和用户引导。当 `wait_for="any"`（默认）时，有首个新待处理输入即立即返回；当 `wait_for="all"` 时，等待全部目标活跃子代理完成结算或收到人类用户引导消息。`timedOut: false` 表示等待在超时前结束。待处理输入会在代码执行结束后交付给模型。
 
 ```json
 {
@@ -2634,6 +2634,21 @@ subagent_oar 工具在为外部提供方配置的别名之间选择。本目录�
     "timeout_ms": {
       "type": "integer",
       "description": "Wait duration in milliseconds, from 10000 through 3600000. Defaults to 30000."
+    },
+    "wait_for": {
+      "type": "string",
+      "description": "Wait mode: \"any\" (default) wakes on the first new input; \"all\" waits until all target active children settle or user steering arrives.",
+      "enum": [
+        "any",
+        "all"
+      ]
+    },
+    "agent_ids": {
+      "type": "array",
+      "description": "Optional child agent names or session ids to wait for when wait_for is \"all\". Omit to wait for all currently active direct children.",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

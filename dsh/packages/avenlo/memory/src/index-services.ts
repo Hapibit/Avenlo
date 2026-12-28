@@ -7,7 +7,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
-  buildNextRootCoreProjection, collectInvalidatedDeliveredCoreIds, normalizePetDigestCacheKey,
+  buildNextRootCoreProjection, normalizePetDigestCacheKey,
   renderVoiceAndRecentForSession, type PendingRootDelta, type RootCoreProjection,
 } from './index-prestep-helpers.ts'
 import { pickDefined, touchLruMap } from './internal-helpers.ts'
@@ -545,6 +545,7 @@ export function registerMemoryServicesAndPrompt(params: {
         if (existing !== undefined) {
           existing.lens = 'incognito'
           existing.frozenCoreText = ''
+          existing.frozenBaselineText = ''
           existing.deliveredCoreIds.clear()
           existing.truncatedCoreIds.clear()
           existing.pendingInvalidations.clear()
@@ -555,8 +556,7 @@ export function registerMemoryServicesAndPrompt(params: {
         || existing.lens === 'incognito'
         || existing.replaceGeneration !== replaceGeneration || existing.workspaceId !== workspaceKey
         || existing.maxRecentBytes !== maxRecentBytes
-      const invalidatedCoreIds = structuralReset ? [] : collectInvalidatedDeliveredCoreIds(existing, store, view)
-      if (structuralReset || invalidatedCoreIds.length > 0) {
+      if (structuralReset) {
         pendingRootDeltaCommits.delete(agent.session.id)
         const firstTurnQuery = extractFirstTurnPendingQuery(agent)
         const snap = store.renderStableContextSnapshot(
@@ -564,12 +564,14 @@ export function registerMemoryServicesAndPrompt(params: {
           firstTurnQuery.length > 0 ? { query: firstTurnQuery } : undefined,
         )
         rootCoreProjections.set(agent.session.id, buildNextRootCoreProjection({
-          existing, structuralReset, invalidatedCoreIds, replaceGeneration, workspaceKey,
+          existing, replaceGeneration, workspaceKey,
           maxRecentBytes, currentLens, snap, session: agent.session, pluginName,
         }))
         return snap.text
       }
-      return store.renderStableWithFrozenCore(agent.session.id, visibleSeqs, view, existing.frozenCoreText, maxRecentBytes)
+      // 同一会话首轮基线提交后彻底冻结 avenlo-memory:recent / <core_memory>；
+      // 中途新增、更正、撤销或失效均交由 index-prestep-hook.ts 以尾部 <memory_delta> 增量注入。
+      return existing.frozenBaselineText ?? existing.frozenCoreText
     },
   })
 }

@@ -751,6 +751,8 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     const root = await createChatRootAgent(ctx, SessionId('desktop-echo-root'), { provider: 'mock', model: 'mock' })
     const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
     await owner.setGlobalGrowthAutoEvolution(false, 50, makeSignal())
+    const diaryText = '今天在日记里记下了只供成长参考的对话感悟'
+    await owner.applyLife({ kind: 'diary', date: '2026-12-01', text: diaryText, moodLabel: '平静' }, makeSignal())
 
     const runTurn = async (text: string, source: Parameters<typeof createUserMessage>[0]['source']): Promise<void> => {
       root.followup(createUserMessage({ content: [{ type: 'text', text }], source }))
@@ -801,6 +803,7 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     const prompt = capturedPrompts[0] ?? ''
     expect(prompt).toContain('主人: LIVE_HUMAN_DESKTOP_PROMPT')
     expect(prompt).toContain('我: 回复:LIVE_HUMAN_DESKTOP_PROMPT')
+    expect(prompt).toContain(diaryText)
     expect(prompt).not.toContain('LIVE_GEN_MONOLOGUE_PROMPT')
     expect(prompt).not.toContain('LIVE_EVO_MONOLOGUE_PROMPT')
     expect(prompt).not.toContain('LIVE_SKYDIVE_CONT_PROMPT')
@@ -810,11 +813,14 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     expect(usageSpy).not.toHaveBeenCalled()
     expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(0)
     const auditCall = infoSpy.mock.calls.find(args => typeof args[0] === 'string' && args[0].includes('cross-surface growth evolution completed'))
-    expect(auditCall).toBeDefined()
-    expect(auditCall?.slice(1)).toEqual(['manual', '电脑全局相处', 0, 0, 2, 1])
+    expect(auditCall).toEqual([
+      'companion: cross-surface growth evolution completed trigger=%s surface=%s qq=%d diary=%d mem=%d desktop=%d added=%d',
+      'manual', '电脑 + 日记', 0, 1, 0, 2, 1,
+    ])
     const serializedAudit = JSON.stringify(auditCall)
     expect(serializedAudit).not.toContain('LIVE_HUMAN_DESKTOP_PROMPT')
     expect(serializedAudit).not.toContain('梳理发布清单')
+    expect(serializedAudit).not.toContain(diaryText)
   })
 
   it('P1-1a: blocks auto cross-surface growth when AttentionArbiter denies (budget exhausted or reasoning model), while preserving manual trigger', async () => {

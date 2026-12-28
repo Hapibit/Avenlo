@@ -201,6 +201,34 @@ describe('schema-cache', () => {
       expect(performance.now() - start).toBeLessThan(100)
       expect(Array.isArray(dagCompacted.anyOf)).toBe(true)
     })
+
+    it('bypasses cache quickly for flat 20,000-element primitive arrays even under the JSON char limit', () => {
+      const makeFlatSchema = (): Record<string, unknown> => ({
+        type: 'array',
+        enum: Array.from({ length: 20_000 }, () => 0),
+      })
+      const schema1 = makeFlatSchema()
+      const schema2 = makeFlatSchema()
+      expect(JSON.stringify(schema1).length).toBeLessThan(MAX_CACHEABLE_JSON_CHARS)
+
+      const descriptorSpy = vi.spyOn(Object, 'getOwnPropertyDescriptor')
+      let result1: Record<string, unknown>
+      let elapsedMs: number
+      let descriptorCalls: number
+      try {
+        const start = performance.now()
+        result1 = compactToolInputSchemaFrozenCached(schema1)
+        elapsedMs = performance.now() - start
+        descriptorCalls = descriptorSpy.mock.calls.length
+      } finally {
+        descriptorSpy.mockRestore()
+      }
+      const result2 = compactToolInputSchemaFrozenCached(schema2)
+      expect(elapsedMs).toBeLessThan(50)
+      expect(descriptorCalls).toBeLessThan(4_200)
+      expect(result1).toEqual(result2)
+      expect(result1).not.toBe(result2)
+    })
   })
 
   describe('compileOutputCheckCached', () => {

@@ -3,9 +3,12 @@
  * surface-span keying (Contract 3).
  *
  * Key dimensions include: `answeredRoute`, `omittedSeqs`, `toolResultLimits`,
- * `quoteTokens`, `checkpointLimitTokens`, plus region/route/tools/fold/focus identity.
- * Caches ONLY the bare summary text string (+ call audit metadata); consumers ALWAYS
- * re-run `frameSummary` and `checkpointLimitTokens` validation on cache hit.
+ * `quoteTokens`, plus region/route/tools/fold/focus identity. Volatile
+ * `checkpointLimitTokens` is intentionally excluded from the bare-summary key
+ * because it fluctuates with every tail message and never affects bare summary
+ * generation. Caches ONLY the bare summary text string (+ call audit metadata);
+ * consumers ALWAYS re-run `frameSummary` and `checkpointLimitTokens` validation
+ * on cache hit.
  *
  * @module @deepseek-ai/dsh-compaction-basic/precompact
  */
@@ -22,10 +25,22 @@ import type { ToolResultLimits } from './types.ts'
 /** Default idle retention in milliseconds for ready background pre-compaction summaries. */
 export const DEFAULT_PRECOMPACT_TTL_MS = 300_000
 
+/** Minimum newly compactable surface nodes beyond a ready cached prefix before background refresh. */
+export const MIN_PRECOMPACT_REFRESH_NODES = 6
+
+/** Minimum token-advance fraction of `thresholdTokens` before refreshing a ready cached prefix. */
+export const PRECOMPACT_REFRESH_TOKEN_RATIO = 0.15
+
+/** Upper clamp (tokens) on the ready-prefix refresh advance cooldown. */
+export const MAX_PRECOMPACT_REFRESH_TOKENS = 16_384
+
+/** Lower clamp (tokens) on the ready-prefix refresh advance cooldown. */
+export const MIN_PRECOMPACT_REFRESH_TOKENS = 128
+
 /**
  * Deterministic cache key identifying one immutable surface span, routed model target,
- * answered route, tool catalog, summary omission/shortening parameters, quote/checkpoint
- * budgets, fold mode, and focus instruction.
+ * answered route, tool catalog, summary omission/shortening parameters, quote budget,
+ * fold mode, and focus instruction.
  */
 export interface PreCompactionKey {
   /** Inclusive first surface-node seq in the pre-compacted span. */
@@ -48,8 +63,6 @@ export interface PreCompactionKey {
   readonly toolResultLimitsKey: string
   /** Effective recent-dialogue quote budget in tokens (`0` when disabled or under AgentFold). */
   readonly quoteTokens: number
-  /** Checkpoint price cap at which the next request reaches pressure (`null` when unbounded). */
-  readonly checkpointLimitTokens: number | null
   /** Fold granularity mode (`'deep'` vs `'granular'`) that produced this pre-compacted summary. */
   readonly foldMode: CompactionFoldMode
   /** Trimmed user compaction focus directive (`''` when none). */
@@ -67,9 +80,29 @@ export interface BuildPreCompactionKeyParams {
   readonly omittedSeqs?: readonly SessionSeq[] | undefined
   readonly toolResultLimits?: ToolResultLimits | undefined
   readonly quoteTokens: number
-  readonly checkpointLimitTokens?: number | undefined
   readonly foldMode?: CompactionFoldMode | undefined
   readonly focusInstruction?: string | undefined
+}
+
+/** Read-only snapshot of an active (`pending` or `ready`) cached entry for prefix inspection. */
+export interface PreCompactionEntrySnapshot {
+  readonly key: PreCompactionKey
+  readonly status: 'pending' | 'ready'
+  readonly result?: CachedBareSummary
+}
+
+/** Non-span Contract 3 dimensions that must match for a cached prefix to remain compatible. */
+export interface PreCompactionPrefixMatchCriteria {
+  readonly start: SessionSeq
+  readonly replaceGeneration: number
+  readonly targetKey: string
+  readonly answeredRouteKey: string
+  readonly toolsDigest: string
+  readonly omittedSeqsKey: string
+  readonly toolResultLimitsKey: string
+  readonly quoteTokens: number
+  readonly foldMode: CompactionFoldMode
+  readonly focusInstruction: string
 }
 
 /**
@@ -386,10 +419,10 @@ function matchesSurfaceSpan(
 }
 
 /**
- * Build an immutable {@link PreCompactionKey} covering all Contract 3 dimensions:
- * span, generation, routed target, `answeredRoute`, content digest, tool catalog,
- * `omittedSeqs`, `toolResultLimits`, `quoteTokens`, `checkpointLimitTokens`,
- * `foldMode`, and `focusInstruction`.
+ * Build an immutable {@link PreCompactionKey} covering all bare-summary Contract 3
+ * dimensions: span, generation, routed target, `answeredRoute`, content digest,
+ * tool catalog, `omittedSeqs`, `toolResultLimits`, `quoteTokens`, `foldMode`, and
+ * `focusInstruction` (excluding volatile `checkpointLimitTokens`).
  * @param params - key inputs.
  * @returns frozen pre-compaction cache key.
  */
@@ -404,7 +437,6 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     omittedSeqs,
     toolResultLimits,
     quoteTokens,
-    checkpointLimitTokens,
     foldMode = 'deep',
     focusInstruction = '',
   } = params
@@ -421,7 +453,6 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     omittedSeqsKey: formatOmittedSeqsKey(omittedSeqs),
     toolResultLimitsKey: formatToolResultLimitsKey(toolResultLimits),
     quoteTokens,
-    checkpointLimitTokens: checkpointLimitTokens === undefined ? null : checkpointLimitTokens,
     foldMode,
     focusInstruction: focusInstruction.trim(),
   })
@@ -436,7 +467,8 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
 }
 
 /**
- * Compare two {@link PreCompactionKey} values for exact equality across every Contract 3 field.
+ * Compare two {@link PreCompactionKey} values for exact equality across every
+ * bare-summary Contract 3 field (decoupled from volatile `checkpointLimitTokens`).
  * @param a - first key.
  * @param b - second key.
  * @returns true when every key field matches identically.
@@ -452,9 +484,53 @@ export function preCompactionKeysEqual(a: PreCompactionKey, b: PreCompactionKey)
     && a.omittedSeqsKey === b.omittedSeqsKey
     && a.toolResultLimitsKey === b.toolResultLimitsKey
     && a.quoteTokens === b.quoteTokens
-    && a.checkpointLimitTokens === b.checkpointLimitTokens
     && a.foldMode === b.foldMode
     && a.focusInstruction === b.focusInstruction
+}
+
+/**
+ * Verify that `cached` matches every non-span dimension in `criteria` and covers
+ * a valid contiguous prefix `[criteria.start, cached.end]` within
+ * `[criteria.start, targetEnd]` on `nodes`.
+ * @param nodes - authoritative current session surface nodes.
+ * @param cached - active cached key to evaluate as a reusable prefix.
+ * @param targetEnd - inclusive end seq of the current target compactable range.
+ * @param criteria - required non-span key dimensions.
+ * @returns surface index positions on match, or `null` when incompatible.
+ */
+export function matchPreCompactionPrefixSpan(
+  nodes: readonly SessionSeq[],
+  cached: PreCompactionKey,
+  targetEnd: SessionSeq,
+  criteria: PreCompactionPrefixMatchCriteria,
+): { readonly startIdx: number; readonly cachedEndIdx: number; readonly targetEndIdx: number } | null {
+  if (
+    cached.start !== criteria.start
+    || cached.replaceGeneration !== criteria.replaceGeneration
+    || cached.targetKey !== criteria.targetKey
+    || cached.answeredRouteKey !== criteria.answeredRouteKey
+    || cached.toolsDigest !== criteria.toolsDigest
+    || cached.omittedSeqsKey !== criteria.omittedSeqsKey
+    || cached.toolResultLimitsKey !== criteria.toolResultLimitsKey
+    || cached.quoteTokens !== criteria.quoteTokens
+    || cached.foldMode !== criteria.foldMode
+    || cached.focusInstruction !== criteria.focusInstruction
+  ) {
+    return null
+  }
+  const startIdx = nodes.indexOf(cached.start)
+  const cachedEndIdx = nodes.indexOf(cached.end)
+  const targetEndIdx = nodes.indexOf(targetEnd)
+  if (
+    startIdx === -1
+    || cachedEndIdx === -1
+    || targetEndIdx === -1
+    || startIdx > cachedEndIdx
+    || cachedEndIdx > targetEndIdx
+  ) {
+    return null
+  }
+  return { startIdx, cachedEndIdx, targetEndIdx }
 }
 
 /**
@@ -495,6 +571,23 @@ export class PreCompactionCache {
    */
   peekKey(session: Session): PreCompactionKey | undefined {
     return this.entries.get(session)?.key
+  }
+
+  /**
+   * Inspect an active (`pending` or `ready`) entry for `session` without consuming it.
+   * @param session - target session.
+   * @returns read-only entry snapshot, or `undefined` when no live entry exists.
+   */
+  inspect(session: Session): PreCompactionEntrySnapshot | undefined {
+    const entry = this.entries.get(session)
+    if (entry === undefined || (entry.status !== 'pending' && entry.status !== 'ready')) {
+      return undefined
+    }
+    return {
+      key: entry.key,
+      status: entry.status,
+      ...(entry.result === undefined ? {} : { result: entry.result }),
+    }
   }
 
   /**

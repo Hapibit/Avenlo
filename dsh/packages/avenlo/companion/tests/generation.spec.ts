@@ -625,12 +625,12 @@ it('escalates maxTokens after max-tokens truncation, picks low reasoningEffort, 
   )
 
   await h.bridge.generateSilently('tomorrow', '2026-11-14', signal())
-  expect(seenBudgets).toEqual([4096, 8192])
+  expect(seenBudgets).toEqual([2048, 3072])
   expect(seenPrompts[1]).toContain('今日专注日')
   expect(h.store.lifeOverview('2026-11-13').tomorrow?.title).toBe('明天清新计划')
 
   await h.bridge.generateSilently('schedule', '2026-11-13', signal())
-  expect(seenBudgets[2]).toBe(3072)
+  expect(seenBudgets[2]).toBe(1536)
   expect(h.store.lifeOverview('2026-11-13').schedule).toMatchObject({
     wakeHour: 8,
     sleepHour: 23,
@@ -705,10 +705,10 @@ it('extracts first balanced JSON object with braces/escapes in strings, sizes ma
   expect(llmCallCount).toBe(3)
   expect(h.store.lifeOverview('2026-11-15').diary[0]?.text).toBe('今天写了 "} 花括号测试 } 也很顺利')
 
-  // Verify kind-based maxTokens budgets (diary=3072, weekly=3072, dayplan=4096)
+  // Verify converged stop-loss maxTokens budgets (diary=1536, weekly=1536, dayplan=2048)
   await h.bridge.generateSilently('weekly', '2026-11-15', signal(), { preferredAgent: h.a })
   await h.bridge.generateSilently('dayplan', '2026-11-15', signal(), { preferredAgent: h.a })
-  expect(seenMaxTokens.slice(-3)).toEqual([3072, 3072, 4096])
+  expect(seenMaxTokens.slice(-3)).toEqual([1536, 1536, 2048])
 
   // 4) Aborted call rethrows without saving
   const abortController = new AbortController()
@@ -915,4 +915,73 @@ it('re-calls prepareCall on max-tokens retry via 0.4 AuxiliaryModel + prepared.s
   const res = await h.bridge.generateSilently('diary', '2026-11-26', signal(), { preferredAgent: h.a })
   expect(res.ok).toBe(true)
   expect(prepareSpy).toHaveBeenCalledTimes(2)
+})
+
+it('uses stable static system prefix across silent calls and avoids double-run quality retry on valid scheduled dayplan JSON', async () => {
+  const h = await fixture()
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+  }
+  for (const day of ['2026-11-10', '2026-11-11', '2026-11-12'] as const) {
+    await h.store.applyLife({
+      kind: 'dayplan',
+      date: day,
+      title: `${day} 历史日程`,
+      mood: '平静',
+      items: [
+        { start: '00:00', end: '08:00', activity: '夜间睡眠', location: '卧室床边', detail: '', with: '' },
+        { start: '08:00', end: '14:00', activity: '整理代码笔记', location: '窗边书桌', detail: '', with: '' },
+        { start: '14:00', end: '22:00', activity: '调试接口性能', location: '窗边书桌', detail: '', with: '' },
+        { start: '22:00', end: '24:00', activity: '夜间休息', location: '卧室床边', detail: '', with: '' },
+      ],
+    }, { human: true }, signal())
+  }
+
+  const seenSystems: string[] = []
+  const seenUsers: string[] = []
+  let calls = 0
+  vi.spyOn(h.ctx.llm, 'prepareCall').mockImplementation((async (opts: { maxTokens?: number }) => {
+    expect(opts.maxTokens).toBeLessThanOrEqual(3072)
+    return {
+      config: {},
+      stream: async function* (input: { system?: string; messages?: Array<{ content: Array<{ text?: string }> }> }) {
+        calls += 1
+        seenSystems.push(input.system ?? '')
+        seenUsers.push(input.messages?.[0]?.content?.[0]?.text ?? '')
+        yield {
+          type: 'text-delta' as const,
+          text: JSON.stringify({
+            title: '单趟有效定时日程',
+            mood: '平静',
+            dayType: '工作日',
+            hint: '按当前状态稳步安排',
+            items: [
+              { start: '00:00', end: '08:00', activity: '夜间睡眠', location: '卧室床边', detail: '', with: '' },
+              { start: '08:00', end: '14:00', activity: '整理代码笔记', location: '窗边书桌', detail: '', with: '' },
+              { start: '14:00', end: '22:00', activity: '调试接口性能', location: '窗边书桌', detail: '', with: '' },
+              { start: '22:00', end: '24:00', activity: '夜间休息', location: '卧室床边', detail: '', with: '' },
+            ],
+          }),
+        }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      },
+    }
+  }) as never)
+
+  // 定时后台生成（scheduled: true）：合法 JSON 产物单趟直接落盘，不触发二次质检重跑
+  await h.bridge.generateSilently('dayplan', '2026-11-13', signal(), { scheduled: true })
+  expect(calls).toBe(1)
+  await h.bridge.generateSilently('tomorrow', '2026-11-14', signal(), { scheduled: true })
+  expect(calls).toBe(2)
+
+  // system 前缀在跨日调用间字节级完全一致（支持前缀缓存），且动态日期仅在 user 消息中
+  expect(seenSystems[0]).toBe(seenSystems[1])
+  expect(seenSystems[0]).toContain('输出 JSON 结构与严格规范')
+  expect(seenSystems[0]).not.toContain('2026-11-13')
+  expect(seenSystems[0]).not.toContain('2026-11-14')
+  expect(seenUsers[0]).toContain('2026-11-13')
+  expect(seenUsers[1]).toContain('2026-11-14')
 })

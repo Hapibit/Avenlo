@@ -290,12 +290,16 @@ const FILE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
   'write',
   'edit_file',
   'write_file',
+  'apply_patch',
+  'patch',
+  'multi_edit',
   'str_replace_editor',
   'avenlo_graph_write',
   'avenlo_graph_patch',
 ])
 
-const VERIFICATION_TOOL_RE = /^(?:bash|pwsh|powershell|shell|run_command|run_shell|terminal|exec|avenlo_graph_read|avenlo_kb_search)$/iu
+const SHELL_EXEC_TOOL_RE = /^(?:bash|pwsh|powershell|shell|run_command|run_shell|terminal|exec)$/iu
+const NON_SHELL_VERIFICATION_TOOL_RE = /^(?:avenlo_graph_read|avenlo_kb_search)$/iu
 const VERIFICATION_NAME_HINT_RE = /(?:test|check|lint|verify|build|tsc|vitest|pytest|cargo)/iu
 
 interface TokenMeterLike {
@@ -477,25 +481,323 @@ function readOptionalCompactionBudget(ctx: Context, agent: Agent): number | unde
   return typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? budget : undefined
 }
 
-function extractTargetPath(args: unknown): { readonly normalized: string; readonly display: string } | undefined {
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined
-  const record = args as Record<string, unknown>
-  for (const key of ['path', 'file_path', 'filePath', 'target_file', 'targetFile']) {
-    const val = record[key]
-    if (typeof val === 'string') {
-      const trimmed = val.trim()
-      if (trimmed.length > 0) {
-        const display = trimmed.length > 160 ? `…${trimmed.slice(-159)}` : trimmed
-        const normalized = trimmed.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase()
-        return { normalized, display }
+const NON_VERIFYING_SHELL_COMMANDS: ReadonlySet<string> = new Set([
+  'pwd',
+  'get-location',
+  'gl',
+  'cd',
+  'set-location',
+  'sl',
+  'pushd',
+  'popd',
+  'echo',
+  'write-output',
+  'write-host',
+  'printf',
+  'which',
+  'where',
+  'get-command',
+  'gcm',
+  'stat',
+  'wc',
+  'find',
+  'fd',
+  'tree',
+  'file',
+  'du',
+  'df',
+  'more',
+  'less',
+  'bat',
+  'uname',
+  'whoami',
+  'hostname',
+  'date',
+  'env',
+  'printenv',
+  'true',
+  'false',
+  'sleep',
+  'start-sleep',
+  'sort',
+  'uniq',
+  'cut',
+  'tr',
+  'readlink',
+  'realpath',
+  'basename',
+  'dirname',
+  'id',
+  'test-path',
+  'get-item',
+  'gi',
+  'get-itemproperty',
+  'select-object',
+  'select',
+  'where-object',
+  'measure-object',
+  'measure',
+  'sort-object',
+  'format-table',
+  'ft',
+  'format-list',
+  'fl',
+  'out-string',
+  'out-null',
+])
+
+const SHELL_VERIFICATION_COMMANDS: ReadonlySet<string> = new Set([
+  'pnpm',
+  'npm',
+  'yarn',
+  'bun',
+  'bunx',
+  'npx',
+  'pnpx',
+  'deno',
+  'vitest',
+  'jest',
+  'mocha',
+  'ava',
+  'playwright',
+  'cypress',
+  'pytest',
+  'cargo',
+  'rustc',
+  'tsc',
+  'tsgo',
+  'tsx',
+  'oxlint',
+  'eslint',
+  'biome',
+  'prettier',
+  'stylelint',
+  'ruff',
+  'mypy',
+  'pyright',
+  'flake8',
+  'pylint',
+  'shellcheck',
+  'node',
+  'python',
+  'python3',
+  'py',
+  'go',
+  'mvn',
+  'mvnw',
+  'gradle',
+  'gradlew',
+  'make',
+  'gmake',
+  'nmake',
+  'cmake',
+  'ctest',
+  'ninja',
+  'dotnet',
+  'flutter',
+  'dart',
+  'swift',
+  'xcodebuild',
+  'bazel',
+  'just',
+  'turbo',
+  'nx',
+  'gcc',
+  'g++',
+  'clang',
+  'clang++',
+  'javac',
+  'java',
+  'ruby',
+  'rspec',
+  'php',
+  'phpunit',
+  'mix',
+  'zig',
+  'uv',
+  'poetry',
+  'tox',
+])
+
+interface TargetPath {
+  readonly normalized: string
+  readonly display: string
+}
+
+const DIRECT_PATH_KEYS = ['path', 'file_path', 'filePath', 'target_file', 'targetFile'] as const
+const PATCH_TEXT_KEYS = ['patch', 'input'] as const
+const PATCH_FILE_HEADER_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/gmu
+const PATCH_MOVE_HEADER_RE = /^\*\*\*\s+Move\s+to:\s+(.+?)\s*$/gmu
+
+function normalizeTargetPath(raw: string): TargetPath | undefined {
+  const trimmed = raw.trim().replace(/^["']|["']$/gu, '').trim()
+  if (trimmed.length === 0) return undefined
+  const display = trimmed.length > 160 ? `…${trimmed.slice(-159)}` : trimmed
+  const normalized = trimmed.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase()
+  return { normalized, display }
+}
+
+function extractTargetPaths(args: unknown): TargetPath[] {
+  const results: TargetPath[] = []
+  const seen = new Set<string>()
+  const add = (raw: unknown): void => {
+    if (typeof raw !== 'string') return
+    const target = normalizeTargetPath(raw)
+    if (target === undefined || seen.has(target.normalized)) return
+    seen.add(target.normalized)
+    results.push(target)
+  }
+  const addFromPatchText = (text: string): void => {
+    for (const pattern of [PATCH_FILE_HEADER_RE, PATCH_MOVE_HEADER_RE]) {
+      pattern.lastIndex = 0
+      for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+        add(match[1])
       }
     }
+  }
+
+  if (typeof args === 'string') {
+    addFromPatchText(args)
+    return results
+  }
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return results
+  const record = args as Record<string, unknown>
+  for (const key of DIRECT_PATH_KEYS) {
+    add(record[key])
+  }
+  const edits = record['edits']
+  if (Array.isArray(edits)) {
+    for (const entry of edits) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+      const editRecord = entry as Record<string, unknown>
+      for (const key of DIRECT_PATH_KEYS) {
+        add(editRecord[key])
+      }
+    }
+  }
+  if (results.length === 0) {
+    for (const key of PATCH_TEXT_KEYS) {
+      const val = record[key]
+      if (typeof val === 'string' && val.length > 0) {
+        addFromPatchText(val)
+      }
+    }
+  }
+  return results
+}
+
+function extractShellCommandText(args: unknown): string | undefined {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined
+  const record = args as Record<string, unknown>
+  for (const key of ['command', 'cmd', 'CommandLine', 'script']) {
+    const val = record[key]
+    if (typeof val === 'string') return val.trim()
   }
   return undefined
 }
 
-function isVerificationToolName(toolName: string): boolean {
-  return VERIFICATION_TOOL_RE.test(toolName) || VERIFICATION_NAME_HINT_RE.test(toolName)
+function splitShellSegments(input: string): string[] {
+  const segments: string[] = []
+  let start = 0
+  let quote: '"' | '\'' | undefined
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (quote !== undefined) {
+      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = undefined
+      continue
+    }
+    if (ch === '"' || ch === '\'') {
+      quote = ch
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      const seg = input.slice(start, i).trim()
+      if (seg.length > 0) segments.push(seg)
+      start = i + 1
+      continue
+    }
+    if (ch === '|' || (ch === '&' && input[i + 1] === '&')) {
+      const isDouble = input[i + 1] === ch
+      const seg = input.slice(start, i).trim()
+      if (seg.length > 0) segments.push(seg)
+      if (isDouble) i += 1
+      start = i + 1
+    }
+  }
+  const tail = input.slice(start).trim()
+  if (tail.length > 0) segments.push(tail)
+  return segments
+}
+
+function extractSegmentCommand(segment: string): string | undefined {
+  let remaining = segment.trim()
+  while (remaining.length > 0) {
+    if (remaining.startsWith('(') || remaining.startsWith('!')) {
+      remaining = remaining.slice(1).trimStart()
+      continue
+    }
+    if ((remaining.startsWith('&') || remaining.startsWith('.')) && remaining.length > 1 && /\s/u.test(remaining[1] ?? '')) {
+      remaining = remaining.slice(1).trimStart()
+      continue
+    }
+    break
+  }
+  for (let iter = 0; iter < 8 && remaining.length > 0; iter += 1) {
+    const envMatch = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s*/u.exec(remaining)
+    if (envMatch !== null) {
+      remaining = remaining.slice(envMatch[0].length)
+      continue
+    }
+    const wrapperMatch = /^(?:env|time|nohup|nice|sudo|command)\s+(?:-[a-z0-9-]+\s+)*/iu.exec(remaining)
+    if (wrapperMatch !== null) {
+      remaining = remaining.slice(wrapperMatch[0].length)
+      continue
+    }
+    break
+  }
+  if (remaining.length === 0) return undefined
+
+  let token = ''
+  const first = remaining[0]
+  if (first === '"' || first === '\'') {
+    const closeIdx = remaining.indexOf(first, 1)
+    token = closeIdx === -1 ? remaining.slice(1) : remaining.slice(1, closeIdx)
+  } else {
+    const wsIdx = remaining.search(/\s/u)
+    token = wsIdx === -1 ? remaining : remaining.slice(0, wsIdx)
+  }
+  const slashIdx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'))
+  const base = (slashIdx === -1 ? token : token.slice(slashIdx + 1)).toLowerCase()
+  const cmd = base.replace(/\.(?:exe|cmd|bat|ps1|sh)$/u, '')
+  return cmd.length > 0 ? cmd : undefined
+}
+
+function isVerificationCall(toolName: string, args: unknown): boolean {
+  if (NON_SHELL_VERIFICATION_TOOL_RE.test(toolName) || VERIFICATION_NAME_HINT_RE.test(toolName)) {
+    return true
+  }
+  if (!SHELL_EXEC_TOOL_RE.test(toolName)) return false
+  const rawCommand = extractShellCommandText(args)
+  if (rawCommand === undefined) return true
+  if (rawCommand.length === 0 || isPlainShellReadOrListCommand(args)) return false
+  const segments = splitShellSegments(rawCommand)
+  if (segments.length === 0) return false
+  return segments.some((segment) => {
+    const cmd = extractSegmentCommand(segment)
+    if (cmd === undefined) return false
+    if (
+      PLAIN_READ_SHELL_COMMANDS.has(cmd)
+      || NON_VERIFYING_SHELL_COMMANDS.has(cmd)
+      || cmd === 'git'
+    ) {
+      return false
+    }
+    return SHELL_VERIFICATION_COMMANDS.has(cmd) || VERIFICATION_NAME_HINT_RE.test(cmd)
+  })
 }
 
 function validateOptionalThresholds(values: number[], fieldName: string): number[] {
@@ -893,20 +1195,25 @@ export function apply(ctx: Context, config: Config): void {
     let editedPathDisplay: string | undefined
     let editedPathCount = 0
     if (FILE_MUTATION_TOOLS.has(exec.name)) {
-      const targetPath = extractTargetPath(exec.arguments)
-      if (targetPath !== undefined) {
-        editedPathDisplay = targetPath.display
-        editedPathCount = (fileEditCounts.get(targetPath.normalized) ?? 0) + 1
-        fileEditCounts.set(targetPath.normalized, editedPathCount)
-        if (!result.isError) {
-          mutatedPathsSinceCheck.set(targetPath.normalized, targetPath.display)
-          lastVerifyFailed = undefined
+      const targetPaths = extractTargetPaths(exec.arguments)
+      if (targetPaths.length > 0) {
+        for (const targetPath of targetPaths) {
+          const nextCount = (fileEditCounts.get(targetPath.normalized) ?? 0) + 1
+          fileEditCounts.set(targetPath.normalized, nextCount)
+          if (editedPathDisplay === undefined && fileEditThresholdSet.has(nextCount)) {
+            editedPathDisplay = targetPath.display
+            editedPathCount = nextCount
+          }
+          if (!result.isError) {
+            mutatedPathsSinceCheck.set(targetPath.normalized, targetPath.display)
+            lastVerifyFailed = undefined
+          }
         }
       } else if (!result.isError) {
         mutatedPathsSinceCheck.set(exec.name, exec.name)
         lastVerifyFailed = undefined
       }
-    } else if (isVerificationToolName(exec.name)) {
+    } else if (isVerificationCall(exec.name, exec.arguments)) {
       if (!result.isError) {
         mutatedPathsSinceCheck.clear()
         lastVerifyFailed = undefined

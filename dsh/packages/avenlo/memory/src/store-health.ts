@@ -18,6 +18,7 @@ import { computeEffectiveTier, selectExpiredShortTermIds, SHORT_TERM_PROMOTION_R
 import { applyConflictResolutionInDocument } from './memory-governance-ops.ts'
 import { inspectMemoryHealth } from './memory-health.ts'
 import { buildMemoryTopicDirectory } from './memory-index-dir.ts'
+import { promoteRepeatVerifiedRecoveryDraft } from './procedural-skill-lifecycle.ts'
 import type {
   ConflictArbitrationAction, MemoryContradictionPair, MemoryPreference, MemoryRecord, MemoryView, MemoryDraft, MemoryHealthReport,
   MemoryDreamHygieneResult, MemoryId, MemoryLedgerReport, MemoryProposal, MemoryWriteResult, ResolveConflictResult,
@@ -141,6 +142,7 @@ export async function runStoreDreamHygiene(params: {
   readonly isFactPinned?: (factId: MemoryId) => boolean
   readonly mutateRecords?: (change: (doc: MemoryDocument) => MemoryId[], stageSignal?: AbortSignal) => Promise<MemoryId[]>
   readonly cleanupExpiredShortTermIds?: (ids: readonly MemoryId[], signal: AbortSignal) => Promise<readonly MemoryId[]>
+  readonly demoteFlakyProceduralIds?: (ids: readonly MemoryId[], signal: AbortSignal) => Promise<readonly MemoryId[]>
   readonly isTombstonedText?: (text: string, scope: MemoryRecord['scope']) => boolean
   readonly stageProposal: (proposal: MemoryProposal, signal: AbortSignal) => Promise<MemoryDraft | undefined>
 }): Promise<MemoryDreamHygieneResult> {
@@ -164,6 +166,14 @@ export async function runStoreDreamHygiene(params: {
         stageSignal,
       )
   )
+  const demoteFlakyHandler = params.demoteFlakyProceduralIds ?? (
+    mutateRecords === undefined
+      ? undefined
+      : (ids: readonly MemoryId[], stageSignal: AbortSignal) => mutateRecords(
+        doc => demoteFlakyProceduralRecordsInDocument(doc, ids, params.isFactPinned ?? (() => false)),
+        stageSignal,
+      )
+  )
   return runDreamHygieneStaging({
     sink: {
       inspectHealth,
@@ -179,6 +189,7 @@ export async function runStoreDreamHygiene(params: {
       ...pickDefined({
         isTombstonedText: params.isTombstonedText,
         cleanupExpiredShortTermIds: cleanupHandler,
+        demoteFlakyProceduralIds: demoteFlakyHandler,
       }),
       stageMergeDraft: (proposal, stageSignal) => {
         validateProposalWriteInputs({ input: proposal })
@@ -216,6 +227,30 @@ export function flagExpiredShortTermRecordsInDocument(
     flagged.push(row.id)
   }
   return flagged
+}
+
+/** 在持锁文档中将持续低可靠性的程序性技能安全标为 `stale_suspect`（豁免 `T0_OWNER` 与置顶条目，绝不静默删除）。 */
+export function demoteFlakyProceduralRecordsInDocument(
+  document: MemoryDocument,
+  ids: readonly MemoryId[],
+  isFactPinned: (factId: MemoryId) => boolean,
+): MemoryId[] {
+  if (ids.length === 0) return []
+  const idSet = new Set(ids)
+  const demoted: MemoryId[] = []
+  for (const row of document.records) {
+    if (!idSet.has(row.id) || row.status !== 'active' || row.trustTier === 'T0_OWNER') continue
+    if (isFactPinned(row.factId)) continue
+    if (
+      row.proceduralSkill === undefined
+      && row.kind !== 'pitfall'
+      && row.kind !== 'experience'
+      && row.kind !== 'convention'
+    ) continue
+    row.status = 'stale_suspect'
+    demoted.push(row.id)
+  }
+  return demoted
 }
 
 /** 统一执行记忆对冲突仲裁并回写波纹演进状态与变更事件。 */
@@ -333,10 +368,11 @@ export function stageAutonomousRecoveryDraftInStore(params: {
   readonly input: AutonomousRecoveryDraftInput
   readonly view: MemoryView
   readonly resolveView: (view: MemoryView) => MemoryView
+  readonly isTombstoned?: (text: string, scope: MemoryRecord['scope']) => boolean
+  readonly onPromoted?: (record: MemoryRecord) => void
   readonly mutateDraft: (change: (document: MemoryDocument) => MemoryDraft | undefined) => Promise<MemoryDraft | undefined>
 }): Promise<MemoryDraft | undefined> {
   return params.mutateDraft((document) => {
-    if (document.drafts.length >= MAX_AUTO_STAGED_RECOVERY_PENDING_DRAFTS) return undefined
     for (const userText of params.input.userTexts ?? []) {
       if (userText.trim().length === 0) continue
       validateProposalWriteInputs({
@@ -349,6 +385,18 @@ export function stageAutonomousRecoveryDraftInStore(params: {
       refuseDeniedWrite(userText)
     }
     const resolvedView = params.resolveView(params.view)
+    const promotion = promoteRepeatVerifiedRecoveryDraft({
+      document,
+      candidate: params.input.candidate,
+      resolvedView,
+      ...pickDefined({ isTombstoned: params.isTombstoned }),
+    })
+    if (promotion.promoted !== undefined) {
+      params.onPromoted?.(promotion.promoted)
+      return undefined
+    }
+    if (promotion.matchedExistingDraft || promotion.alreadyActive) return undefined
+    if (document.drafts.length >= MAX_AUTO_STAGED_RECOVERY_PENDING_DRAFTS) return undefined
     const active = memoryValidity(document)
     const activeInView = document.records.filter(row => active(row.id) && inScope(row.scope, resolvedView))
     const planned = buildAutonomousRecoveryProposal({
@@ -361,6 +409,9 @@ export function stageAutonomousRecoveryDraftInStore(params: {
     validateProposalWriteInputs({ input: planned.proposal })
     refuseDeniedWrite(planned.proposal.text)
     refuseDeniedWrite(planned.proposal.source.detail)
+    if (params.isTombstoned?.(planned.proposal.text, planned.proposal.scope ?? { kind: 'global' }) === true) {
+      return undefined
+    }
     const staged = applyProposeInDocument({
       document,
       input: planned.proposal,

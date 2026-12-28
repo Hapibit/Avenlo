@@ -201,7 +201,7 @@ export class ToolExecutionPipeline {
     try {
       const tool = this.resolveExecution(exec)
       if (!tool?.isConcurrencySafe) return { kind: 'exclusive' }
-      const concurrencySafe: unknown = tool.isConcurrencySafe(exec.arguments)
+      const concurrencySafe: unknown = tool.isConcurrencySafe(normalizeExecutionArgs(exec.arguments, tool))
       return concurrencySafe === true ? { kind: 'parallel' } : { kind: 'exclusive' }
     } catch {
       // Preparation repeats the lookup and settles the call with its failure.
@@ -237,14 +237,7 @@ export class ToolExecutionPipeline {
     const capturedProjector = visible?.projectContent?.bind(visible)
     let args: { readonly value: unknown } | { readonly error: unknown }
     try {
-      const detached = snapshotJsonValue(exec.arguments)
-      if (detached === undefined) {
-        throw new TypeError('tool execution arguments must be losslessly JSON-serializable')
-      }
-      const normalized = visible === undefined
-        ? detached
-        : normalizeToolArgs(detached, visible.parameters)
-      args = { value: deepFreeze(normalized) }
+      args = { value: normalizeExecutionArgs(exec.arguments, visible) }
     } catch (error: unknown) {
       args = { error }
     }
@@ -764,6 +757,18 @@ export class ToolExecutionPipeline {
     })
     return deepFreeze({ ...detached, value: result.value })
   }
+}
+
+/** Snapshot, losslessly normalize, and freeze candidate arguments for one tool call. */
+function normalizeExecutionArgs(rawArgs: unknown, definition: ToolDefinition | undefined): unknown {
+  const detached = snapshotJsonValue(rawArgs)
+  if (detached === undefined) {
+    throw new TypeError('tool execution arguments must be losslessly JSON-serializable')
+  }
+  const normalized = definition === undefined
+    ? detached
+    : normalizeToolArgs(detached, definition.parameters)
+  return deepFreeze(normalized)
 }
 
 /** Cached validation results for frozen native compiled parameter schemas. */

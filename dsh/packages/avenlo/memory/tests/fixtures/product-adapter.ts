@@ -20,7 +20,11 @@ class Adapter extends LlmAdapter {
     return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 1_000_000 } })
   }
   override async * stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
-    const runtime = JSON.stringify(request.messages.findLast(item => item.role === 'user' && item.source?.kind === 'runtime-context')?.content)
+    const runtime = JSON.stringify(
+      request.messages
+        .filter(item => item.role === 'user' && item.source?.kind === 'runtime-context')
+        .map(item => item.content),
+    )
     if (!runtime.includes('LOADER_RECENT_SEED') || !runtime.includes('avenlo-companion')) throw new Error('production Host contexts were not assembled')
     const step = this.step++
     const direct = request.messages.some(message => message.role === 'user' && message.source?.kind === 'user'

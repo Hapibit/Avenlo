@@ -27,6 +27,17 @@ export const EPHEMERAL_MAX_TOKENS_BY_KIND: Readonly<Record<CompanionGenerationKi
   tomorrow: 2048,
 }
 
+/** 按生活产物类型收敛后台静默生成的 maxTokens 与截断止损重试上限（杜绝 4096→8192 / 3072→6144 翻倍烧钱）。 */
+export const SILENT_MAX_TOKENS_BY_KIND: Readonly<Record<CompanionGenerationKind, readonly [number, number]>> = {
+  diary: [1536, 2048],
+  schedule: [1536, 2048],
+  daily: [1536, 2560],
+  weekly: [1536, 2560],
+  monthly: [1536, 2560],
+  dayplan: [2048, 3072],
+  tomorrow: [2048, 3072],
+}
+
 const DIGEST_HORIZON_BY_KIND: Readonly<Record<CompanionGenerationKind, { readonly maxItems: number; readonly windowDays: number }>> = {
   diary: { maxItems: 6, windowDays: 7 },
   daily: { maxItems: 6, windowDays: 7 },
@@ -186,7 +197,52 @@ export function buildGenerationWriteGuide(kind: CompanionGenerationKind, date: s
     + `${tomorrow}只有工具返回保存成功后才能说已保存。只完成本次目标，不修改生活设置、周期或基础人设；不要把用户敏感事实复制到角色日记、复盘、日程或作息。`
 }
 
-/** 构建后台静默生成不同生活产物时的结构化 JSON 输出规范与鲜活细节提示词。 */
+const SILENT_SHARED_SYSTEM_CORE = [
+  '请严格输出一个合法的 JSON 对象，不要附加 markdown 代码块、工具调用或额外解释。',
+  '重要：一切以用户真实体验为准；不得复制任何账号密码、密钥或敏感隐私；不得把搭子自己的模拟行程写成用户正在做的事或双方真实共同经历，也不得编造用户未做过的现实承诺。',
+].join('\n')
+
+const SILENT_STATIC_SCHEMA_BY_KIND: Readonly<Record<CompanionGenerationKind, string>> = {
+  dayplan: `输出 JSON 结构与严格规范：
+{"title":"标题(<=30字)","mood":"当天基调(<=16字)","dayType":"工作日或周末","hint":"一句话说明为什么这样排(<=60字)","items":[{"start":"HH:MM","end":"HH:MM","activity":"活动名(<=20字)","location":"地点(<=16字)","detail":"细节(<=80字)","with":""}]}
+严格作息与鲜活日常要求：
+1. items 必须完整覆盖 00:00 到 24:00，时间递增且严禁重叠；
+2. 睡眠时间必须贴合用户消息中的预测起居时间，夜间与清晨保持睡眠，不要把吃饭/工作/逛街排到凌晨两三点；睡前与入睡细节写自然松弛的生活感，拒绝「拉上窗帘调暗灯光」「按时躺下不熬夜透支精神」等干瘪说教句；
+3. 三餐时间合理（醒后不久吃早餐，午餐 11:30–13:30 含午休，晚餐 17:30–19:30），白天专注/探索与休息交替，单段活动约 1–3.5 小时，写出烟火气；
+4. 活动细节要呼应用户消息中的季节氛围、星期节奏、当前心情与搭子性格；
+5. 外出/逛街/探店/采买/餐饮时段必须写出具体的街区、商场或店铺类型与店名，以及具体打算买或吃喝的食物、咖啡、饮品或小物（例如去旧书街转转、顺路去巷口「豆光烘焙」买刚出炉的海盐可颂配热燕麦拿铁、去文具杂货铺挑几张贴纸、逛街角花市挑一小束洋桔梗、晚上回家煮番茄肥牛锅），严禁使用「出门散步」「买点东西」「随便吃点」等空泛敷衍词；
+6. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边具体去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、老街文具杂货铺、街角花市、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/逛街/赴约/共进晚餐”等未真实发生过的共同经历。`,
+  tomorrow: '',
+  diary: '输出 JSON 结构：{"text":"今日小日记(120-450字，第一人称、生活气息；若今日同时存在桌面（Honeycomb）互动与 QQ 主人私聊互动，请自然融进同一篇今晚日记；必须严格区分真实互动与搭子自己的模拟日常，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的事件)","moodLabel":"2-6字心情词"}',
+  daily: '输出 JSON 结构：{"text":"模拟日复盘正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}',
+  weekly: '输出 JSON 结构：{"text":"模拟周复盘正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}',
+  monthly: '输出 JSON 结构：{"text":"模拟月复盘正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}',
+  schedule: '输出 JSON 结构：{"wakeHour":8,"sleepHour":23,"note":"作息说明(<=80字)","blocks":[{"start":8,"end":9,"text":"起床与早餐"}]}。要求：保证健康合理的 7–9 小时夜间睡眠，所有 blocks 在醒后至入睡前按时间递增、互不重叠。',
+}
+
+/**
+ * 构建后台静默生成专用的稳定 `system` 前缀：
+ * 将共享 JSON/安全规范、稳定人设与按产物类别不变的 Schema 规则抽入 `system`，
+ * 仅把动态日期/状态/历史/预测放进 `user` 消息以最大化前缀缓存命中率。
+ */
+export function buildSilentSystemPrompt(params: {
+  readonly kind: CompanionGenerationKind
+  readonly personaName: string
+  readonly personaDescription: string
+  readonly styleSummary: string
+}): string {
+  const schemaRules = params.kind === 'tomorrow'
+    ? SILENT_STATIC_SCHEMA_BY_KIND.dayplan
+    : SILENT_STATIC_SCHEMA_BY_KIND[params.kind]
+  return [
+    SILENT_SHARED_SYSTEM_CORE,
+    `你是用户的 AI 搭子「${params.personaName}」，人设：${params.personaDescription}`,
+    params.styleSummary,
+    schemaRules,
+  ].join('\n\n')
+}
+
+/** 构建后台静默生成不同生活产物时的结构化动态补充约束（仅保留随日期/作息/预测变化的字段，固定规则已上移至 `system` 前缀）。 */
 export function buildSilentSchemaHint(params: {
   readonly kind: CompanionGenerationKind
   readonly kindName: string
@@ -196,25 +252,14 @@ export function buildSilentSchemaHint(params: {
   readonly sleepClock: string
   readonly forecastBlock: string
 }): string {
-  const { kind, kindName, dayMeta, moodLabel, wakeClock, sleepClock, forecastBlock } = params
+  const { kind, dayMeta, moodLabel, wakeClock, sleepClock, forecastBlock } = params
   if (kind === 'dayplan' || kind === 'tomorrow') {
-    return `请只输出一个 JSON 对象，不要附加 markdown 代码块或额外解释：
-{"title":"标题(<=30字)","mood":"当天基调(<=16字)","dayType":"${dayMeta.weekend ? '周末' : '工作日'}","hint":"一句话说明为什么这样排(<=60字)","items":[{"start":"HH:MM","end":"HH:MM","activity":"活动名(<=20字)","location":"地点(<=16字)","detail":"细节(<=80字)","with":""}]}
-严格作息与鲜活日常要求：
-1. items 必须完整覆盖 00:00 到 24:00，时间递增且严禁重叠；
-2. 睡眠时间必须贴合作息（起床 ${wakeClock}、入睡 ${sleepClock}），夜间与清晨保持睡眠，不要把吃饭/工作/逛街排到凌晨两三点；睡前与入睡细节写自然松弛的生活感，拒绝「拉上窗帘调暗灯光」「按时躺下不熬夜透支精神」等干瘪说教句；
-3. 三餐时间合理（醒后不久吃早餐，午餐 11:30–13:30 含午休，晚餐 17:30–19:30），白天专注/探索与休息交替，单段活动约 1–3.5 小时，写出烟火气；
-4. 今日是 ${dayMeta.season}的 ${dayMeta.label}（${dayMeta.rhythm}）、当前心情（${moodLabel}），活动细节要呼应季节氛围与搭子性格；
-5. 外出/逛街/探店/采买/餐饮时段必须写出具体的街区、商场或店铺类型与店名，以及具体打算买或吃喝的食物、咖啡、饮品或小物（例如去旧书街转转、顺路去巷口「豆光烘焙」买刚出炉的海盐可颂配热燕麦拿铁、去文具杂货铺挑几张贴纸、逛街角花市挑一小束洋桔梗、晚上回家煮番茄肥牛锅），严禁使用「出门散步」「买点东西」「随便吃点」等空泛敷衍词；
-6. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边具体去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、老街文具杂货铺、街角花市、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/逛街/赴约/共进晚餐”等未真实发生过的共同经历。${forecastBlock}`
+    return [
+      `当日动态锚点：dayType 为「${dayMeta.weekend ? '周末' : '工作日'}」，目标起床 ${wakeClock}、入睡 ${sleepClock}，今日是 ${dayMeta.season}的 ${dayMeta.label}（${dayMeta.rhythm}），当前心情「${moodLabel}」。`,
+      forecastBlock.trim(),
+    ].filter(Boolean).join('\n')
   }
-  if (kind === 'diary') {
-    return '请只输出一个 JSON 对象：{"text":"今日小日记(120-450字，第一人称、生活气息；若今日同时存在桌面（Honeycomb）互动与 QQ 主人私聊互动，请自然融进同一篇今晚日记；必须严格区分真实互动与搭子自己的模拟日常，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的事件)","moodLabel":"2-6字心情词"}'
-  }
-  if (kind === 'daily' || kind === 'weekly' || kind === 'monthly') {
-    return `请只输出一个 JSON 对象：{"text":"${kindName}正文(180-600字，严格区分搭子模拟日常与真实用户互动/共同经历，严禁将模拟行程或推测编造成和用户一起发生过的事实)"}`
-  }
-  return '请只输出一个 JSON 对象：{"wakeHour":8,"sleepHour":23,"note":"作息说明(<=80字)","blocks":[{"start":8,"end":9,"text":"起床与早餐"}]}。要求：保证健康合理的 7–9 小时夜间睡眠，所有 blocks 在醒后至入睡前按时间递增、互不重叠。'
+  return ''
 }
 
 export { clipBoundedText }

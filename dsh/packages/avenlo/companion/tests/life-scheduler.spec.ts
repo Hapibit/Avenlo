@@ -533,6 +533,18 @@ it('runs all 5 slots silently on background clock checks regardless of open sess
     lifeEvents.push(info)
   })
 
+  // 为 5 槽位完整闭环补足当月前置互动与 2 篇前置日记（叠加 23:00 当日日记达 3 篇，满足月度回顾 >=3 篇日记门控）
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-02', text: '月初第一篇前置记录', moodLabel: '平稳' },
+    { human: true },
+    signal(),
+  )
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-03', text: '月初第二篇前置记录', moodLabel: '平稳' },
+    { human: true },
+    signal(),
+  )
+
   // 1. 2026-11-01 为周日且为每月 1 日；早上 07:00 早于 wakeHour(8) / dayplanHour(22) / diaryHour(23) -> 全部未到点
   const sundayMorning7 = new Date(2026, 10, 1, 7, 0, 0).getTime()
   vi.spyOn(Date, 'now').mockReturnValue(sundayMorning7)
@@ -870,7 +882,17 @@ it('catches up same-ISO-week weekly review and same-month monthly review after c
     { human: true },
     signal(),
   )
-  // 当天日记提前由主人写完，但当天尚未触发过睡前巩固
+  // 当天日记提前由主人写完（同时备齐当月 >= 3 篇日记以满足月度回顾门控），但当天尚未触发过睡前巩固
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-03', text: '月初日记一。', moodLabel: '平实' },
+    { human: true },
+    signal(),
+  )
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-04', text: '月初日记二。', moodLabel: '平实' },
+    { human: true },
+    signal(),
+  )
   await store.applyLife(
     { kind: 'diary', date: '2026-11-06', text: '今天已经提前写完日记了。', moodLabel: '平实' },
     { human: true },
@@ -1893,4 +1915,109 @@ it('[R4 P1-4] includes AuxiliarySlot route in modelKey so fixing only the auxili
   await scheduler.runSilentBackgroundCheck(nowMs + 60_000)
   expect(resolveSpy).toHaveBeenCalledWith('mock', 'good-aux', expect.anything())
   expect(genSpy).toHaveBeenCalledTimes(1)
+})
+
+it('blocks idle schedule evolution without new activity/drift, enforces 72h default cadence, and blocks review-monthly with < 3 diaries', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootA()
+  await h.disposeRootB()
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+  }
+
+  const generatedKinds: string[] = []
+  h.adapter.replyText = (request) => {
+    const promptText = request.messages.flatMap(m => m.content).map(p => (p.type === 'text' ? p.text : '')).join('\n')
+    if (promptText.includes('模拟作息演化')) {
+      generatedKinds.push('schedule')
+      return JSON.stringify({ wakeHour: 8, sleepHour: 23, note: '作息演化完成', blocks: [{ start: 8, end: 12, text: '上午专注' }] })
+    }
+    if (promptText.includes('模拟月复盘')) {
+      generatedKinds.push('monthly')
+      return JSON.stringify({ text: '本月复盘：记录充实。' })
+    }
+    generatedKinds.push('other')
+    return JSON.stringify({ text: '默认正文', moodLabel: '平静' })
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    {
+      kind: 'settings',
+      settings: {
+        scheduleEnabled: true,
+        scheduleEvolveHours: 24,
+        dayplanEnabled: false,
+        diaryEnabled: false,
+        reviewEnabled: true,
+        reviewWeeklyDay: 6,
+        reviewMonthlyDay: 1,
+        diaryHour: 23,
+      },
+    },
+    { human: true },
+    signal(),
+  )
+
+  const rhythmRef: {
+    current?: {
+      sampleDays: number
+      totalBuckets: number
+      activeStartHour: number | null
+      activeEndHour: number | null
+      peakFocusHours: number[]
+      peakRelaxHours: number[]
+      pacingHint: string
+    }
+  } = {}
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, {
+    readUserRhythm: () => rhythmRef.current,
+  })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    bridge.dispose()
+  })
+
+  // 1. 0 互动 + 0 日记：2026-12-01 23:30（周二，早于周六 reviewWeeklyDay）不得空跑 schedule 与 review-monthly
+  const dec1Night = new Date(2026, 11, 1, 23, 30, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(dec1Night)
+  await scheduler.runSilentBackgroundCheck(dec1Night)
+  expect(generatedKinds).toEqual([])
+
+  // 2. 写入 2 篇日记（< 3 篇）：触发了新互动 -> 允许首次 schedule 演化，但 review-monthly 仍必须门控跳过！
+  await store.applyLife({ kind: 'diary', date: '2026-12-01', text: '第一篇真实日记', moodLabel: '平静' }, { human: true }, signal())
+  await store.applyLife({ kind: 'diary', date: '2026-12-02', text: '第二篇真实日记', moodLabel: '平稳' }, { human: true }, signal())
+  const dec2Morning = new Date(2026, 11, 2, 10, 0, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(dec2Morning)
+  await scheduler.runSilentBackgroundCheck(dec2Morning)
+  expect(generatedKinds).toEqual(['schedule'])
+
+  // 3. 24h 后（2026-12-03 10:00）即使有 24h 默认配置且新增互动，因未达 72h 间隔且无作息漂移 -> 不重复空跑 schedule
+  const dec3Morning = new Date(2026, 11, 3, 10, 0, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(dec3Morning)
+  await store.applyLife({ kind: 'diary', date: '2026-12-03', text: '第三篇真实日记', moodLabel: '明朗' }, { human: true }, signal())
+  await scheduler.runSilentBackgroundCheck(dec3Morning)
+  // 当月已满 3 篇真实日记且已过 1 号 -> 仅触发 review-monthly，不重复空跑 schedule
+  expect(generatedKinds).toEqual(['schedule', 'monthly'])
+
+  // 4. 检测到真实作息漂移（activeStartHour=11 vs wakeHour=8, >= 2h）-> 24h 后放行 schedule 演化
+  rhythmRef.current = {
+    sampleDays: 3,
+    totalBuckets: 12,
+    activeStartHour: 11,
+    activeEndHour: 1,
+    peakFocusHours: [14, 15],
+    peakRelaxHours: [23],
+    pacingHint: '近期起居整体后移',
+  }
+  const dec4Morning = new Date(2026, 11, 4, 10, 0, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(dec4Morning)
+  await scheduler.runSilentBackgroundCheck(dec4Morning)
+  expect(generatedKinds).toEqual(['schedule', 'monthly', 'schedule'])
 })

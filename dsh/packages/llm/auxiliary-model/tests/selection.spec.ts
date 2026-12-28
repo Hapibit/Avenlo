@@ -481,6 +481,111 @@ describe('auxiliary model selection', () => {
       expect(() => z.resolve({ model }, Slot.Config, {})).toThrow()
     }
     expect(() => z.resolve({ model: 'auxiliary' }, AuxiliaryModel.Config, {})).toThrow()
+    expect(() => z.resolve({ sameProviderSiblings: { 'provider-a': [''] } }, AuxiliaryModel.Config, {})).toThrow()
+  })
+
+  it('keeps zero catalog lookups when candidates and sameProviderSiblings are empty', async () => {
+    const { ctx, slot, register } = await fixture({ candidates: [] })
+    const providerA = register('provider-a', ['pro-a', 'fast-a'])
+    const providerB = register('provider-b', ['fast-b'])
+    const catalogLookup = vi.spyOn(ctx.llm, 'isModelInCatalog')
+    const listA = vi.spyOn(providerA, 'listModels')
+    const listB = vi.spyOn(providerB, 'listModels')
+
+    expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'pro-a' })
+    expect(catalogLookup).not.toHaveBeenCalled()
+    expect(listA).not.toHaveBeenCalled()
+    expect(listB).not.toHaveBeenCalled()
+  })
+
+  it('routes automatic selection to an opt-in fast sibling strictly under the active primary provider', async () => {
+    const { ctx, slot, register } = await fixture({
+      candidates: [],
+      sameProviderSiblings: { 'provider-a': ['fast-a', 'medium-a'] },
+    })
+    register('provider-a', ['pro-a', 'fast-a'])
+    const providerB = register('provider-b', ['pro-b', 'fast-b'])
+    const catalogLookup = vi.spyOn(ctx.llm, 'isModelInCatalog')
+    const listB = vi.spyOn(providerB, 'listModels')
+
+    // Primary on provider-a routes to fast-a and queries only provider-a.
+    expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+    expect(catalogLookup).toHaveBeenCalledTimes(1)
+    expect(catalogLookup).toHaveBeenCalledWith('provider-a', 'fast-a')
+    expect(listB).not.toHaveBeenCalled()
+
+    // Primary on provider-b (no siblings configured) makes zero catalog queries.
+    catalogLookup.mockClear()
+    expect((await slot.resolve({ provider: 'provider-b', model: 'pro-b' })).route)
+      .toEqual({ provider: 'provider-b', model: 'pro-b' })
+    expect(catalogLookup).not.toHaveBeenCalled()
+    expect(listB).not.toHaveBeenCalled()
+
+    // Primary already on fast-a returns directly without any catalog lookup.
+    expect((await slot.resolve({ provider: 'provider-a', model: 'fast-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+    expect(catalogLookup).not.toHaveBeenCalled()
+
+    // Prototype property names on primary.provider never trigger lookups.
+    expect((await slot.resolve({ provider: 'toString', model: 'pro' })).route)
+      .toEqual({ provider: 'toString', model: 'pro' })
+    expect(catalogLookup).not.toHaveBeenCalled()
+  })
+
+  it('falls through sibling order, stops at the current primary tier, and skips siblings for explicit primary rows', async () => {
+    const { ctx, slot, register } = await fixture({
+      candidates: [],
+      sameProviderSiblings: { 'provider-a': ['fast-a', 'medium-a', 'slow-a'] },
+    })
+    register('provider-a', ['pro-a', 'medium-a', 'slow-a'])
+    const catalogLookup = vi.spyOn(ctx.llm, 'isModelInCatalog')
+
+    // fast-a absent -> selects medium-a without querying slow-a.
+    expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'medium-a' })
+    expect(catalogLookup.mock.calls).toEqual([
+      ['provider-a', 'fast-a'],
+      ['provider-a', 'medium-a'],
+    ])
+
+    // Primary already on medium-a: checks fast-a only, then keeps medium-a without querying medium-a or slow-a.
+    catalogLookup.mockClear()
+    expect((await slot.resolve({ provider: 'provider-a', model: 'medium-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'medium-a' })
+    expect(catalogLookup.mock.calls).toEqual([['provider-a', 'fast-a']])
+
+    // Explicit primary row never probes sameProviderSiblings.
+    catalogLookup.mockClear()
+    await row(ctx, 'summary', { model: 'primary' })
+    expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' })).route)
+      .toEqual({ provider: 'provider-a', model: 'pro-a' })
+    expect(catalogLookup).not.toHaveBeenCalled()
+  })
+
+  it('previews opt-in same-provider siblings when primary is supplied while keeping 1-arg preview backward-compatible', async () => {
+    const { ctx } = await fixture({
+      candidates: [],
+      sameProviderSiblings: { 'provider-a': ['fast-a', 'medium-a'] },
+    })
+    const listings = new Map<string, { id: string }[] | null>([
+      ['provider-a', [{ id: 'pro-a' }, { id: 'fast-a' }]],
+      ['provider-b', [{ id: 'pro-b' }, { id: 'fast-b' }]],
+    ])
+
+    expect(ctx.auxiliaryModel.previewAutomatic(listings)).toBe('primary')
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'pro-a' }))
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' }))
+      .toBe('primary')
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-b', model: 'pro-b' }))
+      .toBe('primary')
+
+    // Failed lookup blocks only when a faster sibling must be checked.
+    listings.set('provider-a', null)
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'pro-a' })).toBeNull()
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' })).toBe('primary')
   })
 
   it('withdraws its generated-page suppression on disposal', async () => {

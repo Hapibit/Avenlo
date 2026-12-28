@@ -269,7 +269,12 @@ export function distillContrastiveStrategy(
   if (!isSafeAceText(summaryText)) return undefined
 
   const proceduralSkill: ProceduralSkillSpec = {
-    goal: truncateToUtf8Bytes(`对比恢复：避开 ${failedLabel} 失误并改用 ${succeededTool} 闭环`, 180),
+    goal: truncateToUtf8Bytes(
+      cleanFailedReason !== undefined
+        ? `对比恢复：避开 ${failedLabel}（${cleanFailedReason}）失误并改用 ${succeededTool} 闭环`
+        : `对比恢复：避开 ${failedLabel} 失误并改用 ${succeededTool} 闭环`,
+      180,
+    ),
     applicability: truncateToUtf8Bytes(applicabilityGuard, 180),
     steps: [
       truncateToUtf8Bytes(`核查前置失误：${whyFailed}`, 200),

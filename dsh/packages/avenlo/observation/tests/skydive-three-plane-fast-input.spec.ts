@@ -956,10 +956,16 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
             terseAtLateTurnEnd = pulse?.isSkydiveTerseSpeechActive?.(sid)
           }
         })
-        agent.followup(createUserMessage({
-          source: { kind: 'avenlo-voice', skydive: true },
+        const followMsg = createUserMessage({
+          source: { kind: 'avenlo-voice', callToken: 'tp-tok-1', transcriptId: 'tp-tr-1', skydive: true },
           content: [{ type: 'text', text: '打开记事本' }],
-        }))
+        })
+        ctx.provide('avenloVoicePresence', {
+          hasActiveCall: () => true,
+          activeCallCount: () => 1,
+          currentSkydiveInstruction: (s: string, msgId: string) => (s === sid && msgId === followMsg.id ? '打开记事本' : undefined),
+        } as never)
+        agent.followup(followMsg)
         await turnStarted.promise
 
         gateNextList = true

@@ -157,7 +157,7 @@ describe('memory boost optimizations', () => {
     expect(readCoreMemoryDoc(dir).memories.records.find(r => r.id === recordId)?.useCount).toBe(2)
   })
 
-  it('freezes root-session <core_memory> prefix across pure mid-session additions, purges forgotten plaintext immediately, emits zero-plaintext <memory_invalidation>, and refreshes after compaction', async () => {
+  it('freezes root-session <core_memory> prefix across mid-session additions, forgets, and corrections via <memory_delta> without re-emitting runtime-context, and refreshes after compaction', async () => {
     const home = await makeTempDir('avenlo-kv-freeze-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -197,7 +197,7 @@ describe('memory boost optimizations', () => {
     const frozenCoreTurn1 = extractCoreBlock(firstReq)
     expect(frozenCoreTurn1).toBeDefined()
 
-    // Pure mid-session addition (without forget) MUST keep <core_memory> prefix 100% byte-identical and emit <memory_update>
+    // Pure mid-session addition MUST keep <core_memory> prefix 100% byte-identical and emit <memory_delta><memory_update>
     const secondSaved = await ui.remember(agent, '回复时默认用简体中文', 'user_fact', 'global', undefined, sig)
     if ('cancelled' in secondSaved || secondSaved.record === undefined) throw new Error('expected second saved record')
     const secondId = secondSaved.record.id
@@ -206,49 +206,46 @@ describe('memory boost optimizations', () => {
     const addReq = adapter.requests.at(-1)!
     expect(extractCoreBlock(addReq)).toBe(frozenCoreTurn1)
     const addReqText = JSON.stringify(addReq.messages)
+    expect(addReqText).toContain('<memory_delta>')
     expect(addReqText).toContain('<memory_update>')
     expect(addReqText).toContain('回复时默认用简体中文')
     expect(addReqText).not.toContain('<memory_invalidation>')
 
-    // Forget firstId: next request MUST immediately rebuild <core_memory> WITHOUT '叫我老陈'
-    // AND outbound memory projection + <memory_invalidation> MUST contain ZERO occurrences of '叫我老陈'
+    // Forget firstId: keeps <core_memory> prefix frozen (no runtime-context re-emit)
+    // AND emits zero-plaintext <memory_delta><memory_invalidation>
+    const beforeForgetSurface = agent.session.surface.nodes.length
     await ui.forget(agent, [firstId], sig)
     await sendTurn('继续')
     const secondReq = adapter.requests.at(-1)!
-    const rebuiltCoreAfterForget = extractCoreBlock(secondReq)
-    expect(rebuiltCoreAfterForget).toBeDefined()
-    expect(rebuiltCoreAfterForget).not.toBe(frozenCoreTurn1)
-    expect(rebuiltCoreAfterForget).not.toContain('叫我老陈')
-    expect(rebuiltCoreAfterForget).toContain('回复时默认用简体中文')
+    expect(extractCoreBlock(secondReq)).toBe(frozenCoreTurn1)
 
-    const secondOutboundMemory = [
-      rebuiltCoreAfterForget,
-      ...secondReq.messages
-        .filter(m => m.source?.kind === 'avenlo-memory')
-        .flatMap(m => m.content.flatMap(b => b.type === 'text' ? [b.text] : [])),
-    ].join('\n')
-    expect(secondOutboundMemory).toContain('<memory_invalidation>')
-    expect(secondOutboundMemory).toContain(firstId)
-    expect(secondOutboundMemory).toContain('已遗忘')
-    expect(secondOutboundMemory).not.toContain('叫我老陈')
+    const forgetTurnNewEvents = agent.session.surface.nodes
+      .slice(beforeForgetSurface)
+      .map(seq => agent.session.eventAt(seq))
+    expect(forgetTurnNewEvents.some(ev => ev?.type === 'user/message' && ev.data.source.kind === 'runtime-context')).toBe(false)
+    const forgetNoticeText = secondReq.messages
+      .filter(m => m.source?.kind === 'avenlo-memory')
+      .flatMap(m => m.content.flatMap(b => b.type === 'text' ? [b.text] : []))
+      .join('\n')
+    expect(forgetNoticeText).toContain('<memory_delta>')
+    expect(forgetNoticeText).toContain('<memory_invalidation>')
+    expect(forgetNoticeText).toContain(firstId)
+    expect(forgetNoticeText).toContain('已遗忘')
+    expect(forgetNoticeText).not.toContain('叫我老陈')
 
-    // Mid-session correction of an active core memory rebuilds <core_memory> cleanly and emits corrected text in <memory_invalidation>
+    // Mid-session correction keeps <core_memory> frozen and emits corrected text in <memory_delta><memory_invalidation>
     await ui.correct(agent, secondId, '回复时默认用简体中文并尽量简短', undefined, sig)
     await sendTurn('继续')
     const correctedReq = adapter.requests.at(-1)!
-    const correctedCore = extractCoreBlock(correctedReq)
-    expect(correctedCore).toBeDefined()
-    expect(correctedCore).toContain('回复时默认用简体中文并尽量简短')
-    expect(correctedCore).not.toContain('叫我老陈')
-    const correctedOutboundText = [
-      correctedCore,
-      ...correctedReq.messages
-        .filter(m => m.source?.kind === 'avenlo-memory')
-        .flatMap(m => m.content.flatMap(b => b.type === 'text' ? [b.text] : [])),
-    ].join('\n')
-    expect(correctedOutboundText).toContain('<memory_invalidation>')
-    expect(correctedOutboundText).toContain('已更正为：「回复时默认用简体中文并尽量简短」')
-    expect(correctedOutboundText).not.toContain('叫我老陈')
+    expect(extractCoreBlock(correctedReq)).toBe(frozenCoreTurn1)
+    const correctedNoticeText = correctedReq.messages
+      .filter(m => m.source?.kind === 'avenlo-memory')
+      .flatMap(m => m.content.flatMap(b => b.type === 'text' ? [b.text] : []))
+      .join('\n')
+    expect(correctedNoticeText).toContain('<memory_delta>')
+    expect(correctedNoticeText).toContain('<memory_invalidation>')
+    expect(correctedNoticeText).toContain('已更正为：「回复时默认用简体中文并尽量简短」')
+    expect(correctedNoticeText).not.toContain('叫我老陈')
 
     // Turn 4 with no new changes emits NO repeat <memory_invalidation> or <memory_update>
     const beforeTurn4Events = agent.session.surface.nodes.length
@@ -257,6 +254,13 @@ describe('memory boost optimizations', () => {
       .map(seq => agent.session.eventAt(seq))
     expect(JSON.stringify(newEventsTurn4)).not.toContain('<memory_invalidation>')
     expect(JSON.stringify(newEventsTurn4)).not.toContain('<memory_update>')
+    expect(JSON.stringify(newEventsTurn4)).not.toContain('<memory_delta>')
+
+    // Only ONE runtime-context snapshot was emitted across all pre-compaction turns
+    const preCompactRuntimeSnapshots = agent.session.snapshotEvents().filter(
+      ev => ev.type === 'user/message' && ev.data.source.kind === 'runtime-context',
+    )
+    expect(preCompactRuntimeSnapshots).toHaveLength(1)
 
     // Simulate compaction advancing session.surface.replaceGeneration
     const nodes = agent.session.surface.nodes
@@ -274,7 +278,7 @@ describe('memory boost optimizations', () => {
       )
     }
 
-    // Post-compaction turn keeps clean <core_memory> with zero forgotten plaintext
+    // Post-compaction turn rebuilds clean <core_memory> with zero forgotten plaintext
     await sendTurn('现在记住的偏好是什么？')
     const postCompactCore = extractCoreBlock(adapter.requests.at(-1)!)
     expect(postCompactCore).toBeDefined()
@@ -519,21 +523,14 @@ describe('memory boost optimizations', () => {
     if ('cancelled' in savedD || savedD.record === undefined) throw new Error('expected D')
     const idD = savedD.record.id
 
-    // Turn 2: <core_memory> immediately purges A, old B, M, and C while including B3 and D;
-    // zero-plaintext <memory_invalidation> reports idA forgotten, B -> B3 tip (NOT stale B2),
-    // idM out-of-scope WITHOUT leaking cross-scope target text, and C cleanly dropped!
+    // Turn 2: keeps <core_memory> baseline frozen (byte-identical to Turn 1);
+    // zero-plaintext <memory_delta> reports idA forgotten, B -> B3 tip (NOT stale B2),
+    // idM out-of-scope WITHOUT leaking cross-scope target text, D added via <memory_update>, and C cleanly dropped!
     await sendTurn('继续')
     const req2 = adapter.requests.at(-1)!
-    const rebuiltCoreTurn2 = extractCoreBlock(req2)
-    expect(rebuiltCoreTurn2).toBeDefined()
-    expect(rebuiltCoreTurn2).not.toBe(frozenCoreTurn1)
-    expect(rebuiltCoreTurn2).not.toContain('叫我小周')
-    expect(rebuiltCoreTurn2).not.toContain('周末喜欢去湖边慢跑')
-    expect(rebuiltCoreTurn2).not.toContain('代码缩进用两个空格')
-    expect(rebuiltCoreTurn2).not.toContain('午饭想吃酸菜鱼')
-    expect(rebuiltCoreTurn2).toContain('代码缩进用制表符')
-    expect(rebuiltCoreTurn2).toContain('汇报结论先列三点摘要')
+    expect(extractCoreBlock(req2)).toBe(frozenCoreTurn1)
     const req2NoticeText = JSON.stringify(req2.messages.filter(m => m.source?.kind === 'avenlo-memory'))
+    expect(req2NoticeText).toContain('<memory_delta>')
     expect(req2NoticeText).toContain('<memory_invalidation>')
     expect(req2NoticeText).toContain(`${idA}(已遗忘)`)
     expect(req2NoticeText).not.toContain('叫我小周')
@@ -543,13 +540,15 @@ describe('memory boost optimizations', () => {
     expect(req2NoticeText).not.toContain('周末喜欢去湖边慢跑')
     expect(req2NoticeText).not.toContain('仅在隔离会话可见的秘密目标文本')
     expect(req2NoticeText).not.toContain('午饭想吃酸菜鱼')
+    expect(req2NoticeText).toContain('<memory_update>')
+    expect(req2NoticeText).toContain('汇报结论先列三点摘要')
 
-    // Pure mid-session addition after Turn 2 keeps rebuiltCoreTurn2 byte-identical and injects <memory_update>
+    // Pure mid-session addition after Turn 2 keeps frozenCoreTurn1 byte-identical and injects <memory_delta><memory_update>
     const savedE = await ui.remember(agent, '代码审查前先跑全量单测', 'user_fact', 'global', undefined, sig)
     if ('cancelled' in savedE || savedE.record === undefined) throw new Error('expected E')
     await sendTurn('继续')
     const reqAdd = adapter.requests.at(-1)!
-    expect(extractCoreBlock(reqAdd)).toBe(rebuiltCoreTurn2)
+    expect(extractCoreBlock(reqAdd)).toBe(frozenCoreTurn1)
     expect(JSON.stringify(reqAdd.messages)).toContain('<memory_update>')
     expect(JSON.stringify(reqAdd.messages)).toContain('代码审查前先跑全量单测')
 
@@ -558,7 +557,7 @@ describe('memory boost optimizations', () => {
     const beforeTurn3Surface = agent.session.surface.nodes.length
     await sendTurn('好')
     const req3 = adapter.requests.at(-1)!
-    expect(extractCoreBlock(req3)).toBe(rebuiltCoreTurn2)
+    expect(extractCoreBlock(req3)).toBe(frozenCoreTurn1)
     const req3NoticeText = JSON.stringify(req3.messages.filter(m => m.source?.kind === 'avenlo-memory'))
     expect(req3NoticeText).toContain('<memory_invalidation>')
     expect(req3NoticeText).toContain(`${idA}(已遗忘)`)
@@ -574,18 +573,17 @@ describe('memory boost optimizations', () => {
     expect(JSON.stringify(newEventsTurn3)).not.toContain('<memory_update>')
 
     // Mid-session mutation after Turn 4: forget delivered D and correct delivered B3 -> B4
+    // <core_memory> remains byte-identical to Turn 1; delta emits zero-plaintext invalidation + correction
     await ui.forget(agent, [idD], sig)
     await ui.correct(agent, b3.record.id, '代码缩进改回两个空格', undefined, sig)
     const beforeTurn4Surface = agent.session.surface.nodes.length
     await sendTurn('继续')
     const req4 = adapter.requests.at(-1)!
-    const rebuiltCoreTurn4 = extractCoreBlock(req4)
-    expect(rebuiltCoreTurn4).toBeDefined()
-    expect(rebuiltCoreTurn4).not.toContain('汇报结论先列三点摘要')
-    expect(rebuiltCoreTurn4).toContain('代码缩进改回两个空格')
+    expect(extractCoreBlock(req4)).toBe(frozenCoreTurn1)
     const newEventsTurn4 = JSON.stringify(
       agent.session.surface.nodes.slice(beforeTurn4Surface).map(seq => agent.session.eventAt(seq)),
     )
+    expect(newEventsTurn4).toContain('<memory_delta>')
     expect(newEventsTurn4).toContain('<memory_invalidation>')
     expect(newEventsTurn4).toContain(`${idD}(已遗忘)`)
     expect(newEventsTurn4).not.toContain('汇报结论先列三点摘要')
@@ -809,34 +807,31 @@ describe('memory boost optimizations', () => {
     expect(rejectedAfterMemoryDelta).toBe(true)
     expect(adapter.requests).toHaveLength(3)
 
-    // Real Turn 4: <core_memory> rebuilds cleanly without forgotten items; first 8 invalidations emitted with zero plaintext echo
+    // Real Turn 4: <core_memory> stays frozen to Turn 1; first 8 invalidations emitted with zero plaintext echo
     const beforeRealTurn4 = agent.session.surface.nodes.length
     await sendTurn('继续')
     expect(adapter.requests).toHaveLength(4)
     const req4 = adapter.requests.at(-1)!
-    const coreAfterForgets = extractCoreBlock(req4)
-    expect(coreAfterForgets).toBeDefined()
-    expect(coreAfterForgets).not.toBe(frozenCoreTurn1)
-    for (let i = 1; i <= 9; i += 1) {
-      expect(coreAfterForgets).not.toContain(`核心规范条目-${String(i).padStart(2, '0')}`)
-    }
+    expect(extractCoreBlock(req4)).toBe(frozenCoreTurn1)
     const turn4DeltaText = JSON.stringify(
       agent.session.surface.nodes.slice(beforeRealTurn4).map(seq => agent.session.eventAt(seq)),
     )
+    expect(turn4DeltaText).toContain('<memory_delta>')
     expect(turn4DeltaText).toContain('<memory_invalidation>')
     expect(turn4DeltaText).toContain('已撤回并恢复为')
     for (let i = 1; i <= 9; i += 1) {
       expect(turn4DeltaText).not.toContain(`核心规范条目-${String(i).padStart(2, '0')}`)
     }
 
-    // Real Turn 5: drains overflow invalidations (>8) cleanly by ID without duplicating Turn 4 invalidations
+    // Real Turn 5: drains overflow invalidations (>8) cleanly by ID while keeping <core_memory> frozen
     const beforeRealTurn5 = agent.session.surface.nodes.length
     await sendTurn('继续')
     expect(adapter.requests).toHaveLength(5)
-    expect(extractCoreBlock(adapter.requests.at(-1)!)).toBe(coreAfterForgets)
+    expect(extractCoreBlock(adapter.requests.at(-1)!)).toBe(frozenCoreTurn1)
     const turn5DeltaText = JSON.stringify(
       agent.session.surface.nodes.slice(beforeRealTurn5).map(seq => agent.session.eventAt(seq)),
     )
+    expect(turn5DeltaText).toContain('<memory_delta>')
     expect(turn5DeltaText).toContain('<memory_invalidation>')
     expect(turn5DeltaText).toContain(`${baselineIds[0]}(已遗忘)`)
     expect(turn5DeltaText).toContain(`${baselineIds[1]}(已遗忘)`)

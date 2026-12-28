@@ -310,6 +310,37 @@ export function parseProactiveFeedbackStateJson(
   return { version: 1, calibration, retiredIntentIds }
 }
 
+/** Populate local calibration & retired-intent collections from a persisted v1 feedback snapshot. */
+export function hydrateLocalFeedbackMaps(
+  state: import('./proactive-engine.ts').ProactiveFeedbackState,
+  localCalibrationByKind: Map<string, StoredLocalCalibration>,
+  retiredIntentIds: Set<string>,
+): void {
+  const version: number = state.version
+  if (version !== 1) return
+  for (const snap of state.calibration) {
+    const cleanKind = snap.kind.trim()
+    if (!cleanKind || localCalibrationByKind.has(cleanKind)) continue
+    localCalibrationByKind.set(cleanKind, {
+      cooldownMultiplier: roundFeedbackMultiplier(snap.cooldownMultiplier),
+      consecutiveNegative: Math.max(0, Math.trunc(snap.consecutiveNegative)),
+      positiveStreak: Math.max(0, Math.trunc(snap.positiveStreak)),
+      replied: Math.max(0, Math.trunc(snap.replied)),
+      dismissed: Math.max(0, Math.trunc(snap.dismissed)),
+      ignored: Math.max(0, Math.trunc(snap.ignored)),
+      silencedAfter: Math.max(0, Math.trunc(snap.silencedAfter)),
+      ...pickDefined({ lastFeedbackAt: Number.isFinite(snap.lastFeedbackAt) ? snap.lastFeedbackAt : undefined }),
+    })
+    if (localCalibrationByKind.size >= 64) break
+  }
+  for (const rawId of state.retiredIntentIds) {
+    const clean = rawId.trim()
+    if (!clean) continue
+    retiredIntentIds.add(clean)
+    if (retiredIntentIds.size >= 64) break
+  }
+}
+
 export function pickProactiveMemeImage(kind: string): string | undefined {
   const candidate = PROACTIVE_MEME_BY_KIND[kind] ?? '可爱'
   return Object.hasOwn(MEME_DESCRIPTIONS, candidate) ? candidate : undefined

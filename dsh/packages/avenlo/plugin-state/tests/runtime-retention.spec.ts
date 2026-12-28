@@ -332,13 +332,15 @@ it('isolates default session domains from fresh/fork/grandchild subagents while 
     expect(spawnedResult.runtime).not.toContain('"domain":"alpha"')
     expect(spawnedResult.fullText).not.toContain('parent-live-update')
 
-    const forkedResult = await sendChild(forkedId, 'subagent-fork', 2)
+    const forkedResult = await sendChild(forkedId, 'subagent-fork', 1)
     expect(forkedResult.runtime).toContain('<current_plugin_state>')
     expect(forkedResult.runtime).toContain('"domain":"policy"')
     expect(forkedResult.runtime).toContain('"rule":"protected-core"')
     expect(forkedResult.runtime).toContain('"domain":"global-shared"')
     expect(forkedResult.runtime).not.toContain('"domain":"alpha"')
     expect(forkedResult.runtime).not.toContain('"current":"first"')
+    expect(forkedResult.fullText).not.toContain('"domain":"alpha"')
+    expect(forkedResult.fullText).not.toContain('"current":"first"')
     expect(forkedResult.fullText).not.toContain('parent-live-update')
 
     const grandchildResult = await sendChild(grandchildId, 'grandchild', 1)
@@ -487,7 +489,7 @@ it('reprojects a shadowed snapshot after pressure compaction', async () => {
   } finally { await h.ctx.fiber.dispose() }
 })
 
-it('retains an unloaded provider entry across the same-step overflow retry and drops it on the next turn assemble', async () => {
+it('drops an unloaded provider entry on the same-step overflow retry without duplicating the cleared snapshot on the next turn', async () => {
   const h = await harness(false, 1_000_000, true)
   try {
     await h.send('earlier context '.repeat(1000))
@@ -501,10 +503,13 @@ it('retains an unloaded provider entry across the same-step overflow retry and d
     expect(runtimeMessages(h.adapter.requests[1]!)).toHaveLength(1)
     expect(runtimeMessages(h.adapter.requests[2]!)).toHaveLength(1)
     expect(runtimeText(h.adapter.requests[1]!)).toContain('<current_plugin_state>')
-    // 0.4 `refreshContext()` retains the accepted entry on the same-step retry after provider unload;
-    // the following turn's fresh `assemble()` stops emitting `<current_plugin_state>`.
+    // `refreshContext()` tracks registered provider names per assembly, so the disposed provider
+    // drops on the same-step retry (emitting `none` after compaction shadows the prior snapshot),
+    // and the next turn's fresh `assemble()` reuses that single cleared snapshot.
+    expect(runtimeText(h.adapter.requests[2]!)).not.toContain('<current_plugin_state>')
+    expect(runtimeText(h.adapter.requests[2]!)).toContain('none')
     await h.send('after-unload')
-    expect(runtimeMessages(h.adapter.requests[3]!)).toHaveLength(2)
+    expect(runtimeMessages(h.adapter.requests[3]!)).toHaveLength(1)
     expect(runtimeText(h.adapter.requests[3]!)).not.toContain('<current_plugin_state>')
     expect(runtimeText(h.adapter.requests[3]!)).toContain('none')
   } finally { await h.ctx.fiber.dispose() }

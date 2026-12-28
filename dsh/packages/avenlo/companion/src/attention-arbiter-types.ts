@@ -71,6 +71,20 @@ export interface BackgroundLlmBudgetSnapshot {
   readonly maxTokens: number
 }
 
+/** 持久化至 SQLite / KV 的后台 LLM 日预算计数状态。 */
+export interface PersistedBackgroundLlmBudget {
+  readonly day: string
+  readonly usedCalls: number
+  readonly usedTokens: number
+  readonly updatedAt: number
+}
+
+/** 后台 LLM 日预算持久化存储适配器（重启后保持当日已用额度，避免重启清零无限空烧）。 */
+export interface BackgroundLlmBudgetStorage {
+  load(): PersistedBackgroundLlmBudget | undefined
+  save(state: PersistedBackgroundLlmBudget): void
+}
+
 /** 环境打扰门控结构化判定结果。 */
 export interface AmbientGateEvaluation {
   readonly allowed: boolean
@@ -104,6 +118,7 @@ export interface AttentionGateOptions {
   readonly readProactivity?: () => number | undefined
   readonly onEscalationChanged?: (event: AttentionEscalationChangedEvent) => void
   readonly onWakeupError?: (taskId: string, error: unknown) => void
+  readonly backgroundBudgetStorage?: BackgroundLlmBudgetStorage
 }
 
 /** 单次 `canEmitAmbient` 判定时可覆盖的上下文参数。 */

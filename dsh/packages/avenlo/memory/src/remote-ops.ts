@@ -37,6 +37,7 @@ import { classifyToolCollaborationCue, isPetEphemeralSession, voiceOriginSession
 import {
   denialTargetsCandidate, hasSameLanguageZeroOverlap, matchesMultiTurnWrite, passesSemanticSafetyGate, refuseDeniedWrite,
 } from './authority.ts'
+import { isKbEchoForSession } from './procedural-skill-lifecycle.ts'
 import { memoryId } from './durable.ts'
 
 function extractConsolidationSlotKeys(
@@ -220,6 +221,10 @@ async function collectConsolidationSources(params: {
         blockedSecretCueIds.push(cue.id)
         continue
       }
+      if (isKbEchoForSession(ctx, String(targetSessionId), cue.snippet)) {
+        blockedSecretCueIds.push(cue.id)
+        continue
+      }
       sourceTextBySeq.set(cue.seq, cue.snippet)
       orderedUserEvents.push({ seq: cue.seq, text: cue.snippet })
     }
@@ -244,6 +249,9 @@ async function collectConsolidationSources(params: {
           const cid = cueBySeq.get(event.seq); if (cid !== undefined) blockedDeniedCues.push({ id: cid, seq: event.seq }); continue
         }
         if (!passesPolicy(() => { refuseSecrets(userText) }, ctx, 'refuseSecrets')) {
+          const cid = cueBySeq.get(event.seq); if (cid !== undefined) blockedSecretCueIds.push(cid); continue
+        }
+        if (isKbEchoForSession(ctx, String(targetSessionId), userText)) {
           const cid = cueBySeq.get(event.seq); if (cid !== undefined) blockedSecretCueIds.push(cid); continue
         }
         sourceTextBySeq.set(event.seq, userText)
@@ -398,17 +406,20 @@ export async function consolidateCues(options: {
     const keptExistingRecords = store.listConsolidationContext(view, promptEntries.map(entry => entry.text), 50)
     const keptExistingLines = keptExistingRecords
       .map(row => `- [id=${row.id}] [${row.category}] ${row.text.slice(0, 100)}`)
-    const buildPrompt = (existingSubset: readonly string[], cueSubset: readonly { seq: number; text: string }[]) => [
-      isPetSession ? PET_CONSOLIDATE_INSTRUCTION : CONSOLIDATE_INSTRUCTION,
-      '', '当前可见已有长期记忆（供去重、replaces 与 merge 参考）：', existingSubset.join('\n') || '（空）',
+    const systemInstruction = isPetSession ? PET_CONSOLIDATE_INSTRUCTION : CONSOLIDATE_INSTRUCTION
+    const buildUserPrompt = (existingSubset: readonly string[], cueSubset: readonly { seq: number; text: string }[]) => [
+      '当前可见已有长期记忆（供去重、replaces 与 merge 参考）：', existingSubset.join('\n') || '（空）',
       '', isPetSession ? '本会话（avenlo-pet 桌宠自由聊）待巩固已核验用户线索片段：' : '本会话待巩固真实用户原话片段：',
       cueSubset.map(entry => `[seq=${String(entry.seq)}] ${entry.text.replace(/\s+/gu, ' ').slice(0, 220)}`).join('\n'),
     ].join('\n')
 
     const minExistingFloor = Math.min(12, keptExistingLines.length), hardExistingFloor = Math.min(6, keptExistingLines.length)
-    let prompt = buildPrompt(keptExistingLines, promptEntries)
+    let userPrompt = buildUserPrompt(keptExistingLines, promptEntries)
     const trimPrompt = (cond: () => boolean, shrink: () => unknown) => {
-      while (prompt.length > MAX_CONSOLIDATE_PROMPT_CHARS && cond()) { shrink(); prompt = buildPrompt(keptExistingLines, promptEntries) }
+      while (systemInstruction.length + userPrompt.length > MAX_CONSOLIDATE_PROMPT_CHARS && cond()) {
+        shrink()
+        userPrompt = buildUserPrompt(keptExistingLines, promptEntries)
+      }
     }
     trimPrompt(() => keptExistingLines.length > minExistingFloor, () => keptExistingLines.pop())
     trimPrompt(() => promptEntries.length > 1, () => promptEntries.shift())
@@ -427,7 +438,12 @@ export async function consolidateCues(options: {
     const storeDirectory = dirname(runtimeDb.getDbPath())
     let activeSnapshot = store.listApproved(view)
     let batchGate = buildTargetScopedWriteGate(captureStoreWriteGateSnapshot(store), activeSnapshot, [])
-    const rawResponse = await tryBackgroundText(ctx, agent, prompt, signal, { store, storeDirectory })
+    const rawResponse = await tryBackgroundText(ctx, agent, userPrompt, signal, {
+      store,
+      storeDirectory,
+      system: systemInstruction,
+      purpose: isPetSession ? 'consolidate-pet' : 'consolidate',
+    })
     if (rawResponse === undefined) return { committed: [], drafts: [], skippedReason: 'llm-failed' }
     if (runtimeDb.isClosed() || !runtimeDb.isConsolidationLeaseValid(lease)) return { committed: [], drafts: [], skippedReason: 'in-flight' }
     const preCommitGate = verifyStoreWriteGateBeforeAsyncCommit(store, batchGate)
@@ -503,6 +519,13 @@ export async function consolidateCues(options: {
         const combinedSource = selectedTexts.join('\n')
         if (!passesPolicy(() => { refuseSecrets(combinedSource); refuseSecrets(candidate.text) }, ctx, 'refuseSecrets')) {
           if (laterDenials.length === 0) for (const seq of validSeqs) failedCandidateSeqs.add(seq)
+          continue
+        }
+        if (
+          isKbEchoForSession(ctx, String(targetSessionId), candidate.text)
+          || selectedTexts.some(src => isKbEchoForSession(ctx, String(targetSessionId), src))
+        ) {
+          for (const seq of validSeqs) vetoedCueSeqs.add(seq)
           continue
         }
 

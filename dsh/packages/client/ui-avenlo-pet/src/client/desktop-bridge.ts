@@ -76,10 +76,14 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const isVideoMime = (mime: unknown): mime is PetAsset['mime'] => mime === 'video/webm' || mime === 'video/quicktime'
   const lifetime = new AbortController()
   const cancelled = () => lifetime.signal.aborted
+  const MAX_ASSET_CACHE_ENTRIES = 64
+  const MAX_ASSET_CACHE_BYTES = 48 * 1024 * 1024
   interface CachedAssetEntry {
+    readonly revisionKey: string
     readonly promise: Promise<PetDesktopAsset>
     readonly signal: AbortSignal
     settled?: PetDesktopAsset
+    bytes: number
   }
   interface LazyProjectionAssets {
     readonly header: {
@@ -96,6 +100,38 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     syncChain: Promise<void>
   }
   const assetCache = new Map<string, CachedAssetEntry>()
+  let assetCacheBytes = 0
+  let activeAssetRevisionKey: string | undefined
+  const deleteAssetCacheEntry = (key: string): boolean => {
+    const existing = assetCache.get(key)
+    if (existing === undefined) return false
+    assetCacheBytes -= existing.bytes
+    return assetCache.delete(key)
+  }
+  const clearAssetCache = (): void => {
+    assetCache.clear()
+    assetCacheBytes = 0
+    activeAssetRevisionKey = undefined
+  }
+  const pruneAssetCache = (): void => {
+    if (assetCache.size <= MAX_ASSET_CACHE_ENTRIES && assetCacheBytes <= MAX_ASSET_CACHE_BYTES) return
+    for (const [key, entry] of assetCache) {
+      if (assetCache.size <= MAX_ASSET_CACHE_ENTRIES && assetCacheBytes <= MAX_ASSET_CACHE_BYTES) break
+      if (entry.settled === undefined && !entry.signal.aborted) continue
+      deleteAssetCacheEntry(key)
+    }
+  }
+  const evictStaleAssetRevisions = (revisionKey: string): void => {
+    if (activeAssetRevisionKey === revisionKey) return
+    if (activeAssetRevisionKey !== undefined) {
+      for (const [key, entry] of assetCache) {
+        if (entry.revisionKey !== revisionKey && (entry.settled !== undefined || entry.signal.aborted)) {
+          deleteAssetCacheEntry(key)
+        }
+      }
+    }
+    activeAssetRevisionKey = revisionKey
+  }
   const lazyAssetsByProjection = new WeakMap<BridgeProjection, LazyProjectionAssets>()
   const pendingLazyPrepare = new Map<string, { generation: number; revision: number; onPrepared: (ok: boolean) => void }>()
   const pendingLazyActivate = new Map<string, { generation: number; revision: number; onActivated: (ok: boolean) => void }>()
@@ -106,18 +142,25 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     action: Pick<PetDesktopAsset, 'name' | 'role'>,
     signal: AbortSignal,
   ): Promise<PetDesktopAsset> => {
-    const cacheKey = `${id}\0${version}\0${String(revision)}\0${action.name}`
+    const revisionKey = `${id}\0${version}\0${String(revision)}`
+    evictStaleAssetRevisions(revisionKey)
+    const cacheKey = `${revisionKey}\0${action.name}`
     const existing = assetCache.get(cacheKey)
     if (existing !== undefined) {
       if (existing.settled !== undefined) {
+        assetCache.delete(cacheKey)
+        assetCache.set(cacheKey, existing)
         const settled = existing.settled
         return Promise.resolve(settled.role === action.role ? settled : { ...settled, role: action.role })
       }
       if (!existing.signal.aborted) {
+        assetCache.delete(cacheKey)
+        assetCache.set(cacheKey, existing)
         return existing.promise.then(resolved => (
           resolved.role === action.role ? resolved : { ...resolved, role: action.role }
         ))
       }
+      deleteAssetCacheEntry(cacheKey)
     }
     const promise = (async () => {
       const asset = await remote.asset(id, version, action.name, signal)
@@ -131,12 +174,28 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       }
       return resolved
     })()
-    const entry: CachedAssetEntry = { signal, promise }
+    const entry: CachedAssetEntry = { revisionKey, signal, promise, bytes: 0 }
     assetCache.set(cacheKey, entry)
+    pruneAssetCache()
     void promise.then((resolved) => {
-      if (assetCache.get(cacheKey) === entry) entry.settled = resolved
+      if (assetCache.get(cacheKey) !== entry) return
+      if (entry.revisionKey !== activeAssetRevisionKey) {
+        deleteAssetCacheEntry(cacheKey)
+        return
+      }
+      const bytes = resolved.dataBase64.length * 2
+      if (bytes > MAX_ASSET_CACHE_BYTES) {
+        deleteAssetCacheEntry(cacheKey)
+        return
+      }
+      entry.settled = resolved
+      entry.bytes = bytes
+      assetCacheBytes += bytes
+      assetCache.delete(cacheKey)
+      assetCache.set(cacheKey, entry)
+      pruneAssetCache()
     }, () => {
-      if (assetCache.get(cacheKey) === entry) assetCache.delete(cacheKey)
+      if (assetCache.get(cacheKey) === entry) deleteAssetCacheEntry(cacheKey)
     })
     return promise
   }
@@ -402,6 +461,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     clearTimeout(old?.startupTimer)
     old?.controller.abort(); projection = undefined
+    clearAssetCache()
     commandKey = ''; workKey = ''; behaviorKey = ''; edgePeekKey = ''; windowSupervisorKey = ''; companionStateKey = ''
     syncedVoiceCallActive = false; syncedPanicHidden = false
     sleeping = undefined; visible = undefined; softSleeping = false; manualBubbleSleep = false

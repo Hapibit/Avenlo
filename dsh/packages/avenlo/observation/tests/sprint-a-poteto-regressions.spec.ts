@@ -403,7 +403,7 @@ describe('Sprint A Poteto Regressions (P0-1 + P1-O1..O7)', () => {
         target: 'next-step',
         inserted: [{
           id: 'msg-splice-1',
-          source: { kind: 'avenlo-voice', skydive: true },
+          source: { kind: 'avenlo-voice', skydive: true, callToken: 'splice-tok-1', transcriptId: 'splice-tr-1' },
         }],
       },
     } as never)

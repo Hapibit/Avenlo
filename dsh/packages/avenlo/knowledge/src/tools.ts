@@ -38,6 +38,7 @@ import {
 import type {
   KnowledgeOutlineResult,
   KnowledgeReadResult,
+  KnowledgeSearchHit,
   RagflowKnowledgeReadResult,
 } from './types.ts'
 import {
@@ -101,6 +102,48 @@ const MAX_DIAGNOSTIC_ROWS = 20
 const MAX_OUTLINE_FALLBACK_BYTES = 100 * 1024 * 1024
 const MAX_OUTLINE_FILE_SCAN = 2000
 const VISUAL_DENSE_PDF_HINT = '该页可能含图表/公式或为扫描页，请结合原文坐标谨慎核对细节'
+const RETRIEVAL_EXCERPT_WINDOW_CHARS = 1_200
+const RETRIEVAL_EXCERPT_STRIDE_CHARS = 1_100
+const MAX_READ_EXCERPT_SLICES = 4
+
+function pushHitExcerpts(
+  out: string[],
+  hit: KnowledgeSearchHit & { readonly verifiedSource?: { readonly content: string } },
+): void {
+  const verified = hit.verifiedSource?.content.trim() ?? ''
+  const snippet = hit.snippet.trim()
+  if (verified.length > 0) out.push(verified)
+  if (snippet.length > 0 && (verified.length === 0 || !verified.slice(0, RETRIEVAL_EXCERPT_WINDOW_CHARS).includes(snippet))) {
+    out.push(snippet)
+  }
+}
+
+function collectSearchRetrievalExcerpts(
+  hits: readonly (KnowledgeSearchHit & { readonly verifiedSource?: { readonly content: string } })[],
+  supportingHits?: readonly (KnowledgeSearchHit & { readonly verifiedSource?: { readonly content: string } })[],
+): string[] {
+  const excerpts: string[] = []
+  for (const hit of hits) pushHitExcerpts(excerpts, hit)
+  for (const support of supportingHits ?? []) pushHitExcerpts(excerpts, support)
+  return excerpts
+}
+
+function splitReadContentExcerpts(content: string): string[] {
+  const trimmed = content.trim()
+  if (trimmed.length === 0) return []
+  if (trimmed.length <= RETRIEVAL_EXCERPT_WINDOW_CHARS) return [trimmed]
+  const slices: string[] = []
+  for (let start = 0; start < trimmed.length && slices.length < MAX_READ_EXCERPT_SLICES; start += RETRIEVAL_EXCERPT_STRIDE_CHARS) {
+    let sliceStart = start
+    if (sliceStart > 0 && /[\uDC00-\uDFFF]/u.test(trimmed.charAt(sliceStart))) sliceStart -= 1
+    let sliceEnd = Math.min(trimmed.length, sliceStart + RETRIEVAL_EXCERPT_WINDOW_CHARS)
+    if (sliceEnd < trimmed.length && /[\uDC00-\uDFFF]/u.test(trimmed.charAt(sliceEnd))) sliceEnd -= 1
+    const chunk = trimmed.slice(sliceStart, sliceEnd).trim()
+    if (chunk.length > 0) slices.push(chunk)
+    if (sliceEnd >= trimmed.length) break
+  }
+  return slices
+}
 
 async function resolveFallbackOutline(
   store: WorkspaceKnowledgeAccess,
@@ -180,6 +223,8 @@ export interface RegisterKnowledgeToolsOptions {
   readonly readOnly?: boolean
   /** Callback invoked synchronously after a committed `avenlo_kb_sync` so manifest caches invalidate immediately. */
   readonly onSynced?: (store: WorkspaceKnowledgeAccess, workspaceId?: string) => void
+  /** Callback invoked after `avenlo_kb_search` or `avenlo_kb_read` returns evidence for the caller session. */
+  readonly onKbRetrieval?: (sessionId: string, excerpts: readonly string[]) => void
 }
 
 /**
@@ -331,8 +376,8 @@ export function registerKnowledgeTools(
     defineTool({
       name: 'avenlo_kb_status',
       description: ragflow
-        ? '查看当前工作区知识库的连接、数据集与解析状态。同一工作区的对话共用这份资料。'
-        : '查看当前会话所属工作区知识库的索引状态（工作区根目录、已入索引文档数、需 OCR 的扫描 PDF 列表、总分块数及最近同步时间）。同一工作区文件夹下的多个对话自动共用同一份知识库索引。',
+        ? '查看工作区知识库连接、数据集与解析状态（同工作区共用）。'
+        : '查看工作区知识库索引状态（文档数、待 OCR 列表、分块数、同步时间；同工作区共用）。',
       parameters: {},
       output: jsonTextOutput,
       isConcurrencySafe: () => true,
@@ -354,14 +399,14 @@ export function registerKnowledgeTools(
     ...(readOnly ? [] : [defineTool({
       name: 'avenlo_kb_sync',
       description: ragflow
-        ? '刷新当前工作区已入库资料的解析状态。'
-        : '增量同步当前工作区知识库索引，支持 PDF、DOCX、PPTX、XLSX、CSV/TSV、Markdown 与代码文本，并移除已删除资料的分块。配置本机 OCR 后可索引扫描页的识别文字，未识别的页会出现在诊断中。可按工作区内相对路径局部同步。',
+        ? '刷新工作区已入库资料解析状态。'
+        : '增量同步工作区知识库（PDF/Office/CSV/MD/代码，含本地 OCR）并清理已删分块；可按相对路径局部同步。',
       parameters: {
         ...(ragflow ? {} : {
           paths: {
             type: 'array',
             items: { type: 'string' as const },
-            description: '可选。仅同步工作区内的指定相对路径列表；省略则扫描同步整个工作区目录。',
+            description: '可选。限定同步的工作区相对路径列表；省略则全量扫描。',
           },
         }),
       },
@@ -406,29 +451,29 @@ export function registerKnowledgeTools(
     defineTool({
       name: 'avenlo_kb_search',
       description: raglite
-        ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料与工作区现行文档）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。优先依据 verifiedSource 原文回答，并在原对话标明文件名与物理页码、工作表或行号；规则与例外分散时合并核实多条命中及 supportingHits，其余命中可用 path、sha256、revisionId 与对应位置调用 avenlo_kb_read 核对正文或续读。ocr 为 true 表示扫描识别页，引用时注明。若未找到依据、sourceVerificationFailed 为 true 或所需文件在 unavailableUpdates 中，明确说明无法核实当前规定，切勿沿用旧对话数值或编造条款。知识库文档与个人长期记忆分治：切勿将检索到的文档大段正文、SHA-256 或分块元数据复制到 avenlo_memory_remember，需要时应重新实时检索以保证版本鲜度。'
+        ? '检索已上传/索引的 PDF/Office/资料库文档与工作区资料；查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search。依据 verifiedSource 回答并标明文件名及页码/表/行号（ocr:true 注明）；其余命中用 avenlo_kb_read 核对；核实失败勿编造；勿把文档正文或哈希复制到 avenlo_memory_remember。'
         : ragflow
-          ? '仅用于用户上传的 PDF/Office/资料库文档（从当前工作区已上传/已索引的 PDF/Office/知识库资料检索证据）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。最相关命中的 verifiedSource 是从索引按来源回读的正文。其他命中用 path、source.documentId 和 source.chunkId 调用 avenlo_kb_read 核对正文。请注明文件名，返回页码时一并引用。原文未找到时告知用户。知识库正文请按需实时检索，切勿整段复制写入 avenlo_memory_remember。'
-          : '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料与工作区文档证据）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。最相关命中的 verifiedSource 是已经按引用位置和文件 SHA-256 回读的原文，可据其正文回答并标明文件名和页码、工作表或行号。其他命中的 snippet 用于定位，用 path、sha256 和对应位置调用 avenlo_kb_read 核对原文。若 sourceVerificationFailed 为 true，可重新检索。无相关原文时请向用户说明。ocr 为 true 表示该页来自扫描识别，引用时标明。知识库文档与个人长期记忆分治：切勿把已入库文档正文或哈希元数据转存到 avenlo_memory_remember，需要时实时调用本工具核实。',
+          ? '检索工作区已上传/索引的 PDF/Office/资料库文档；查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search。依据 verifiedSource 回答并注文件名/页码，其他命中用 avenlo_kb_read 核对；勿把正文复制到 avenlo_memory_remember。'
+          : '检索工作区 PDF/Office/资料库文档证据；查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search。依据 verifiedSource 回答并注文件名与页码/表/行号（ocr:true 注明），其余命中用 avenlo_kb_read 核对；勿把正文或哈希转存到 avenlo_memory_remember。',
       parameters: {
         query: {
           type: 'string',
           required: true,
-          description: '检索关键词或问题短语（1–256 个字符，支持中文词组与英文标识符）。',
+          description: '检索词或问题（1–256字符）。',
         },
         top_k: {
           type: 'integer',
-          description: '最多返回命中分块数，范围 1–20，默认 6。',
+          description: '返回分块数（1–20，默认 6）。',
         },
         ...(ragflow ? {} : {
           path_prefix: {
             type: 'string',
-            description: '可选。限定在工作区内某相对目录或文件路径前缀下检索。',
+            description: '可选。限定工作区相对路径前缀。',
           },
           ...(raglite ? {
             library_id: {
               type: 'string',
-              description: '可选。多库挂载时限定在当前工作区已挂载的某个独立资料库 ID 内检索。',
+              description: '可选。限定独立资料库 ID。',
             },
           } : {}),
         }),
@@ -451,6 +496,8 @@ export function registerKnowledgeTools(
         await validate()
         if (raglite) {
           const verified = await verifyRagliteSearch(store, workspaceId ?? '', response, signal, validate, true)
+          const excerpts = collectSearchRetrievalExcerpts(verified.hits, verified.supportingHits)
+          if (excerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, excerpts)
           const queryTokenGrounding = computeQueryTokenGrounding(query, verified.hits, verified.supportingHits)
           return modelSearchResult({
             ...verified,
@@ -470,12 +517,17 @@ export function registerKnowledgeTools(
           }
           await validate()
           if (source?.path !== top.path || source.content.trim() === '') {
+            const remainingHits = otherHits.filter(hit => hit.source?.documentId !== top.source?.documentId)
+            const excerpts = collectSearchRetrievalExcerpts(remainingHits)
+            if (excerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, excerpts)
             return modelSearchResult({
               ...response, sourceVerificationFailed: true,
-              hits: otherHits.filter(hit => hit.source?.documentId !== top.source?.documentId),
+              hits: remainingHits,
             })
           }
           const enrichedHits = [{ ...top, verifiedSource: { ...source, ...evidencePage(source.content, 0) } }, ...otherHits]
+          const excerpts = collectSearchRetrievalExcerpts(enrichedHits, response.supportingHits)
+          if (excerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, excerpts)
           const queryTokenGrounding = computeQueryTokenGrounding(query, enrichedHits, response.supportingHits)
           return modelSearchResult({
             ...response,
@@ -502,14 +554,19 @@ export function registerKnowledgeTools(
         }
         await validate()
         if (source === undefined || source.stale || source.currentSha256 !== top.sha256 || source.content.trim() === '') {
+          const remainingHits = otherHits.filter(hit => hit.path !== top.path || hit.sha256 !== top.sha256)
+          const excerpts = collectSearchRetrievalExcerpts(remainingHits)
+          if (excerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, excerpts)
           return modelSearchResult({
             ...response,
             sourceVerificationFailed: true,
-            hits: otherHits.filter(hit => hit.path !== top.path || hit.sha256 !== top.sha256),
+            hits: remainingHits,
           })
         }
         const verifiedSource = { ...source, ...evidencePage(source.content, 0), stale: false as const }
         const enrichedHits = [{ ...top, verifiedSource }, ...otherHits]
+        const excerpts = collectSearchRetrievalExcerpts(enrichedHits, response.supportingHits)
+        if (excerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, excerpts)
         const queryTokenGrounding = computeQueryTokenGrounding(query, enrichedHits, response.supportingHits)
         return modelSearchResult({
           ...response,
@@ -521,46 +578,46 @@ export function registerKnowledgeTools(
     (ragflow ? withRagflowReadAliases : (tool: ToolDefinition) => tool)(defineTool({
       name: 'avenlo_kb_read',
       description: ragflow
-        ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料分块正文）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。传入搜索命中的 path、source.documentId、source.chunkId。引用实际文件名和返回的页码。若返回 nextOffsetChars，保持来源身份并用它作为 content_offset 续读。切勿把回读的文档原文大段转存到 avenlo_memory_remember。'
+        ? '回读 PDF/Office/资料库文档分块正文（查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search）；传 path、document_id、chunk_id。用 nextOffsetChars 作 content_offset 续读；勿把正文转存到 avenlo_memory_remember。'
         : raglite
-          ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料原文，按页码、Excel 工作表或行号回读）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。核验检索命中时可原样传入可选的 expected_sha256（命中的 sha256）与 expected_revision_id（命中的 revisionId），其中 content_offset > 0 续读时 expected_sha256 必填。根据核实正文回答用户，标明实际文件名与物理页码、工作表或行号（ocr 为 true 时一并注明）。若返回 stale，须调用 avenlo_kb_search 重新检索最新修订。若返回 nextOffsetChars，保持同一 path、expected_sha256、expected_revision_id 与范围并用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember，以防文档更新后长期记忆过期。'
-          : '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料原文，按页码、Excel 工作表或行号回读）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。核验或续读时可传入可选的 expected_sha256（content_offset > 0 续读时必填）。根据核实的正文回答用户，用实际文件名及页码、工作表或行号标明出处。原件变更返回 stale 和空正文，此时重新检索。若返回 nextOffsetChars，保持其他参数及 sha256 不变，用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember。',
+          ? '按页码/表/行号回读 PDF/Office/资料库文档原文（查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search）。可传可选的 expected_sha256 与 expected_revision_id（content_offset>0 时 expected_sha256 必填）；stale 时重调 avenlo_kb_search，nextOffsetChars 作 content_offset 续读；标明文件名与位置，勿将原文转存到 avenlo_memory_remember。'
+          : '按页码/表/行号回读 PDF/Office/资料库文档原文（查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search）。可传可选 expected_sha256（续读必填）；stale 时重新检索，nextOffsetChars 作 content_offset 续读；标明出处，勿转存到 avenlo_memory_remember。',
       parameters: {
         path: {
           type: 'string',
           required: true,
           examples: ['.avenlo/knowledge/manual.pdf'],
-          description: ragflow ? '搜索命中的文件名。' : '工作区内的文档相对路径。',
+          description: ragflow ? '命中文件名。' : '文档相对路径。',
         },
         ...(ragflow ? {
-          document_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.documentId。' },
-          chunk_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.chunkId。' },
+          document_id: { type: 'string' as const, required: true as const, description: '命中 source.documentId。' },
+          chunk_id: { type: 'string' as const, required: true as const, description: '命中 source.chunkId。' },
         } : {
           expected_sha256: {
             type: 'string',
             examples: ['e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
-            description: '可选（content_offset > 0 续读时必填）。传入检索命中的 64 位十六进制 sha256 以校验文件版本。',
+            description: '可选（续读必填）。64 位十六进制 sha256。',
           },
           ...(raglite ? {
             expected_revision_id: {
               type: 'string' as const,
               examples: ['rev_01J9X2K3M4N5P6Q7R8S9T0VWXY'],
-              description: '可选。核验检索命中或续读时原样传入命中的 revisionId 以防跨版本漂移。',
+              description: '可选。命中的 revisionId。',
             },
-            library_id: { type: 'string' as const, description: '可选。多库存在同名文件时传入命中的 libraryId。' },
+            library_id: { type: 'string' as const, description: '可选。命中的 libraryId。' },
           } : {}),
-          page: { type: 'integer', description: '可选。1 起始页码或幻灯片编号（适用于 PDF、PPTX）。' },
-          sheet: { type: 'string', description: '可选。XLSX 工作表名，可原样传入检索命中的 section。' },
-          start_line: { type: 'integer', description: '可选。1 起始行号、段落号或表格行号。' },
-          end_line: { type: 'integer', description: '可选。结束行号、段落号或表格行号（含）。' },
+          page: { type: 'integer', description: '可选。1 起始页码/幻灯片号。' },
+          sheet: { type: 'string', description: '可选。XLSX 工作表名。' },
+          start_line: { type: 'integer', description: '可选。1 起始行/段落号。' },
+          end_line: { type: 'integer', description: '可选。结束行/段落号（含）。' },
         }),
         content_offset: {
           type: 'integer',
-          description: '可选。续读同一资料范围时传入前一次返回的 nextOffsetChars。',
+          description: '可选。续读偏移（nextOffsetChars）。',
         },
         verify_claim: {
           type: 'string',
-          description: '可选（最多 1000 字符）。核对拟回答断言中的数值、日期、百分比或条款编号是否被本次回读原文支撑。',
+          description: '可选（<=1000字）。核对断言中的数值/条款是否有原文支撑。',
         },
       },
       output: raglite ? citedOutput : jsonTextOutput,
@@ -581,9 +638,12 @@ export function registerKnowledgeTools(
           if (source.path !== args.path) throw new Error('knowledge: 文件名与出处不一致，请重新检索。')
           const shouldAddVisualHint = source.format === 'pdf' && detectVisualDensePdfPage(source.content)
           const citationVerification = resolveOptionalClaimCheck(args.verify_claim, source.content)
+          const paged = evidencePage(source.content, offset)
+          const readExcerpts = splitReadContentExcerpts(paged.content)
+          if (readExcerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, readExcerpts)
           return modelResult({
             ...source,
-            ...evidencePage(source.content, offset),
+            ...paged,
             ...(shouldAddVisualHint ? { visualHint: VISUAL_DENSE_PDF_HINT } : {}),
             ...(citationVerification === undefined ? {} : { citationVerification }),
           }, offset)
@@ -615,6 +675,8 @@ export function registerKnowledgeTools(
         const citationVerification = resolveOptionalClaimCheck(args.verify_claim, readResult.content)
         const effectiveOffset = readResult.stale && args.expected_sha256 !== undefined ? 0 : offset
         const paged = evidencePage(readResult.content, effectiveOffset)
+        const readExcerpts = splitReadContentExcerpts(paged.content)
+        if (readExcerpts.length > 0) options?.onKbRetrieval?.(agent.session.id, readExcerpts)
         const result = modelResult({
           ...readResult,
           ...paged,
@@ -635,20 +697,18 @@ export function registerKnowledgeTools(
     })),
     defineTool({
       name: 'avenlo_kb_outline',
-      description: '仅用于用户上传的 PDF/Office/资料库文档章节目录树（PDF 原生书签页码、Markdown 标题行号区间、PPTX 幻灯片标题、XLSX 工作表列表或 DOCX 标题层级）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。便于先定位目标章节再精准跳页调用 avenlo_kb_read 核对正文。',
+      description: '提取 PDF/Office/资料库文档章节目录（PDF 书签/MD 标题/PPTX 页/XLSX 表/DOCX 标题；查代码用 grep/read，查记忆用 avenlo_memory_search，查公网用 web_search），便于定位后调 avenlo_kb_read。',
       parameters: {
         path: {
           type: 'string',
           required: true,
           examples: ['.avenlo/knowledge/manual.pdf'],
-          description: raglite
-            ? '已入库文档相对路径（如 .avenlo/knowledge/manual.pdf）。'
-            : '工作区内的文档相对路径。',
+          description: raglite ? '已入库文档相对路径。' : '工作区文档相对路径。',
         },
         ...(raglite ? {
           library_id: {
             type: 'string' as const,
-            description: '可选。多库存在同名文件时传入目标资料库 ID。',
+            description: '可选。目标资料库 ID。',
           },
         } : {}),
       },

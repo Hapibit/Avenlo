@@ -38,6 +38,7 @@ import {
   collectDreamCandidateIds,
   computeNextLifeWakeupAt,
   DEFAULT_DREAM_ESTIMATED_TOKENS,
+  detectScheduleRhythmDrift,
   extractDreamBilledTokens,
   LifeSchedulerTelemetry,
   MAX_DREAM_RETRY_ATTEMPTS,
@@ -51,6 +52,7 @@ import {
   type CompanionScheduleTriggerResult,
   type ScheduleRetryBackoffEntry,
 } from './life-scheduler-status.ts'
+import type { UserRhythm7dSummary } from './schedule-forecast.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionGenerationKind, CompanionLifeSchedulerStatus } from './types.ts'
 import {
@@ -114,6 +116,7 @@ export class CompanionLifeScheduler {
   private checkCooldownUntil = 0
   private readonly explicitArbiter: AttentionArbiterService | undefined
   private readonly onBackgroundGrowthSync: (() => Promise<void> | void) | undefined
+  private readonly readUserRhythm: ((targetDate: string) => UserRhythm7dSummary | undefined) | undefined
   private unregisterWakeup: (() => void) | undefined
   private disposed = false
   private readonly disposeController = new AbortController()
@@ -135,10 +138,12 @@ export class CompanionLifeScheduler {
       readonly disposeTimeoutMs?: number
       readonly arbiter?: AttentionArbiterService
       readonly onBackgroundGrowthSync?: () => Promise<void> | void
+      readonly readUserRhythm?: (targetDate: string) => UserRhythm7dSummary | undefined
     } = {},
   ) {
     this.explicitArbiter = options.arbiter
     this.onBackgroundGrowthSync = options.onBackgroundGrowthSync
+    this.readUserRhythm = options.readUserRhythm
     this.silentTimeoutMs = resolvePositiveTimeoutMs(options.silentTimeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
     this.disposeTimeoutMs = resolvePositiveTimeoutMs(
       options.disposeTimeoutMs,
@@ -235,6 +240,16 @@ export class CompanionLifeScheduler {
     return this.explicitArbiter ?? this.ctx.get('avenloAttentionArbiter')
   }
 
+  private latestTrackedSessionActivityAt(): number {
+    return Math.max(0, ...[...this.lastSessionActivityAt.values()].filter(Number.isFinite))
+  }
+
+  private hasScheduleRhythmDrift(today: string, schedule: { readonly wakeHour: number; readonly sleepHour: number }): boolean {
+    if (this.readUserRhythm === undefined) return false
+    try { return detectScheduleRhythmDrift(schedule, this.readUserRhythm(today)) }
+    catch (error: unknown) { this.ctx.logger.debug('companion: schedule rhythm drift probe skipped: %s', error); return false }
+  }
+
   /**
    * 计算搭子模拟生活后台调度下一次需要唤醒的精确时间戳（毫秒）；
    * 当自动调度关闭、处于静默或今日全槽位已配置抑制时返回 `null`（零定时器空转）。
@@ -257,6 +272,8 @@ export class CompanionLifeScheduler {
       dreamRetryBySession: this.dreamRetryBySession,
       checkCooldownUntil: Math.max(this.checkCooldownUntil, configDeferUntil),
       bootGraceUntil: this.bootGraceUntil,
+      latestSessionActivityAt: this.latestTrackedSessionActivityAt(),
+      hasScheduleDrift: this.hasScheduleRhythmDrift(today, overview.schedule),
     })
   }
 
@@ -996,7 +1013,11 @@ export class CompanionLifeScheduler {
       }
     }
 
-    const slotCandidates = buildDueScheduleCandidates({ safeNow, today, tomorrow, settings })
+    const slotCandidates = buildDueScheduleCandidates({
+      safeNow, today, tomorrow, settings,
+      latestSessionActivityAt: this.latestTrackedSessionActivityAt(),
+      hasScheduleDrift: this.hasScheduleRhythmDrift(today, overview.schedule),
+    })
     for (const candidate of slotCandidates) {
       if (!candidate.enabled || !candidate.isDue(overview, settings)) continue
       const outcome = await maybeSilent(candidate.slot, candidate.marker, candidate.kind, candidate.targetDate, candidate.isDue)

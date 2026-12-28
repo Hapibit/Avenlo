@@ -765,8 +765,10 @@ export interface MemoryDreamHygieneResult {
   readonly stagedDrafts: readonly { readonly id: MemoryId; readonly text: string; readonly mergeIds: readonly MemoryId[] }[]
   /** 因已有等价待审草稿而幂等跳过的重复聚类数。 */
   readonly skippedExisting: number
-  /** 可选：睡眠期巡检发现的低可靠性程序性经验/习惯 ID（多次被纠正或拒绝，仅只读提示，不静默删除）。 */
+  /** 可选：睡眠期巡检发现的低可靠性程序性经验/习惯 ID（多次被纠正或拒绝，绝不静默删除）。 */
   readonly flakyProceduralIds?: readonly MemoryId[]
+  /** 可选：本次 Auto-Dream 安全降级为 `stale_suspect` 的非置顶非 `T0_OWNER` 低可靠性程序性技能 ID。 */
+  readonly demotedFlakyProceduralIds?: readonly MemoryId[]
   /** 可选：纳入 Auto-Dream 清理队列并标为待复核的非置顶非 `T0_OWNER` 零命中过期短期记忆 ID。 */
   readonly expiredShortTermIds?: readonly MemoryId[]
 }

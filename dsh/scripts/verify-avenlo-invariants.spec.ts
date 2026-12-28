@@ -661,6 +661,48 @@ describe('verify-avenlo-invariants', () => {
     }))
   })
 
+  it('governs the 5 shared upstream UI package prefixes fail-closed and catches unregistered files', () => {
+    const unregisteredUiPaths = [
+      'packages/client/ui-conversation/src/client/skeleton/unregistered.ts',
+      'packages/client/ui-model-selection/src/client/unregistered.ts',
+      'packages/client/ui-settings-models/src/client/unregistered.ts',
+      'packages/client/ui-sidebar/src/client/unregistered.ts',
+      'packages/client/ui-sidebar-right/src/client/shell/unregistered.ts',
+    ]
+    for (const rel of unregisteredUiPaths) {
+      expect(isGovernedBaseModPath(rel), rel).toBe(true)
+    }
+
+    const dshRoot = join(import.meta.dirname, '..')
+    const violations = findBaseModLedgerViolations(dshRoot, {
+      wave: 3,
+      modifiedPaths: unregisteredUiPaths,
+    })
+    for (const rel of unregisteredUiPaths) {
+      expect(violations, rel).toContainEqual(expect.objectContaining({
+        file: rel,
+        rule: 'base-mod-ledger-unregistered',
+      }))
+    }
+
+    const registeredUiPaths = [
+      'packages/client/ui-conversation/src/client/skeleton/InputBar.module.css',
+      'packages/client/ui-conversation/src/client/skeleton/InputBar.tsx',
+      'packages/client/ui-conversation/src/client/skeleton/control-row-layout.ts',
+      'packages/client/ui-model-selection/src/client/ModelSelect.module.css',
+      'packages/client/ui-model-selection/src/client/ModelSelect.tsx',
+      'packages/client/ui-settings-models/src/client/AuxiliaryModels.tsx',
+      'packages/client/ui-settings-models/src/client/ModelsSection.module.css',
+      'packages/client/ui-sidebar-right/src/client/shell/SidebarRight.tsx',
+      'packages/client/ui-sidebar/src/client/HeaderLeadingControls.module.css',
+      'packages/client/ui-sidebar/src/client/SidebarRoot.module.css',
+    ]
+    expect(findBaseModLedgerViolations(dshRoot, {
+      wave: 3,
+      modifiedPaths: registeredUiPaths,
+    })).toEqual([])
+  })
+
   it('enforces Skydive dangerous browser URI AST gate across all 4 observation entrypoints', () => {
     expect(REQUIRED_SKYDIVE_BROWSER_URI_GUARD_FILES).toEqual([
       'packages/avenlo/observation/src/cua-worker-entry.ts',

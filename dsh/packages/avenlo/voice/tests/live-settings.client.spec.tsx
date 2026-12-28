@@ -472,8 +472,9 @@ it('omits radio dots and card preview buttons while enforcing CJK/a11y CSS basel
   expect(cssSource).toContain('@media (prefers-reduced-motion: reduce)')
   const disabledSubmitBlock = cssSource.match(/\.submitBtn:disabled:not\(\[data-saving='true'\]\)\s*\{([^}]*)\}/u)?.[1]
   expect(disabledSubmitBlock).toMatch(/background:\s*var\(--dsw-alias-settings-well-fill\);/u)
-  expect(disabledSubmitBlock).toMatch(/color:\s*var\(--dsw-alias-label-secondary\);/u)
-  expect(disabledSubmitBlock).toMatch(/box-shadow:\s*inset 0 0 0 1px var\(--dsw-alias-border-l4\);/u)
+  expect(disabledSubmitBlock).toMatch(/color:\s*var\(--dsw-alias-label-dimmed\);/u)
+  expect(disabledSubmitBlock).toMatch(/box-shadow:\s*inset 0 0 0 0\.5px var\(--dsw-alias-border-l2\);/u)
+  expect(disabledSubmitBlock).toMatch(/cursor:\s*not-allowed;/u)
 
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByLabelText('API Key')

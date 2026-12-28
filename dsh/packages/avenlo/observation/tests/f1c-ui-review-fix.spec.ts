@@ -232,9 +232,15 @@ describe('F1-C UI review fix: screen grant, enableControl default, and R2 consen
     cleanups.push(() => { consent.dispose() })
 
     const skydiveMsg = createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'f1c-call-1', transcriptId: 'f1c-tr-1' },
       content: [{ type: 'text', text: '点发送' }],
     })
+    ctx.provide('avenloVoicePresence', {
+      hasActiveCall: () => true,
+      activeCallCount: () => 1,
+      currentSkydiveInstruction: (sessionId: string, msgId: string) =>
+        sessionId === agent.session.id && msgId === skydiveMsg.id ? '点发送' : undefined,
+    } as never)
     ctx.emit('agent/inbox/claimed', { agent, message: skydiveMsg } as never)
 
     await consent.authorize(agent, 'control', 'screen', new AbortController().signal, {
@@ -266,6 +272,8 @@ describe('F1-C UI review fix: screen grant, enableControl default, and R2 consen
       { label: 'user-rpc', source: { kind: 'user', rpcId: 'rpc-forged', skydive: true } },
       { label: 'sourceless', source: { skydive: true } },
       { label: 'user-channel-spoof', source: { kind: 'user', channel: 'avenlo-voice', skydive: true } },
+      { label: 'bare-avenlo-voice', source: { kind: 'avenlo-voice', skydive: true } },
+      { label: 'unverified-avenlo-voice', source: { kind: 'avenlo-voice', callToken: 'fake-tok', transcriptId: 'fake-tr', skydive: true } },
       {
         label: 'unverified-voice-final',
         source: { kind: 'user', form: 'voice-final', callToken: 'fake-tok', transcriptId: 'fake-tr', skydive: true },

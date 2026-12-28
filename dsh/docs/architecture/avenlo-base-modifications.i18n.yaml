@@ -3,11 +3,11 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/architecture/avenlo-base-modifications.md
 /avenlo-base-modifications-ledger:
-  en: 536bab6937775d97
-  zh: 6275440492a43ab5
+  en: 27b0e9ac2a81bd96
+  zh: c43c5dcf3527a4ba
 /avenlo-base-modifications-ledger/hard-baselines:
   en: 7a865d76f5959f7f
   zh: 63911874ee597e52
 /avenlo-base-modifications-ledger/registered-modifications:
-  en: 0570fed531cdf4c6
-  zh: 5a02796c44752b2a
+  en: 1e49288af7bfd3d8
+  zh: aa627bfd3ad6df17

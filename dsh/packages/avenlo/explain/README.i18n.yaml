@@ -15,8 +15,8 @@
   en: 43111eeb3533210e
   zh: d53f42d287c8b141
 /deepseek-ai-dsh-avenlo-explain/validation-and-durability:
-  en: 03429b4f9401422d
-  zh: ee83f6e758cb7d94
+  en: 1e3477503fefd542
+  zh: dd90d4888d84a738
 /deepseek-ai-dsh-avenlo-explain/source-reuse:
   en: fcf6d8e543065c76
   zh: 8c6537c1d5c4ba40
@@ -30,11 +30,23 @@
   en: b4b2b3a72ce21e08
   zh: ea8a65a23658c6a4
 /deepseek-ai-dsh-avenlo-explain/model-experience/inline-explanation-widget-tool/token-effect:
-  en: c6a24f60024c1cd3
-  zh: 2325a84fc5392e30
+  en: 2b4fba3d9bb1c750
+  zh: 1c2d1c75f8623abd
 /deepseek-ai-dsh-avenlo-explain/model-experience/inline-explanation-widget-tool/kv-cache-effect:
   en: d0a80b8fe1b51acd
   zh: 375896265ae23160
+/deepseek-ai-dsh-avenlo-explain/model-experience/read-only-workspace-batch-tools:
+  en: b0da224079720d46
+  zh: a8037c58c85a9ac3
+/deepseek-ai-dsh-avenlo-explain/model-experience/read-only-workspace-batch-tools/what-the-model-sees:
+  en: 5e9d6f9d3264be62
+  zh: e6ebd5b3c9718cd9
+/deepseek-ai-dsh-avenlo-explain/model-experience/read-only-workspace-batch-tools/token-effect:
+  en: c1fa0eccb328a121
+  zh: 8a2eab41ddd4e765
+/deepseek-ai-dsh-avenlo-explain/model-experience/read-only-workspace-batch-tools/kv-cache-effect:
+  en: 89f335151142d053
+  zh: 6cbc24ac238e6fe5
 /deepseek-ai-dsh-avenlo-explain/known-limitations-and-deferred-work:
   en: b3e7cd0e952d8e70
   zh: 1cea582d0fdde009

@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { isTrustedSkydiveSource } from '../src/skydive-policy.ts'
 
-/** Bind only the last inserted voice handoff. A user-originated Skydive flag grants no input. */
+/** Bind only the last inserted trusted voice handoff. A user-originated Skydive flag grants no input. */
 export function bindVoiceHandoff(ctx: Context): void {
   let current: { session: string; id: string; text: string } | undefined
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-    if (message.source.kind !== 'avenlo-voice' || !('skydive' in message.source) || !message.source.skydive) return
+    if (!isTrustedSkydiveSource(message.source)) return
     const text = message.content.find(block => block.type === 'text')?.text
     current = text ? { session: agent.session.id, id: message.id, text } : undefined
   }, { global: true })

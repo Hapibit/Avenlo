@@ -142,6 +142,7 @@ function isPlainEnumerableData(desc: PropertyDescriptor | undefined): desc is Pr
 
 interface PlainJsonScanState {
   readonly seen: Set<object>
+  visited: number
   hasSubschemaIdentifier: boolean
 }
 
@@ -151,10 +152,12 @@ interface PlainJsonCacheKey {
 }
 
 function isPlainJsonNode(value: unknown, depth: number, state: PlainJsonScanState): boolean {
+  if (state.visited >= MAX_PLAIN_TREE_NODES) return false
+  state.visited += 1
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return true
   if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0)
   if (typeof value !== 'object' || depth >= MAX_SERIALIZE_DEPTH || types.isProxy(value)) return false
-  if (state.seen.has(value) || state.seen.size >= MAX_PLAIN_TREE_NODES) return false
+  if (state.seen.has(value)) return false
   state.seen.add(value)
 
   const proto: unknown = Object.getPrototypeOf(value)
@@ -180,7 +183,7 @@ function isPlainJsonNode(value: unknown, depth: number, state: PlainJsonScanStat
 
 function tryPlainJsonCacheKey(value: unknown): PlainJsonCacheKey | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const state: PlainJsonScanState = { seen: new Set(), hasSubschemaIdentifier: false }
+  const state: PlainJsonScanState = { seen: new Set(), visited: 0, hasSubschemaIdentifier: false }
   if (!isPlainJsonNode(value, 0, state)) return undefined
   try {
     const serialized = JSON.stringify(value)

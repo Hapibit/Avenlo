@@ -35,6 +35,7 @@ import {
   SUBAGENT_NON_DELEGATED_TOOLS,
   SubagentToolIsolation,
   installSuperAgentGovernance,
+  isForkedSubagent,
 } from '../src/super-agent-governance.ts'
 
 type ScriptedResponse =
@@ -303,7 +304,7 @@ describe('subagent role tool isolation', () => {
       session: { id: SessionId('mock-sub'), header: { origin: 'subagent' } },
       ctx: {},
     } as Agent
-    expect(() => { isolation.applyToAgent(minimalSubagent) }).not.toThrow()
+    await expect(isolation.applyToAgent(minimalSubagent)).resolves.toBeUndefined()
     expect(isolation.trackedCount()).toBe(0)
 
     // Mock agent with restrict-only tool port invokes restrict({ deny }) and cleans up disposer on release.
@@ -317,7 +318,7 @@ describe('subagent role tool isolation', () => {
       session: { id: SessionId('mock-sub-restrict'), header: { origin: 'subagent' } },
       ctx: mockRestrictCtx,
     } as Agent
-    isolation.applyToAgent(mockRestrictSubagent)
+    await isolation.applyToAgent(mockRestrictSubagent)
     expect(restrictSpy).toHaveBeenCalledTimes(1)
     expect(restrictSpy).toHaveBeenCalledWith({ deny: [...SUBAGENT_NON_DELEGATED_TOOLS] })
     expect(isolation.trackedCount()).toBe(1)
@@ -358,6 +359,135 @@ describe('subagent role tool isolation', () => {
     expect(ctx.tools.get('avenlo_qq_send', childHandle.agent)).toBeUndefined()
 
     await childHandle.dispose()
+    expect(governance.toolIsolation.trackedCount()).toBe(0)
+  })
+
+  it('preserves the exact parent toolset on forked subagents (KV-Cache parity) while stripping fresh spawned subagents', async () => {
+    const { ctx, adapter, loop } = await createCompanionHarness()
+
+    const preservedTools = ['avenlo_memory_propose', 'read', 'edit', 'grep', 'bash'] as const
+    for (const name of SUBAGENT_NON_DELEGATED_TOOLS) {
+      if (name === 'avenlo_voice_hangup') continue
+      ctx.tools.register(makeStubTool(name))
+    }
+    for (const name of preservedTools) {
+      ctx.tools.register(makeStubTool(name))
+    }
+
+    const root = await loop.create(SessionId('fork-gov-root'), { provider: 'mock', model: 'mock' })
+    adapter.enqueue(root.session.id, { kind: 'text', text: 'parent turn 1 done' })
+    root.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
+    await root.whenIdle()
+
+    const turnEnd = root.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+    expect(turnEnd).toBeDefined()
+
+    // Seeded fork child (`isSeeded: true`, exact mirror of `SubagentManager` fork path after completed turns).
+    const forkData = await root.session.readonlyView().fork(SessionId('fork-gov-child'), {
+      at: turnEnd!.seq,
+      meta: { origin: 'subagent', parentSession: root.session.id },
+    })
+    const forkHandle = await ctx.agents.createFromData(forkData, {
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+
+    // Fresh non-fork spawned child (`isSeeded: false`).
+    const spawnHandle = await ctx.agents.create({
+      sessionId: SessionId('spawn-gov-child'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: root.session.id },
+    })
+
+    // Fresh non-fork grandchild spawned under the forked child MUST still be stripped.
+    const grandchildSpawnHandle = await ctx.agents.create({
+      sessionId: SessionId('spawn-gov-grandchild'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: forkHandle.agent.session.id },
+    })
+
+    expect(isForkedSubagent(root, ctx)).toBe(false)
+    expect(isForkedSubagent(forkHandle.agent, ctx)).toBe(true)
+    expect(isForkedSubagent(spawnHandle.agent, ctx)).toBe(false)
+    expect(isForkedSubagent(grandchildSpawnHandle.agent, ctx)).toBe(false)
+
+    const toolNames = (agent: Agent) => ctx.tools.getAll(agent).map(tool => tool.name).sort()
+    expect(toolNames(forkHandle.agent)).toEqual(toolNames(root))
+    for (const name of SUBAGENT_NON_DELEGATED_TOOLS) {
+      if (name === 'avenlo_voice_hangup') continue
+      expect(ctx.tools.get(name, forkHandle.agent), `forked subagent should keep ${name}`).toBeDefined()
+      expect(ctx.tools.get(name, spawnHandle.agent), `spawned subagent should hide ${name}`).toBeUndefined()
+      expect(ctx.tools.get(name, grandchildSpawnHandle.agent), `spawned grandchild should hide ${name}`).toBeUndefined()
+    }
+
+    // Late global registration keeps parity on forked subagent while blocking spawned children.
+    ctx.tools.register(makeStubTool('avenlo_voice_hangup'))
+    expect(toolNames(forkHandle.agent)).toEqual(toolNames(root))
+    expect(ctx.tools.get('avenlo_voice_hangup', forkHandle.agent)).toBeDefined()
+    expect(ctx.tools.get('avenlo_voice_hangup', spawnHandle.agent)).toBeUndefined()
+    expect(ctx.tools.get('avenlo_voice_hangup', grandchildSpawnHandle.agent)).toBeUndefined()
+
+    await grandchildSpawnHandle.dispose()
+    await spawnHandle.dispose()
+    await forkHandle.dispose()
+  })
+
+  it.each(['before creation', 'after creation'])('recognizes turn-1 forked subagents when governance loads %s', async (installTime) => {
+    const ctx = new Context()
+    cleanup.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const providers = new Map<string, { readonly inheritsParentContext: boolean }>([
+      ['fork', { inheritsParentContext: true }],
+      ['spawn', { inheritsParentContext: false }],
+    ])
+    ctx.reflect.provide('subagents', {
+      getProvider: (name: string) => providers.get(name),
+    })
+    for (const name of SUBAGENT_NON_DELEGATED_TOOLS) {
+      ctx.tools.register(makeStubTool(name))
+    }
+    ctx.tools.register(makeStubTool('read'))
+
+    const initialGovernance = installTime === 'before creation' ? installSuperAgentGovernance(ctx) : undefined
+    const root = await loop.create(SessionId('turn1-root'), { provider: 'mock', model: 'mock' })
+
+    const appendDescriptor = (session: object, provider: string, label: string): void => {
+      const fn: unknown = Reflect.get(session, 'append')
+      if (typeof fn === 'function') {
+        Reflect.apply(fn, session, ['subagent/descriptor', { version: 3, mode: 'continuable', provider, label }])
+      }
+    }
+
+    // Turn-1 fork: `isSeeded` is false (no completed turn yet), but own `subagent/descriptor` names a fork provider.
+    const turn1Fork = await ctx.agents.create({
+      sessionId: SessionId('turn1-fork'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: root.session.id },
+      setup: (_childCtx, child) => { appendDescriptor(child.session, 'fork', 'turn-1 fork') },
+    })
+    const turn1Spawn = await ctx.agents.create({
+      sessionId: SessionId('turn1-spawn'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: root.session.id },
+      setup: (_childCtx, child) => { appendDescriptor(child.session, 'spawn', 'turn-1 spawn') },
+    })
+
+    expect(turn1Fork.agent.session.header.isSeeded).toBe(false)
+    expect(isForkedSubagent(turn1Fork.agent, ctx, 'fork')).toBe(true)
+    expect(isForkedSubagent(turn1Spawn.agent, ctx, 'spawn')).toBe(false)
+    const readForkEvents = vi.spyOn(turn1Fork.agent.session, 'readEvents')
+    const governance = initialGovernance ?? installSuperAgentGovernance(ctx)
+    await vi.waitFor(() => { expect(governance.toolIsolation.trackedCount()).toBe(1) })
+    if (initialGovernance === undefined) expect(readForkEvents).toHaveBeenCalledOnce()
+
+    for (const name of SUBAGENT_NON_DELEGATED_TOOLS) {
+      expect(ctx.tools.get(name, turn1Fork.agent), `turn-1 fork should keep ${name}`).toBeDefined()
+      expect(ctx.tools.get(name, turn1Spawn.agent), `turn-1 spawn should hide ${name}`).toBeUndefined()
+    }
+    expect(ctx.tools.get('read', turn1Spawn.agent)).toBeDefined()
+
+    await turn1Spawn.dispose()
+    await turn1Fork.dispose()
     expect(governance.toolIsolation.trackedCount()).toBe(0)
   })
 })

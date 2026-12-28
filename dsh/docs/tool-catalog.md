@@ -2619,7 +2619,7 @@ Source: [`packages/subagent/tool-subagent-control/src/index.ts`](../packages/sub
 
 ### `wait_agent`
 
-Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending. `timedOut: false` means new input is pending. Pending input is delivered to the model after code execution finishes.
+Wait for input at your next step, including agent messages, completion notifications, and user steering. With wait_for="any" (default), returns immediately on the first new pending input. With wait_for="all", waits until all targeted active children settle or a human user steering message arrives. `timedOut: false` means wait ended before timeout. Pending input is delivered to the model after code execution finishes.
 
 ```json
 {
@@ -2628,6 +2628,21 @@ Wait for input at your next step, including agent messages, completion notificat
     "timeout_ms": {
       "type": "integer",
       "description": "Wait duration in milliseconds, from 10000 through 3600000. Defaults to 30000."
+    },
+    "wait_for": {
+      "type": "string",
+      "description": "Wait mode: \"any\" (default) wakes on the first new input; \"all\" waits until all target active children settle or user steering arrives.",
+      "enum": [
+        "any",
+        "all"
+      ]
+    },
+    "agent_ids": {
+      "type": "array",
+      "description": "Optional child agent names or session ids to wait for when wait_for is \"all\". Omit to wait for all currently active direct children.",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

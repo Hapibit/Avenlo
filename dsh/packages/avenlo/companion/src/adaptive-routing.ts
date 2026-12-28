@@ -65,7 +65,7 @@ const MAX_TRACKED_SESSIONS = 256
 export interface Config {
   /** Enable adaptive reasoning-effort routing (default `true`). */
   enabled?: boolean
-  /** Restrict routing to live root main-session agents, leaving subagents untouched (default `true`). */
+  /** Restrict routing to live root agents only (default `false` so read-only subagents downgrade cleanly). */
   rootAgentsOnly?: boolean
   /** Preserve explicit user `model/selection` effort locks untouched (default `true`). */
   preserveExplicitEffort?: boolean
@@ -93,7 +93,7 @@ export interface ResolvedAdaptiveRoutingConfig {
 /** Schemastery schema validating adaptive reasoning-effort routing configuration. */
 export const Config: z<Config, ResolvedAdaptiveRoutingConfig> = z.object({
   enabled: z.boolean().default(true),
-  rootAgentsOnly: z.boolean().default(true),
+  rootAgentsOnly: z.boolean().default(false),
   preserveExplicitEffort: z.boolean().default(true),
   enableCapabilityElevation: z.boolean().default(true),
   lightEffortOrder: z.array(z.string().min(1)).default([...DEFAULT_LIGHT_EFFORT_ORDER]),
@@ -686,6 +686,7 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       agentPreset,
       healthyGuiStepCount: inActiveProjectedTurn ? projected.healthyGuiStepCount : 0,
       consecutiveGuiErrors: inActiveProjectedTurn ? projected.consecutiveGuiErrors : 0,
+      isSubagent: agent.session.header.origin === 'subagent',
     })
 
     const chosenEffort = resolveEffortForTier(

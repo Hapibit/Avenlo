@@ -134,6 +134,7 @@ export class MemoryRecallEngine {
     const modelExtra = this.modelIndexCache.get(item.id)
     return [
       item.text, item.topic ?? '', item.proceduralSkill?.goal ?? '',
+      item.proceduralSkill?.applicability ?? '', ...(item.proceduralSkill?.pitfallCues ?? []),
       ...(item.tags ?? []), ...(modelExtra?.tags ?? []), ...(modelExtra?.aliases ?? []),
     ].filter(Boolean).join(' ')
   }

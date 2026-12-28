@@ -71,6 +71,16 @@ export type {
 } from './raglite/folder-watcher.ts'
 export type { PreparedKnowledgeChunk, RankedKnowledgeItem } from './bm25.ts'
 export { KnowledgeUiRemote } from './remote.ts'
+export {
+  DEFAULT_KB_EXCERPT_TTL_MS,
+  KbTurnCoordinator,
+  MAX_KB_COORDINATED_SESSIONS,
+  MAX_KB_EXCERPT_CHARS,
+  MAX_KB_EXCERPTS_PER_SESSION,
+  normalizeKbCoordinationText,
+  type KbTurnCoordinationService,
+  type KbTurnCoordinatorOptions,
+} from './turn-coordination.ts'
 export type { KnowledgeRevisionChangedPayload } from './events.ts'
 export type {
   DiscoverLocalEmbeddingOptions,

@@ -91,7 +91,11 @@ export interface LifeSchedulerSnapshot {
   }
   readonly today: { readonly date: string; readonly source: string | undefined } | null
   readonly tomorrow: { readonly date: string; readonly source: string | undefined } | null
+  /** 最近一次真实互动或主人手动生活活动时间戳（日记、承诺、主人编辑日程）；无记录时为 0。 */
+  readonly latestActivityAt?: number | undefined
   hasDiaryForDate(date: string): boolean
+  /** 统计指定自然月（`YYYY-MM`）内的真实日记篇数，用于月度回顾准入门控。 */
+  countDiariesInMonth?(monthKey: string): number
   hasReview(kind: 'weekly' | 'monthly', key: string): boolean
 }
 
@@ -269,6 +273,25 @@ export class HomeLifeStore {
   schedulerSlice(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
     const todayPlan = this.plans.get(day)
     const tomorrowPlan = tomorrowDay === null ? undefined : this.plans.get(tomorrowDay)
+    let latestActivityAt = 0
+    for (const entry of this.diaryEntries) {
+      if (Number.isFinite(entry.createdAt) && entry.createdAt > latestActivityAt) {
+        latestActivityAt = entry.createdAt
+      }
+    }
+    for (const item of this.promises) {
+      const ts = item.updatedAt ?? item.createdAt
+      if (Number.isFinite(ts) && ts > latestActivityAt) {
+        latestActivityAt = ts
+      }
+    }
+    for (const plan of this.plans.values()) {
+      if (plan.source !== 'owner-ui') continue
+      const parsed = Date.parse(plan.generatedAt)
+      if (Number.isFinite(parsed) && parsed > latestActivityAt) {
+        latestActivityAt = parsed
+      }
+    }
     return {
       settings: { ...this.settings },
       schedule: {
@@ -277,7 +300,16 @@ export class HomeLifeStore {
       },
       today: todayPlan === undefined ? null : { date: todayPlan.date, source: todayPlan.source },
       tomorrow: tomorrowPlan === undefined ? null : { date: tomorrowPlan.date, source: tomorrowPlan.source },
+      latestActivityAt,
       hasDiaryForDate: (targetDate: string) => this.diaryEntries.some(entry => entry.date === targetDate),
+      countDiariesInMonth: (monthKey: string) => {
+        const prefix = `${monthKey}-`
+        let count = 0
+        for (const entry of this.diaryEntries) {
+          if (entry.date.startsWith(prefix)) count += 1
+        }
+        return count
+      },
       hasReview: (kind: 'weekly' | 'monthly', key: string) => this.reviews[`${kind}:${key}`] !== undefined,
     }
   }

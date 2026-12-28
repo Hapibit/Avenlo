@@ -108,9 +108,9 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
       return tool.execute(normalizePetAliasRecord(rawArgs, aliases, toolName, true), exec)
     },
   })
-  const petParameter = { type: 'string', description: '目标桌宠 ID（多宠或原桌宠已删除时必填，可先由 avenlo_pet_get 返回的 petId 确认）。' } as const
+  const petParameter = { type: 'string', description: '目标桌宠 ID（多宠时必填，可由 avenlo_pet_get 获取）。' } as const
   const definitions = [
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_get', description: '读取指定桌宠的形象、动作、成长阶段与修订号（appearance.revision / 顶层 revision）；调用 action/grow 前应先读此工具。不读取人格或记忆。', parameters: { pet_id: petParameter }, output,
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_get', description: '只读获取桌宠形象、动作、成长阶段与修订号（appearance.revision / 顶层 revision）；action/grow 前先调用。', parameters: { pet_id: petParameter }, output,
       isConcurrencySafe: () => true,
       timeoutMs: 10_000,
       execute(args, exec) {
@@ -119,7 +119,7 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         const petId = target(args.pet_id)
         return Promise.resolve({ result: JSON.stringify({ petId, ...store.viewFor(petId) }) })
       } }), { petId: 'pet_id' }, 'avenlo_pet_get'),
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_catalog', description: '读取指定桌宠形象的全部机械动作目录（动作名 name、分类、权重、移动参数与睡眠阶段）；调用 avenlo_pet_action 前应先查此目录确认合法 name。只读，不播放。', parameters: { pet_id: petParameter }, output,
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_catalog', description: '只读获取桌宠全部合法动作目录（name/分类/参数）；调用 avenlo_pet_action 前先查。', parameters: { pet_id: petParameter }, output,
       isConcurrencySafe: () => true,
       timeoutMs: 10_000,
       execute(args, exec) {
@@ -131,11 +131,11 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         })
         return Promise.resolve({ result: JSON.stringify({ petId, ...store.catalogFor(petId, appearance.id, appearance.version) }) })
       } }), { petId: 'pet_id' }, 'avenlo_pet_catalog'),
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_action', description: '仅控制桌面宠物动画与动作；操控电脑软件窗口改用 avenlo_observe_act，改搭子称呼/性格/风格改用 avenlo_companion_profile_set。要求指定桌宠执行当前形象的动作；调用前请先用 avenlo_pet_get 获取 appearance_revision 并用 avenlo_pet_catalog 获取合法动作名 name。新请求会替换当前动作，只有渲染回执能报告实际结果。',
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_action', description: '播放桌宠动作（控电脑用 avenlo_observe_act，改人设用 avenlo_companion_profile_set）；需先取 appearance_revision 与合法 name。',
       parameters: {
         pet_id: petParameter,
-        name: { type: 'string', required: true, examples: ['wave'], description: '目标动作名，须取自 avenlo_pet_catalog 返回的 actions 列表。' },
-        appearance_revision: { type: 'integer', required: true, examples: [1], description: '当前形象修订号，须取自 avenlo_pet_get 返回的 appearance.revision。' },
+        name: { type: 'string', required: true, examples: ['wave'], description: '动作名（取自 avenlo_pet_catalog）。' },
+        appearance_revision: { type: 'integer', required: true, examples: [1], description: '形象修订号（取自 avenlo_pet_get 的 appearance.revision）。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -147,19 +147,19 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
         )
         return { result: JSON.stringify(await store.waitForCommand(record, signal)) }
       } }), { petId: 'pet_id', appearanceRevision: 'appearance_revision' }, 'avenlo_pet_action'),
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_stop', description: '请求指定桌宠停止当前动作；取消请求不是实际停止证明。', parameters: { pet_id: petParameter }, output,
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_stop', description: '请求停止桌宠当前动作（不保证已实际停止）。', parameters: { pet_id: petParameter }, output,
       execute(args, exec) {
         control(exec.agent, exec.signal)
         assertNotInPlanMode(owner, agent, 'avenlo_pet_stop')
         assertPetKeys({ ...args }, ['pet_id'], ['pet_id'], 'avenlo_pet_stop')
         return Promise.resolve({ result: JSON.stringify(store.stopFor(target(args.pet_id))) })
       } }), { petId: 'pet_id' }, 'avenlo_pet_stop'),
-    withPetKeyAliases(defineTool({ name: 'avenlo_pet_grow', description: '明确请求指定桌宠切换到用户已配置的成长阶段，按 event_id 去重；调用前先用 avenlo_pet_get 获取 stages 与当前 expected_revision。不设置 XP、不创建阶段。',
+    withPetKeyAliases(defineTool({ name: 'avenlo_pet_grow', description: '按 event_id 幂等切换桌宠已配置成长阶段（不设 XP/不建阶段）；先用 avenlo_pet_get 取 stages 与 expected_revision。',
       parameters: {
         pet_id: petParameter,
-        target_stage_id: { type: 'string', required: true, examples: ['stage-2'], description: '目标成长阶段 ID，须取自 avenlo_pet_get 返回的 growth.stages。' },
-        event_id: { type: 'string', required: true, examples: ['grow-20261113-01'], description: '本次成长请求的唯一幂等事件 ID（防止重试重复触发）。' },
-        expected_revision: { type: 'integer', required: true, examples: [1], description: '当前宠物配置修订号，须取自 avenlo_pet_get 返回的顶层 revision 字段。' },
+        target_stage_id: { type: 'string', required: true, examples: ['stage-2'], description: '目标阶段 ID（取自 growth.stages）。' },
+        event_id: { type: 'string', required: true, examples: ['grow-20261113-01'], description: '幂等事件 ID。' },
+        expected_revision: { type: 'integer', required: true, examples: [1], description: '配置修订号（取自 avenlo_pet_get 顶层 revision）。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)

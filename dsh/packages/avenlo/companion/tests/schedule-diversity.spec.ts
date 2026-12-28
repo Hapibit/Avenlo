@@ -265,11 +265,13 @@ describe('companion daily schedule diversity (M3)', () => {
     const bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)
     cleanups.push(async () => { bridge.dispose() })
 
+    const capturedSystems: string[] = []
     const capturedPrompts: string[] = []
     vi.spyOn(ctx.llm, 'prepareCall').mockImplementation((async () => ({
       config: {},
-      stream: async function* (input: { messages?: Array<{ content: Array<{ text?: string }> }> }) {
+      stream: async function* (input: { system?: string; messages?: Array<{ content: Array<{ text?: string }> }> }) {
         const promptText = input.messages?.[0]?.content?.[0]?.text ?? ''
+        capturedSystems.push(input.system ?? '')
         capturedPrompts.push(promptText)
         const targetDate = promptText.includes('目标日期：2026-11-13') ? '2026-11-13' : '2026-11-14'
         yield {
@@ -295,6 +297,7 @@ describe('companion daily schedule diversity (M3)', () => {
 
     // 1. Test kind === 'dayplan' for 2026-11-13 (7-day window: 11-06 .. 11-12)
     await bridge.generateSilently('dayplan', '2026-11-13', signal())
+    const dayplanSystem = capturedSystems[0]!
     const dayplanPrompt = capturedPrompts[0]!
     expect(dayplanPrompt).toContain('近期 7 日日程窗口')
     expect(dayplanPrompt).toContain('2026-11-12[用户调整]《周四打磨》')
@@ -306,11 +309,12 @@ describe('companion daily schedule diversity (M3)', () => {
     expect(dayplanPrompt).toContain('周期习惯豁免')
     expect(dayplanPrompt).toContain('周四咖啡写作')
     expect(dayplanPrompt).toContain('社区旧书店')
+    expect(dayplanSystem).not.toContain('在虚拟小屋')
     expect(dayplanPrompt).not.toContain('在虚拟小屋')
-    expect(dayplanPrompt).toContain('with 字段默认留空 ""')
-    expect(dayplanPrompt).toContain('严禁编造')
-    expect(dayplanPrompt).toContain('俏皮度 75')
-    expect(dayplanPrompt).toContain('喜欢去咖啡馆和旧书店换换脑子')
+    expect(dayplanSystem).toContain('with 字段默认留空 ""')
+    expect(dayplanSystem).toContain('严禁编造')
+    expect(dayplanSystem).toContain('俏皮度 75')
+    expect(dayplanSystem).toContain('喜欢去咖啡馆和旧书店换换脑子')
     expect(dayplanPrompt).toContain('偏爱把复杂问题拆成两三步小实验来验证')
     expect(dayplanPrompt).toContain('模拟身体概览')
     expect(dayplanPrompt).toContain('精力')
@@ -319,16 +323,18 @@ describe('companion daily schedule diversity (M3)', () => {
 
     // 2. Test kind === 'tomorrow' for 2026-11-14 (7-day window shifts to 11-07 .. 11-13)
     await bridge.generateSilently('tomorrow', '2026-11-14', signal())
+    const tomorrowSystem = capturedSystems[1]!
     const tomorrowPrompt = capturedPrompts[1]!
+    expect(tomorrowSystem).toBe(dayplanSystem)
     expect(tomorrowPrompt).toContain('近期 7 日日程窗口')
     expect(tomorrowPrompt).toContain('2026-11-13《2026-11-13 多场景新日程》')
     expect(tomorrowPrompt).toContain('阳台晨读与拉伸')
     expect(tomorrowPrompt).toContain('2026-11-07[上周同星期][用户调整]《周六漫游》')
     expect(tomorrowPrompt).not.toContain('2026-11-06[上周同星期]')
     expect(tomorrowPrompt).not.toContain('在虚拟小屋')
-    expect(tomorrowPrompt).toContain('严禁编造')
-    expect(tomorrowPrompt).toContain('豆光烘焙')
-    expect(tomorrowPrompt).toContain('严禁使用「出门散步」')
+    expect(tomorrowSystem).toContain('严禁编造')
+    expect(tomorrowSystem).toContain('豆光烘焙')
+    expect(tomorrowSystem).toContain('严禁使用「出门散步」')
   })
 
   it('removes virtual-cottage confinement from instruction() and scheduledInstruction() while keeping anti-fabrication boundaries', async () => {

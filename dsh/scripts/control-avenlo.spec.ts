@@ -86,6 +86,8 @@ describe('control-avenlo CLI', () => {
     expect(report.presets.standard.toolNames).toContain('avenlo_memory_search')
     expect(report.presets.standard.toolNames).toContain('avenlo_memory_remember')
     expect(report.presets.standard.toolNames).toContain('avenlo_memory_correct')
+    expect(report.presets.standard.toolNames).toContain('avenlo_memory_experience')
+    expect(report.presets.minimal.toolNames).not.toContain('avenlo_memory_experience')
     expect(report.presets.standard.toolNames).toContain('avenlo_kb_read')
     expect(report.presets.standard.toolNames).not.toContain('avenlo_tools_search')
     expect(report.presets.chat.toolNames).toContain('avenlo_companion_get')

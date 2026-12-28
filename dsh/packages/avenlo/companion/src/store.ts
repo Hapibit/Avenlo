@@ -17,6 +17,7 @@ import {
   buildPersonaTree, queryPersonaTree, resolveGrowthReviewInList, selectActiveSubjectiveInsights,
   type MemoryChangeImpact, type PersonaTreeQueryResult, type PersonaTreeView,
 } from './persona-tree.ts'
+import { createRelationshipProgressNotifier } from './relationship.ts'
 import { createCachedCrossSurfaceMetricsReader } from './relationship-metrics.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
@@ -43,10 +44,10 @@ import { pickDefined } from './shared.ts'
 import type {
   BodyActionOutcome, CompanionAmbientNow, CompanionExtendedPetAction, CompanionGenerationKind,
   CompanionLearningHighlight, CompanionLearningReactionKind, CompanionLearningSignal, CompanionLifeHeroSnapshot,
-  CompanionLifeSchedulerStatus, CompanionLimits, CompanionRecentPetMoment, CompanionRelationshipSummary,
-  CompanionTeachingStyle, CompanionVibePreset, CompanionVoiceCommitmentInput, GrowthId, GrowthInput, GrowthUpdate,
-  MoodChange, MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate, SessionPosture, VitalsChange, VitalsSnapshot,
-  VitalsState,
+  CompanionLifeSchedulerStatus, CompanionLimits, CompanionRecentPetMoment, CompanionRelationshipChangedEvent,
+  CompanionRelationshipSummary, CompanionTeachingStyle, CompanionVibePreset, CompanionVoiceCommitmentInput, GrowthId,
+  GrowthInput, GrowthUpdate, MoodChange, MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate, SessionPosture,
+  VitalsChange, VitalsSnapshot, VitalsState,
 } from './types.ts'
 
 export type { CompanionExtendedPetAction, CompanionVibePreset } from './types.ts'
@@ -68,6 +69,7 @@ export class CompanionStore {
   private lifeRevision = 0
   private lifeSchedulerStatusReader: ((now?: number) => CompanionLifeSchedulerStatus) | undefined
   private promiseFulfilledListener: ((info: PromiseFulfilledEvent) => void) | undefined
+  private readonly relationshipNotifier = createRelationshipProgressNotifier()
   private readonly crossSurfaceMetrics: ReturnType<typeof createCachedCrossSurfaceMetricsReader>
   /** 包含domain、scope及value的完整UTF-8字节上限。 */
   readonly maxSnapshotBytes: number
@@ -150,6 +152,7 @@ export class CompanionStore {
     if (synced.personaChanged) this.personaRevision += 1
     if (synced.lifeChanged) this.lifeRevision += 1
     if (domain === undefined) this.lastDbStamp = this.db.getChangeStamp()
+    if (synced.changed || domain !== undefined) this.notifyRelationshipIfProgressed()
     return synced.changed
   }
 
@@ -184,7 +187,7 @@ export class CompanionStore {
       },
       onCommitted: (next) => {
         this.record = next; this.hasPendingCascadePersist = false; hooks?.afterCommit?.()
-        this.personaRevision += 1; this.lastDbStamp = this.db.getChangeStamp()
+        this.personaRevision += 1; this.lastDbStamp = this.db.getChangeStamp(); this.notifyRelationshipIfProgressed()
       },
     }), signal)
   }
@@ -515,7 +518,10 @@ export class CompanionStore {
       commitVitals: (src, ch, sig, liveFn, sup) => commitStoreVitals(this.moodVitalsHost(), src, ch, sig, liveFn, sup),
       recordRecentMoment: (kind, at, summary, bump) => { this.recordRecentMoment(kind, at, summary, bump) },
       bumpRevisions: (moodChanged, lifeChanged) => { if (moodChanged) this.moodRevision += 1; if (lifeChanged) this.lifeRevision += 1 },
-    }, session, action, live, signal), signal)
+    }, session, action, live, signal).then((recorded) => {
+      if (recorded) this.notifyRelationshipIfProgressed()
+      return recorded
+    }), signal)
   }
 
   /** 只修改已附加根会话的短时表达约束；完整域超限时保留旧值。
@@ -709,47 +715,22 @@ export class CompanionStore {
     return this.mutate((next) => { const removed = next.growth.length; next.growth = []; return removed }, signal)
   }
 
-  /** 读取指定日完整编辑基线。
-   * @param date - 支持历法范围内的目标日期。
-   * @param signal - 读取取消信号。
-   * @returns 同一生活拥有者的计划副本；缺失时返回null。
-   */
+  /** 读取指定日完整编辑基线；缺失时返回 `null`。 */
   readDayPlan(date: string, signal: AbortSignal): Promise<DayPlan | null> { return this.life.readDayPlan(date, signal) }
 
-  /** 读取当前搭子模拟生活的副本。
-   * @param day - 以本地公历键指定日程锚点。
-   * @returns 设置、日记、复盘、承诺、作息及相关日程。
-   */
+  /** 读取当前搭子模拟生活的副本（以本地公历键指定日程锚点）。 */
   lifeOverview(day: string): LifeOverview { return this.life.overview(day) }
 
-  /**
-   * 按需切片读取模拟生活记录，避免在后台生成/任务上下文中克隆多年日计划历史。
-   * @param day - 目标本地公历日期键 `YYYY-MM-DD`。
-   * @param options - 切片过滤选项（跳过日计划或跳过日记列表等）。
-   * @returns 仅含所需字段的生活概览视图。
-   */
+  /** 按需切片读取模拟生活记录，避免在后台生成/任务上下文中克隆多年日计划历史。 */
   lifeOverviewSlice(day: string, options: LifeOverviewSliceOptions): LifeOverview { return this.life.overview(day, options) }
 
-  /**
-   * 只读获取当前生活设置副本，避免通过 `lifeOverview` 克隆整库。
-   * @returns 当前生活设置对象副本。
-   */
+  /** 只读获取当前生活设置副本，避免通过 `lifeOverview` 克隆整库。 */
   lifeSettings(): LifeSettings { return { ...this.life.currentSettings() } }
 
-  /**
-   * 仅克隆指定生成目标的当前持久版本，供授权/乐观锁校验使用。
-   * @param kind - 生活产物生成类别。
-   * @param date - 目标日期键 `YYYY-MM-DD`。
-   * @returns 用于持久化比对的期望基线快照。
-   */
+  /** 仅克隆指定生成目标的当前持久版本，供授权/乐观锁校验使用。 */
   lifeTargetExpected(kind: CompanionGenerationKind, date: string): GenerationExpected { return this.life.targetExpected(kind, date) }
 
-  /**
-   * 检查指定 ID 与日期的日记条目是否存在，避免克隆全量历史。
-   * @param id - 日记条目 ID。
-   * @param date - 目标日期键 `YYYY-MM-DD`。
-   * @returns 存在匹配条目时返回 `true`。
-   */
+  /** 检查指定 ID 与日期的日记条目是否存在，避免克隆全量历史。 */
   hasDiaryEntryForDate(id: string, date: string): boolean { return this.life.hasDiaryEntry(id, date) }
 
   /** 只读获取最新一篇已持久化日记的日期（零克隆，供调度遥测使用）。 */
@@ -765,12 +746,30 @@ export class CompanionStore {
     this.promiseFulfilledListener = listener
   }
 
-  /**
-   * 读取自主调度器所需的轻量只读存在性与设置快照。
-   * @param day - 今日公历日期键 `YYYY-MM-DD`。
-   * @param tomorrowDay - 明日计划检查日期键 `YYYY-MM-DD`，不检查时传 `null`。
-   * @returns 轻量调度状态快照。
-   */
+  /** 注册关系阶段/里程碑进阶去重广播回调（由 Host 桥接至 `avenlo/companion-relationship-changed`）。 */
+  setRelationshipChangedListener(
+    listener: ((event: CompanionRelationshipChangedEvent) => void) | undefined,
+    readMem?: (now: number) => number,
+  ): void {
+    const now = Date.now()
+    const seed = listener === undefined ? undefined : this.relationshipSummary(now, readMem?.(now))
+    this.relationshipNotifier.setListener(listener, seed, readMem)
+  }
+
+  private notifyRelationshipIfProgressed(now = Date.now()): void {
+    if (!this.relationshipNotifier.hasListener()) return
+    const sharedCount = this.relationshipNotifier.readSharedMemoryCount(now)
+    this.relationshipNotifier.checkAndEmit(this.relationshipSummary(now, sharedCount))
+  }
+
+  private markLifeMutated(invalidateMetrics = false): void {
+    this.lifeRevision += 1
+    if (invalidateMetrics) this.crossSurfaceMetrics.invalidate()
+    this.lastDbStamp = this.db.getChangeStamp()
+    this.notifyRelationshipIfProgressed()
+  }
+
+  /** 读取自主调度器所需的轻量只读存在性与设置快照。 */
   lifeSchedulerSnapshot(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
     return this.life.schedulerSlice(day, tomorrowDay)
   }
@@ -902,7 +901,7 @@ export class CompanionStore {
       life: this.life, command, source, signal, moodEnabled: () => this.moodEnabled(),
       commitMood: (change, sig) => commitStoreMood(this.moodVitalsHost(), undefined, change, sig),
       clearStalePromiseMoodReason: sig => clearStoreStalePromiseMoodReason(this.moodVitalsHost(), sig),
-      markLifeChanged: () => { this.lifeRevision += 1; this.crossSurfaceMetrics.invalidate(); this.lastDbStamp = this.db.getChangeStamp() },
+      markLifeChanged: () => { this.markLifeMutated(true) },
       ...pickDefined({ promiseFulfilledListener: this.promiseFulfilledListener }),
     }), signal)
   }
@@ -911,7 +910,7 @@ export class CompanionStore {
   recordVoiceCommitment(input: CompanionVoiceCommitmentInput, signal: AbortSignal): Promise<boolean> {
     return this.serialize(() => executeRecordVoiceCommitment({
       silent: this.record.silent, proactivity: this.proactivity(), life: this.life, input, signal,
-      markLifeChanged: () => { this.lifeRevision += 1; this.lastDbStamp = this.db.getChangeStamp() },
+      markLifeChanged: () => { this.markLifeMutated() },
     }), signal)
   }
 
@@ -923,7 +922,7 @@ export class CompanionStore {
     return this.serialize(async () => {
       checkNoCredentialRetention([update.note, update.extraPrompt, update.alwaysPrompt].filter((value): value is string => typeof value === 'string'))
       await this.body.update(update, signal)
-      this.lifeRevision += 1; this.lastDbStamp = this.db.getChangeStamp()
+      this.markLifeMutated()
     }, signal)
   }
 
@@ -942,7 +941,7 @@ export class CompanionStore {
       assertSnapshot: (record, mood) => { this.assertSnapshot(record, mood) },
       commitMood: (src, change, sig) => commitStoreMood(this.moodVitalsHost(), src, change, sig),
       recordRecentMoment: (kind, at, summary) => { this.recordRecentMoment(kind, at, summary) },
-      markLifeChanged: () => { this.lifeRevision += 1; this.lastDbStamp = this.db.getChangeStamp() },
+      markLifeChanged: () => { this.markLifeMutated() },
     }, action, day, signal, session), signal)
   }
 

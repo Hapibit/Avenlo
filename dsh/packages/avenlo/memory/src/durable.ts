@@ -174,6 +174,10 @@ function boundedStringList(value: unknown, maxItems: number, maxItemBytes: numbe
   }
   return out
 }
+
+/** Maximum UTF-8 bytes in each persisted procedural skill text field or list item. */
+export const PROCEDURAL_SKILL_FIELD_MAX_BYTES = 256
+
 /**
  * 严格校验并规范化程序性技能卡（steps 1–8 条，pitfallCues 最多 6 条，outcome 严格枚举）。
  * @param value - 来自提案或持久 JSON 的待校验技能对象。
@@ -181,15 +185,19 @@ function boundedStringList(value: unknown, maxItems: number, maxItemBytes: numbe
  */
 export function parseProceduralSkillSpec(value: unknown): ProceduralSkillSpec {
   const raw = object(value)
-  const goal = boundedString(raw.goal, 256).trim()
+  const goal = boundedString(raw.goal, PROCEDURAL_SKILL_FIELD_MAX_BYTES).trim()
   if (goal.length === 0) throw new Error('memory: invalid proceduralSkill.goal')
-  const applicability = raw.applicability === undefined ? undefined : boundedString(raw.applicability, 256).trim()
+  const applicability = raw.applicability === undefined
+    ? undefined
+    : boundedString(raw.applicability, PROCEDURAL_SKILL_FIELD_MAX_BYTES).trim()
   if (raw.applicability !== undefined && applicability === '') {
     throw new Error('memory: invalid proceduralSkill.applicability')
   }
-  const steps = boundedStringList(raw.steps, 8, 256)
+  const steps = boundedStringList(raw.steps, 8, PROCEDURAL_SKILL_FIELD_MAX_BYTES)
   if (steps.length === 0) throw new Error('memory: proceduralSkill.steps must contain 1–8 items')
-  const pitfallCues = raw.pitfallCues === undefined ? undefined : boundedStringList(raw.pitfallCues, 6, 256)
+  const pitfallCues = raw.pitfallCues === undefined
+    ? undefined
+    : boundedStringList(raw.pitfallCues, 6, PROCEDURAL_SKILL_FIELD_MAX_BYTES)
   const outcome = raw.outcome
   if (outcome !== 'success' && outcome !== 'failure_recovery') {
     throw new Error('memory: invalid proceduralSkill.outcome')

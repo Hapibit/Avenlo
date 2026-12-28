@@ -490,17 +490,6 @@
   white-space: nowrap;
 }
 
-/* Dark-mode polish for the bottom-left settings launcher popover (portaled to body):
-   add a crisp 1px surface outline and lift shortcut key contrast without touching ui-primitives. */
-:global(body[data-ds-dark-theme] [role='menu'][data-anchor-side='top']:has([role='menuitem'][aria-keyshortcuts])) {
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
-  box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l3), var(--dsw-elevation-prominent);
-}
-
-:global(body[data-ds-dark-theme] [role='menu'][data-anchor-side='top']:has([role='menuitem'][aria-keyshortcuts]) [role='menuitem'][aria-keyshortcuts] > span[aria-hidden='true']:not(:first-child) > span) {
-  color: var(--dsw-alias-label-secondary);
-}
-
 /* No app-region rule here: the overlay portals beside #root (SettingsRoot), so
    ui-web base.css's body-portal subtraction covers it wherever it overlaps a
    chrome row's drag — including above every column, which an in-root overlay

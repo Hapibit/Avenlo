@@ -1,6 +1,13 @@
 /** 原会话任务和生活工具共用的有界、只读模型投影。 */
 import type { BodyOverview } from './body-state.ts'
+import {
+  isPureEngineeringTurnText,
+  renderEngineeringLeanExpression,
+  type ExpressionContextOptions,
+} from './context-engineering-filter.ts'
 import { checkNoCredentialRetention } from './growth-retention.ts'
+
+export { isPureEngineeringTurnText, type ExpressionContextOptions }
 import { builtinLifeSource, calendarDate, nextCalendarDay, periodKey } from './life.ts'
 import type { DayPlan, LifeOverview, Review } from './life.ts'
 import {
@@ -9,7 +16,6 @@ import {
   stabilizeAmbientForPrompt,
   summarizeBodyCue,
 } from './kv-cache-shield.ts'
-import type { ExpressionBodyCueInput } from './kv-cache-shield.ts'
 import {
   buildStyleCues,
   classifyExpressionMood,
@@ -18,14 +24,11 @@ import {
   type ExpressionSnapshotInput,
 } from './expression-style-cues.ts'
 import type {
-  CompanionAmbientNow,
   CompanionGenerationKind,
   CompanionLearningSignal,
-  CompanionRecentPetMoment,
-  CompanionRelationshipSummary,
   CompanionTeachingStyle,
 } from './types.ts'
-import { bucketMinutesStep, isGlobalOwnerCrossSurfacePromise, pickDefined } from './shared.ts'
+import { bucketMinutesStep, isGlobalOwnerCrossSurfacePromise, pickDefined, sliceUtf16Safe } from './shared.ts'
 
 export type { ExpressionSnapshotInput } from './expression-style-cues.ts'
 
@@ -164,29 +167,6 @@ export function renderTutoringAffectDynamicContext(
   ].join('\n')
 }
 
-/** `renderExpressionContext` 可选挂载的零冗余灵魂联动上下文输入。 */
-export interface ExpressionContextOptions {
-  readonly ambient?: CompanionAmbientNow
-  readonly body?: ExpressionBodyCueInput
-  readonly customSchedule?: boolean
-  readonly recentPetMoment?: CompanionRecentPetMoment
-  readonly desktopPulse?: {
-    readonly category: string
-    readonly continuousMinutes: number
-  }
-  readonly relationship?: Pick<CompanionRelationshipSummary, 'stageLabel' | 'toneHint'>
-  /** 兼容保留的可选字段；`avenlo-companion:expression` 已不再跨域注入摘要，主会话统一经 `avenlo-memory:recent` 获取记忆。 */
-  readonly memoryDigest?: readonly string[]
-  /** DualMem 角色主观洞察流（已按 `evidenceMemoryIds` 溯源过滤降权项，仅用于保持角色语感温度，非客观事实）。 */
-  readonly subjectiveInsights?: readonly string[]
-  /** 当 `avenlo-companion:persona-static` 静态段落已常驻系统提示词时省略动态块内重复静态说明，保留安全静默硬约束。 */
-  readonly compactStaticProse?: boolean
-  /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
-  readonly ambientBucketMinutes?: number
-  /** 当前会话处于实时语音通话或 Skydive 桌面接管时为 `true`，收束 `long`/高主动度/动作神态提示。 */
-  readonly spokenOrSkydiveActive?: boolean
-}
-
 /**
  * 将桌面脉冲连续停留分钟数收敛到粗粒度阶梯（0/15/30/60/90），避免按分钟/毫秒刷新击穿 KV 缓存。
  * @param rawMinutes - 原始连续停留分钟数。
@@ -269,6 +249,17 @@ export function renderExpressionContext(
   )
   const rawDigest = sanitizeRoleStrings(options?.memoryDigest, 2)
   const subjectiveInsights = sanitizeRoleStrings(options?.subjectiveInsights, 3)
+  const rawDrilldown = !silent && typeof options?.personaDrilldown === 'string' ? options.personaDrilldown.trim() : ''
+  const personaDrilldown = rawDrilldown.length > 0 && safeRoleText([rawDrilldown]) ? sliceUtf16Safe(rawDrilldown, 240) : undefined
+  if (options?.engineeringLeanMode === true) {
+    return renderEngineeringLeanExpression({
+      silent,
+      hasStabilizedAmbient: stabilizedAmbient !== undefined,
+      duePromises,
+      recentPetMoment,
+      escapeXmlJson,
+    })
+  }
   const styleCues = buildStyleCues({
     playfulness,
     proactivity,
@@ -299,6 +290,7 @@ export function renderExpressionContext(
     && relationship === undefined
     && rawDigest.length === 0
     && subjectiveInsights.length === 0
+    && personaDrilldown === undefined
   ) {
     return ''
   }
@@ -321,6 +313,7 @@ export function renderExpressionContext(
       desktopPulse, relationship,
       memoryDigest: rawDigest.length > 0 ? rawDigest : undefined,
       subjectiveInsights: subjectiveInsights.length > 0 ? subjectiveInsights : undefined,
+      personaDrilldown,
     }),
   }
   return `<companion_expression>\n${escapeXmlJson(canonicalJsonStringify(payload))}\n</companion_expression>`

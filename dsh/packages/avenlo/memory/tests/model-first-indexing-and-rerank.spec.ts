@@ -155,11 +155,13 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
     } as never
     const fakeCtx = {
       get: (key: string) => (key === 'llm' ? {
-        stream: (req: { messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }> }) => {
-          const prompt = req.messages
-            .map(m => m.content.map(b => (b.type === 'text' ? (b.text ?? '') : '')).join(''))
-            .join('\n')
-          const text = prompt.includes('离线记忆索引构建器')
+        stream: (req: {
+          system?: string
+          sessionId?: string
+          messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }>
+        }) => {
+          expect(req.sessionId).not.toBe(view.sessionId)
+          const text = req.system?.includes('离线记忆索引构建器') === true
             ? JSON.stringify([
               {
                 id: rec1.id,

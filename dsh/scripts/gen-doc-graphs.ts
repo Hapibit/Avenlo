@@ -1258,6 +1258,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Owner-only Host UI Remote serving 90/180/365-day token heatmaps, day drill-downs, and coalesced revision updates; the package README owns the contract.',
   },
   {
+    key: 'avenloKnowledge',
+    pkg: 'avenlo-knowledge',
+    title: 'Avenlo knowledge turn-coordination service',
+    mode: 'core',
+    consumers: ['avenlo-memory'],
+    note: 'Read-only per-session KB retrieval turn coordination and zero-LLM anti-echo service for sibling Host plugins.',
+  },
+  {
     key: 'avenloKnowledgeUi',
     pkg: 'avenlo-knowledge',
     title: 'Avenlo knowledge UI remote',

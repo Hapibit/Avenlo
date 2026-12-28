@@ -296,14 +296,14 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
 
       // Mid-turn agent/inbox/spliced (next-step steer with skydive: true) proceeds cleanly with zero modals.
       skydiveAgent.steer(createUserMessage({
-        source: { kind: 'avenlo-voice', skydive: true },
+        source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-1', transcriptId: 'cc-tr-1' },
         content: [{ type: 'text', text: '补充：继续帮我点下一步' }],
       }))
     }
 
     let steeredFollowupRan = false
     skydiveAgent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-1', transcriptId: 'cc-tr-2' },
       content: [{ type: 'text', text: '打开浏览器玩 2048' }],
     }))
     // Handle both initial stream and mid-turn spliced steer inside Turn 1:
@@ -334,7 +334,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(askedQuestions).toHaveLength(0)
     }
     skydiveAgent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-1', transcriptId: 'cc-tr-3' },
       content: [{ type: 'text', text: '继续点击' }],
     }))
     await skydiveAgent.whenIdle()
@@ -353,7 +353,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(askedQuestions).toHaveLength(0)
     }
     skydiveAgent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-1', transcriptId: 'cc-tr-4' },
       content: [{ type: 'text', text: '中止后继续操作' }],
     }))
     await skydiveAgent.whenIdle()
@@ -598,7 +598,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     }
 
     agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-2', transcriptId: 'cc-tr-5' },
       content: [{ type: 'text', text: '帮我操作页面' }],
     }))
     await agent.whenIdle()
@@ -778,7 +778,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       }
     }
     agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true } as never,
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-3', transcriptId: 'cc-tr-6' } as never,
       content: [{ type: 'text', text: '点击任务栏里的谷歌浏览器' }],
     }))
     await agent.whenIdle()
@@ -1013,7 +1013,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       resolveSlowOcr.resolve(undefined)
     }
     agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-4', transcriptId: 'cc-tr-7' },
       content: [
         { type: 'text', text: '点击设置' },
         { type: 'image', attachment: initial!.attachment as never },

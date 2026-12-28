@@ -9,6 +9,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AttentionArbiter,
+  createCompanionKvBackgroundBudgetStorage,
   isReasoningModelBlockedForBackground,
 } from '../src/attention-arbiter.ts'
 import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
@@ -1142,5 +1143,81 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       usedCalls: 0,
       usedTokens: 0,
     })
+  })
+
+  it('14. persists AttentionArbiter daily background LLM budget in companion_kv across app restarts and rolls over cleanly on next day', async () => {
+    const dir = await makeTempDir('persisted-bg-budget')
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const day1 = new Date(2026, 7, 25, 10, 0, 0).getTime()
+    const day1Later = new Date(2026, 7, 25, 18, 0, 0).getTime()
+    const day2 = new Date(2026, 7, 26, 9, 0, 0).getTime()
+
+    // Process 1: consumes 2 calls & 2500 tokens, hitting daily cap = 2 calls
+    const db1 = openCompanionCoreDb(dbPath)
+    const arbiter1 = new AttentionArbiter({
+      now: () => day1,
+      maxDailyBackgroundCalls: 2,
+      maxDailyBackgroundTokens: 4_000,
+      backgroundBudgetStorage: createCompanionKvBackgroundBudgetStorage(db1),
+    })
+    const permit1 = arbiter1.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 1_200,
+      nowMs: day1,
+    })
+    expect(permit1.allowed).toBe(true)
+    arbiter1.recordBackgroundLlmUsage(1_200, day1, permit1.reservationId)
+
+    const permit2 = arbiter1.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 1_300,
+      nowMs: day1 + 60_000,
+    })
+    expect(permit2.allowed).toBe(true)
+    arbiter1.recordBackgroundLlmUsage(1_300, day1 + 60_000, permit2.reservationId)
+    arbiter1.dispose()
+    db1.close()
+    closeAllCompanionCoreDbs()
+
+    // Process 2 (same day restart): MUST hydrate persisted 2 calls / 2500 tokens and deny further calls!
+    const db2 = openCompanionCoreDb(dbPath)
+    cleanupFns.push(() => { db2.close() })
+    const arbiter2 = new AttentionArbiter({
+      now: () => day1Later,
+      maxDailyBackgroundCalls: 2,
+      maxDailyBackgroundTokens: 4_000,
+      backgroundBudgetStorage: createCompanionKvBackgroundBudgetStorage(db2),
+    })
+    cleanupFns.push(() => { arbiter2.dispose() })
+    expect(arbiter2.getBackgroundLlmBudget(day1Later)).toEqual({
+      day: '2026-08-25',
+      usedCalls: 2,
+      maxCalls: 2,
+      usedTokens: 2_500,
+      maxTokens: 4_000,
+    })
+    expect(arbiter2.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day1Later,
+    })).toMatchObject({ allowed: false, reason: 'daily_call_budget_exceeded' })
+
+    // Next local calendar day -> resets cleanly to 0/0 and allows fresh permits
+    expect(arbiter2.getBackgroundLlmBudget(day2)).toEqual({
+      day: '2026-08-26',
+      usedCalls: 0,
+      maxCalls: 2,
+      usedTokens: 0,
+      maxTokens: 4_000,
+    })
+    expect(arbiter2.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 500,
+      nowMs: day2,
+    })).toMatchObject({ allowed: true })
   })
 })

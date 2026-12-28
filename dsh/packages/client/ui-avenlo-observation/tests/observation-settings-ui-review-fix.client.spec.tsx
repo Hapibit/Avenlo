@@ -100,7 +100,18 @@ describe('F-18 & V-07 UI review fixes (ObservationSettingsPage switch parity & s
     )
     expect(cssSource).not.toMatch(combinedDisabledSelector)
     expect(cssSource).not.toMatch(/\.settingRow\[data-control-inactive="true"\]\s+\.rowMain\s*\{\s*opacity:/su)
-    expect(cssSource).toMatch(/\.page\s+button:not\(\[role="switch"\]\):disabled\s*\{[^}]*--dsw-alias-label-secondary/su)
+    const disabledButtonRule = new RegExp(
+      '\\.page\\s+button:not\\(\\[role="switch"\\]\\):not\\(\\[data-avenlo-grounding-discard\\]\\):disabled'
+      + '\\s*\\{[^}]*cursor:\\s*not-allowed;[^}]*--dsw-alias-label-dimmed[^}]*0\\.5px\\s+var\\(--dsw-alias-border-l2\\)',
+      'su',
+    )
+    expect(cssSource).toMatch(disabledButtonRule)
+    const disabledGhostRule = new RegExp(
+      '\\.page\\s+button\\[data-avenlo-grounding-discard\\]:disabled'
+      + '\\s*\\{[^}]*cursor:\\s*not-allowed;[^}]*background:\\s*transparent;[^}]*--dsw-alias-label-dimmed[^}]*box-shadow:\\s*none;',
+      'su',
+    )
+    expect(cssSource).toMatch(disabledGhostRule)
     expect(cssSource).toMatch(/\.fieldGrid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/su)
     expect(cssSource).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/u)
     for (const match of cssSource.matchAll(/(\d+)ms/gu)) {

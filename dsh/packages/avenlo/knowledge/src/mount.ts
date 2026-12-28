@@ -6,6 +6,7 @@ import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './eve
 import { readSessionMemoryLens, type SessionMemoryLens } from './memory-lens.ts'
 import { KnowledgeUiRemote, type RagflowSettingsAccess } from './remote.ts'
 import { isLiveRootAgent, registerKnowledgeTools, resolveRootAgent } from './tools.ts'
+import { KbTurnCoordinator, type KbTurnCoordinationService } from './turn-coordination.ts'
 import type { KnowledgeFileDetail, KnowledgeLocalPdfOcrStatus } from './types.ts'
 import { resolveOptionalAgentWorkspaceRoot } from './workspace.ts'
 
@@ -114,6 +115,25 @@ export async function registerWorkspaceKnowledge(
   localPdfOcrStatus?: () => KnowledgeLocalPdfOcrStatus,
 ): Promise<void> {
   const manifestByAgent = new Map<Agent, ManifestEntry>()
+  const coordinator = new KbTurnCoordinator()
+  const knowledgeService: KbTurnCoordinationService = {
+    hasActiveKbTurnContext: (sessionId: string) => coordinator.hasActiveKbTurnContext(sessionId),
+    matchesRecentKbExcerpt: (sessionId: string, candidateText: string) =>
+      coordinator.matchesRecentKbExcerpt(sessionId, candidateText),
+  }
+  ctx.provide('avenloKnowledge', knowledgeService)
+  ctx.on('session/event', (session, event) => {
+    if (lifetime.aborted) return
+    if (event.type === 'turn/end') {
+      coordinator.clearTurnActivity(session.id)
+    }
+  }, { global: true })
+  ctx.on('session/disposed', (session) => {
+    coordinator.forgetSession(session.id)
+  }, { global: true })
+  ctx.effect(() => () => {
+    coordinator.clear()
+  })
   const invalidateManifests = (targetStore?: WorkspaceKnowledgeAccess): void => {
     for (const entry of manifestByAgent.values()) {
       if (targetStore === undefined || entry.store === targetStore) {
@@ -393,6 +413,9 @@ export async function registerWorkspaceKnowledge(
               reason: 'workspace-synced',
             })
           },
+          onKbRetrieval: (sessionId, excerpts) => {
+            coordinator.recordKbRetrieval(sessionId, excerpts)
+          },
         },
       ))
     }
@@ -400,6 +423,7 @@ export async function registerWorkspaceKnowledge(
     for (const agent of scope.agents.list()) install(agent)
     scope.on('agent/created', ({ agent }) => { install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
+      coordinator.forgetSession(agent.session.id)
       manifestByAgent.get(agent)?.stopWatch?.()
       manifestByAgent.delete(agent)
       try {

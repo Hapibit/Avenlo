@@ -138,7 +138,7 @@ function extractAvenloMemoryTexts(req: GenerateOptions): string[] {
 }
 
 describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
-  it('Audit #01: keeps <core_memory> byte-identical on pure add, immediately purges forgotten/muted plaintext from <core_memory> and <memory_invalidation>', async () => {
+  it('Audit #01: keeps <core_memory> byte-identical across mid-session add, forget, and mute while emitting zero-plaintext <memory_delta>', async () => {
     const home = await makeTempDir('avenlo-audit01-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -181,34 +181,35 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     await sendTurn('继续')
     const reqAdd = adapter.requests.at(-1)!
     expect(extractCoreBlock(reqAdd)).toBe(core1)
+    expect(extractAvenloMemoryTexts(reqAdd).join('\n')).toContain('<memory_delta>')
     expect(extractAvenloMemoryTexts(reqAdd).join('\n')).toContain('<memory_update>')
     expect(extractAvenloMemoryTexts(reqAdd).join('\n')).toContain('默认使用 pnpm test 跑验证')
 
-    // Forget id1 -> next request MUST immediately purge '绝对不要吃香菜' from <core_memory> AND <memory_invalidation>
+    // Forget id1 -> keeps frozen <core_memory> byte-identical AND emits zero-plaintext <memory_delta><memory_invalidation>
     await ui.forget(agent, [id1], sig)
     await sendTurn('继续')
     const reqForget = adapter.requests.at(-1)!
-    const coreAfterForget = extractCoreBlock(reqForget)
-    expect(coreAfterForget).toBeDefined()
-    expect(coreAfterForget).not.toBe(core1)
-    expect(coreAfterForget).not.toContain('绝对不要吃香菜')
-    expect(coreAfterForget).toContain('代码注释一律用中文写清楚')
+    expect(extractCoreBlock(reqForget)).toBe(core1)
     const noticesForget = extractAvenloMemoryTexts(reqForget).join('\n')
+    expect(noticesForget).toContain('<memory_delta>')
     expect(noticesForget).toContain('<memory_invalidation>')
     expect(noticesForget).toContain(`${id1}(已遗忘)`)
     expect(noticesForget).not.toContain('绝对不要吃香菜')
 
-    // Mute id2 -> next request MUST immediately purge '代码注释一律用中文写清楚' from <core_memory> and emit mute notice without plaintext
+    // Mute id2 -> keeps frozen <core_memory> byte-identical AND emits zero-plaintext mute notice in <memory_delta>
     await ui.muteRecordForSession(agent, id2, sig)
     await sendTurn('继续')
     const reqMute = adapter.requests.at(-1)!
-    const coreAfterMute = extractCoreBlock(reqMute)
-    expect(coreAfterMute).toBeDefined()
-    expect(coreAfterMute).not.toContain('代码注释一律用中文写清楚')
-    expect(coreAfterMute).not.toContain('绝对不要吃香菜')
+    expect(extractCoreBlock(reqMute)).toBe(core1)
     const noticesMute = extractAvenloMemoryTexts(reqMute).join('\n')
     expect(noticesMute).toContain(`${id2}(本会话已临时忽略)`)
     expect(noticesMute).not.toContain('代码注释一律用中文写清楚')
+
+    // Exactly ONE runtime-context snapshot across the entire session (zero mid-session <core_memory> rebuild)
+    const runtimeSnapshots = agent.session.snapshotEvents().filter(
+      ev => ev.type === 'user/message' && ev.data.source.kind === 'runtime-context',
+    )
+    expect(runtimeSnapshots).toHaveLength(1)
   })
 
   it('Audit #03: budgets JSON-array <recalled_memory> item-by-item and records delivery/usage/feedback ONLY for kept IDs', async () => {

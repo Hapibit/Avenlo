@@ -170,10 +170,10 @@ describe('RAGLite corpus-wide avgdl, single-BM25F, and KB tool disambiguation up
       const readTool = agent.ctx.tools.get('avenlo_kb_read', agent)!
 
       expect(searchTool.description).toContain('grep/read')
-      expect(searchTool.description).toContain('PDF/Office/知识库资料')
+      expect(searchTool.description).toContain('PDF/Office/资料库文档')
       expect(searchTool.description).toContain('avenlo_memory_remember')
-      expect(readTool.description).toContain('read')
-      expect(readTool.description).toContain('PDF/Office/知识库资料')
+      expect(readTool.description).toContain('grep/read')
+      expect(readTool.description).toContain('PDF/Office/资料库文档')
       expect(readTool.description).toContain('avenlo_memory_remember')
 
       if (backend === 'raglite') {

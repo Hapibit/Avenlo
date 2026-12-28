@@ -58,6 +58,7 @@ import { findMatchingOrganizeExclusion } from './file-organizer-rules.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
 import { WindowsDesktopEnvironment } from './windows-known-folders.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
+import { createRelationshipGrowthBridge } from './relationship-growth-bridge.ts'
 import { PetUiRemote, readCompanionPosture } from './remote.ts'
 import { desktopInteractionSettings, proactiveChatSettings } from './state.ts'
 import { collapseWhitespace, finiteNumber, isRecord, nonEmptyTrimmed, pickDefined } from './shared.ts'
@@ -86,6 +87,12 @@ export type {
   PetOrganizeUserRules,
 } from './file-organizer-rules.ts'
 export { PetUiRemote } from './remote.ts'
+export {
+  resolveTargetPetGrowthStage,
+  type CompanionRelationshipSnapshot,
+  type ResolvedPetGrowthTarget,
+} from './relationship-growth-bridge.ts'
+export type { RelationshipCadenceSignal } from './proactive-timing.ts'
 export type { AmbientAttentionGate, ProactiveFeedbackOutcome } from './inner-state-notices.ts'
 export type { CompanionStyleVoiceInput, CompanionVoiceTier } from './proactive-prompts.ts'
 export type {
@@ -692,10 +699,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         innerStateNotices.attachWakeupSchedule()
         if (lastDesktopPulseSnapshot !== undefined) pushPulseToArbiter(lastDesktopPulseSnapshot)
       })
+      const relationshipGrowthBridge = createRelationshipGrowthBridge({ ctx, store, signal: lifetime.signal })
       void ctx.inject(['avenloCompanion'], (compCtx) => {
         if (!lifetime.signal.aborted) {
           proactiveEngine.syncCalibrationToAttentionGate()
           innerStateNotices.attachWakeupSchedule()
+          void relationshipGrowthBridge.syncFromCompanion(compCtx)
         }
         const persistedVibe = resolveActivePetView()?.profile.proactiveChat?.vibePreset
         if (persistedVibe === undefined || lifetime.signal.aborted) return
@@ -776,7 +785,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         store.setWork(id, state, workTaskFromEvent(event), rawTitle)
       }, { global: true })
       return () => {
-        clearDesktopPulsePosture(); desktopWatcher.dispose(); off(); offLife(); offPanic(); offSilent()
+        clearDesktopPulsePosture(); desktopWatcher.dispose(); relationshipGrowthBridge.dispose()
+        off(); offLife(); offPanic(); offSilent()
         flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose(); proactiveDelivery.dispose()
       }
     }, 'pet session work status')

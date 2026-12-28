@@ -8,12 +8,13 @@
  * - Contract 4: 8-Section Anchors & `<recent-messages>` independent hard quotas
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createDetachedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
+import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import {
   buildPreCompactionKey,
   PreCompactionCache,
@@ -337,7 +338,7 @@ describe('Contract 2 — AgentFold with 5 upstream options & quoteTokens = 0 mut
 })
 
 describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-validation', () => {
-  it('invalidates cache keys on ANY change to answeredRoute, omittedSeqs, toolResultLimits, quoteTokens, checkpointLimitTokens, foldMode, or focusInstruction', async () => {
+  it('invalidates cache keys on ANY change to answeredRoute, omittedSeqs, toolResultLimits, quoteTokens, foldMode, or focusInstruction while decoupling volatile checkpointLimitTokens', async () => {
     const { ctx } = createHarness()
     activeContexts.push(ctx)
     const session = await createDetachedSession(ctx, { id: brandString<SessionId>('precompact-keys') })
@@ -366,12 +367,12 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
       omittedSeqs: [],
       toolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
       quoteTokens: 1024,
-      checkpointLimitTokens: 4096,
       foldMode: 'deep' as const,
       focusInstruction: '',
     }
 
     const baseKey = buildPreCompactionKey(baseParams)
+    expect('checkpointLimitTokens' in baseKey).toBe(false)
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({ ...baseParams }))).toBe(true)
 
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
@@ -385,9 +386,6 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
     }))).toBe(false)
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
       ...baseParams, quoteTokens: 512,
-    }))).toBe(false)
-    expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
-      ...baseParams, checkpointLimitTokens: 2048,
     }))).toBe(false)
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
       ...baseParams, foldMode: 'granular',
@@ -429,7 +427,6 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
       omittedSeqs: [],
       toolResultLimits: undefined,
       quoteTokens: 2000,
-      checkpointLimitTokens: 300,
       foldMode: 'deep',
       focusInstruction: '',
     })
@@ -469,7 +466,6 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
             omittedSeqs: lookup.omittedSeqs,
             toolResultLimits: lookup.toolResultLimits,
             quoteTokens: lookup.quoteTokens,
-            checkpointLimitTokens: lookup.checkpointLimitTokens,
             foldMode: lookup.foldMode ?? 'deep',
             focusInstruction: lookup.focusInstruction ?? '',
           }),
@@ -501,6 +497,375 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
     expect(landedText).toContain('<compacted-summary>')
     expect(ctx.tokenMeter.estimateMessage(landed)).toBeLessThan(300)
     cache.dispose()
+  })
+
+  it('locks in-flight and ready pre-compaction across appended tail turns and reuses the cached prefix at threshold with zero extra LLM calls', async () => {
+    const { ctx } = createHarness(4_000)
+    activeContexts.push(ctx)
+
+    let resolveBg!: (result: SummaryResult) => void
+    const bgSignals: Array<AbortSignal | undefined> = []
+    class DeferredPreCompactEngine extends BasicCompactionEngine {
+      override summarize(
+        _input: SummarizationInput,
+        _owner: Agent,
+        signal?: AbortSignal,
+      ): Promise<SummaryResult> {
+        bgSignals.push(signal)
+        return new Promise<SummaryResult>((resolve) => {
+          resolveBg = resolve
+        })
+      }
+    }
+
+    const engine = new DeferredPreCompactEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.8,
+      preCompactRatio: 0.7,
+      progressiveMaskRatio: false,
+      retainTail: false,
+      quoteTokens: 200,
+      maxTokens: 512,
+      minSummaryTokens: 64,
+    })
+
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('precompact-prefix-reuse') })
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL } },
+      reason: 'initial',
+    })
+    session.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('STATIC SYSTEM'),
+    }, { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Initial heavy requirement '.repeat(200) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const initialPrefixEnd = session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Initial detailed engineering analysis '.repeat(180) }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+
+    const owner = makeAgent(session)
+    const initialTokens = ctx.tokenMeter.measure(session).totalTokens
+    // In the pre-compact band [2240, 3200).
+    expect(initialTokens).toBeGreaterThanOrEqual(2_240)
+    expect(initialTokens).toBeLessThan(3_200)
+
+    // Step 1: enters pre-compact band -> starts 1 background summarization.
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(bgSignals).toHaveLength(1)
+    expect(bgSignals[0]?.aborted).toBe(false)
+
+    // Step 2: append new tail turn while background pre-compaction is still PENDING.
+    // Must lock the active prefix and NOT abort or launch a second LLM call.
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'TAIL_STEP_2_UNIQUE_MARKER follow-up question' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 2 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'TAIL_STEP_2_ANSWER concise acknowledgement' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 2 })
+
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(3_200)
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(bgSignals).toHaveLength(1)
+    expect(bgSignals[0]?.aborted).toBe(false)
+
+    // Complete background pre-compaction -> entry becomes READY.
+    resolveBg({
+      summary: [{ type: 'text', text: '## Primary Request and Intent\n- Cached prefix summary.' }],
+      provider: MODEL,
+      model: MODEL,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Step 3: append another small tail turn below refresh cooldown -> READY cache must NOT be re-burned.
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'TAIL_STEP_3_UNIQUE_MARKER small check' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 3 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 3,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'TAIL_STEP_3_ANSWER confirmed' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 3 })
+
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(3_200)
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(bgSignals).toHaveLength(1)
+
+    // Step 4: cross thresholdTokens (3200) -> MUST hit the cached prefix with ZERO extra LLM calls,
+    // keep trailing delta turns verbatim, and land below thresholdTokens.
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'TAIL_STEP_4_CROSS_THRESHOLD ' + 'overflow-push '.repeat(140) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 4 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 4,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'TAIL_STEP_4_ANSWER ' + 'response-body '.repeat(140) }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 4 })
+
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeGreaterThanOrEqual(3_200)
+    const compacted = await engine.compactIfNeeded(owner, 'pressure', SIGNAL)
+    expect(compacted).not.toBeNull()
+    expect(bgSignals).toHaveLength(1)
+    expect(compacted?.shadowedRange.end).toBe(initialPrefixEnd.seq)
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(3_200)
+
+    const derivedTexts = session.deriveMessages()
+      .map(m => m.content.map(b => (b.type === 'text' ? b.text : '')).join(''))
+      .join('\n')
+    expect(derivedTexts).toContain('<compacted-summary>')
+    expect(derivedTexts).toContain('Cached prefix summary.')
+    expect(derivedTexts).toContain('TAIL_STEP_2_UNIQUE_MARKER')
+    expect(derivedTexts).toContain('TAIL_STEP_3_UNIQUE_MARKER')
+    expect(derivedTexts).toContain('TAIL_STEP_4_CROSS_THRESHOLD')
+  })
+})
+
+describe('Contract 1B — Layer-1 pruneSession() KV-Cache conservation & hysteresis integrity', () => {
+  it('skips pruneSession when compaction is unavoidable so summarization prefix stays byte-identical to main conversation', async () => {
+    const { ctx, adapter } = createHarness(8_000)
+    activeContexts.push(ctx)
+    const pruner = new ToolResultPruner(ctx, { thresholdChars: 100, headChars: 20, tailChars: 10 })
+    const pruneSessionSpy = vi.spyOn(pruner, 'pruneSession')
+    const engine = new BasicCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.5,
+      progressiveMaskRatio: false,
+      quoteTokens: 128,
+      maxTokens: 512,
+      minSummaryTokens: 64,
+    })
+
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('skip-prune-kv-prefix') })
+    const tools: ToolSchema[] = [
+      { name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    ]
+    const callId = brandString<ToolCallId>('kv-skip-prune-call')
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL }, tools },
+      reason: 'initial',
+    })
+    session.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('STATIC SYSTEM CONSTITUTION'),
+    }, { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Heavy prose user turn '.repeat(350) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Heavy prose assistant turn '.repeat(300) },
+          { type: 'tool-call', id: callId, name: 'read_file', arguments: '{"path":"src/index.ts"}' },
+        ],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('tool/call', { turn: 1, step: 1, callId, name: 'read_file', arguments: '{"path":"src/index.ts"}' })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId,
+        content: [{ type: 'text', text: 'UNPRUNED_TOOL_PAYLOAD '.repeat(60) }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('step/start', { turn: 1, step: 2 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Final analysis of src/index.ts' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 2 })
+
+    // Capture exact main-conversation prefix BEFORE compaction.
+    const mainPrefixBytes = Buffer.from(JSON.stringify({
+      system: undefined,
+      tools,
+      messages: session.deriveMessages(),
+    }), 'utf8')
+
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeGreaterThanOrEqual(4_000)
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(7_000)
+    const compacted = await engine.compactIfNeeded(makeAgent(session), 'pressure', SIGNAL)
+    expect(compacted).not.toBeNull()
+    expect(pruneSessionSpy).not.toHaveBeenCalled()
+    expect(adapter.captured).toHaveLength(1)
+
+    const summaryReq = adapter.captured[0]!
+    const summaryPrefixBytes = Buffer.from(JSON.stringify({
+      system: 'system' in summaryReq ? summaryReq.system : undefined,
+      tools: summaryReq.tools,
+      messages: summaryReq.messages.slice(0, -1),
+    }), 'utf8')
+    expect(Buffer.compare(summaryPrefixBytes, mainPrefixBytes)).toBe(0)
+  })
+
+  it('keeps progressive masking hysteresis active and skips pruneSession before proactiveFold when pruning cannot clear proactive threshold', async () => {
+    const { ctx, adapter } = createHarness(10_000)
+    activeContexts.push(ctx)
+    const pruner = new ToolResultPruner(ctx, { thresholdChars: 100, headChars: 20, tailChars: 10 })
+    const estimateSpy = vi.spyOn(pruner, 'estimateLayer1Savings')
+    const agedPruneSpy = vi.spyOn(pruner, 'pruneAgedToolResults')
+    const pruneSessionSpy = vi.spyOn(pruner, 'pruneSession')
+
+    const engine = new BasicCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.8,
+      progressiveMaskRatio: 0.55,
+      proactiveFold: {
+        enabled: true,
+        triggerRatio: 0.74,
+        minSpanTokens: 1_000,
+        minToolCalls: 2,
+        retainRecentSubtasks: 1,
+      },
+      maxTokens: 512,
+      minSummaryTokens: 64,
+    })
+
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('proactive-hysteresis') })
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL } },
+      reason: 'initial',
+    })
+    const oldCall = brandString<ToolCallId>('old-small-call')
+    // Turn 1 (aged): small tool result (~600 chars, far below minReclaimableChars = 3520).
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Turn 1 context '.repeat(450) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: oldCall, name: 'read_file', arguments: '{"path":"a.ts"}' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('tool/call', { turn: 1, step: 1, callId: oldCall, name: 'read_file', arguments: '{"path":"a.ts"}' })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: oldCall,
+        content: [{ type: 'text', text: 'small aged payload '.repeat(30) }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('step/start', { turn: 1, step: 2 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Turn 1 reply '.repeat(450) }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 2 })
+    // Two recent user turns so turn 1 is aged, pushing total into [proactiveThreshold=5920, thresholdTokens=8000).
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Turn 2 context '.repeat(450) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 3 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 3,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Turn 2 reply '.repeat(450) }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 3 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Turn 3 current prompt' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const total = ctx.tokenMeter.measure(session).totalTokens
+    expect(total).toBeGreaterThanOrEqual(5_920)
+    expect(total).toBeLessThan(8_000)
+
+    const folded = await engine.compactIfNeeded(makeAgent(session), 'pressure', SIGNAL)
+    expect(folded).not.toBeNull()
+    expect(estimateSpy).toHaveBeenCalled()
+    expect(agedPruneSpy).not.toHaveBeenCalled()
+    expect(pruneSessionSpy).not.toHaveBeenCalled()
+    expect(adapter.captured).toHaveLength(1)
+    const proactiveInputText = adapter.captured[0]!.messages
+      .slice(0, -1)
+      .flatMap(m => m.content)
+      .map(b => (b.type === 'text' ? b.text : ''))
+      .join('\n')
+    expect(proactiveInputText).toContain('small aged payload '.repeat(30))
+    expect(proactiveInputText).not.toContain('tool result middle pruned')
   })
 })
 

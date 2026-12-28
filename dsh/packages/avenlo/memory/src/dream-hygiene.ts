@@ -36,6 +36,8 @@ export interface DreamHygieneDraftSink {
   readonly stageMergeDraft: (proposal: MemoryProposal, signal: AbortSignal) => Promise<MemoryDraft | undefined>
   /** 可选：列出因反复被更正或忽略而可靠性偏低的程序性记忆 ID（只读诊断，绝不静默删除）。 */
   readonly listLowReliabilityProceduralIds?: () => readonly MemoryId[]
+  /** 可选：将持续不可靠的程序性技能安全标为 `stale_suspect`（豁免 `T0_OWNER` 与置顶条目，绝不静默删除）。 */
+  readonly demoteFlakyProceduralIds?: (ids: readonly MemoryId[], signal: AbortSignal) => Promise<readonly MemoryId[]>
   /** 可选：列出可清理的零命中过期短期非置顶、非 `T0_OWNER` 记忆 ID。 */
   readonly listExpiredShortTermIds?: () => readonly MemoryId[]
   /** 可选：将长期零命中过期短期记忆移入待审/清理态（绝不静默删除，并豁免 `T0_OWNER`/pinned）。 */
@@ -257,12 +259,18 @@ export async function runDreamHygieneStaging(
   }
 
   const flakyProceduralIds = params.sink.listLowReliabilityProceduralIds?.() ?? []
+  let demotedFlakyProceduralIds: readonly MemoryId[] = []
+  if (flakyProceduralIds.length > 0 && params.sink.demoteFlakyProceduralIds !== undefined) {
+    demotedFlakyProceduralIds = await params.sink.demoteFlakyProceduralIds(flakyProceduralIds, params.signal)
+  }
   const expiredCandidates = params.sink.listExpiredShortTermIds?.() ?? []
   let expiredShortTermIds: readonly MemoryId[] = expiredCandidates
   if (expiredCandidates.length > 0 && params.sink.cleanupExpiredShortTermIds !== undefined) {
     expiredShortTermIds = await params.sink.cleanupExpiredShortTermIds(expiredCandidates, params.signal)
   }
-  const finalReport = expiredShortTermIds.length > 0 && params.sink.cleanupExpiredShortTermIds !== undefined
+  const healthMutated = (demotedFlakyProceduralIds.length > 0 && params.sink.demoteFlakyProceduralIds !== undefined)
+    || (expiredShortTermIds.length > 0 && params.sink.cleanupExpiredShortTermIds !== undefined)
+  const finalReport = healthMutated
     ? params.sink.inspectHealth()
     : report
   return {
@@ -271,6 +279,7 @@ export async function runDreamHygieneStaging(
     skippedExisting,
     ...pickDefined({
       flakyProceduralIds: flakyProceduralIds.length > 0 ? flakyProceduralIds : undefined,
+      demotedFlakyProceduralIds: demotedFlakyProceduralIds.length > 0 ? demotedFlakyProceduralIds : undefined,
       expiredShortTermIds: expiredShortTermIds.length > 0 ? expiredShortTermIds : undefined,
     }),
   }

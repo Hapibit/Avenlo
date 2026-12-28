@@ -13,6 +13,7 @@ import {
   installModelSelection,
   modelSelectionProjectionDefinition,
   type PreStepEffortDecision,
+  type SourcedAgentOptions,
   type SourcedModelSelection,
 } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -378,11 +379,15 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(resolveEffortForTier('light', false, deepseekInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
     expect(resolveEffortForTier('heavy', true, deepseekInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
 
-    // Binary thinking models (['off', 'high'] / ['none', 'high']) stay pinned to avoid enable_thinking KV-cache breaks.
-    expect(resolveEffortForTier('light', false, qwenInfo, undefined, cfg)).toBeUndefined()
+    // Binary thinking models (['off', 'high'] / ['none', 'high']) safely downgrade 'light' steps to 'off'/'none',
+    // keep 'medium'/'heavy' untouched, and strictly prohibit flipping 'off' -> 'on'.
+    expect(resolveEffortForTier('light', false, qwenInfo, undefined, cfg)).toBe('off')
+    expect(resolveEffortForTier('light', false, qwenInfo, ReasoningEffortId('high'), cfg)).toBe('off')
     expect(resolveEffortForTier('medium', false, qwenInfo, ReasoningEffortId('high'), cfg)).toBeUndefined()
+    expect(resolveEffortForTier('heavy', true, qwenInfo, ReasoningEffortId('high'), cfg)).toBeUndefined()
     expect(resolveEffortForTier('heavy', true, qwenInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
-    expect(resolveEffortForTier('light', false, noneBinaryInfo, ReasoningEffortId('high'), cfg)).toBeUndefined()
+    expect(resolveEffortForTier('light', false, noneBinaryInfo, ReasoningEffortId('high'), cfg)).toBe('none')
+    expect(resolveEffortForTier('heavy', true, noneBinaryInfo, ReasoningEffortId('none'), cfg)).toBeUndefined()
 
     expect(resolveEffortForTier('light', false, vlInfo, undefined, cfg)).toBeUndefined()
     expect(resolveEffortForTier('heavy', true, vlInfo, undefined, cfg)).toBeUndefined()
@@ -475,7 +480,7 @@ describe('Adaptive reasoning-effort routing', () => {
     }
   })
 
-  it('keeps binary-thinking 2-level qwen-plus/qwen-flash pinned without flipping off <-> high mid-session', async () => {
+  it('safely downgrades binary-thinking 2-level qwen-plus/qwen-flash on light steps while respecting user locks and off -> on prohibition', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, {
@@ -493,34 +498,43 @@ describe('Adaptive reasoning-effort routing', () => {
     const loop = await mountAgentLoopTestHarness(ctx)
     await ctx.plugin(adaptiveRouting)
 
-    const agent = await loop.create(SessionId('adaptive-2level-qwen-high'), {
+    const qwenDefaultOptions: SourcedAgentOptions = {
       provider: 'aliyun-bailian',
       model: 'qwen-plus',
       reasoningEffort: ReasoningEffortId('high'),
-    })
+      effortSource: 'default',
+    }
+    const agent = await loop.create(SessionId('adaptive-2level-qwen-high'), qwenDefaultOptions)
     installModelSelection(agent.ctx)
 
-    // Light greeting MUST NOT flip enable_thinking from 'high' to 'off'.
+    // Light greeting safely downgrades single-step to 'off' when not explicitly user-locked.
     agent.followup(userMessage('你好呀'))
     await agent.whenIdle()
-    expect(adapter.requests[0]?.reasoningEffort).toBe('high')
+    expect(adapter.requests[0]?.reasoningEffort).toBe('off')
 
+    // Heavy debugging restores active 'high' baseline.
     adapter.onRequest = (_req, idx) => (idx === 1 ? { kind: 'tool', name: 'bash', arguments: { command: 'test' } } : { kind: 'text', text: 'fixed' })
     agent.followup(userMessage('帮我 debug 这个崩溃并分析根因'))
     await agent.whenIdle()
     expect(adapter.requests[1]?.reasoningEffort).toBe('high')
     expect(adapter.requests[2]?.reasoningEffort).toBe('high')
 
-    // Session starting with thinking 'off' MUST NOT flip to 'high' on heavy prompts either.
+    // Explicit user lock (effortSource === 'user') MUST be respected 100% even on light greeting.
+    agent.model.select({ provider: 'aliyun-bailian', model: 'qwen-plus', reasoningEffort: ReasoningEffortId('high') })
+    adapter.onRequest = () => ({ kind: 'text', text: 'ok' })
+    agent.followup(userMessage('你好呀'))
+    await agent.whenIdle()
+    expect(adapter.requests[3]?.reasoningEffort).toBe('high')
+
+    // Session starting with thinking 'off' MUST NOT flip to 'high' on heavy prompts either (off -> on prohibition).
     const offAgent = await loop.create(SessionId('adaptive-2level-qwen-off'), {
       provider: 'aliyun-bailian',
       model: 'qwen-flash',
       reasoningEffort: ReasoningEffortId('off'),
     })
-    adapter.onRequest = () => ({ kind: 'text', text: 'ok' })
     offAgent.followup(userMessage('请排查这个并发 race condition 并重构架构'))
     await offAgent.whenIdle()
-    expect(adapter.requests[3]?.reasoningEffort).toBe('off')
+    expect(adapter.requests[4]?.reasoningEffort).toBe('off')
   })
 
   it('respects explicit user model/selection effort locks 100% and resumes routing when unlocked', async () => {
@@ -561,7 +575,7 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(adapter.requests[2]?.reasoningEffort).toBe('low')
   })
 
-  it('leaves subagents and unsupported/single-level models untouched', async () => {
+  it('downgrades read-only subagents by default, respects explicit rootAgentsOnly: true, and leaves edit subagents & single-level models untouched', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, {
@@ -576,28 +590,79 @@ describe('Adaptive reasoning-effort routing', () => {
       provider: 'deepseek',
       model: 'deepseek-flash',
     })
-    const childHandle = await ctx.agents.create({
-      sessionId: SessionId('adaptive-subagent-child'),
+    // Default rootAgentsOnly: false -> read-only/exploration subagents downgrade from 'high' to 'low' (5-level) and 'off' (binary 2-level).
+    const readOnlySub = await ctx.agents.create({
+      sessionId: SessionId('adaptive-subagent-readonly'),
       meta: { origin: 'subagent', parentSession: root.session.id },
       agentOptions: {
         provider: 'deepseek',
         model: 'deepseek-flash',
         reasoningEffort: ReasoningEffortId('high'),
-      },
+        effortSource: 'default',
+      } as SourcedAgentOptions,
     })
-    cleanups.push(() => childHandle.dispose())
+    cleanups.push(() => readOnlySub.dispose())
+    readOnlySub.agent.followup(userMessage('帮我查一下目录里有哪些文件'))
+    await readOnlySub.agent.whenIdle()
+    expect(adapter.requests[0]?.reasoningEffort).toBe('low')
 
-    childHandle.agent.followup(userMessage('你好'))
-    await childHandle.agent.whenIdle()
-    expect(adapter.requests[0]?.reasoningEffort).toBe('high')
+    // Implementation/edit subagent keeps active 'high' baseline (not downgraded).
+    readOnlySub.agent.followup(userMessage('帮我在 src/utils.ts 里修改 clamp 函数边界'))
+    await readOnlySub.agent.whenIdle()
+    expect(adapter.requests[1]?.reasoningEffort).toBe('high')
 
+    const qwenReadOnlySub = await ctx.agents.create({
+      sessionId: SessionId('adaptive-subagent-qwen-readonly'),
+      meta: { origin: 'subagent', parentSession: root.session.id },
+      agentOptions: {
+        provider: 'aliyun-bailian',
+        model: 'qwen-plus',
+        reasoningEffort: ReasoningEffortId('high'),
+        effortSource: 'default',
+      } as SourcedAgentOptions,
+    })
+    cleanups.push(() => qwenReadOnlySub.dispose())
+    qwenReadOnlySub.agent.followup(userMessage('搜索项目里的导出符号'))
+    await qwenReadOnlySub.agent.whenIdle()
+    expect(adapter.requests[2]?.reasoningEffort).toBe('off')
+
+    // Single-level / non-reasoning models remain untouched.
     const vlAgent = await loop.create(SessionId('adaptive-vl-single'), {
       provider: 'aliyun-bailian',
       model: 'qwen-vl-max',
     })
     vlAgent.followup(userMessage('你好'))
     await vlAgent.whenIdle()
-    expect(adapter.requests[1]?.reasoningEffort).toBeUndefined()
+    expect(adapter.requests[3]?.reasoningEffort).toBeUndefined()
+
+    // Explicit { rootAgentsOnly: true } still leaves subagents completely untouched.
+    const rootOnlyCtx = new Context()
+    cleanups.push(() => rootOnlyCtx.fiber.dispose())
+    await mountAgentLoopTestDependencies(rootOnlyCtx, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    const rootOnlyAdapter = new MultiModelRoutingAdapter()
+    rootOnlyCtx.llm.registerAdapter(['deepseek'], rootOnlyAdapter)
+    const rootOnlyLoop = await mountAgentLoopTestHarness(rootOnlyCtx)
+    await rootOnlyCtx.plugin(adaptiveRouting, { rootAgentsOnly: true })
+    const parentRoot = await rootOnlyLoop.create(SessionId('adaptive-root-only-parent'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    const strictSub = await rootOnlyCtx.agents.create({
+      sessionId: SessionId('adaptive-root-only-sub'),
+      meta: { origin: 'subagent', parentSession: parentRoot.session.id },
+      agentOptions: {
+        provider: 'deepseek',
+        model: 'deepseek-flash',
+        reasoningEffort: ReasoningEffortId('high'),
+        effortSource: 'default',
+      } as SourcedAgentOptions,
+    })
+    cleanups.push(() => strictSub.dispose())
+    strictSub.agent.followup(userMessage('你好'))
+    await strictSub.agent.whenIdle()
+    expect(rootOnlyAdapter.requests[0]?.reasoningEffort).toBe('high')
   })
 
   it('achieves 40%-60% reasoning/weighted token cost savings on realistic mixed trajectories across 5-level and 2-level models', async () => {
@@ -696,9 +761,15 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(deepseekSavings).toBeGreaterThan(0.20)
     expect(deepseekSavings).toBeLessThanOrEqual(0.60)
 
-    // Binary-thinking Qwen stays pinned across all 10 steps (never flips off <-> high and never busts KV-Cache).
+    // Binary-thinking Qwen now safely downgrades the 4 light turns to 'off' while keeping medium/heavy active,
+    // delivering real ~40% reasoning token cost savings instead of 0% idle spin.
     const qwenReqs = await runMixedTrajectory('aliyun-bailian', 'qwen-plus')
-    expect(qwenReqs.map(r => r.reasoningEffort)).toEqual(Array.from({ length: 10 }, () => undefined))
+    expect(qwenReqs.slice(0, 4).map(r => r.reasoningEffort)).toEqual(['off', 'off', 'off', 'off'])
+    expect(qwenReqs.slice(4, 10).map(r => r.reasoningEffort)).toEqual(Array.from({ length: 6 }, () => undefined))
+    const baselineQwenCost = 10 * effortCost('high')
+    const adaptiveQwenCost = qwenReqs.reduce((acc, req) => acc + effortCost(req.reasoningEffort), 0)
+    const qwenSavings = (baselineQwenCost - adaptiveQwenCost) / baselineQwenCost
+    expect(qwenSavings).toBeGreaterThanOrEqual(0.35)
   })
 
   it('persists explicit model/selection lock and avoids baselineEffort poisoning across JsonlSessionPersistence resume', async () => {
@@ -769,7 +840,7 @@ describe('Adaptive reasoning-effort routing', () => {
     })
     qwen1.followup(userMessage('早安'))
     await qwen1.whenIdle()
-    expect(adapter1.requests[2]?.reasoningEffort).toBeUndefined()
+    expect(adapter1.requests[2]?.reasoningEffort).toBe('off')
 
     const offDeepseekId = SessionId('resume-off-deepseek')
     const offDeepseek1 = await host1.loop.create(offDeepseekId, {
@@ -988,21 +1059,28 @@ describe('Adaptive reasoning-effort routing', () => {
       }).tier).toBe(agentPreset === 'minimal' ? 'light' : 'medium')
     }
 
-    // super-agent: short technical path/code-fence/length escalates to heavy while pure chat stayed light above.
+    // super-agent: tightened thresholds prevent blind escalation on ordinary 240-char prompts,
+    // single file path lookups, short code snippets, single-file edits, or step-3 clean reads.
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
       userText: '看看 src/app.ts',
-    }).tier).toBe('heavy')
+    }).tier).toBe('medium')
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
       userText: '解释这段:\n```ts\nconst x = 1\n```',
-    }).tier).toBe('heavy')
+    }).tier).toBe('medium')
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
       userText: '请梳理一下当前模块的结构和主要职责，'.repeat(15),
+    }).tier).toBe('medium')
+    // Genuine dense technical prompt (>= 800 chars + path/code) still escalates to heavy.
+    expect(classifyStepComplexity({
+      ...base,
+      agentPreset: 'super-agent',
+      userText: `\`\`\`ts\n${'x'.repeat(820)}\n\`\`\``,
     }).tier).toBe('heavy')
 
     // super-agent: brief scoped task & factual lookup stay medium (no blanket <=160 downgrade);
@@ -1029,7 +1107,7 @@ describe('Adaptive reasoning-effort routing', () => {
       lastStepToolNames: ['web_search'],
     }).tier).toBe('light')
 
-    // super-agent: aggressive error, write target, step, and orchestration escalation + escalateToMax thresholds.
+    // super-agent: calibrated multi-file, deep-step, active error, and orchestration thresholds.
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
@@ -1038,7 +1116,7 @@ describe('Adaptive reasoning-effort routing', () => {
       turnToolNames: ['read'],
       turnErrorCount: 1,
       lastStepToolNames: ['read'],
-    })).toMatchObject({ tier: 'heavy', escalateToMax: false, reason: 'super-agent-tool-error' })
+    }).tier).toBe('medium')
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
@@ -1047,7 +1125,16 @@ describe('Adaptive reasoning-effort routing', () => {
       turnToolNames: ['edit'],
       lastStepToolNames: ['edit'],
       distinctWriteTargets: 1,
-    })).toMatchObject({ tier: 'heavy', escalateToMax: false })
+    }).tier).toBe('medium')
+    expect(classifyStepComplexity({
+      ...base,
+      agentPreset: 'super-agent',
+      userText: '继续',
+      step: 2,
+      turnToolNames: ['edit', 'edit', 'edit'],
+      lastStepToolNames: ['edit'],
+      distinctWriteTargets: 3,
+    })).toMatchObject({ tier: 'heavy', escalateToMax: false, reason: 'multi-file-edit' })
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
@@ -1055,15 +1142,23 @@ describe('Adaptive reasoning-effort routing', () => {
       step: 3,
       turnToolNames: ['read', 'read'],
       lastStepToolNames: ['read'],
-    })).toMatchObject({ tier: 'heavy', escalateToMax: false })
+    }).tier).toBe('medium')
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
       userText: '继续',
-      step: 4,
-      turnToolNames: ['read', 'read', 'read'],
+      step: 5,
+      turnToolNames: ['read', 'read', 'read', 'read'],
       lastStepToolNames: ['read'],
-    })).toMatchObject({ tier: 'heavy', escalateToMax: true })
+    })).toMatchObject({ tier: 'heavy', escalateToMax: false, reason: 'deep-multi-step' })
+    expect(classifyStepComplexity({
+      ...base,
+      agentPreset: 'super-agent',
+      userText: '继续',
+      step: 7,
+      turnToolNames: ['read', 'read', 'read', 'read', 'read', 'read'],
+      lastStepToolNames: ['read'],
+    })).toMatchObject({ tier: 'heavy', escalateToMax: true, reason: 'deep-multi-step' })
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
@@ -1076,10 +1171,10 @@ describe('Adaptive reasoning-effort routing', () => {
       ...base,
       agentPreset: 'super-agent',
       userText: '并行调研这个模块',
-      step: 3,
-      turnToolNames: ['workflow', 'read'],
+      step: 4,
+      turnToolNames: ['workflow', 'read', 'read'],
       lastStepToolNames: ['read'],
-    })).toMatchObject({ tier: 'heavy', escalateToMax: true, reason: 'deep-multi-step' })
+    })).toMatchObject({ tier: 'heavy', escalateToMax: true, reason: 'heavy-orchestration-synthesis' })
     expect(classifyStepComplexity({
       ...base,
       agentPreset: 'super-agent',
@@ -1325,12 +1420,12 @@ describe('Adaptive reasoning-effort routing', () => {
     await agent1.whenIdle()
     expect(adapter1.requests[0]?.reasoningEffort).toBe('low')
 
-    // Short technical path prompt escalates to 'xhigh' under super-agent.
+    // Ordinary path lookup stays at 'high' baseline under tightened super-agent (no blind xhigh).
     agent1.followup(userMessage('看看 src/app.ts'))
     await agent1.whenIdle()
-    expect(adapter1.requests[1]?.reasoningEffort).toBe('xhigh')
+    expect(adapter1.requests[1]?.reasoningEffort).toBe('high')
 
-    // Manual /model lock is respected 100% under super-agent (even on technical prompts).
+    // Manual /model lock is respected 100% under super-agent (even on architecture prompts).
     installModelSelection(agent1.ctx)
     agent1.model.select({
       provider: 'deepseek',
@@ -1385,14 +1480,14 @@ describe('Adaptive reasoning-effort routing', () => {
     })
     cleanups.push(() => headerHandle.dispose())
 
-    // Reads agent.session.header.agentPreset === 'super-agent'.
-    headerHandle.agent.followup(userMessage('看看 src/index.ts'))
+    // Reads agent.session.header.agentPreset === 'super-agent': genuine debugging escalates to 'xhigh' while ordinary lookup stays 'high'.
+    headerHandle.agent.followup(userMessage('排查 src/index.ts 的故障并定位根因'))
     await headerHandle.agent.whenIdle()
     expect(adapter2.requests[0]?.reasoningEffort).toBe('xhigh')
 
     // Blank 'agent-preset/selected' payload is ignored; valid payload updates fallbackAgentPreset to 'minimal'.
     headerHandle.agent.session.append('agent-preset/selected', { agentPreset: '   ' })
-    headerHandle.agent.followup(userMessage('看看 src/index.ts'))
+    headerHandle.agent.followup(userMessage('排查 src/index.ts 的故障并定位根因'))
     await headerHandle.agent.whenIdle()
     expect(adapter2.requests[1]?.reasoningEffort).toBe('xhigh')
 
@@ -1881,7 +1976,7 @@ describe('Adaptive reasoning-effort routing', () => {
       agentPreset: 'super-agent',
     })
     expect(decisionSuper.tier).toBe('heavy')
-    expect(decisionSuper.escalateToMax).toBe(true)
+    expect(decisionSuper.escalateToMax).toBe(false)
 
     const defenseStandard = classifyStepComplexity({
       userText: '我明天要答辩，帮我梳理下亮点和评委可能会问的刁钻问题',
@@ -1905,8 +2000,7 @@ describe('Adaptive reasoning-effort routing', () => {
       distinctWriteTargets: 0,
       agentPreset: 'super-agent',
     })
-    expect(defenseSuper.tier).toBe('heavy')
-    expect(defenseSuper.reason).toBe('super-agent-high-value-plain-prompt')
+    expect(defenseSuper.tier).toBe('medium')
 
     // Emotional life-crossroads prompt asking for real guidance gets thoughtful 'medium' instead of shallow 'light'.
     const crossroads = classifyStepComplexity({
@@ -2301,10 +2395,10 @@ describe('Adaptive reasoning-effort routing', () => {
       model: 'deepseek-flash',
     })
 
-    // Turn 1: binary qwen stays pinned (undefined); 5-level deepseek routes 'low'.
+    // Turn 1: binary qwen routes light '早安' to ephemeral 'off'; 5-level deepseek routes 'low'.
     lruQwen.followup(userMessage('早安'))
     await lruQwen.whenIdle()
-    expect(lruAdapter.requests[0]?.reasoningEffort).toBeUndefined()
+    expect(lruAdapter.requests[0]?.reasoningEffort).toBe('off')
 
     lruDeepseek.followup(userMessage('早安'))
     await lruDeepseek.whenIdle()

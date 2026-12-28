@@ -14,7 +14,7 @@ import { hasSameLanguageZeroOverlap, matchesMultiTurnWrite, matchesWrite, passes
 import { createBM25Index } from '../src/bm25.ts'
 import { defaultScopeKind, isExplicitPromiseText, isTemporaryMemory } from '../src/confirmation-policy.ts'
 import { classifyUserCue, CueBuffer, parseCuesDocument } from '../src/cues.ts'
-import { consolidateCues, MemoryUiRemote } from '../src/remote.ts'
+import { CONSOLIDATE_INSTRUCTION, consolidateCues, MemoryUiRemote } from '../src/remote.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { MemoryPetDigestItem } from '../src/types.ts'
@@ -859,7 +859,9 @@ describe('Memory cue isolation, getPetDigest anti-swallow, 4096B shared_experien
     expect(ephSpy).toHaveBeenCalledTimes(1)
     const firstCall = ephSpy.mock.calls[0]?.[0]
     expect(firstCall?.maxOutputTokens).toBe(1024)
-    expect(firstCall?.request.system).toBe('')
+    expect(firstCall?.request.system).toBe(CONSOLIDATE_INSTRUCTION)
+    expect(firstCall?.sessionId).toBe(SessionId('avenlo-bg:memory:consolidate'))
+    expect(firstCall?.sessionId).not.toBe(agent.session.id)
     expect(res.skippedReason).toBe('candidates-rejected')
     expect(res.committed).toEqual([])
     expect(res.drafts).toEqual([])

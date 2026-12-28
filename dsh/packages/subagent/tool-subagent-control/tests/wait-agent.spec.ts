@@ -1,25 +1,80 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { emitAgentEvent } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
-import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { mountWorkingDirectoryFixture } from '../../subagent/tests/working-directory-fixture.ts'
 import * as control from '../src/index.ts'
+import { parkParent } from './park-parent.ts'
+import { TestSessionQuery } from './test-session-query.ts'
 
+interface GatedEntry {
+  readonly chunks: StreamChunk[]
+  readonly gate?: Promise<undefined>
+}
+
+class GatedAdapter extends LlmAdapter {
+  readonly requests: GenerateOptions[] = []
+
+  constructor(private readonly script: GatedEntry[]) {
+    super()
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.requests.push(options)
+    const entry = this.script.shift()
+    if (!entry) throw new Error('GatedAdapter: script exhausted')
+    if (entry.gate) await entry.gate
+    for (const chunk of entry.chunks) {
+      if (options.signal?.aborted) throw new Error('aborted')
+      yield chunk
+    }
+  }
+}
+
+const roots: string[] = []
 const contexts: Context[] = []
 afterEach(async () => {
   vi.restoreAllMocks()
   vi.useRealTimers()
   for (const ctx of contexts.splice(0).reverse()) await ctx.fiber.dispose()
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
+
+async function setupSubagentLoop(adapter: GatedAdapter) {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await mountAgentLoopTestDependencies(ctx)
+  const root = mkdtempSync(join(tmpdir(), 'dsh-wait-agent-all-'))
+  roots.push(root)
+  await ctx.plugin(JsonlSessionPersistence, { root })
+  await ctx.plugin(TestSessionQuery)
+  await ctx.plugin(AgentLoop, {})
+  await mountWorkingDirectoryFixture(ctx)
+  await ctx.plugin(SubagentRuntime)
+  await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
+  await ctx.plugin(control)
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const parent = await ctx.agentLoop.create(brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
+  parkParent(ctx, parent)
+  return { ctx, parent, adapter }
+}
 
 async function setup() {
   const ctx = new Context()
@@ -316,5 +371,216 @@ describe('wait_agent', () => {
     await handle.dispose()
     const { result } = await startWait(ctx, agent)
     expect(await result).toMatchObject({ isError: true, error: { info: { code: 'WAIT_UNAVAILABLE' } } })
+  })
+
+  it('waits until all parallel children settle under wait_for="all" instead of waking after child #1', async () => {
+    const gate1 = Promise.withResolvers<undefined>()
+    const gate2 = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child 1 done'), gate: gate1.promise },
+      { chunks: textResponse('child 2 done'), gate: gate2.promise },
+    ])
+    const { ctx, parent } = await setupSubagentLoop(adapter)
+    const signal = new AbortController().signal
+
+    const child1 = await ctx.subagents.startActivation({
+      delivery: 'parent',
+      provider: 'spawn',
+      label: 'task 1',
+      prompt: [{ type: 'text', text: 'do task 1' }],
+      parent,
+      signal,
+    })
+    const child2 = await ctx.subagents.startActivation({
+      delivery: 'parent',
+      provider: 'spawn',
+      label: 'task 2',
+      prompt: [{ type: 'text', text: 'do task 2' }],
+      parent,
+      signal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+
+    const wait = await startWait(ctx, parent, { wait_for: 'all', timeout_ms: 30_000 })
+    const settledNotices: SessionId[] = []
+    let resolved = false
+    let noticesWhenResolved = 0
+    ctx.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
+      if (recipient === parent && message.source.kind === 'subagent-settled') {
+        settledNotices.push(message.source.senderSessionId)
+      }
+    })
+    void wait.result.then(() => {
+      resolved = true
+      noticesWhenResolved = settledNotices.length
+    })
+
+    // Child #1 finishes first — barrier must stay held while child #2 is still running.
+    gate1.resolve(undefined)
+    await child1.result
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(settledNotices).toEqual([child1.childId])
+    expect(resolved).toBe(false)
+
+    // Child #2 finishes — barrier wakes immediately with both completion notices already delivered.
+    gate2.resolve(undefined)
+    const outcome = await wait.result
+    await child2.result
+    expect(outcome).toMatchObject({
+      isError: false,
+      value: { timedOut: false, pendingChildren: 0 },
+    })
+    expect(noticesWhenResolved).toBe(2)
+    expect(settledNotices).toEqual([child1.childId, child2.childId])
+  })
+
+  it('waits only for explicit agent_ids (names or session ids) and ignores already-settled ids under wait_for="all"', async () => {
+    const gate1 = Promise.withResolvers<undefined>()
+    const gate2 = Promise.withResolvers<undefined>()
+    const gate3 = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('alpha done'), gate: gate1.promise },
+      { chunks: textResponse('beta done'), gate: gate2.promise },
+      { chunks: textResponse('gamma done'), gate: gate3.promise },
+    ])
+    const { ctx, parent } = await setupSubagentLoop(adapter)
+    const signal = new AbortController().signal
+
+    const alpha = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', name: 'alpha', label: 'alpha',
+      prompt: [{ type: 'text', text: 'a' }], parent, signal,
+    })
+    const beta = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', name: 'beta', label: 'beta',
+      prompt: [{ type: 'text', text: 'b' }], parent, signal,
+    })
+    const gamma = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', name: 'gamma', label: 'gamma',
+      prompt: [{ type: 'text', text: 'c' }], parent, signal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
+
+    // Wait only for alpha (by name), beta (by session id), and an already-finished id — NOT gamma.
+    const wait = await startWait(ctx, parent, {
+      wait_for: 'all',
+      agent_ids: ['alpha', beta.childId, 'already-settled-child'],
+      timeout_ms: 30_000,
+    })
+    let resolved = false
+    void wait.result.then(() => { resolved = true })
+
+    gate1.resolve(undefined)
+    await alpha.result
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(resolved).toBe(false)
+
+    gate2.resolve(undefined)
+    const outcome = await wait.result
+    await beta.result
+    expect(outcome).toMatchObject({
+      isError: false,
+      value: { timedOut: false, pendingChildren: 0 },
+    })
+
+    // Gamma is still running and can now finish cleanly.
+    gate3.resolve(undefined)
+    await gamma.result
+  })
+
+  it('interrupts wait_for="all" immediately when human user steering arrives', async () => {
+    const gate1 = Promise.withResolvers<undefined>()
+    const gate2 = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child 1'), gate: gate1.promise },
+      { chunks: textResponse('child 2'), gate: gate2.promise },
+    ])
+    const { ctx, parent } = await setupSubagentLoop(adapter)
+    const signal = new AbortController().signal
+
+    const child1 = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'c1',
+      prompt: [{ type: 'text', text: '1' }], parent, signal,
+    })
+    const child2 = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'c2',
+      prompt: [{ type: 'text', text: '2' }], parent, signal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+
+    const wait = await startWait(ctx, parent, { wait_for: 'all', timeout_ms: 30_000 })
+    const steering = input('human urgent steering')
+    parent.inject(steering)
+
+    expect(await wait.result).toMatchObject({
+      isError: false,
+      value: { timedOut: false, pendingChildren: 2 },
+    })
+    expect(parent.inbox.nextStep.some(message => message.id === steering.id)).toBe(true)
+
+    gate1.resolve(undefined)
+    gate2.resolve(undefined)
+    await Promise.all([child1.result, child2.result])
+  })
+
+  it('returns immediately without hanging when 0 active target children exist under wait_for="all"', async () => {
+    const { ctx, agent } = await setup()
+    vi.useFakeTimers()
+
+    const noChildren = await startWait(ctx, agent, { wait_for: 'all', timeout_ms: 30_000 })
+    expect(await noChildren.result).toMatchObject({
+      isError: false,
+      value: { timedOut: false, pendingChildren: 0 },
+    })
+    expect(vi.getTimerCount()).toBe(0)
+
+    const absentIds = await startWait(ctx, agent, {
+      wait_for: 'all',
+      agent_ids: ['already-done-1', 'already-done-2'],
+      timeout_ms: 30_000,
+    })
+    expect(await absentIds.result).toMatchObject({
+      isError: false,
+      value: { timedOut: false, pendingChildren: 0 },
+    })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preserves wait_for="any" behavior and reports remaining children on wait_for="all" timeout with clean listener teardown', async () => {
+    const { ctx, agent } = await setup()
+    const child1 = await ctx.agents.create({
+      sessionId: brandString<SessionId>('child-1'),
+      meta: { origin: 'subagent', parentSession: agent.id },
+    })
+    const child2 = await ctx.agents.create({
+      sessionId: brandString<SessionId>('child-2'),
+      meta: { origin: 'subagent', parentSession: agent.id },
+    })
+    vi.useFakeTimers()
+
+    // Explicit wait_for="any" wakes immediately on the first incoming notice and omits pendingChildren.
+    const anyWait = await startWait(ctx, agent, { wait_for: 'any', timeout_ms: 10_000 })
+    agent.inject(createUserMessage({
+      content: [{ type: 'text', text: 'child 1 settled' }],
+      source: { kind: 'subagent-settled', form: 'notice', summary: 'done', senderSessionId: child1.agent.id },
+    }))
+    expect(await anyWait.result).toMatchObject({ isError: false, value: { timedOut: false } })
+    expect((await anyWait.result).isError ? undefined : (await anyWait.result).value).toEqual({ timedOut: false })
+
+    // wait_for="all" times out with pendingChildren count and removes all subscriptions cleanly.
+    const listeners = () => ['agent/inbox/inserted', 'agent/disposed'].map(name =>
+      ctx.events.dispatch('emit', [scopeTarget(agent, agent), name, { agent }]).length)
+    const baseline = listeners()
+
+    const allWait = await startWait(ctx, agent, { wait_for: 'all', timeout_ms: 10_000 })
+    await child1.dispose()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(await allWait.result).toMatchObject({
+      isError: false,
+      value: { timedOut: true, pendingChildren: 1 },
+    })
+    expect(listeners()).toEqual(baseline)
+    expect(vi.getTimerCount()).toBe(0)
+
+    await child2.dispose()
   })
 })

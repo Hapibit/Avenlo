@@ -8,11 +8,18 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import {
+  CompactionEngine,
+  ManualCompactionError,
+  compactCheckpointSource,
+  toolPairingBalancedAfter,
+} from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, errorChain } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -43,6 +50,12 @@ import {
 import {
   buildPreCompactionKey,
   computeToolsDigest,
+  formatAnsweredRouteKey,
+  matchPreCompactionPrefixSpan,
+  MAX_PRECOMPACT_REFRESH_TOKENS,
+  MIN_PRECOMPACT_REFRESH_NODES,
+  MIN_PRECOMPACT_REFRESH_TOKENS,
+  PRECOMPACT_REFRESH_TOKEN_RATIO,
   PreCompactionCache,
 } from './precompact.ts'
 import {
@@ -55,7 +68,7 @@ import {
   type CompactionTransactionOptions,
   type MeasuredSurfaceSnapshot,
 } from './region.ts'
-import { isSummaryInputFailure, isSummarySizeFailure, summarizeWithLlm } from './summarizer.ts'
+import { frameSummary, isSummaryInputFailure, isSummarySizeFailure, summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult, SummaryRoute } from './summarizer.ts'
 import type {
   BasicCompactionConfig,
@@ -77,7 +90,9 @@ export type {
   BuildPreCompactionKeyParams,
   CachedBareSummary,
   PreCompactionCacheOptions,
+  PreCompactionEntrySnapshot,
   PreCompactionKey,
+  PreCompactionPrefixMatchCriteria,
 } from './precompact.ts'
 export type { StructuredCheckpointAnchors } from './summarizer.ts'
 export type {
@@ -123,7 +138,22 @@ interface OptionalLayer1SavingsEstimate {
   readonly totalCharsSaved: number
 }
 
+interface OptionalLayer1SavingsOptions {
+  readonly aged?: {
+    readonly protectRecentUserTurns?: number
+    readonly agedThresholdChars?: number
+    readonly agedHeadChars?: number
+    readonly agedTailChars?: number
+    readonly protectedToolNames?: readonly string[]
+  }
+}
+
 interface Layer1CapablePruner {
+  readonly config?: {
+    readonly thresholdChars: number
+    readonly headChars: number
+    readonly tailChars: number
+  }
   readonly pruneSession: ToolResultPruner['pruneSession']
   readonly pruneAgedToolResults?: (session: Session) => OptionalLayer1PruneResult
   readonly deduplicateRepeatedToolResults?: (session: Session) => OptionalLayer1PruneResult
@@ -133,7 +163,28 @@ interface Layer1CapablePruner {
   ) => OptionalLayer1PruneResult | Promise<OptionalLayer1PruneResult>
   readonly estimateLayer1Savings?: (
     session: Session,
+    options?: OptionalLayer1SavingsOptions,
   ) => OptionalLayer1SavingsEstimate
+}
+
+/** Sum route-priced tokens across an inclusive node index slice. */
+function sumNodeTokens(
+  nodes: TokenMeasurement['nodes'],
+  fromIdx: number,
+  toIdxInclusive: number,
+): number {
+  let total = 0
+  for (let i = fromIdx; i <= toIdxInclusive; i += 1) {
+    const node = nodes[i]
+    if (node !== undefined) total += node.tokens
+  }
+  return total
+}
+
+/** Minimum checkpoint headroom required before reusing an unmeasured pending prefix span. */
+function minPreCompactSafeHeadroom(thresholdTokens: number, cachedRangeTokens: number): number {
+  const desired = Math.max(256, Math.floor(thresholdTokens * PRECOMPACT_REFRESH_TOKEN_RATIO))
+  return Math.min(Math.floor(cachedRangeTokens / 2), desired)
 }
 
 /** Detach a route that names both provider and model; any other value is no route. */
@@ -670,13 +721,13 @@ export class BasicCompactionEngine extends CompactionEngine {
       reservedCompletionTokens(header, info.defaultMaxTokens),
     )
 
+    const answered = (await this.answeredRoute).stateOf(agent.session)
+    const summaryTargetKey = resolveTargetKey(agent, answered)
+
     if (measured.measurement.totalTokens < spec.thresholdTokens) {
       if (requireBelowThreshold || summaryPaused) return null
-      const answered = (await this.answeredRoute).stateOf(agent.session)
       const proactive = this.config.proactiveFold
       const proactiveThreshold = resolveProactiveFoldThresholdTokens(spec.thresholdTokens, proactive)
-      const atOrAboveProactive = proactiveThreshold !== undefined
-        && measured.measurement.totalTokens >= proactiveThreshold
 
       let ranDedupInPass = false
       let ranFoldReadsInPass = false
@@ -694,7 +745,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         )
         const inPreCompactBand = spec.preCompactTokens > 0
           && (this.preCompactionCache.has(agent.session) || measured.measurement.totalTokens >= spec.preCompactTokens)
-        const estimatedSavings = atOrAboveProactive ? undefined : prune.estimateLayer1Savings?.(agent.session)
+        const estimatedSavings = prune.estimateLayer1Savings?.(agent.session)
         const approxSavedTokens = estimatedSavings === undefined
           ? 0
           : Math.ceil(estimatedSavings.totalCharsSaved / 3)
@@ -702,7 +753,6 @@ export class BasicCompactionEngine extends CompactionEngine {
           ? Math.floor(spec.preCompactTokens * 0.9)
           : 0
         const yieldsToWarmPreCompaction = inPreCompactBand
-          && !atOrAboveProactive
           && estimatedSavings !== undefined
           && measured.measurement.totalTokens - approxSavedTokens >= preCompactFloor
 
@@ -711,18 +761,18 @@ export class BasicCompactionEngine extends CompactionEngine {
           && (estimatedSavings === undefined || estimatedSavings.totalCharsSaved >= minReclaimableChars)
         ) {
           ranDedupInPass = true
-          if (this._deduplicateToolResults(prune, agent.session, 'below full compaction threshold', targetKey, answered)) {
+          if (this._deduplicateToolResults(prune, agent.session, 'below full compaction threshold', summaryTargetKey, answered)) {
             refreshMeasurement()
           }
           if (measured.measurement.totalTokens >= spec.progressiveMaskTokens) {
             ranFoldReadsInPass = true
-            if (this._foldSupersededFileReads(prune, agent.session, 'below full compaction threshold', targetKey, answered)) {
+            if (this._foldSupersededFileReads(prune, agent.session, 'below full compaction threshold', summaryTargetKey, answered)) {
               refreshMeasurement()
             }
           }
           if (measured.measurement.totalTokens >= spec.progressiveMaskTokens) {
             ranFoldSearchesInPass = true
-            if (await this._foldSupersededSearches(prune, agent.session, 'below full compaction threshold', targetKey, answered)) {
+            if (await this._foldSupersededSearches(prune, agent.session, 'below full compaction threshold', summaryTargetKey, answered)) {
               refreshMeasurement()
             }
           }
@@ -735,7 +785,7 @@ export class BasicCompactionEngine extends CompactionEngine {
                 + `${charsDetail} below full compaction threshold`,
               )
               refreshMeasurement()
-              this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey, answered)
+              this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
             }
           }
         }
@@ -761,31 +811,47 @@ export class BasicCompactionEngine extends CompactionEngine {
           })
         }
 
-        if (eligibleForProactive && prune !== undefined) {
-          if (!ranDedupInPass && this._deduplicateToolResults(prune, agent.session, 'before proactive subtask fold', targetKey, answered)) {
-            eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
-          }
-          if (eligibleForProactive && !ranFoldReadsInPass
-            && this._foldSupersededFileReads(prune, agent.session, 'before proactive subtask fold', targetKey, answered)) {
-            eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
-          }
-          if (eligibleForProactive && !ranFoldSearchesInPass
-            && await this._foldSupersededSearches(prune, agent.session, 'before proactive subtask fold', targetKey, answered)) {
-            eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
-          }
-        }
-
         if (eligibleForProactive) {
           let selection = pickProactiveSelection()
           if (selection !== null && prune !== undefined) {
             const prePruneSkipKey = `${selection.start}:${selection.end}:${agent.session.surface.replaceGeneration}:${agent.session.surface.contentGeneration}`
-            if (this.skippedProactiveSpans.get(agent.session)?.has(prePruneSkipKey) !== true) {
-              if (prune.pruneSession(agent.session).pruned.length > 0) {
-                const updated = refreshMeasurement()
-                this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey, answered)
-                eligibleForProactive = updated.totalTokens >= proactiveThreshold
-                selection = eligibleForProactive ? pickProactiveSelection() : null
+            if (
+              this.skippedProactiveSpans.get(agent.session)?.has(prePruneSkipKey) !== true
+              && this._shouldRunLayer1PruneBeforeSummary(
+                prune,
+                agent.session,
+                measured.measurement.totalTokens,
+                proactiveThreshold,
+                spec.preCompactTokens,
+              )
+            ) {
+              if (!ranDedupInPass && this._deduplicateToolResults(prune, agent.session, 'before proactive subtask fold', summaryTargetKey, answered)) {
+                eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
               }
+              if (eligibleForProactive && !ranFoldReadsInPass
+                && this._foldSupersededFileReads(prune, agent.session, 'before proactive subtask fold', summaryTargetKey, answered)) {
+                eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
+              }
+              if (eligibleForProactive && !ranFoldSearchesInPass
+                && await this._foldSupersededSearches(prune, agent.session, 'before proactive subtask fold', summaryTargetKey, answered)) {
+                eligibleForProactive = refreshMeasurement().totalTokens >= proactiveThreshold
+              }
+              if (
+                eligibleForProactive
+                && this._shouldRunLayer1PruneBeforeSummary(
+                  prune,
+                  agent.session,
+                  measured.measurement.totalTokens,
+                  proactiveThreshold,
+                  spec.preCompactTokens,
+                )
+                && prune.pruneSession(agent.session).pruned.length > 0
+              ) {
+                const updated = refreshMeasurement()
+                this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
+                eligibleForProactive = updated.totalTokens >= proactiveThreshold
+              }
+              selection = eligibleForProactive ? pickProactiveSelection() : null
             }
           }
           if (eligibleForProactive && selection !== null) {
@@ -813,9 +879,9 @@ export class BasicCompactionEngine extends CompactionEngine {
                 )
                 this.skippedProactiveSpans.delete(agent.session)
                 if (!signal.aborted && spec.preCompactTokens > 0) {
-                  this._maybeStartPreCompaction(agent, refreshMeasurement(), spec, targetKey, answered, signal)
+                  this._maybeStartPreCompaction(agent, refreshMeasurement(), spec, answered, signal)
                 } else {
-                  this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey, answered)
+                  this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
                 }
                 return folded
               } catch (proactiveError: unknown) {
@@ -831,23 +897,55 @@ export class BasicCompactionEngine extends CompactionEngine {
         }
       }
 
-      this._maybeStartPreCompaction(agent, measured.measurement, spec, targetKey, answered, signal)
+      this._maybeStartPreCompaction(agent, measured.measurement, spec, answered, signal)
       return null
     }
 
-    // Once pressure qualifies, land the model-free 5-tier pass before choosing a
-    // summary range, then remeasure only if the session actually mutated.
-    if (prune !== undefined) {
+    // Only run Layer-1 in-place pruning when summary is paused OR read-only estimation
+    // predicts pruning alone can drop below threshold (avoiding an LLM summary). When
+    // summarization is unavoidable, skip in-place rewrites so the verbatim prefix hits
+    // provider KV-Cache (Contract 1) and PreCompactionCache (Contract 3).
+    let ranPruneAtThreshold = false
+    if (
+      prune !== undefined
+      && (
+        summaryPaused
+        || this._shouldRunLayer1PruneBeforeSummary(
+          prune,
+          agent.session,
+          measured.measurement.totalTokens,
+          spec.thresholdTokens,
+          spec.preCompactTokens,
+        )
+      )
+    ) {
+      ranPruneAtThreshold = true
       const outcome = prune.pruneSession(agent.session)
       if (outcome.pruned.length > 0) {
-        this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey)
+        this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
       }
       refreshMeasurement()
     }
     if (measured.measurement.totalTokens < spec.thresholdTokens) return null
     if (summaryPaused) return null
 
-    const range = selectCompactableRange(agent.session, measured.measurement, spec.retainTokens, true)
+    let range = selectCompactableRange(agent.session, measured.measurement, spec.retainTokens, true)
+    // Last-resort tail rescue: if the uncompactable remainder alone already meets or
+    // exceeds thresholdTokens (e.g. an oversized unread tool result after range.end),
+    // no summary of `range` could converge below threshold without pruning first.
+    if (
+      !ranPruneAtThreshold
+      && prune !== undefined
+      && (range === null || measured.measurement.totalTokens - range.tokens >= spec.thresholdTokens)
+    ) {
+      const outcome = prune.pruneSession(agent.session)
+      if (outcome.pruned.length > 0) {
+        this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
+        refreshMeasurement()
+        if (measured.measurement.totalTokens < spec.thresholdTokens) return null
+        range = selectCompactableRange(agent.session, measured.measurement, spec.retainTokens, true)
+      }
+    }
     if (range === null) {
       if (!requireBelowThreshold) return null
       throw /* plain-error: Both callers report any failure by its message; the model-switch caller supplies the code. */ new Error(
@@ -855,9 +953,17 @@ export class BasicCompactionEngine extends CompactionEngine {
         + `(${measured.measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
       )
     }
+    const effectiveRange = this._resolveReusablePreCompactionRange(
+      agent,
+      measured.measurement,
+      range,
+      spec,
+      summaryTargetKey,
+      answered,
+    )
     const result = await this.compactRange(
-      range.start,
-      range.end,
+      effectiveRange.start,
+      effectiveRange.end,
       agent,
       {
         owner: 'current-turn',
@@ -865,7 +971,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         quoteTokens: spec.quoteTokens,
         quoteBeforeSummary: spec.quoteBeforeSummary,
         includeFailedToolCalls: spec.includeFailedToolCalls,
-        checkpointLimitTokens: spec.thresholdTokens - (measured.measurement.totalTokens - range.tokens),
+        checkpointLimitTokens: spec.thresholdTokens - (measured.measurement.totalTokens - effectiveRange.tokens),
         maxSummaryOmissions: spec.maxSummaryOmissions,
         toolResultLimits: spec.summaryToolResultLimits,
       },
@@ -1160,21 +1266,123 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /**
+   * Read-only gate deciding whether running Layer-1 `pruneSession()` before an
+   * impending LLM summary can clear `targetThresholdTokens` (avoiding the summary).
+   * Returning `false` skips in-place prefix mutation so provider KV-Cache and
+   * `PreCompactionCache` stay 100% intact.
+   */
+  private _shouldRunLayer1PruneBeforeSummary(
+    prune: Layer1CapablePruner,
+    session: Session,
+    currentTotalTokens: number,
+    targetThresholdTokens: number,
+    preCompactTokens: number,
+  ): boolean {
+    if (prune.estimateLayer1Savings === undefined) return true
+    const estimate = prune.config !== undefined
+      ? prune.estimateLayer1Savings(session, {
+        aged: {
+          protectRecentUserTurns: 0,
+          agedThresholdChars: prune.config.thresholdChars,
+          agedHeadChars: prune.config.headChars,
+          agedTailChars: prune.config.tailChars,
+          protectedToolNames: [],
+        },
+      })
+      : prune.estimateLayer1Savings(session)
+    if (estimate.totalCharsSaved <= 0) return false
+    const conservativeSavedTokens = Math.floor(estimate.totalCharsSaved / 4)
+    const projectedTokens = currentTotalTokens - conservativeSavedTokens
+    if (projectedTokens >= targetThresholdTokens) return false
+    if (preCompactTokens > 0 && this.preCompactionCache.has(session)) {
+      const preCompactFloor = Math.floor(preCompactTokens * 0.9)
+      return projectedTokens < preCompactFloor
+    }
+    return true
+  }
+
+  /**
+   * When a valid `PreCompactionCache` entry covers a contiguous balanced prefix
+   * `[range.start, cachedEnd]` of `range` and leaves enough budget to land below
+   * `spec.thresholdTokens`, narrow the compaction span to `[range.start, cachedEnd]`
+   * so the cached summary is reused with zero extra LLM calls and trailing delta
+   * messages `(cachedEnd, range.end]` remain verbatim.
+   */
+  private _resolveReusablePreCompactionRange(
+    agent: Agent,
+    measurement: TokenMeasurement,
+    range: { start: SessionSeq; end: SessionSeq; tokens: number },
+    spec: ResolvedCompactSpec,
+    summaryTargetKey: string,
+    answered: AnsweredRoute,
+  ): { start: SessionSeq; end: SessionSeq; tokens: number } {
+    this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
+    const entry = this.preCompactionCache.inspect(agent.session)
+    if (entry === undefined) return range
+
+    const match = matchPreCompactionPrefixSpan(
+      agent.session.surface.nodes,
+      entry.key,
+      range.end,
+      {
+        start: range.start,
+        replaceGeneration: agent.session.surface.replaceGeneration,
+        targetKey: summaryTargetKey,
+        answeredRouteKey: formatAnsweredRouteKey(answered),
+        toolsDigest: computeToolsDigest(agent.session),
+        omittedSeqsKey: '',
+        toolResultLimitsKey: 'none',
+        quoteTokens: spec.quoteTokens,
+        foldMode: 'deep',
+        focusInstruction: '',
+      },
+    )
+    if (match === null) return range
+    if (match.cachedEndIdx === match.targetEndIdx) return range
+    if (!toolPairingBalancedAfter(agent.session, entry.key.end)) return range
+
+    const cachedTokens = sumNodeTokens(measurement.nodes, match.startIdx, match.cachedEndIdx)
+    if (cachedTokens <= 0) return range
+    const remainingTokens = measurement.totalTokens - cachedTokens
+    const cachedCheckpointLimitTokens = spec.thresholdTokens - remainingTokens
+    if (cachedCheckpointLimitTokens <= 0) return range
+
+    if (entry.status === 'ready' && entry.result !== undefined) {
+      const summaryOnly = createUserMessage({
+        content: frameSummary(
+          [{ type: 'text', text: entry.result.summaryText }],
+          undefined,
+          spec,
+        ),
+        source: compactCheckpointSource(brandString<CompactionId>('precompact-budget-check')),
+      })
+      const summaryOnlyTokens = this.ctx.tokenMeter.estimateMessage(summaryOnly)
+      if (summaryOnlyTokens >= cachedTokens || summaryOnlyTokens >= cachedCheckpointLimitTokens) {
+        return range
+      }
+      return { start: range.start, end: entry.key.end, tokens: cachedTokens }
+    }
+
+    const minHeadroom = minPreCompactSafeHeadroom(spec.thresholdTokens, cachedTokens)
+    if (cachedCheckpointLimitTokens <= minHeadroom) return range
+    return { start: range.start, end: entry.key.end, tokens: cachedTokens }
+  }
+
+  /**
    * Launch non-blocking background pre-compaction when pressure crosses
-   * `spec.preCompactTokens` below `spec.thresholdTokens`, keying across ALL
-   * Contract 3 dimensions (`answeredRoute`, `omittedSeqs`, `toolResultLimits`,
-   * `quoteTokens`, `checkpointLimitTokens`, region/fold/focus) and caching
-   * ONLY the bare summary text string.
+   * `spec.preCompactTokens` below `spec.thresholdTokens`, locking any active
+   * in-flight prefix and enforcing a minimum advance cooldown before refreshing
+   * a ready cached prefix. Caches ONLY the bare summary text string.
    */
   private _maybeStartPreCompaction(
     agent: Agent,
     measurement: TokenMeasurement,
     spec: ResolvedCompactSpec,
-    targetKey: string,
     answered: AnsweredRoute,
     signal: AbortSignal,
   ): void {
-    this.preCompactionCache.invalidateIfSuperseded(agent.session, targetKey, answered)
+    const summaryTargetKey = resolveTargetKey(agent, answered)
+    this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
     if (signal.aborted || spec.preCompactTokens <= 0 || measurement.totalTokens < spec.preCompactTokens) {
       return
     }
@@ -1185,20 +1393,64 @@ export class BasicCompactionEngine extends CompactionEngine {
     const startIdx = nodes.indexOf(range.start)
     const endIdx = nodes.indexOf(range.end)
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return
+
+    const toolsDigest = computeToolsDigest(agent.session)
+    const existing = this.preCompactionCache.inspect(agent.session)
+    if (existing !== undefined) {
+      const match = matchPreCompactionPrefixSpan(
+        nodes,
+        existing.key,
+        range.end,
+        {
+          start: range.start,
+          replaceGeneration: agent.session.surface.replaceGeneration,
+          targetKey: summaryTargetKey,
+          answeredRouteKey: formatAnsweredRouteKey(answered),
+          toolsDigest,
+          omittedSeqsKey: '',
+          toolResultLimitsKey: 'none',
+          quoteTokens: spec.quoteTokens,
+          foldMode: 'deep',
+          focusInstruction: '',
+        },
+      )
+      if (match !== null) {
+        if (match.cachedEndIdx === match.targetEndIdx) return
+        if (existing.status === 'pending') return
+        const deltaNodes = match.targetEndIdx - match.cachedEndIdx
+        const deltaTokens = sumNodeTokens(measurement.nodes, match.cachedEndIdx + 1, match.targetEndIdx)
+        const cachedTokens = Math.max(0, range.tokens - deltaTokens)
+        const projectedLimit = spec.thresholdTokens - (measurement.totalTokens - cachedTokens)
+        const minSafeHeadroom = minPreCompactSafeHeadroom(spec.thresholdTokens, cachedTokens)
+        const prefixStillSafe = cachedTokens > 0 && projectedLimit > minSafeHeadroom
+        const minRefreshTokens = Math.min(
+          MAX_PRECOMPACT_REFRESH_TOKENS,
+          Math.max(
+            MIN_PRECOMPACT_REFRESH_TOKENS,
+            Math.floor(spec.thresholdTokens * PRECOMPACT_REFRESH_TOKEN_RATIO),
+          ),
+        )
+        if (
+          prefixStillSafe
+          && (deltaNodes < MIN_PRECOMPACT_REFRESH_NODES || deltaTokens < minRefreshTokens)
+        ) {
+          return
+        }
+      }
+    }
+
     const shadowedSeqs = nodes.slice(startIdx, endIdx + 1)
-    const checkpointLimitTokens = spec.thresholdTokens - (measurement.totalTokens - range.tokens)
 
     const key = buildPreCompactionKey({
       session: agent.session,
       start: range.start,
       end: range.end,
       shadowedSeqs,
-      targetKey,
+      targetKey: summaryTargetKey,
       answeredRoute: answered,
       omittedSeqs: [],
       toolResultLimits: undefined,
       quoteTokens: spec.quoteTokens,
-      checkpointLimitTokens,
       foldMode: 'deep',
       focusInstruction: '',
     })
@@ -1271,7 +1523,6 @@ export class BasicCompactionEngine extends CompactionEngine {
           omittedSeqs: lookup.omittedSeqs,
           toolResultLimits: lookup.toolResultLimits,
           quoteTokens: lookup.quoteTokens,
-          checkpointLimitTokens: lookup.checkpointLimitTokens,
           foldMode: lookup.foldMode ?? 'deep',
           focusInstruction: lookup.focusInstruction ?? '',
         })

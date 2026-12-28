@@ -585,10 +585,16 @@ describe('observation tool audit P0/P1 regressions', () => {
 
     const loop = await mountChatAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('obs-w45-skydive-schema'), { provider: 'mock', model: 'mock' })
-    agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+    const skydiveMsg = createUserMessage({
+      source: { kind: 'avenlo-voice', callToken: 'audit-tok-1', transcriptId: 'audit-tr-1', skydive: true },
       content: [{ type: 'text', text: '帮我点一下确定' }],
-    }))
+    })
+    ctx.provide('avenloVoicePresence', {
+      hasActiveCall: () => true,
+      activeCallCount: () => 1,
+      currentSkydiveInstruction: (s: string, msgId: string) => (s === agent.session.id && msgId === skydiveMsg.id ? '帮我点一下确定' : undefined),
+    } as never)
+    agent.followup(skydiveMsg)
     await agent.whenIdle()
 
     expect(capturedCalls).toHaveLength(1)

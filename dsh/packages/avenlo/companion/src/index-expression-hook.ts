@@ -14,6 +14,7 @@ import {
   buildExpressionSemanticFingerprint,
   summarizeBodyCue,
 } from './kv-cache-shield.ts'
+import { buildPersonaTreeDrilldown } from './persona-tree-drilldown.ts'
 import { lruSet, pickDefined } from './shared.ts'
 import type { CompanionStore } from './store.ts'
 
@@ -25,6 +26,8 @@ interface CachedExpressionInput {
   readonly life: number
   readonly lens: CompanionMemoryLens
   readonly spokenOrSkydiveActive: boolean
+  readonly engineeringLeanMode: boolean
+  readonly personaDrilldown: string | undefined
   readonly sharedMemoryCount: number
   readonly desktopPulseKey: string
   readonly timeBucket: number
@@ -39,7 +42,11 @@ export function createExpressionContextRenderer(params: {
   readonly contextCache: CompanionContextCache
   readonly readSharedMemoryCount: (now: number) => number
 }): {
-  readonly renderForSession: (sessionId: SessionId, now?: number) => string
+  readonly renderForSession: (
+    sessionId: SessionId,
+    now?: number,
+    options?: { readonly engineeringLeanMode?: boolean; readonly userText?: string },
+  ) => string
   readonly evict: (sessionId: SessionId) => void
   readonly clear: () => void
 } {
@@ -54,11 +61,28 @@ export function createExpressionContextRenderer(params: {
       contextCache.clear()
       expressionInputCache.clear()
     },
-    renderForSession(sessionId: SessionId, now = Date.now()): string {
+    renderForSession(
+      sessionId: SessionId,
+      now = Date.now(),
+      options?: { readonly engineeringLeanMode?: boolean; readonly userText?: string },
+    ): string {
       const lens = readMemorySessionLens(ctx, sessionId)
       const isIncognito = lens === 'incognito'
       const isPersonalIsolated = isPersonalHistoryIsolatedLens(lens)
       const spokenOrSkydiveActive = isSessionVoiceOrSkydiveActive(ctx, sessionId)
+      const engineeringLeanMode = options?.engineeringLeanMode === true
+      const rawUserText = options?.userText?.trim() ?? ''
+      const personaDrilldown = !isPersonalIsolated
+        && !engineeringLeanMode
+        && !store.silent()
+        && rawUserText.length >= 2
+        ? buildPersonaTreeDrilldown({
+          persona: store.persona(),
+          userText: rawUserText,
+          alreadyShownInsights: store.activeSubjectiveInsights(3),
+          maxNodes: 4,
+        })
+        : undefined
       const revisions = store.contextRevisions(sessionId)
       const sharedMemoryCount = isPersonalIsolated ? 0 : readSharedMemoryCount(now)
       const desktopPulse = readSanitizedDesktopPulse(ctx)
@@ -72,6 +96,8 @@ export function createExpressionContextRenderer(params: {
         && cachedInputs.life === revisions.life
         && cachedInputs.lens === lens
         && cachedInputs.spokenOrSkydiveActive === spokenOrSkydiveActive
+        && cachedInputs.engineeringLeanMode === engineeringLeanMode
+        && cachedInputs.personaDrilldown === personaDrilldown
         && cachedInputs.sharedMemoryCount === sharedMemoryCount
         && cachedInputs.desktopPulseKey === desktopPulseKey
         && cachedInputs.timeBucket === timeBucket
@@ -121,6 +147,7 @@ export function createExpressionContextRenderer(params: {
       const sharedOptional = pickDefined({
         relationship: effectiveRelationship, recentPetMoment: effectivePetMoment, desktopPulse,
         subjectiveInsights: effectiveInsights.length > 0 ? effectiveInsights : undefined,
+        personaDrilldown,
       })
       const fingerprint = buildExpressionSemanticFingerprint({
         personaRevision: revisions.persona,
@@ -143,6 +170,7 @@ export function createExpressionContextRenderer(params: {
           userAddresses: clampedStyle.userAddresses?.length ? clampedStyle.userAddresses : undefined,
           bodyCueKey: bodyCue?.key,
           spokenOrSkydiveActive: spokenOrSkydiveActive ? true : undefined,
+          engineeringLeanMode: engineeringLeanMode ? true : undefined,
         }),
         customSchedule,
         ambient: effectiveAmbient,
@@ -152,6 +180,7 @@ export function createExpressionContextRenderer(params: {
       const render = () => renderExpressionContext(effectiveSnapshot, {
         ambient: effectiveAmbient, body, customSchedule, compactStaticProse: true,
         spokenOrSkydiveActive,
+        engineeringLeanMode,
         ambientBucketMinutes: contextCache.ambientBucketMinutes, ...sharedOptional,
       })
       lruSet(expressionInputCache, sessionId, {
@@ -160,6 +189,8 @@ export function createExpressionContextRenderer(params: {
         life: revisions.life,
         lens,
         spokenOrSkydiveActive,
+        engineeringLeanMode,
+        personaDrilldown,
         sharedMemoryCount,
         desktopPulseKey,
         timeBucket,

@@ -10,6 +10,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import {
+  BATCH_READ_TOOL_NAME,
+  BATCH_SEARCH_TOOL_NAME,
+  CODE_OUTLINE_TOOL_NAME,
+  HARNESS_BATCH_TOOL_NAMES,
+  isHarnessBatchEligibleAgent,
+  registerHarnessBatchTools,
+} from './harness-batch-tools.ts'
 import { peekPtcRuntime, READONLY_PTC_TOOL_NAME, registerReadonlyPtcTool, supportsFullReadonlySandbox } from './readonly-ptc.ts'
 import { installExplainSelfRepair } from './self-repair.ts'
 import { installToolCallDiagnostics } from './tool-call-diagnostics.ts'
@@ -18,6 +26,15 @@ import { DEFAULT_MAX_WIDGET_BYTES } from './types.ts'
 import type { ExplainLimits } from './types.ts'
 import { ExplainWidgetPatchStore } from './widget-patch-store.ts'
 
+export {
+  BATCH_READ_TOOL_NAME,
+  BATCH_SEARCH_TOOL_NAME,
+  CODE_OUTLINE_TOOL_NAME,
+  HARNESS_BATCH_TOOL_NAMES,
+  isHarnessBatchEligibleAgent,
+  registerHarnessBatchTools,
+}
+export type { HarnessBatchToolOutput } from './harness-batch-tools.ts'
 export type {
   CollectedReadonlyTool,
   ReadonlyPtcBindingFunction,
@@ -82,15 +99,16 @@ function isExplainChatRootAgent(agent: Agent): boolean {
   return agentPreset === 'chat' || agentPreset === 'super-agent'
 }
 
-function mountOnChatRootAgents(
+function mountOnMatchingAgents(
   scope: Pick<Context, 'agents' | 'on' | 'effect'>,
+  predicate: (agent: Agent) => boolean,
   register: (agent: Agent) => () => void,
   onDisposed?: (agent: Agent) => void,
 ): void {
   const installed = new Map<Agent, () => void>()
   const install = (agent: Agent): void => {
     if (installed.has(agent)) return
-    if (!isExplainChatRootAgent(agent)) return
+    if (!predicate(agent)) return
     installed.set(agent, register(agent))
   }
   for (const agent of scope.agents.list()) install(agent)
@@ -107,6 +125,14 @@ function mountOnChatRootAgents(
     for (const dispose of installed.values()) dispose()
     installed.clear()
   })
+}
+
+function mountOnChatRootAgents(
+  scope: Pick<Context, 'agents' | 'on' | 'effect'>,
+  register: (agent: Agent) => () => void,
+  onDisposed?: (agent: Agent) => void,
+): void {
+  mountOnMatchingAgents(scope, isExplainChatRootAgent, register, onDisposed)
 }
 
 interface SandboxStatusHandle {
@@ -177,6 +203,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       scope,
       agent => registerExplainTools(agent, maxWidgetBytes, lifetime.signal, patchStore),
       (agent) => { patchStore.clearSession(String(agent.session.id)) },
+    )
+    mountOnMatchingAgents(
+      scope,
+      agent => isHarnessBatchEligibleAgent(agent, scope.agents),
+      agent => registerHarnessBatchTools(agent, scope, lifetime.signal),
     )
   })
 

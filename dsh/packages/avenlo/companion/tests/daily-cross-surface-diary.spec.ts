@@ -121,8 +121,9 @@ async function createHarness(options: { readonly mountCoreDb?: boolean; readonly
   const seenPrompts: string[] = []
   vi.spyOn(ctx.llm, 'prepareCall').mockImplementation((async () => ({
     config: {},
-    stream: async function* (input: { messages?: Array<{ content: Array<{ text?: string }> }> }) {
-      const prompt = input.messages?.[0]?.content?.[0]?.text ?? ''
+    stream: async function* (input: { system?: string; messages?: Array<{ content: Array<{ text?: string }> }> }) {
+      const userPrompt = input.messages?.[0]?.content?.[0]?.text ?? ''
+      const prompt = [input.system ?? '', userPrompt].filter(Boolean).join('\n')
       seenPrompts.push(prompt)
       let responseJson = JSON.stringify({ text: '今晚把桌面和 QQ 的对话都好好记进日记啦。', moodLabel: '充实' })
       if (prompt.includes('模拟日程') || prompt.includes('模拟明日计划')) {

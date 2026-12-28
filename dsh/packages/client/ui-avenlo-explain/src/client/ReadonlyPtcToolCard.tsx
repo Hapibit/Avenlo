@@ -25,6 +25,13 @@ const MAX_OUTPUT_CHARS = 8000
 const MAX_ERROR_CHARS = 1200
 
 const EMPTY_PTC_SENTINEL_RE = /^\(avenlo_readonly_ptc\s+执行完成，无输出\)$/u
+const PTC_ENVELOPE_KEYS = new Set(['ok', 'toolCalls', 'subCallCount', 'availableTools', 'truncated', 'sandbox'])
+
+function isControlOnlyEnvelope(parsed: Record<string, unknown>): boolean {
+  if (parsed.ok !== true) return false
+  const keys = Object.keys(parsed)
+  return keys.length > 0 && keys.every(key => PTC_ENVELOPE_KEYS.has(key))
+}
 
 const STATUS_LOCALE_KEYS: Readonly<Record<AvenloToolStatus, ExplainUiKey>> = {
   preparing: 'ptcPreparing',
@@ -145,7 +152,9 @@ function extractSettledOutcome(
 
   const metaOutput = metaRecord !== null && typeof metaRecord.output === 'string' ? metaRecord.output.trim() : undefined
   const jsonOutput = readJsonTextField(parsedJson, 'output', 'message')
-  const rawBaseOutput = metaOutput ?? jsonOutput ?? (parsedJson === null ? rawText : '')
+  const rawBaseOutput = metaOutput
+    ?? jsonOutput
+    ?? (parsedJson !== null && isControlOnlyEnvelope(parsedJson) ? '' : rawText)
   const baseOutput = EMPTY_PTC_SENTINEL_RE.test(rawBaseOutput) ? '' : rawBaseOutput
   const metaTruncated = metaRecord !== null && metaRecord.truncated === true
   const jsonTruncated = parsedJson !== null && parsedJson.truncated === true

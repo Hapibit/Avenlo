@@ -13,6 +13,7 @@ import type { ExtendedObservationBackend } from './backend.ts'
 import { classifyObservationRisk } from './consent.ts'
 import type { AuthorizeRiskContext, ObservationConsentManager, ObservationRiskClassificationInput } from './consent.ts'
 import { listRootAgents } from './agent-utils.ts'
+import { isDangerousBrowserUriInput } from './skydive-structural-guards.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
 import type { BrowserLaneProvider, BrowserLaneRequest, BrowserLaneResult } from './types.ts'
 import { isPlainObject, sanitizeUiText, scrubUiSecretValue } from './ui-tree-utils.ts'
@@ -207,6 +208,25 @@ function scrubUnknownValue(value: unknown, depth = 0): unknown {
   return undefined
 }
 
+function assertAllowedBrowserUrl(toolName: string, rawUrl: unknown): void {
+  if (typeof rawUrl !== 'string') {
+    throw new ObservationError('CONTROL_DENIED', `observation: ${toolName} 仅允许合法的 http/https URL`)
+  }
+  const trimmed = rawUrl.trim()
+  if (trimmed.length === 0 || isDangerousBrowserUriInput(rawUrl) || isDangerousBrowserUriInput(trimmed)) {
+    throw new ObservationError('CONTROL_DENIED', `observation: ${toolName} 拒绝危险或非法 URL`)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new ObservationError('CONTROL_DENIED', `observation: ${toolName} 仅允许合法的 http/https URL`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ObservationError('CONTROL_DENIED', `observation: ${toolName} 仅允许 http/https 协议，已拒绝 "${parsed.protocol}"`)
+  }
+}
+
 function isNonEmptyArg(value: unknown): boolean {
   if (typeof value === 'string') return value.trim().length > 0
   if (typeof value === 'number') return Number.isFinite(value) && value > 0
@@ -319,6 +339,11 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
         return { ok: false, error: chrome136Error }
       }
     }
+    if (request.toolName === 'browser_navigate') {
+      assertAllowedBrowserUrl('browser_navigate', request.args.url)
+    } else if ((request.toolName === 'page' || request.toolName === 'browser_download') && request.args.url !== undefined) {
+      assertAllowedBrowserUrl(request.toolName, request.args.url)
+    }
 
     const sessionKey = request.sessionId?.trim() || '__default__'
     const targetLabel = resolveBrowserTargetLabel(request.args)
@@ -360,30 +385,31 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
 
     const agent = this.resolveAgent(request.sessionId)
     const consent = this.options.consent
+    if (consent === undefined || agent === undefined) {
+      throw new ObservationError('CONSENT_UNAVAILABLE', 'observation: 浏览器操作缺少可用的 consent 授权管理器或宿主会话 Agent')
+    }
     const trimmedSessionId = request.sessionId?.trim()
-    const currentGen = consent !== undefined && trimmedSessionId
-      ? consent.controlGeneration(SessionId(trimmedSessionId))
-      : (consent !== undefined && agent !== undefined ? consent.controlGeneration(agent.session.id) : 0)
+    const genSessionId = trimmedSessionId ? SessionId(trimmedSessionId) : agent.session.id
+    const currentGen = consent.controlGeneration(genSessionId)
 
     let profileAttachHandled = false
+    let pendingProfileConfirm = false
     if (isProfileAttach) {
       const priorGen = this.confirmedProfileSessions.get(sessionKey)
       if (priorGen !== currentGen) {
-        if (consent !== undefined && agent !== undefined) {
-          const urlHint = typeof request.args.url === 'string' ? request.args.url : undefined
-          const profileHint = typeof request.args.profile === 'string'
-            ? request.args.profile
-            : (typeof request.args.userDataDir === 'string' ? request.args.userDataDir : undefined)
-          const riskCtx: AuthorizeRiskContext = {
-            riskInput: { driverOp: 'cdp_profile_attach', cdpProfileAttach: true },
-            actionSummary: '首次挂载已登录 Chromium 配置 (CDP)',
-            ...(profileHint !== undefined || urlHint !== undefined
-              ? { ocrOrUiaSnippet: sanitizeUiText(profileHint ?? urlHint ?? '', 120) }
-              : {}),
-          }
-          await consent.authorize(agent, 'control', targetLabel, signal, riskCtx)
+        const urlHint = typeof request.args.url === 'string' ? request.args.url : undefined
+        const profileHint = typeof request.args.profile === 'string'
+          ? request.args.profile
+          : (typeof request.args.userDataDir === 'string' ? request.args.userDataDir : undefined)
+        const riskCtx: AuthorizeRiskContext = {
+          riskInput: { driverOp: 'cdp_profile_attach', cdpProfileAttach: true },
+          actionSummary: '首次挂载已登录 Chromium 配置 (CDP)',
+          ...(profileHint !== undefined || urlHint !== undefined
+            ? { ocrOrUiaSnippet: sanitizeUiText(profileHint ?? urlHint ?? '', 120) }
+            : {}),
         }
-        this.confirmedProfileSessions.set(sessionKey, currentGen)
+        await consent.authorize(agent, 'control', targetLabel, signal, riskCtx)
+        pendingProfileConfirm = true
         profileAttachHandled = true
       }
     }
@@ -402,18 +428,16 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
             ? '确认浏览器弹窗 (browser_dialog accept)'
             : `${request.toolName}: ${semanticRisk.triggerReason ?? '高风险语义操作'}`)
 
-      if (consent !== undefined && agent !== undefined) {
-        await consent.authorize(agent, 'control', targetLabel, signal, {
-          riskInput: {
-            ...semanticRiskInput,
-            ...(driverOp !== undefined ? { driverOp } : {}),
-            ...(driverOp === 'browser_dialog' ? { dialogAction: 'accept' as const } : {}),
-          },
-          actionSummary,
-          ...(ocrTextCandidate.length > 0 ? { ocrOrUiaSnippet: sanitizeUiText(ocrTextCandidate, 120) } : {}),
-        })
-      }
-    } else if (!profileAttachHandled && consent !== undefined && agent !== undefined) {
+      await consent.authorize(agent, 'control', targetLabel, signal, {
+        riskInput: {
+          ...semanticRiskInput,
+          ...(driverOp !== undefined ? { driverOp } : {}),
+          ...(driverOp === 'browser_dialog' ? { dialogAction: 'accept' as const } : {}),
+        },
+        actionSummary,
+        ...(ocrTextCandidate.length > 0 ? { ocrOrUiaSnippet: sanitizeUiText(ocrTextCandidate, 120) } : {}),
+      })
+    } else if (!profileAttachHandled) {
       await consent.authorize(
         agent,
         isReadOnly ? 'observe' : 'control',
@@ -448,6 +472,10 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
         ...(scrubbedData === undefined ? {} : { data: scrubbedData }),
         error: scrubbedText || `CDP browser tool ${request.toolName} failed`,
       }
+    }
+
+    if (pendingProfileConfirm && consent.controlGeneration(genSessionId) === currentGen) {
+      this.confirmedProfileSessions.set(sessionKey, currentGen)
     }
 
     return {

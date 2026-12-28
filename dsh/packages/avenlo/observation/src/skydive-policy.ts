@@ -141,16 +141,16 @@ function isMutatingObservationToolCall(exec: Readonly<ToolExecution>): boolean {
   return true
 }
 
-/** Accept only trusted voice/Skydive internal message sources; reject bare `kind: 'user'` and sourceless objects. */
+/** Accept only voice-final or `avenlo-voice` Skydive sources carrying non-empty `callToken` and `transcriptId`. */
 export function isTrustedSkydiveSource(source: unknown): boolean {
   if (!isPlainObject(source) || source.skydive !== true) return false
-  if (source.kind === 'avenlo-voice') return true
-  return source.kind === 'user'
-    && source.form === 'voice-final'
-    && typeof source.callToken === 'string'
+  const hasVoiceTokens = typeof source.callToken === 'string'
     && source.callToken.trim().length > 0
     && typeof source.transcriptId === 'string'
     && source.transcriptId.trim().length > 0
+  if (!hasVoiceTokens) return false
+  return source.kind === 'avenlo-voice'
+    || (source.kind === 'user' && source.form === 'voice-final')
 }
 
 function isVerifiedR2SkydiveMessage(
@@ -159,7 +159,6 @@ function isVerifiedR2SkydiveMessage(
   message: { readonly id?: unknown; readonly source: unknown },
 ): boolean {
   if (!isTrustedSkydiveSource(message.source)) return false
-  if (isPlainObject(message.source) && message.source.kind === 'avenlo-voice') return true
   const presence = (ctx as {
     get(name: string): { currentSkydiveInstruction?(sid: string, msgId: string): string | undefined } | undefined
   }).get('avenloVoicePresence')

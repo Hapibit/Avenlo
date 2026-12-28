@@ -40,4 +40,15 @@ describe('tray icon packaging', () => {
     expect(entries.map(entry => entry.size)).toEqual([...TRAY_ICON_SIZES])
     for (const entry of entries) expect(entry.png.length).toBeGreaterThan(100)
   })
+
+  it('uses the product mark in the project, application, tray and installer artwork', () => {
+    const brandSource = readFileSync(new URL('../../../packages/client/ui-avenlo-brand/src/client/Brand.tsx', import.meta.url), 'utf8')
+    const mark = brandSource.match(/AVENLO_BRAND_MARK_PATH = '([^']+)'/u)?.[1]
+    expect(mark).toBeTruthy()
+
+    for (const path of ['resources/icon.svg', 'resources/icon-windows.svg', 'resources/icon-macos.svg', 'renderer/assets/welcome-brand.svg']) {
+      const artwork = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
+      expect(artwork.match(/<path id="avenlo-mark" d="([^"]+)"/u)?.[1]).toBe(mark)
+    }
+  })
 })

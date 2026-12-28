@@ -138,6 +138,46 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(stdPluginIds.has('compaction')).toBe(true)
     expect(stdPluginIds.has(['avenlo', 'tool', 'deferral'].join('-'))).toBe(false)
 
+    const stdCompaction = stdPlugins.find(p => p['id'] === 'compaction')
+    const stdCompactionChildren = getRecordList(stdCompaction?.['config'])
+    const stdCompactionBasicCfg = stdCompactionChildren.find(p => p['id'] === 'compaction-basic')?.['config']
+    expect(isRecord(stdCompactionBasicCfg)).toBe(true)
+    const stdResolvedCompaction = resolveCompactionBasicConfig(
+      BasicCompactionEngine.Config(stdCompactionBasicCfg as never),
+    )
+    expect(stdResolvedCompaction.preCompactRatio).toBe(0.86)
+    expect(stdResolvedCompaction.includeFailedToolCalls).toBe(true)
+    expect(stdResolvedCompaction.proactiveFold).toEqual({
+      enabled: true,
+      triggerRatio: 0.82,
+      minSpanTokens: 8192,
+      minToolCalls: 6,
+      retainRecentSubtasks: 2,
+    })
+    for (const model of ['qwen3.8-omni-flash', 'qwen-plus', 'qwen-flash'] as const) {
+      const targetPolicy = resolveTargetPolicy(stdResolvedCompaction, { provider: 'aliyun-bailian', model })
+      const spec = resolveCompactSpec(targetPolicy, 1_000_000, 32_768)
+      expect(spec.thresholdTokens).toBe(160_000)
+      expect(spec.progressiveMaskTokens).toBe(128_000)
+    }
+    const stdPrunerCfg = stdCompactionChildren.find(p => p['id'] === 'tool-result-pruner')?.['config']
+    expect(isRecord(stdPrunerCfg)).toBe(true)
+    expect(resolveToolResultPrunerConfig(ToolResultPruner.Config(stdPrunerCfg as never))).toMatchObject({
+      thresholdChars: 8192,
+      headChars: 4096,
+      tailChars: 1024,
+      spillDir: 'auto',
+    })
+
+    const sessionTitleCfg = byId.get('session-title-llm')?.['config']
+    expect(sessionTitleCfg).toEqual({
+      targetWords: 5,
+      targetCjkCharacters: 10,
+      maxInputBytes: 4096,
+      maxOutputTokens: 512,
+      timeoutMs: 60000,
+    })
+
     const presetChat = byId.get('preset-chat')
     expect(presetChat).toBeDefined()
     const chatConfig = presetChat?.['config']
@@ -163,6 +203,7 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       BasicCompactionEngine.Config(chatCompactionBasicCfg as never),
     )
     expect(chatResolvedCompaction.preCompactRatio).toBe(0.86)
+    expect(chatResolvedCompaction.includeFailedToolCalls).toBe(true)
     expect(chatResolvedCompaction.proactiveFold).toEqual({
       enabled: true,
       triggerRatio: 0.82,
@@ -170,6 +211,12 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       minToolCalls: 6,
       retainRecentSubtasks: 2,
     })
+    for (const model of ['qwen3.8-omni-flash', 'qwen-plus', 'qwen-flash'] as const) {
+      const targetPolicy = resolveTargetPolicy(chatResolvedCompaction, { provider: 'aliyun-bailian', model })
+      const spec = resolveCompactSpec(targetPolicy, 1_000_000, 32_768)
+      expect(spec.thresholdTokens).toBe(160_000)
+      expect(spec.progressiveMaskTokens).toBe(128_000)
+    }
     const chatRawPolicies = getRecordList(isRecord(chatCompactionBasicCfg) ? chatCompactionBasicCfg['modelPolicies'] : undefined)
     expect(chatRawPolicies.length).toBe(6)
     for (const policy of chatRawPolicies) {
@@ -285,6 +332,7 @@ describe('web-app static preset prompts & tool-table freeze', () => {
     expect(resolvedCompaction.headroomTokens).toBe(24576)
     expect(resolvedCompaction.maxReservedCompletionTokens).toBe(32768)
     expect(resolvedCompaction.preCompactRatio).toBe(0.86)
+    expect(resolvedCompaction.includeFailedToolCalls).toBe(true)
     expect(resolvedCompaction.proactiveFold).toEqual({
       enabled: true,
       triggerRatio: 0.82,
@@ -298,19 +346,21 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       expect('retainRatio' in policy).toBe(false)
     }
     expect(resolvedCompaction.modelPolicies.length).toBe(6)
-    for (const [provider, model, contextWindow, reservedMaxTokens] of [
-      ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768],
-      ['aliyun-bailian', 'qwen-plus', 1_000_000, 32_768],
-      ['aliyun-bailian', 'qwen-flash', 1_000_000, 32_768],
-      ['aliyun-bailian', 'qwen-vl-max', 131_072, 8_192],
-      ['deepseek-official', 'deepseek-flash', 128_000, 32_768],
-      ['deepseek-official', 'deepseek-v4-flash', 128_000, 32_768],
+    for (const [provider, model, contextWindow, reservedMaxTokens, cappedThreshold, cappedMask] of [
+      ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768, 160_000, 128_000],
+      ['aliyun-bailian', 'qwen-plus', 1_000_000, 32_768, 160_000, 128_000],
+      ['aliyun-bailian', 'qwen-flash', 1_000_000, 32_768, 160_000, 128_000],
+      ['aliyun-bailian', 'qwen-vl-max', 131_072, 8_192, undefined, undefined],
+      ['deepseek-official', 'deepseek-flash', 128_000, 32_768, undefined, undefined],
+      ['deepseek-official', 'deepseek-v4-flash', 128_000, 32_768, undefined, undefined],
     ] as const) {
       const targetPolicy = resolveTargetPolicy(resolvedCompaction, { provider, model })
       const spec = resolveCompactSpec(targetPolicy, contextWindow, reservedMaxTokens)
       expect(spec.thresholdTokens).toBeGreaterThan(0)
       expect(spec.progressiveMaskTokens).toBeGreaterThan(0)
       expect(spec.progressiveMaskTokens).toBeLessThan(spec.thresholdTokens)
+      if (cappedThreshold !== undefined) expect(spec.thresholdTokens).toBe(cappedThreshold)
+      if (cappedMask !== undefined) expect(spec.progressiveMaskTokens).toBe(cappedMask)
     }
 
     const prunerCfg = compactionChildren.find(child => child['id'] === 'tool-result-pruner')?.['config']

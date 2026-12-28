@@ -14,8 +14,10 @@ import type { PetId } from '../src/types.ts'
 import {
   buildEphemeralChatSystemPrompt,
   buildEphemeralChatUserContext,
+  derivePetBackgroundSessionId,
   formatTeachingStyleHint,
   formatTemporalGroundingLine,
+  generateFallbackEphemeralChat,
   pickLowReasoningEffort,
   readCompanionAmbient,
   readCompanionLearningSignal,
@@ -23,6 +25,7 @@ import {
   readCompanionTeachingStyle,
   readMemoryDigestSummary,
   recordOptionalEphemeralMemoryCue,
+  runPetLlmFallbackStream,
   sanitizeModelFailureReason,
 } from '../src/ephemeral-chat.ts'
 
@@ -531,6 +534,96 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
         }
         await rm(dir, { recursive: true, force: true })
       }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('isolates pet background/ephemeral LLM sessionId away from root agent session across prepareCall and NO_ADAPTER fallback while separating static system from dynamic messages', async () => {
+    const ctx = new Context()
+    try {
+      const rootSessionId = brandString<import('@deepseek-ai/dsh-session').SessionId>('main-root-session-42')
+      const fakeAgent = {
+        session: { id: rootSessionId },
+        options: { provider: 'deepseek', model: 'deepseek-chat' },
+      } as never
+      const captured: Array<{
+        readonly path: 'prepared' | 'fallback'
+        readonly sessionId?: unknown
+        readonly system?: string | undefined
+        readonly messages?: unknown
+      }> = []
+      let forceNoAdapter = false
+      ctx.reflect.provide('llm', {
+        prepareCall: vi.fn(async () => {
+          if (forceNoAdapter) {
+            const err = Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' })
+            throw err
+          }
+          return {
+            config: { provider: 'deepseek', model: 'deepseek-chat' },
+            async *stream(input: { sessionId?: unknown; system?: string; messages?: unknown }) {
+              captured.push({ path: 'prepared', sessionId: input.sessionId, system: input.system, messages: input.messages })
+              yield { type: 'text-delta', text: '收到啦～' }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            },
+          }
+        }),
+        stream: vi.fn(async function * (input: { sessionId?: unknown; system?: string; messages?: unknown }) {
+          captured.push({ path: 'fallback', sessionId: input.sessionId, system: input.system, messages: input.messages })
+          yield { type: 'text-delta', text: '回退收到啦～' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }),
+      })
+
+      const sig = new AbortController().signal
+      const sysPrompt = buildEphemeralChatSystemPrompt({ petName: '大肥鱼' })
+      const userTurn1 = `${buildEphemeralChatUserContext({ nowMs: 1_700_000_000_000 })}\n在吗`
+      const userTurn2 = `${buildEphemeralChatUserContext({ nowMs: 1_700_000_600_000 })}\n今天忙吗`
+
+      // 1. Ephemeral pet chat via prepareCall uses isolated avenlo-bg:pet:ephemeral-chat bucket
+      const chat1 = await generateFallbackEphemeralChat(ctx, fakeAgent, sysPrompt, userTurn1, sig, '大肥鱼')
+      const chat2 = await generateFallbackEphemeralChat(ctx, fakeAgent, sysPrompt, userTurn2, sig, '大肥鱼')
+      expect(chat1).toEqual({ kind: 'text', text: '收到啦～' })
+      expect(chat2).toEqual({ kind: 'text', text: '收到啦～' })
+      expect(captured[0]?.sessionId).toBe('avenlo-bg:pet:ephemeral-chat')
+      expect(captured[0]?.sessionId).not.toBe(rootSessionId)
+      expect(captured[0]?.system).toBe(sysPrompt)
+      expect(captured[1]?.system).toBe(captured[0]?.system)
+
+      // 2. Background proactive and whisper buckets isolate by purpose and never reuse rootSessionId
+      await runPetLlmFallbackStream({
+        ctx,
+        agent: fakeAgent,
+        system: '静态主动开聊指令',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '动态上下文A' }] }],
+        budgets: [256],
+        signal: sig,
+        backgroundPermit: { kind: 'pet-proactive', sessionId: rootSessionId, alreadyAcquired: true },
+      })
+      expect(captured[2]?.sessionId).toBe('avenlo-bg:pet:pet-proactive')
+      expect(captured[2]?.sessionId).not.toBe(rootSessionId)
+      expect(captured[2]?.system).toBe('静态主动开聊指令')
+
+      // 3. NO_ADAPTER fallback stream also enforces isolated pet-whisper bucket
+      forceNoAdapter = true
+      await runPetLlmFallbackStream({
+        ctx,
+        agent: fakeAgent,
+        system: '静态碎碎念指令',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '{"recent":"coding"}' }] }],
+        budgets: [256],
+        signal: sig,
+        backgroundPermit: { kind: 'pet-whisper', sessionId: rootSessionId, alreadyAcquired: true },
+      })
+      expect(captured[3]?.path).toBe('fallback')
+      expect(captured[3]?.sessionId).toBe('avenlo-bg:pet:pet-whisper')
+      expect(captured[3]?.sessionId).not.toBe(rootSessionId)
+
+      // 4. Collision guard never echoes an identical originSessionId
+      expect(derivePetBackgroundSessionId('ephemeral-chat', 'avenlo-bg:pet:ephemeral-chat')).toBe(
+        'avenlo-bg:pet:ephemeral-chat:isolated',
+      )
     } finally {
       await ctx.fiber.dispose()
     }

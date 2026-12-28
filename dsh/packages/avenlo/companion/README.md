@@ -59,6 +59,8 @@ Owners use `readDayPlan` to read the complete plan for a date from the same Stor
 
 The current task provider serves root conversations. Official forks may inherit older runtime-context snapshots through completed-turn history. Current projections and inherited history retain their respective sources and observation times.
 
+Companion governance restricts companion, pet, QQ, widget, and voice tools for freshly spawned subagents. It leaves the tool registry intact for providers that inherit the parent context, including a fork created before its parent completes a turn. Agent resume and plugin reload recover the provider from the child's saved startup descriptor.
+
 <a id="persona-and-simulated-state"></a>
 ## Persona and simulated state
 

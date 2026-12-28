@@ -403,8 +403,8 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(screenDef?.name).toBe('avenlo_observe_screen')
     // Read-only backend (no performAction) does not register avenlo_observe_act.
     expect(actDef).toBeUndefined()
-    expect(typeof winDef?.isConcurrencySafe).toBe('undefined')
-    expect(typeof screenDef?.isConcurrencySafe).toBe('undefined')
+    expect(winDef?.isConcurrencySafe?.({})).toBe(true)
+    expect(screenDef?.isConcurrencySafe?.({})).toBe(true)
     expect(winDef?.timeoutMs).toBeUndefined()
     expect(screenDef?.timeoutMs).toBeUndefined()
 

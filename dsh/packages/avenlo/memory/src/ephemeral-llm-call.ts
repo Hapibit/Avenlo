@@ -10,7 +10,31 @@ import type {
   ReasoningEffortId,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { isAbortError, isErrorCode } from './internal-helpers.ts'
+
+/** 后台临时记忆模型调用的用途分桶（决定独立 KV-Cache 路由桶，绝不复用主会话 `sessionId`）。 */
+export type MemoryBackgroundCallPurpose =
+  | 'consolidate'
+  | 'consolidate-pet'
+  | 'review'
+  | 'index'
+  | 'rerank'
+  | 'background'
+
+/**
+ * 为后台记忆 LLM 调用派生按用途隔离的 `sessionId`，避免污染主会话上游 Prompt Cache 路由桶，
+ * 同时让同用途的稳定 `system` 前缀在独立桶内复用前缀缓存。
+ */
+export function deriveMemoryBackgroundSessionId(
+  purpose: MemoryBackgroundCallPurpose = 'background',
+  originSessionId?: SessionId,
+): SessionId {
+  const candidate = SessionId(`avenlo-bg:memory:${purpose}`)
+  return originSessionId !== undefined && candidate === originSessionId
+    ? SessionId(`avenlo-bg:memory:${purpose}:isolated`)
+    : candidate
+}
 
 /** Avenlo 记忆后台巩固、索引扩写与精排使用的辅助模型任务槽位定义。 */
 export const MEMORY_AUXILIARY_TASK = {
@@ -89,7 +113,9 @@ function createTimeoutState(): { expired: boolean } {
 export async function runBoundedEphemeralLlmCall(options: {
   readonly ctx: Context
   readonly agent: Agent
+  readonly system?: string
   readonly prompt: string
+  readonly purpose?: MemoryBackgroundCallPurpose
   readonly maxOutputTokens: number
   readonly maxResponseChars: number
   readonly timeoutMs: number
@@ -111,7 +137,9 @@ export async function runBoundedEphemeralLlmCall(options: {
   const {
     ctx,
     agent,
+    system = '',
     prompt,
+    purpose = 'background',
     maxOutputTokens,
     maxResponseChars,
     timeoutMs,
@@ -208,14 +236,15 @@ export async function runBoundedEphemeralLlmCall(options: {
     }
 
     const { provider, model } = route
+    const bgSessionId = deriveMemoryBackgroundSessionId(purpose, agent.session.id)
     const messages = [
       createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] }),
     ]
     const fallbackStream = () => llm.stream({
       provider,
       model,
-      sessionId: agent.session.id,
-      system: '',
+      sessionId: bgSessionId,
+      system,
       maxTokens: maxOutputTokens,
       messages,
       signal: combinedSignal,
@@ -234,8 +263,8 @@ export async function runBoundedEphemeralLlmCall(options: {
           )
           stream = prepared.stream({
             ...prepared.config,
-            sessionId: agent.session.id,
-            system: '',
+            sessionId: bgSessionId,
+            system,
             messages,
             signal: combinedSignal,
           })
@@ -291,7 +320,11 @@ export async function runBoundedEphemeralLlmCall(options: {
         throw error
       }
       if (isErrorCode(error, 'INVALID_PREPARED_CALL')) {
-        logContextDebug(ctx, 'avenlo-memory: prepared call config mismatch: %s', error)
+        logContextDebug(ctx, 'avenlo-memory: prepared call config mismatch: %s', {
+          originSessionId: agent.session.id,
+          bgSessionId,
+          error,
+        })
         if (throwOnStreamError) throw error
         return { status: 'config-mismatch' }
       }
@@ -299,7 +332,11 @@ export async function runBoundedEphemeralLlmCall(options: {
         if (throwOnStreamError) throw error
         return { status: 'timeout' }
       }
-      logContextDebug(ctx, 'avenlo-memory: bounded ephemeral stream failed: %s', error)
+      logContextDebug(ctx, 'avenlo-memory: bounded ephemeral stream failed: %s', {
+        originSessionId: agent.session.id,
+        bgSessionId,
+        error,
+      })
       if (throwOnStreamError) throw error
       return { status: 'error' }
     }

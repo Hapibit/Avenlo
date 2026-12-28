@@ -128,6 +128,7 @@ import {
 import ToolResultPruner from '../packages/compaction/compaction-tool-result-pruner/src/index.ts'
 import { estimateTextTokens as estimateTokenMeterTextTokens } from '../packages/llm/token-meter/src/estimate.ts'
 import { compactToolInputSchema } from '../packages/mcp/mcp-client/src/schema-compact.ts'
+import { EXPERIENCE_TOOL_NAME, findUnexpectedPresetTools } from './avenlo-gates/preset-tool-scope.ts'
 import { findBundlePrivacyLockViolationsFromYaml } from './avenlo-gates/repo-wiring.ts'
 import { createBenchSession } from './eval-compaction-probes-harness.ts'
 
@@ -241,17 +242,6 @@ export interface AvenloOfflineEvalReport {
 const DEFAULT_DSH_ROOT = resolve(import.meta.dirname, '..')
 
 const SHIPPED_PRESETS: readonly RealMountedPresetId[] = ['standard', 'chat', 'ptc', 'cordis', 'minimal']
-
-const STANDARD_ALLOWED_AVENLO_TOOLS: ReadonlySet<string> = new Set([
-  'avenlo_memory_search',
-  'avenlo_memory_remember',
-  'avenlo_memory_correct',
-  'avenlo_kb_outline',
-  'avenlo_kb_search',
-  'avenlo_kb_read',
-  'avenlo_kb_status',
-  'avenlo_kb_sync',
-])
 
 const RETIRED_DYNAMIC_TOOL_NAME = 'avenlo_tools_search'
 const RETIRED_PRACTICE_PREFIX = ['avenlo', 'practice'].join('_')
@@ -487,9 +477,7 @@ export async function measureRealMountedToolOverhead(
           const avenloToolNames = avenloSchemas.map(s => s.name).sort()
           const avenloSchemaBytes = avenloSchemas.reduce((acc, s) => acc + jsonSchemaBytes(s), 0)
           const avenloEstimatedTokens = estimateToolSchemasTokens(avenloSchemas)
-          const chatOnlyLeakToolNames = presetName === 'chat'
-            ? []
-            : avenloToolNames.filter(name => !STANDARD_ALLOWED_AVENLO_TOOLS.has(name))
+          const chatOnlyLeakToolNames = findUnexpectedPresetTools(presetName, avenloToolNames)
           const retiredToolNames = toolNames.filter(isRetiredToolName)
           captured.set(presetName, {
             preset: presetName,
@@ -757,11 +745,11 @@ function createEvalTasks(
           `retired tools leaked: ${SHIPPED_PRESETS.map(p => `${p}=[${presetOverheads[p].retiredToolNames.join(',')}]`).join(' ')}`,
         )
         assertCondition(
-          std.chatOnlyLeakToolNames.length === 0,
-          `standard leaked chat-only Avenlo tools: [${std.chatOnlyLeakToolNames.join(', ')}]`,
+          SHIPPED_PRESETS.every(preset => presetOverheads[preset].chatOnlyLeakToolNames.length === 0),
+          `chat-only Avenlo tools leaked: ${SHIPPED_PRESETS.map(p => `${p}=[${presetOverheads[p].chatOnlyLeakToolNames.join(',')}]`).join(' ')}`,
         )
         for (const requiredCore of [
-          'avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct',
+          'avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', EXPERIENCE_TOOL_NAME,
           'avenlo_kb_outline', 'avenlo_kb_search', 'avenlo_kb_read',
           'read', 'edit', 'grep', 'glob', shellTool,
         ]) {

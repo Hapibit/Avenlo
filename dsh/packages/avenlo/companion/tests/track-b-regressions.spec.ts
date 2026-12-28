@@ -384,6 +384,13 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
       sig,
     )
 
+    // Seed a prior diary so active-user schedule evolution is due alongside dayplan and diary.
+    await store.applyLife(
+      { kind: 'diary', date: '2026-11-19', text: '前一天互动记录', moodLabel: '平静' },
+      { human: true },
+      sig,
+    )
+
     const evening = localMs(2026, 11, 20, 22, 0)
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())

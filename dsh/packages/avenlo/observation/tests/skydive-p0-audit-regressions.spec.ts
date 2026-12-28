@@ -370,7 +370,7 @@ describe('Skydive P0/P1 blind-audit TDD regressions', () => {
       }
 
       agent.followup(createUserMessage({
-        source: { kind: 'avenlo-voice', skydive: true },
+        source: { kind: 'avenlo-voice', skydive: true, callToken: 'p0-tok-1', transcriptId: 'p0-tr-1' },
         content: [{ type: 'text', text: '点击搜索框输入 hello' }],
       }))
       await agent.whenIdle()

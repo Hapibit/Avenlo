@@ -30,6 +30,48 @@ export interface CompanionScheduleTriggerResult {
 /** 为晚间日记与睡前记忆巩固保留的每日后台令牌安全底线。 */
 export const NIGHTLY_DIARY_DREAM_RESERVED_TOKENS = 4_000
 
+/** 触发月度回顾所需的当月最少真实日记篇数（杜绝 0 日记空跑）。 */
+export const MIN_MONTHLY_REVIEW_DIARIES = 3
+
+/** 默认 24h 作息设置在无显著作息漂移时的自主演化最小间隔（72 小时 / 3 天）。 */
+export const MIN_AUTONOMOUS_SCHEDULE_EVOLVE_HOURS = 72
+
+/** 根据近 7 天脱敏节律检测是否与当前作息出现 >= 2 小时的真实起居漂移。 */
+export function detectScheduleRhythmDrift(
+  schedule: { readonly wakeHour: number; readonly sleepHour: number },
+  rhythm: {
+    readonly sampleDays: number
+    readonly activeStartHour: number | null
+    readonly activeEndHour: number | null
+  } | undefined,
+): boolean {
+  if (rhythm === undefined || rhythm.sampleDays < 2) return false
+  const wakeDrift = rhythm.activeStartHour === null ? 0 : Math.abs(rhythm.activeStartHour - schedule.wakeHour)
+  const normSleep = schedule.sleepHour < 6 ? schedule.sleepHour + 24 : schedule.sleepHour
+  const sleepDrift = rhythm.activeEndHour === null
+    ? 0
+    : Math.abs((rhythm.activeEndHour < 6 ? rhythm.activeEndHour + 24 : rhythm.activeEndHour) - normSleep)
+  return wakeDrift >= 2 || sleepDrift >= 2
+}
+
+function resolveEffectiveScheduleEvolveHours(rawEvolveHours: number, hasScheduleDrift: boolean): number {
+  const rawEvolve = Number.isFinite(rawEvolveHours) ? rawEvolveHours : 24
+  const clamped = Math.min(168, Math.max(4, Math.trunc(rawEvolve)))
+  if (clamped === 24 && !hasScheduleDrift) return MIN_AUTONOMOUS_SCHEDULE_EVOLVE_HOURS
+  return clamped
+}
+
+function hasScheduleEvolutionSignal(
+  overview: LifeSchedulerSnapshot,
+  lastScheduleAt: number,
+  latestSessionActivityAt: number,
+  hasScheduleDrift: boolean,
+): boolean {
+  if (hasScheduleDrift) return true
+  const latestActivityAt = Math.max(overview.latestActivityAt ?? 0, latestSessionActivityAt)
+  return latestActivityAt > lastScheduleAt
+}
+
 const NON_CRITICAL_ESTIMATED_TOKENS: Readonly<Partial<Record<CompanionScheduleSlot, number>>> = {
   schedule: 1_024,
   dayplan: 2_048,
@@ -304,8 +346,13 @@ export function computeNextLifeWakeupAt(params: {
   readonly dreamRetryBySession?: ReadonlyMap<string, { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }>
   readonly checkCooldownUntil: number
   readonly bootGraceUntil: number
+  readonly latestSessionActivityAt?: number
+  readonly hasScheduleDrift?: boolean
 }): number | null {
-  const { safeNow, today, tomorrow, overview, slotFailureCooldowns, dreamRetryBySession, checkCooldownUntil, bootGraceUntil } = params
+  const {
+    safeNow, today, tomorrow, overview, slotFailureCooldowns, dreamRetryBySession,
+    checkCooldownUntil, bootGraceUntil, latestSessionActivityAt = 0, hasScheduleDrift = false,
+  } = params
   const settings = overview.settings
   const d = new Date(safeNow)
   const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
@@ -319,23 +366,24 @@ export function computeNextLifeWakeupAt(params: {
   }
   const candidates: number[] = []
   if (settings.scheduleEnabled) {
-    const rawEvolve = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
-    const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawEvolve)))
+    const evolveHours = resolveEffectiveScheduleEvolveHours(settings.scheduleEvolveHours, hasScheduleDrift)
     const rawWake = Number.isFinite(overview.schedule.wakeHour) ? overview.schedule.wakeHour : 9
     const wakeHour = Math.min(23, Math.max(0, Math.trunc(rawWake)))
     const lastScheduleAt = overview.schedule.source === builtinLifeSource
       ? 0
       : Math.max(overview.schedule.evolvedAt, overview.schedule.updatedAt)
-    if (evolveHours < 24) {
-      candidates.push(clampWithCooldown('schedule', lastScheduleAt === 0 ? safeNow : Math.max(safeNow, lastScheduleAt + evolveHours * 3_600_000)))
-    } else if (evolveHours === 24) {
-      const dueAt = lastScheduleAt !== 0 && localDay(lastScheduleAt) === today
-        ? atLocalHour(startOfTomorrow, wakeHour)
-        : Math.max(safeNow, atLocalHour(startOfToday, wakeHour))
-      candidates.push(clampWithCooldown('schedule', dueAt))
-    } else {
-      const nextInterval = lastScheduleAt === 0 ? safeNow : lastScheduleAt + evolveHours * 3_600_000
-      candidates.push(clampWithCooldown('schedule', Math.max(safeNow, nextInterval, atLocalHour(startOfToday, wakeHour))))
+    if (hasScheduleEvolutionSignal(overview, lastScheduleAt, latestSessionActivityAt, hasScheduleDrift)) {
+      if (evolveHours < 24) {
+        candidates.push(clampWithCooldown('schedule', lastScheduleAt === 0 ? safeNow : Math.max(safeNow, lastScheduleAt + evolveHours * 3_600_000)))
+      } else if (evolveHours === 24) {
+        const dueAt = lastScheduleAt !== 0 && localDay(lastScheduleAt) === today
+          ? atLocalHour(startOfTomorrow, wakeHour)
+          : Math.max(safeNow, atLocalHour(startOfToday, wakeHour))
+        candidates.push(clampWithCooldown('schedule', dueAt))
+      } else {
+        const nextInterval = lastScheduleAt === 0 ? safeNow : lastScheduleAt + evolveHours * 3_600_000
+        candidates.push(clampWithCooldown('schedule', Math.max(safeNow, nextInterval, atLocalHour(startOfToday, wakeHour))))
+      }
     }
   }
   if (settings.dayplanEnabled) {
@@ -363,7 +411,8 @@ export function computeNextLifeWakeupAt(params: {
       candidates.push(clampWithCooldown('review-weekly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
     }
     const monthlyKey = periodKey('monthly', today)
-    if (!overview.hasReview('monthly', monthlyKey)) {
+    const monthlyDiaryCount = overview.countDiariesInMonth?.(monthlyKey) ?? 0
+    if (!overview.hasReview('monthly', monthlyKey) && monthlyDiaryCount >= MIN_MONTHLY_REVIEW_DIARIES) {
       const dayDelta = Math.max(0, settings.reviewMonthlyDay - d.getDate())
       const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
       candidates.push(clampWithCooldown('review-monthly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
@@ -386,20 +435,24 @@ export function buildDueScheduleCandidates(params: {
   readonly today: string
   readonly tomorrow: string
   readonly settings: LifeSettings
+  readonly latestSessionActivityAt?: number
+  readonly hasScheduleDrift?: boolean
 }): readonly DueScheduleCandidate[] {
-  const { safeNow, today, tomorrow, settings } = params
+  const { safeNow, today, tomorrow, settings, latestSessionActivityAt = 0, hasScheduleDrift = false } = params
   const localDate = new Date(safeNow)
   const hour = localDate.getHours()
   const isoWeekday = toIsoWeekday(localDate.getDay())
   const dayOfMonth = localDate.getDate()
   const isScheduleDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
-    const rawHours = Number.isFinite(currentSettings.scheduleEvolveHours) ? currentSettings.scheduleEvolveHours : 24
-    const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawHours)))
+    const evolveHours = resolveEffectiveScheduleEvolveHours(currentSettings.scheduleEvolveHours, hasScheduleDrift)
     const rawWake = Number.isFinite(currentOverview.schedule.wakeHour) ? currentOverview.schedule.wakeHour : 9
     const wakeHour = Math.min(23, Math.max(0, Math.trunc(rawWake)))
     const lastScheduleAt = currentOverview.schedule.source === builtinLifeSource
       ? 0
       : Math.max(currentOverview.schedule.evolvedAt, currentOverview.schedule.updatedAt)
+    if (!hasScheduleEvolutionSignal(currentOverview, lastScheduleAt, latestSessionActivityAt, hasScheduleDrift)) {
+      return false
+    }
     if (evolveHours < 24) return lastScheduleAt === 0 || safeNow - lastScheduleAt >= evolveHours * 3_600_000
     if (evolveHours === 24) return hour >= wakeHour && (lastScheduleAt === 0 || localDay(lastScheduleAt) !== today)
     return hour >= wakeHour && (lastScheduleAt === 0 || safeNow - lastScheduleAt >= evolveHours * 3_600_000)
@@ -424,10 +477,11 @@ export function buildDueScheduleCandidates(params: {
   const isMonthlyReviewDue = (currentOverview: LifeSchedulerSnapshot, currentSettings: LifeSettings): boolean => {
     const windowReached = dayOfMonth > currentSettings.reviewMonthlyDay
       || (dayOfMonth === currentSettings.reviewMonthlyDay && hour >= currentSettings.diaryHour)
-    return windowReached && !currentOverview.hasReview('monthly', monthlyKey)
+    if (!windowReached || currentOverview.hasReview('monthly', monthlyKey)) return false
+    const monthlyDiaryCount = currentOverview.countDiariesInMonth?.(monthlyKey) ?? 0
+    return monthlyDiaryCount >= MIN_MONTHLY_REVIEW_DIARIES
   }
-  const rawScheduleHours = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
-  const scheduleEvolveHours = Math.min(168, Math.max(4, Math.trunc(rawScheduleHours)))
+  const scheduleEvolveHours = resolveEffectiveScheduleEvolveHours(settings.scheduleEvolveHours, hasScheduleDrift)
   const scheduleMarker = scheduleEvolveHours < 24 ? `schedule:${today}:${String(Math.floor(hour / scheduleEvolveHours))}` : `schedule:${today}`
   return [
     { slot: 'schedule', enabled: settings.scheduleEnabled, marker: scheduleMarker, kind: 'schedule', targetDate: today, isDue: isScheduleDue },

@@ -7,7 +7,12 @@ import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { type BudgetLedger, estimateMemoryTokenCount, reserveBackgroundExtraCall } from './budget-ledger.ts'
-import { type BoundedEphemeralLlmResult, logContextDebug, runBoundedEphemeralLlmCall } from './ephemeral-llm-call.ts'
+import {
+  type BoundedEphemeralLlmResult,
+  type MemoryBackgroundCallPurpose,
+  logContextDebug,
+  runBoundedEphemeralLlmCall,
+} from './ephemeral-llm-call.ts'
 import { refuseSecrets } from './evolution.ts'
 import {
   computeRecordRevisionHash, evictMapHead, extractJsonArrayFromText, isAbortError, isPlainRecord, pickDefined,
@@ -33,10 +38,23 @@ export type ModelRerankDiagnosticReason =
   | 'unavailable'
   | 'not-applicable'
 
+const MODEL_INDEX_SYSTEM_PROMPT = [
+  '你是离线记忆索引构建器。请为下面每条长期记忆生成中英文同义检索别名（aliases）、领域标签（tags）和不超过 40 字的检索摘要（summary）。',
+  '严格要求：只输出合法 JSON 数组，不要输出解释文字。格式：[{"id":"原ID","summary":"简短摘要","aliases":["中英文同义表达或口语触发词"],"tags":["主题标签"]}]。',
+  '严禁捏造原文不存在的新事实或保留任何敏感凭据。',
+].join('\n')
+
+const LISTWISE_RERANK_SYSTEM_PROMPT = [
+  '你是长期记忆语义精排器。请根据用户查询与给定数量上限，从候选记忆中选出最相关的条目，按相关性从高到低排序。',
+  '严格要求：只输出编号组成的合法 JSON 数组（例如 [3, 1, 5]），不要输出任何解释或编造编号。',
+].join('\n')
+
 function runBoundedEphemeralText(params: {
   readonly ctx: Context
   readonly agent: Agent
+  readonly system: string
   readonly prompt: string
+  readonly purpose: MemoryBackgroundCallPurpose
   readonly maxOutputTokens: number
   readonly timeoutMs: number
   readonly signal: AbortSignal
@@ -117,13 +135,7 @@ export async function enrichMemoryCardsWithModel(options: {
   const lines = candidates.map((row, idx) =>
     `[${String(idx + 1)}] id=${row.id} domain=${row.domain ?? 'daily'} kind=${row.kind ?? row.category} text=${row.text.replaceAll(/\s+/gu, ' ').slice(0, 180)}`,
   )
-  const prompt = [
-    '你是离线记忆索引构建器。请为下面每条长期记忆生成中英文同义检索别名（aliases）、领域标签（tags）和不超过 40 字的检索摘要（summary）。',
-    '严格要求：只输出合法 JSON 数组，不要输出解释文字。格式：[{"id":"原ID","summary":"简短摘要","aliases":["中英文同义表达或口语触发词"],"tags":["主题标签"]}]。',
-    '严禁捏造原文不存在的新事实或保留任何敏感凭据。',
-    '',
-    ...lines,
-  ].join('\n')
+  const userPrompt = lines.join('\n')
 
   const recordFailures = (succeededIds: ReadonlySet<string>) => {
     if (failedAttempts === undefined || signal.aborted) return
@@ -146,7 +158,10 @@ export async function enrichMemoryCardsWithModel(options: {
   }
 
   const storeDirectory = dirname(store.getRuntimeDb().getDbPath())
-  const estimatedCost = estimateMemoryTokenCount(prompt) + 768
+  const estimatedCost =
+    estimateMemoryTokenCount(MODEL_INDEX_SYSTEM_PROMPT)
+    + estimateMemoryTokenCount(userPrompt)
+    + 768
   const budgetReservation = reserveBackgroundExtraCall({
     ctx,
     store,
@@ -157,7 +172,9 @@ export async function enrichMemoryCardsWithModel(options: {
   const outcome = await runBoundedEphemeralText({
     ctx,
     agent,
-    prompt,
+    system: MODEL_INDEX_SYSTEM_PROMPT,
+    prompt: userPrompt,
+    purpose: 'index',
     maxOutputTokens: 768,
     timeoutMs: 15_000,
     signal,
@@ -311,20 +328,24 @@ export async function rerankRecallCandidates(options: {
     const compactList = pool.map((row, idx) =>
       `[${String(idx + 1)}] (${row.domain ?? 'daily'}/${row.kind ?? row.category}) ${row.text.replaceAll(/\s+/gu, ' ').slice(0, 100)}`,
     )
-    const prompt = [
+    const userPrompt = [
       `用户查询：${query.slice(0, 240)}`,
-      `请从以下候选记忆中选出最相关的最多 ${String(limit)} 条，按相关性从高到低排序。`,
-      '只输出编号组成的合法 JSON 数组（例如 [3, 1, 5]），不要输出任何解释或编造编号。',
+      `最多选出：${String(limit)} 条`,
       ...compactList,
     ].join('\n')
-    const listwiseCost = estimateMemoryTokenCount(prompt) + 120
+    const listwiseCost =
+      estimateMemoryTokenCount(LISTWISE_RERANK_SYSTEM_PROMPT)
+      + estimateMemoryTokenCount(userPrompt)
+      + 120
     if (!reserveAttempt('listwise', listwiseCost)) {
       return { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: 'skipped-budget' }
     }
     const outcome = await runBoundedEphemeralText({
       ctx,
       agent,
-      prompt,
+      system: LISTWISE_RERANK_SYSTEM_PROMPT,
+      prompt: userPrompt,
+      purpose: 'rerank',
       maxOutputTokens: 120,
       timeoutMs: 2_500,
       signal,

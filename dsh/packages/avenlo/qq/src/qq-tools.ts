@@ -363,19 +363,16 @@ export function createQqDesktopToolDefinitions(
 ): [QqDesktopToolDefinition, QqDesktopToolDefinition] {
   const listContactsTool: QqDesktopToolDefinition = {
     name: QQ_LIST_CONTACTS_TOOL_NAME,
-    description:
-      '仅用于通过已连接 QQ 收发聊天消息或查联系人；严禁用于发邮件/QQ邮箱/QQ音乐/QQ空间/查本地文件。'
-      + '列出已同步的 QQ 好友、QQ 群与近期 QQ 聊天会话列表（仅主人桌面主会话可用）。'
-      + '支持按关键词搜索、按 private/group 筛选，并可在网关已连接时传 sync=true 实时刷新好友和群列表。',
+    description: '列出已同步 QQ 好友/群/近期会话（仅限已连接 QQ，非邮件/音乐/空间/本地文件）；支持关键词、类型筛选与 sync=true 实时刷新。',
     timeoutMs: 10_000,
     isConcurrencySafe: () => true,
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '可选筛选关键词（按备注、昵称、群名或 QQ/群号模糊匹配）。' },
-        type: { type: 'string', enum: ['all', 'private', 'group'], description: '可选类型筛选：all（默认）/ private / group。' },
-        sync: { type: 'boolean', description: '为 true 时先从在线 QQ 网关同步最新好友和群列表再返回。' },
-        limit: { type: 'integer', description: '最多返回的会话条数（1–100，默认 30）。' },
+        query: { type: 'string', description: '按备注/昵称/群名/QQ 号模糊筛选。' },
+        type: { type: 'string', enum: ['all', 'private', 'group'], description: 'all（默认）/ private / group。' },
+        sync: { type: 'boolean', description: 'true 时先从在线网关同步最新列表。' },
+        limit: { type: 'integer', description: '返回上限（1–100，默认 30）。' },
       },
       additionalProperties: false,
     },
@@ -442,22 +439,18 @@ export function createQqDesktopToolDefinitions(
 
   const sendTool: QqDesktopToolDefinition = {
     name: QQ_SEND_TOOL_NAME,
-    description:
-      '仅用于通过已连接 QQ 收发聊天消息或查联系人；严禁用于发邮件/QQ邮箱/QQ音乐/QQ空间/查本地文件。'
-      + '代表主人在桌面主会话中向指定 QQ 好友或 QQ 群发送一条消息（仅主人桌面主会话可用）。'
-      + '仅主人本人与已加入 QQ 白名单的联系人/群可直接发送；其他非白名单目标会弹出人工确认卡，无确认提供方时拦截。'
-      + '发送前校验网关在线、非紧急静音、未屏蔽与频控，并写入 QQ 聊天记录（可先用 avenlo_qq_list_contacts 查询目标）。',
+    description: '向指定 QQ 好友/群发消息（仅限已连接 QQ，非邮件/空间/本地文件；可先用 avenlo_qq_list_contacts 查目标）。主人与白名单目标直发，非白名单弹确认卡（无确认方则拦截）。',
     parameters: {
       type: 'object',
       properties: {
-        target_type: { type: 'string', enum: ['private', 'group'], description: '发送目标类型：private（私聊好友）或 group（群聊）。' },
+        target_type: { type: 'string', enum: ['private', 'group'], description: 'private（好友）或 group（群）。' },
         target_id: {
           type: 'string',
-          description: '目标 QQ 号或 QQ 群号（5–19 位纯数字且不能以 0 开头，或 6–64 位 [A-Za-z0-9_-] OpenID；可先调用 avenlo_qq_list_contacts 获取）。',
+          description: 'QQ/群号（5–19 位非 0 开头数字或 6–64 位 OpenID）。',
         },
         text: {
           type: 'string',
-          description: `要发送的文本消息内容（非空，最多 ${MAX_MANUAL_TEXT_CHARS} 字；支持 [旺柴]、[狗头] 等常见 QQ 表情标签）。`,
+          description: `文本内容（非空，<= ${MAX_MANUAL_TEXT_CHARS} 字，支持常见 QQ 表情标签）。`,
         },
       },
       required: ['target_type', 'target_id', 'text'],

@@ -793,6 +793,31 @@ captureWatchFrame(options: { readonly sessionId: string readonly target?: string
 
 Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/observation/src/types.ts)
 
+<a id="ctxavenloknowledge--kbturncoordinationservice"></a>
+
+### `ctx.avenloKnowledge` — `KbTurnCoordinationService`
+
+Read-only service contract provided on Cordis `ctx.avenloKnowledge` for sibling Host plugins.
+
+```ts cordis-catalog
+/**
+ * Return whether KB search or read returned evidence in the active turn of a session.
+ * @param sessionId - Target session identifier to query.
+ * @returns `true` when KB retrieval is active in the current turn of `sessionId`.
+ */
+hasActiveKbTurnContext(sessionId: string): boolean
+
+/**
+ * Return whether candidate text reproduces or lightly paraphrases a recent KB excerpt in a session.
+ * @param sessionId - Target session identifier whose recent KB excerpt ring is inspected.
+ * @param candidateText - Candidate memory or cue text to check for KB echo overlap.
+ * @returns `true` when `candidateText` echoes a recent KB excerpt from `sessionId`.
+ */
+matchesRecentKbExcerpt(sessionId: string, candidateText: string): boolean
+```
+
+Source: [`packages/avenlo/knowledge/src/turn-coordination.ts`](../../packages/avenlo/knowledge/src/turn-coordination.ts)
+
 <a id="ctxavenloknowledgeui--knowledgeuiremote"></a>
 
 ### `ctx.avenloKnowledgeUi` — `KnowledgeUiRemote`
@@ -2881,6 +2906,23 @@ Broadcast when an opt-in scheduled companion diary or dayplan commits cleanly.
 ```
 
 Source: [`packages/avenlo/plugin-state/src/avenlo-events.ts`](../../packages/avenlo/plugin-state/src/avenlo-events.ts)
+
+<a id="avenlocompanion-relationship-changed--emit"></a>
+
+#### `avenlo/companion-relationship-changed` — emit
+
+Broadcast once per stage/milestone advancement when persisted companion state progresses the relationship.
+
+```ts cordis-catalog
+/**
+ * Broadcast once per stage/milestone advancement when persisted companion state progresses the relationship.
+ * @param event - Current relationship stage index/id/label, score, companion days, and unlocked milestone IDs.
+ * @mode emit
+ */
+'avenlo/companion-relationship-changed'(event: { readonly stageId: string readonly stageIndex: number readonly stageLabel: string readonly score: number readonly companionDays: number readonly unlockedMilestoneIds: readonly string[] }): void
+```
+
+Source: [`packages/avenlo/companion/src/index.ts`](../../packages/avenlo/companion/src/index.ts)
 
 <a id="avenlocompanion-updated--emit"></a>
 

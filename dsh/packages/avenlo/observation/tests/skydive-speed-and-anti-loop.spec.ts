@@ -75,7 +75,7 @@ function systemText(call: GenerateOptions): string {
 
 function skydiveMessage(text = '点一下按钮') {
   return createUserMessage({
-    source: { kind: 'avenlo-voice', skydive: true },
+    source: { kind: 'avenlo-voice', skydive: true, callToken: 'speed-tok-1', transcriptId: 'speed-tr-1' },
     content: [{ type: 'text', text }],
   })
 }

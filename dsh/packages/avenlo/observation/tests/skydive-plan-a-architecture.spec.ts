@@ -445,7 +445,7 @@ describe('Plan A Skydive fast architecture (observation)', () => {
 
     // Turn 1 with non-matching plain text ("玩 2048") under tool deferral MUST eagerly see & execute GUI tools in Skydive.
     agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'plan-a-tok-1', transcriptId: 'plan-a-tr-1' },
       content: [{ type: 'text', text: '玩 2048' }],
     }))
     await agent.whenIdle()
@@ -647,7 +647,7 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     }))).toBe(false)
 
     agent.followup(createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
+      source: { kind: 'avenlo-voice', skydive: true, callToken: 'plan-a-tok-2', transcriptId: 'plan-a-tr-2' },
       content: [{ type: 'text', text: '开始玩 2048' }],
     }))
     await agent.whenIdle()

@@ -15,7 +15,7 @@ import {
   MEMORY_REVIEW_INSTRUCTION, type ObserveSessionEvents,
 } from './remote-ops.ts'
 import { verifyLocalCardEditDiffs } from './store-policy.ts'
-import { normalizeMemoryExpiryInput } from './store-lifecycle.ts'
+import { inheritRecordMetadata, normalizeMemoryExpiryInput } from './store-lifecycle.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
 import type { CreateProspectiveTriggerInput, ProspectiveTrigger } from './prospective-memory.ts'
@@ -332,7 +332,15 @@ export class MemoryUiRemote extends TypertRemoteService {
     const { combined, view } = this.control(agent, signal)
     const listing = this.store.listApproved(view).slice(0, 80)
       .map((record, index) => `${index + 1}. [${record.category}] ${record.text}`).join('\n').slice(0, 6000)
-    return { text: await backgroundText(this.ctx, agent, `${MEMORY_REVIEW_INSTRUCTION}\n\n当前可见的长期记忆：\n${listing || '（空）'}`, combined) }
+    return {
+      text: await backgroundText(
+        this.ctx,
+        agent,
+        `当前可见的长期记忆：\n${listing || '（空）'}`,
+        combined,
+        { system: MEMORY_REVIEW_INSTRUCTION, purpose: 'review' },
+      ),
+    }
   }
 
   /**
@@ -414,6 +422,7 @@ export class MemoryUiRemote extends TypertRemoteService {
       ...this.input(agent, text, old.category, old.scope, expiresAt),
       replaces: old.id,
       ...pickDefined({ evolutionIntent }),
+      ...inheritRecordMetadata(old),
     }
     return needsSensitiveConfirmation(text)
       ? this.host.write(input, view, { agent, signal: combined, view }, true)
@@ -475,7 +484,11 @@ export class MemoryUiRemote extends TypertRemoteService {
     const { combined, view } = this.control(agent, signal)
     const old = this.store.get(id, view)
     if (old === undefined) throw new Error('memory: 当前条目已失效或不可见。')
-    const input = { ...this.input(agent, old.text, old.category, this.scope(kind, view), old.expiresAt), replaces: id }
+    const input: MemoryProposal = {
+      ...this.input(agent, old.text, old.category, this.scope(kind, view), old.expiresAt),
+      replaces: id,
+      ...inheritRecordMetadata(old),
+    }
     const crossSessionDowngrade = kind === 'session' && old.scope.kind === 'global'
       && (old.source.kind === 'owner-ui' || old.source.kind === 'subagent-proposal' || old.source.sessionId !== view.sessionId)
     if ((kind === 'global' && old.scope.kind !== 'global') || crossSessionDowngrade) {

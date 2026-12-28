@@ -108,16 +108,13 @@ async function runMemory10kSoak(workDir: string, wsId: WorkspaceId, sessId: Sess
   })
   closeCoreDb(dbPath)
 
-  const tombDir = join(workDir, 'tombstones-10k')
-  await mkdir(tombDir, { recursive: true })
-  const tombDbPath = resolveCoreDbPath(tombDir)
-  const tombCore = openCoreDb(tombDbPath)
-  const tombStore = new MemoryTombstoneStore(tombDbPath, tombCore)
   const store = await MemoryStore.open(memDir)
+  const coreDb = store.getCoreDb()
+  const tombStore = new MemoryTombstoneStore(dbPath, coreDb)
   const view: MemoryView = { sessionId: sessId, workspaceId: wsId }
 
   try {
-    tombCore.withImmediateTx((db, prepare) => {
+    coreDb.withImmediateTx((db, prepare) => {
       const seedBatch = Array.from({ length: 2_000 }, (_, i) => ({
         id: memoryId(`soak_tomb_${String(i)}`),
         text: `已遗忘长稳记录 ${String(i)}：旧网关 http://deprecated-${String(i)}.internal:9000`,
@@ -148,7 +145,7 @@ async function runMemory10kSoak(workDir: string, wsId: WorkspaceId, sessId: Sess
           source: { sessionId: sessId, seqs: [seq], detail: 'soak-r10', nature: 'reported' },
         }, view, undefined, { approval: 'direct' })
       }
-      tombCore.withImmediateTx((db, prepare) => {
+      coreDb.withImmediateTx((db, prepare) => {
         for (let t = 0; t < 10; t += 1) {
           seq += 1
           const idx = (seq * 19) % 2_000
@@ -176,10 +173,9 @@ async function runMemory10kSoak(workDir: string, wsId: WorkspaceId, sessId: Sess
     }
     return times
   } finally {
-    store.close()
     tombStore.close()
+    store.close()
     closeCoreDb(dbPath)
-    closeCoreDb(tombDbPath)
   }
 }
 
@@ -225,12 +221,27 @@ async function runKnowledge100MbSoak(workDir: string): Promise<{ readonly times:
   return { times, fileBytes: totalBytes }
 }
 
+const PRUNE_SOAK_ROUNDS = 20
+
+function runExplicitGc(): boolean {
+  const maybeGc: unknown = Reflect.get(globalThis, 'gc')
+  if (typeof maybeGc !== 'function') return false
+  ;(maybeGc as () => void)()
+  return true
+}
+
 async function runCompaction2kSoak(): Promise<{
   readonly times: number[]
   readonly heapDeltaBytes: number
   readonly startHeapMiB: number
   readonly endHeapMiB: number
-  readonly rssMiB: number
+  readonly startRssMiB: number
+  readonly endRssMiB: number
+  readonly gcExposed: boolean
+  readonly pruneRounds: number
+  readonly totalPruned: number
+  readonly totalSpilled: number
+  readonly totalCharsRemoved: number
 }> {
   const sessCtx = new Context()
   await sessCtx.plugin(SessionStore)
@@ -321,8 +332,103 @@ async function runCompaction2kSoak(): Promise<{
       statsTracker,
     })
 
-    const foldMeasurement = sessCtx.tokenMeter.measure(session)
-    const runCycle = (): void => {
+    const initialReplacements = planStaleReadReplacements(snapshot, {
+      minStaleReadChars: 200,
+      protectRecentUserTurns: 1,
+    })
+    if (initialReplacements.length < 300) {
+      throw new Error('benchRound10: expected >= 300 initial stale-read replacements')
+    }
+
+    const appendPruneBatch = (roundIdx: number): void => {
+      const turn = 21 + roundIdx
+      session.append('user/message', createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `Prune soak round ${String(roundIdx)}: trigger real spill and stale-read folding.` }],
+      }), { surfaceOp: 'append' })
+      // 4 oversized (>9,000 chars) unique read_file results to force budget pruning + disk spill.
+      for (let i = 0; i < 4; i += 1) {
+        const callId = ToolCallId(`r10_spill_r${String(roundIdx)}_${String(i)}`)
+        const file = `packages/soak/spill-r${String(roundIdx)}-${String(i)}.log`
+        session.append('step/start', { turn, step: i + 1 })
+        session.append('assistant/message', {
+          turn,
+          step: i + 1,
+          stream: [],
+          message: {
+            role: 'assistant',
+            id: MessageId(`r10_spill_asst_r${String(roundIdx)}_${String(i)}`),
+            source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+            content: [{
+              type: 'tool-call',
+              id: callId,
+              name: 'read_file',
+              arguments: JSON.stringify({ path: file, offset: 1, limit: 300 }),
+            }],
+          },
+        }, { surfaceOp: 'append' })
+        const body = `[round=${String(roundIdx)} file=${String(i)}] ${'x'.repeat(180)}\n`.repeat(52)
+        session.append('tool/result', {
+          turn,
+          step: i + 1,
+          message: {
+            role: 'tool',
+            id: MessageId(`r10_spill_tool_r${String(roundIdx)}_${String(i)}`),
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
+            content: [{ type: 'text', text: body }],
+          },
+        }, { surfaceOp: 'append' })
+        session.append('step/end', { turn, step: i + 1 })
+      }
+      // 2 overlapping read_file results on a shared file for rolling stale-read folding.
+      for (let i = 0; i < 2; i += 1) {
+        const step = 5 + i
+        const callId = ToolCallId(`r10_stale_r${String(roundIdx)}_${String(i)}`)
+        const file = 'packages/soak/mod-0/file-0.ts'
+        session.append('step/start', { turn, step })
+        session.append('assistant/message', {
+          turn,
+          step,
+          stream: [],
+          message: {
+            role: 'assistant',
+            id: MessageId(`r10_stale_asst_r${String(roundIdx)}_${String(i)}`),
+            source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+            content: [{
+              type: 'tool-call',
+              id: callId,
+              name: 'read_file',
+              arguments: JSON.stringify({ path: file, offset: 1, limit: i === 0 ? 40 : 400 }),
+            }],
+          },
+        }, { surfaceOp: 'append' })
+        const body = `// stale soak round ${String(roundIdx)} pass ${String(i)} ${file}\n`.repeat(16)
+        session.append('tool/result', {
+          turn,
+          step,
+          message: {
+            role: 'tool',
+            id: MessageId(`r10_stale_tool_r${String(roundIdx)}_${String(i)}`),
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
+            content: [{ type: 'text', text: body }],
+          },
+        }, { surfaceOp: 'append' })
+        session.append('step/end', { turn, step })
+      }
+    }
+
+    const runCycle = (roundIdx: number): { pruned: number; spilled: number; charsRemoved: number } => {
+      appendPruneBatch(roundIdx)
+      const pruneResult = sessCtx.toolResultPruner.pruneSession(session)
+      const spilled = pruneResult.pruned.filter(entry => entry.spillPath !== undefined).length
+      if (pruneResult.pruned.length === 0 || pruneResult.charsRemoved <= 0 || spilled === 0) {
+        throw new Error(
+          `benchRound10: round ${String(roundIdx)} expected real prune+spill (pruned=${String(pruneResult.pruned.length)}, spilled=${String(spilled)}, charsRemoved=${String(pruneResult.charsRemoved)})`,
+        )
+      }
+      const foldMeasurement = sessCtx.tokenMeter.measure(session)
       const proactive = selectProactiveFoldRange(session, foldMeasurement, {
         retainTokens: 1200,
         minSpanTokens: 400,
@@ -339,29 +445,46 @@ async function runCompaction2kSoak(): Promise<{
       const anchors = extractStructuredAnchors(anchorMessages)
       const formatted = formatStructuredAnchors(anchors, 4000)
       if (formatted.length === 0) throw new Error('benchRound10: empty formatted anchors')
-      const replacements = planStaleReadReplacements(snapshot, {
-        minStaleReadChars: 200,
-        protectRecentUserTurns: 1,
-      })
-      if (replacements.length < 300) throw new Error('benchRound10: expected >= 300 stale-read replacements')
+      return {
+        pruned: pruneResult.pruned.length,
+        spilled,
+        charsRemoved: pruneResult.charsRemoved,
+      }
     }
 
-    runCycle()
-    const startHeap = process.memoryUsage().heapUsed
+    // Warmup folds the initial 2,000-event seed stale reads and writes the first spill batch.
+    runCycle(0)
+    await sessCtx.toolResultPruner.flushPendingSpills()
+    const gcBefore = runExplicitGc()
+    const startMem = process.memoryUsage()
     const times: number[] = []
-    for (let c = 0; c < 5; c += 1) {
+    let totalPruned = 0
+    let totalSpilled = 0
+    let totalCharsRemoved = 0
+    for (let c = 1; c <= PRUNE_SOAK_ROUNDS; c += 1) {
       const t0 = performance.now()
-      runCycle()
+      const stats = runCycle(c)
       times.push(performance.now() - t0)
+      totalPruned += stats.pruned
+      totalSpilled += stats.spilled
+      totalCharsRemoved += stats.charsRemoved
     }
+    await sessCtx.toolResultPruner.flushPendingSpills()
+    const gcAfter = runExplicitGc()
     const endMem = process.memoryUsage()
-    const heapDeltaBytes = Math.max(0, endMem.heapUsed - startHeap)
+    const heapDeltaBytes = endMem.heapUsed - startMem.heapUsed
     return {
       times,
       heapDeltaBytes,
-      startHeapMiB: Number((startHeap / (1024 * 1024)).toFixed(2)),
+      startHeapMiB: Number((startMem.heapUsed / (1024 * 1024)).toFixed(2)),
       endHeapMiB: Number((endMem.heapUsed / (1024 * 1024)).toFixed(2)),
-      rssMiB: Number((endMem.rss / (1024 * 1024)).toFixed(2)),
+      startRssMiB: Number((startMem.rss / (1024 * 1024)).toFixed(2)),
+      endRssMiB: Number((endMem.rss / (1024 * 1024)).toFixed(2)),
+      gcExposed: gcBefore && gcAfter,
+      pruneRounds: PRUNE_SOAK_ROUNDS,
+      totalPruned,
+      totalSpilled,
+      totalCharsRemoved,
     }
   } finally {
     await sessCtx.fiber.dispose()
@@ -434,7 +557,7 @@ export async function benchRound10(summarize: SummarizeMetricFn): Promise<Metric
         'r10.soak_memory_10k_cycle_ms',
         'ms',
         memTimes,
-        '10,000-record SQLite MemoryStore soak cycle (20 bilingual recalls + 5 writes + 10 tombstone forgets + 0 resurrection)',
+        '10,000-record single-DB SQLite MemoryStore+MemoryTombstoneStore soak cycle (20 bilingual recalls + 5 writes + 10 tombstone forgets + 0 resurrection)',
       ),
       summarize(
         'r10.soak_knowledge_100mb_stream_slice_ms',
@@ -446,13 +569,13 @@ export async function benchRound10(summarize: SummarizeMetricFn): Promise<Metric
         'r10.soak_compaction_2k_events_ms',
         'ms',
         comp.times,
-        '2,000-event Session soak (AgentFold proactive+marathon + 300-msg anchors + 1,000-read stale-read skyline)',
+        `2,000-event+ Session soak over ${String(comp.pruneRounds)} rolling pruneSession()+spill rounds (pruned=${String(comp.totalPruned)}, spilled=${String(comp.totalSpilled)}, charsRemoved=${String(comp.totalCharsRemoved)}, AgentFold+anchors)`,
       ),
       summarize(
         'r10.soak_heap_used_delta_bytes',
         'bytes',
         [comp.heapDeltaBytes],
-        `Steady-state V8 heapUsed delta across 5 consecutive 2k-event soak cycles (start=${String(comp.startHeapMiB)}MiB, end=${String(comp.endHeapMiB)}MiB, rss=${String(comp.rssMiB)}MiB)`,
+        `Signed V8 heapUsed delta across ${String(comp.pruneRounds)} real pruneSession()+spill rounds (gcExposed=${String(comp.gcExposed)}, start=${String(comp.startHeapMiB)}MiB, end=${String(comp.endHeapMiB)}MiB, rssStart=${String(comp.startRssMiB)}MiB, rssEnd=${String(comp.endRssMiB)}MiB)`,
       ),
       summarize(
         'r10.final_bundle_initial_entry_gzip_bytes',

@@ -190,6 +190,11 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(activeTexts).toContain(day50Normal.text)
     expect(activeTexts).not.toContain(day42Bad.text)
     expect(activeTexts).not.toContain(day45BadChild.text)
+    const restoredDay3 = store.listApproved(view).find(r => r.text === day3.text)
+    expect(restoredDay3?.supersededAt).toBeUndefined()
+    expect(restoredDay3?.validTo).toBeUndefined()
+    expect(restoredDay3?.occurredTo).toBeUndefined()
+    expect(store.search('Fastify 5', undefined, 5, view).map(r => r.text)).toContain(day3.text)
     store.close()
   })
 
@@ -1585,6 +1590,51 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       const restored = await store.undo(moveEvos[0]!.id, view)
       expect(restored).toHaveLength(1)
       expect(store.get(restored[0]!.id, view)?.text).toBe(pGood.text)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('preserves domain, kind, topic, tags, and anchoredPaths across owner correct and restores clean temporal bounds on causal rollback', async () => {
+    const dir = await makeTempDir('avenlo-correct-meta-')
+    const store = await MemoryStore.open(dir)
+    const wsId = WorkspaceId('ws-correct-meta')
+    const view: MemoryView = { sessionId: SessionId('s-correct-meta'), workspaceId: wsId }
+
+    try {
+      const seeded = (await store.remember({
+        category: 'user_fact',
+        text: '网关超时保护逻辑位于 src/gateway/timeout.ts',
+        domain: 'project',
+        kind: 'convention',
+        topic: 'gateway-timeout',
+        tags: ['gateway', 'resilience'],
+        anchoredPaths: ['src/gateway/timeout.ts'],
+        scope: { kind: 'workspace', workspaceId: wsId },
+        source: { sessionId: view.sessionId, seqs: [1], detail: 'seed', nature: 'reported' },
+      }, view)).record!
+
+      const plan = store.prepareOwner({
+        kind: 'correct',
+        id: seeded.id,
+        text: '网关超时保护默认 15 秒并支持按路由覆写',
+      }, new AbortController().signal)
+      const committed = await store.commitOwner(plan.id, new AbortController().signal)
+      const updated = committed.write?.record
+      expect(updated?.domain).toBe('project')
+      expect(updated?.kind).toBe('convention')
+      expect(updated?.topic).toBe('gateway-timeout')
+      expect(updated?.tags).toEqual(['gateway', 'resilience'])
+      expect(updated?.anchoredPaths).toEqual(['src/gateway/timeout.ts'])
+
+      // Causal rollback restores seeded record with clean temporal bounds
+      const rb = await store.rollbackCausalClosure(updated!.id, view)
+      const restoredSeed = rb.restored.find(r => r.factId === seeded.factId)
+      expect(restoredSeed?.supersededAt).toBeUndefined()
+      expect(restoredSeed?.validTo).toBeUndefined()
+      expect(restoredSeed?.occurredTo).toBeUndefined()
+      expect(store.listApproved(view).some(r => r.id === restoredSeed!.id)).toBe(true)
+      expect(store.search('网关超时保护逻辑', undefined, 5, view).some(r => r.id === restoredSeed!.id)).toBe(true)
     } finally {
       store.close()
     }

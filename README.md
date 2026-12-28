@@ -4,96 +4,40 @@
 
 # Avenlo
 
-**懂你、陪你，与你并肩思考的开源本地 AI 伙伴（Avenlo 2.0 · 基于 DeepSeek Harness 0.4）。**
+**把资料、对话和桌面操作放进同一个 AI 工作台。**
 
-对话、交互式图解、共编图谱与执行观测、本地私有知识库、双时态记忆、实时语音看屏与活体桌面伴侣原生贯通——所有数据留在你的硬盘，所有边界由你掌控。
+Avenlo 是开源桌面 AI 助手。把论文和扫描件拖入知识库，边聊边画流程图，或在需要时用语音请它看屏协助。
 
-**[下载 Windows 安装包 (v2.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)** · [宣传视频](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4) · [界面预览](#桌面界面预览) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [架构文档](dsh/docs/subsystems/avenlo-services.zh.md)
-
-简体中文 | [English](README.en.md)
-
-<br />
-
-<a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4">
-  <img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="观看 Avenlo 2.0 官方宣传片 (00:46)" />
-</a>
-
-<sub>点击封面观看 / 下载 Avenlo 2.0 官方发布宣传片（00:46 · 1080p 30fps · BT.709 · 第一视角屏内 3D 动效 × Avenlo 六大原生实机交互 × 48kHz 节拍音效混音）</sub>
+**[下载 Windows x64](https://github.com/Hapibit/Avenlo/releases/latest)** · [观看演示](#演示) · [核心功能](#核心功能) · [从源码构建](#从源码构建) · [English](README.en.md)
 
 </div>
 
----
+## 安装
 
-## 桌面界面预览
+1. 打开 [最新发布页](https://github.com/Hapibit/Avenlo/releases/latest)，在 **Assets** 中下载 Windows x64 的 `Avenlo-*-win-x64.msi` 和 `SHA256SUMS.txt`。完整安装包含扫描版 PDF 的离线 OCR。
+2. 在下载目录打开 PowerShell，用 `Get-FileHash -Algorithm SHA256 .\Avenlo-*-win-x64.msi` 计算安装包的校验值，与清单中同名文件的 SHA-256 比对。确认一致后运行安装包。安装包未签名，Windows 可能显示 SmartScreen 提示。
+3. 打开 Avenlo，在「设置」中添加 DeepSeek 或阿里云百炼 API Key，即可使用相应模型。
 
-<table>
-  <tr>
-    <td colspan="2" align="center">
-      <img src="docs/assets/showcase-v2/graph-workbench-dark.png" alt="Avenlo 2.0 边聊边画的图工作台全景架构（深色）" />
-      <br />
-      <sub><b>边聊边画 · 图工作台</b> · 软石墨深色主题下左侧对话、右侧实时共编全景架构与知识脉络，本地 JSON 持久化</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/explain-lab-light.png" alt="对话内交互式离线图解实验台（浅色）" />
-      <br />
-      <sub><b>交互式离线图解实验台</b> · 对话内纯离线实时调参，直观探索复杂算法与系统原理</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/knowledge-base-dark.png" alt="本地私有知识库与内置离线 OCR 引文溯源（深色）" />
-      <br />
-      <sub><b>本地私有知识库 · 离线 OCR</b> · 内置扫描件识别、原生目录先读与带行号页码的原页引文核验</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/companion-vitals-light.png" alt="AI 搭子多彩状态、里程碑与 2D 桌宠（浅色）" />
-      <br />
-      <sub><b>有性格与作息的 AI 搭子</b> · 多彩生理状态、成长里程碑、日常节律与 2D 活体伴侣</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/showcase-v2/memory-control-dark.png" alt="单一 SQLite 双时态长期记忆与经验技能卡（深色）" />
-      <br />
-      <sub><b>双时态长期记忆与技能卡</b> · 洞悉思想演进与可复用排错步骤，敏感更新先审阅确认，随时更正或一键撤回</sub>
-    </td>
-  </tr>
-</table>
-
----
+知识库文件和长期记忆存储在本地，扫描版 PDF 的 OCR 也在本地执行。使用云端模型回答问题时，模型会收到当前请求所需的上下文，可能包含相关资料的摘录。语音与 QQ 是可选功能，使用各自配置的联网服务。桌宠也可按需开启。
 
 ## 核心功能
 
-- **5 档思考强度与双主题工作台**：基于 `DeepSeek Harness 0.4` 提供 5 档思考强度（`Off / Low / High / XHigh / Max`）与分组模型卡管理；纯白与软石墨双主题单帧无闪烁切换，兼顾桌面端与窄屏响应式体验。
+- **读资料，核对引用。** 导入论文、扫描版 PDF、Office 文档、笔记或代码。知识库支持中英文混合检索、离线 OCR 和 PDF 原生目录。已核实的 PDF 引用可跳到原页，文本和代码的引用可预览对应行。
+- **边聊边画，动手验证。** 在对话旁共编架构图、流程图和知识图谱，点选节点继续追问。模型生成的交互图解可在本地调参，执行图可查看工具调用和子任务进度。
+- **管理长期记忆。** 本地保存记忆和可复用的技能卡，可审阅、纠正或撤回记忆。「懂我」同时参考长期偏好和当前项目，「仅本项目」只参考当前项目，「无痕」暂停本会话读取长期记忆。
+- **用语音看屏协作。** 在文字与实时语音之间切换，按需授权看屏。Windows 上可授权 Avenlo 辅助操作，并随时静音、停止或挂断。
+- **和搭子聊天。** 自定义搭子的性格与作息，查看成长里程碑，按需开启桌宠。在手机上用绑定的 QQ 账号和搭子私聊时，可以延续部分长期记忆。一键理桌可移动并恢复桌面文件。
 
-- **交互式图解实验台**：遇到难懂的算法、数据结构或系统原理，不再刷屏干讲文字，直接在对话内生成纯离线、可实时调参的交互实验，随手改变量、直观观察状态演化。
+## 演示
 
-- **边聊边画的图工作台与执行观测**：对话右侧直接展开共编画布，随聊随画架构图、流程图与知识脉络，点选任意节点即可顺着上下文追问；同步提供执行图视图，清晰呈现多步工具与子任务协作轨迹。
+<a href="https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4"><img src="docs/assets/showcase-v2/promo-cover.jpg" width="100%" alt="观看 Avenlo 2.0 桌面演示，时长 46 秒" /></a>
 
-- **本地私有知识库与离线 OCR**：拖入论文、扫描版 PDF、Office 文档、笔记或代码即可直接问答；支持先读原生目录再跳页精读、内置离线扫描件 OCR、百兆大文件流式读取、中英双语混合检索与带页码行号的原页引文核验。
-
-- **双时态长期记忆、技能卡与 AI 搭子**：在单一本地数据库中沉淀随时间演变的记忆与可复用经验技能卡，支持「全量 / 工作 / 无痕」三层隐私隔离与冲突标疑；敏感记忆先审阅确认再保存，随时更正或一键撤回。AI 搭子拥有 7 日作息、成长里程碑与多彩状态，说话风格与相处氛围自由定制。
-
-- **实时语音与分级看屏协助**：低延迟流式语音与文字对话无缝贯通，支持按需分级看屏感知桌面内容；在 Windows 下经你授权即可辅助操作并校验结果，自动跳过密码输入框与敏感回执，随时静音中止或一键挂断。
-
-- **长对话稳态缓存与并行 MCP**：长会话自动卸载冗余历史图像并维持高 KV-Cache 复用，多轮推理更稳、更省；只读 MCP 工具支持并发调用与短时读缓存，写入或重连后自动失效刷新。
-
-- **QQ 跨端伴侣、2D 活体桌宠与一键理桌**：通过 QQ 通道在手机与桌面间自然接力，严格沿用三层隐私边界；配套 2D 活体桌宠（智能避让侧栏与输入框）与一键理桌——只移动、不删除，随时一键还原。
-
----
-
-## 下载安装（Windows x64 · `.msi`）
-
-- **发布页**：[Avenlo v2.0.0 Release](https://github.com/Hapibit/Avenlo/releases/tag/v2.0.0)
-- **Windows 完整版安装包**：[`Avenlo-2.0.0-win-x64.msi`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0.0-win-x64.msi)（`444.2 MiB`，Windows Installer `.msi`，开箱即用支持本地离线解析扫描件）
-  - SHA-256：`4f5e14127891c0415962f96a1332170a1059e894ca091eb7ce5918ad1fe7d019`
-- **官方宣传片**：[`Avenlo-2.0-Launch-Promo.mp4`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/Avenlo-2.0-Launch-Promo.mp4)（`1080p 30fps · BT.709 · 19.5 MiB · 00:46`，第一视角屏内 3D 动效 × Avenlo 六大原生实机交互）
-  - SHA-256：`9d332bc5ff50682163261c275617a698ef22aa27646f47a671f3d07ac04ffec2`
-- **校验清单**：[`SHA256SUMS.txt`](https://github.com/Hapibit/Avenlo/releases/download/v2.0.0/SHA256SUMS.txt)
-
-> 开源安装包未签名，若触发 Windows SmartScreen 提示，核对 SHA-256 一致后选择「仍要运行」即可。打开应用后在左下角「设置」中填入 DeepSeek 或阿里云百炼 API Key 即可开始使用。
-
----
+<details>
+  <summary>Avenlo 2.0 界面截图</summary>
+  <p><img src="docs/assets/showcase-v2/graph-workbench-dark.png" width="100%" alt="对话旁的图工作台" /></p>
+  <p><img src="docs/assets/showcase-v2/explain-lab-light.png" width="49%" alt="可调参数的交互图解" /> <img src="docs/assets/showcase-v2/knowledge-base-dark.png" width="49%" alt="知识库与原文引用" /></p>
+  <p><img src="docs/assets/showcase-v2/companion-vitals-light.png" width="49%" alt="搭子的状态、成长里程碑和桌宠" /> <img src="docs/assets/showcase-v2/memory-control-dark.png" width="49%" alt="长期记忆与技能卡" /></p>
+</details>
 
 ## 从源码构建
 
@@ -104,16 +48,17 @@ cd dsh
 pnpm install --frozen-lockfile
 pnpm run control-avenlo -- doctor
 pnpm run build
+pnpm run start:desktop
 ```
 
-详细模块接口与技术架构见 [Avenlo 服务目录](dsh/docs/subsystems/avenlo-services.zh.md) 与 [开发指南](dsh/docs/development.zh.md)。
+Avenlo 基于 DeepSeek Harness 的会话运行时与 Cordis 插件架构。服务目录收录记忆、伴侣、知识库和桌面协助等模块的接口。
 
----
+[服务目录](dsh/docs/subsystems/avenlo-services.zh.md) · [整体架构](dsh/docs/architecture.zh.md) · [开发指南](dsh/docs/development.zh.md) · [桌面打包](dsh/apps/desktop/packaging/README.zh.md)
 
 ## 致谢
 
-- **Google Antigravity（反重力）** — 核心工程协作、架构设计与自动化验证驱动。
-- [DeepSeek Harness (`0.4.0-alpha.1`)](https://github.com/deepseek-ai/deepseek-harness)（DSH）— 底层原生 Session 与插件架构底座。
-- [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)（代码 MIT；示范角色动画遵循 CC BY-NC-SA 4.0，原作 **溟月 / 上善无形**，形象设计 **ZipZipPipe**）— 桌宠播放与待办参考及内置示范素材。
-- [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，xingzhu）— 搭子风格、情感与作息模型参考。
-- [@nagi-ovo/dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize)（BSD-3-Clause）— 对话内可视化卡片设计参考。
+- 感谢 **Google Antigravity（反重力）** 协作开发、架构设计与自动化验证。
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 提供会话运行时与插件架构。
+- [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) 提供桌宠播放与提醒功能参考，代码采用 MIT 许可。内置示范角色动画采用 CC BY-NC-SA 4.0，原作 **溟月 / 上善无形**，形象设计 **ZipZipPipe**。
+- [dsh-dafeiyu-home](dsh/packages/avenlo/companion/THIRD_PARTY_NOTICES.md)（MIT，作者 xingzhu）为搭子风格、情感和作息提供参考。
+- [dsh-visualize](https://github.com/Nagi-ovo/dsh-visualize)（BSD-3-Clause）为对话内的可视化卡片提供设计参考。

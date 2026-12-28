@@ -20,7 +20,7 @@ import {
   type DesktopSessionSnippetBucket,
 } from './cross-surface-growth-material.ts'
 import { loadCoreTombstoneMatcher } from './core-tombstone-matcher.ts'
-import { inspectCoreTables, sanitizeCrossSurfaceSnippet } from './cross-surface-sanitize.ts'
+import { hasVerifiedQqOwner, inspectCoreTables, sanitizeCrossSurfaceSnippet } from './cross-surface-sanitize.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { CompanionGenerationFailure } from './generation.ts'
 import {
@@ -37,6 +37,7 @@ import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
   findIdleRootAgent,
   isPersonalHistoryIsolatedLens,
+  isRecord,
   pickDefined,
   raceAbortSignal,
   readMemorySessionLens,
@@ -211,6 +212,18 @@ export class CrossSurfaceGrowthCoordinator {
     this.listeners.push(
       store.coreDb().subscribeDomainChanged((event) => {
         if (this.isInactive() || (event.domain !== 'memory' && event.domain !== 'qq')) return
+        if (
+          event.domain === 'qq'
+          && isRecord(event.detail)
+          && event.detail['kind'] === 'qq_owner_memory_curated'
+        ) {
+          const rawCount = event.detail['count']
+          const weight = typeof rawCount === 'number' && Number.isFinite(rawCount)
+            ? Math.max(1, Math.min(3, Math.trunc(rawCount)))
+            : 1
+          void this.recordFeedbackSignal('qq_owner_curated', weight)
+          return
+        }
         void this.enqueueTurnSync({ desktopDelta: 0 })
       }),
     )
@@ -255,12 +268,18 @@ export class CrossSurfaceGrowthCoordinator {
 
   private enqueueTurnSync(input: {
     readonly desktopDelta: number
+    readonly qqCuratedDelta?: number
   }): Promise<void> {
     const task = this.turnSyncChain.then(async () => {
       if (this.isInactive()) return
       await this.store.updateGrowthAutoEvolution((current, prepare) => {
         const qq = countNewQqOwnerInboundInTx(prepare, current.lastCountedQqMessageId ?? 0)
-        const totalDelta = input.desktopDelta + qq.count
+        const qqCuratedDelta = input.qqCuratedDelta !== undefined
+          && input.qqCuratedDelta > 0
+          && hasVerifiedQqOwner(prepare, inspectCoreTables(prepare, ['im_identities', 'qq_chat_messages']))
+          ? input.qqCuratedDelta
+          : 0
+        const totalDelta = input.desktopDelta + qq.count + qqCuratedDelta
         if (totalDelta === 0 && qq.maxId === undefined) return undefined
         const nextMaxQqId = qq.maxId !== undefined
           ? Math.max(current.lastCountedQqMessageId ?? 0, qq.maxId)
@@ -279,6 +298,22 @@ export class CrossSurfaceGrowthCoordinator {
       }
     })
     return this.turnSyncChain
+  }
+
+  /**
+   * 接收来自拥有者复核/编辑成长条目或已验证 QQ 主人记忆精炼的反馈信号，
+   * 以有界增量推进跨端自动成长演化节奏（严格遵守每日预算、静默与隐私墙守卫）。
+   */
+  recordFeedbackSignal(
+    kind: 'growth_review' | 'growth_edit' | 'qq_owner_curated',
+    weight = 1,
+  ): Promise<void> {
+    if (this.isInactive() || !this.store.persona().growthEnabled) return Promise.resolve()
+    const bounded = Number.isFinite(weight) ? Math.max(1, Math.min(3, Math.trunc(weight))) : 1
+    if (kind === 'qq_owner_curated') {
+      return this.enqueueTurnSync({ desktopDelta: 0, qqCuratedDelta: bounded })
+    }
+    return this.enqueueTurnSync({ desktopDelta: bounded })
   }
 
   /** 供后台调度检查同步尚未入账的 QQ 主人私聊轮数，并在达到阈值时触发非阻塞自动成长演化。 */
@@ -425,6 +460,7 @@ export class CrossSurfaceGrowthCoordinator {
     )
     const hasAnyMaterial = material.qqMessages.length > 0
       || material.voiceCues.length > 0
+      || material.diaryDigests.length > 0
       || material.memories.length > 0
       || material.desktopSnippets.length > 0
 
@@ -539,10 +575,11 @@ export class CrossSurfaceGrowthCoordinator {
     this.publish()
     emitCompanionUpdated(this.ctx, 'growth')
     this.ctx.logger.info(
-      'companion: cross-surface growth evolution completed trigger=%s surface=%s qq=%d mem=%d desktop=%d added=%d',
+      'companion: cross-surface growth evolution completed trigger=%s surface=%s qq=%d diary=%d mem=%d desktop=%d added=%d',
       trigger,
       material.surfaceDesc,
       material.qqMessages.length,
+      material.diaryDigests.length,
       material.memories.length,
       material.desktopSnippets.length,
       addedTraits.length,

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { z } from 'zod'
-import { extractAssertionSnippet, refuseDeniedWrite } from './authority.ts'
+import { extractAssertionSnippet, isKnowledgeBaseDuplicateText, refuseDeniedWrite } from './authority.ts'
 import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
@@ -194,6 +194,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
     reportMemoryUnexpectedFallback('classifyUserCue input rejected', blocked, 'policy')
     return undefined
   }
+  if (isKnowledgeBaseDuplicateText(rawText) || /\bavenlo_kb_(?:read|search)\b/iu.test(rawText)) return undefined
   const snippet = extractAssertionSnippet(rawText)
   if (snippet.length < 3) return undefined
   try {

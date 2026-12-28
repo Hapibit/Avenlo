@@ -20,6 +20,7 @@ import {
   type ObserveSessionFn, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { errorMessage, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
+import { isKbEchoForSession } from './procedural-skill-lifecycle.ts'
 import { consolidateCues } from './remote.ts'
 import { CausalOutcomeTracker } from './retrieval-harness.ts'
 import { isOwnerSource, isSkydiveContinuation, isSkydiveCueSession } from './sources.ts'
@@ -249,9 +250,10 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
     const incomingSourceKind: string = event.data.source.kind
     if (incomingSourceKind === 'runtime-context') {
       const proj = rootCoreProjections.get(session.id)
+      const expectedBaseline = proj?.frozenBaselineText ?? proj?.frozenCoreText ?? ''
       if (
         proj !== undefined && !proj.baselineCommitted
-        && (proj.frozenCoreText.length === 0 || event.data.content.some(b => b.type === 'text' && b.text.includes(proj.frozenCoreText)))
+        && (expectedBaseline.length === 0 || event.data.content.some(b => b.type === 'text' && b.text.includes(expectedBaseline)))
       ) proj.baselineCommitted = true
     }
     const pendingDelta = pendingRootDeltaCommits.get(session.id)
@@ -313,15 +315,17 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
         const curSignal = turnAdoptionSignals.get(session.id)
         if (curSignal !== undefined) curSignal.userText = userText
-        const viewWs = memoryView(ctx, session.id).workspaceId
-        void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
-          if (added !== undefined && !lifetimeSignal.aborted) refreshDigest()
-        }, report))
-        if (!isAgentInReadOnlyPlanMode(ctx, liveRoot)) {
-          const turnId = resolvePreStepTurnId(msgId, turnAdoptionSignals.get(session.id)?.turn)
-          void trackInFlight(store.v3.captureUserMessageProspective(
-            userText, viewWs ? String(viewWs) : undefined, pickDefined({ turnId }),
-          ).catch(report))
+        if (!isKbEchoForSession(ctx, String(session.id), userText)) {
+          const viewWs = memoryView(ctx, session.id).workspaceId
+          void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
+            if (added !== undefined && !lifetimeSignal.aborted) refreshDigest()
+          }, report))
+          if (!isAgentInReadOnlyPlanMode(ctx, liveRoot)) {
+            const turnId = resolvePreStepTurnId(msgId, turnAdoptionSignals.get(session.id)?.turn)
+            void trackInFlight(store.v3.captureUserMessageProspective(
+              userText, viewWs ? String(viewWs) : undefined, pickDefined({ turnId }),
+            ).catch(report))
+          }
         }
       }
     }
@@ -558,6 +562,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
         scheduleInitialWarmupOnce()
         const preset = agent.session.header.agentPreset ?? 'standard'
         const registerAllTools = preset === 'chat'
+        const registerExperience = registerAllTools || preset === 'super-agent' || preset === 'standard'
         const disposeMemory = registerMemoryTools(agent, store, host, lifetimeSignal, observe, {
           toolFilter: registerAllTools ? 'all' : 'core',
           getRecallStrategy, readBailianKey,
@@ -575,7 +580,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
             } else addHelpfulCandidates(sessionId, recordIds)
           },
         })
-        const disposeExperience = registerAllTools
+        const disposeExperience = registerExperience
           ? registerExperienceTools(agent, store, host, lifetimeSignal, observe)
           : () => {}
         installed.set(agent, () => { disposeExperience(); disposeMemory() })

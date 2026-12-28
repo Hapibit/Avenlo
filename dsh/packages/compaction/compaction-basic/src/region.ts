@@ -39,7 +39,7 @@ import { frameSummary, OMISSION_NOTE, OMISSION_NOTE_TOKENS, SummaryTooLargeError
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type { ToolResultLimits } from './types.ts'
 
-/** Parameters identifying one pre-compaction lookup across all Contract 3 key dimensions. */
+/** Parameters identifying one pre-compaction lookup across bare-summary Contract 3 key dimensions. */
 export interface PreCompactionLookup {
   readonly start: SessionSeq
   readonly end: SessionSeq
@@ -47,7 +47,6 @@ export interface PreCompactionLookup {
   readonly omittedSeqs: readonly SessionSeq[]
   readonly toolResultLimits: ToolResultLimits | undefined
   readonly quoteTokens: number
-  readonly checkpointLimitTokens: number | undefined
   readonly foldMode: CompactionFoldMode | undefined
   readonly focusInstruction: string | undefined
 }
@@ -843,7 +842,6 @@ async function summarizeCompaction(
         omittedSeqs: prepared.omittedSeqs,
         toolResultLimits: prepared.toolResultLimits,
         quoteTokens: effectiveQuoteTokens,
-        checkpointLimitTokens: options.checkpointLimitTokens,
         foldMode: prepared.foldMode,
         focusInstruction: prepared.focusInstruction,
       },

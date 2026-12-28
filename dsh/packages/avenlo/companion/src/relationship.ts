@@ -2,6 +2,7 @@
 import { readBodyInteractionCounts, type BodyOverview } from './body-state.ts'
 import { builtinLifeSource, type DiaryEntry, type LifeOverview, type PromiseItem, type Review } from './life.ts'
 import type {
+  CompanionRelationshipChangedEvent,
   CompanionRelationshipMilestone,
   CompanionRelationshipStageId,
   CompanionRelationshipSummary,
@@ -386,5 +387,89 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
     toneHint: refineToneHint(stage.toneHint, stage.id, companionDays, promisesKept),
     score, progressPercent, ...pickDefined({ nextStageLabel: nextStage?.label }),
     companionDays, promisesKept, milestones,
+  }
+}
+
+/** 返回关系阶段标识对应的 0-based 阶梯索引（`acquaintance=0 .. soulmate=4`）。 */
+export function relationshipStageIndex(stageId: CompanionRelationshipStageId): number {
+  const index = RELATIONSHIP_STAGES.findIndex(stage => stage.id === stageId)
+  return index >= 0 ? index : 0
+}
+
+/** 从关系成长摘要构造规范的 `'avenlo/companion-relationship-changed'` 事件载荷。 */
+export function buildRelationshipChangedEvent(
+  summary: CompanionRelationshipSummary,
+): CompanionRelationshipChangedEvent {
+  return {
+    stageId: summary.stageId,
+    stageIndex: relationshipStageIndex(summary.stageId),
+    stageLabel: summary.stageLabel,
+    score: summary.score,
+    companionDays: summary.companionDays,
+    unlockedMilestoneIds: summary.milestones.filter(item => item.achieved).map(item => item.id),
+  }
+}
+
+/** 在内存中追踪关系阶段与已解锁里程碑水位线，避免重复广播相同快照。 */
+export interface RelationshipProgressNotifier {
+  hasListener(): boolean
+  readSharedMemoryCount(now: number): number | undefined
+  setListener(
+    listener: ((event: CompanionRelationshipChangedEvent) => void) | undefined,
+    initialSummary?: CompanionRelationshipSummary,
+    readSharedMemoryCount?: (now: number) => number,
+  ): void
+  checkAndEmit(summary: CompanionRelationshipSummary): CompanionRelationshipChangedEvent | undefined
+}
+
+/** 创建带去重水位线的关系演进事件派发器（冷启动仅建基线，不触发虚假广播）。 */
+export function createRelationshipProgressNotifier(): RelationshipProgressNotifier {
+  let listener: ((event: CompanionRelationshipChangedEvent) => void) | undefined
+  let sharedMemoryReader: ((now: number) => number) | undefined
+  let initialized = false
+  let lastStageIndex = 0
+  let lastUnlockedCount = 0
+  let lastUnlockedIds = new Set<string>()
+
+  const seedFrom = (summary: CompanionRelationshipSummary): void => {
+    const baseline = buildRelationshipChangedEvent(summary)
+    initialized = true
+    lastStageIndex = baseline.stageIndex
+    lastUnlockedCount = baseline.unlockedMilestoneIds.length
+    lastUnlockedIds = new Set(baseline.unlockedMilestoneIds)
+  }
+
+  return {
+    hasListener: () => listener !== undefined,
+    readSharedMemoryCount: (now: number) => sharedMemoryReader?.(now),
+    setListener(nextListener, initialSummary, nextReader) {
+      listener = nextListener
+      sharedMemoryReader = nextListener === undefined ? undefined : nextReader
+      if (nextListener !== undefined && initialSummary !== undefined) {
+        seedFrom(initialSummary)
+      }
+    },
+    checkAndEmit(summary: CompanionRelationshipSummary): CompanionRelationshipChangedEvent | undefined {
+      const event = buildRelationshipChangedEvent(summary)
+      if (!initialized) {
+        seedFrom(summary)
+        return undefined
+      }
+      const stageAdvanced = event.stageIndex > lastStageIndex
+      const milestoneUnlocked = event.unlockedMilestoneIds.length > lastUnlockedCount
+        || event.unlockedMilestoneIds.some(id => !lastUnlockedIds.has(id))
+      if (!stageAdvanced && !milestoneUnlocked) return undefined
+      lastStageIndex = Math.max(lastStageIndex, event.stageIndex)
+      for (const id of event.unlockedMilestoneIds) lastUnlockedIds.add(id)
+      lastUnlockedCount = Math.max(lastUnlockedCount, lastUnlockedIds.size)
+      if (listener !== undefined) {
+        try {
+          listener(event)
+        } catch (err: unknown) {
+          console.warn('companion: relationship-changed listener failed', err)
+        }
+      }
+      return event
+    },
   }
 }

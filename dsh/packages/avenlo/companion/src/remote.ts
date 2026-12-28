@@ -531,6 +531,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     await this.store.editGrowth(id, { ...update, source: '用户界面直接编辑的模拟特征；非真实经历' }, combined)
     this.publish()
     emitCompanionUpdated(this.ctx, 'growth')
+    void this.crossSurfaceGrowth?.recordFeedbackSignal('growth_edit')
     return { persona: this.store.persona() }
   }
 
@@ -860,6 +861,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     await this.store.resolveGrowthReview(id, action, combined)
     this.publish()
     emitCompanionUpdated(this.ctx, 'growth')
+    void this.crossSurfaceGrowth?.recordFeedbackSignal('growth_review')
     return { persona: this.store.persona(), tree: this.store.personaTree() }
   }
 

@@ -5,8 +5,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { refuseDeniedWrite } from './authority.ts'
 import { distillContrastiveStrategy } from './ace-curator.ts'
 import { createInitialBeliefState } from './belief-engine.ts'
+import { PROCEDURAL_SKILL_FIELD_MAX_BYTES } from './durable.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
-import { pickDefined, sameMemoryScope, truncateUtf8Bytes } from './internal-helpers.ts'
+import { pickDefined, sameMemoryScope, sliceSafeUtf16, stripUnsafeControlChars, truncateUtf8Bytes } from './internal-helpers.ts'
 import { isOwnerSource } from './sources.ts'
 import type { MemoryDraft, MemoryProposal, MemoryRecord, MemoryScope, MemoryView, ProceduralSkillSpec } from './types.ts'
 
@@ -25,6 +26,89 @@ export interface ExperienceCandidate {
   readonly recoveredFromTools?: readonly string[]
   /** 仅恢复链存在时附带的脱敏工具名步骤序列（`[...failedTools, recoveredTool]`）。 */
   readonly stepSequence?: readonly string[]
+  /** 仅恢复链存在时附带的脱敏前置失败原因签名（最多 96 个 UTF-16 码元）。 */
+  readonly failureSummary?: string
+}
+
+const MAX_FAILURE_SUMMARY_CHARS = 96
+const ERROR_CODE_TOKEN_RE = new RegExp([
+  String.raw`\b(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EEXIST|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EBUSY|EINVAL|`,
+  String.raw`ENOTEMPTY|INVALID_ARGS|TIMEOUT|UNKNOWN_TOOL|PERMISSION_DENIED|NOT_FOUND|SYNTAX_ERROR|TYPE_ERROR|`,
+  String.raw`EXEC_FAILED|TOOL_ERROR|EXIT_CODE_\d+)\b`,
+].join(''), 'u')
+const STRUCTURED_CODE_RE = /^[A-Z][A-Z0-9_.-]{1,31}$/u
+const CANONICAL_CONTENT_ERROR_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/\bno\s+such\s+file\b|\bfile\s+not\s+found\b/iu, 'ENOENT'],
+  [/\bpermission\s+denied\b|\baccess\s+(?:is\s+)?denied\b/iu, 'EACCES'],
+  [/\btimed?\s*out\b/iu, 'TIMEOUT'],
+  [/\binvalid\s+(?:args?|arguments?|parameters?|input)\b/iu, 'INVALID_ARGS'],
+  [/\bcommand\s+not\s+found\b|\bunknown\s+tool\b/iu, 'UNKNOWN_TOOL'],
+  [/\bsyntax\s*error\b/iu, 'SYNTAX_ERROR'],
+  [/\btype\s*error\b/iu, 'TYPE_ERROR'],
+]
+
+function sanitizeFailureSummary(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const firstLine = raw.split(/\r?\n/u).map(line => line.trim()).find(Boolean)
+  if (firstLine === undefined) return undefined
+  const collapsed = stripUnsafeControlChars(firstLine)
+    .replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ')
+    .replaceAll(/\s+/gu, ' ')
+    .trim()
+  if (collapsed.length === 0) return undefined
+  if (!isSafeRecoveryText(raw) || (collapsed !== raw && !isSafeRecoveryText(collapsed))) {
+    return ERROR_CODE_TOKEN_RE.exec(collapsed)?.[0]
+  }
+  return collapsed.length > MAX_FAILURE_SUMMARY_CHARS
+    ? `${sliceSafeUtf16(collapsed, MAX_FAILURE_SUMMARY_CHARS - 1)}…`
+    : collapsed
+}
+
+function extractCanonicalContentErrorCode(text: string): string | undefined {
+  const explicitCode = ERROR_CODE_TOKEN_RE.exec(text)?.[0]
+  if (explicitCode !== undefined) return sanitizeFailureSummary(explicitCode)
+  const exitMatch = /\bexit(?:ed\s+with)?\s+code\s+(\d{1,3})\b/iu.exec(text)
+  if (exitMatch?.[1] !== undefined) return `EXIT_CODE_${exitMatch[1]}`
+  for (const [pattern, code] of CANONICAL_CONTENT_ERROR_PATTERNS) {
+    if (pattern.test(text)) return code
+  }
+  return undefined
+}
+
+function extractSanitizedFailureSignature(params: {
+  readonly error?: unknown
+  readonly content?: readonly { readonly type: string; readonly text?: string }[]
+}): string | undefined {
+  const { error, content } = params
+  if (typeof error === 'string') {
+    const clean = sanitizeFailureSummary(error)
+    if (clean !== undefined) return clean
+  } else if (typeof error === 'object' && error !== null) {
+    const rawCode: unknown = Reflect.get(error, 'code')
+    const rawName: unknown = Reflect.get(error, 'name')
+    const rawReason: unknown = Reflect.get(error, 'reason') ?? Reflect.get(error, 'message')
+    const code = typeof rawCode === 'string' && STRUCTURED_CODE_RE.test(rawCode.trim()) ? rawCode.trim() : undefined
+    const name = typeof rawName === 'string' && rawName.trim().length > 0 && rawName.trim() !== 'Error'
+      ? rawName.trim()
+      : undefined
+    const reason = typeof rawReason === 'string' ? sanitizeFailureSummary(rawReason) : undefined
+    const prefix = code ?? name
+    if (prefix !== undefined && reason !== undefined) {
+      const combined = reason.toLowerCase().startsWith(prefix.toLowerCase()) ? reason : `${prefix}: ${reason}`
+      return sanitizeFailureSummary(combined) ?? sanitizeFailureSummary(prefix)
+    }
+    if (prefix !== undefined) return sanitizeFailureSummary(prefix)
+    if (reason !== undefined) return reason
+  }
+  // Never copy arbitrary tool output bodies from `content`; only extract canonical error codes/classes.
+  if (content !== undefined) {
+    for (const block of content) {
+      if (block.type !== 'text' || typeof block.text !== 'string') continue
+      const code = extractCanonicalContentErrorCode(block.text)
+      if (code !== undefined) return code
+    }
+  }
+  return undefined
 }
 
 function isVerifiedPetInput(
@@ -78,7 +162,7 @@ export function experienceCandidates(
     ))
     const turnCandidates: ExperienceCandidate[] = []
     const parentCallIdsWithPtc = new Set<string>()
-    const failedToolsInTurn: { readonly seq: number; readonly name: string }[] = []
+    const failedToolsInTurn: { readonly seq: number; readonly name: string; readonly failureSummary?: string }[] = []
     const ptcStarts = turnEvents.filter(event => event.type === 'tool/ptc-dispatch-start')
     for (const dispatchStart of ptcStarts) {
       if (dispatchStart.data.name.length > 128) continue
@@ -101,7 +185,15 @@ export function experienceCandidates(
         || dispatch.data.rootCallId !== dispatchStart.data.rootCallId
       ) continue
       if (dispatch.data.isError || dispatch.data.error !== undefined) {
-        failedToolsInTurn.push({ seq: dispatch.seq, name: dispatchStart.data.name })
+        const failureSummary = extractSanitizedFailureSignature({
+          error: dispatch.data.error,
+          content: dispatch.data.content,
+        })
+        failedToolsInTurn.push({
+          seq: dispatch.seq,
+          name: dispatchStart.data.name,
+          ...pickDefined({ failureSummary }),
+        })
         continue
       }
       turnCandidates.push({
@@ -127,7 +219,15 @@ export function experienceCandidates(
       if (output.seq <= call.seq || output.data.turn !== call.data.turn || output.data.step !== call.data.step
         || sourceKind !== 'tool' || output.data.message.source.callId !== call.data.callId) continue
       if (output.data.message.isError === true || output.data.error !== undefined) {
-        failedToolsInTurn.push({ seq: output.seq, name: call.data.name })
+        const failureSummary = extractSanitizedFailureSignature({
+          error: output.data.error,
+          content: output.data.message.content,
+        })
+        failedToolsInTurn.push({
+          seq: output.seq,
+          name: call.data.name,
+          ...pickDefined({ failureSummary }),
+        })
         continue
       }
       turnCandidates.push({
@@ -143,13 +243,19 @@ export function experienceCandidates(
       failedToolsInTurn.sort((a, b) => a.seq - b.seq)
       for (const candidate of turnCandidates) {
         const startSeq = candidate.seqs[0] ?? 0
-        const preceding = [...new Set(
-          failedToolsInTurn.filter(item => item.seq < startSeq).map(item => item.name),
-        )].slice(-3)
+        const precedingEntries = failedToolsInTurn.filter(item => item.seq < startSeq)
+        const preceding = [...new Set(precedingEntries.map(item => item.name))].slice(-3)
         if (preceding.length === 0) continue
+        const uniqueSummaries = [...new Set(
+          precedingEntries.map(item => item.failureSummary).filter((s): s is string => s !== undefined),
+        )].slice(-2)
+        const failureSummary = uniqueSummaries.length > 0
+          ? sanitizeFailureSummary(uniqueSummaries.join('; '))
+          : undefined
         Object.assign(candidate, {
           recoveredFromTools: preceding,
           stepSequence: [...preceding, candidate.toolName],
+          ...pickDefined({ failureSummary }),
           text: `我在该会话调用了工具 ${candidate.toolName}（此前 ${preceding.join(' / ')} 报错后调整策略恢复）；该工具报告执行成功。这只记录工具执行，不证明业务整体完成或用户掌握。`,
         })
       }
@@ -164,19 +270,13 @@ export function experienceCandidates(
 }
 
 function sanitizeSkillText(raw: string | undefined, maxChars: number): string | undefined {
-  if (raw === undefined) return undefined
-  const collapsed = raw
+  if (raw === undefined || !isSafeRecoveryText(raw)) return undefined
+  const collapsed = stripUnsafeControlChars(raw)
     .replaceAll(/<\/?[\w:-]+[^>]*>/gu, ' ')
     .replaceAll(/\s+/gu, ' ')
     .trim()
-  if (collapsed.length === 0) return undefined
-  const bounded = collapsed.length > maxChars ? `${collapsed.slice(0, maxChars - 1)}…` : collapsed
-  try {
-    refuseSecrets(bounded)
-  } catch {
-    return undefined
-  }
-  return bounded
+  if (collapsed.length === 0 || (collapsed !== raw && !isSafeRecoveryText(collapsed))) return undefined
+  return collapsed.length > maxChars ? `${sliceSafeUtf16(collapsed, maxChars - 1)}…` : collapsed
 }
 
 function sanitizeSkillToolName(raw: string): string | undefined {
@@ -226,23 +326,37 @@ export function distillProceduralSkill(
     ? 'failure_recovery'
     : 'success'
 
+  const failureSummary = outcome === 'failure_recovery'
+    ? sanitizeFailureSummary(candidate.failureSummary)
+    : undefined
+
   const customGoal = sanitizeSkillText(options?.goal, 120)
   const goal = customGoal ?? (
     outcome === 'failure_recovery'
-      ? `在 ${recoveredTools.join(' / ')} 报错后改用 ${toolName} 恢复执行`
+      ? failureSummary !== undefined
+        ? sanitizeSkillText(`在 ${recoveredTools.join(' / ')} 触发「${failureSummary}」后改用 ${toolName} 恢复执行`, 140)
+          ?? `在 ${recoveredTools.join(' / ')} 报错后改用 ${toolName} 恢复执行`
+        : `在 ${recoveredTools.join(' / ')} 报错后改用 ${toolName} 恢复执行`
       : `使用工具 ${toolName} 完成目标操作并核验结果`
   )
 
   const customApplicability = sanitizeSkillText(options?.applicability, 120)
   const applicability = customApplicability ?? (
     outcome === 'failure_recovery'
-      ? `当 ${recoveredTools.join(' / ')} 执行失败或受阻时优先采用该恢复链路`
+      ? failureSummary !== undefined
+        ? sanitizeSkillText(`当 ${recoveredTools.join(' / ')} 出现「${failureSummary}」或受阻时优先采用该恢复链路`, 140)
+          ?? `当 ${recoveredTools.join(' / ')} 执行失败或受阻时优先采用该恢复链路`
+        : `当 ${recoveredTools.join(' / ')} 执行失败或受阻时优先采用该恢复链路`
       : undefined
   )
 
   const steps: string[] = []
   if (outcome === 'failure_recovery') {
-    steps.push(`先确认前置工具 ${recoveredTools.join(' / ')} 报错原因，避免原样重复失败调用`)
+    steps.push(
+      failureSummary !== undefined
+        ? `先处理前置工具 ${recoveredTools.join(' / ')} 的错误（${failureSummary}），避免原样重复失败调用`
+        : `先确认前置工具 ${recoveredTools.join(' / ')} 报错原因，避免原样重复失败调用`,
+    )
     for (const seqTool of sequenceTools) {
       if (seqTool === toolName || seenRecovered.has(seqTool)) continue
       steps.push(`按恢复链路过渡调用工具 ${seqTool}`)
@@ -265,22 +379,29 @@ export function distillProceduralSkill(
   const pitfallCues: string[] = []
   if (outcome === 'failure_recovery') {
     for (const failedTool of recoveredTools) {
-      pitfallCues.push(
-        failedTool === toolName
-          ? `避免沿用先前报错的参数直接重复调用 ${failedTool}，须先修正前置条件后再重试`
-          : `避免直接盲目重试已报错的工具 ${failedTool}，应先调整策略再切至 ${toolName}`,
-      )
+      const cue = failedTool === toolName
+        ? failureSummary !== undefined
+          ? `当 ${failedTool} 出现「${failureSummary}」时避免沿用原参数直接重试，须先修正前置条件`
+          : `避免沿用先前报错的参数直接重复调用 ${failedTool}，须先修正前置条件后再重试`
+        : failureSummary !== undefined
+          ? `当 ${failedTool} 出现「${failureSummary}」时避免直接盲目重试，应先调整策略再切至 ${toolName}`
+          : `避免直接盲目重试已报错的工具 ${failedTool}，应先调整策略再切至 ${toolName}`
+      pitfallCues.push(cue)
       if (pitfallCues.length >= 5) break
     }
     pitfallCues.push(`工具 ${toolName} 返回成功仅代表该步通过，仍须独立核对整体结果`)
   }
 
   return {
-    goal,
-    steps: steps.slice(0, 8),
+    goal: truncateUtf8Bytes(goal, PROCEDURAL_SKILL_FIELD_MAX_BYTES),
+    steps: steps.slice(0, 8).map(step => truncateUtf8Bytes(step, PROCEDURAL_SKILL_FIELD_MAX_BYTES)),
     ...pickDefined({
-      applicability,
-      pitfallCues: pitfallCues.length === 0 ? undefined : pitfallCues.slice(0, 6),
+      applicability: applicability === undefined
+        ? undefined
+        : truncateUtf8Bytes(applicability, PROCEDURAL_SKILL_FIELD_MAX_BYTES),
+      pitfallCues: pitfallCues.length === 0
+        ? undefined
+        : pitfallCues.slice(0, 6).map(cue => truncateUtf8Bytes(cue, PROCEDURAL_SKILL_FIELD_MAX_BYTES)),
     }),
     outcome,
   }
@@ -338,15 +459,12 @@ export function buildAutonomousRecoveryProposal(params: {
     : { kind: 'session', sessionId: view.sessionId }
   const scopeHint = scope.kind === 'workspace' ? `workspace:${scope.workspaceId}` : `session:${scope.sessionId}`
   if (!isSafeRecoveryText(candidate.text)) return undefined
-  const candidateDetail = 'detail' in candidate && typeof candidate.detail === 'string'
-    ? candidate.detail
-    : undefined
-  if (candidateDetail !== undefined && !isSafeRecoveryText(candidateDetail)) return undefined
+  const failureSummary = sanitizeFailureSummary(candidate.failureSummary)
 
   const contrastive = distillContrastiveStrategy({
     failedTools,
     succeededTool: toolName,
-    ...pickDefined({ failedReason: candidateDetail }),
+    ...pickDefined({ failedReason: failureSummary }),
     winningApproach: candidate.text,
     scopeHint,
     verificationPassed: false,
@@ -357,9 +475,9 @@ export function buildAutonomousRecoveryProposal(params: {
   const failedLabel = failedTools.join(' / ')
   const fallbackSummary = `工具恢复避坑（${failedLabel} -> ${toolName}）：当 ${failedLabel} 报错后应先修正前置条件或参数，再改用 ${toolName} 恢复并独立核验结果。`
   const rawSummary = contrastive?.summaryText ?? fallbackSummary
-  const text = rawSummary.length > 240 ? `${rawSummary.slice(0, 239)}…` : rawSummary
+  if (!isSafeRecoveryText(rawSummary)) return undefined
+  const text = rawSummary.length > 240 ? `${sliceSafeUtf16(rawSummary, 239)}…` : rawSummary
   const detail = sanitizeSkillText(`自动恢复轨迹（${failedLabel} -> ${toolName}）`, 200) ?? '自动恢复轨迹'
-  if (!isSafeRecoveryText(text) || !isSafeRecoveryText(detail)) return undefined
 
   const normText = normalized(text)
   const normGoal = normalized(proceduralSkill.goal)

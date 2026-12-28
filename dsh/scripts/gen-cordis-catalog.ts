@@ -143,6 +143,7 @@ export const SERVICE_PAGE: Record<string, string> = {
   avenloTokenUsage: 'avenlo-services.md',
   avenloTokenUsageUi: 'avenlo-services.md',
   avenloDesktopPulse: 'avenlo-services.md',
+  avenloKnowledge: 'avenlo-services.md',
   avenloKnowledgeUi: 'avenlo-services.md',
   avenloMemoryConsolidate: 'avenlo-services.md',
   avenloMemoryDigest: 'avenlo-services.md',

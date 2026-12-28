@@ -246,7 +246,6 @@ describe('PreCompactionCache verifiedContentGeneration optimization & soundness'
       omittedSeqsKey: validKey.omittedSeqsKey,
       toolResultLimitsKey: validKey.toolResultLimitsKey,
       quoteTokens: validKey.quoteTokens,
-      checkpointLimitTokens: validKey.checkpointLimitTokens,
       foldMode: validKey.foldMode,
       focusInstruction: validKey.focusInstruction,
     })

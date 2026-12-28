@@ -307,19 +307,23 @@ export function evaluateAndSettleTurnAdoptionFeedback(params: {
   } = params
   const assistantJoined = assistantParts.join('\n').trim()
   const userTrimmed = userText.trim()
+  const turnToolCalls = causalTracker.getToolCalls(sessionId, turn)
+  const hasTurnToolError = turnToolCalls.some(call => call.isError)
+  const succeededToolNames = [...new Set(
+    turnToolCalls.filter(call => call.settled && !call.isError).map(call => call.name),
+  )]
   const assistantSubstantive = assistantJoined.length >= 24 && !isTrivialPreRecallQuery(assistantJoined)
   const userBlocked = userTrimmed.length > 0 && (isTrivialPreRecallQuery(userTrimmed) || isUserCorrectionOrDissatisfaction(userTrimmed))
-  const isSubstantiveTurn = (assistantSubstantive || toolArgParts.length > 0) && !userBlocked
+  const isSubstantiveTurn = (assistantSubstantive || toolArgParts.length > 0 || succeededToolNames.length > 0) && !userBlocked
   const singleDomain = candidateRecords.length > 0
     && candidateRecords.every(r => r.domain !== undefined && r.domain === candidateRecords[0]?.domain)
     ? candidateRecords[0]?.domain
     : undefined
   const { adoptedIds, unadoptedIds } = candidateRecords.length === 0 || !isSubstantiveTurn
     ? { adoptedIds: [] as MemoryId[], unadoptedIds: [] as MemoryId[] }
-    : computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords)
+    : computeAdoptedMemoryIds(assistantJoined, toolArgParts, candidateRecords, { succeededToolNames })
   const injectedIds = candidateRecords.map(r => r.id)
   const pinnedIds = new Set<MemoryId>(injectedIds.filter(id => store.isPinned(id)))
-  const hasTurnToolError = causalTracker.getToolCalls(sessionId, turn).some(call => call.isError)
   const causalDecision = causalTracker.evaluateTurn({
     sessionId, turn, reasonKind, injectedIds, pinnedIds, adoptedIds, unadoptedIds,
   })
@@ -486,6 +490,7 @@ export type RootCoreProjection = {
   lens: SessionMemoryLens
   announcedLens: SessionMemoryLens
   frozenCoreText: string
+  frozenBaselineText?: string
   baselineCommitted: boolean
   hasUntrackedHistoryRecall: boolean
   readonly deliveredCoreIds: Set<MemoryId>
@@ -563,26 +568,9 @@ export function resolveInvalidationVerb(
   return store.get(id) !== undefined || store.findActiveReplacement(id) !== undefined ? '已移出当前范围' : '已遗忘'
 }
 
-/** 检查已冻结送达的 `<core_memory>` ID 中是否已有任一条目失效或不再对当前视图可见。 */
-export function collectInvalidatedDeliveredCoreIds(
-  existing: Pick<RootCoreProjection, 'deliveredCoreIds' | 'invalidatedKinds'>,
-  store: MemoryStore,
-  view: MemoryView,
-): MemoryId[] {
-  const invalidated: MemoryId[] = []
-  for (const id of existing.deliveredCoreIds) {
-    if (existing.invalidatedKinds.has(id) || store.get(id, view) === undefined) {
-      invalidated.push(id)
-    }
-  }
-  return invalidated
-}
-
-/** 在基线重构（冷启动、压缩换代或核心条目失效重算）后生成最新根会话投影状态。 */
+/** 在结构性基线重构（首轮冷启动、无痕恢复、压缩换代、工作区或预算变更）后生成最新根会话投影状态。 */
 export function buildNextRootCoreProjection(params: {
   readonly existing: RootCoreProjection | undefined
-  readonly structuralReset: boolean
-  readonly invalidatedCoreIds: readonly MemoryId[]
   readonly replaceGeneration: number
   readonly workspaceKey: string | undefined
   readonly maxRecentBytes: number
@@ -592,23 +580,13 @@ export function buildNextRootCoreProjection(params: {
   readonly pluginName: string
 }): RootCoreProjection {
   const {
-    existing, structuralReset, invalidatedCoreIds, replaceGeneration, workspaceKey,
+    existing, replaceGeneration, workspaceKey,
     maxRecentBytes, currentLens, snap, session, pluginName,
   } = params
-  const invalidatedSet = new Set<MemoryId>(invalidatedCoreIds)
-  const nextPendingInvalidations = new Map<MemoryId, MemoryMutationKind | undefined>()
-  const nextInvalidatedKinds = new Map<MemoryId, MemoryMutationKind>()
-  if (!structuralReset && existing !== undefined) {
-    for (const [id, reason] of existing.pendingInvalidations) nextPendingInvalidations.set(id, reason)
-    for (const [id, reason] of existing.invalidatedKinds) nextInvalidatedKinds.set(id, reason)
-    for (const id of invalidatedCoreIds) {
-      if (!nextPendingInvalidations.has(id)) nextPendingInvalidations.set(id, existing.invalidatedKinds.get(id))
-    }
-  }
   const prevDeliveredRecalled = new Set<MemoryId>(existing?.deliveredRecalledIds ?? [])
   if (existing !== undefined && existing.baselineCommitted) {
     for (const id of existing.deliveredCoreIds) {
-      if (!invalidatedSet.has(id) && !nextPendingInvalidations.has(id) && !snap.coreIds.has(id)) {
+      if (!existing.invalidatedKinds.has(id) && !existing.pendingInvalidations.has(id) && !snap.coreIds.has(id)) {
         prevDeliveredRecalled.add(id)
       }
     }
@@ -617,25 +595,24 @@ export function buildNextRootCoreProjection(params: {
     ? hasPriorHistoryRecallOnSurface(session, pluginName)
     : (existing.hasUntrackedHistoryRecall
       || (existing.replaceGeneration !== replaceGeneration && hasPriorHistoryRecallOnSurface(session, pluginName)))
-  const baselineCommitted = !structuralReset && existing !== undefined
-    ? existing.baselineCommitted
-    : hasCommittedCoreOnSurface(session, snap.coreText)
+  const baselineCommitted = hasCommittedCoreOnSurface(session, snap.text)
   return {
     replaceGeneration,
     workspaceId: workspaceKey,
     maxRecentBytes,
     lens: currentLens,
-    announcedLens: (structuralReset && existing?.announcedLens !== 'incognito') || existing === undefined
+    announcedLens: existing === undefined || existing.announcedLens !== 'incognito'
       ? currentLens
       : existing.announcedLens,
     frozenCoreText: snap.coreText,
+    frozenBaselineText: snap.text,
     baselineCommitted,
     hasUntrackedHistoryRecall,
     deliveredCoreIds: new Set(snap.coreIds),
     deliveredRecalledIds: prevDeliveredRecalled,
     truncatedCoreIds: new Set(),
-    invalidatedKinds: nextInvalidatedKinds,
-    pendingInvalidations: nextPendingInvalidations,
+    invalidatedKinds: new Map<MemoryId, MemoryMutationKind>(),
+    pendingInvalidations: new Map<MemoryId, MemoryMutationKind | undefined>(),
   }
 }
 
@@ -676,7 +653,7 @@ export function buildRootCorePreStepDeltas(params: {
   if (rootProj.baselineCommitted) {
     const candidateInvalidations = new Map<MemoryId, MemoryMutationKind | undefined>(rootProj.pendingInvalidations)
     for (const id of rootProj.deliveredCoreIds) {
-      if (store.get(id, view) === undefined && !candidateInvalidations.has(id)) {
+      if ((rootProj.invalidatedKinds.has(id) || store.get(id, view) === undefined) && !candidateInvalidations.has(id)) {
         candidateInvalidations.set(id, rootProj.invalidatedKinds.get(id))
       }
     }

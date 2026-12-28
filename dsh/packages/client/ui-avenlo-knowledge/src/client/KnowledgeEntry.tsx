@@ -144,6 +144,7 @@ function WorkspaceKnowledgeEntry({
   const [quickUploadFailed, setQuickUploadFailed] = useState(false)
   const [bindingBusy, setBindingBusy] = useState(false)
   const [bindingMutationError, setBindingMutationError] = useState<string | null>(null)
+  const [searchExpanded, setSearchExpanded] = useState(false)
   const [externalSearchQuery, setExternalSearchQuery] = useState<{ readonly query: string; readonly seq: number } | null>(null)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadRequest = useRef<AbortController | undefined>(undefined)
@@ -157,14 +158,19 @@ function WorkspaceKnowledgeEntry({
   const [externalStyle, setExternalStyle] = useState<React.CSSProperties | null>(null)
   const lastDismissedAt = useRef(0)
 
+  const resetTransientPopoverState = useCallback((): void => {
+    setExternalStyle(null)
+    setExternalSearchQuery(null)
+    setSearchExpanded(false)
+  }, [])
+
   const handleOpenChange = useCallback((nextOpen: boolean): void => {
     if (!nextOpen) {
       lastDismissedAt.current = Date.now()
-      setExternalStyle(null)
-      setExternalSearchQuery(null)
+      resetTransientPopoverState()
     }
     setOpen(nextOpen)
-  }, [])
+  }, [resetTransientPopoverState])
 
   useDismissOnOutsidePointer(wrapperRef, open, handleOpenChange, popoverRef)
 
@@ -272,6 +278,7 @@ function WorkspaceKnowledgeEntry({
       if (document.querySelector('dialog[open]') !== null) return
       event.preventDefault()
       event.stopPropagation()
+      resetTransientPopoverState()
       setOpen(false)
       buttonRef.current?.focus({ preventScroll: true })
     }
@@ -279,14 +286,14 @@ function WorkspaceKnowledgeEntry({
     return () => {
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [open])
+  }, [open, resetTransientPopoverState])
 
   const handleToggle = useCallback((): void => {
     const nextOpen = !open
-    setExternalStyle(null)
     if (!nextOpen) {
-      setExternalSearchQuery(null)
+      resetTransientPopoverState()
     } else {
+      setExternalStyle(null)
       setStatusErrorDismissed(false)
       if (typeof window !== 'undefined' && buttonRef.current !== null) {
         const rect = buttonRef.current.getBoundingClientRect()
@@ -297,7 +304,7 @@ function WorkspaceKnowledgeEntry({
       }
     }
     setOpen(nextOpen)
-  }, [open])
+  }, [open, resetTransientPopoverState])
 
   const handleQuickUpload = async (files: readonly File[]): Promise<void> => {
     if (
@@ -452,15 +459,23 @@ function WorkspaceKnowledgeEntry({
   const handleSyncClick = useCallback(() => { void handleSync() }, [handleSync])
   const handleQuickUploadClick = useCallback(() => { quickUploadPickerRef.current?.click() }, [])
   const handleClosePopoverClick = useCallback(() => {
-    setExternalSearchQuery(null)
+    resetTransientPopoverState()
     setOpen(false)
     buttonRef.current?.focus()
-  }, [])
+  }, [resetTransientPopoverState])
   const handleOpenSettings = useCallback(() => {
-    setExternalSearchQuery(null)
+    resetTransientPopoverState()
     setOpen(false)
     openSettings?.()
-  }, [openSettings])
+  }, [openSettings, resetTransientPopoverState])
+  const handleToggleSearch = useCallback(() => {
+    if (externalSearchQuery !== null || searchExpanded) {
+      setExternalSearchQuery(null)
+      setSearchExpanded(false)
+    } else {
+      setSearchExpanded(true)
+    }
+  }, [externalSearchQuery, searchExpanded])
 
   const indexedCount = remote?.parsedDocumentCount ?? kbStatus?.indexedFileCount ?? 0
   const chunkCount = kbStatus?.totalChunks ?? 0
@@ -487,17 +502,17 @@ function WorkspaceKnowledgeEntry({
       if (typeof detail?.sessionId === 'string' && detail.sessionId !== sessionId) return
       if (detail?.open === false) {
         setOpen(false)
-        setExternalStyle(null)
-        setExternalSearchQuery(null)
+        resetTransientPopoverState()
         return
       }
       if (detail?.open === undefined && Date.now() - lastDismissedAt.current < 180) return
-      if (typeof detail?.query === 'string' && detail.query.trim() !== '') {
+      const hasQuery = typeof detail?.query === 'string' && detail.query.trim() !== ''
+      if (hasQuery) {
         setExternalSearchQuery(prev => ({ query: detail.query as string, seq: (prev?.seq ?? 0) + 1 }))
       }
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const width = Math.min(300, Math.max(240, vw - 24))
+      const width = Math.min(hasQuery ? 360 : 300, Math.max(240, vw - 24))
       const rect = detail?.anchorRect
       const left = rect !== undefined && typeof rect.left === 'number'
         ? (rect.left - width - 12 >= 12 ? rect.left - width - 12 : Math.min(Math.max(12, rect.left - width + 24), vw - width - 12))
@@ -511,7 +526,7 @@ function WorkspaceKnowledgeEntry({
     }
     window.addEventListener('avenlo:open-knowledge-entry', onOpenKnowledge)
     return () => { window.removeEventListener('avenlo:open-knowledge-entry', onOpenKnowledge) }
-  }, [sessionId])
+  }, [resetTransientPopoverState, sessionId])
   const capsuleLabel = statusError !== null || (streamDisconnected && kbStatus === null)
     ? t('statusUnavailable')
     : hasCount ? t('capsuleIndexed', { count: indexedCount }) : t('capsuleLabel')
@@ -537,11 +552,18 @@ function WorkspaceKnowledgeEntry({
     ? workspaceTitle.trim()
     : summarizeWorkspacePath(effectivePath ?? '')
 
+  const canShowSearch = kbStatus !== null
+    && searchIndex !== undefined
+    && statusError === null
+    && (remote?.state === 'ready' || (!remote && (kbStatus.lastSyncedAt !== null || kbStatus.indexedFileCount > 0 || (kbStatus.libraries?.length ?? 0) > 0)))
+  const isSearchVisible = canShowSearch && (externalSearchQuery !== null || searchExpanded)
+
   const title = t('popoverTitle')
   const panel = (
     <div
       ref={popoverRef}
-      className={css.popover}
+      className={isSearchVisible ? `${css.popover} ${css.popoverExpanded}` : css.popover}
+      data-search-expanded={isSearchVisible ? 'true' : undefined}
       style={externalStyle ?? anchoredStyle ?? { visibility: 'hidden', left: 0, top: 0 }}
       role="dialog"
       aria-label={title}
@@ -674,33 +696,47 @@ function WorkspaceKnowledgeEntry({
             </div>
           )}
 
-          {externalSearchQuery !== null && searchIndex !== undefined && statusError === null
-            && (remote?.state === 'ready' || (!remote && (kbStatus.lastSyncedAt !== null || kbStatus.indexedFileCount > 0 || (kbStatus.libraries?.length ?? 0) > 0))) && (
-            <Suspense fallback={null}><LazyKnowledgeIndexSearch
-              key={kbStatus.workspaceHash}
-              targetId={targetId}
-              search={searchIndex}
-              t={t}
-              compactFilters
-              hidePathPrefix={remote !== undefined}
-              externalQuery={externalSearchQuery}
-              {...(prefillDraft === undefined ? {} : {
-                prefillDraft,
-                onAskCurrentPage: async (draft: string) => {
-                  await prefillDraft(sessionId, draft)
-                  setOpen(false)
-                },
-              })}
-              {...pickDefined({
-                readCitationPreview,
-                onResyncCitation: canOperate ? handleSync : undefined,
-                renderOriginal: renderOriginal !== undefined && (citationWorkspaceId !== undefined || kbStatus.raglite === true)
-                  ? renderOriginal
-                  : undefined,
-              })}
-              citationWorkspaceId={citationWorkspaceId ?? ''}
-              sessionId={sessionId}
-            /></Suspense>
+          {canShowSearch && (
+            <div className={css.searchSection}>
+              <Button
+                size="sm"
+                variant="outline"
+                className={css.searchToggleBtn}
+                aria-expanded={isSearchVisible}
+                data-avenlo-kb-search-toggle=""
+                onClick={handleToggleSearch}
+              >
+                {isSearchVisible ? t('quickSearchClose') : t('quickSearchOpen')}
+              </Button>
+              {isSearchVisible && (
+                <Suspense fallback={null}><LazyKnowledgeIndexSearch
+                  key={kbStatus.workspaceHash}
+                  targetId={targetId}
+                  search={searchIndex}
+                  t={t}
+                  compactFilters
+                  hidePathPrefix={remote !== undefined}
+                  {...(externalSearchQuery === null ? {} : { externalQuery: externalSearchQuery })}
+                  {...(prefillDraft === undefined ? {} : {
+                    prefillDraft,
+                    onAskCurrentPage: async (draft: string) => {
+                      await prefillDraft(sessionId, draft)
+                      resetTransientPopoverState()
+                      setOpen(false)
+                    },
+                  })}
+                  {...pickDefined({
+                    readCitationPreview,
+                    onResyncCitation: canOperate ? handleSync : undefined,
+                    renderOriginal: renderOriginal !== undefined && (citationWorkspaceId !== undefined || kbStatus.raglite === true)
+                      ? renderOriginal
+                      : undefined,
+                  })}
+                  citationWorkspaceId={citationWorkspaceId ?? ''}
+                  sessionId={sessionId}
+                /></Suspense>
+              )}
+            </div>
           )}
 
           {kbStatus.errorFiles.length > 0 && <div className={css.ocrSection}>

@@ -27,19 +27,19 @@ export function registerPersonalTodoTool(
 ): () => void {
   const tool = defineTool({
     name: 'avenlo_companion_todo',
-    description: '用于用户日常生活待办与到点弹窗提醒（与桌宠、搭子页面共享的真实个人待办）；当前多步编程任务清单用 todo_write，后台定时自动唤醒 Agent 用 schedule_create，口头约定用 avenlo_companion_life(promise)，长期偏好用 avenlo_memory_remember。update 和 remove 需先 list 取得 id 和 updatedAt（传入 expected_updated_at）；版本冲突时先重新 list。',
+    description: '管理用户日常待办与到点弹窗提醒（编程清单用 todo_write，定时唤醒 Agent 用 schedule_create，口头约定用 avenlo_companion_life(promise)，长期偏好用 avenlo_memory_remember）。update/remove 先 list 取 id 与 expected_updated_at。',
     parameters: {
       action: { type: 'string', required: true, enum: ['list', 'add', 'update', 'remove'] },
-      id: { type: 'string', description: 'update 和 remove 的待办身份。' },
-      expected_updated_at: { type: 'number', description: 'update 和 remove 必填，取此前 list 返回的该行 updatedAt（Unix 毫秒）。' },
-      text: { type: 'string', description: 'add 必填，update 可修改正文，最多 200 个 Unicode 码点。' },
+      id: { type: 'string', description: 'update/remove 待办 ID。' },
+      expected_updated_at: { type: 'number', description: 'update/remove 必填，取 list 返回的 updatedAt（Unix 毫秒）。' },
+      text: { type: 'string', description: 'add 必填/update 可改正文（<=200字）。' },
       due_at: {
         type: 'string',
         examples: ['2026-12-25T23:00:00+08:00'],
-        description: `到期时刻：${DUE_AT_FORMAT_EXAMPLE}（字符串亦支持纯数字 Unix 毫秒如 "1763114400000"）。`,
+        description: `到期时刻：${DUE_AT_FORMAT_EXAMPLE} 或数字毫秒串。`,
       },
       clear_due: { type: 'boolean', description: 'update 时清除期限。' },
-      done: { type: 'boolean', description: 'update 时设置完成状态。' },
+      done: { type: 'boolean', description: 'update 时设完成状态。' },
     }, output,
     isConcurrencySafe: args => args.action === 'list',
     timeoutMs: 15_000,

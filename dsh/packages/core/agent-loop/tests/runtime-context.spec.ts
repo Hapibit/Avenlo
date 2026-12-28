@@ -311,6 +311,227 @@ describe('RuntimeContextProjection', () => {
     deriveSpy.mockRestore()
     expect(afterCompaction).toEqual(referenceFilter())
   })
+
+  it('emits per-section incremental deltas so an unchanged large section is never resent', async () => {
+    const { ctx, session } = await harness()
+    const projection = new RuntimeContextProjection(ctx, session)
+    const largeSectionA: ContextSnapshotSection = {
+      name: 'sectionA',
+      text: `LARGE_BASELINE_MARKER\n${'A'.repeat(4096)}`,
+    }
+    const sectionBv1: ContextSnapshotSection = { name: 'sectionB', text: 'status: v1' }
+    const sectionBv2: ContextSnapshotSection = { name: 'sectionB', text: 'status: v2' }
+
+    // First turn in epoch emits the full baseline containing both sectionA and sectionB.
+    const baseline = projection.project([largeSectionA, sectionBv1])!
+    expect(baseline.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [largeSectionA, sectionBv1],
+    })
+    const baselineText = baseline.content[0]?.type === 'text' ? baseline.content[0].text : ''
+    expect(baselineText).toContain('LARGE_BASELINE_MARKER')
+    expect(baselineText).toContain('status: v1')
+    session.append('user/message', baseline, { surfaceOp: 'append' })
+
+    // Identical sections emit nothing.
+    expect(projection.project([largeSectionA, sectionBv1])).toBeUndefined()
+
+    // Changing only sectionB emits a delta containing ONLY sectionB (zero repetition of 4KB sectionA).
+    const delta = projection.project([largeSectionA, sectionBv2])!
+    expect(delta).toBeDefined()
+    expect(delta.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionBv2],
+    })
+    const deltaText = delta.content[0]?.type === 'text' ? delta.content[0].text : ''
+    expect(deltaText).toContain('status: v2')
+    expect(deltaText).not.toContain('LARGE_BASELINE_MARKER')
+    expect(deltaText.length).toBeLessThan(512)
+
+    // Uncommitted proposal must not advance projection state.
+    expect(projection.project([largeSectionA, sectionBv2])?.content).toEqual(delta.content)
+
+    session.append('user/message', delta, { surfaceOp: 'append' })
+    expect(projection.project([largeSectionA, sectionBv2])).toBeUndefined()
+
+    // Resumed projection reconstructs the effective baseline + delta state accurately.
+    const resumed = new RuntimeContextProjection(ctx, session)
+    expect(resumed.project([largeSectionA, sectionBv2])).toBeUndefined()
+
+    const sectionBv3: ContextSnapshotSection = { name: 'sectionB', text: 'status: v3' }
+    const resumedDelta = resumed.project([largeSectionA, sectionBv3])!
+    expect(resumedDelta.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionBv3],
+    })
+    const resumedDeltaText = resumedDelta.content[0]?.type === 'text' ? resumedDelta.content[0].text : ''
+    expect(resumedDeltaText).toContain('status: v3')
+    expect(resumedDeltaText).not.toContain('LARGE_BASELINE_MARKER')
+
+    // session.deriveMessages() remains intact and contains both baseline and delta messages.
+    expect(session.deriveMessages()).toEqual([baseline, delta])
+  })
+
+  it('tracks section removal and restoration accurately without resending unchanged sections', async () => {
+    const { ctx, session } = await harness()
+    const projection = new RuntimeContextProjection(ctx, session)
+    const sectionA: ContextSnapshotSection = {
+      name: 'sectionA',
+      text: `STABLE_SECTION_A_${'X'.repeat(2048)}`,
+    }
+    const sectionB: ContextSnapshotSection = { name: 'sectionB', text: 'ephemeral-flag: on' }
+
+    const baseline = projection.project([sectionA, sectionB])!
+    session.append('user/message', baseline, { surfaceOp: 'append' })
+
+    // Removing sectionB (omitted from active list) emits a removal delta without repeating sectionA.
+    const removal = projection.project([sectionA])!
+    expect(removal).toBeDefined()
+    expect(removal.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [{ name: 'sectionB', text: '' }],
+    })
+    const removalText = removal.content[0]?.type === 'text' ? removal.content[0].text : ''
+    expect(removalText).toContain('sectionB')
+    expect(removalText).not.toContain('STABLE_SECTION_A_')
+    session.append('user/message', removal, { surfaceOp: 'append' })
+
+    // Staying without sectionB (omitted or emptied to '') emits nothing, including after resume.
+    expect(projection.project([sectionA])).toBeUndefined()
+    expect(projection.project([sectionA, { name: 'sectionB', text: '' }])).toBeUndefined()
+    const resumedAfterRemoval = new RuntimeContextProjection(ctx, session)
+    expect(resumedAfterRemoval.project([sectionA])).toBeUndefined()
+
+    // Restoring sectionB with its original value re-emits ONLY sectionB.
+    const restored = resumedAfterRemoval.project([sectionA, sectionB])!
+    expect(restored).toBeDefined()
+    expect(restored.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionB],
+    })
+    const restoredText = restored.content[0]?.type === 'text' ? restored.content[0].text : ''
+    expect(restoredText).toContain('ephemeral-flag: on')
+    expect(restoredText).not.toContain('STABLE_SECTION_A_')
+    session.append('user/message', restored, { surfaceOp: 'append' })
+
+    expect(projection.project([sectionA, sectionB])).toBeUndefined()
+    expect(new RuntimeContextProjection(ctx, session).project([sectionA, sectionB])).toBeUndefined()
+  })
+
+  it.each([false, true])('re-emits a full baseline after compaction replaces the epoch baseline (resume: %s)', async (resume) => {
+    const { ctx, session } = await harness()
+    const projection = new RuntimeContextProjection(ctx, session)
+    const sectionA: ContextSnapshotSection = { name: 'sectionA', text: 'LARGE_A_BODY' }
+    const sectionBv1: ContextSnapshotSection = { name: 'sectionB', text: 'v1' }
+    const sectionBv2: ContextSnapshotSection = { name: 'sectionB', text: 'v2' }
+
+    const baselineEvent = session.append('user/message', projection.project([sectionA, sectionBv1])!, { surfaceOp: 'append' })
+    const deltaEvent = session.append('user/message', projection.project([sectionA, sectionBv2])!, { surfaceOp: 'append' })
+
+    // Compact only the baseline (leaving the later delta orphaned on surface): epoch baseline is lost.
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Compacted earlier turns.' }],
+      source: { kind: 'test-compaction' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: baselineEvent.seq, endSeq: baselineEvent.seq },
+      sourceEventSeqs: [baselineEvent.seq],
+    })
+    expect(session.surface.nodes).toContain(deltaEvent.seq)
+
+    const active = resume ? new RuntimeContextProjection(ctx, session) : projection
+    const rebuilt = active.project([sectionA, sectionBv2])!
+    expect(rebuilt).toBeDefined()
+    expect(rebuilt.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionA, sectionBv2],
+    })
+    const rebuiltText = rebuilt.content[0]?.type === 'text' ? rebuilt.content[0].text : ''
+    expect(rebuiltText).toContain('replaces earlier versions of this context')
+    expect(rebuiltText).toContain('LARGE_A_BODY')
+    expect(rebuiltText).toContain('v2')
+
+    // After committing the rebuilt full baseline, subsequent changes resume incremental diffs.
+    session.append('user/message', rebuilt, { surfaceOp: 'append' })
+    expect(active.project([sectionA, sectionBv2])).toBeUndefined()
+    const sectionBv3: ContextSnapshotSection = { name: 'sectionB', text: 'v3' }
+    const nextDelta = active.project([sectionA, sectionBv3])!
+    expect(nextDelta.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionBv3],
+    })
+    const nextDeltaText = nextDelta.content[0]?.type === 'text' ? nextDelta.content[0].text : ''
+    expect(nextDeltaText).not.toContain('LARGE_A_BODY')
+  })
+
+  it('preserves subagent seq < inheritedEventCount isolation across multi-section baselines and deltas', async () => {
+    const { ctx, session: parent } = await harness()
+    const parentHuman = createUserMessage({ content: [{ type: 'text', text: 'parent ask' }], source: { kind: 'user' } })
+    parent.append('user/message', parentHuman, { surfaceOp: 'append' })
+
+    const sectionA: ContextSnapshotSection = { name: 'sectionA', text: 'PARENT_LARGE_A' }
+    const sectionBv1: ContextSnapshotSection = { name: 'sectionB', text: 'parent-v1' }
+    const sectionBv2: ContextSnapshotSection = { name: 'sectionB', text: 'parent-v2' }
+    const parentProjection = new RuntimeContextProjection(ctx, parent)
+    const parentBaseline = parentProjection.project([sectionA, sectionBv1])!
+    parent.append('user/message', parentBaseline, { surfaceOp: 'append' })
+    const parentDelta = parentProjection.project([sectionA, sectionBv2])!
+    parent.append('user/message', parentDelta, { surfaceOp: 'append' })
+
+    const seed = parent.snapshotEvents()
+    const subagent = await createLiveSession(ctx, {
+      id: brandString<SessionId>('subagent-delta-isolation'),
+      seed,
+      inheritedEventCount: SessionLogOffset(seed.length),
+      meta: { isSeeded: true, origin: 'subagent' },
+    })
+    const subProjection = new RuntimeContextProjection(ctx, subagent)
+
+    // Subagent ignores both inherited baseline and inherited delta.
+    expect(subProjection.filterRequestMessages(subagent)).toEqual([parentHuman])
+    const childBaseline = subProjection.project([sectionA, sectionBv2])!
+    expect(childBaseline.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionA, sectionBv2],
+    })
+    subagent.append('user/message', childBaseline, { surfaceOp: 'append' })
+
+    // Subagent's own subsequent turn emits an incremental delta without repeating sectionA.
+    const sectionBv3: ContextSnapshotSection = { name: 'sectionB', text: 'child-v3' }
+    const childDelta = subProjection.project([sectionA, sectionBv3])!
+    expect(childDelta.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionBv3],
+    })
+    subagent.append('user/message', childDelta, { surfaceOp: 'append' })
+    expect(subProjection.filterRequestMessages(subagent)).toEqual([parentHuman, childBaseline, childDelta])
+    expect(new RuntimeContextProjection(ctx, subagent).project([sectionA, sectionBv3])).toBeUndefined()
+
+    // Non-subagent fork inherits parent baseline + delta and continues incremental diffing without resending sectionA.
+    const fork = await createLiveSession(ctx, {
+      id: brandString<SessionId>('fork-delta-parity'),
+      seed,
+      inheritedEventCount: SessionLogOffset(seed.length),
+      meta: { isSeeded: true },
+    })
+    const forkProjection = new RuntimeContextProjection(ctx, fork)
+    expect(forkProjection.project([sectionA, sectionBv2])).toBeUndefined()
+    const forkDelta = forkProjection.project([sectionA, sectionBv3])!
+    expect(forkDelta.source).toEqual({
+      kind: SOURCE,
+      form: 'snapshot',
+      sections: [sectionBv3],
+    })
+    expect(forkProjection.filterRequestMessages(fork)).toEqual([parentHuman, parentBaseline, parentDelta])
+  })
 })
 
 describe('user message source classification helpers', () => {

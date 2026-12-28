@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createLocalObservationBackend, MAX_CUA_ELEMENTS } from '../src/backend.ts'
 import { createBrowserLaneProvider } from '../src/browser-lane.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
+import { CONTROL_ALLOW_ONCE_LABEL } from '../src/types.ts'
 import { samePhysicalCaptureBounds } from '../src/capture-geometry-utils.ts'
 import { resolveViewportProjectionBounds, viewportToProjectionBounds } from '../src/skydive-viewport.ts'
 import type { CaptureGeometry, WebRtcStreamViewport } from '../src/types.ts'
@@ -13,10 +14,18 @@ describe('Skydive 1K/2K/4K cross-resolution, asymmetric dual-monitor, speculativ
     // 1. BrowserLaneProvider.isProfileConfirmed is 0ms, pure, and pops ZERO R2 modals when unattached
     const onR2Confirm = vi.fn(async () => true)
     const browserCtx = new Context()
-    const consent = new ObservationConsentManager(browserCtx)
     const sid = SessionId('s-browser-check')
+    const agent = { id: 'browser-check-agent', ctx: browserCtx, session: { id: sid, header: { agentPreset: 'chat' } } } as never
+    browserCtx.provide('agents', { roots: () => [agent], get: (id: string) => (id === 'browser-check-agent' ? agent : undefined) } as never)
+    browserCtx.provide('userQuestions' as never, {
+      ask: async () => ({
+        answers: [{ id: 'avenlo-control-r2-consent', selected: [CONTROL_ALLOW_ONCE_LABEL] }],
+      }),
+    } as never)
+    const consent = new ObservationConsentManager(browserCtx)
     try {
       const lane = createBrowserLaneProvider({
+        ctx: browserCtx,
         consent,
         onR2Confirm,
         resolveBackend: () => ({

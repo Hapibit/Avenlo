@@ -42,12 +42,12 @@ export function registerExperienceTools(
   const definition = defineTool({
     name: 'avenlo_memory_experience',
     isConcurrencySafe: args => args.action === 'list',
-    description: '列出本会话已完成回合中工具报告成功的经历候选；选择候选可记为自身经历或有真人同回合输入的共同经历。工具报告不证明业务整体成功或用户掌握。',
+    description: '列出或记录本会话工具成功的经历候选（工具报告不证明整体业务成功）。',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'remember'], description: '操作类型：list（列出本会话可核验的工具成功经历候选）或 remember（按 candidate_id 写入指定候选）。' },
-      candidate_id: { type: 'string', examples: ['1:2:3'], description: 'action=remember 时必填，格式为 "<callSeq>:<resultSeq>:<turnEndSeq>"（如 "1:2:3"），取自刚列出的候选 id。' },
-      category: { type: 'string', enum: ['ai_background', 'shared_experience'], description: 'action=remember 时必填：ai_background（助手工具执行经历）或 shared_experience（同回合含真人输入的共同经历，需 allowsShared=true）。' },
-      scope: { type: 'string', enum: ['global', 'workspace', 'session'], description: '仅 action=remember 时可选；默认当前官方工作区，没有工作区时仅限本会话。扩大为 global 须用户确认。' },
+      action: { type: 'string', required: true, enum: ['list', 'remember'], description: 'list 列候选 / remember 按 candidate_id 写入。' },
+      candidate_id: { type: 'string', examples: ['1:2:3'], description: 'remember 必填，格式 "<callSeq>:<resultSeq>:<turnEndSeq>"（如 "1:2:3"）。' },
+      category: { type: 'string', enum: ['ai_background', 'shared_experience'], description: 'remember 必填：ai_background / shared_experience（需 allowsShared=true）。' },
+      scope: { type: 'string', enum: ['global', 'workspace', 'session'], description: '仅 action=remember 时可选；默认工作区或本会话，global 须确认。' },
     },
     output,
     async execute(rawArgs, exec) {

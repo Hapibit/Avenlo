@@ -212,12 +212,18 @@ describe('observation Carbon-Fix Worker C regressions', () => {
       listeners.set(name, list)
       return () => {}
     }) as typeof pCtx.on
+    pCtx.provide('avenloVoicePresence', {
+      currentSkydiveInstruction: (sessionId: string, msgId: string) => (sessionId === sid && msgId === 'c-voice-1' ? 'pause test' : undefined),
+    } as never)
     const policyAgent = { session: { id: sid } } as never
     installSkydivePolicy(pCtx, () => true, () => {}, undefined, undefined, {
       stateOf: () => state,
       isPaused: () => state === 'paused',
     } as never)
-    listeners.get('agent/inbox/claimed')?.[0]?.({ agent: policyAgent, message: { source: { kind: 'avenlo-voice', skydive: true } } })
+    listeners.get('agent/inbox/claimed')?.[0]?.({
+      agent: policyAgent,
+      message: { id: 'c-voice-1', source: { kind: 'avenlo-voice', skydive: true, callToken: 'c-tok-1', transcriptId: 'c-tr-1' } },
+    })
     const assemble = listeners.get('system-prompt/assemble')?.[0] as ((a: unknown, b: { agent: unknown }, next: () => Promise<{ tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }>; sections: Array<{ name: string; text: string }> }>) => Promise<{ sections: Array<{ name: string; text: string }> }>)
     const baseNext = async () => ({
       tools: [{ name: 'avenlo_observe_act', description: 'act', parameters: { properties: {} } }],

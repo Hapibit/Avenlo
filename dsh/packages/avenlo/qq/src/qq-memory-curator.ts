@@ -629,6 +629,7 @@ export function createQqMemoryCurator(deps: {
       const existing = deps.memory.recallForPrincipal(principal, 50)
       const seenNormalized = new Set(existing.map(e => e.content.normalize('NFKC').trim().toLowerCase()))
       const insertedIds = new Set<number>()
+      let curatedOwnerCount = 0
       const writeTs = now()
 
       for (const raw of candidates) {
@@ -659,7 +660,12 @@ export function createQqMemoryCurator(deps: {
             ...(blockCoreBridge ? { originTrustOverride: 'untrusted_social' as const, bridgeToCoreMemory: false } : {}),
             nowMs: writeTs,
           })
-          insertedIds.add(rowId)
+          if (rowId > 0) {
+            insertedIds.add(rowId)
+            if (scopeKey === 'owner_main' && !blockCoreBridge) {
+              curatedOwnerCount += 1
+            }
+          }
         } catch (err) {
           deps.log?.warn?.(
             `[avenlo-qq] extractQqMemoriesNow write skipped: ${err instanceof Error ? err.message : String(err)}`,
@@ -670,6 +676,9 @@ export function createQqMemoryCurator(deps: {
       const items = insertedIds.size > 0
         ? queryItems({ scopeFilter: scopeKey, limit: MAX_EXTRACTED_ITEMS, onlyIds: insertedIds })
         : []
+      if (scopeKey === 'owner_main' && curatedOwnerCount > 0) {
+        sql.notifyDomain('qq', { kind: 'qq_owner_memory_curated', count: curatedOwnerCount })
+      }
       return {
         ok: true,
         value: {

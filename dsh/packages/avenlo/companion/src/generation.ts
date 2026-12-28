@@ -19,6 +19,7 @@ import {
   buildScheduledGenerationInstruction,
   buildSilentLifeCommand,
   buildSilentSchemaHint,
+  buildSilentSystemPrompt,
   clipBoundedText,
   createSilentDispatchStats,
   EPHEMERAL_MAX_TOKENS_BY_KIND,
@@ -29,6 +30,7 @@ import {
   recordSilentDispatchUsage,
   runAuxiliaryTextCall,
   settleSilentTokenUsage,
+  SILENT_MAX_TOKENS_BY_KIND,
   weekdayLabel,
   type SilentDispatchStats,
 } from './generation-silent-helpers.ts'
@@ -738,6 +740,13 @@ export class CompanionGenerationBridge {
         .map(trait => clipBoundedText(trait.text, 80))
         .filter(Boolean)
 
+      const systemPrompt = buildSilentSystemPrompt({
+        kind,
+        personaName: persona.name,
+        personaDescription: persona.description,
+        styleSummary,
+      })
+
       const schemaHint = buildSilentSchemaHint({
         kind,
         kindName: names[kind],
@@ -749,8 +758,6 @@ export class CompanionGenerationBridge {
       })
 
       const prompt = [
-        `你是用户的 AI 搭子「${persona.name}」，人设：${persona.description}`,
-        styleSummary,
         growthTraits.length > 0 ? `当前显性成长特质（请自然体现到日常习惯与偏好中）：\n- ${growthTraits.join('\n- ')}` : '',
         `目标日期：${date}（${dayMeta.season} · ${dayMeta.label} · ${dayMeta.rhythm}），任务：后台静默生成${names[kind]}。`,
         `当前状态：心情 ${current.mood.label}（活力${Math.round(current.mood.current.energy * 100)}%）；饥饿${Math.round(current.vitals.current.hunger * 100)}%，困倦${Math.round(current.vitals.current.sleepiness * 100)}%${bodySummaryParts.length > 0 ? `；模拟身体概览：${bodySummaryParts.join('，')}` : ''}。`,
@@ -758,31 +765,30 @@ export class CompanionGenerationBridge {
         pendingPromises.length > 0 ? `待兑现约定：\n- ${pendingPromises.join('\n- ')}` : '',
         memoryDigest.length > 0 ? `用户近期真实记忆与跨会话共同经历（仅作真实参考，严禁与搭子模拟行程混写）：\n- ${memoryDigest.join('\n- ')}` : '',
         ...(kind === 'diary' || kind === 'daily' ? formatDailyCrossSurfacePromptBlocks(readDailyCrossSurfaceDigest(this.ctx, date, isSafeRoleText)) : []),
-        '重要：一切以用户真实体验为准；不得复制任何账号密码、密钥或敏感隐私；不得把搭子自己的模拟行程写成用户正在做的事或双方真实共同经历，也不得编造用户未做过的现实承诺。',
         schemaHint,
       ].filter(Boolean).join('\n\n')
 
-      activePrompt = prompt
-      const parsed = await this.requestStructuredJson(kind, prompt, agent, hardAbortSignal, combined, dispatchStats)
+      activePrompt = `${systemPrompt}\n\n${prompt}`
+      const parsed = await this.requestStructuredJson(kind, systemPrompt, prompt, agent, hardAbortSignal, combined, dispatchStats)
       let command = buildSilentLifeCommand(kind, date, parsed, expected, {
         defaultHint: day8Forecast?.rationale,
       })
-      if (command.kind === 'dayplan' && day8Forecast !== undefined) {
+      // 定时后台静默生成得到合法 JSON 后单趟落盘（杜绝无条件二跑翻倍烧钱）；仅人工主动触发且质量严重退化（score < 60）时才做一次纠偏重写。
+      if (command.kind === 'dayplan' && day8Forecast !== undefined && options.scheduled !== true) {
         const firstAssessment = evaluateDayPlanQuality(command, day8Forecast, recentPlans)
         const remainingMs = timeoutMs - (Date.now() - startedAt)
-        if (!firstAssessment.passed && remainingMs >= 5_000) {
+        if (!firstAssessment.passed && firstAssessment.score < 60 && remainingMs >= 5_000) {
           userCancelSignal.throwIfAborted()
           const retryTimeoutMs = Math.min(15_000, Math.max(5_000, Math.floor(timeoutMs / 2)), remainingMs)
           const retryHardSignal = AbortSignal.any([this.lifetime, silentCtrl.signal, AbortSignal.timeout(retryTimeoutMs)])
           const retryCombined = AbortSignal.any([signal, retryHardSignal])
           try {
             settleScheduledPermit()
-            if (options.scheduled === true) {
-              activePermit = await this.acquireScheduledBackgroundPermit(kind, agent, retryCombined)
-            }
             const retryPrompt = `${prompt}\n\n${firstAssessment.retryFeedback}`
-            activePrompt = retryPrompt
-            const retryParsed = await this.requestStructuredJson(kind, retryPrompt, agent, retryHardSignal, retryCombined, dispatchStats)
+            activePrompt = `${systemPrompt}\n\n${retryPrompt}`
+            const retryParsed = await this.requestStructuredJson(
+              kind, systemPrompt, retryPrompt, agent, retryHardSignal, retryCombined, dispatchStats,
+            )
             const retryCommand = buildSilentLifeCommand(kind, date, retryParsed, expected, {
               defaultHint: day8Forecast.rationale,
             })
@@ -822,19 +828,20 @@ export class CompanionGenerationBridge {
 
   private async requestStructuredJson(
     kind: CompanionGenerationKind,
+    system: string,
     prompt: string,
     agent: Agent | undefined,
     hardAbortSignal: AbortSignal,
     combined: AbortSignal,
     dispatchStats: SilentDispatchStats,
   ): Promise<Record<string, unknown>> {
-    const tokenBudgets = kind === 'dayplan' || kind === 'tomorrow' ? [4096, 8192] : [3072, 6144]
+    const tokenBudgets = SILENT_MAX_TOKENS_BY_KIND[kind]
     const rawText = await raceAbortSignal(
       runAuxiliaryTextCall({
         ctx: this.ctx,
         preferredAgent: agent,
         slot: this.lifeSlot,
-        system: '请严格输出一个合法的 JSON 对象，不要包含任何工具调用或代码块以外的多余解释。',
+        system,
         prompt,
         tokenBudgets,
         signal: combined,

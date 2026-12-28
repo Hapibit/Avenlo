@@ -196,10 +196,12 @@ describe('tool-call diagnostics primitives', () => {
       action: 'add',
       mode: 'turbo',
       scope: 'local_only',
+      window_id: null,
     })
     const unionJoined = (unionDiag?.hints ?? []).join('\n')
     expect(unionJoined).toContain('Field "mode" value "turbo" is invalid -> allowed values: "fast"|"accurate".')
     expect(unionJoined).toContain('Field "scope" value "local_only" is invalid -> allowed values: "global"|"workspace".')
+    expect(unionJoined).toContain('Field "window_id" received null -> omit optional field instead of passing null.')
 
     const nullRootDiag = diagnoseToolArgumentsAgainstSchema(extendedSchema, null)
     expect((nullRootDiag?.hints ?? []).join('\n')).toContain('(received null)')
@@ -229,6 +231,7 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
     try {
       const handle = await createPresetRootAgent(ctx, 'diag-live-1', { agentPreset: 'chat' })
       const agent = handle.agent
+      let capturedArgs: unknown
       const visibleTool = defineTool({
         name: 'avenlo_demo_update',
         description: 'Update a demo record with strict enum and integer bounds.',
@@ -239,7 +242,10 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
           dry_run: { type: 'boolean' },
         },
         output: okOutput,
-        execute: () => Promise.resolve({ ok: true }),
+        execute: (args) => {
+          capturedArgs = args
+          return Promise.resolve({ ok: true })
+        },
       })
       const hiddenTool = defineTool({
         name: 'avenlo_secret_admin',
@@ -260,8 +266,8 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
         arguments: {
           action: 'delete',
           recordId: 'rec-1',
-          rating: '3',
-          dry_run: 'false',
+          rating: '3.5',
+          dry_run: 'FALSE',
         },
         agent,
       })
@@ -270,9 +276,29 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
       expect(text).toContain('Argument repair hints:')
       expect(text).toContain('did you mean "remove"')
       expect(text).toContain('Unrecognized parameter "recordId" -> use "record_id"')
-      expect(text).toContain('Field "rating" got string "3" -> pass JSON integer 3')
-      expect(text).toContain('Field "dry_run" got string "false" -> pass JSON boolean false')
+      expect(text).toContain('Field "rating" got string "3.5" -> pass an unquoted JSON integer')
+      expect(text).toContain('Field "dry_run" got string "FALSE" -> pass JSON boolean false')
       expect(text).toContain('Expected schema:')
+
+      // Lossless primitives ('3', 'false') normalize automatically at 0-hop without error.
+      const normalizedRes = await executeToolCall(ctx, {
+        name: 'avenlo_demo_update',
+        callId: 'call-normalized-1',
+        arguments: {
+          action: 'edit',
+          record_id: 'rec-1',
+          rating: '3',
+          dry_run: 'false',
+        },
+        agent,
+      })
+      expect(normalizedRes.isError).toBe(false)
+      expect(capturedArgs).toEqual({
+        action: 'edit',
+        record_id: 'rec-1',
+        rating: 3,
+        dry_run: false,
+      })
 
       const hiddenRes = await executeToolCall(ctx, {
         name: 'avenlo_secret_admin',
@@ -445,14 +471,14 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
       }> = [
         { id: 'camel-alias-nested', badArgs: { action: 'list', path: 'a.md', filter: { pathPrefix: 'docs/' } }, expectedHint: 'filter.path_prefix', repairedArgs: { action: 'list', path: 'a.md', filter: { path_prefix: 'docs/' } } },
         { id: 'synonym-file-path', badArgs: { action: 'list', file_path: 'a.md' }, expectedHint: 'use "path"', repairedArgs: { action: 'list', path: 'a.md' } },
-        { id: 'camel-alias-with-type-err', badArgs: { action: 'list', path: 'a.md', includeArchived: true, limit: '5' }, expectedHint: 'use "include_archived"', repairedArgs: { action: 'list', path: 'a.md', include_archived: true, limit: 5 } },
+        { id: 'camel-alias-with-type-err', badArgs: { action: 'list', path: 'a.md', includeArchived: true, limit: '5.5' }, expectedHint: 'use "include_archived"', repairedArgs: { action: 'list', path: 'a.md', include_archived: true, limit: 5 } },
         { id: 'enum-case', badArgs: { action: 'EDIT', path: 'a.md' }, expectedHint: 'did you mean "edit"', repairedArgs: { action: 'edit', path: 'a.md' } },
         { id: 'enum-synonym-delete', badArgs: { action: 'delete', path: 'a.md' }, expectedHint: 'did you mean "remove"', repairedArgs: { action: 'remove', path: 'a.md' } },
         { id: 'enum-synonym-create', badArgs: { action: 'create', path: 'a.md' }, expectedHint: 'did you mean "add"', repairedArgs: { action: 'add', path: 'a.md' } },
-        { id: 'stringified-int', badArgs: { action: 'list', path: 'a.md', limit: '15' }, expectedHint: 'pass JSON integer 15', repairedArgs: { action: 'list', path: 'a.md', limit: 15 } },
-        { id: 'stringified-bool', badArgs: { action: 'list', path: 'a.md', include_archived: 'true' }, expectedHint: 'pass JSON boolean true', repairedArgs: { action: 'list', path: 'a.md', include_archived: true } },
+        { id: 'non-lossless-string-int', badArgs: { action: 'list', path: 'a.md', limit: '15.5' }, expectedHint: 'pass an unquoted JSON integer', repairedArgs: { action: 'list', path: 'a.md', limit: 15 } },
+        { id: 'non-lossless-string-bool', badArgs: { action: 'list', path: 'a.md', include_archived: 'TRUE' }, expectedHint: 'pass JSON boolean true', repairedArgs: { action: 'list', path: 'a.md', include_archived: true } },
         { id: 'stringified-array', badArgs: { action: 'list', path: 'a.md', tags: '["x","y"]' }, expectedHint: 'pass a JSON array directly', repairedArgs: { action: 'list', path: 'a.md', tags: ['x', 'y'] } },
-        { id: 'null-optional', badArgs: { action: 'list', path: 'a.md', expected_hash: null }, expectedHint: 'omit optional field instead of passing null', repairedArgs: { action: 'list', path: 'a.md' } },
+        { id: 'null-required', badArgs: { action: 'list', path: null }, expectedHint: 'is required and received null', repairedArgs: { action: 'list', path: 'a.md' } },
         { id: 'object-for-string', badArgs: { action: 'list', path: { file: 'a.md' } }, expectedHint: 'expects a string', repairedArgs: { action: 'list', path: 'a.md' } },
         { id: 'missing-required-skeleton', badArgs: { action: 'list' }, expectedHint: 'path: string (e.g. "notes/guide.md")', repairedArgs: { action: 'list', path: 'a.md' } },
       ]
@@ -480,6 +506,15 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
         expect(okRes.isError, `expected recovery on ${tc.id}`).toBe(false)
         recoveredCount += 1
       }
+
+      // Lossless integer, boolean, and optional-null coercions succeed at 0-hop.
+      const zeroHopRes = await executeToolCall(ctx, {
+        name: 'avenlo_bench_task',
+        callId: 'bench-zero-hop-norm',
+        arguments: { action: 'list', path: 'a.md', limit: '15', include_archived: 'true', expected_hash: null },
+        agent,
+      })
+      expect(zeroHopRes.isError).toBe(false)
 
       const selectHits = searchDeferredTools([
         {

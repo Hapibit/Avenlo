@@ -467,12 +467,18 @@ export function registerMemoryTools(
             ? new Date(Date.now() + PROMISE_DEFAULT_TTL_MS).toISOString()
             : undefined
         )
+        const inheritOldMeta = operation === 'correct' && old !== undefined
+        const domainChanged = inheritOldMeta && args.domain !== undefined && args.domain !== old.domain
         const prelimMeta = inferMemoryMetadata({
           text: args.text,
           category: args.category,
           scopeKind: scope.kind,
           detail: args.detail,
-          ...pickDefined({ domain: args.domain, kind: args.kind, topic: args.topic }),
+          ...pickDefined({
+            domain: args.domain ?? (inheritOldMeta ? old.domain : undefined),
+            kind: args.kind ?? (inheritOldMeta && !domainChanged ? old.kind : undefined),
+            topic: args.topic ?? (inheritOldMeta && !domainChanged ? old.topic : undefined),
+          }),
         })
         // 防范 Foresight Bias：模型工具绝不允许直接将学习域记忆标为 `mastered` 跳过 FSRS-6 跨间隔复测。
         const masteryDowngraded = prelimMeta.domain === 'study' && args.mastery === 'mastered'
@@ -564,7 +570,11 @@ export function registerMemoryTools(
           valueScore: admission.score,
           ...pickDefined({
             topic: inferredMeta.topic, contextCondition: inferredMeta.contextCondition,
-            tags: args.tags, globs: args.globs, artifactRef: args.artifact_ref, expiresAt: effectiveExpiresAt,
+            tags: args.tags ?? (inheritOldMeta && old.tags !== undefined ? [...old.tags] : undefined),
+            globs: args.globs ?? (inheritOldMeta ? old.globs : undefined),
+            artifactRef: args.artifact_ref ?? (inheritOldMeta ? old.artifactRef : undefined),
+            anchoredPaths: inheritOldMeta && old.anchoredPaths !== undefined ? [...old.anchoredPaths] : undefined,
+            expiresAt: effectiveExpiresAt,
             replaces: replacesId, merge: mergeIds, derivedFrom: args.derived_from?.map(memoryId),
             conflictGroupId, evolutionIntent,
           }),

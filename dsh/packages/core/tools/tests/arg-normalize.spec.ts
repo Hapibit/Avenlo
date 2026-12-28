@@ -65,6 +65,7 @@ describe('normalizeToolArgs', () => {
       unconstrained: {},
       nullableStr: { type: 'string', nullable: true },
       unionOneOf: { oneOf: [{ type: 'integer' }, { type: 'string' }] },
+      unionMultiTypeArray: { type: ['string', 'integer'] },
       unionAnyOf: { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
       unionTypeArray: { type: ['integer', 'null'] },
       nested: {
@@ -143,7 +144,7 @@ describe('normalizeToolArgs', () => {
     }
   })
 
-  it('coerces exact boolean strings only and skips combinator/union fields', () => {
+  it('coerces exact boolean strings only and skips ambiguous combinator/union fields', () => {
     expect(normalizeToolArgs({ enabled: 'true' }, baseSchema)).toEqual({ enabled: true })
     expect(normalizeToolArgs({ enabled: 'false' }, baseSchema)).toEqual({ enabled: false })
     expect(normalizeToolArgs({ items: ['1', '2', 'bad'] }, baseSchema)).toEqual({ items: [1, 2, 'bad'] })
@@ -153,8 +154,240 @@ describe('normalizeToolArgs', () => {
       expect(normalizeToolArgs(input, baseSchema)).toBe(input)
     }
 
-    const unionInput = { unionOneOf: '42', unionAnyOf: 'true', unionTypeArray: '7' }
-    expect(normalizeToolArgs(unionInput, baseSchema)).toBe(unionInput)
+    const ambiguousInput = { unionOneOf: '42', unionMultiTypeArray: '7' }
+    expect(normalizeToolArgs(ambiguousInput, baseSchema)).toBe(ambiguousInput)
+  })
+
+  it('normalizes nullable single-type arrays while preserving explicit null and skipping multi-type arrays', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        intOrNull: { type: ['integer', 'null'] },
+        numOrNull: { type: ['number', 'null'] },
+        boolOrNull: { type: ['boolean', 'null'] },
+        strOrNull: { type: ['string', 'null'] },
+        objOrNull: {
+          type: ['object', 'null'],
+          properties: {
+            limit: { type: 'integer' },
+            note: { type: 'string' },
+          },
+        },
+        arrOrNull: {
+          type: ['array', 'null'],
+          items: { type: 'integer' },
+        },
+        multiType: { type: ['string', 'integer'] },
+        multiTypeNullable: { type: ['string', 'integer', 'null'] },
+      },
+    }
+
+    const nullInput = {
+      intOrNull: null,
+      numOrNull: null,
+      boolOrNull: null,
+      strOrNull: null,
+      objOrNull: null,
+      arrOrNull: null,
+    }
+    expect(normalizeToolArgs(nullInput, schema)).toBe(nullInput)
+
+    const coercibleInput = {
+      intOrNull: '42',
+      numOrNull: '3.5',
+      boolOrNull: 'true',
+      strOrNull: 'hello',
+      objOrNull: { limit: '10', note: null },
+      arrOrNull: ['1', '2'],
+      multiType: '99',
+      multiTypeNullable: '88',
+    }
+    const snapshot = structuredClone(coercibleInput)
+    expect(normalizeToolArgs(coercibleInput, schema)).toEqual({
+      intOrNull: 42,
+      numOrNull: 3.5,
+      boolOrNull: true,
+      strOrNull: 'hello',
+      objOrNull: { limit: 10 },
+      arrOrNull: [1, 2],
+      multiType: '99',
+      multiTypeNullable: '88',
+    })
+    expect(coercibleInput).toEqual(snapshot)
+
+    const multiOnly = { multiType: '99', multiTypeNullable: '88' }
+    expect(normalizeToolArgs(multiOnly, schema)).toBe(multiOnly)
+  })
+
+  it('normalizes nullable anyOf/oneOf wrappers while preserving null and skipping ambiguous unions', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        anyOfInt: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
+        anyOfBool: { anyOf: [{ type: 'null' }, { type: 'boolean' }] },
+        oneOfObj: {
+          oneOf: [
+            {
+              type: 'object',
+              properties: {
+                retries: { type: 'integer' },
+                label: { type: 'string' },
+              },
+            },
+            { type: 'null' },
+          ],
+        },
+        ambiguousAnyOf: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+        ambiguousNullableOneOf: { oneOf: [{ type: 'string' }, { type: 'integer' }, { type: 'null' }] },
+      },
+    }
+
+    const nullInput = { anyOfInt: null, anyOfBool: null, oneOfObj: null }
+    expect(normalizeToolArgs(nullInput, schema)).toBe(nullInput)
+
+    const input = {
+      anyOfInt: '15',
+      anyOfBool: 'false',
+      oneOfObj: { retries: '3', label: null },
+      ambiguousAnyOf: '42',
+      ambiguousNullableOneOf: '7',
+    }
+    const snapshot = structuredClone(input)
+    expect(normalizeToolArgs(input, schema)).toEqual({
+      anyOfInt: 15,
+      anyOfBool: false,
+      oneOfObj: { retries: 3 },
+      ambiguousAnyOf: '42',
+      ambiguousNullableOneOf: '7',
+    })
+    expect(input).toEqual(snapshot)
+
+    const circularUnion: Record<string, unknown> = {}
+    circularUnion['anyOf'] = [circularUnion, { type: 'null' }]
+    const circularWrap = { type: 'object', properties: { loop: circularUnion } }
+    const loopInput = { loop: '42' }
+    expect(normalizeToolArgs(loopInput, circularWrap)).toBe(loopInput)
+  })
+
+  it('normalizes uniquely discriminated object anyOf/oneOf unions and leaves 0-match or ambiguous branches untouched', () => {
+    const commandSchema = {
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { const: 'read' },
+            limit: { type: 'integer' },
+            encoding: { type: 'string' },
+            cursor: { type: ['string', 'null'] },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { enum: ['write', 'append'] },
+            createDirs: { type: 'boolean' },
+            note: { type: 'string' },
+          },
+          required: ['action'],
+        },
+      ],
+    }
+
+    const writeInput = { action: 'write', createDirs: 'true', note: null }
+    const writeSnapshot = structuredClone(writeInput)
+    expect(normalizeToolArgs(writeInput, commandSchema)).toEqual({ action: 'write', createDirs: true })
+    expect(writeInput).toEqual(writeSnapshot)
+
+    expect(normalizeToolArgs({ action: 'read', limit: '25', encoding: null, cursor: null }, commandSchema))
+      .toEqual({ action: 'read', limit: 25, cursor: null })
+
+    // 0 matching branches: unknown discriminant or missing discriminant stays untouched.
+    const unknownAction = { action: 'delete', limit: '10' }
+    expect(normalizeToolArgs(unknownAction, commandSchema)).toBe(unknownAction)
+    const missingAction = { limit: '10' }
+    expect(normalizeToolArgs(missingAction, commandSchema)).toBe(missingAction)
+
+    // Nullable discriminated object union inside a nested property.
+    const nestedSchema = {
+      type: 'object',
+      properties: {
+        op: {
+          anyOf: [
+            {
+              type: 'object',
+              properties: { kind: { enum: ['fast', 'turbo'] }, workers: { type: 'integer' } },
+              required: ['kind'],
+            },
+            {
+              type: 'object',
+              properties: { kind: { enum: ['safe'] }, strict: { type: 'boolean' } },
+              required: ['kind'],
+            },
+            { type: 'null' },
+          ],
+        },
+      },
+    }
+    const nullOp = { op: null }
+    expect(normalizeToolArgs(nullOp, nestedSchema)).toBe(nullOp)
+    expect(normalizeToolArgs({ op: { kind: 'turbo', workers: '4' } }, nestedSchema))
+      .toEqual({ op: { kind: 'turbo', workers: 4 } })
+
+    // Overlapping enum branches: shared value stays untouched.
+    const overlappingSchema = {
+      anyOf: [
+        {
+          type: 'object',
+          properties: { kind: { enum: ['a', 'b'] }, count: { type: 'integer' } },
+          required: ['kind'],
+        },
+        {
+          type: 'object',
+          properties: { kind: { enum: ['b', 'c'] }, count: { type: 'string' } },
+          required: ['kind'],
+        },
+      ],
+    }
+    const overlappingInput = { kind: 'b', count: '12' }
+    expect(normalizeToolArgs(overlappingInput, overlappingSchema)).toBe(overlappingInput)
+
+    // Unconstrained sibling object branch can also accept the same value: stays untouched.
+    const openSiblingSchema = {
+      anyOf: [
+        {
+          type: 'object',
+          properties: { action: { const: 'write' }, count: { type: 'integer' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: { path: { type: 'string' }, count: { type: 'string' } },
+          required: ['path'],
+        },
+      ],
+    }
+    const openSiblingInput = { action: 'write', path: 'a.txt', count: '12' }
+    expect(normalizeToolArgs(openSiblingInput, openSiblingSchema)).toBe(openSiblingInput)
+
+    // Mixed non-object branch alongside object branch: stays untouched.
+    const mixedBranchSchema = {
+      type: 'object',
+      properties: {
+        target: {
+          anyOf: [
+            {
+              type: 'object',
+              properties: { kind: { const: 'id' }, value: { type: 'integer' } },
+              required: ['kind'],
+            },
+            { type: 'string' },
+          ],
+        },
+      },
+    }
+    const mixedInput = { target: { kind: 'id', value: '12' } }
+    expect(normalizeToolArgs(mixedInput, mixedBranchSchema)).toBe(mixedInput)
   })
 
   it('passes through unchanged when schema or input is invalid or circular', () => {

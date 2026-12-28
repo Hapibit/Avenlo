@@ -10,8 +10,9 @@ import PluginState, { type DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
 import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts'
 import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
-import { emitCompanionUpdated } from './events.ts'
+import { emitCompanionUpdated, emitRelationshipChanged } from './events.ts'
 import {
+  isPureEngineeringTurnText,
   renderTutoringAffectDynamicContext,
   renderTutoringAffectGuide,
 } from './context.ts'
@@ -49,12 +50,13 @@ import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
 export { TokenUsageUiRemote } from './token-usage-remote.ts'
 import { CompanionGenerationBridge } from './generation.ts'
-import { isAuxiliaryContextUserSource } from './cross-surface-growth-material.ts'
+import { extractSessionBlockText, isAuxiliaryContextUserSource } from './cross-surface-growth-material.ts'
 import { CrossSurfaceGrowthCoordinator } from './cross-surface-growth.ts'
 import { CompanionLifeScheduler } from './life-scheduler.ts'
 import { attachDesktopRhythmTracker, UserRhythmStore } from './user-rhythm-store.ts'
 import {
   AttentionArbiter,
+  createCompanionKvBackgroundBudgetStorage,
   type AttentionArbiterService,
   type AttentionGateService,
 } from './attention-arbiter.ts'
@@ -73,7 +75,7 @@ import type {
   CompanionService,
   CompanionVoiceCommitmentInput,
 } from './types.ts'
-import { findIdleRootAgent, isLiveRootAgent, listLiveRootAgents, pickDefined } from './shared.ts'
+import { findIdleRootAgent, isLiveRootAgent, listLiveRootAgents, lruSet, pickDefined } from './shared.ts'
 import { installSuperAgentGovernance, type SessionKvCacheStats } from './super-agent-governance.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -126,6 +128,19 @@ declare module '@deepseek-ai/cordis' {
       readonly text: string
       readonly settledAt: number
     }): void
+    /**
+     * Broadcast once per stage/milestone advancement when persisted companion state progresses the relationship.
+     * @param event - Current relationship stage index/id/label, score, companion days, and unlocked milestone IDs.
+     * @mode emit
+     */
+    'avenlo/companion-relationship-changed'(event: {
+      readonly stageId: string
+      readonly stageIndex: number
+      readonly stageLabel: string
+      readonly score: number
+      readonly companionDays: number
+      readonly unlockedMilestoneIds: readonly string[]
+    }): void
   }
 }
 
@@ -155,6 +170,7 @@ export type {
   CompanionRelationshipStageId,
   CompanionRelationshipMilestone,
   CompanionRelationshipSummary,
+  CompanionRelationshipChangedEvent,
   CompanionHeroLatestDiary,
   CompanionLifeHeroSnapshot,
   CompanionLifeSchedulerReason,
@@ -242,6 +258,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     isSilent: () => store.silent(),
     readProactivity: () => store.proactivity(),
     hasActiveCall: () => hasActiveVoiceCall(ctx),
+    backgroundBudgetStorage: createCompanionKvBackgroundBudgetStorage(store.coreDb()),
     onEscalationChanged: (event) => {
       try {
         ctx.emit('avenlo/attention-escalation-changed', event)
@@ -289,12 +306,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.effect(() => () => { crossSurfaceGrowth.dispose() })
   const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal, () => {
     publishTarget.current?.()
-  }, { arbiter: attentionArbiter, onBackgroundGrowthSync: () => crossSurfaceGrowth.syncQqTurnsAndMaybeAutoEvolve() })
+  }, {
+    arbiter: attentionArbiter,
+    onBackgroundGrowthSync: () => crossSurfaceGrowth.syncQqTurnsAndMaybeAutoEvolve(),
+    readUserRhythm: targetDate => rhythmStore.summarizeForTarget(targetDate),
+  })
   store.setLifeSchedulerStatusReader(nowMs => scheduler.status(nowMs))
   ctx.effect(() => async () => { store.setLifeSchedulerStatusReader(undefined); await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
   const sharedMemoryReader = createSharedMemoryCountReader(ctx, store.coreDb())
   ctx.effect(() => () => { sharedMemoryReader.dispose() })
+  store.setRelationshipChangedListener((event) => {
+    emitRelationshipChanged(ctx, event)
+  }, now => sharedMemoryReader.read(now))
+  ctx.effect(() => () => { store.setRelationshipChangedListener(undefined) })
   const expressionRenderer = createExpressionContextRenderer({
     ctx,
     store,
@@ -383,11 +408,18 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   const activeChatTurns = new Set<string>()
   const humanPromiseTurns = new Set<string>()
+  const latestUserTextBySession = new Map<SessionId, string>()
   ctx.effect(() => {
     const offPanic = ctx.on('avenlo/panic-silent', (silent) => { attentionArbiter.setPanicSilent(silent) }, { global: true })
     const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
       if (!silent) attentionArbiter.setPanicSilent(false)
       else attentionArbiter.rescheduleWakeups()
+    }, { global: true })
+    const offClaimed = ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+      if (message.source.kind !== 'user') return
+      const text = extractSessionBlockText(message.content)
+      if (text.length > 0) lruSet(latestUserTextBySession, agent.session.id, text, 128)
+      else latestUserTextBySession.delete(agent.session.id)
     }, { global: true })
     const offPromiseFulfilled = ctx.on('avenlo/promise-fulfilled', (info) => {
       if (lifetime.signal.aborted) return
@@ -414,6 +446,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         humanPromiseTurns.delete(session.id)
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0, lastChatActivityAt: event.time })
       } else if (event.type === 'user/message') {
+        if (event.data.source.kind === 'user') {
+          const text = extractSessionBlockText(event.data.content)
+          if (text.length > 0) lruSet(latestUserTextBySession, session.id, text, 128)
+          else latestUserTextBySession.delete(session.id)
+        }
         if (isDesktopPromiseHumanUserEvent(event)) humanPromiseTurns.add(session.id)
         else if (!isAuxiliaryContextUserSource(event.data.source)) humanPromiseTurns.delete(session.id)
         maybeRecordDesktopChatTurn({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { store.refreshFromCoreDb('companion'); remote.current?.changed() } })
@@ -466,11 +503,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return () => {
       offPanic()
       offSilent()
+      offClaimed()
       offPromiseFulfilled()
       offSessionEvent()
       offDomain()
       offMemoryChanged()
       humanPromiseTurns.clear()
+      latestUserTextBySession.clear()
       if (activeChatTurns.size > 0) {
         activeChatTurns.clear()
         attentionArbiter.updateFocusSignal({ activeChatTurn: false })
@@ -704,7 +743,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           text: (context) => {
             const target = context.agent
             if (!isLiveCompanionRoot(target)) return ''
-            return expressionRenderer.renderForSession(target.session.id, Date.now())
+            const userText = latestUserTextBySession.get(target.session.id) ?? ''
+            const engineeringLeanMode = target.session.header.agentPreset === 'super-agent'
+              && isPureEngineeringTurnText(userText)
+            return expressionRenderer.renderForSession(target.session.id, Date.now(), { engineeringLeanMode, userText })
           },
         })
         owner.systemPrompt.context({
@@ -753,6 +795,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     scope.on('agent/created', async ({ agent }) => { await install(agent) })
     scope.on('agent/disposed', ({ agent }) => {
       humanPromiseTurns.delete(agent.session.id)
+      latestUserTextBySession.delete(agent.session.id)
       if (activeChatTurns.delete(agent.session.id)) {
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
       }
@@ -773,6 +816,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     })
     scope.on('session/disposed', (session) => {
       humanPromiseTurns.delete(session.id)
+      latestUserTextBySession.delete(session.id)
       if (activeChatTurns.delete(session.id)) {
         attentionArbiter.updateFocusSignal({ activeChatTurn: activeChatTurns.size > 0 })
       }

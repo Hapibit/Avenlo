@@ -401,8 +401,9 @@ flowchart LR
   svc_avenloTokenUsage["ctx.avenloTokenUsage<br/>Avenlo local token usage ledger"]
   svc_avenloTokenUsageUi["ctx.avenloTokenUsageUi<br/>Avenlo token usage UI remote"]
   pkg_avenlo_knowledge["avenlo-knowledge"]
-  svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
+  svc_avenloKnowledge["ctx.avenloKnowledge<br/>Avenlo knowledge turn-coordination service"]
   pkg_avenlo_memory["avenlo-memory"]
+  svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
   svc_avenloMemoryConsolidate["ctx.avenloMemoryConsolidate<br/>Avenlo memory consolidation service"]
   pkg_avenlo_voice["avenlo-voice"]
   svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
@@ -451,6 +452,7 @@ flowchart LR
   pkg_avenlo_companion --> svc_avenloOutputBudget
   pkg_avenlo_companion --> svc_avenloTokenUsage
   pkg_avenlo_companion --> svc_avenloTokenUsageUi
+  pkg_avenlo_knowledge --> svc_avenloKnowledge
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
   pkg_avenlo_memory --> svc_avenloMemoryConsolidate
   pkg_avenlo_memory --> svc_avenloMemoryDigest
@@ -675,6 +677,7 @@ flowchart LR
   svc_avenloDesktopPulse --> pkg_avenlo_companion
   svc_avenloDesktopPulse --> pkg_avenlo_pet
   svc_avenloDesktopPulse --> pkg_avenlo_voice
+  svc_avenloKnowledge --> pkg_avenlo_memory
   svc_avenloMemoryConsolidate --> pkg_avenlo_companion
   svc_avenloMemoryConsolidate --> pkg_avenlo_pet
   svc_avenloMemoryConsolidate --> pkg_avenlo_voice
@@ -1031,6 +1034,7 @@ flowchart LR
 | `ctx.avenloCompanionUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | 负责搭子人设、模拟心情与身体、成长、生活方式及原会话生成的宿主 UI 服务；契约由包 README 拥有。 |
 | `ctx.avenloTokenUsage` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-companion`](../packages/avenlo/companion) | - | 将桌面聊天、QQ、语音、冲浪与后台搭子运行的本地优先 LLM Token 用量汇总到 avenlo-core.sqlite。 |
 | `ctx.avenloTokenUsageUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | 仅限拥有者的宿主 UI Remote，提供 90/180/365 天 Token 热力图、单日下钻与合并修订更新；契约由包 README 拥有。 |
+| `ctx.avenloKnowledge` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | [`avenlo-memory`](../packages/avenlo/memory) | - | 按会话隔离的只读知识库检索轮次协同与零 LLM 防回声服务，供同级宿主插件调用。 |
 | `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | 工作区文件夹知识库状态与手动增量同步的宿主 UI 服务；契约由包 README 拥有。 |
 | `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 支持回合后线索沉淀与 Dream 整合的宿主记忆整合及临时线索记录服务。 |
 | `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | 供搭子生成、桌宠主动简报与记忆界面消费的只读宿主记忆摘要与主题汇总服务。 |

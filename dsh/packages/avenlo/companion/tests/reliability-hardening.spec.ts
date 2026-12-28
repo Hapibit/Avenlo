@@ -281,6 +281,18 @@ describe('companion reliability & performance hardening', () => {
       } as never
     })
 
+    // Seed 2 prior diaries in 2026-11 so active-user schedule evolution and monthly review (>=3 diaries with today's diary) are both due.
+    await store.applyLife(
+      { kind: 'diary', date: '2026-11-02', text: '月初第一篇前置记录', moodLabel: '平静' },
+      { human: true },
+      lifetime.signal,
+    )
+    await store.applyLife(
+      { kind: 'diary', date: '2026-11-03', text: '月初第二篇前置记录', moodLabel: '平稳' },
+      { human: true },
+      lifetime.signal,
+    )
+
     // Sunday Nov 1, 2026 23:10: schedule, dayplan, diary, weekly review, and monthly review are all due.
     const t0 = new Date(2026, 10, 1, 23, 10, 0).getTime()
     vi.spyOn(Date, 'now').mockReturnValue(t0)

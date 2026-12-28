@@ -649,7 +649,16 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
     // Verify avenlo-core.sqlite persists the single draft cleanly
     expect(readCoreMemoryDoc(dir).memories.drafts).toHaveLength(1)
 
-    // 4. Idempotent deduplication: identical trajectory in another turn produces undefined
+    // 4a. Idempotent deduplication: exact same-turn replay produces undefined and keeps 1 pending draft
+    const stagedSameTurn = await store.stageAutonomousRecoveryDraft(
+      { candidate: candidates1[0]!, userTexts: ['帮我读取文件'] },
+      view,
+    )
+    expect(stagedSameTurn).toBeUndefined()
+    expect(store.drafts()).toHaveLength(1)
+    expect(store.listApproved(view)).toHaveLength(0)
+
+    // 4b. Second verified recovery in a distinct turn auto-promotes the pending tool-derived pitfall draft to active
     const eventsDup = makeRecoverySessionEvents({
       turn: 2,
       userText: '再读一次文件',
@@ -663,7 +672,29 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
       view,
     )
     expect(stagedDup).toBeUndefined()
-    expect(store.drafts()).toHaveLength(1)
+    expect(store.drafts()).toHaveLength(0)
+    const promotedRecords = store.listApproved(view)
+    expect(promotedRecords).toHaveLength(1)
+    expect(promotedRecords[0]?.trustTier).toBe('T2_CONSOLIDATED')
+    expect(promotedRecords[0]?.kind).toBe('pitfall')
+    expect(promotedRecords[0]?.proceduralSkill?.outcome).toBe('failure_recovery')
+
+    // 4c. Third identical recovery is deduplicated against the active promoted record (no duplicate draft or record)
+    const eventsThird = makeRecoverySessionEvents({
+      turn: 3,
+      userText: '第三次读文件',
+      failedTool: 'pwsh',
+      recoveredTool: 'read',
+      seqOffset: 40,
+    })
+    const candidatesThird = experienceCandidates(eventsThird, 0, 20)
+    const stagedThird = await store.stageAutonomousRecoveryDraft(
+      { candidate: candidatesThird[0]!, userTexts: ['第三次读文件'] },
+      view,
+    )
+    expect(stagedThird).toBeUndefined()
+    expect(store.drafts()).toHaveLength(0)
+    expect(store.listApproved(view)).toHaveLength(1)
 
     // 5. Fallback seqs when sharedSeq is undefined + 240 ceiling guard
     const { sharedSeq: _omittedSharedSeq, ...noSharedCandidate } = candidates1[0]!

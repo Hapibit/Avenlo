@@ -386,12 +386,16 @@ export interface ExpressionFingerprintInput {
   } | undefined
   /** 当前启用的 DualMem 主观洞察列表。 */
   readonly subjectiveInsights?: readonly string[] | undefined
+  /** 当前话题条件化下钻的 PersonaTree 补充线索（有界动态尾段）。 */
+  readonly personaDrilldown?: string | undefined
   /** 可选兼容保留的摘要列表。 */
   readonly memoryDigest?: readonly string[] | undefined
   /** 日程相位粗分桶分钟数（默认 30）。 */
   readonly ambientBucketMinutes?: number | undefined
   /** 当前会话是否处于实时语音通话或 Skydive 接管态（变化时立即失效前缀缓存）。 */
   readonly spokenOrSkydiveActive?: boolean | undefined
+  /** `super-agent` 纯工程轮次精简态（变化时立即失效前缀缓存）。 */
+  readonly engineeringLeanMode?: boolean | undefined
 }
 
 /** 教学自适应上下文双层语义指纹的纯计算输入。 */
@@ -476,6 +480,8 @@ export function buildExpressionSemanticFingerprint(
       selfMock: input.selfMock,
       userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses,
       spokenOrSkydiveActive: input.spokenOrSkydiveActive === true ? true : undefined,
+      engineeringLeanMode: input.engineeringLeanMode === true ? true : undefined,
+      personaDrilldown: input.silent || !input.personaDrilldown?.trim() ? undefined : input.personaDrilldown.trim(),
     }),
   })
 

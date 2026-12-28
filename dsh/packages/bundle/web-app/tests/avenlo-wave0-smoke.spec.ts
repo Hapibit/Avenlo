@@ -68,7 +68,16 @@ describe('avenlo wave 0 API-key-only & zero-telemetry smoke', () => {
     const byId = indexEntriesById(entries)
 
     expect(byId.get('deepseek-auth')?.disabled).not.toBe(true)
-    expect(byId.get('auxiliary-model')?.config).toEqual({ candidates: [] })
+    expect(byId.get('auxiliary-model')?.config).toEqual({
+      candidates: [],
+      sameProviderSiblings: {
+        'aliyun-bailian': ['qwen-flash', 'qwen-turbo'],
+        'deepseek-official': ['deepseek-flash'],
+        openai: ['gpt-5-mini', 'gpt-4.1-mini'],
+        anthropic: ['claude-haiku-4-5', 'claude-3-5-haiku-latest'],
+        google: ['gemini-2.5-flash', 'gemini-2.0-flash'],
+      },
+    })
     for (const id of [
       'session-log-deepseek',
       'deepseek-account',

@@ -308,7 +308,7 @@ export function registerCompanionTools(
   }
   const definitions = [
     defineTool({
-      name: 'avenlo_companion_get', description: '读取全局人设、可见模拟成长、已回落心情与已结算模拟生理，另附本会话表达姿态；不读取记忆库。', parameters: {}, output: companionGetOutput,
+      name: 'avenlo_companion_get', description: '读取全局人设、模拟成长/心情/生理及本会话姿态；不读记忆库。', parameters: {}, output: companionGetOutput,
       isConcurrencySafe: () => true,
       timeoutMs: 10_000,
       execute(rawArgs, exec) {
@@ -338,32 +338,32 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_profile_set',
-      description: '用户要求改称呼（如「以后叫我老板」）、改搭子名、改长期语气/性格/脾气滑杆时首选本工具，勿只写 avenlo_memory_remember；仅本轮临时调语气用 avenlo_companion_posture。按用户的明确要求修改唯一产品人设；成长附录低于基础设定。',
+      description: '改称呼（如「以后叫我老板」）、搭子名、长期语气/性格滑杆首选本工具（勿只写 avenlo_memory_remember）；本轮临时调语气用 avenlo_companion_posture。',
       parameters: {
-        name: { type: 'string', description: '用户为搭子选择的名字（非空，<= 128 UTF-8 字节）。' },
-        description: { type: 'string', description: '用户选择的基础设定，最多 2048 UTF-8 字节。' },
-        style_length: { type: 'string', enum: ['short', 'normal', 'long'], description: '回复篇幅偏好：short 简短 / normal 适中 / long 详尽。' },
-        sass: { type: 'integer', description: '兼容调皮档位 0–2（温和 / 自然 / 俏皮活泼）；与 playfulness 同步映射，独立于主动程度。' },
-        playfulness: { type: 'integer', description: '调皮程度 0–100（温和到俏皮活泼）；独立于主动程度。' },
-        proactivity: { type: 'integer', description: '主动程度 0–100（安静免打扰到积极陪伴）；独立于调皮程度。' },
-        cute: { type: 'integer', description: '可爱表达 0–2。' },
-        action: { type: 'integer', description: '文字动作表达 0–2，不等同真实桌宠动画。' },
-        swear_level: { type: 'string', enum: ['off', 'light', 'mid', 'custom'], description: '口癖/吐槽强度：off 关闭 / light 轻度 / mid 中度 / custom 使用 swear_words。' },
-        swear_words: { type: 'array', items: { type: 'string' }, description: '用户选择的词表，最多 12 项，每项非空且最多 64 UTF-8 字节；空列表清除词表。' },
-        filler: { type: 'boolean', description: '是否使用语气词；省略保留当前值。' },
-        self_mock: { type: 'boolean', description: '是否使用自嘲表达；省略保留当前值。' },
-        custom_style: { type: 'string', description: '用户选择的额外表达风格（<= 1200 UTF-8 字节，传空串清除）。' },
+        name: { type: 'string', description: '搭子名（<=128字节）。' },
+        description: { type: 'string', description: '基础设定（<=2048字节）。' },
+        style_length: { type: 'string', enum: ['short', 'normal', 'long'], description: '篇幅：short/normal/long。' },
+        sass: { type: 'integer', description: '兼容调皮档 0–2（同步 playfulness）。' },
+        playfulness: { type: 'integer', description: '调皮度 0–100。' },
+        proactivity: { type: 'integer', description: '主动度 0–100。' },
+        cute: { type: 'integer', description: '可爱度 0–2。' },
+        action: { type: 'integer', description: '文字动作 0–2（非桌宠动画）。' },
+        swear_level: { type: 'string', enum: ['off', 'light', 'mid', 'custom'], description: '口癖强度：off/light/mid/custom。' },
+        swear_words: { type: 'array', items: { type: 'string' }, description: '口癖词表（<=12项，每项<=64字节，空数组清除）。' },
+        filler: { type: 'boolean', description: '是否用语气词。' },
+        self_mock: { type: 'boolean', description: '是否自嘲。' },
+        custom_style: { type: 'string', description: '额外风格（<=1200字节，空串清除）。' },
         user_addresses: {
           type: 'array',
           items: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              name: { type: 'string', required: true, description: '用户希望被叫的称呼（1–32 UTF-8 字节）。' },
-              scene: { type: 'string', enum: ['default', 'casual', 'focus', 'late_night', 'hype'], description: '可选适用场景（default 日常 / casual 闲聊 / focus 专注 / late_night 深夜 / hype 开心）。' },
+              name: { type: 'string', required: true, description: '称呼（1–32字节）。' },
+              scene: { type: 'string', enum: ['default', 'casual', 'focus', 'late_night', 'hype'], description: '适用场景。' },
             },
           },
-          description: '用户自定的搭子称呼池（最多 8 个）；传空数组清除自定义称呼。',
+          description: '称呼池（<=8项，空数组清除）。',
         },
       }, output,
       async execute(args, exec) {
@@ -455,20 +455,20 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_growth',
-      description: '在本主回合内追加、编辑或撤销有界模拟成长。总开关只归用户入口；不是事实记忆，不写日记或调用额外模型。',
+      description: '本主回合内增改删有界模拟成长（非事实记忆，总开关归用户）。',
       parameters: {
-        action: { type: 'string', required: true, enum: ['add', 'edit', 'remove'], description: '操作类型：add 追加模拟成长（需 text）、edit 修改已有条目（需 id）、remove 撤销条目（需 id）。' },
-        id: { type: 'string', description: '编辑（edit）或撤销（remove）时的稳定条目 ID，请先通过 avenlo_companion_get 获取。' },
-        text: { type: 'string', description: '模拟特征正文，最多 240 UTF-8 字节。' },
-        weight: { type: 'number', description: '显著程度 0–100。' },
-        pinned: { type: 'boolean', description: '是否置顶该条模拟成长以优先保留进上下文（默认 false）。' },
-        enabled: { type: 'boolean', description: '是否启用该单条成长参与表达（默认 true；全局成长总开关仅由用户控制）。' },
-        layer: { type: 'string', enum: ['evidence', 'pattern', 'trait'], description: '可选 PersonaTree 层级（evidence 原始证据 / pattern 行为情绪模式 / trait 稳定特质）。' },
-        stream: { type: 'string', enum: ['trait', 'subjective_insight'], description: '可选 DualMem 流分类（trait 常规成长 / subjective_insight 角色主观洞察）。' },
-        parent_id: { type: 'string', description: '可选 PersonaTree 上层父节点 ID。' },
-        evidence_memory_ids: { type: 'array', items: { type: 'string' }, description: '可选绑定的客观记忆 ID（最多 8 个），源记忆被遗忘或更正时自动降权。' },
-        evidence_status: { type: 'string', enum: ['grounded', 'needs_review', 'demoted'], description: '可选溯源状态（仅 edit 时用于复核后恢复 grounded 或显式降权）。' },
-        source_seq: { type: 'integer', description: '可选：本会话本轮用户原话 seq；省略时自动解析当前回合最新合格用户输入。' },
+        action: { type: 'string', required: true, enum: ['add', 'edit', 'remove'], description: 'add 追加 / edit 修改 / remove 撤销。' },
+        id: { type: 'string', description: 'edit/remove 稳定 ID（先由 avenlo_companion_get 获取）。' },
+        text: { type: 'string', description: '特征正文（<=240字节）。' },
+        weight: { type: 'number', description: '显著度 0–100。' },
+        pinned: { type: 'boolean', description: '是否置顶（默认 false）。' },
+        enabled: { type: 'boolean', description: '是否启用单条（默认 true）。' },
+        layer: { type: 'string', enum: ['evidence', 'pattern', 'trait'], description: 'PersonaTree 层级：evidence/pattern/trait。' },
+        stream: { type: 'string', enum: ['trait', 'subjective_insight'], description: 'DualMem 流：trait / subjective_insight。' },
+        parent_id: { type: 'string', description: '父节点 ID。' },
+        evidence_memory_ids: { type: 'array', items: { type: 'string' }, description: '绑定客观记忆 ID（<=8个）。' },
+        evidence_status: { type: 'string', enum: ['grounded', 'needs_review', 'demoted'], description: '溯源态（仅 edit）：grounded/needs_review/demoted。' },
+        source_seq: { type: 'integer', description: '可选本轮用户原话 seq（省略自动解析）。' },
       }, output,
       async execute(rawArgs, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -569,13 +569,13 @@ export function registerCompanionTools(
       },
     }),
     defineTool({
-      name: 'avenlo_companion_mood', description: '由根会话改变搭子全局模拟心情，跨会话与重启保留并按时间回落；不推断用户情绪，不写事实记忆。',
+      name: 'avenlo_companion_mood', description: '更新搭子全局模拟心情（按时间回落；不推断用户情绪，不写记忆）。',
       parameters: {
-        label: { type: 'string', description: '当前模拟状态的简短描述（<= 128 UTF-8 字节）。' },
-        reason: { type: 'string', required: true, description: '此次表达变化的真实任务来源（<= 256 UTF-8 字节），不冒充用户事实。' },
-        energy_delta: { type: 'number', description: '活力变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
-        warmth_delta: { type: 'number', description: '亲和变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
-        calm_delta: { type: 'number', description: '平稳变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
+        label: { type: 'string', description: '模拟状态简述（<=128字节）。' },
+        reason: { type: 'string', required: true, description: '真实任务来源（<=256字节，非用户事实）。' },
+        energy_delta: { type: 'number', description: '活力增量 [-1, 1]（常规 ±0.05..0.2）。' },
+        warmth_delta: { type: 'number', description: '亲和增量 [-1, 1]（常规 ±0.05..0.2）。' },
+        calm_delta: { type: 'number', description: '平稳增量 [-1, 1]（常规 ±0.05..0.2）。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -606,13 +606,13 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_vitals',
-      description: '显式改变搭子自己的模拟生理，跨会话和重启保留并按时间结算。边界：记录搭子自己吃饭/喝水/睡眠/熬夜的生理节律事件用本工具；查看或互动模拟身体/周期/递质状态（get/comfort/annoy/calm/reroll）改用 avenlo_companion_body。只接受搭子自己的吃饭、喝水、睡过或熬夜事件及有界增量；用户说吃饭、喝茶、困了或健康陈述不代表搭子事件。不推断用户身体或健康事实，不写记忆，不改心情，不影响任务权限、回复完整性或响应时机。',
+      description: '更新搭子自己的模拟生理节律（吃饭/喝水/睡眠/熬夜；不推断用户健康，不写记忆）。查看/互动身体/周期/递质状态改用 avenlo_companion_body。',
       parameters: {
-        event: { type: 'string', required: true, enum: ['ate', 'drank', 'slept', 'stayed_up'], description: '搭子自己的模拟生理事件：ate 吃饭 / drank 喝水 / slept 睡过 / stayed_up 熬夜。' },
-        delta: { type: 'object', additionalProperties: false, description: '可选额外增量，各字段均须在 [-0.25, 0.25] 内。', properties: {
-          hunger: { type: 'number', description: '额外饥饿变化，-0.25至0.25；超界在执行前拒绝。' },
-          thirst: { type: 'number', description: '额外口渴变化，-0.25至0.25；超界在执行前拒绝。' },
-          sleepiness: { type: 'number', description: '额外困倦变化，-0.25至0.25；超界在执行前拒绝。' },
+        event: { type: 'string', required: true, enum: ['ate', 'drank', 'slept', 'stayed_up'], description: '搭子事件：ate/drank/slept/stayed_up。' },
+        delta: { type: 'object', additionalProperties: false, description: '可选增量，各字段 [-0.25, 0.25]。', properties: {
+          hunger: { type: 'number', description: '饥饿增量 [-0.25, 0.25]。' },
+          thirst: { type: 'number', description: '口渴增量 [-0.25, 0.25]。' },
+          sleepiness: { type: 'number', description: '困倦增量 [-0.25, 0.25]。' },
         } },
       }, output,
       async execute(args, exec) {
@@ -625,10 +625,10 @@ export function registerCompanionTools(
       },
     }),
     defineTool({
-      name: 'avenlo_companion_posture', description: '仅改本会话临时表达姿态，例如严肃、简洁；永久改人设/称呼/风格改用 avenlo_companion_profile_set，不改全局人设或心情。',
+      name: 'avenlo_companion_posture', description: '仅改本会话临时表达姿态（如严肃/简洁，不改全局人设）；永久改人设用 avenlo_companion_profile_set。',
       parameters: {
-        label: { type: 'string', required: true, description: '本会话临时表达姿态标签（非空，<= 128 UTF-8 字节，不含控制字符），如“严肃”“简洁”。' },
-        constraints: { type: 'array', items: { type: 'string' }, description: '可选临时表达约束列表（最多 8 条，每条非空且 <= 256 UTF-8 字节，不含控制字符）。' },
+        label: { type: 'string', required: true, description: '姿态标签（<=128字节，无控制字符）。' },
+        constraints: { type: 'array', items: { type: 'string' }, description: '临时约束列表（<=8条，每条<=256字节）。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)

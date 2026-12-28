@@ -40,6 +40,8 @@ export interface Config {
   reasoningEffort: Volatile<string | undefined>
   /** Deployment order for Automatic. Missing entries allow the next candidate. */
   candidates: readonly Route[]
+  /** Opt-in fast-tier sibling model IDs per provider, queried only under the active primary provider. */
+  sameProviderSiblings?: Readonly<Record<string, readonly string[]>>
 }
 
 /** A captured selection. Only the provider bound by prepareCall determines supported effort. */
@@ -101,6 +103,7 @@ export class AuxiliaryModel extends Service {
       { provider: 'deepseek-account', model: 'deepseek-flash' },
       { provider: 'deepseek-official', model: 'deepseek-flash' },
     ]),
+    sameProviderSiblings: z.dict(z.array(z.string().min(1))).default({}),
   })
 
   private readonly preferences = new Map<string, () => AuxiliaryTaskPreference>()
@@ -167,15 +170,30 @@ export class AuxiliaryModel extends Service {
   /**
    * Preview Automatic against already loaded provider listings without contacting a provider.
    * @param catalog - advertised models by provider. A null list marks a provider lookup failure.
+   * @param primary - optional primary route for previewing opt-in same-provider sibling routing.
    * @returns the first listed route, 'primary' after exhausting the candidates, or null on a blocked lookup.
    */
   previewAutomatic(
     catalog: ReadonlyMap<string, readonly { id: string }[] | null>,
+    primary?: { readonly provider: string; readonly model: string },
   ): { provider: string; model: string } | 'primary' | null {
     for (const { provider, model } of this.config.candidates) {
       const listing = catalog.get(provider)
       if (listing === null) return null
       if (listing?.some(item => item.id === model)) return { provider, model }
+    }
+    if (primary !== undefined) {
+      const siblings = this.siblingsFor(primary.provider)
+      if (siblings !== undefined && siblings.length > 0) {
+        const listing = catalog.get(primary.provider)
+        for (const siblingModel of siblings) {
+          if (siblingModel === primary.model) break
+          if (listing === null) return null
+          if (listing?.some(item => item.id === siblingModel)) {
+            return { provider: primary.provider, model: siblingModel }
+          }
+        }
+      }
     }
     return 'primary'
   }
@@ -221,6 +239,12 @@ export class AuxiliaryModel extends Service {
     }
   }
 
+  private siblingsFor(provider: string): readonly string[] | undefined {
+    const map = this.config.sameProviderSiblings
+    if (map === undefined || !Object.hasOwn(map, provider)) return undefined
+    return map[provider]
+  }
+
   private async select(task: AuxiliarySlotDescriptor, warn: (message: string) => void, primary?: PrimaryModel, signal?: AbortSignal) {
     const active = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
     active.throwIfAborted()
@@ -241,6 +265,17 @@ export class AuxiliaryModel extends Service {
     }
     const route = typeof fallback === 'function' ? await fallback() : fallback
     active.throwIfAborted()
+    if (selection === 'automatic' && route !== undefined) {
+      const siblings = this.siblingsFor(route.provider)
+      if (siblings !== undefined && siblings.length > 0) {
+        for (const siblingModel of siblings) {
+          if (siblingModel === route.model) break
+          const listed = await this.wait(route.provider, siblingModel, active)
+          active.throwIfAborted()
+          if (listed) return selectRoute({ provider: route.provider, model: siblingModel })
+        }
+      }
+    }
     return selectRoute(route)
   }
 

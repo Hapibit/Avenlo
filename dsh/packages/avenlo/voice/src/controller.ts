@@ -857,6 +857,8 @@ class LiveCallSession implements LiveCallSessionControl {
         kind: PLUGIN_ID,
         ...pickDefined({
           skydive: this.cfg.skydive,
+          callToken: this.cfg.skydive ? this.callToken : undefined,
+          transcriptId: this.cfg.skydive ? id : undefined,
           traceId: this.cfg.skydive ? trace.traceId : undefined,
           createdAtMs: this.cfg.skydive ? trace.createdAt : undefined,
           controlEpoch: this.cfg.skydive ? trace.controlEpoch : undefined,

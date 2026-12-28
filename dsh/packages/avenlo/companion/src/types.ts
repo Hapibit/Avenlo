@@ -307,6 +307,15 @@ export interface CompanionRelationshipSummary {
   readonly promisesKept: number
   readonly milestones: readonly CompanionRelationshipMilestone[]
 }
+/** 搭子关系阶段进阶或解锁新共同里程碑时向 Cordis 总线广播的只读事件载荷。 */
+export interface CompanionRelationshipChangedEvent {
+  readonly stageId: CompanionRelationshipStageId
+  readonly stageIndex: number
+  readonly stageLabel: string
+  readonly score: number
+  readonly companionDays: number
+  readonly unlockedMilestoneIds: readonly string[]
+}
 /** 搭子后台生活调度器可读状态与跳过原因分类。 */
 export type CompanionLifeSchedulerReason =
   | 'disabled'

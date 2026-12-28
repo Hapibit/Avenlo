@@ -24,13 +24,13 @@ kind: "package-reference"
 <a id="validation-and-durability"></a>
 ## 校验与持久性
 
-仅存活的非子代理 `chat` 预设根 Agent（`(session.header.agentPreset ?? 'standard') === 'chat'` 且 `session.header.origin !== 'subagent'`）注册 `avenlo_explain_widget`，并在 `peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true` 且宿主具备完整只读进程沙箱时注册 `avenlo_readonly_ptc`；`standard` 预设编码会话与委托子任务不挂载这两项工具。两项工具均声明 `planAccess: 'read'`，可在计划模式（Plan Mode）下安全生成讲解卡片或执行只读聚合脚本而不改动工作区文件；其中 `avenlo_explain_widget` 声明 `isConcurrencySafe: () => true`，而 `avenlo_readonly_ptc` 声明 `isConcurrencySafe: () => false` 以串行化顶层脚本运行。
+采用 `chat` 或 `super-agent` 预设的活跃根 Agent 注册 `avenlo_explain_widget`。当 `peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true` 且 Host 提供完整的操作系统只读进程沙箱时，还注册 `avenlo_readonly_ptc`。两项工具均声明 `planAccess: 'read'`，可在计划模式中运行且不改动工作区文件。`avenlo_explain_widget` 声明 `isConcurrencySafe: () => true`，`avenlo_readonly_ptc` 声明 `isConcurrencySafe: () => false`，串行执行顶层脚本。
 
 `prepareExplainWidgetMeta` 执行可配置的 UTF-8 体积上限校验（`maxWidgetBytes`，默认 128 KiB），剥离外层 `<!doctype>`、`<html>`、`<head>`、`<body>`、`<base>` 以及 `<meta http-equiv="content-security-policy" | "refresh">`，保留内联 `<style>` 与 `<script>`，并拒绝外部 `http(s)` 脚本、样式、媒体链接以及嵌套 `<iframe>`、`<object>`、`<embed>` 标签。
 
 `registerReadonlyPtcTool`（`src/readonly-ptc.ts`）在严格只读进程沙箱（`strictReadOnly: true`、`sandboxPolicy.mode = 'read-only'`，要求 `runtime.supportsStrictReadOnlyProcess === true`）中执行 JavaScript 异步代码（`code`，UTF-8 上限 `MAX_READONLY_PTC_CODE_BYTES` = 32 KiB，可选 `purpose`）。`collectReadonlyTools` 仅将当前根 Agent 可见且在静态白名单内的 `planAccess === 'read'` 工具绑定至全局 `tools` 命名空间，并显式排除所有 `mcp__*` 外部 MCP 工具与 `READONLY_PTC_EXCLUDED_TOOLS`。所有嵌套 `tools.<name>(args)` 调用均经 `ToolExecutionPipeline` 通过完整守卫链与沙箱校验，脚本内最大并发度限制为 `MAX_READONLY_PTC_CONCURRENCY`（4），并受 `MAX_READONLY_PTC_TOOL_CALLS`（40 次）、`READONLY_PTC_TIMEOUT_MS`（60 秒）及 `MAX_READONLY_PTC_OUTPUT_BYTES`（经 `truncateUtf8Bytes` 截断在 16 KiB UTF-8 内）约束。
 
-`installToolCallDiagnostics`（`src/tool-call-diagnostics.ts`）作为纯无状态 1 跳参数与畸形 JSON 诊断层挂载在 `tools/post-execute`（零 LLM 调用、零动态工具变更），配合同轮微件自修复（`src/self-repair.ts`、`ExplainWidgetPatchStore`）将 schema 校验报错转化为紧凑的参数与枚举修复提示。`avenlo_explain_widget` 与 `avenlo_readonly_ptc` 均在 `chat` 预设根 Agent 创建时同步挂载，包入口仅导出 `.`（`lib/index.js`）与 `./types`（`lib/types/types.js`）。
+`installToolCallDiagnostics`（`src/tool-call-diagnostics.ts`）作为纯无状态 1 跳参数与畸形 JSON 诊断层挂载在 `tools/post-execute`（零 LLM 调用、零动态工具变更），配合同轮微件自修复（`src/self-repair.ts`、`ExplainWidgetPatchStore`）将 schema 校验报错转化为紧凑的参数与枚举修复提示。包入口导出 `.`（`lib/index.js`）与 `./types`（`lib/types/types.js`）。
 
 <a id="source-reuse"></a>
 ## 来源复用
@@ -50,11 +50,25 @@ kind: "package-reference"
 
 #### Token 影响
 
-由于 `avenlo_explain_widget` 与 `avenlo_readonly_ptc` 仅挂载在 `chat` 预设根 Agent 上，`standard` 预设编码会话与子任务 Agent 零 schema 开销。由于完整微件标记保存在 `presentationMeta` 中而 `output.render` 只返回短确认文本，数十 KB 的交互微件不会在后续步骤翻倍占用上下文 Token；`avenlo_readonly_ptc` 的返回文本严格截断在 16 KiB UTF-8 内，`tool-call-diagnostics` 亦仅在失败调用时输出受限的紧凑修复提示。
+仅符合条件的 `chat` 和 `super-agent` 根 Agent 携带这两项工具的 schema。讲解微件结果只向模型返回一行确认文本，完整页面标记保存在 `presentationMeta` 中。`avenlo_readonly_ptc` 的返回文本上限为 16 KiB UTF-8。`tool-call-diagnostics` 在调用失败时返回有界提示。
 
 #### KV Cache 影响
 
 由于完整微件规则随首轮静态 `avenlo_explain_widget` 工具 schema 交付、运行期间不动态变更工具列表且不挂载 `system-prompt/assemble` 钩子，`systemPrompt` 段落与工具 schema 跨步及压缩前后均保持字节级不变，完整守护首轮 KV-Cache 前缀。
+
+### 只读工作区批量工具
+
+#### 模型看到什么
+
+`avenlo_batch_read`、`avenlo_batch_search` 和 `avenlo_code_outline` 分别读取文件片段、搜索工作区和列出结构符号。采用 `chat` 或 `super-agent` 预设的 Agent 可使用这三项工具，包括从活跃父 Agent 继承其中一种预设的委托子代理。
+
+#### Token 影响
+
+每次调用将合并结果渲染为文本，输出受 `max_bytes` 指定的 UTF-8 字节预算限制。截断结果或缩短搜索摘录时均保留完整 Unicode 字符。
+
+#### KV Cache 影响
+
+批量工具在符合条件的 Agent 创建时注册，调用后追加结果文本。批量调用保留先前的提示词和工具定义。
 
 ## 已知限制与延期工作
 

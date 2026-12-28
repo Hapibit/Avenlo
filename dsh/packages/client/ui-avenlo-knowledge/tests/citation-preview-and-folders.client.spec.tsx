@@ -324,6 +324,84 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     expect(mark?.textContent).toBe('Grounded quote highlight target')
   })
 
+  it('lets users expand and use search directly from the header popover without externalSearchQuery and resets on close', async () => {
+    const sid = SessionId('sess-direct-search')
+    const workspacesStore = createSnapshotStore<WorkspaceState>(workspacesFor(sid, '/tmp/ws-direct', 'ws-direct'))
+    const useWorkspaces: EntryProps['useWorkspaces'] = selector => selector(workspacesStore.getSnapshot())
+    const searchIndex = vi.fn(async () => ({
+      workspaceRoot: '/tmp/ws-direct',
+      autoSynced: false,
+      totalHits: 1,
+      hits: [{
+        path: '.avenlo/knowledge/notes.md',
+        format: 'text' as const,
+        score: 0.88,
+        snippet: 'Direct header search hit',
+        startLine: 3,
+        endLine: 3,
+      }],
+    }))
+    const status = vi.fn(async () => ({
+      raglite: true as const,
+      workspaceRoot: '/tmp/ws-direct',
+      workspaceHash: 'direct-hash',
+      indexedFileCount: 1,
+      ocrRequiredFiles: [],
+      errorFiles: [],
+      skippedLargeFiles: 0,
+      totalChunks: 2,
+      lastSyncedAt: '2026-01-01T00:00:00.000Z',
+    }))
+
+    await act(async () => {
+      root?.render(
+        <KnowledgeEntry
+          sessionId={sid}
+          useSession={sessionHook(sid)}
+          useSessions={sessionCatalogHook(sid, '/tmp/ws-direct')}
+          useWorkspaces={useWorkspaces}
+          status={status}
+          searchIndex={searchIndex}
+          sync={vi.fn()}
+          t={formatZh}
+        />,
+      )
+    })
+
+    const capsule = container?.querySelector<HTMLButtonElement>('[data-avenlo-knowledge-entry] button')
+    await act(async () => { capsule?.click() })
+    const dialog = document.body.querySelector<HTMLDivElement>('[role="dialog"]')
+    expect(dialog?.getAttribute('data-search-expanded')).toBeNull()
+    expect(dialog?.querySelector('input[type="search"]')).toBeNull()
+
+    const searchToggle = dialog?.querySelector<HTMLButtonElement>('[data-avenlo-kb-search-toggle]')
+    expect(searchToggle).not.toBeNull()
+    await act(async () => { searchToggle?.click() })
+
+    await vi.waitFor(async () => {
+      await act(async () => { await Promise.resolve() })
+      expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).not.toBeNull()
+    })
+    expect(dialog?.getAttribute('data-search-expanded')).toBe('true')
+
+    const searchInput = document.body.querySelector<HTMLInputElement>('input[type="search"]')!
+    await act(async () => { setInputValue(searchInput, 'Direct header') })
+    await act(async () => {
+      searchInput.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await vi.waitFor(() => {
+      expect(searchIndex).toHaveBeenCalledTimes(1)
+      expect(dialog?.textContent).toContain('Direct header search hit')
+    })
+
+    await act(async () => { capsule?.click() })
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    await act(async () => { capsule?.click() })
+    const reopened = document.body.querySelector<HTMLDivElement>('[role="dialog"]')
+    expect(reopened?.getAttribute('data-search-expanded')).toBeNull()
+    expect(reopened?.querySelector('input[type="search"]')).toBeNull()
+  })
+
   it('wires LinkedFoldersSection and CitationPreviewModal inside KnowledgeSettings for libraries', async () => {
     const libId = '11111111-1111-4111-8111-111111111111'
     const linked = ['D:\\Docs\\notes']

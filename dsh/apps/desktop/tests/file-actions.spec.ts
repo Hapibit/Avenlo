@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { installFileActions } from '../src/file-actions.ts'
+import type { PinnedImageResponse, PinnedImageTransport } from '../src/file-actions.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const electron = vi.hoisted(() => ({
@@ -21,14 +22,15 @@ afterEach(async () => {
 })
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'dsh-file-actions-')); roots.push(path); return path }
 
-function harness(root: string) {
+function harness(root: string, transport?: PinnedImageTransport) {
   const owner = Object.assign(new EventEmitter(), {
     webContents: Object.assign(new EventEmitter(), { downloadURL: vi.fn<(url: string) => void>() }), isDestroyed: () => false,
   })
   owners.push(owner)
   const assertOwner = vi.fn(() => owner as never)
+  const lookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }])
   electron.app.getPath.mockReturnValue(root)
-  installFileActions(assertOwner)
+  installFileActions(assertOwner, undefined, lookup, transport ? { transport } : undefined)
   const event = {} as IpcMainInvokeEvent
   const invoke = async (channel: string, value: unknown): Promise<unknown> => {
     const handler = electron.ipcMain.handle.mock.calls.find(([name]) => name === channel)?.[1] as
@@ -170,13 +172,14 @@ it('reports a synchronous Chromium launch failure and releases pending listeners
 })
 
 it('aborts original-image reads on window navigation and releases lifecycle listeners', async () => {
-  const f = harness(await directory())
   let signal!: AbortSignal
-  vi.stubGlobal('fetch', vi.fn((_url: URL, options: RequestInit) => new Promise<Response>((_resolve, reject) => {
-    signal = options.signal!
+  const transport = vi.fn<PinnedImageTransport>((_url, _pinned, requestSignal) => new Promise<PinnedImageResponse>((_resolve, reject) => {
+    signal = requestSignal
     signal.addEventListener('abort', () => { reject(new DOMException('Aborted', 'AbortError')) }, { once: true })
-  })))
+  }))
+  const f = harness(await directory(), transport)
   const reading = f.invoke(DESKTOP_IPC.clipboardImageRead, 'https://images.example/original.gif')
+  await vi.waitFor(() => { expect(transport).toHaveBeenCalledOnce() })
   f.owner.webContents.emit('did-start-navigation', {}, 'dsh-app://app/', false, true)
   await expect(reading).rejects.toThrow('Aborted')
   expect(signal.aborted).toBe(true)
@@ -201,13 +204,22 @@ it('rejects redirects to the application Host', async () => {
   const owner = Object.assign(new EventEmitter(), {
     webContents: Object.assign(new EventEmitter(), { downloadURL: vi.fn<(url: string) => void>() }), isDestroyed: () => false,
   })
-  installFileActions(() => owner as never, () => 'http://127.0.0.1:19321')
+  const transport = vi.fn<PinnedImageTransport>(async () => ({
+    status: 302,
+    header: name => name.toLowerCase() === 'location' ? 'http://localhost:19321/api/private' : undefined,
+    cancel: vi.fn(),
+    readBody: async () => new Uint8Array(),
+  }))
+  installFileActions(
+    () => owner as never,
+    () => 'http://127.0.0.1:19321',
+    async () => [{ address: '93.184.216.34', family: 4 }],
+    { transport },
+  )
   const handler = (name: string) => electron.ipcMain.handle.mock.calls.find(([channel]) => channel === name)![1] as
     (event: IpcMainInvokeEvent, value: unknown) => Promise<unknown>
-  const fetchImage = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://localhost:19321/api/private' } }))
-  vi.stubGlobal('fetch', fetchImage)
   const event = {} as IpcMainInvokeEvent
   await expect(handler(DESKTOP_IPC.clipboardImageRead)(event, 'https://images.example/photo')).rejects.toThrow('Invalid image URL')
-  expect(fetchImage).toHaveBeenCalledOnce()
+  expect(transport).toHaveBeenCalledOnce()
   expect(await readdir(root)).toEqual([])
 })

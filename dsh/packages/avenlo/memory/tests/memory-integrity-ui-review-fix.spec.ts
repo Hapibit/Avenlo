@@ -269,3 +269,89 @@ describe('F-08a: study mastery downgrade keeps tool output valid JSON with notic
     expect(parsed.degradedReason).toBe('study_mastery_requires_spaced_review')
   })
 })
+
+describe('J2 P2-1: remote.correct preserves structured metadata from the replaced record', () => {
+  it('keeps domain, kind, topic, tags, and anchoredPaths on remote.correct', async () => {
+    const { remote, agent } = await createRemoteFixture()
+    const imported = await remote.importMemory(agent, {
+      text: '认证守卫入口位于 packages/auth/src/guard.ts',
+      category: 'user_fact',
+      scopeKind: 'workspace',
+      domain: 'project',
+      kind: 'convention',
+      topic: 'auth-guard',
+      tags: ['auth', 'security'],
+    }, signal())
+    expect('cancelled' in imported).toBe(false)
+    if ('cancelled' in imported) return
+    const original = imported.record!
+    expect(original.anchoredPaths).toEqual(['packages/auth/src/guard.ts'])
+
+    const corrected = await remote.correct(
+      agent,
+      original.id,
+      '认证守卫改为统一校验短期 JWT 签名',
+      undefined,
+      signal(),
+    )
+    expect('cancelled' in corrected).toBe(false)
+    if ('cancelled' in corrected) return
+    expect(corrected.record?.domain).toBe('project')
+    expect(corrected.record?.kind).toBe('convention')
+    expect(corrected.record?.topic).toBe('auth-guard')
+    expect(corrected.record?.tags).toEqual(['auth', 'security'])
+    expect(corrected.record?.anchoredPaths).toEqual(['packages/auth/src/guard.ts'])
+  })
+})
+
+describe('R2-J2 P1/P2: remote.changeScope preserves and shallow-copies structured metadata', () => {
+  it('keeps domain, kind, topic, tags, globs, artifactRef, and anchoredPaths without sharing mutable arrays', async () => {
+    const { remote, store, agent, wsId } = await createRemoteFixture()
+    const seed = await store.remember({
+      category: 'user_fact',
+      text: '路由限流策略入口位于 src/gateway/rate-limit.ts',
+      scope: { kind: 'workspace', workspaceId: wsId },
+      domain: 'project',
+      kind: 'convention',
+      topic: 'rate-limit',
+      tags: ['gateway', 'quota'],
+      globs: ['src/gateway/**'],
+      artifactRef: 'notes/rate-limit.md',
+      anchoredPaths: ['src/gateway/rate-limit.ts'],
+      source: { sessionId: agent.session.id, seqs: [1], detail: 'seed', nature: 'reported' },
+    }, { sessionId: agent.session.id, workspaceId: wsId })
+    const original = seed.record
+    expect(original).toBeDefined()
+    if (original === undefined) return
+
+    const oldTags = original.tags as string[]
+    const oldGlobs = original.globs as string[]
+    const oldAnchored = original.anchoredPaths as string[]
+    const correctSpy = vi.spyOn(store, 'correct')
+
+    const changed = await remote.changeScope(agent, original.id, 'session', signal())
+    expect('cancelled' in changed).toBe(false)
+    if ('cancelled' in changed) return
+
+    const passedProposal = correctSpy.mock.calls[0]?.[0]
+    expect(passedProposal).toBeDefined()
+    expect(passedProposal?.tags).toEqual(['gateway', 'quota'])
+    expect(passedProposal?.globs).toEqual(['src/gateway/**'])
+    expect(passedProposal?.anchoredPaths).toEqual(['src/gateway/rate-limit.ts'])
+    expect(passedProposal?.tags).not.toBe(oldTags)
+    expect(passedProposal?.globs).not.toBe(oldGlobs)
+    expect(passedProposal?.anchoredPaths).not.toBe(oldAnchored)
+
+    oldTags.push('mutated-tag')
+    oldGlobs.push('mutated/**')
+    oldAnchored.push('src/mutated.ts')
+
+    expect(changed.record?.domain).toBe('project')
+    expect(changed.record?.kind).toBe('convention')
+    expect(changed.record?.topic).toBe('rate-limit')
+    expect(changed.record?.tags).toEqual(['gateway', 'quota'])
+    expect(changed.record?.globs).toEqual(['src/gateway/**'])
+    expect(changed.record?.artifactRef).toBe('notes/rate-limit.md')
+    expect(changed.record?.anchoredPaths).toEqual(['src/gateway/rate-limit.ts'])
+  })
+})

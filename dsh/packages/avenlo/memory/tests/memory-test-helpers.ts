@@ -74,6 +74,7 @@ export async function executeSingleTool(
 
 /** Normalized prompt/request metadata captured by {@link spyEphemeralLlm}. */
 export interface CapturedEphemeralCall {
+  readonly system: string | undefined
   readonly prompt: string
   readonly sessionId: SessionId | undefined
   readonly maxOutputTokens: number | undefined
@@ -108,6 +109,7 @@ export function spyEphemeralLlm(
     adapterDefaults: {},
     stream: async function * (request: GenerateOptions): AsyncIterable<StreamChunk> {
       const text = await handler({
+        system: request.system,
         prompt: extractPromptText(request),
         sessionId: request.sessionId,
         maxOutputTokens: request.maxTokens,

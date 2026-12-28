@@ -225,15 +225,17 @@ export function messageSourceKind(message: RequestMessage): string | undefined {
 }
 
 /**
- * Whether a message is a transient prefix injection (`runtime-context` or
- * `avenlo-memory` recall/notice) that must be excluded from anchor extraction.
+ * Whether a message is a transient runtime injection (`runtime-context`,
+ * `repeat-tool-reminder`, or `avenlo-memory` recall/notice) that must be
+ * excluded from anchor extraction.
  * @param message - Conversation message to inspect.
- * @returns True for transient context/memory messages ignored during anchor extraction.
+ * @returns True for transient context/reminder/memory messages ignored during anchor extraction.
  */
 export function isTransientContextMessage(message: RequestMessage): boolean {
   if (message.role !== 'user' || !('source' in message)) return false
   const source: { readonly kind: string; readonly form?: unknown } = message.source
   return source.kind === 'runtime-context'
+    || source.kind === 'repeat-tool-reminder'
     || (source.kind === 'avenlo-memory' && (source.form === 'recall' || source.form === 'notice'))
 }
 
@@ -728,9 +730,10 @@ function extractDialogueAnchors(
  * Deterministically extract high-signal factual anchors (modified/inspected file paths,
  * open errors / failing checks, active user constraints & decisions, spill locators,
  * rejected approaches, symbols, and relational continuity) from a conversation span
- * without making any LLM call. Transient `runtime-context` and `avenlo-memory`
- * recall/notice messages are ignored here (output-side decontamination) while remaining
- * verbatim in the summarization request prefix (Contract 1).
+ * without making any LLM call. Transient `runtime-context`, `repeat-tool-reminder`,
+ * and `avenlo-memory` recall/notice messages are ignored here (output-side
+ * decontamination) while remaining verbatim in the summarization request prefix
+ * (Contract 1).
  * @param messages - Conversation messages in the span to condense.
  * @returns Deduplicated, bounded structured anchors ready for checkpoint preservation.
  */

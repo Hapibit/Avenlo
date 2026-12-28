@@ -61,6 +61,8 @@ export interface StepComplexityInput {
   readonly guiEscalated?: boolean
   /** Live consecutive `invalid_args`/`malformed_json`/`unknown_tool` streak from tool telemetry. */
   readonly toolCallFailureStreak?: number
+  /** True when the step runs inside a spawned subagent (`origin === 'subagent'`). */
+  readonly isSubagent?: boolean
 }
 
 /** Result of deterministic step-complexity classification. */
@@ -87,6 +89,7 @@ export interface EffortResolutionConfig {
 
 const LIGHTWEIGHT_TOOLS: ReadonlySet<string> = new Set([
   'read', 'glob', 'grep', 'ls', 'list_dir', 'read_image',
+  'avenlo_batch_read', 'avenlo_batch_search', 'avenlo_code_outline',
   'avenlo_memory_search', 'avenlo_memory_index', 'avenlo_recent_note',
   'avenlo_kb_search', 'avenlo_kb_outline', 'avenlo_kb_read', 'avenlo_graph_read',
   'todo_write', 'avenlo_pet_action', 'avenlo_pet_get', 'avenlo_pet_catalog',
@@ -236,7 +239,7 @@ const PRESET_LIMITS: Record<NormalizedAgentPreset, {
   readonly denseMin: number
 }> = {
   minimal: { writeMax: 3, stepMax: 7, writeEsc: 3, stepEsc: 8, denseMin: 1200 },
-  'super-agent': { writeMax: 1, stepMax: 3, writeEsc: 2, stepEsc: 4, denseMin: 600 },
+  'super-agent': { writeMax: 3, stepMax: 5, writeEsc: 4, stepEsc: 7, denseMin: 800 },
   chat: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
   standard: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
   ptc: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
@@ -287,7 +290,7 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     || effectiveStep >= limits.stepEsc
     || hasDeepArch
     || (preset === 'super-agent'
-      ? ((hasAnyOrchestrationTool && input.step >= 3) || (hasStackTrace && input.turnErrorCount >= 1))
+      ? ((hasAnyOrchestrationTool && input.step >= 4) || (hasStackTrace && input.turnErrorCount >= 1))
       : (preset !== 'minimal' && hasStackTrace && (input.turnErrorCount >= 1 || effectiveStep >= 4)))
 
   const heavy = (reason: string, max = escalateToMax): StepComplexityClassification => ({ tier: 'heavy', escalateToMax: max, reason })
@@ -297,7 +300,6 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
   if (input.turnErrorCount >= 2) return heavy('repeated-tool-errors', true)
   if (failureStreak >= 2) return heavy('tool-call-failure-streak', escalateToMax)
   if (consecutiveGuiErrors >= 2) return heavy('consecutive-gui-errors', true)
-  if (preset === 'super-agent' && input.turnErrorCount >= 1) return heavy('super-agent-tool-error')
   if (input.lastStepHadError) return heavy('last-step-tool-error')
   if (input.distinctWriteTargets >= limits.writeMax) return heavy('multi-file-edit')
   if (effectiveStep >= limits.stepMax) return heavy('deep-multi-step')
@@ -313,6 +315,27 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     return light('routine-gui-continuation')
   }
   if (hasHeavyEngineering) return heavy('heavy-engineering-prompt')
+  // 只读/探索型子代理在无报错、无写入、无重型工程信号时降档为 light，避免继承昂贵的高思考档。
+  if (
+    input.isSubagent === true
+    && input.turnErrorCount === 0
+    && failureStreak === 0
+    && input.distinctWriteTargets === 0
+    && !hasAnyOrchestrationTool
+  ) {
+    const stepTools = input.lastStepToolNames.length > 0 ? input.lastStepToolNames : input.turnToolNames
+    if (
+      !isInitialStep
+      && stepTools.length > 0
+      && stepTools.every(isLightweightToolName)
+      && input.turnToolNames.every(isLightweightToolName)
+    ) {
+      return light('subagent-readonly-exploration')
+    }
+    if (isInitialStep && !CODE_EDIT_INTENT_RE.test(trimmed) && !hasHighStakesDecision && trimmed.length <= 400) {
+      return light('subagent-readonly-exploration')
+    }
+  }
   if (
     isInitialStep && failureStreak === 0 && !hasCodeFence && !hasFileOrSymbolPath && !hasHighStakesDecision && !hasHighValuePlainIntent
     && input.activeGoal !== true && !hasAnyOrchestrationTool
@@ -320,12 +343,10 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
   ) {
     return light('companionship-or-greeting')
   }
-  if (preset !== 'minimal' && hasHighStakesDecision) return heavy('high-stakes-decision-or-critique', preset === 'super-agent' ? true : escalateToMax)
-  if (preset === 'super-agent' && hasHighValuePlainIntent) return heavy('super-agent-high-value-plain-prompt')
+  if (preset !== 'minimal' && hasHighStakesDecision) return heavy('high-stakes-decision-or-critique', escalateToMax)
   if (preset === 'super-agent' ? hasAnyOrchestrationTool : input.lastStepToolNames.some(isHeavyOrchestrationTool)) {
     return heavy('heavy-orchestration-synthesis', preset === 'super-agent' ? escalateToMax : (escalateToMax || input.turnErrorCount >= 1))
   }
-  if (preset === 'super-agent' && (hasCodeFence || hasFileOrSymbolPath || trimmed.length >= 240)) return heavy('super-agent-technical-escalation')
 
   const promptTier = classifyInitialUserPromptTier(trimmed)
   if (preset === 'ptc' && hasCodeFence && trimmed.length >= 450) return heavy('ptc-dense-code-prompt')
@@ -377,8 +398,10 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
 
 /**
  * Pick the concrete adapter-supported {@link ReasoningEffortId} for a classified tier.
- * Returns `undefined` for single-level models, binary-thinking models (`off`/`none` + 1 active level),
- * or sessions pinned to thinking-off so `enable_thinking` polarity never flips mid-session.
+ * - Never flips thinking-off sessions (`off`/`none`) into thinking-on (`off -> on` prohibition).
+ * - For binary thinking models (`['off', 'high']` / `['none', 'high']`), safely downgrades `'light'`
+ *   steps to `'off'`/`'none'` via single-step ephemeral override while leaving `'medium'`/`'heavy'` untouched.
+ * - For multi-level models, scales within active thinking levels (`low` / baseline / `xhigh` / `max`).
  *
  * @param tier - Classified complexity tier.
  * @param escalateToMax - Whether severe heavy signals permit `'max'` escalation.
@@ -396,11 +419,14 @@ export function resolveEffortForTier(
 ): ReasoningEffortId | undefined {
   const efforts = modelInfo.reasoning?.efforts
   if (efforts === undefined || efforts.length <= 1) return undefined
-  const hasOffEffort = efforts.some(effort => OFF_EFFORT_IDS.has(effort.id))
-  const pool = hasOffEffort ? efforts.filter(effort => !OFF_EFFORT_IDS.has(effort.id)) : efforts
-  if (hasOffEffort && pool.length <= 1) return undefined
+  const offEffort = efforts.find(effort => OFF_EFFORT_IDS.has(effort.id))
+  const hasOffEffort = offEffort !== undefined
   const effectiveBaseline = baselineEffort ?? modelInfo.reasoning?.defaultEffort
   if (hasOffEffort && effectiveBaseline !== undefined && OFF_EFFORT_IDS.has(effectiveBaseline)) return undefined
+  const pool = hasOffEffort ? efforts.filter(effort => !OFF_EFFORT_IDS.has(effort.id)) : efforts
+  if (hasOffEffort && pool.length <= 1) {
+    return tier === 'light' ? offEffort.id : undefined
+  }
 
   const findSupported = (candidates: readonly string[]): ReasoningEffortId | undefined => {
     for (const candidate of candidates) {

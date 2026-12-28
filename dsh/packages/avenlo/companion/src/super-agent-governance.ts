@@ -6,7 +6,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition, ToolRestriction } from '@deepseek-ai/dsh-tools'
 import {
   DEFAULT_MAX_KV_CACHE_TELEMETRY_SESSIONS,
@@ -85,6 +85,10 @@ interface ScopedToolRestrictPort {
   get?(name: string, scope?: object): ToolDefinition | undefined
 }
 
+interface SubagentProviderLookupPort {
+  getProvider(name: string): { readonly inheritsParentContext?: unknown } | undefined
+}
+
 interface SubagentToolBinding {
   readonly disposers: (() => void)[]
   readonly denied: Set<string>
@@ -101,6 +105,61 @@ export function isSubagentAgent(agent: Pick<Agent, 'session'> | undefined): bool
   return agent?.session.header.origin === 'subagent'
 }
 
+function isSubagentProviderLookupPort(value: unknown): value is SubagentProviderLookupPort {
+  return isRecord(value) && typeof value['getProvider'] === 'function'
+}
+
+function readSubagentProviderLookupPort(ctx: unknown): SubagentProviderLookupPort | undefined {
+  if (!isRecord(ctx)) return undefined
+  const getter = ctx['get']
+  if (typeof getter === 'function') {
+    const service: unknown = (getter as (name: string) => unknown).call(ctx, 'subagents')
+    if (isSubagentProviderLookupPort(service)) return service
+  }
+  const direct: unknown = ctx['subagents']
+  return isSubagentProviderLookupPort(direct) ? direct : undefined
+}
+
+function readDescriptorProviderFromEvent(
+  session: { readonly inheritedEventCount?: number },
+  event: SessionEvent,
+): string | undefined {
+  if ((event.type as string) !== 'subagent/descriptor') return undefined
+  if (session.inheritedEventCount !== undefined && event.seq < session.inheritedEventCount) return undefined
+  const data: unknown = event.data
+  if (isRecord(data) && typeof data['provider'] === 'string') return data['provider']
+  return undefined
+}
+
+async function readPersistedDescriptorProvider(session: Agent['session']): Promise<string | undefined> {
+  const start = session.inheritedEventCount
+  const end = SessionLogOffset(Math.min(session.seq, start + 16))
+  for (const event of await session.readEvents(start, end)) {
+    const provider = readDescriptorProviderFromEvent(session, event)
+    if (provider !== undefined) return provider
+  }
+  return undefined
+}
+
+/**
+ * 判断子代理是否继承父会话上下文，用于避免治理层改动其工具目录。
+ * @param agent - 待判定的 Agent 实例或 `undefined`。
+ * @param hostCtx - 可选宿主 Cordis 上下文，用于回退查询 `subagents` 提供方注册表。
+ * @param observedProvider - 自有 `subagent/descriptor` 中的提供方名称。缺省时仅由会话种子判定。
+ * @returns 属于分叉子代理时返回 `true`，否则返回 `false`。
+ */
+export function isForkedSubagent(
+  agent: (Pick<Agent, 'session'> & { readonly ctx?: unknown }) | undefined,
+  hostCtx?: Context,
+  observedProvider?: string,
+): boolean {
+  if (!isSubagentAgent(agent) || agent === undefined) return false
+  if (agent.session.header.isSeeded) return true
+  if (observedProvider === undefined) return false
+  const subagents = readSubagentProviderLookupPort(agent.ctx) ?? readSubagentProviderLookupPort(hostCtx)
+  return subagents?.getProvider(observedProvider)?.inheritsParentContext === true
+}
+
 function isScopedToolRestrictPort(value: unknown): value is ScopedToolRestrictPort {
   return isRecord(value) && typeof value['restrict'] === 'function'
 }
@@ -114,24 +173,83 @@ function readToolRestrictPort(agent: Agent): ScopedToolRestrictPort | undefined 
 
 /**
  * 子代理角色工具隔离器：
- * 仅作用于 `origin === 'subagent'` 的子代理，通过 `agent.ctx.tools.restrict({ deny })` 屏蔽伴侣/桌宠/QQ/微件/语音工具，
+ * 仅作用于全新派生的非分叉子代理（`origin === 'subagent'` 且非 `isForkedSubagent`），
+ * 通过 `agent.ctx.tools.restrict({ deny })` 屏蔽伴侣/桌宠/QQ/微件/语音工具；
+ * 分叉子代理（`inheritsParentContext === true` / `isSeeded === true`）保留完整父工具集以确保 KV-Cache 前缀命中；
  * 并在 `agent/disposed` 或卸载时彻底清理全部 disposer。
  */
 export class SubagentToolIsolation {
   private readonly bindings = new Map<Agent, SubagentToolBinding>()
+  private readonly descriptorProviders = new Map<SessionId, string>()
   private syncing = false
+  private disposed = false
+  private readonly ctx: Context | undefined
   private readonly onDebug: ((message: string, error: unknown) => void) | undefined
 
-  constructor(options: { readonly onDebug?: (message: string, error: unknown) => void } = {}) {
+  constructor(options: {
+    readonly ctx?: Context
+    readonly onDebug?: (message: string, error: unknown) => void
+  } = {}) {
+    this.ctx = options.ctx
     this.onDebug = options.onDebug
   }
 
   /**
-   * 为单个子代理施加工具隔离；根会话与缺少 `tools.restrict` 的极简上下文将安全跳过。
-   * @param agent - 目标 Agent 实例。
+   * 监听子会话自身追加的 `subagent/descriptor` 事件以记录提供方名（覆盖首轮无历史分叉）。
+   * 若对应 Agent 已存在隔离绑定且提供方属于上下文继承型分叉，则立即解除隔离以恢复父工具集一致性。
+   * @param session - 追加事件的目标会话摘要（含会话 ID 与继承前缀长度）。
+   * @param event - 本次追加的会话事件。
    */
-  applyToAgent(agent: Agent): void {
-    if (!isSubagentAgent(agent)) return
+  observeSessionEvent(
+    session: { readonly id: SessionId; readonly inheritedEventCount?: number },
+    event: SessionEvent,
+  ): void {
+    if (this.disposed) return
+    const provider = readDescriptorProviderFromEvent(session, event)
+    if (provider === undefined) return
+    this.descriptorProviders.set(session.id, provider)
+    const subagents = readSubagentProviderLookupPort(this.ctx)
+    if (subagents?.getProvider(provider)?.inheritsParentContext !== true) return
+    for (const agent of [...this.bindings.keys()]) {
+      if (agent.session.id === session.id) this.unbindAgent(agent)
+    }
+  }
+
+  /**
+   * 清理已销毁会话的提供方缓存，避免内存泄漏。
+   * @param sessionId - 已销毁的目标会话 ID。
+   */
+  forgetSession(sessionId: SessionId): void {
+    this.descriptorProviders.delete(sessionId)
+  }
+
+  private isLiveAgent(agent: Agent): boolean {
+    const agents = this.ctx?.get('agents') ?? agent.ctx.get('agents')
+    return !this.disposed && agents?.get(agent.id) === agent
+  }
+
+  /**
+   * 为单个非分叉子代理施加工具隔离。已恢复的会话从启动事件读取缺失的提供方信息。
+   * @param agent - 目标 Agent 实例。
+   * @returns 本次检查与工具隔离完成后的 Promise。
+   */
+  async applyToAgent(agent: Agent): Promise<void> {
+    if (this.disposed || !isSubagentAgent(agent) || agent.session.header.isSeeded) return
+    let observedProvider = this.descriptorProviders.get(agent.session.id)
+    if (
+      observedProvider === undefined && agent.session.seq > agent.session.inheritedEventCount
+      && (readSubagentProviderLookupPort(agent.ctx) !== undefined || readSubagentProviderLookupPort(this.ctx) !== undefined)
+    ) {
+      let persistedProvider: string | undefined
+      try {
+        persistedProvider = await readPersistedDescriptorProvider(agent.session)
+      } catch (error: unknown) {
+        this.onDebug?.('subagent tool isolation: descriptor could not be read', error)
+      }
+      if (!this.isLiveAgent(agent)) return
+      observedProvider = this.descriptorProviders.get(agent.session.id) ?? persistedProvider
+    }
+    if (isForkedSubagent(agent, this.ctx, observedProvider)) return
     const tools = readToolRestrictPort(agent)
     if (tools === undefined) return
     let binding = this.bindings.get(agent)
@@ -157,6 +275,11 @@ export class SubagentToolIsolation {
    * @param agent - 已销毁的 Agent 实例。
    */
   releaseAgent(agent: Agent): void {
+    this.descriptorProviders.delete(agent.session.id)
+    this.unbindAgent(agent)
+  }
+
+  private unbindAgent(agent: Agent): void {
     const binding = this.bindings.get(agent)
     if (binding === undefined) return
     this.bindings.delete(agent)
@@ -179,9 +302,11 @@ export class SubagentToolIsolation {
 
   /** 释放全部子代理的工具隔离绑定。 */
   dispose(): void {
+    this.disposed = true
     for (const agent of [...this.bindings.keys()]) {
       this.releaseAgent(agent)
     }
+    this.descriptorProviders.clear()
   }
 
   private syncBinding(agent: Agent, tools: ScopedToolRestrictPort, binding: SubagentToolBinding): void {
@@ -299,7 +424,7 @@ export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceH
   const logDebug = (message: string, error: unknown): void => {
     ctx.logger.debug(message, error)
   }
-  const toolIsolation = new SubagentToolIsolation({ onDebug: logDebug })
+  const toolIsolation = new SubagentToolIsolation({ ctx, onDebug: logDebug })
   const outputBudget = new OutputBudgetPoolManager({
     lookupSession: sessionId => lookupContextSession(ctx, sessionId),
     isSessionLive: sessionId => isContextSessionLive(ctx, sessionId),
@@ -314,9 +439,11 @@ export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceH
   }
   ctx.provide('avenloOutputBudget', budgetService)
 
-  const registerLiveAgent = (agent: Agent): void => {
-    toolIsolation.applyToAgent(agent)
+  const registerLiveAgent = async (agent: Agent): Promise<undefined> => {
+    if (disposed) return
     outputBudget.attachSession(agent.session)
+    await toolIsolation.applyToAgent(agent)
+    return undefined
   }
 
   let disposed = false
@@ -329,16 +456,14 @@ export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceH
   }
 
   ctx.effect(() => {
-    const offCreated = ctx.on('agent/created', ({ agent }) => {
-      registerLiveAgent(agent)
-      return undefined
-    }, { global: true })
+    const offCreated = ctx.on('agent/created', ({ agent }) => registerLiveAgent(agent), { global: true })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
       toolIsolation.releaseAgent(agent)
       kvCache.reset(agent.session.id)
       outputBudget.handleSessionDisposed(agent.session.id)
     }, { global: true })
     const offSessionDisposed = ctx.on('session/disposed', (session) => {
+      toolIsolation.forgetSession(session.id)
       kvCache.reset(session.id)
       outputBudget.handleSessionDisposed(session.id)
     }, { global: true })
@@ -346,6 +471,7 @@ export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceH
       toolIsolation.syncAllActive()
     }, { global: true })
     const offSessionEvent = ctx.on('session/event', (session, event) => {
+      toolIsolation.observeSessionEvent(session, event)
       outputBudget.observeSessionEvent(session, event)
       kvCache.observeSessionEvent(session, event)
     }, { global: true })
@@ -354,13 +480,14 @@ export function installSuperAgentGovernance(ctx: Context): SuperAgentGovernanceH
       return await next()
     }, { global: true })
 
-    for (const agent of ctx.get('agents')?.list() ?? []) {
-      registerLiveAgent(agent)
+    const initialAgents = new Set(ctx.get('agents')?.list() ?? [])
+    for (const agent of initialAgents) {
+      void registerLiveAgent(agent).catch((error: unknown) => { logDebug('subagent governance: registration failed', error) })
     }
-    const agentsInject = ctx.inject(['agents'], (scope) => {
-      for (const agent of scope.agents.list()) {
-        registerLiveAgent(agent)
-      }
+    const agentsInject = ctx.inject(['agents'], async (scope) => {
+      const agents = scope.agents.list().filter(agent => !initialAgents.has(agent))
+      initialAgents.clear()
+      await Promise.all(agents.map(registerLiveAgent))
     })
 
     return () => {

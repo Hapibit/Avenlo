@@ -24,13 +24,13 @@ English | [中文](README.zh.md)
 <a id="validation-and-durability"></a>
 ## Validation and durability
 
-Only live non-subagent `chat`-preset root Agents (`(session.header.agentPreset ?? 'standard') === 'chat'` and `session.header.origin !== 'subagent'`) receive `avenlo_explain_widget` and, when `peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true` with a full OS read-only sandbox, `avenlo_readonly_ptc`; `standard`-preset coding sessions and delegated subagents never see or execute either tool. Both tools declare `planAccess: 'read'` so interactive explanations and read-only aggregation scripts remain available during Plan Mode without mutating workspace files; `avenlo_explain_widget` declares `isConcurrencySafe: () => true`, whereas `avenlo_readonly_ptc` declares `isConcurrencySafe: () => false` to serialize top-level script runs.
+Live root Agents using the `chat` or `super-agent` preset receive `avenlo_explain_widget`. They also receive `avenlo_readonly_ptc` when `peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true` and the Host supplies a full OS read-only sandbox. Both tools declare `planAccess: 'read'` and run in Plan Mode without modifying workspace files. `avenlo_explain_widget` declares `isConcurrencySafe: () => true`, whereas `avenlo_readonly_ptc` declares `isConcurrencySafe: () => false` to serialize top-level scripts.
 
 `prepareExplainWidgetMeta` enforces a configurable UTF-8 size ceiling (`maxWidgetBytes`, default 128 KiB), strips outer `<!doctype>`, `<html>`, `<head>`, `<body>`, `<base>`, and `<meta http-equiv="content-security-policy" | "refresh">` wrappers while preserving inline `<style>` and `<script>` blocks, and rejects external `http(s)` script/link/media URLs as well as nested `<iframe>`, `<object>`, and `<embed>` elements.
 
 `registerReadonlyPtcTool` (`src/readonly-ptc.ts`) runs an async JavaScript body (`code`, up to `MAX_READONLY_PTC_CODE_BYTES` = 32 KiB UTF-8, optional `purpose`) inside a strict read-only process sandbox (`strictReadOnly: true`, `sandboxPolicy.mode = 'read-only'`, requiring `runtime.supportsStrictReadOnlyProcess === true`). `collectReadonlyTools` exposes only statically admitted `planAccess === 'read'` tools visible to the root Agent under the global `tools` namespace while excluding all `mcp__*` external MCP tools and `READONLY_PTC_EXCLUDED_TOOLS`. Every nested `tools.<name>(args)` invocation routes through `ToolExecutionPipeline` so full guards and sandboxes apply, throttled to `MAX_READONLY_PTC_CONCURRENCY` (4 concurrent in-script sub-calls) and capped at `MAX_READONLY_PTC_TOOL_CALLS` (40), `READONLY_PTC_TIMEOUT_MS` (60 s), and `MAX_READONLY_PTC_OUTPUT_BYTES` (16 KiB UTF-8 truncation via `truncateUtf8Bytes`).
 
-`installToolCallDiagnostics` (`src/tool-call-diagnostics.ts`) hooks `tools/post-execute` as a pure, stateless 1-hop parameter and malformed-JSON diagnostic layer (zero LLM calls, zero dynamic tool mutation), turning schema validation errors into compact parameter/enum repair hints alongside same-turn widget self-repair (`src/self-repair.ts`, `ExplainWidgetPatchStore`). Both `avenlo_explain_widget` and `avenlo_readonly_ptc` mount synchronously at root-Agent creation time under the `chat` preset, and the package exports `.` (`lib/index.js`) and `./types` (`lib/types/types.js`).
+`installToolCallDiagnostics` (`src/tool-call-diagnostics.ts`) hooks `tools/post-execute` as a pure, stateless 1-hop parameter and malformed-JSON diagnostic layer (zero LLM calls, zero dynamic tool mutation), turning schema validation errors into compact parameter/enum repair hints alongside same-turn widget self-repair (`src/self-repair.ts`, `ExplainWidgetPatchStore`). The package exports `.` (`lib/index.js`) and `./types` (`lib/types/types.js`).
 
 <a id="source-reuse"></a>
 ## Source reuse
@@ -50,11 +50,25 @@ Root Agents see the `avenlo_explain_widget` schema accepting `title`, optional `
 
 #### Token effect
 
-Because `avenlo_explain_widget` and `avenlo_readonly_ptc` mount only on `chat`-preset root Agents, `standard`-preset coding sessions and delegated subagents pay zero schema tokens. Because `output.render` for widgets returns only a short confirmation line while the full markup resides in `presentationMeta`, multi-kilobyte interactive widgets never double their prompt token footprint on subsequent steps; `avenlo_readonly_ptc` keeps returned output within 16 KiB UTF-8, and `tool-call-diagnostics` emits compact bounded hints only on failing calls.
+Only eligible `chat` and `super-agent` roots carry the schemas for these two tools. Widget results carry one confirmation line in model context and store the full markup in `presentationMeta`. `avenlo_readonly_ptc` caps returned text at 16 KiB UTF-8. `tool-call-diagnostics` emits bounded hints on failed calls.
 
 #### KV Cache effect
 
 Because `avenlo_explain_widget` carries its full operational rules in its static Turn-1 tool schema description, never mutates tool definitions mid-session, and never hooks `system-prompt/assemble`, both `systemPrompt` sections and tool schemas remain byte-for-byte invariant across turns and compactions, preserving the initial KV-Cache prefix.
+
+### Read-only workspace batch tools
+
+#### What the model sees
+
+`avenlo_batch_read`, `avenlo_batch_search`, and `avenlo_code_outline` read file slices, search the workspace, and list structural symbols. The tools are available to Agents with the `chat` or `super-agent` preset, including delegated subagents that inherit either preset from a live parent.
+
+#### Token effect
+
+Each call renders combined results as text within its `max_bytes` UTF-8 budget. Truncated output and shortened search excerpts preserve complete Unicode characters.
+
+#### KV Cache effect
+
+The tools register with eligible Agents at creation and append result text after each call. Batch calls leave earlier prompt tokens and tool definitions intact.
 
 ## Known Limitations and Deferred Work
 

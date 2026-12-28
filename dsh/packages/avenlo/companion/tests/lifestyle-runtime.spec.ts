@@ -250,13 +250,18 @@ it('paginates visible records after filtering and rejects invalid queries or rea
   expect((await h.call('avenlo_companion_life', { action: 'get', date, limit: 1 })).isError).toBe(false)
   expect((await h.call('avenlo_companion_life', { action: 'get', date, limit: 20 })).isError).toBe(false)
   for (const query of [
-    { date: '2025-02-29' }, { date: '../secret' }, { date: null }, { period: 'yearly' }, { period: null },
+    { date: '2025-02-29' }, { date: '../secret' }, { period: 'yearly' },
     { offset: -1 }, { offset: 1.5 }, { offset: Number.MAX_SAFE_INTEGER + 1 },
-    { offset: null }, { limit: 0 }, { limit: 21 }, { limit: 1.5 }, { limit: null },
+    { limit: 0 }, { limit: 21 }, { limit: 1.5 },
     { itemOffset: 0 }, { itemLimit: 1 }, { date, period: 'weekly', itemOffset: 0 },
     { date, itemOffset: -1 }, { date, itemOffset: 0.5 }, { date, itemLimit: 0 }, { date, itemLimit: 21 },
     { command: { kind: 'promise', text: 'x' } }, { request_id: 'forged' },
   ]) expect((await h.call('avenlo_companion_life', { action: 'get', ...query })).isError, JSON.stringify(query)).toBe(true)
+  // Lossless entry normalization omits optional non-nullable null fields, matching the omitted query.
+  const defaultQuery = parsed(await h.call('avenlo_companion_life', { action: 'get' }))
+  for (const query of [{ date: null }, { period: null }, { offset: null }, { limit: null }]) {
+    expect(parsed(await h.call('avenlo_companion_life', { action: 'get', ...query })), JSON.stringify(query)).toEqual(defaultQuery)
+  }
   for (const query of [{ date }, { period: 'daily' }, { offset: 0 }, { limit: 1 }, { itemOffset: 0 }, { itemLimit: 1 }]) {
     const result = await h.send('avenlo_companion_life', { action: 'write', ...query, command: { kind: 'diary', date, text: '不得写入' } })
     expect(result.isError, JSON.stringify(query)).toBe(true)

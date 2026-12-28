@@ -632,7 +632,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     expect(coreXml).not.toContain('snapshot_restore')
   })
 
-  it('freezes static memory tool registration by creation-time agentPreset: standard registers 3 core tools, chat registers all 10', async () => {
+  it('keeps core memory registration separate from the extended tool set', async () => {
     const dir = await makeTempDir('avenlo-sota-preset-')
     const store = await MemoryStore.open(dir)
     cleanups.push(async () => { store.close() })
@@ -651,7 +651,6 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     ctx.llm.registerAdapter(['mock'], new MockAdapter())
     await mountAgentLoopTestHarness(ctx)
 
-    // Case 1: standard preset -> only 3 core tools registered
     const standardHandle = await ctx.agents.create({
       sessionId: SessionId('sota-standard-preset'),
       agentOptions: { provider: 'mock', model: 'mock' },
@@ -663,7 +662,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
       'avenlo_memory_remember',
       'avenlo_memory_correct',
     ]
-    const chatOnlySeven = [
+    const extendedTools = [
       'avenlo_memory_index',
       'avenlo_memory_draft',
       'avenlo_memory_review',
@@ -675,7 +674,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     for (const toolName of coreThree) {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeDefined()
     }
-    for (const toolName of chatOnlySeven) {
+    for (const toolName of extendedTools) {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeUndefined()
     }
     disposeCore()
@@ -683,7 +682,6 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeUndefined()
     }
 
-    // Case 2: chat preset -> all 10 tools registered
     const chatHandle = await ctx.agents.create({
       sessionId: SessionId('sota-chat-preset'),
       agentOptions: { provider: 'mock', model: 'mock' },
@@ -691,7 +689,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     })
     const disposeMem = registerMemoryTools(chatHandle.agent, store, host, lifetime.signal, observe, { toolFilter: 'all' })
     const disposeExp = registerExperienceTools(chatHandle.agent, store, host, lifetime.signal, observe)
-    const allRootTools = [...coreThree, ...chatOnlySeven]
+    const allRootTools = [...coreThree, ...extendedTools]
     for (const toolName of allRootTools) {
       expect(chatHandle.agent.ctx.tools.get(toolName, chatHandle.agent)).toBeDefined()
     }

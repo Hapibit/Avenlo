@@ -13,7 +13,7 @@ import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
 import { executeSingleTool } from './fixtures/test-helpers.ts'
-import { renderExpressionContext, renderTutoringAffectDynamicContext } from '../src/context.ts'
+import { isPureEngineeringTurnText, renderExpressionContext, renderTutoringAffectDynamicContext } from '../src/context.ts'
 import {
   COMPANION_PERSONA_STATIC_SECTION_NAME,
   COMPANION_PERSONA_STATIC_SECTION_ORDER,
@@ -684,5 +684,78 @@ describe('Companion KV-Cache Prefix Stability Shield', () => {
     await vi.waitFor(() => {
       expect(ctx.avenloCompanion.contextCacheTelemetry().cachedSessions).toBe(0)
     })
+  })
+
+  it('trims dynamic companion prompt tax on pure engineering turns under super-agent while preserving explicit companion chat and silent safety guard', async () => {
+    // 1. Unit classification checks: pure engineering vs explicit companion/emotional turns
+    expect(isPureEngineeringTurnText('帮我排查 src/auth.ts 的 TypeError 报错并跑 pnpm run typecheck')).toBe(true)
+    expect(isPureEngineeringTurnText('请重构这个函数：\n```ts\nexport const add = (a: number, b: number) => a + b\n```')).toBe(true)
+    expect(isPureEngineeringTurnText('git status 看下哪里改了')).toBe(true)
+    expect(isPureEngineeringTurnText('早安呀，今天好累陪我聊两句')).toBe(false)
+    expect(isPureEngineeringTurnText('大肥鱼帮我看看 src/auth.ts 顺便记下今天心情')).toBe(false)
+    expect(isPureEngineeringTurnText('帮我记一下今天状态')).toBe(false)
+
+    // 2. renderExpressionContext lean mode strips fluff when silent=false & keeps safety constraint when silent=true
+    const richSnap = {
+      silent: false,
+      proactivity: 85,
+      persona: { style: { playfulness: 80, proactivity: 85 } },
+    }
+    expect(renderExpressionContext(richSnap, {
+      ambient: makeAmbient(),
+      customSchedule: true,
+      desktopPulse: { category: 'coding', continuousMinutes: 30 },
+      subjectiveInsights: ['偏好先给结论'],
+      engineeringLeanMode: true,
+    })).toBe('')
+
+    const silentLean = renderExpressionContext({ ...richSnap, silent: true }, {
+      ambient: makeAmbient(),
+      customSchedule: true,
+      desktopPulse: { category: 'coding', continuousMinutes: 30 },
+      engineeringLeanMode: true,
+    })
+    expect(silentLean).toContain('"silent":true')
+    expect(silentLean).toContain('全局静默免打扰已开启')
+    expect(silentLean).not.toContain('上午专注阅读')
+    expect(silentLean).not.toContain('desktopPulse')
+
+    // 3. Live super-agent root: pure engineering turn drops <companion_expression>; explicit companion turn restores it immediately
+    const dir = await makeTempDir('avenlo-super-lean-')
+    vi.stubEnv('DSH_HOME', dir)
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(TestSessionQueryEngine)
+    await ctx.plugin(PluginState)
+    const adapter = new CapturingAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(companion)
+
+    const sig = signal()
+    await ctx.avenloCompanion.setVibePreset('chatty-clingy', sig)
+    const superHandle = await ctx.agents.create({
+      sessionId: SessionId('super-lean-root'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'super-agent' },
+    })
+    cleanups.push(() => superHandle.dispose())
+
+    // Turn 1: pure engineering prompt -> <companion_expression> silenced (0 dynamic companion prompt tax)
+    superHandle.agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '帮我排查 src/auth.ts 的 TypeError 报错并运行 pnpm run lint' }],
+      source: { kind: 'user', rpcId: 'eng-1' },
+    }))
+    await superHandle.agent.whenIdle()
+    expect(runtimeContextText(adapter.requests[0]!)).not.toContain('<companion_expression>')
+
+    // Turn 2: explicit companion chat -> <companion_expression> restored immediately
+    superHandle.agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '辛苦啦大肥鱼，今天好累陪我聊两句' }],
+      source: { kind: 'user', rpcId: 'chat-2' },
+    }))
+    await superHandle.agent.whenIdle()
+    expect(runtimeContextText(adapter.requests[1]!)).toContain('<companion_expression>')
   })
 })

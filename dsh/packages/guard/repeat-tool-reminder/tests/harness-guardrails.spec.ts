@@ -170,6 +170,83 @@ describe('Next-gen Harness guardrails: edit-thrash, cross-tool errors, pre-compl
     expect(found4[0]!.text).toContain('latest check (bash) failed')
   })
 
+  it('tracks apply_patch mutations and never clears mutatedPathsSinceCheck on read-only/git/list shell commands', async () => {
+    const ctx = await harness({ preCompletionVerify: true })
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    ctx.tools.register(defineContentToolFixture({
+      name: 'apply_patch',
+      description: 'apply_patch',
+      parameters: {},
+      async execute() { return [{ type: 'text', text: 'apply_patch:ok' }] },
+    }))
+
+    // Case 1: apply_patch with *** Update File header followed ONLY by read-only/git/list shell commands -> MUST still steer!
+    const adapterReadOnlyAfterPatch = new MockAdapter([
+      toolCallResponse('ap1', 'apply_patch', {
+        input: '*** Begin Patch\n*** Update File: packages/guard/sample.ts\n@@\n-old\n+new\n*** End Patch',
+      }),
+      toolCallResponse('s1', 'bash', { command: 'git status' }),
+      toolCallResponse('s2', 'pwsh', { command: 'Get-ChildItem' }),
+      toolCallResponse('s3', 'bash', { command: 'ls -la' }),
+      toolCallResponse('s4', 'bash', { command: 'git diff' }),
+      textResponse('Looks clean, done'),
+      toolCallResponse('v1', 'bash', { command: 'pnpm test' }),
+      textResponse('Now verified with pnpm test'),
+    ])
+    ctx.llm.registerAdapter(['mock-ro-patch'], adapterReadOnlyAfterPatch)
+    const agent1 = await ctx.agentLoop.create(brandString<SessionId>('precomp-apply-patch-ro'), { provider: 'mock-ro-patch', model: 'mock' })
+    agent1.followup(createUserMessage({ content: [{ type: 'text', text: 'patch sample.ts' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent1)
+
+    const found1 = reminders(agent1)
+    expect(found1).toHaveLength(1)
+    expect(found1[0]!.text).toContain('Pre-completion verification')
+    expect(found1[0]!.text).toContain('packages/guard/sample.ts')
+
+    // Case 2: apply_patch with opaque patch string (no *** File header) falls back to synthetic 'apply_patch' marker -> MUST steer!
+    const adapterOpaquePatch = new MockAdapter([
+      toolCallResponse('ap2', 'apply_patch', { patch: '@@ -1 +1 @@\n-a\n+b' }),
+      toolCallResponse('s5', 'bash', { command: 'cd dsh && git log -n 3 && pwd' }),
+      textResponse('Done without verifying'),
+      textResponse('Reported unverified apply_patch'),
+    ])
+    ctx.llm.registerAdapter(['mock-opaque-patch'], adapterOpaquePatch)
+    const agent2 = await ctx.agentLoop.create(brandString<SessionId>('precomp-apply-patch-opaque'), { provider: 'mock-opaque-patch', model: 'mock' })
+    agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'apply opaque patch' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent2)
+
+    const found2 = reminders(agent2)
+    expect(found2).toHaveLength(1)
+    expect(found2[0]!.text).toContain('Pre-completion verification')
+    expect(found2[0]!.text).toContain('apply_patch')
+
+    // Case 3: apply_patch followed by real bash verification (`pnpm test`) -> clears mutatedPathsSinceCheck (0 steers!)
+    const adapterBashVerify = new MockAdapter([
+      toolCallResponse('ap3', 'apply_patch', {
+        input: '*** Begin Patch\n*** Add File: packages/guard/added.ts\n+export const x = 1\n*** End Patch',
+      }),
+      toolCallResponse('v2', 'bash', { command: 'pnpm test' }),
+      textResponse('All tests passed'),
+    ])
+    ctx.llm.registerAdapter(['mock-bash-verify'], adapterBashVerify)
+    const agent3 = await ctx.agentLoop.create(brandString<SessionId>('precomp-bash-verify'), { provider: 'mock-bash-verify', model: 'mock' })
+    agent3.followup(createUserMessage({ content: [{ type: 'text', text: 'add file and test' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent3)
+    expect(reminders(agent3)).toHaveLength(0)
+
+    // Case 4: edit followed by real pwsh verification (`pnpm run typecheck`) -> clears mutatedPathsSinceCheck (0 steers!)
+    const adapterPwshVerify = new MockAdapter([
+      toolCallResponse('e4', 'edit_file', { path: 'packages/guard/typed.ts' }),
+      toolCallResponse('v3', 'pwsh', { command: 'Set-Location dsh; pnpm run typecheck' }),
+      textResponse('Typecheck green'),
+    ])
+    ctx.llm.registerAdapter(['mock-pwsh-verify'], adapterPwshVerify)
+    const agent4 = await ctx.agentLoop.create(brandString<SessionId>('precomp-pwsh-verify'), { provider: 'mock-pwsh-verify', model: 'mock' })
+    agent4.followup(createUserMessage({ content: [{ type: 'text', text: 'edit and typecheck' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent4)
+    expect(reminders(agent4)).toHaveLength(0)
+  })
+
   it('emits coarse Context Pressure Meter notices once per tier (>=72%, >=88%) and stays silent under normal load', async () => {
     let fakeTokens = 40_000
     const ctx = await harness({ contextPressureMeter: true })

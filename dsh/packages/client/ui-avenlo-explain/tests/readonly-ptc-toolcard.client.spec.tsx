@@ -460,4 +460,171 @@ describe('ReadonlyPtcToolCard (avenlo_readonly_ptc)', () => {
     expect(view.container.textContent).not.toContain('(avenlo_readonly_ptc 执行完成，无输出)')
     expect(view.container.textContent).not.toContain(zh.ptcOutputLabel)
   })
+
+  it('preserves bare JSON objects, arrays, and primitives produced by formatRunOutput with presentationMeta', () => {
+    const bareObjectText = JSON.stringify({ count: 42, files: [] }, null, 2)
+    const { rerender, container } = render(
+      <Harness
+        callId="call-ptc-bare-obj"
+        toolName={READONLY_PTC_TOOL_NAME}
+        phase="result"
+        block={{
+          kind: 'tool-result',
+          seq: SessionSeq(40),
+          time: 1600,
+          callId: 'call-ptc-bare-obj',
+          name: READONLY_PTC_TOOL_NAME,
+          args: makeArgs({ purpose: '统计文件', code: 'return { count: 42, files: [] }' }),
+          call: null,
+          callTime: 1500,
+          content: [{ type: 'text', text: bareObjectText }],
+          isError: false,
+          meta: { toolCalls: 2, truncated: false, sandbox: { mode: 'read-only', denied: false, enforcement: 'full' } },
+          subCalls: [],
+        }}
+        t={tZh}
+        initialOpen
+      />,
+    )
+    expect(container.textContent).toContain('2 次只读调用')
+    expect(container.textContent).toContain(zh.ptcOutputLabel)
+    expect(container.textContent).toContain('"count": 42')
+    expect(container.textContent).toContain('"files": []')
+
+    const okWithBusinessText = JSON.stringify({ ok: true, count: 7 }, null, 2)
+    rerender(
+      <Harness
+        callId="call-ptc-ok-business"
+        toolName={READONLY_PTC_TOOL_NAME}
+        phase="result"
+        block={{
+          kind: 'tool-result',
+          seq: SessionSeq(41),
+          time: 1610,
+          callId: 'call-ptc-ok-business',
+          name: READONLY_PTC_TOOL_NAME,
+          args: makeArgs({ purpose: '业务对象含 ok', code: 'return { ok: true, count: 7 }' }),
+          call: null,
+          callTime: 1510,
+          content: [{ type: 'text', text: okWithBusinessText }],
+          isError: false,
+          meta: { toolCalls: 1, truncated: true, sandbox: { mode: 'read-only', denied: true, enforcement: 'full' } },
+          subCalls: [],
+        }}
+        t={tZh}
+        initialOpen
+      />,
+    )
+    expect(container.textContent).toContain('"count": 7')
+    expect(container.textContent).toContain(zh.ptcTruncatedHint)
+    expect(container.textContent).toContain(zh.ptcSandboxDenied)
+
+    const okFalseText = JSON.stringify({ ok: false }, null, 2)
+    rerender(
+      <Harness
+        callId="call-ptc-ok-false"
+        toolName={READONLY_PTC_TOOL_NAME}
+        phase="result"
+        block={{
+          kind: 'tool-result',
+          seq: SessionSeq(42),
+          time: 1620,
+          callId: 'call-ptc-ok-false',
+          name: READONLY_PTC_TOOL_NAME,
+          args: makeArgs({ purpose: '布尔检查', code: 'return { ok: false }' }),
+          call: null,
+          callTime: 1520,
+          content: [{ type: 'text', text: okFalseText }],
+          isError: false,
+          meta: { toolCalls: 1, truncated: false },
+          subCalls: [],
+        }}
+        t={tEn}
+        initialOpen
+      />,
+    )
+    expect(container.textContent).toContain('"ok": false')
+
+    const bareArrayText = JSON.stringify([{ path: 'a.ts' }, { path: 'b.ts' }], null, 2)
+    rerender(
+      <Harness
+        callId="call-ptc-bare-array"
+        toolName={READONLY_PTC_TOOL_NAME}
+        phase="result"
+        block={{
+          kind: 'tool-result',
+          seq: SessionSeq(43),
+          time: 1630,
+          callId: 'call-ptc-bare-array',
+          name: READONLY_PTC_TOOL_NAME,
+          args: makeArgs({ purpose: '返回数组', code: 'return [{ path: "a.ts" }, { path: "b.ts" }]' }),
+          call: null,
+          callTime: 1530,
+          content: [{ type: 'text', text: bareArrayText }],
+          isError: false,
+          meta: { toolCalls: 3, truncated: false },
+          subCalls: [],
+        }}
+        t={tEn}
+        initialOpen
+      />,
+    )
+    expect(container.textContent).toContain('"path": "a.ts"')
+    expect(container.textContent).toContain('"path": "b.ts"')
+
+    for (const primitive of ['42', 'true', 'null', 'plain summary'] as const) {
+      rerender(
+        <Harness
+          callId={`call-ptc-prim-${primitive}`}
+          toolName={READONLY_PTC_TOOL_NAME}
+          phase="result"
+          block={{
+            kind: 'tool-result',
+            seq: SessionSeq(44),
+            time: 1640,
+            callId: `call-ptc-prim-${primitive}`,
+            name: READONLY_PTC_TOOL_NAME,
+            args: makeArgs({ purpose: '基本类型', code: `return ${primitive}` }),
+            call: null,
+            callTime: 1540,
+            content: [{ type: 'text', text: primitive }],
+            isError: false,
+            meta: { toolCalls: 1, truncated: false },
+            subCalls: [],
+          }}
+          t={tEn}
+          initialOpen
+        />,
+      )
+      expect(container.textContent).toContain(en.ptcOutputLabel)
+      expect(container.textContent).toContain(primitive)
+    }
+
+    // Control-only { ok: true } envelope without business fields stays hidden.
+    rerender(
+      <Harness
+        callId="call-ptc-control-only"
+        toolName={READONLY_PTC_TOOL_NAME}
+        phase="result"
+        block={{
+          kind: 'tool-result',
+          seq: SessionSeq(45),
+          time: 1650,
+          callId: 'call-ptc-control-only',
+          name: READONLY_PTC_TOOL_NAME,
+          args: makeArgs({ purpose: '控制壳', code: 'return' }),
+          call: null,
+          callTime: 1550,
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, toolCalls: 2, truncated: false }) }],
+          isError: false,
+          subCalls: [],
+        }}
+        t={tZh}
+        initialOpen
+      />,
+    )
+    expect(container.textContent).toContain('2 次只读调用')
+    expect(container.textContent).not.toContain('"ok": true')
+    expect(container.textContent).not.toContain(zh.ptcOutputLabel)
+  })
 })

@@ -2,6 +2,8 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, vi } from 'vitest'
+import { createBrowserLaneProvider } from '../src/browser-lane.ts'
+import { isTrustedSkydiveSource } from '../src/skydive-policy.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
@@ -1230,5 +1232,123 @@ describe('P0 Skydive 3-Layer Dangerous Browser URI Defense', () => {
 
     await dispatcher.dispose()
     await nonBrowserDispatcher.dispose()
+  })
+})
+
+describe('W1 security regressions: BrowserLane URI/consent fail-closed & Skydive voice bypass removal', () => {
+  it('blocks dangerous or non-http(s) URLs on browser_navigate, page, and browser_download with CONTROL_DENIED', async () => {
+    const ctx = new Context()
+    const sid = SessionId('lane-uri-sec')
+    const agent = makeFakeRootAgent('lane-uri-agent', ctx, sid)
+    ctx.provide('agents', { roots: () => [agent], get: (id: string) => (id === agent.id ? agent : undefined) } as never)
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const browserTool = vi.fn(async () => ({ text: 'ok', rawJson: '{}', isError: false }))
+    const lane = createBrowserLaneProvider({
+      ctx,
+      consent,
+      resolveBackend: () => ({ browserTool }),
+    })
+    const sig = new AbortController().signal
+
+    for (const [toolName, url] of [
+      ['browser_navigate', 'javascript:alert(1)'],
+      ['browser_navigate', 'file:///etc/passwd'],
+      ['browser_navigate', 'data:text/html,<script>alert(1)</script>'],
+      ['browser_navigate', 'chrome://settings'],
+      ['browser_navigate', 'ftp://example.com/file'],
+      ['browser_navigate', 'not-a-url'],
+      ['page', 'javascript:alert(1)'],
+      ['page', 'edge://flags'],
+      ['browser_download', 'file:///C:/Windows/win.ini'],
+      ['browser_download', 'javascript:void(0)'],
+    ] as const) {
+      await expect(
+        lane.execute({ toolName, args: { url }, sessionId: sid }, sig),
+        `${toolName} ${url}`,
+      ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    }
+    expect(browserTool).not.toHaveBeenCalled()
+    consent.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('fails closed with CONSENT_UNAVAILABLE when consent or agent is missing', async () => {
+    const browserTool = vi.fn(async () => ({ text: 'ok', rawJson: '{}', isError: false }))
+    const noConsentLane = createBrowserLaneProvider({ resolveBackend: () => ({ browserTool }) })
+    await expect(
+      noConsentLane.navigate({ url: 'https://example.com' }, new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'CONSENT_UNAVAILABLE' })
+
+    const ctx = new Context()
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const noAgentLane = createBrowserLaneProvider({ ctx, consent, resolveBackend: () => ({ browserTool }) })
+    await expect(
+      noAgentLane.navigate({ url: 'https://example.com' }, new AbortController().signal, { sessionId: SessionId('missing') }),
+    ).rejects.toMatchObject({ code: 'CONSENT_UNAVAILABLE' })
+    expect(browserTool).not.toHaveBeenCalled()
+    consent.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('caches confirmedProfileSessions only after both consent.authorize and backend.browserTool succeed', async () => {
+    const ctx = new Context()
+    const sid = SessionId('lane-cache-after-ok')
+    const agent = makeFakeRootAgent('lane-cache-agent', ctx, sid)
+    ctx.provide('agents', { roots: () => [agent], get: (id: string) => (id === agent.id ? agent : undefined) } as never)
+    let allowR2 = false
+    ctx.provide('userQuestions' as never, {
+      ask: async () => ({
+        answers: [{ id: 'avenlo-control-r2-consent', selected: [allowR2 ? '仅本次允许高风险操作' : '拒绝'] }],
+      }),
+    } as never)
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const authorizeSpy = vi.spyOn(consent, 'authorize').mockImplementation(async () => {
+      if (!allowR2) throw new ObservationError('CONTROL_DENIED', 'denied')
+      return { kind: 'window', label: 'process:chrome' } as never
+    })
+    let mode: 'throw' | 'error' | 'ok' = 'throw'
+    const lane = createBrowserLaneProvider({
+      ctx,
+      consent,
+      resolveBackend: () => ({
+        browserTool: async () => {
+          if (mode === 'throw') throw new Error('attach crashed')
+          if (mode === 'error') return { text: 'attach failed', rawJson: '{}', isError: true }
+          return { text: 'attached', rawJson: '{"ok":true}', isError: false, parsed: { ok: true } }
+        },
+      }),
+    })
+    const sig = new AbortController().signal
+
+    // 1. consent.authorize rejects -> NOT cached
+    await expect(lane.prepare({ attachExisting: true }, sig, { sessionId: sid })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(lane.isProfileConfirmed(sid)).toBe(false)
+
+    // 2. consent passes but backend.browserTool throws -> NOT cached
+    allowR2 = true
+    await expect(lane.prepare({ attachExisting: true }, sig, { sessionId: sid })).rejects.toThrow('attach crashed')
+    expect(lane.isProfileConfirmed(sid)).toBe(false)
+
+    // 3. consent passes but backend.browserTool returns isError: true -> NOT cached
+    mode = 'error'
+    expect((await lane.prepare({ attachExisting: true }, sig, { sessionId: sid })).ok).toBe(false)
+    expect(lane.isProfileConfirmed(sid)).toBe(false)
+
+    // 4. Both succeed -> cached
+    mode = 'ok'
+    expect((await lane.prepare({ attachExisting: true }, sig, { sessionId: sid })).ok).toBe(true)
+    expect(lane.isProfileConfirmed(sid)).toBe(true)
+    authorizeSpy.mockRestore()
+    consent.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('rejects bare { kind: "avenlo-voice", skydive: true } without callToken and transcriptId', () => {
+    expect(isTrustedSkydiveSource({ kind: 'avenlo-voice', skydive: true })).toBe(false)
+    expect(isTrustedSkydiveSource({ kind: 'avenlo-voice', skydive: true, callToken: 'tok-1' })).toBe(false)
+    expect(isTrustedSkydiveSource({ kind: 'avenlo-voice', skydive: true, transcriptId: 'tr-1' })).toBe(false)
+    expect(isTrustedSkydiveSource({ kind: 'avenlo-voice', skydive: true, callToken: ' ', transcriptId: 'tr-1' })).toBe(false)
+    expect(isTrustedSkydiveSource({ kind: 'avenlo-voice', skydive: true, callToken: 'tok-1', transcriptId: 'tr-1' })).toBe(true)
+    expect(isTrustedSkydiveSource({ kind: 'user', form: 'voice-final', skydive: true, callToken: 'tok-1', transcriptId: 'tr-1' })).toBe(true)
   })
 })

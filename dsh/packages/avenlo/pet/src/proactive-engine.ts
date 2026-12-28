@@ -23,8 +23,8 @@ import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './p
 import {
   computeProactiveWakeupAt, emptyCalibration, enqueueProactiveDeferredCandidate,
   estimateProactiveTokens as estimateTokens, EventDrivenWakeupController, FEEDBACK_OUTCOME_RULES,
-  inferProactiveKindFromNoticeId, pickProactiveMemeImage, roundFeedbackMultiplier, runProactiveAmbientReplan,
-  type StoredLocalCalibration,
+  hydrateLocalFeedbackMaps, inferProactiveKindFromNoticeId, pickProactiveMemeImage,
+  roundFeedbackMultiplier, runProactiveAmbientReplan, type StoredLocalCalibration,
 } from './proactive-replan-bridge.ts'
 import { addBoundedSet, localDayKey, lruSet, pickDefined } from './shared.ts'
 import {
@@ -37,9 +37,11 @@ import {
   type ProactiveLearningHighlight, type ProactiveMoment,
 } from './proactive-prompts.ts'
 import {
-  applyNaturalJitter, isInHotChatWindow, LATE_NIGHT_GRIND_MS, MINUTE_MS, NEGLECTED_THRESHOLD_MS,
-  shouldHoldOffForActiveTyping, VIBE_POLICIES, type VibePolicy,
+  applyNaturalJitter, buildRelationshipCadenceSignal, isInHotChatWindow, LATE_NIGHT_GRIND_MS, MINUTE_MS,
+  NEGLECTED_THRESHOLD_MS, scaleVibePolicyByRelationship, shouldHoldOffForActiveTyping, VIBE_POLICIES,
+  type RelationshipCadenceSignal, type VibePolicy,
 } from './proactive-timing.ts'
+import { readCompanionService } from './service-contracts.ts'
 import { proactiveChatSettings, pruneSurfacedDigestIds } from './state.ts'
 import { extractPetChatReplyText } from './store.ts'
 import type { PetNoticeActionHint, PetProfile, PetVibePreset } from './types.ts'
@@ -258,6 +260,9 @@ export class ProactiveEngine {
   private lastCheckinAt: number
   private nextAmbientCheckinGapMs: number | undefined
   private lastAmbientPreset: PetVibePreset | undefined
+  private lastAmbientBaseIdleMs: number | undefined
+  private recentDismissStreak = 0
+  private recentPositiveCount = 0
   private greetedFirstOpenDay: string | undefined
   private digestSurfacedDay: string | undefined
   private lastPulseCategory: string | undefined
@@ -280,39 +285,27 @@ export class ProactiveEngine {
    * @param options - Context readers, policies, and bubble callbacks.
    */
   constructor(options: ProactiveEngineOptions) {
-    this.ctx = options.ctx
-    this.now = options.now ?? Date.now
-    this.rng = options.rng ?? Math.random
+    this.ctx = options.ctx; this.now = options.now ?? Date.now; this.rng = options.rng ?? Math.random
     this.noticeTtlMs = options.noticeTtlMs ?? DEFAULT_NOTICE_TTL_MS
-    this.budget = options.budget
-    this.attentionGate = options.attentionGate
-    this.voiceTier = options.voiceTier ?? (() => 'playful')
-    this.readProfile = options.readProfile
-    this.allRootsIdle = options.allRootsIdle
-    this.resolveRootAgent = options.resolveRootAgent
-    this.isSilent = options.isSilent
-    this.isPanicSilent = options.isPanicSilent ?? (() => false)
+    this.budget = options.budget; this.attentionGate = options.attentionGate
+    this.voiceTier = options.voiceTier ?? (() => 'playful'); this.readProfile = options.readProfile
+    this.allRootsIdle = options.allRootsIdle; this.resolveRootAgent = options.resolveRootAgent
+    this.isSilent = options.isSilent; this.isPanicSilent = options.isPanicSilent ?? (() => false)
     this.hasActiveCall = options.hasActiveCall ?? (() => false)
     this.readDesktopPulse = options.readDesktopPulse ?? (() => undefined)
     const ctx = options.ctx
-    this.readSessionLens = options.readSessionLens ?? (
-      ctx !== undefined ? sessionId => readPetSessionMemoryLens(ctx, sessionId) : () => 'full'
-    )
-    this.readPersonaContext = options.readPersonaContext ?? (
-      ctx !== undefined
-        ? (sid, nowMs, lens) => readCompanionPersonaContext(ctx, sid, nowMs, lens ?? this.resolveSessionLens(sid))
-        : () => undefined
-    )
+    this.readSessionLens = options.readSessionLens ?? (ctx !== undefined ? sid => readPetSessionMemoryLens(ctx, sid) : () => 'full')
+    this.readPersonaContext = options.readPersonaContext ?? (ctx !== undefined
+      ? (sid, nowMs, lens) => readCompanionPersonaContext(ctx, sid, nowMs, lens ?? this.resolveSessionLens(sid))
+      : () => undefined)
     this.readCompanionSnapshot = options.readCompanionSnapshot ?? (() => undefined)
     this.readMemoryDigest = options.readMemoryDigest ?? (() => undefined)
     this.readProactivityOption = options.readProactivity
     this.readAmbientNow = options.readAmbientNow ?? (() => undefined)
     this.readUpcomingTodos = options.readUpcomingTodos ?? (() => [])
     this.readLearningHighlights = options.readLearningHighlights ?? (() => [])
-    this.pushNotice = options.pushNotice
-    this.deliverNotice = options.deliverNotice
-    this.clearNotices = options.clearNotices
-    this.onSyncPetAction = options.onSyncPetAction
+    this.pushNotice = options.pushNotice; this.deliverNotice = options.deliverNotice
+    this.clearNotices = options.clearNotices; this.onSyncPetAction = options.onSyncPetAction
     this.readSurfacedDigestIdsOption = options.readSurfacedDigestIds
     this.markDigestSurfacedOption = options.markDigestSurfaced
     this.onFeedbackStateChangedOption = options.onFeedbackStateChanged
@@ -375,6 +368,20 @@ export class ProactiveEngine {
     return this.readProfile()?.name.trim() || '大肥鱼'
   }
 
+  private resolveRelationshipCadenceSignal(nowMs: number): RelationshipCadenceSignal | undefined {
+    let summary: unknown
+    if (this.ctx !== undefined && this.resolveSessionLens(this.resolveRootAgent()?.session.id) !== 'incognito') {
+      const companion = readCompanionService(this.ctx)
+      if (typeof companion?.relationshipSummary === 'function') {
+        try { summary = companion.relationshipSummary(nowMs) }
+        catch (error: unknown) { debugPetOptionalError(this.ctx, 'proactive-relationship-cadence', error) }
+      }
+    }
+    return buildRelationshipCadenceSignal({
+      summary, recentDismissStreak: this.recentDismissStreak, recentPositiveCount: this.recentPositiveCount,
+    })
+  }
+
   private effectiveSettings(): {
     readonly enabled: boolean
     readonly vibePreset: PetVibePreset
@@ -386,15 +393,17 @@ export class ProactiveEngine {
     const resolved = profile === undefined
       ? { enabled: false, vibePreset: 'normal-buddy' as const, dailyMaxTurns: 0, dailyMaxTokens: 0 }
       : proactiveChatSettings(profile)
-    return {
-      ...resolved,
-      policy: VIBE_POLICIES[resolved.vibePreset],
-    }
+    const basePolicy = VIBE_POLICIES[resolved.vibePreset]
+    const policy = resolved.vibePreset === 'focus-silent'
+      ? basePolicy
+      : scaleVibePolicyByRelationship(basePolicy, this.resolveRelationshipCadenceSignal(this.now()))
+    return { ...resolved, policy }
   }
 
   private ensureAmbientJitterGap(preset: PetVibePreset, policy: VibePolicy): number {
-    if (this.nextAmbientCheckinGapMs === undefined || this.lastAmbientPreset !== preset) {
-      this.lastAmbientPreset = preset
+    const idleChanged = this.lastAmbientBaseIdleMs !== policy.ambientCheckinIdleMs
+    if (this.nextAmbientCheckinGapMs === undefined || this.lastAmbientPreset !== preset || idleChanged) {
+      this.lastAmbientPreset = preset; this.lastAmbientBaseIdleMs = policy.ambientCheckinIdleMs
       this.nextAmbientCheckinGapMs = applyNaturalJitter(policy.ambientCheckinIdleMs, this.rng)
     }
     return this.nextAmbientCheckinGapMs
@@ -402,6 +411,7 @@ export class ProactiveEngine {
 
   private refreshAmbientJitterGap(preset: PetVibePreset, policy: VibePolicy): void {
     this.lastAmbientPreset = preset
+    this.lastAmbientBaseIdleMs = policy.ambientCheckinIdleMs
     this.nextAmbientCheckinGapMs = applyNaturalJitter(policy.ambientCheckinIdleMs, this.rng)
   }
 
@@ -499,38 +509,13 @@ export class ProactiveEngine {
    * @returns Serializable feedback state version 1 snapshot.
    */
   exportFeedbackState(): ProactiveFeedbackState {
-    const calibration: ProactiveCalibrationSnapshot[] = []
-    for (const kind of this.localCalibrationByKind.keys()) {
-      calibration.push(this.getCalibrationSnapshot(kind))
-    }
+    const calibration = [...this.localCalibrationByKind.keys()].map(kind => this.getCalibrationSnapshot(kind))
     return { version: 1, calibration, retiredIntentIds: [...this.retiredIntentIds] }
   }
 
   /** Restore persisted Pro-Memory feedback calibration and retired intents across restarts. */
   private hydrateFeedbackState(state: ProactiveFeedbackState): void {
-    const version: number = state.version
-    if (version !== 1) return
-    for (const snap of state.calibration) {
-      const cleanKind = snap.kind.trim()
-      if (!cleanKind || this.localCalibrationByKind.has(cleanKind)) continue
-      this.localCalibrationByKind.set(cleanKind, {
-        cooldownMultiplier: roundFeedbackMultiplier(snap.cooldownMultiplier),
-        consecutiveNegative: Math.max(0, Math.trunc(snap.consecutiveNegative)),
-        positiveStreak: Math.max(0, Math.trunc(snap.positiveStreak)),
-        replied: Math.max(0, Math.trunc(snap.replied)),
-        dismissed: Math.max(0, Math.trunc(snap.dismissed)),
-        ignored: Math.max(0, Math.trunc(snap.ignored)),
-        silencedAfter: Math.max(0, Math.trunc(snap.silencedAfter)),
-        ...pickDefined({ lastFeedbackAt: Number.isFinite(snap.lastFeedbackAt) ? snap.lastFeedbackAt : undefined }),
-      })
-      if (this.localCalibrationByKind.size >= 64) break
-    }
-    for (const rawId of state.retiredIntentIds) {
-      const clean = rawId.trim()
-      if (!clean) continue
-      this.retiredIntentIds.add(clean)
-      if (this.retiredIntentIds.size >= 64) break
-    }
+    hydrateLocalFeedbackMaps(state, this.localCalibrationByKind, this.retiredIntentIds)
     this.syncCalibrationToAttentionGate()
   }
 
@@ -635,8 +620,15 @@ export class ProactiveEngine {
     }
     const rule = FEEDBACK_OUTCOME_RULES[outcome]
     entry[rule.counter] += 1
-    if (rule.resetNeg) { entry.positiveStreak += 1; entry.consecutiveNegative = 0 }
-    else { entry.consecutiveNegative += rule.negDelta; entry.positiveStreak = 0 }
+    if (rule.resetNeg) {
+      entry.positiveStreak += 1; entry.consecutiveNegative = 0
+      this.recentPositiveCount += 1; this.recentDismissStreak = 0
+    } else {
+      entry.consecutiveNegative += rule.negDelta; entry.positiveStreak = 0
+      if (outcome === 'dismissed' || outcome === 'silenced_after') {
+        this.recentDismissStreak += 1; this.recentPositiveCount = 0
+      }
+    }
     entry.cooldownMultiplier = roundFeedbackMultiplier(entry.cooldownMultiplier * rule.factor)
     entry.lastFeedbackAt = nowMs
     const gate = this.resolveAttentionGate()
@@ -1402,13 +1394,10 @@ export class ProactiveEngine {
       '（不超过 50 字，禁写括号动作描写、颜文字或 Markdown）；不适合打扰时只回复 [SKIP]。严禁调用工具。',
     ].join('')
     const res = await runPetLlmFallbackStream({
-      ctx: callCtx,
-      agent,
-      system,
+      ctx: callCtx, agent, system,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       budgets: [TIER_B_MAX_TOKENS, TIER_B_RETRY_TOKENS],
-      signal,
-      acceptMaxTokensFinish: true,
+      signal, acceptMaxTokensFinish: true,
       shouldContinue: () => !signal.aborted && stillIdle(),
       backgroundPermit: { kind: 'pet-proactive', alreadyAcquired: true },
     })
@@ -1418,13 +1407,14 @@ export class ProactiveEngine {
   /** Stop scheduled wakeup tasks and abort any in-flight Tier B request cleanly. */
   dispose(): void {
     if (this.disposed) return
-    this.disposed = true
-    this.abortTierB()
-    this.wakeup.dispose()
+    this.disposed = true; this.abortTierB(); this.wakeup.dispose()
   }
 }
 
-export { HOUR_MS, MINUTE_MS, NEGLECTED_THRESHOLD_MS, VIBE_POLICIES } from './proactive-timing.ts'
+export {
+  computeRelationshipTimingFactor, HOUR_MS, MINUTE_MS, NEGLECTED_THRESHOLD_MS,
+  scaleVibePolicyByRelationship, VIBE_POLICIES, type RelationshipCadenceSignal,
+} from './proactive-timing.ts'
 export type { ProactiveLearningHighlight, ProactiveMoment } from './proactive-prompts.ts'
 export type { ProactiveFeedbackOutcome } from './inner-state-notices.ts'
 export {

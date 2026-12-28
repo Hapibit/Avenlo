@@ -23,6 +23,7 @@ import type {
   AttentionFocusLevel,
   AttentionGateOptions,
   BackgroundLlmBudgetSnapshot,
+  BackgroundLlmBudgetStorage,
   BackgroundLlmDenyReason,
   BackgroundLlmPermitDecision,
   BackgroundLlmPermitRequest,
@@ -34,7 +35,18 @@ import type {
   ProactiveDeliveryRouteResult,
   ProactiveFeedbackOutcome,
 } from './attention-arbiter-types.ts'
+import {
+  createCompanionKvBackgroundBudgetStorage,
+  emptyCalibration,
+  safeLoadPersistedBackgroundBudget,
+  safeSavePersistedBackgroundBudget,
+  type StoredCalibration,
+  type StoredEscalation,
+  type WakeupTaskEntry,
+} from './attention-arbiter-persistence.ts'
 import { localDay, lruSet, pickDefined } from './shared.ts'
+
+export { createCompanionKvBackgroundBudgetStorage }
 
 export {
   evaluateBoundaryDelivery,
@@ -76,48 +88,6 @@ function normalizeSessionId(sessionId: string | null | undefined): string | null
 
 function sessionBucketKey(sessionId: string | null): string {
   return sessionId ?? GLOBAL_SESSION_BUCKET
-}
-
-interface StoredCalibration {
-  cooldownMultiplier: number
-  consecutiveNegative: number
-  positiveStreak: number
-  replied: number
-  dismissed: number
-  ignored: number
-  silencedAfter: number
-  lastFeedbackAt?: number
-  lastIgnoredRollback?: {
-    readonly cooldownMultiplier: number
-    readonly consecutiveNegative: number
-    readonly positiveStreak: number
-  }
-}
-
-interface StoredEscalation {
-  readonly id: string
-  readonly sessionId: string | null
-  readonly kind: string
-  readonly dedupeKey: string
-  title: string
-  detail?: string
-  severity: EscalationSeverity
-  readonly createdAt: number
-  updatedAt: number
-  occurrences: number
-  metadata?: Record<string, unknown>
-}
-
-interface WakeupTaskEntry {
-  readonly id: string
-  readonly computeNextDueAt: (nowMs: number) => number | null
-  readonly onDue: (nowMs: number) => void | Promise<void>
-  running: boolean
-  minNextEligibleAt: number
-}
-
-function emptyCalibration(): StoredCalibration {
-  return { cooldownMultiplier: 1, consecutiveNegative: 0, positiveStreak: 0, replied: 0, dismissed: 0, ignored: 0, silencedAfter: 0 }
 }
 
 const FEEDBACK_RULES: Record<ProactiveFeedbackOutcome, {
@@ -169,12 +139,14 @@ export class AttentionArbiter implements AttentionArbiterService {
   private readonly readProactivityFn: (() => number | undefined) | undefined
   private readonly onEscalationChanged: ((event: AttentionEscalationChangedEvent) => void) | undefined
   private readonly onWakeupError: ((taskId: string, error: unknown) => void) | undefined
+  private readonly backgroundBudgetStorage: BackgroundLlmBudgetStorage | undefined
 
   private panicSilentFlag = false
   private currentDayKey: string | undefined
   private ambientCountToday = 0
   private lastAmbientAt = Number.NEGATIVE_INFINITY
   private backgroundDayKey: string | undefined
+  private backgroundBudgetHydrated = false
   private backgroundTokensToday = 0
   private backgroundCallsToday = 0
   private readonly activeBackgroundReservations = new Map<string, {
@@ -223,6 +195,7 @@ export class AttentionArbiter implements AttentionArbiterService {
     this.readProactivityFn = options.readProactivity
     this.onEscalationChanged = options.onEscalationChanged
     this.onWakeupError = options.onWakeupError
+    this.backgroundBudgetStorage = options.backgroundBudgetStorage
   }
 
   private refreshDay(nowMs: number): void {
@@ -231,9 +204,30 @@ export class AttentionArbiter implements AttentionArbiterService {
     this.currentDayKey = key
     this.ambientCountToday = 0
   }
+  private persistBackgroundBudget(nowMs: number): void {
+    safeSavePersistedBackgroundBudget(
+      this.backgroundBudgetStorage,
+      this.backgroundDayKey,
+      this.backgroundCallsToday,
+      this.backgroundTokensToday,
+      nowMs,
+      this.onWakeupError,
+    )
+  }
   private refreshBackgroundDay(nowMs: number): void {
     const key = localDay(nowMs)
+    if (!this.backgroundBudgetHydrated) {
+      this.backgroundBudgetHydrated = true
+      const persisted = safeLoadPersistedBackgroundBudget(this.backgroundBudgetStorage, this.onWakeupError)
+      if (persisted !== undefined && persisted.day === key) {
+        this.backgroundDayKey = key
+        this.backgroundCallsToday = Math.max(0, Math.trunc(persisted.usedCalls))
+        this.backgroundTokensToday = Math.max(0, Math.trunc(persisted.usedTokens))
+        return
+      }
+    }
     if (this.backgroundDayKey !== undefined && key <= this.backgroundDayKey) return
+    const previousDay = this.backgroundDayKey
     this.backgroundDayKey = key
     this.backgroundTokensToday = 0
     this.backgroundCallsToday = 0
@@ -243,6 +237,9 @@ export class AttentionArbiter implements AttentionArbiterService {
       if (entry.day !== key && entry.createdAt < staleCutoff) {
         this.activeBackgroundReservations.delete(id)
       }
+    }
+    if (previousDay !== undefined) {
+      this.persistBackgroundBudget(nowMs)
     }
   }
   private currentDayReservedCounts(): { readonly calls: number; readonly tokens: number } {
@@ -522,6 +519,7 @@ export class AttentionArbiter implements AttentionArbiterService {
     }
     this.backgroundCallsToday += 1
     if (Number.isFinite(tokens) && tokens > 0) this.backgroundTokensToday += Math.trunc(tokens)
+    this.persistBackgroundBudget(nowMs)
   }
 
   releaseBackgroundLlmPermit(reservationId: string, nowMs = this.now()): boolean {
