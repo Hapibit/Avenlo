@@ -4,7 +4,6 @@
  * the module, machine answers a test host may not produce, such as a permission denial, a symbolic link or a FIFO,
  * and the result bound and write sandbox that an execution host's run supplies.
  */
-import type { Dirent } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -468,25 +467,14 @@ describe('fileOperation with a result limit', () => {
     await mkdir(sub)
     await writeFile(path.join(dir, 'normal.txt'), 'ok')
     await writeFile(path.join(sub, 'nested.txt'), 'nested')
-    const fakeDirent = (name: string): Dirent => ({
-      name,
-      parentPath: dir,
-      path: dir,
-      isSymbolicLink: () => false,
-      isFile: () => true,
-      isDirectory: () => false,
-      isBlockDevice: () => false,
-      isCharacterDevice: () => false,
-      isFIFO: () => false,
-      isSocket: () => false,
-    })
-    const readdirMock = vi.fn(async () => [
-      fakeDirent('normal.txt'),
-      fakeDirent('..'),
-      fakeDirent('.'),
-      fakeDirent('sub/nested.txt'),
-      fakeDirent('sub\\nested.txt'),
-    ])
+    const direntNames = ['normal.txt', '..', '.', 'sub/nested.txt', 'sub\\nested.txt']
+    const dirents = await Promise.all(direntNames.map(async (name) => {
+      const entry = (await readdir(dir, { withFileTypes: true })).find(candidate => candidate.name === 'normal.txt')
+      if (entry === undefined) throw new Error('Missing the regular-file directory entry')
+      entry.name = name
+      return entry
+    }))
+    const readdirMock = vi.fn(async () => dirents)
     const realpathTargets: string[] = []
     const realpathSpy = (async (target: Parameters<typeof fs.realpath>[0], opts?: Parameters<typeof fs.realpath>[1]) => {
       realpathTargets.push(String(target))

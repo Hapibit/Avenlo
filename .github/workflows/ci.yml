@@ -72,6 +72,9 @@ jobs:
           pnpm run typecheck
           pnpm exec tsx scripts/run-oxlint.ts packages/avenlo packages/client/ui-avenlo-* packages/attachment/attachment-local apps/desktop scripts
 
+      - name: Build native session locking for offline evaluation and tests
+        run: pnpm run build:native-system
+
       - name: Run control-avenlo quick doctor
         shell: bash
         run: |
