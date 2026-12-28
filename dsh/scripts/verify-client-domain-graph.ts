@@ -3,7 +3,8 @@
  * verify-package-dependencies covers package-level edges; this gate covers the
  * directory level: domain directories may import `contract/` and never each
  * other, and only the assembly point (`apply.ts` / `index.ts`) may import
- * across domains.
+ * across domains. The recorded inventory permits only existing imports and
+ * can be pruned as shared packages are migrated.
  *
  * Layer model (lower may not import higher):
  *   0  contract/            shared contract API (types + slot declarations)
@@ -16,16 +17,17 @@
 
 import { globSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix, resolve, sep } from 'node:path'
+import ts from 'typescript'
+import { runInventoryGate, syntaxFingerprint, verifyInventory, type InventoryFinding, type InventoryGate } from './baseline-inventory.ts'
 
 const root = resolve(import.meta.dirname, '..')
-const CLIENT_DIR = join(root, 'packages/client')
 
 /** Directory names treated as the shared contract layer (importable by all). */
 const CONTRACT_DIRS = new Set(['contract'])
 /** Top-level client files allowed to import across domains (assembly layer). */
 const ASSEMBLY_FILES = new Set(['apply.ts', 'index.ts', 'index.tsx'])
 
-interface Violation { file: string; imported: string; reason: string }
+interface Violation extends InventoryFinding { imported: string; reason: string }
 
 /** Recursively list .ts/.tsx files under dir (relative paths). */
 function listSources(dir: string): string[] {
@@ -51,24 +53,26 @@ export function resolveClientImport(file: string, specifier: string): string {
   return posix.normalize(posix.join(posix.dirname(file), specifier))
 }
 
-function checkPackage(pkgName: string, clientDir: string): Violation[] {
+function checkPackage(pkgName: string, clientDir: string, files: readonly string[]): Violation[] {
   const violations: Violation[] = []
-  const files = listSources(clientDir)
   for (const rel of files) {
     const fromDomain = domainOf(rel)
     const isAssembly = fromDomain === '' && ASSEMBLY_FILES.has(rel)
     if (isAssembly) continue
-    const source = readFileSync(join(clientDir, rel), 'utf8')
-    for (const match of source.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
-      const spec = match[1]
-      if (spec === undefined) continue
+    const source = ts.createSourceFile(rel, readFileSync(join(clientDir, rel), 'utf8'), ts.ScriptTarget.Latest)
+    for (const statement of source.statements) {
+      if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue
+      const moduleSpecifier = statement.moduleSpecifier
+      if (moduleSpecifier === undefined || !ts.isStringLiteral(moduleSpecifier) || !moduleSpecifier.text.startsWith('.')) continue
+      const spec = moduleSpecifier.text
       const target = resolveClientImport(rel, spec)
       if (target === '..' || target.startsWith('../')) continue // package-level rules govern
       const toDomain = domainOf(target)
       if (toDomain === '' || CONTRACT_DIRS.has(toDomain)) continue // top-level shared file or contract layer
       if (fromDomain === toDomain) continue // inside one domain
       violations.push({
-        file: `${pkgName}/src/client/${rel}`,
+        file: `packages/client/${pkgName}/src/client/${rel}`,
+        fingerprint: syntaxFingerprint(statement, source),
         imported: spec,
         reason: fromDomain === ''
           ? `top-level non-assembly file imports domain "${toDomain}" (only apply/index may assemble)`
@@ -79,26 +83,42 @@ function checkPackage(pkgName: string, clientDir: string): Violation[] {
   return violations
 }
 
-function main(): void {
+/**
+ * Find violations of client domain imports in the repository.
+ * @param repoRoot - Repository root containing the client packages.
+ * @returns Invalid imports and their syntax identities.
+ */
+export function scanClientDomainGraph(repoRoot: string): Violation[] {
   const violations: Violation[] = []
-  for (const pkg of readdirSync(CLIENT_DIR)) {
-    const clientDir = join(CLIENT_DIR, pkg, 'src/client')
-    try {
-      if (!statSync(clientDir).isDirectory()) continue
-    } catch {
-      // No client half in this package — nothing to layer-check.
-      continue
-    }
-    violations.push(...checkPackage(pkg, clientDir))
+  const packagesDir = join(repoRoot, 'packages/client')
+  let fileCount = 0
+  for (const pkg of readdirSync(packagesDir)) {
+    const clientDir = join(packagesDir, pkg, 'src/client')
+    if (!statSync(clientDir, { throwIfNoEntry: false })?.isDirectory()) continue
+    const files = listSources(clientDir)
+    fileCount += files.length
+    violations.push(...checkPackage(pkg, clientDir, files))
   }
-
-  if (violations.length > 0) {
-    console.error(`verify-client-domain-graph: ${violations.length} violation(s):`)
-    for (const v of violations) console.error(`  ${v.file} -> ${v.imported}\n    ${v.reason}`)
-    process.exitCode = 1
-    return
-  }
-  console.log('verify-client-domain-graph: client domain layering clean.')
+  if (fileCount === 0) throw new Error('verify-client-domain-graph: no client sources found')
+  return violations
 }
 
-if (import.meta.filename === resolve(process.argv[1] ?? '')) main()
+const gate: InventoryGate<Violation> = {
+  name: 'verify-client-domain-graph',
+  baselinePath: 'scripts/client-domain-graph.baseline.json',
+  scan: scanClientDomainGraph,
+  rejection: 'new cross-domain imports must use the shared contract or the assembly entry.',
+  describe: finding => `${finding.file} -> ${finding.imported}\n    ${finding.reason}`,
+  success: count => `verify-client-domain-graph: no new violations; ${String(count)} recorded imports remain.`,
+}
+
+/**
+ * Enforce the client domain baseline.
+ * @param repoRoot - Repository root containing the baseline and source files.
+ * @returns The number of recorded violations still present.
+ */
+export function verifyClientDomainGraph(repoRoot: string): number {
+  return verifyInventory(gate, repoRoot)
+}
+
+if (import.meta.filename === resolve(process.argv[1] ?? '')) runInventoryGate(gate, root)

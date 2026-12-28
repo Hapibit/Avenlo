@@ -260,18 +260,22 @@ describe('SkydiveLauncher microphone recovery UI review fixes (F-14)', () => {
     }
   })
 
-  it('maps raw English microphone check exceptions to friendly Chinese guidance without leaking raw messages', async () => {
+  it.each([
+    { locale: 'Chinese', dictionary: zh },
+    { locale: 'English', dictionary: en },
+  ])('shows $locale microphone check guidance without displaying raw errors', async ({ dictionary }) => {
     const restoreUrl = setLocationUrl('http://127.0.0.1:3000/')
     const restorePlatform = setPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
-    const errors = [
-      Object.assign(new Error('Permission denied by browser policy'), { name: 'NotAllowedError' }),
-      new Error('API_KEY_REQUIRED: 401 Unauthorized'),
-      new TypeError('Failed to fetch upstream endpoint'),
-      Object.assign(new Error('Requested device not found'), { name: 'NotFoundError' }),
-      new Error('Unexpected raw internal English stack detail'),
-    ]
+    const cases = [
+      [new DOMException('Permission denied by browser policy', 'NotAllowedError'), 'skydiveMicCheckPermissionDenied'],
+      [new Error('API_KEY_REQUIRED: 401 Unauthorized'), 'skydiveMicCheckAuthFailed'],
+      [new TypeError('Failed to fetch upstream endpoint'), 'skydiveMicCheckNetworkFailed'],
+      [new DOMException('Requested device not found', 'NotFoundError'), 'skydiveMicCheckDeviceMissing'],
+      [new DOMException('Could not start the requested audio source', 'NotReadableError'), 'skydiveMicCheckDeviceUnavailable'],
+      [new Error('Unexpected raw internal English stack detail'), 'skydiveMicBrowserHint'],
+    ] as const
     const getUserMedia = vi.fn()
-    for (const err of errors) getUserMedia.mockRejectedValueOnce(err)
+    for (const [error] of cases) getUserMedia.mockRejectedValueOnce(error)
     const prevMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -279,38 +283,21 @@ describe('SkydiveLauncher microphone recovery UI review fixes (F-14)', () => {
     })
 
     try {
-      await mountWithError('MICROPHONE_BLOCKED')
+      const t: LauncherTranslate = (key: string) => (key in dictionary ? dictionary[key as ObservationUiKey] : key)
+      await mountWithError('MICROPHONE_BLOCKED', { t })
       const recovery = document.body.querySelector<HTMLElement>('[data-avenlo-skydive-mic-recovery]')
       const checkBtn = recovery?.querySelector<HTMLButtonElement>('[data-avenlo-skydive-mic-check]')
       expect(checkBtn).not.toBeNull()
 
-      const clickCheck = async () => {
+      for (const [error, key] of cases) {
         await act(async () => {
           checkBtn?.click()
           await Promise.resolve()
           await Promise.resolve()
         })
+        expect(recovery?.textContent).toContain(dictionary[key])
+        expect(recovery?.textContent).not.toContain(error.message)
       }
-
-      await clickCheck()
-      expect(recovery?.textContent).toContain('麦克风权限被拒绝')
-      expect(recovery?.textContent).not.toContain('Permission denied')
-
-      await clickCheck()
-      expect(recovery?.textContent).toContain('API Key')
-      expect(recovery?.textContent).not.toContain('401 Unauthorized')
-
-      await clickCheck()
-      expect(recovery?.textContent).toContain('网络连接失败')
-      expect(recovery?.textContent).not.toContain('Failed to fetch')
-
-      await clickCheck()
-      expect(recovery?.textContent).toContain('未检测到可用的麦克风设备')
-      expect(recovery?.textContent).not.toContain('Requested device not found')
-
-      await clickCheck()
-      expect(recovery?.textContent).toContain(zh.skydiveMicBrowserHint)
-      expect(recovery?.textContent).not.toContain('Unexpected raw internal English stack detail')
     } finally {
       if (prevMediaDevices !== undefined) Object.defineProperty(navigator, 'mediaDevices', prevMediaDevices)
       else delete (navigator as { mediaDevices?: MediaDevices }).mediaDevices

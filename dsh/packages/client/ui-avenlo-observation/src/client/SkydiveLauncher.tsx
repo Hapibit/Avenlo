@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { NS } from './locales.ts'
+import type { NS, ObservationUiKey } from './locales.ts'
 import { createPortal } from 'react-dom'
 import {
   quantizeVoiceLevel,
@@ -95,11 +95,11 @@ function readErrorFields(error: unknown): { readonly name: string; readonly code
   return { name, code, message }
 }
 
-function formatSkydiveMicCheckError(error: unknown, fallback: string): string {
+function micCheckIssue(error: unknown): ObservationUiKey {
   const { name, code, message } = readErrorFields(error)
   const combined = `${name} ${code} ${message}`
   if (/api[_ -]?key|unauthoriz|401|forbidden|invalid[_ -]?token|credential|auth(?:entication)?\s*failed/iu.test(combined)) {
-    return '语音服务未配置有效的 API Key 或鉴权失败，请先在「语音通话」设置中检查并保存配置。'
+    return 'skydiveMicCheckAuthFailed'
   }
   if (
     name === 'NotAllowedError'
@@ -107,14 +107,14 @@ function formatSkydiveMicCheckError(error: unknown, fallback: string): string {
     || name === 'SecurityError'
     || /notallowed|permission\s*denied|access\s*denied|not\s*permitted|blocked|secure\s*context|only\s*secure\s*origins/iu.test(combined)
   ) {
-    return '麦克风权限被拒绝，请在浏览器地址栏或系统隐私设置中允许访问麦克风后重试。'
+    return 'skydiveMicCheckPermissionDenied'
   }
   if (
     name === 'NotFoundError'
     || name === 'DevicesNotFoundError'
     || /notfound|device\s*not\s*found|requested\s*device|no\s*(?:audio|microphone|input)\s*device/iu.test(combined)
   ) {
-    return '未检测到可用的麦克风设备，请确认麦克风已连接并在系统音频设置中启用。'
+    return 'skydiveMicCheckDeviceMissing'
   }
   if (
     name === 'NotReadableError'
@@ -122,7 +122,7 @@ function formatSkydiveMicCheckError(error: unknown, fallback: string): string {
     || name === 'OverconstrainedError'
     || /notreadable|could not start|device.*(?:in use|busy)|hardware\s*error|overconstrained/iu.test(combined)
   ) {
-    return '麦克风当前被其他程序占用或暂时无法读取，请关闭占用麦克风的应用后重试。'
+    return 'skydiveMicCheckDeviceUnavailable'
   }
   if (
     name === 'NetworkError'
@@ -130,9 +130,9 @@ function formatSkydiveMicCheckError(error: unknown, fallback: string): string {
     || /network|failed\s*to\s*fetch|fetch\s*failed|load\s*failed|offline|socket/iu.test(combined)
     || /econnrefused|enotfound|etimedout|err_connection|timeout|timed\s*out/iu.test(combined)
   ) {
-    return '网络连接失败或响应超时，请检查网络连接后重试。'
+    return 'skydiveMicCheckNetworkFailed'
   }
-  return fallback
+  return 'skydiveMicBrowserHint'
 }
 
 function isSkydiveToggleShortcut(event: KeyboardEvent): boolean {
@@ -608,7 +608,7 @@ export function SkydiveLauncher({
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) return
         setMicRecoveryNotice({
-          text: formatSkydiveMicCheckError(error, t('skydiveMicBrowserHint')),
+          text: t(micCheckIssue(error)),
           error: true,
         })
       } finally {

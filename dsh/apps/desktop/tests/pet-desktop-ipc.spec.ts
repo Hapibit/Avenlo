@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest'
+import { BrowserWindow } from 'electron'
 import type { PetDesktopBounds, PetDesktopLayout } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { createPetCommandHandlers, handlePetRendererMove, type PetLease } from '../src/pet-desktop-ipc.ts'
 
@@ -7,41 +8,72 @@ const electron = vi.hoisted(() => ({
 }))
 
 vi.mock('electron', () => ({
+  BrowserWindow: class {
+    readonly webContents = {}
+  },
   screen: {
     getCursorScreenPoint: electron.cursor,
   },
 }))
 
-function createMockLease(initial: PetDesktopLayout): {
-  lease: PetLease
-  setBounds: ReturnType<typeof vi.fn>
-  setLockScreen: ReturnType<typeof vi.fn>
-  getCursorScreenPoint: ReturnType<typeof vi.fn>
-  setLayout: (next: PetDesktopLayout) => void
-} {
+function createMockLease(initial: PetDesktopLayout) {
   let layout = initial
-  const setBounds = vi.fn()
+  const owner = new BrowserWindow()
+  const window = new BrowserWindow()
+  const setBounds = vi.fn<PetLease['handle']['setBounds']>(() => true)
   const setLockScreen = vi.fn(() => true)
   const getCursorScreenPoint = vi.fn(() => ({ x: 1980, y: 420 }))
-  const lease = {
+  const lease: PetLease = {
     petId: 'avenlo-pet',
     generation: 3,
+    owner,
+    ownerContents: owner.webContents,
+    petContents: window.webContents,
+    ownerToken: undefined,
+    ownerEpoch: undefined,
+    tagged: false,
+    loaded: false,
+    rendererReady: false,
+    readyAnnounced: false,
+    waiters: new Set(),
+    candidateAssets: new Map(),
+    candidateAssetsGeneration: 0,
+    candidateDelivered: false,
+    candidatePrepared: false,
+    activationRequested: false,
+    commands: new Map(),
+    todoRequests: new Map(),
+    todoSeen: new Set(),
+    reminderPending: new Map(),
+    reminderSeen: new Set(),
     configuredBounds: { ...initial.bounds },
     normalBounds: { ...initial.bounds },
     menuOpen: false,
+    unbind: vi.fn(),
     handle: {
+      window,
+      ready: Promise.resolve(),
       getLayout: () => ({ bounds: { ...layout.bounds }, viewport: { ...layout.viewport } }),
       setBounds,
       setLockScreen,
       getCursorScreenPoint,
+      show: () => true,
+      hide: () => true,
+      close: () => true,
+      destroy: () => true,
+      dispose: vi.fn(),
+      configureBounds: () => true,
+      setInputState: () => true,
+      setFullscreenSuppressed: () => true,
+      setSkydivePassive: () => true,
     },
-  } as unknown as PetLease
+  }
   return {
     lease,
     setBounds,
     setLockScreen,
     getCursorScreenPoint,
-    setLayout: (next) => { layout = next },
+    setLayout: (next: PetDesktopLayout) => { layout = next },
   }
 }
 
@@ -58,6 +90,7 @@ it('pushes viewport message atomically and returns viewport when a transient mov
   })
   setBounds.mockImplementation((next: PetDesktopBounds) => {
     setLayout({ bounds: next, viewport: next.x >= 1920 ? shiftedViewport : initialViewport })
+    return true
   })
   const send = vi.fn()
   const commitLayoutAndNotify = vi.fn()

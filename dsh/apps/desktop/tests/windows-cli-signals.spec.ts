@@ -19,6 +19,7 @@ let electron: string
 let entry: string
 
 describe.skipIf(process.platform !== 'win32')('Windows Electron console signals', () => {
+  // Cold Windows runners initialize the MSVC toolchain before compiling the native probe.
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-cli-console-'))
     electron = require('electron') as string
@@ -56,7 +57,7 @@ describe.skipIf(process.platform !== 'win32')('Windows Electron console signals'
       "writeFileSync(ready, 'ready')",
       'setInterval(() => {}, 1000)', '',
     ].join('\n'))
-  })
+  }, 60_000)
 
   afterAll(async () => {
     if (root === undefined) return

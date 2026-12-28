@@ -510,12 +510,6 @@ export function SchedulePane({
   const saveRoutineDisabled = disabled
     || !anyRoutineDirty
     || (scheduleDirty && (invalidTimeBlocks || hasIncompleteText))
-  const rawRoutineTitle = t('lifeRoutine')
-  const routineCardTitle = rawRoutineTitle === '作息'
-    ? '作息时间'
-    : rawRoutineTitle === 'Routine'
-      ? 'Routine schedule'
-      : rawRoutineTitle
   return <div className={css.pane}>
     {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
     <div className={css.planOverview}>
@@ -524,7 +518,7 @@ export function SchedulePane({
     </div>
     {commonHint && <p className={css.planHint}>{commonHint}</p>}
     <HomeCard
-      title={routineCardTitle}
+      title={t('lifeRoutineCardTitle')}
       extra={
         <>
           {anyRoutineDirty && <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} />}

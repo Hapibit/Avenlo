@@ -736,15 +736,15 @@ export function LifePane({
           </li>
         )
         const groups = [
-          { key: 'pending', label: 'lifePromisesPendingGroup' as const, items: pendingPromises },
-          { key: 'settled', label: 'lifePromisesSettledGroup' as const, items: settledPromises },
+          { key: 'pending', label: t('lifePromisesPendingGroup'), items: pendingPromises },
+          { key: 'settled', label: t('lifePromisesSettledGroup'), items: settledPromises },
         ].filter(group => group.items.length > 0)
         return (
           <div className={css.promiseGroups}>
             {groups.map(group => (
               <div key={group.key} className={css.promiseGroup} data-promise-group={group.key}>
                 <div className={css.promiseGroupHeader}>
-                  <span className={css.promiseGroupLabel}>{t(group.label)}</span>
+                  <span className={css.promiseGroupLabel}>{group.label}</span>
                   <span className={css.promiseGroupCount}>{group.items.length}</span>
                 </div>
                 <ol className={css.promiseList}>{group.items.map(renderPromiseItem)}</ol>

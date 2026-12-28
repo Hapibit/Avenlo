@@ -51,6 +51,7 @@ export interface SessionAggregateSourceItem {
   readonly key: string
   readonly title: string
   readonly url?: string | undefined
+  readonly page?: number | undefined
   readonly kind: 'search' | 'fetch' | 'knowledge'
   readonly seq: number
 }
@@ -172,7 +173,8 @@ function parseJsonValue(raw: string): unknown {
     return undefined
   }
   try {
-    return JSON.parse(trimmed) as unknown
+    const value: unknown = JSON.parse(trimmed)
+    return value
   } catch (error) {
     // Non-JSON tool output is expected for plain-text responses.
     void error
@@ -358,11 +360,6 @@ function countApprovedReviewItems(content: unknown, meta: unknown): number {
   return parsed !== null && Array.isArray(parsed.approve) ? parsed.approve.length : 0
 }
 
-function formatKnowledgeCitationTitle(path: string, page?: number): string {
-  const name = basenameOfPath(path)
-  return page !== undefined && Number.isInteger(page) && page > 0 ? `${name} · p.${page}` : name
-}
-
 function isStaleKnowledgeRead(content: unknown, meta: unknown): boolean {
   if (isRecord(meta) && meta.stale === true) return true
   const text = extractTextFromContent(content).trim()
@@ -524,7 +521,8 @@ function applyTrackedOutcome(
         const key = `kb:${normalizePathKey(citation.path)}#${citation.page ?? 0}`
         sourcesByKey.set(key, {
           key,
-          title: formatKnowledgeCitationTitle(citation.path, citation.page),
+          title: basenameOfPath(citation.path),
+          page: citation.page,
           kind: 'knowledge',
           seq,
         })
@@ -538,7 +536,8 @@ function applyTrackedOutcome(
       const key = `kb:${normalizePathKey(tracked.path)}#${tracked.page ?? 0}`
       sourcesByKey.set(key, {
         key,
-        title: formatKnowledgeCitationTitle(tracked.path, tracked.page),
+        title: basenameOfPath(tracked.path),
+        page: tracked.page,
         kind: 'knowledge',
         seq,
       })

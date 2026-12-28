@@ -45,6 +45,7 @@ vi.mock('electron', () => ({
 }))
 
 import { en, zh } from '../src/locale-en-zh.ts'
+import { DesktopCommandManager } from '../src/command-management.ts'
 import { createMainShellChrome, type MainShellChromeOptions } from '../src/main-menu-and-tray.ts'
 
 describe('desktop branding & update menu ui review fixes', () => {
@@ -85,6 +86,17 @@ describe('desktop branding & update menu ui review fixes', () => {
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
     delete process.env.AVENLO_DESKTOP_AUTO_UPDATE
 
+    const commandManager = new DesktopCommandManager({
+      resources: '/app/resources',
+      isPackaged: false,
+      isInstalledLocation: () => false,
+      isInstalling: () => false,
+      isQuitting: () => false,
+      messages: () => zh,
+      show: vi.fn(async () => ({ response: 0, checkboxChecked: false })),
+    })
+    vi.spyOn(commandManager, 'show').mockResolvedValue(undefined)
+
     const baseOptions: MainShellChromeOptions = {
       development: true,
       currentDesktopLocale: () => ({ id: 'zh-CN', messages: zh }),
@@ -92,10 +104,21 @@ describe('desktop branding & update menu ui review fixes', () => {
         fileMenu: () => ({ label: '文件', submenu: [] }),
         settingsMenuItem: (label: string) => ({ label }),
         sendEditingKey: vi.fn(),
+        attach: vi.fn(),
+        attachGuest: vi.fn(() => vi.fn()),
         dispose: vi.fn(),
-      } as unknown as MainShellChromeOptions['shortcuts'],
-      commandManager: { show: vi.fn() } as unknown as MainShellChromeOptions['commandManager'],
-      pet: { toggleVisibility: () => true, isVisible: () => true } as unknown as MainShellChromeOptions['pet'],
+      },
+      commandManager,
+      pet: {
+        toggleVisibility: () => true,
+        isVisible: () => true,
+        dispose: vi.fn(),
+        serveAsset: () => new Response(null, { status: 404 }),
+        triggerGlobalVoiceToggle: () => false,
+        publishCoDrive: () => false,
+        setSkydivePassive: vi.fn(),
+        setCaptureExcluded: vi.fn(),
+      },
       isEnteredWorkspace: () => true,
       isMandatory: () => false,
       isQuitting: () => false,

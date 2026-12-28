@@ -31,6 +31,8 @@ export interface QqChatCopy {
   readonly sendButton: string
   readonly sendingButton: string
   readonly gatewayDisconnectedBanner: string
+  readonly disconnectedGuideBody: string
+  readonly connectQqButton: string
   readonly blockedContactHint: string
   readonly emptyNotConnectedTitle: string
   readonly emptyNotConnectedBody: string
@@ -198,6 +200,8 @@ export function createQqChatTranslator(locale: QqLocale): QqChatCopy {
       sendButton: 'Send',
       sendingButton: 'Sending…',
       gatewayDisconnectedBanner: 'QQ is not connected yet. Sign in under Connection & Settings to sync or send messages.',
+      disconnectedGuideBody: 'Scan to sign in with QQ to sync friends and groups, view recent threads, and send direct messages.',
+      connectQqButton: 'Connect QQ',
       blockedContactHint: 'This contact is blocked from automatic replies and pokes.',
       emptyNotConnectedTitle: 'QQ is not signed in yet',
       emptyNotConnectedBody: 'Sign in with QR in Connection & Settings, then click Sync Friends & Groups to load contacts.',
@@ -259,6 +263,8 @@ export function createQqChatTranslator(locale: QqLocale): QqChatCopy {
     sendButton: '发送',
     sendingButton: '发送中…',
     gatewayDisconnectedBanner: 'QQ 尚未连接，请先在「连接与设置」中扫码登录后再同步或发送消息。',
+    disconnectedGuideBody: '完成 QQ 扫码登录后，即可在此同步好友与群聊、查看消息记录并直接发送。',
+    connectQqButton: '前往连接 QQ',
     blockedContactHint: '已屏蔽该联系人或群聊的自动回复与戳一戳。',
     emptyNotConnectedTitle: '尚未登录 QQ',
     emptyNotConnectedBody: '请先在「连接与设置」完成手机扫码登录，再点击「同步好友与群」获取联系人。',

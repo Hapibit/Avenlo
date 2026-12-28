@@ -4,6 +4,7 @@
  * the module, machine answers a test host may not produce, such as a permission denial, a symbolic link or a FIFO,
  * and the result bound and write sandbox that an execution host's run supplies.
  */
+import type { Dirent } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -234,10 +235,12 @@ describe('fileOperation', () => {
       { name: 'b.txt', display: fileB, real: path.join(dirReal, 'b.txt'), info: { type: 'file', size: 3 } },
     ])
 
-    const stringReaddir = vi.fn().mockResolvedValue(['b.txt', 'a.txt']) as unknown as typeof fs.readdir
+    const legacyFs = { ...fs }
+    // This legacy machine returns names even when the caller asks for Dirents.
+    Object.defineProperty(legacyFs, 'readdir', { value: async () => ['b.txt', 'a.txt'] })
     const legacyEntries = await fileOperation(
       { op: 'list', path: dir, display: dir },
-      { ...machine(dir), fs: Object.assign({ ...fs }, { readdir: stringReaddir }) },
+      { ...machine(dir), fs: legacyFs },
     )
     expect(legacyEntries).toMatchObject([
       { name: 'a.txt', display: fileA, real: realA, info: { type: 'file', size: 2 } },
@@ -465,19 +468,25 @@ describe('fileOperation with a result limit', () => {
     await mkdir(sub)
     await writeFile(path.join(dir, 'normal.txt'), 'ok')
     await writeFile(path.join(sub, 'nested.txt'), 'nested')
-    const fakeDirent = (name: string) => ({
+    const fakeDirent = (name: string): Dirent => ({
       name,
+      parentPath: dir,
+      path: dir,
       isSymbolicLink: () => false,
       isFile: () => true,
       isDirectory: () => false,
+      isBlockDevice: () => false,
+      isCharacterDevice: () => false,
+      isFIFO: () => false,
+      isSocket: () => false,
     })
-    const readdirMock = vi.fn().mockResolvedValue([
+    const readdirMock = vi.fn(async () => [
       fakeDirent('normal.txt'),
       fakeDirent('..'),
       fakeDirent('.'),
       fakeDirent('sub/nested.txt'),
       fakeDirent('sub\\nested.txt'),
-    ]) as unknown as typeof fs.readdir
+    ])
     const realpathTargets: string[] = []
     const realpathSpy = (async (target: Parameters<typeof fs.realpath>[0], opts?: Parameters<typeof fs.realpath>[1]) => {
       realpathTargets.push(String(target))

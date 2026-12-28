@@ -137,8 +137,8 @@ describe('task-board browser plugin', () => {
     expect(entry()).toMatchObject({ options: { id: 'agent-team' }, locale: 'agent-team' })
     expect(entry()!.inject).toBeTypeOf('function')
     expect(page()).toMatchObject({ options: { key: 'agent-team' }, locale: 'agent-team' })
-    const entryInjected = entry()!.inject as (sessionId: SessionId) => Record<string, unknown>
-    const entryMode = entryInjected(brandString<SessionId>('chosen-session')) as unknown as TeamModePaneInjected
+    const entryInjected = entry()!.inject as (sessionId: SessionId) => TeamModePaneInjected & Record<string, unknown>
+    const entryMode = entryInjected(brandString<SessionId>('chosen-session'))
     const injected = page()!.inject as (sessionId: SessionId) => Record<string, unknown>
     const value: object = injected(brandString<SessionId>('chosen-session'))
     const mode = value as TeamModePaneInjected

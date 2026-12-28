@@ -433,10 +433,6 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
   const gatewayDisconnected = gatewayStatus !== 'connected' && !isLoggedIn
   const showDisconnectedGuide = gatewayDisconnected && conversations.length === 0 && messages.length === 0
   const showDisconnectedBanner = gatewayDisconnected && !showDisconnectedGuide
-  const disconnectedGuideCopy = locale === 'en'
-    ? 'Scan to sign in with QQ to sync friends and groups, view recent threads, and send direct messages.'
-    : '完成 QQ 扫码登录后，即可在此同步好友与群聊、查看消息记录并直接发送。'
-  const connectQqButtonLabel = locale === 'en' ? 'Connect QQ' : '前往连接 QQ'
   let testPushText: string | null = null
   if (testPushReceipt !== null) {
     testPushText = testPushReceipt.delivered
@@ -687,11 +683,11 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
             ) : (
               <>
                 <h3 className={chatCss.disconnectedGuideTitle}>{copy.emptyNotConnectedTitle}</h3>
-                <p className={chatCss.disconnectedGuideCopy}>{disconnectedGuideCopy}</p>
+                <p className={chatCss.disconnectedGuideCopy}>{copy.disconnectedGuideBody}</p>
                 {onNavigateToGateway && (
                   <div className={chatCss.disconnectedGuideAction}>
                     <Button variant="primary" onClick={onNavigateToGateway}>
-                      {connectQqButtonLabel}
+                      {copy.connectQqButton}
                     </Button>
                   </div>
                 )}

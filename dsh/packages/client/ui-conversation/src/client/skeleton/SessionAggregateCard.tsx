@@ -56,17 +56,12 @@ type SubagentFilterStatus = 'all' | 'running' | 'completed' | 'error'
 type TranslateFn = (key: ConversationKey, params?: Record<string, string | number>) => string
 
 function formatSourceTitle(source: SessionAggregateSourceItem, tr: TranslateFn): string {
-  if (source.kind === 'knowledge') {
-    const match = /^kb:.+#(\d+)$/u.exec(source.key)
-    const page = match !== null ? Number(match[1]) : 0
-    if (Number.isInteger(page) && page > 0) {
-      const name = source.title.replace(/ · p\.\d+$/u, '')
-      if (name.length > 0) {
-        return tr('aggregate.sourcesKnowledgeCitationWithPage', { name, page: String(page) })
-      }
-    }
-  }
-  return source.title
+  if (source.kind !== 'knowledge' || source.title.length === 0) return source.title
+  // Older snapshots carry the page in the key and append it to the title.
+  const page = source.page ?? Number(/^kb:.+#(\d+)$/u.exec(source.key)?.[1])
+  if (!Number.isInteger(page) || page <= 0) return source.title
+  const name = source.page === undefined ? source.title.replace(/ · p\.\d+$/u, '') : source.title
+  return name.length > 0 ? tr('aggregate.sourcesKnowledgeCitationWithPage', { name, page }) : source.title
 }
 
 function fallbackTranslate(key: ConversationKey, params?: Record<string, string | number>): string {

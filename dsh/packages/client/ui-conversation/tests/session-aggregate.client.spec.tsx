@@ -23,7 +23,8 @@ import type { SessionEventLike, SessionListState, SessionSnapshot } from '@deeps
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
+import { createToolResultMessage, createUserMessage, ToolCallId, type ContextFormed } from '@deepseek-ai/dsh-llm'
+import { SessionSeq, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import { en, zh } from '../src/client/locales.ts'
 import {
@@ -48,6 +49,12 @@ import { SessionAggregateCard } from '../src/client/skeleton/SessionAggregateCar
 import { SessionInputShell } from '../src/client/input/facade.ts'
 import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
 import { InputBar, type InputBarProps } from '../src/client/skeleton/InputBar.tsx'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'avenlo-memory': { kind: 'avenlo-memory' } & ContextFormed
+  }
+}
 
 const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined })) as GlobalStandardProps['useResource']
 const SID = 's-agg-1' as SessionId
@@ -99,39 +106,52 @@ describe('sessionAggregateDefinition incremental accumulation', () => {
     const update = sessionAggregateDefinition.update
     const buildViewNode = sessionAggregateDefinition.buildViewNode!
     const reader = { previous: () => undefined }
-    const callWrite = {
+    const writeId = ToolCallId('c1')
+    const lookupId = ToolCallId('c2')
+    const callWrite: SessionEvent<'tool/call'> = {
       type: 'tool/call',
       seq: SessionSeq(1),
       time: 1,
-      data: { callId: 'c1', name: 'write', arguments: { file_path: '/proj/README.md' } },
-    } as unknown as SessionEventLike
-    const resultWrite = {
+      data: { turn: 1, step: 1, callId: writeId, name: 'write', arguments: '{"file_path":"/proj/README.md"}' },
+    }
+    const resultWrite: SessionEvent<'tool/result'> = {
       type: 'tool/result',
       seq: SessionSeq(2),
       time: 2,
       surfaceOp: 'append',
-      data: { message: { source: { callId: 'c1' }, isError: false, content: [{ type: 'text', text: 'ok' }] } },
-    } as unknown as SessionEventLike
-    const recallUser = {
+      data: {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({ callId: writeId, isError: false, content: [{ type: 'text', text: 'ok' }] }),
+      },
+    }
+    const recallUser: SessionEvent<'user/message'> = {
       type: 'user/message',
       seq: SessionSeq(3),
       time: 3,
       surfaceOp: 'append',
-      data: { source: { kind: 'avenlo-memory', form: 'recall' }, content: [{ type: 'text', text: '<recalled_memory>["a","b"]</recalled_memory>' }] },
-    } as unknown as SessionEventLike
-    const callKb = {
+      data: createUserMessage({
+        source: { kind: 'avenlo-memory', form: 'recall' },
+        content: [{ type: 'text', text: '<recalled_memory>["a","b"]</recalled_memory>' }],
+      }),
+    }
+    const callKb: SessionEvent<'tool/call'> = {
       type: 'tool/call',
       seq: SessionSeq(4),
       time: 4,
-      data: { callId: 'c2', name: 'avenlo_kb_read', arguments: { path: '/kb/guide.pdf', page: 3 } },
-    } as unknown as SessionEventLike
-    const resultKb = {
+      data: { turn: 1, step: 2, callId: lookupId, name: 'avenlo_kb_read', arguments: '{"path":"/kb/guide.pdf","page":3}' },
+    }
+    const resultKb: SessionEvent<'tool/result'> = {
       type: 'tool/result',
       seq: SessionSeq(5),
       time: 5,
       surfaceOp: 'append',
-      data: { message: { source: { callId: 'c2' }, isError: false, content: [{ type: 'text', text: 'page text' }] } },
-    } as unknown as SessionEventLike
+      data: {
+        turn: 1,
+        step: 2,
+        message: createToolResultMessage({ callId: lookupId, isError: false, content: [{ type: 'text', text: 'page text' }] }),
+      },
+    }
 
     const ctxBase = { key: '17:session-aggregatesession', kind: 'session-aggregate', id: 'session', matches: [], start: undefined, state: undefined, current: new Map() }
     let state = start(ctxBase, makeMatch(callWrite, 'start'), reader)
@@ -149,7 +169,7 @@ describe('sessionAggregateDefinition incremental accumulation', () => {
     expect(read?.outputs[0]?.name).toBe('README.md')
     expect(read?.memory).toEqual({ recalledCount: 2, writtenCount: 0 })
     expect(read?.sources.knowledgeCitationCount).toBe(1)
-    expect(read?.sources.items[0]?.key).toBe('kb:/kb/guide.pdf#3')
+    expect(read?.sources.items[0]).toMatchObject({ key: 'kb:/kb/guide.pdf#3', title: 'guide.pdf', page: 3 })
   })
 })
 
@@ -162,10 +182,12 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
       sources: {
         webSearchCount: 1,
         webFetchCount: 0,
-        knowledgeCitationCount: 1,
+        knowledgeCitationCount: 3,
         items: [
           { key: 'url:https://example.com', title: 'Example', url: 'https://example.com', kind: 'search', seq: 4 },
-          { key: 'kb:/kb/spec.pdf#2', title: 'spec.pdf · p.2', kind: 'knowledge', seq: 5 },
+          { key: 'kb:/kb/spec.pdf#2', title: 'spec.pdf', page: 2, kind: 'knowledge', seq: 5 },
+          { key: 'kb:/kb/notes.md#0', title: 'notes.md', kind: 'knowledge', seq: 6 },
+          { key: 'kb:/kb/legacy.pdf#4', title: 'legacy.pdf · p.4', kind: 'knowledge', seq: 7 },
         ],
       },
     }
@@ -199,15 +221,13 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
     window.addEventListener(AVENLO_OPEN_RIGHTBAR_FILES_EVENT, onFile)
     window.addEventListener(AVENLO_OPEN_SUBAGENT_ASIDE_EVENT, onSub)
 
-    const view = render(
-      <SessionAggregateCard
-        sessionId={SID}
-        useConversation={makeConversationHook(snapshot)}
-        useSessions={makeSessionsHook(list)}
-        useSessionStatus={makeStatusHook(statuses)}
-        t={makeTranslate(zh, commonZh)}
-      />,
-    )
+    const cardProps = {
+      sessionId: SID,
+      useConversation: makeConversationHook(snapshot),
+      useSessions: makeSessionsHook(list),
+      useSessionStatus: makeStatusHook(statuses),
+    }
+    const view = render(<SessionAggregateCard {...cardProps} t={makeTranslate(zh, commonZh)} />)
 
     try {
       // Knowledge section appears once indexed files exist; empty sections stay hidden.
@@ -239,6 +259,17 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
       fireEvent.click(view.getByLabelText('展开子智能体列表'))
       fireEvent.click(view.getByText('Researcher'))
       expect(subEvents).toHaveLength(1)
+
+      fireEvent.click(view.getByLabelText('网页 1 · 知识库引用 3'))
+      expect(view.getByText('spec.pdf · 第 2 页')).toBeTruthy()
+      expect(view.getByText('legacy.pdf · 第 4 页')).toBeTruthy()
+      expect(view.getByText('notes.md')).toBeTruthy()
+      expect(view.getByRole('link', { name: 'Example' }).getAttribute('href')).toBe('https://example.com')
+
+      view.rerender(<SessionAggregateCard {...cardProps} t={makeTranslate(en, commonZh)} />)
+      expect(view.getByText('spec.pdf · p.2')).toBeTruthy()
+      expect(view.getByText('legacy.pdf · p.4')).toBeTruthy()
+      expect(view.getByText('notes.md')).toBeTruthy()
     } finally {
       window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_ENTRY_EVENT, onKb)
       window.removeEventListener(AVENLO_OPEN_MEMORY_ENTRY_EVENT, onMem)

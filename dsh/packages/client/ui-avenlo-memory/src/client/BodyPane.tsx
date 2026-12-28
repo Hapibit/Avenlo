@@ -397,7 +397,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       </div>
       <TextField
         label={t('lifeBodyNote')}
-        placeholder={locale === 'zh' ? '例如：今天有点困、刚运动完或想安静待会儿' : 'e.g. Sleepy today, just worked out, or preferring quiet'}
+        placeholder={t('lifeBodyNotePlaceholder')}
         value={draft.note ?? editableNote}
         disabled={disabled}
         maxLength={120}
