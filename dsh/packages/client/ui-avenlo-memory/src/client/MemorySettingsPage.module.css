@@ -129,7 +129,12 @@
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
 }
 
-.selectMenuTrigger:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; opacity: 0.65; }
+.selectMenuTrigger:disabled {
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+  opacity: 1;
+}
 
 .selectMenuTrigger:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -195,10 +200,10 @@
 }
 
 .saveBar .saveBtn:disabled {
-  border: 0.5px solid var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-secondary);
-  opacity: 0.72;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 1;
 }
 .stateCard { padding: 14px 18px; gap: 8px; }
 .stateMessage { font-size: 13px; font-weight: 500; line-height: 1.55; color: var(--dsw-alias-label-primary); }
@@ -207,7 +212,7 @@
 .skeletonBlock {
   height: 36px;
   border-radius: var(--dsw-radius-sm);
-  background: color-mix(in oklab, var(--avenlo-meter-track) 65%, var(--dsw-alias-bg-layer-1));
+  background: var(--dsw-alias-bg-skeleton);
 }
 .infoHeader { gap: 3px; }
 .infoHeader .infoTitle { padding-top: 6px; border: 0; }

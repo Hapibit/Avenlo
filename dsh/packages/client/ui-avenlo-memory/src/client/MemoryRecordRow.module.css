@@ -62,22 +62,27 @@ ul > li.record {
 .controls,
 .confirmation {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   min-width: 0;
-  gap: 2px;
+  gap: 4px;
 }
 
-.controls { margin-block-start: -3px; }
+.controls {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  margin-block-start: -3px;
+}
+.confirmation { flex-wrap: wrap; }
 .controls .iconButton,
 .controls .details {
   padding: 0;
   color: var(--dsw-alias-label-secondary);
-  height: 30px;
+  height: 28px;
+  white-space: nowrap;
 }
-.controls .iconButton { width: 30px; }
-.controls .details { padding-inline: 7px; margin-inline-end: 4px; gap: 4px; font-weight: 400; }
+.controls .iconButton { width: 28px; }
+.controls .details { padding-inline: 6px; gap: 3px; font-weight: 400; }
 .controls .details[aria-expanded="true"] { color: var(--dsw-alias-link); }
 .details svg { transition: transform 160ms ease; }
 .details[aria-expanded="true"] svg { transform: rotate(180deg); }
@@ -98,23 +103,21 @@ ul > li.record {
 
 @container (max-width: 520px) {
   ul > li.record {
-    gap: 3px 0;
+    gap: 4px 8px;
     padding-block: 12px;
   }
   .content { display: contents; }
   .text { grid-column: 1 / -1; font-size: 13.5px; }
   .meta { grid-column: 1; align-self: center; gap: 3px 6px; color: var(--dsw-alias-label-tertiary); }
-  .controls { margin: 0; }
-  .controls .details { width: 32px; min-height: 32px; padding: 0; margin: 0; }
+  .controls { margin: 0; gap: 2px; }
+  .controls .details { width: 28px; min-height: 28px; padding: 0; margin: 0; }
   .controls .details span { display: none; }
-  .controls .iconButton { width: 32px; height: 32px; }
+  .controls .iconButton { width: 28px; height: 28px; }
 }
 
-@container (max-width: 320px) {
+@container (max-width: 280px) {
   .meta { grid-column: 1 / -1; }
-  .controls { grid-column: 1 / -1; justify-content: flex-start; }
-  .controls .details { width: auto; margin-inline-end: auto; }
-  .controls .details span { display: inline; }
+  .controls { grid-column: 1 / -1; justify-content: flex-end; }
 }
 
 @media (pointer: coarse) {

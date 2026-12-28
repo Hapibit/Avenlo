@@ -1,4 +1,4 @@
-import { memo, useCallback, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, useState, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
 import {
   Button,
   Input,
@@ -32,7 +32,7 @@ import {
   type LocalVoiceDiscoveryCapabilityTag,
 } from './LiveLocalDiscoveryBox.js'
 import css from './LiveSettings.module.css'
-import { LiveSettingsConnectionShell } from './LiveSettingsConnectionShell.tsx'
+import { LiveAdvancedConnectionDrawer, LiveSettingsConnectionShell } from './LiveSettingsConnectionShell.tsx'
 
 /** 本地化文案翻译函数类型。 */
 export type VoiceTranslateFn = PropsLocale<'liveVoice'>['t']
@@ -627,6 +627,10 @@ export interface LiveSettingsConnectionSectionProps {
  */
 export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectionSection(props: LiveSettingsConnectionSectionProps) {
   const { t } = props
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const handleToggleAdvanced = useCallback(() => {
+    setAdvancedOpen(current => !current)
+  }, [])
   const formatLocalDiscovery = useCallback(
     (key: Parameters<VoiceTranslateFn>[0], params?: Record<string, string | number>) => formatMessage(t, key, params),
     [t],
@@ -795,7 +799,24 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
         </>
       ) : (
         <>
-          <div className={css.formGrid}>
+          <VoiceTextField
+            inputRef={props.apiKeyInputRef}
+            id="live-connection-key"
+            label={props.t('settings.provider.apiKey')}
+            autoComplete="new-password"
+            placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
+            type="password"
+            disabled={locked}
+            value={props.apiKey}
+            onValueChange={props.onApiKeyChange}
+          />
+          <LiveAdvancedConnectionDrawer
+            open={advancedOpen}
+            locked={locked}
+            toggleLabel={props.t('settings.connection.advancedToggle')}
+            hint={props.t('settings.connection.advancedHint')}
+            onToggle={handleToggleAdvanced}
+          >
             <VoiceTextField
               id="live-connection-workspace"
               label={props.t('settings.connection.workspace')}
@@ -806,19 +827,8 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
               value={props.workspaceId}
               onValueChange={props.onWorkspaceIdChange}
             />
-            <VoiceTextField
-              inputRef={props.apiKeyInputRef}
-              id="live-connection-key"
-              label={props.t('settings.provider.apiKey')}
-              autoComplete="new-password"
-              placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
-              type="password"
-              disabled={locked}
-              value={props.apiKey}
-              onValueChange={props.onApiKeyChange}
-            />
-          </div>
-          {regionAndAddressFields}
+            {regionAndAddressFields}
+          </LiveAdvancedConnectionDrawer>
         </>
       )}
 

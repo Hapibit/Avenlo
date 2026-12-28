@@ -880,10 +880,10 @@ describe('QqCompanionPane', () => {
     const remote = makeRemote({
       listStickers: vi.fn()
         .mockResolvedValueOnce({ ok: true as const, value: makeStickers() })
-        .mockRejectedValueOnce(new Error('sticker list offline')),
-      updateSticker: vi.fn().mockRejectedValueOnce(new Error('pin failed')),
+        .mockRejectedValueOnce(new Error('表情列表离线')),
+      updateSticker: vi.fn().mockRejectedValueOnce(new Error('置顶表情失败')),
       deleteSticker: vi.fn().mockResolvedValueOnce({ ok: false as const, code: 'NOT_FOUND' as const, message: 'Sticker not found.' }),
-      clearSocialScope: vi.fn().mockRejectedValueOnce(new Error('scope clear failed')),
+      clearSocialScope: vi.fn().mockRejectedValueOnce(new Error('清空分群记录失败')),
     })
 
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
@@ -891,11 +891,11 @@ describe('QqCompanionPane', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabStickers(2) }))
     fireEvent.click(screen.getByRole('button', { name: '开心' }))
-    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('sticker list offline') })
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('表情列表离线') })
 
     const row = screen.getByText('开心点头').closest('div')!.parentElement!
     await act(async () => { fireEvent.click(within(row).getByRole('button', { name: zhT.pinButton })) })
-    expect(screen.getByRole('status').textContent).toContain('pin failed')
+    expect(screen.getByRole('status').textContent).toContain('置顶表情失败')
 
     await act(async () => { fireEvent.click(within(row).getByRole('button', { name: zhT.deleteButton })) })
     expect(screen.getByRole('status').textContent).toContain(translateQqErrorCode('Sticker not found.', 'zh'))
@@ -903,7 +903,7 @@ describe('QqCompanionPane', () => {
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
     const peerRow = screen.getByText(zhT.peerHeader('摸鱼群', '10****01')).closest('div')!.parentElement!
     await act(async () => { fireEvent.click(within(peerRow).getByRole('button', { name: zhT.clearScopeButton })) })
-    expect(screen.getByRole('status').textContent).toContain('scope clear failed')
+    expect(screen.getByRole('status').textContent).toContain('清空分群记录失败')
   })
 
   it('pauses audition audio when hidden or draft discarded, syncs en/zh locale, and renders in both themes', async () => {
@@ -982,12 +982,12 @@ describe('QqCompanionPane', () => {
     const zhT = createQqTranslator('zh')
     const stickerFailRemote = makeRemote({
       listStickers: vi.fn()
-        .mockResolvedValueOnce({ ok: false as const, code: 'UNAVAILABLE' as const, message: 'sticker vault offline' })
+        .mockResolvedValueOnce({ ok: false as const, code: 'UNAVAILABLE' as const, message: '表情库暂时离线' })
         .mockResolvedValueOnce({ ok: true as const, value: makeStickers() }),
     })
 
     const view = render(<QqCompanionPane remote={stickerFailRemote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('sticker vault offline') })
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('表情库暂时离线') })
     expect(screen.getByRole('tab', { name: zhT.tabStickers(0) })).toBeTruthy()
 
     view.rerender(<QqCompanionPane remote={stickerFailRemote} active={false} sampleTabLabel="QQ 分身" />)

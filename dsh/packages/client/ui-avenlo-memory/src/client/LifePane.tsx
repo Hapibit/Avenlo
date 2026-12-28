@@ -526,12 +526,12 @@ export function LifePane({
         <IconSearchOutlineRegular size={16} />
       </Button>
     </Tooltip>}
-    <Tooltip label={t('lifeExportJournalHint')} side="top" portal>
+    {diaryCount > 0 && hasExportableJournal && <Tooltip label={t('lifeExportJournalHint')} side="top" portal>
       <Button size="sm" variant="ghost" className={css.journalIcon} aria-label={t('lifeExportJournal')}
-        disabled={!hasExportableJournal} onClick={exportJournal}>
+        onClick={exportJournal}>
         <IconDownloadOutlineRegular size={16} />
       </Button>
-    </Tooltip>
+    </Tooltip>}
     {!editing && <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />}
       disabled={disabled} aria-expanded={writerOpen} onClick={handleToggleWriter}>
       {t('lifeOpenWriter')}

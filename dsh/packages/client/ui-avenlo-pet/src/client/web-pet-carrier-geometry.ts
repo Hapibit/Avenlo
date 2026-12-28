@@ -11,6 +11,18 @@ export const DOCK_FOOTPRINT_WIDTH = 260
 /** Shared margin (px) kept between pet/bubble bounds and the composer or Hero headline. */
 export const COMPOSER_AVOID_MARGIN = 16
 
+/** Minimum viewport edge padding (px) enforced for clamped pet containers and expanded docks. */
+export const VIEWPORT_EDGE_PAD = 12
+
+/** Estimated two-row action dock height (px) when live DOM measurement is unavailable. */
+export const DOCK_ESTIMATED_HEIGHT = 76
+
+/** Gap (px) between the pet stage and a floating/flipped action dock. */
+export const DOCK_GAP = 6
+
+/** Usable main conversation column width (px) below which open right split-panes trigger avoidance. */
+export const SPLIT_PANE_MAIN_WIDTH_THRESHOLD = 880
+
 const RIGHTBAR_AVOID_GAP = 12
 const LEFTBAR_AVOID_GAP = 16
 const SIDE_BUBBLE_GAP = 14
@@ -39,6 +51,27 @@ function readDomElementWidth(element: HTMLElement | null): number {
   return parsePxValue(element.style.width)
 }
 
+/** Whether a visible Execution Graph workbench pane is mounted in the DOM. */
+export function hasOpenGraphWorkbenchFromDom(): boolean {
+  if (typeof document === 'undefined' || isCompactMobileViewport()) return false
+  const graphs = document.querySelectorAll<HTMLElement>('[data-avenlo-execution-graph]')
+  for (const graph of graphs) {
+    if (graph.hasAttribute('hidden') || graph.closest('[hidden]') !== null) continue
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computed = window.getComputedStyle(graph)
+      if (computed.display === 'none' || computed.visibility === 'hidden') continue
+    }
+    const rightPanel = graph.closest<HTMLElement>('[data-sidebar-right-panel]')
+    if (rightPanel !== null) {
+      if (rightPanel.getAttribute('data-sidebar-right-panel') === 'fullscreen') continue
+      if (!isTruthyDomAttr(rightPanel, 'data-sidebar-right-open')) continue
+      return true
+    }
+    if (readDomElementWidth(graph) > 0) return true
+  }
+  return false
+}
+
 /** Measure the currently visible non-fullscreen right sidebar width from the DOM. */
 export function getRightbarAvoidanceWidthFromDom(): number {
   if (typeof document === 'undefined' || isCompactMobileViewport()) return 0
@@ -63,7 +96,128 @@ export function getRightbarAvoidanceWidthFromDom(): number {
   const colWidth = readDomElementWidth(col)
   if (colWidth > 0) return Math.round(colWidth)
   if (activePanel !== null) return Math.round(readDomElementWidth(activePanel))
+  const graph = document.querySelector<HTMLElement>('[data-avenlo-execution-graph]')
+  if (graph !== null && graph.closest('[hidden]') === null) {
+    const graphWidth = readDomElementWidth(graph)
+    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+    if (graphWidth > 0 && graphWidth < vw * 0.85) return Math.round(graphWidth)
+  }
   return 0
+}
+
+/**
+ * Whether split-pane avoidance should suppress passive bubbles and keep the pet tucked to a safe edge.
+ * Triggers when a right split-pane/drawer narrows the main conversation column or hosts the graph workbench.
+ */
+export function isSplitPaneAvoidanceActive(params: {
+  readonly rightbarWidth: number
+  readonly leftSidebarWidth: number
+  readonly viewportWidth: number
+  readonly splitCompact?: boolean | undefined
+  readonly hasOpenGraphWorkbench?: boolean | undefined
+}): boolean {
+  if (isCompactMobileViewport()) return false
+  const rightW = Number.isFinite(params.rightbarWidth) ? Math.max(0, params.rightbarWidth) : 0
+  if (rightW <= 0) return false
+  if (params.splitCompact === true || params.hasOpenGraphWorkbench === true) return true
+  const leftW = Number.isFinite(params.leftSidebarWidth) ? Math.max(0, params.leftSidebarWidth) : 0
+  const vw = Number.isFinite(params.viewportWidth) && params.viewportWidth > 0 ? params.viewportWidth : 1280
+  return vw - leftW - rightW < SPLIT_PANE_MAIN_WIDTH_THRESHOLD
+}
+
+/** Resolved action dock placement and horizontal clamping relative to the pet stage and viewport. */
+export interface DockPlacementResult {
+  readonly placement: 'above' | 'below'
+  readonly align: 'left' | 'right' | 'center'
+  readonly shiftX: number
+  readonly dockHeight: number
+  readonly projectedTop: number
+  readonly projectedBottom: number
+  readonly projectedLeft: number
+  readonly projectedRight: number
+}
+
+/**
+ * Resolve action dock vertical flip (`above` when close to the bottom viewport edge) and horizontal
+ * alignment/shift so the expanded dock stays strictly within `[pad, vw - pad]` and `[pad, vh - pad]`.
+ */
+export function resolveDockPlacement(params: {
+  readonly stageLeft: number
+  readonly stageTop: number
+  readonly stageWidth: number
+  readonly stageHeight: number
+  readonly dockWidth?: number | undefined
+  readonly dockHeight?: number | undefined
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly anchorX?: 'left' | 'right' | undefined
+  readonly pad?: number | undefined
+}): DockPlacementResult {
+  const pad = params.pad ?? VIEWPORT_EDGE_PAD
+  const vw = Number.isFinite(params.viewportWidth) && params.viewportWidth > 0 ? params.viewportWidth : 1280
+  const vh = Number.isFinite(params.viewportHeight) && params.viewportHeight > 0 ? params.viewportHeight : 800
+  const dockH = params.dockHeight !== undefined && Number.isFinite(params.dockHeight) && params.dockHeight > 0
+    ? Math.round(params.dockHeight)
+    : DOCK_ESTIMATED_HEIGHT
+  const rawDockW = params.dockWidth !== undefined && Number.isFinite(params.dockWidth) && params.dockWidth > 0
+    ? Math.round(params.dockWidth)
+    : DOCK_FOOTPRINT_WIDTH
+  const dockW = Math.min(rawDockW, Math.max(0, vw - pad * 2))
+  const stageLeft = Number.isFinite(params.stageLeft) ? params.stageLeft : pad
+  const stageTop = Number.isFinite(params.stageTop) ? params.stageTop : pad
+  const stageW = Number.isFinite(params.stageWidth) && params.stageWidth > 0 ? params.stageWidth : 120
+  const stageH = Number.isFinite(params.stageHeight) && params.stageHeight > 0 ? params.stageHeight : 120
+  const stageRight = stageLeft + stageW
+  const stageBottom = stageTop + stageH
+
+  const spaceBelow = vh - stageBottom - pad
+  const spaceAbove = stageTop - pad
+  const needed = dockH + DOCK_GAP
+  const placement: 'above' | 'below' = spaceBelow < needed && (spaceAbove >= needed || spaceAbove >= spaceBelow)
+    ? 'above'
+    : 'below'
+
+  let align: 'left' | 'right' | 'center' = params.anchorX === 'right'
+    ? 'right'
+    : params.anchorX === 'left'
+      ? 'left'
+      : 'center'
+  let baseLeft = align === 'right'
+    ? stageRight - dockW
+    : align === 'left'
+      ? stageLeft
+      : stageLeft + (stageW - dockW) / 2
+  if (align === 'right' && baseLeft < pad && stageLeft + dockW <= vw - pad) {
+    align = 'left'
+    baseLeft = stageLeft
+  } else if (align === 'left' && baseLeft + dockW > vw - pad && stageRight - dockW >= pad) {
+    align = 'right'
+    baseLeft = stageRight - dockW
+  }
+
+  let shiftX = 0
+  if (baseLeft < pad) {
+    shiftX = Math.ceil(pad - baseLeft)
+  } else if (baseLeft + dockW > vw - pad) {
+    shiftX = Math.floor((vw - pad) - (baseLeft + dockW))
+  }
+  const projectedLeft = Math.round(baseLeft + shiftX)
+  const projectedRight = Math.round(projectedLeft + dockW)
+  const projectedTop = placement === 'above'
+    ? Math.round(stageTop - DOCK_GAP - dockH)
+    : Math.round(stageBottom + DOCK_GAP)
+  const projectedBottom = projectedTop + dockH
+
+  return {
+    placement,
+    align,
+    shiftX,
+    dockHeight: dockH,
+    projectedTop,
+    projectedBottom,
+    projectedLeft,
+    projectedRight,
+  }
 }
 
 /** Resolved bubble placement relative to the pet wrapper and visible sprite bounds. */

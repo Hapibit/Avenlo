@@ -155,8 +155,19 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     && record.mastery !== 'resolved'
   const skill = record.proceduralSkill
   const promote = record.scope.kind !== 'global' ? promoteToGlobal : undefined
+  const handleToggleDetails = useCallback(() => { setDetailsOpen(value => !value) }, [])
+  const handleStartEdit = useCallback(() => {
+    setConfirmation(undefined)
+    handleEdit()
+  }, [handleEdit])
   const actions = useMemo<ActionMenuItem[]>(() => {
     const items: ActionMenuItem[] = []
+    if (draft === undefined) {
+      items.push({
+        id: 'edit', label: t('edit'), icon: <IconEditOutlineRegular />,
+        run: handleStartEdit,
+      })
+    }
     if (setPreference !== undefined) {
       items.push({
         id: 'pin', label: t(preference?.pinned ? 'unpinMemory' : 'pinMemory'),
@@ -178,17 +189,12 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
       run: () => { setConfirmation('forget') },
     })
     return items
-  }, [perform, preference, promote, record.id, setPreference, t])
+  }, [draft, handleStartEdit, perform, preference, promote, record.id, setPreference, t])
   const confirmChange = confirmation === 'forget'
     ? () => perform(signal => forget([record.id], signal), 'forgotten')
     : confirmation === 'promote' && promote !== undefined
       ? () => perform(signal => promote(record.id, signal), 'promotedGlobal')
       : undefined
-  const handleToggleDetails = useCallback(() => { setDetailsOpen(value => !value) }, [])
-  const handleStartEdit = useCallback(() => {
-    setConfirmation(undefined)
-    handleEdit()
-  }, [handleEdit])
   const handleCancelConfirmation = useCallback(() => { setConfirmation(undefined) }, [])
   const handleConfirmAction = useCallback(() => {
     setConfirmation(undefined)
@@ -253,9 +259,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
           <IconChevronDownOutlineRegular size={14} />
         </Button>
       </Tooltip>
-      {draft === undefined && <Tooltip label={t('edit')} side="top" portal>
-        <Button size="sm" className={row.iconButton} disabled={!ready} aria-label={t('edit')} onClick={handleStartEdit}><IconEditOutlineRegular size={16} /></Button>
-      </Tooltip>}
       <ActionMenu
         size="sm"
         compact

@@ -292,6 +292,11 @@ function PanelChrome({ sessionId, fullscreen, actions, t, shortcuts, toggleFulls
   )
 }
 
+/** React 18/19-compatible inert attribute helper matching ui-layout AppFrame. */
+function inertProps(inert: boolean): object {
+  return inert ? { inert: 'inert' } : {}
+}
+
 /**
  * The panel: the docked surface with the two controls in its top-right strip,
  * anchored to the frame's right edge and slid off it while collapsed.
@@ -299,6 +304,7 @@ function PanelChrome({ sessionId, fullscreen, actions, t, shortcuts, toggleFulls
 function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<HTMLDivElement | null> }): ReactNode {
   const { sessionId, surface, actions, t, openTab, width, reportRoom, fullscreen, panelRef } = panel
   const { expanded } = surface.layout
+  const hiddenCollapsed = !expanded && surface.layout.floats.length === 0
   const types = panel.useTabTypes(value => value)
   const flash = panel.useFlash(value => value)
   // Each request plays at most once, and only on screen: the request current
@@ -341,7 +347,8 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
       data-sidebar-right-opening={opening || undefined}
       onTransitionEnd={opening ? () => { setOpening(false) } : undefined}
       // Dockkit hides individual docked hosts; floating descendants remain accessible.
-      aria-hidden={(!expanded && surface.layout.floats.length === 0) || undefined}
+      aria-hidden={hiddenCollapsed || undefined}
+      {...inertProps(hiddenCollapsed)}
     >
       <div className={css.panelBody}>
         <DockLayout

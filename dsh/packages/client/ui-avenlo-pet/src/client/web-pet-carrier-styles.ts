@@ -1027,10 +1027,10 @@ ${PET_HIDDEN_PARTS_SELECTOR} {
     .avenlo-web-pet-root[data-split-compact="true"] { align-items: flex-end; padding-bottom: 0; }
     .avenlo-web-pet-root[data-split-compact="true"] .avenlo-web-pet-stage,
     .avenlo-web-pet-root[data-split-compact="true"][data-landscape-stage="true"] .avenlo-web-pet-stage {
-      width: 124px;
-      height: 92px;
-      max-width: 124px;
-      max-height: 92px;
+      width: 96px;
+      height: 76px;
+      max-width: 96px;
+      max-height: 76px;
     }
     .avenlo-web-pet-root[data-split-compact="true"] .avenlo-web-pet-dock {
       position: absolute;

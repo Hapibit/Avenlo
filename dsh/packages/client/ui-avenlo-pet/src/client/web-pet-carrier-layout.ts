@@ -8,14 +8,19 @@ import {
   clampWebSize,
   COMPOSER_AVOID_MARGIN,
   computeAnchorBounds,
+  DOCK_ESTIMATED_HEIGHT,
   DOCK_FOOTPRINT_WIDTH,
   getComposerAvoidanceRect,
   getHeroHeadlineRect,
+  hasOpenGraphWorkbenchFromDom,
   isCompactMobileViewport,
   isNarrowViewport,
+  isSplitPaneAvoidanceActive,
   rectsOverlapWithMargin,
+  resolveDockPlacement,
   resolveLeftEdgeOffset,
   resolveRightEdgeOffset,
+  VIEWPORT_EDGE_PAD,
 } from './web-pet-carrier-geometry.ts'
 
 export {
@@ -23,15 +28,22 @@ export {
   clampWebSize,
   computeAnchorBounds,
   DEFAULT_HOME,
+  DOCK_ESTIMATED_HEIGHT,
   DOCK_FOOTPRINT_WIDTH,
   getComposerAvoidanceRect,
   getHeroHeadlineRect,
+  hasOpenGraphWorkbenchFromDom,
   isCompactMobileViewport,
   isNarrowViewport,
+  isSplitPaneAvoidanceActive,
   NARROW_COLLAPSE_BREAKPOINT,
   resolveBubblePlacement,
+  resolveDockPlacement,
   serializeHome,
+  SPLIT_PANE_MAIN_WIDTH_THRESHOLD,
+  VIEWPORT_EDGE_PAD,
   type BubblePlacementResult,
+  type DockPlacementResult,
 } from './web-pet-carrier-geometry.ts'
 
 function isTruthyAttr(element: Element | null, name: string): boolean {
@@ -67,6 +79,8 @@ export interface WebPetDragBounds {
 export interface WebPetLayoutController {
   getLeftSidebarAvoidanceWidth(): number
   getRightbarAvoidanceWidth(): number
+  isSplitPaneActive(): boolean
+  syncDockPlacement(slot: WebPetLayoutTarget): void
   applyAnchorPosition(slot: WebPetLayoutTarget, size?: number): void
   applyDraggedPosition(slot: WebPetLayoutTarget, x: number, y: number, size?: number): void
   applySettledDragPosition(slot: WebPetLayoutTarget, x: number, y: number, liveBounds?: WebPetDragBounds, size?: number): void
@@ -192,7 +206,108 @@ export function createWebPetLayoutController(
     const colWidth = readElementWidth(col)
     if (colWidth > 0) return colWidth
     if (activePanel !== null) return readElementWidth(activePanel)
+    const graph = document.querySelector<HTMLElement>('[data-avenlo-execution-graph]')
+    if (graph !== null && graph.closest('[hidden]') === null) {
+      const graphWidth = readElementWidth(graph)
+      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+      if (graphWidth > 0 && graphWidth < vw * 0.85) return Math.round(graphWidth)
+    }
     return 0
+  }
+
+  const isSplitPaneActive = (splitCompactHint = false): boolean => {
+    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+    return isSplitPaneAvoidanceActive({
+      rightbarWidth: getRightbarAvoidanceWidth(),
+      leftSidebarWidth: getLeftSidebarAvoidanceWidth(),
+      viewportWidth: vw,
+      splitCompact: splitCompactHint,
+      hasOpenGraphWorkbench: hasOpenGraphWorkbenchFromDom(),
+    })
+  }
+
+  const syncDockPlacement = (slot: WebPetLayoutTarget): void => {
+    const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : 1280
+    const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : 800
+    const stageEl = slot.root.querySelector<HTMLElement>('.avenlo-web-pet-stage')
+    const dockEl = slot.root.querySelector<HTMLElement>('.avenlo-web-pet-dock')
+    const stageRect = stageEl?.getBoundingClientRect()
+    const dockRect = dockEl?.getBoundingClientRect()
+    const dockHeight = dockEl !== null && dockEl.offsetHeight > 0
+      ? dockEl.offsetHeight
+      : (dockRect !== undefined && dockRect.height > 0 ? dockRect.height : DOCK_ESTIMATED_HEIGHT)
+    const dockWidth = dockEl !== null && dockEl.offsetWidth > 0
+      ? dockEl.offsetWidth
+      : (dockRect !== undefined && dockRect.width > 0 ? dockRect.width : DOCK_FOOTPRINT_WIDTH)
+
+    const isSplitCompact = slot.root.dataset.splitCompact === 'true'
+    const isHeroSafe = slot.root.dataset.heroSafe === 'true'
+    const compact = isCompactMobileViewport()
+    const isBottomAnchoredInFlow = !slot.userDragged && slot.root.dataset.anchorY === 'bottom' && !isHeroSafe && !isSplitCompact && !compact
+
+    let stageLeft: number
+    let stageTop: number
+    let stageWidth: number
+    let stageHeight: number
+    if (stageRect !== undefined && stageRect.width > 0 && stageRect.height > 0) {
+      stageLeft = stageRect.left
+      stageTop = stageRect.top
+      stageWidth = stageRect.width
+      stageHeight = stageRect.height
+    } else {
+      stageWidth = isSplitCompact ? 96 : slot.bounds.width
+      stageHeight = isSplitCompact ? 76 : slot.bounds.height
+      const bottomPx = parsePx(slot.root.style.bottom)
+      const topPx = parsePx(slot.root.style.top)
+      const rightPx = parsePx(slot.root.style.right)
+      const leftPx = parsePx(slot.root.style.left)
+      if (slot.root.style.left !== '' && slot.root.style.left !== 'auto') {
+        stageLeft = leftPx
+      } else if (slot.root.style.right !== '' && slot.root.style.right !== 'auto') {
+        stageLeft = vw - rightPx - stageWidth
+      } else {
+        stageLeft = slot.bounds.x
+      }
+      if (slot.root.style.top !== '' && slot.root.style.top !== 'auto') {
+        stageTop = topPx
+      } else if (slot.root.style.bottom !== '' && slot.root.style.bottom !== 'auto') {
+        const inFlowBottomReserve = isBottomAnchoredInFlow ? dockHeight + 26 : 0
+        stageTop = vh - bottomPx - inFlowBottomReserve - stageHeight
+      } else {
+        stageTop = slot.bounds.y
+      }
+    }
+
+    const anchorX = slot.root.dataset.anchorX === 'left'
+      ? 'left'
+      : slot.root.dataset.anchorX === 'right'
+        ? 'right'
+        : undefined
+    const resolved = resolveDockPlacement({
+      stageLeft,
+      stageTop,
+      stageWidth,
+      stageHeight,
+      dockWidth,
+      dockHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      anchorX,
+      pad: VIEWPORT_EDGE_PAD,
+    })
+
+    slot.root.dataset.dockPlacement = resolved.placement
+    slot.root.dataset.dockAlign = resolved.align
+    slot.root.style.setProperty('--avenlo-dock-height', `${String(resolved.dockHeight)}px`)
+    if (resolved.shiftX !== 0) {
+      slot.root.style.setProperty('--avenlo-dock-shift-x', `${String(resolved.shiftX)}px`)
+    } else {
+      slot.root.style.removeProperty('--avenlo-dock-shift-x')
+    }
   }
 
   const resolveBottomAvoidanceOffset = (
@@ -203,6 +318,7 @@ export function createWebPetLayoutController(
     collapsedBadge = false,
     heroRect?: DOMRect,
     heroSafe = false,
+    splitCompact = false,
   ): number => {
     const baseBottom = clampBottomOffset(home.offsetY)
     if (typeof window === 'undefined') return baseBottom
@@ -211,9 +327,11 @@ export function createWebPetLayoutController(
     const vh = window.innerHeight
     const compact = isCompactMobileViewport()
     const narrow = isNarrowViewport()
-    const stageOnlyWidth = compact || heroSafe
-    const footprintW = stageOnlyWidth ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-    const footprintH = narrow && collapsedBadge ? 40 : (heroSafe ? size : size + 44)
+    const stageOnlyWidth = compact || heroSafe || splitCompact
+    const footprintW = splitCompact ? 96 : (stageOnlyWidth ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH))
+    const footprintH = narrow && collapsedBadge
+      ? 40
+      : (splitCompact ? 76 : (heroSafe ? size : size + 44))
     const petLeft = isLeft ? anchorXOffset : vw - anchorXOffset - footprintW
     const petRight = petLeft + footprintW
     const baseTop = vh - footprintH - baseBottom
@@ -224,12 +342,12 @@ export function createWebPetLayoutController(
     const overlapsHeroAtBase = heroRect !== undefined
       && rectsOverlapWithMargin(petLeft, baseTop, petRight, baseBottomEdge, heroRect, COMPOSER_AVOID_MARGIN)
     if (!overlapsComposer && !overlapsHeroAtBase) return baseBottom
-    const aboveGap = compact ? 12 : 52
-    const maxSafeBottom = Math.max(16, vh - footprintH - (compact ? 12 : 72))
+    const aboveGap = compact || splitCompact ? 12 : 52
+    const maxSafeBottom = Math.max(VIEWPORT_EDGE_PAD, vh - footprintH - (compact || splitCompact ? VIEWPORT_EDGE_PAD : 72))
     if (rect !== undefined && overlapsComposer) {
-      if (rect.bottom < vh - 120 || heroRect !== undefined) {
-        const belowStageFit = Math.floor(vh - rect.bottom - footprintH - 12)
-        if (belowStageFit >= 16) return Math.min(baseBottom, belowStageFit)
+      if (rect.bottom < vh - 120 || heroRect !== undefined || splitCompact) {
+        const belowStageFit = Math.floor(vh - rect.bottom - footprintH - VIEWPORT_EDGE_PAD)
+        if (belowStageFit >= VIEWPORT_EDGE_PAD) return Math.min(baseBottom, belowStageFit)
       }
       const aboveBottom = Math.round(vh - rect.top + aboveGap)
       const candidate = Math.max(baseBottom, Math.min(aboveBottom, maxSafeBottom))
@@ -264,6 +382,9 @@ export function createWebPetLayoutController(
   const applyAnchorPosition = (slot: WebPetLayoutTarget, size: number = slot.bounds.width): void => {
     const leftSidebarWidth = getLeftSidebarAvoidanceWidth()
     const rightbarWidth = getRightbarAvoidanceWidth()
+    const hasGraphWorkbench = hasOpenGraphWorkbenchFromDom()
+    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800
     slot.bounds = computeAnchorBounds(size, slot.home, rightbarWidth, leftSidebarWidth)
     slot.root.style.setProperty('--avenlo-pet-size', `${String(size)}px`)
     const isLeft = slot.home.anchor === 'top-left' || slot.home.anchor === 'bottom-left'
@@ -278,18 +399,25 @@ export function createWebPetLayoutController(
     let splitCompact = false
     const composerRect = getComposerAvoidanceRect()
     const heroRect = !isTop && !isCompactMobileViewport() ? getHeroHeadlineRect() : undefined
-    if (!isLeft && !isTop && rightbarWidth > 0 && !isNarrowViewport() && typeof document !== 'undefined' && typeof window !== 'undefined' && composerRect !== undefined) {
+    const baseSplitPane = isSplitPaneAvoidanceActive({
+      rightbarWidth,
+      leftSidebarWidth,
+      viewportWidth: vw,
+      hasOpenGraphWorkbench: hasGraphWorkbench,
+    })
+    if (!isLeft && !isTop && rightbarWidth > 0 && !isNarrowViewport() && typeof document !== 'undefined' && composerRect !== undefined) {
       const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
-      const petLeft = window.innerWidth - effectiveRight - footprintW
+      const petLeft = vw - effectiveRight - footprintW
       const petRight = petLeft + footprintW
       const overlapsComposer = petLeft < composerRect.right + COMPOSER_AVOID_MARGIN && petRight > composerRect.left - COMPOSER_AVOID_MARGIN
       const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= composerRect.left - COMPOSER_AVOID_MARGIN
-      if (overlapsComposer && canRelocateLeftCleanly) {
+      if (overlapsComposer && canRelocateLeftCleanly && !hasGraphWorkbench) {
         squeezedByRightbar = true
-      } else if (overlapsComposer) {
+      } else if (overlapsComposer || baseSplitPane) {
         splitCompact = true
       }
     }
+    const splitPane = baseSplitPane || splitCompact
     const effectiveIsLeft = isLeft || squeezedByRightbar
     if (squeezedByRightbar) {
       slot.root.dataset.rightbarRelocated = 'true'
@@ -301,8 +429,13 @@ export function createWebPetLayoutController(
     } else {
       delete slot.root.dataset.splitCompact
     }
+    if (splitPane) {
+      slot.root.dataset.splitPane = 'true'
+    } else {
+      delete slot.root.dataset.splitPane
+    }
     delete slot.root.dataset.rightbarSqueezed
-    const compactRight = splitCompact ? Math.min(effectiveRight, Math.round(rightbarWidth) + 16) : effectiveRight
+    const compactRight = splitCompact ? Math.min(effectiveRight, Math.round(rightbarWidth) + VIEWPORT_EDGE_PAD) : effectiveRight
     const effectiveHorizontal = effectiveIsLeft ? effectiveLeft : compactRight
     const effectiveHome = squeezedByRightbar ? { ...slot.home, anchor: 'bottom-left' as const } : slot.home
     const heroSafe = heroRect !== undefined
@@ -319,18 +452,18 @@ export function createWebPetLayoutController(
       slot.root.dataset.narrowCollapsed === 'true',
       heroRect,
       heroSafe,
+      splitCompact,
     )
     if (!isTop) {
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-      const footprintW = isCompactMobileViewport() || heroSafe ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
+      const footprintW = splitCompact ? 96 : (isCompactMobileViewport() || heroSafe ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH))
       const footprintH = isNarrowViewport() && slot.root.dataset.narrowCollapsed === 'true'
         ? 40
-        : (heroSafe ? size : size + 44)
+        : (splitCompact ? 76 : (heroSafe ? size : size + 44))
+      const rawX = effectiveIsLeft ? effectiveLeft : vw - footprintW - compactRight
       slot.bounds = {
         ...slot.bounds,
-        x: effectiveIsLeft ? effectiveLeft : vw - footprintW - compactRight,
-        y: Math.max(12, vh - footprintH - effectiveBottom),
+        x: Math.max(VIEWPORT_EDGE_PAD, Math.min(vw - footprintW - VIEWPORT_EDGE_PAD, rawX)),
+        y: Math.max(VIEWPORT_EDGE_PAD, Math.min(vh - footprintH - VIEWPORT_EDGE_PAD, vh - footprintH - effectiveBottom)),
       }
     }
     slot.root.style.setProperty('--avenlo-pet-rightbar-offset', `${String(squeezedByRightbar ? 0 : dodgeOffset)}px`)
@@ -340,6 +473,7 @@ export function createWebPetLayoutController(
     slot.root.style.right = effectiveIsLeft ? 'auto' : `${String(compactRight)}px`
     slot.root.style.top = isTop ? `${String(clampTopOffset(slot.home.offsetY))}px` : 'auto'
     slot.root.style.bottom = isTop ? 'auto' : `${String(effectiveBottom)}px`
+    syncDockPlacement(slot)
   }
 
   const commitDraggedBounds = (slot: WebPetLayoutTarget, clamped: PetDesktopBounds): void => {
@@ -351,12 +485,18 @@ export function createWebPetLayoutController(
     delete slot.root.dataset.rightbarRelocated
     delete slot.root.dataset.splitCompact
     delete slot.root.dataset.heroSafe
+    if (isSplitPaneActive(false)) {
+      slot.root.dataset.splitPane = 'true'
+    } else {
+      delete slot.root.dataset.splitPane
+    }
     slot.root.style.setProperty('--avenlo-pet-size', `${String(clamped.width)}px`)
     slot.root.style.setProperty('--avenlo-pet-rightbar-offset', '0px')
     slot.root.style.left = `${String(clamped.x)}px`
     slot.root.style.top = `${String(clamped.y)}px`
     slot.root.style.right = 'auto'
     slot.root.style.bottom = 'auto'
+    syncDockPlacement(slot)
   }
 
   const resolveDraggedBounds = (
@@ -630,6 +770,8 @@ export function createWebPetLayoutController(
   return {
     getLeftSidebarAvoidanceWidth,
     getRightbarAvoidanceWidth,
+    isSplitPaneActive: () => isSplitPaneActive(false),
+    syncDockPlacement,
     applyAnchorPosition,
     applyDraggedPosition,
     applySettledDragPosition,

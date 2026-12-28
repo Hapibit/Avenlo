@@ -309,13 +309,16 @@ export function FileDetails({
   if (page?.total === 0 && !page.undocumentedOversizedCount && failed === null && !loading) return null
 
   return (
-    <details className={css.disclosure} aria-label={t('fileDetails')}>
-      <summary>
-        {t('fileDetails')}
-        {page !== null && page.total > 0 && <span className={css.fileCount}>{page.total}</span>}
-        {failed !== null && <StateDot state="error" size={8} />}
-        {missingVectorCount > 0 && <StateDot state="warning" size={8} />}
-      </summary>
+    <section className={css.card} aria-label={t('fileDetails')}>
+      <div className={css.cardHeader}>
+        <h3>
+          {t('fileDetails')}
+          {page !== null && page.total > 0 && <span className={css.fileCount}> {page.total}</span>}
+        </h3>
+        {(failed !== null || missingVectorCount > 0) && (
+          <StateDot state={failed !== null ? 'error' : 'warning'} size={8} />
+        )}
+      </div>
       {failed !== null ? (
         <div className={css.feedback}>
           <p role="alert" className={css.error}>{failed}</p>
@@ -377,7 +380,7 @@ export function FileDetails({
           )}
         </>
       )}
-    </details>
+    </section>
   )
 }
 

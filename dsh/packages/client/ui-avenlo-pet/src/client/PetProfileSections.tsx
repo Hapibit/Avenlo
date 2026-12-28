@@ -4,7 +4,6 @@ import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/cli
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
-import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
 import { PetAvatarPreview, type usePetAppearanceController } from './PetAppearanceSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
 import css from './PetPage.module.css'
@@ -105,7 +104,6 @@ export function PetNumericFieldGrid({
 }
 
 export function PetProfileIdentityHeader({
-  petId,
   fieldId,
   data,
   profileDraft,
@@ -114,18 +112,12 @@ export function PetProfileIdentityHeader({
   followCompanion,
   companionNameValue,
   validPetName,
-  displayedSizeText,
-  parsedSizePx,
-  validSizePx,
   anchorOptions,
   t,
   onFollowCompanionChange,
   onPetNameChange,
-  onSizePxChange,
-  onRestoreDefaultSize,
   onAnchorChange,
 }: {
-  readonly petId: string
   readonly fieldId: string
   readonly data: PetView
   readonly profileDraft: PetProfile
@@ -134,15 +126,10 @@ export function PetProfileIdentityHeader({
   readonly followCompanion: boolean
   readonly companionNameValue: string | undefined
   readonly validPetName: boolean
-  readonly displayedSizeText: string
-  readonly parsedSizePx: number
-  readonly validSizePx: boolean
   readonly anchorOptions: readonly { readonly value: PetProfile['anchor']; readonly label: string }[]
   readonly t: TranslateNS<typeof NS>
   readonly onFollowCompanionChange: (checked: boolean) => void
   readonly onPetNameChange: (event: ChangeEvent<HTMLInputElement>) => void
-  readonly onSizePxChange: (event: ChangeEvent<HTMLInputElement>) => void
-  readonly onRestoreDefaultSize: () => void
   readonly onAnchorChange: (nextAnchor: PetProfile['anchor']) => void
 }): React.JSX.Element {
   return (
@@ -170,42 +157,13 @@ export function PetProfileIdentityHeader({
             onChange={onPetNameChange}
           />
         </div>
-        <div className={css.profileFields}>
-          <div className={css.field}>
-            <div className={css.fieldHeaderRow}>
-              <label htmlFor={`pet-size-${petId}`} className={css.fieldLabel}>{t('petSize')}</label>
-              <button
-                type="button"
-                className={css.subtleActionBtn}
-                disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
-                onClick={onRestoreDefaultSize}
-              >
-                {t('restoreDefaultSize')}
-              </button>
-            </div>
-            <div className={css.unitInputRow}>
-              <Input
-                id={`pet-size-${petId}`}
-                className={css.unitInput ?? ''}
-                type="number"
-                min={1}
-                max={2048}
-                value={displayedSizeText}
-                disabled={!ready}
-                onChange={onSizePxChange}
-              />
-              <span className={css.inputUnit} aria-hidden="true">{t('sizeUnitPx')}</span>
-            </div>
-            {!validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
-          </div>
-          <PetSelectMenu<PetProfile['anchor']>
-            label={t('positionCorner')}
-            value={profileDraft.anchor}
-            disabled={!ready}
-            onChange={onAnchorChange}
-            options={anchorOptions}
-          />
-        </div>
+        <PetSelectMenu<PetProfile['anchor']>
+          label={t('positionCorner')}
+          value={profileDraft.anchor}
+          disabled={!ready}
+          onChange={onAnchorChange}
+          options={anchorOptions}
+        />
       </div>
     </div>
   )

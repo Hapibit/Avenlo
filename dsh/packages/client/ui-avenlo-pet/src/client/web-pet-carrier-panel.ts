@@ -43,6 +43,7 @@ export interface WebPetPanelHost {
   playNamedAction(actionName: string): boolean
   resetPosition?: () => void
   toggleClickSound?: () => void
+  onDockOpen?: () => void
   onStartCall(): void
   showBubble(text: string, durationMs?: number, kind?: string): void
 }
@@ -239,6 +240,7 @@ export function createPetPanelController(host: WebPetPanelHost): WebPetPanelCont
 
   const openDock = (): void => {
     clearDockHideTimer()
+    host.onDockOpen?.()
     host.root.dataset.dockOpen = 'true'
   }
 

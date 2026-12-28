@@ -39,13 +39,13 @@
   position: fixed;
   z-index: 1100;
   box-sizing: border-box;
-  width: 360px;
-  max-width: min(360px, calc(100vw - 24px));
-  max-height: calc(100dvh - 96px);
+  width: 300px;
+  max-width: min(300px, calc(100vw - 24px));
+  max-height: min(460px, calc(100dvh - 96px));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 14px 16px;
+  padding: 12px 14px;
   border: 0;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
@@ -83,8 +83,6 @@
 }
 
 .syncBtn,
-.uploadBtn,
-.quickNavBtn,
 .copyCitationBtn {
   display: inline-flex;
   align-items: center;
@@ -96,20 +94,31 @@
   white-space: nowrap;
 }
 
-.syncBtn,
-.uploadBtn {
+.syncBtn {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 8px;
+  border-color: transparent;
   background: transparent;
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
 }
 
-.syncBtn:disabled,
-.uploadBtn:disabled { opacity: 0.55; cursor: default; }
+.syncBtn:disabled { opacity: 0.55; cursor: default; }
+
+.primaryActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.primaryActionBtn {
+  flex: 1 1 0;
+  min-width: 0;
+}
 
 .closeBtn {
   display: inline-flex;
@@ -130,7 +139,6 @@
 
 .quickUploadStatus { margin-bottom: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }
 
-.quickNavRow,
 .readinessRow,
 .recentQueriesRow {
   display: flex;
@@ -139,37 +147,7 @@
   gap: 6px;
 }
 
-.quickNavRow,
-.readinessRow { margin-bottom: 8px; }
-.readinessRow { gap: 5px; }
-
-.quickNavBtn {
-  height: 24px;
-  padding: 0 9px;
-  background: var(--dsw-alias-bg-module-platform);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 16px;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.quickCreateForm { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
-
-.quickCreateInput {
-  box-sizing: border-box;
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 18px;
-}
+.readinessRow { margin-bottom: 8px; gap: 5px; }
 
 .readinessPill {
   display: inline-flex;
@@ -477,9 +455,6 @@
 
 .capsule:focus-visible,
 .syncBtn:focus-visible,
-.uploadBtn:focus-visible,
-.quickNavBtn:focus-visible,
-.quickCreateInput:focus-visible,
 .closeBtn:focus-visible,
 .compactFiltersSummary:focus-visible,
 .recentQueryPill:focus-visible,
@@ -491,10 +466,9 @@
 @media (hover: hover) and (pointer: fine) {
   .capsule:hover { background: var(--dsw-alias-interactive-bg-hover); }
 
-  .syncBtn:hover:not(:disabled),
-  .uploadBtn:hover:not(:disabled) {
-    border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
+  .syncBtn:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
   }
 
   .closeBtn:hover,
@@ -504,8 +478,7 @@
   }
 
   .recentQueryPill:hover,
-  .copyCitationBtn:hover,
-  .quickNavBtn:hover {
+  .copyCitationBtn:hover {
     border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
@@ -605,9 +578,6 @@
 @media (pointer: coarse) {
   .capsule,
   .syncBtn,
-  .uploadBtn,
-  .quickNavBtn,
-  .quickCreateInput,
   .searchInput,
   .recentQueryPill,
   .copyCitationBtn {
@@ -623,13 +593,10 @@
 @media (prefers-reduced-motion: reduce) {
   .capsule,
   .syncBtn,
-  .uploadBtn,
-  .quickNavBtn,
   .formatOption,
   .recentQueryPill,
   .copyCitationBtn { transition: none; }
 
   .capsule:active,
-  .syncBtn:active:not(:disabled),
-  .uploadBtn:active:not(:disabled) { transform: none; }
+  .syncBtn:active:not(:disabled) { transform: none; }
 }

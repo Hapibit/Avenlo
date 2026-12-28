@@ -2990,7 +2990,10 @@ describe('createBrowserPetCarrier', () => {
       const rightOffset = Number.parseInt(root.style.right, 10)
       const computedLeft = 1280 - 260 - rightOffset
       expect(computedLeft).toBeGreaterThanOrEqual(280 + 16)
-      expect(Number.parseInt(root.style.bottom, 10)).toBeGreaterThanOrEqual(800 - 660 + 52)
+      // Split-pane compact mode shrinks the pet and flips the dock upward,
+      // keeping 12px clearance above composer without floating into chat prose.
+      expect(root.dataset.splitCompact).toBe('true')
+      expect(Number.parseInt(root.style.bottom, 10)).toBeGreaterThanOrEqual(800 - 660 + 12)
     } finally {
       leftNav.remove()
       rightbar.remove()

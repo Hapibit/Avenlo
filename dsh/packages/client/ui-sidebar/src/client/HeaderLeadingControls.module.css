@@ -41,6 +41,12 @@
 }
 
 @media (pointer: coarse), (max-width: 767px) {
+  /* Offset the 44px touch box by half its 16px growth over the 28px desktop
+     control so the icon stays vertically centered on the 48px header row. */
+  .controls {
+    margin-top: -8px;
+  }
+
   .iconButton {
     width: 44px;
     height: 44px;

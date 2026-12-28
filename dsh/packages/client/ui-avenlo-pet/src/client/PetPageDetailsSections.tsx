@@ -2,11 +2,12 @@
  * Collection switcher card, size/margins section, startup greeting section, and physics/global
  * preference sections extracted from `PetPage.tsx` to keep the page cleanly below its ceiling.
  */
-import type { ChangeEvent, ReactNode } from 'react'
+import { useState, type ChangeEvent, type ReactNode, type SyntheticEvent } from 'react'
 import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
+import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
 import type { PetCollectionView, StartupGreetingStatus } from './types.ts'
 import css from './PetPage.module.css'
@@ -147,14 +148,20 @@ export function PetCollectionStripCard({
 }
 
 export function PetSizeAndMarginsDetails({
+  petId,
   fieldId,
   profileDraft,
+  displayedSizeText,
+  parsedSizePx,
+  validSizePx,
   numericProfileDrafts,
   validSizePercent,
   validOffsetX,
   validOffsetY,
   ready,
   t,
+  onSizePxChange,
+  onRestoreDefaultSize,
   onSizePercentChange,
   onSizePercentBlur,
   onOffsetXChange,
@@ -162,14 +169,20 @@ export function PetSizeAndMarginsDetails({
   onOffsetYChange,
   onOffsetYBlur,
 }: {
+  readonly petId: string
   readonly fieldId: string
   readonly profileDraft: PetProfile
+  readonly displayedSizeText: string
+  readonly parsedSizePx: number
+  readonly validSizePx: boolean
   readonly numericProfileDrafts: Readonly<Partial<Record<'sizePercent' | 'offsetX' | 'offsetY', string>>>
   readonly validSizePercent: boolean
   readonly validOffsetX: boolean
   readonly validOffsetY: boolean
   readonly ready: boolean
   readonly t: TranslateNS<typeof NS>
+  readonly onSizePxChange: (event: ChangeEvent<HTMLInputElement>) => void
+  readonly onRestoreDefaultSize: () => void
   readonly onSizePercentChange: (event: ChangeEvent<HTMLInputElement>) => void
   readonly onSizePercentBlur: () => void
   readonly onOffsetXChange: (event: ChangeEvent<HTMLInputElement>) => void
@@ -177,12 +190,70 @@ export function PetSizeAndMarginsDetails({
   readonly onOffsetYChange: (event: ChangeEvent<HTMLInputElement>) => void
   readonly onOffsetYBlur: () => void
 }): React.JSX.Element {
+  const hasInvalid = !validSizePx || !validSizePercent || !validOffsetX || !validOffsetY
+  const [expanded, setExpanded] = useState(hasInvalid)
+  const isOpen = expanded || hasInvalid
+  const handleToggle = (event: SyntheticEvent<HTMLDetailsElement>): void => {
+    setExpanded(event.currentTarget.open)
+  }
+  const summaryReadout = `${displayedSizeText || String(profileDraft.sizePx)}${t('sizeUnitPx')} · ${String(profileDraft.sizePercent)}% · ${String(profileDraft.offsetX)} / ${String(profileDraft.offsetY)}`
+
   return (
-    <section className={css.flatSection} data-invalid={!validSizePercent || !validOffsetX || !validOffsetY || undefined}>
-      <div className={css.sectionHeader}>
-        <h3 className={css.sectionTitle}>{t('sizeAndMargins')}</h3>
-      </div>
-      <div className={css.sectionBody}>
+    <details
+      className={css.advancedDisclosure}
+      data-pet-size-margins-details=""
+      data-invalid={hasInvalid || undefined}
+      open={isOpen}
+      onToggle={handleToggle}
+    >
+      <summary className={css.advancedDisclosureSummary}>
+        <span className={css.sectionTitle}>{t('sizeAndMargins')}</span>
+        <span className={css.advancedDisclosureMeta}>
+          <span>{summaryReadout}</span>
+          <svg
+            className={css.advancedDisclosureChevron}
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+          </svg>
+        </span>
+      </summary>
+      <div className={css.advancedDisclosureBody}>
+        <div className={css.field}>
+          <div className={css.fieldHeaderRow}>
+            <label htmlFor={`pet-size-${petId}`} className={css.fieldLabel}>{t('petSize')}</label>
+            <button
+              type="button"
+              className={css.subtleActionBtn}
+              disabled={!ready || parsedSizePx === DEFAULT_PET_SIZE_PX}
+              onClick={onRestoreDefaultSize}
+            >
+              {t('restoreDefaultSize')}
+            </button>
+          </div>
+          <div className={css.unitInputRow}>
+            <Input
+              id={`pet-size-${petId}`}
+              className={css.unitInput ?? ''}
+              type="number"
+              min={1}
+              max={2048}
+              value={displayedSizeText}
+              disabled={!ready}
+              onChange={onSizePxChange}
+            />
+            <span className={css.inputUnit} aria-hidden="true">{t('sizeUnitPx')}</span>
+          </div>
+          {!validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
+        </div>
         <div className={css.fieldGridThree}>
           <label htmlFor={`${fieldId}-screen-limit`} className={css.field}>
             <span className={css.fieldLabel}>{t('screenLimit')}</span>
@@ -227,7 +298,7 @@ export function PetSizeAndMarginsDetails({
           </label>
         </div>
       </div>
-    </section>
+    </details>
   )
 }
 

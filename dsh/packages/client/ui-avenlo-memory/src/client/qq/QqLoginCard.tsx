@@ -305,11 +305,29 @@ export function BiliLoginSection(props: BiliLoginSectionProps): React.JSX.Elemen
   )
 }
 
+/** Optional advanced connection controls owned by the QQ connection card. */
+export interface QqAdvancedConnectionProps {
+  readonly open: boolean
+  readonly onOpenChange: (open: boolean) => void
+  readonly wsUrl: string
+  readonly botQq: string
+  readonly oneBotTokenInput: string
+  readonly clearOneBotToken: boolean
+  readonly hasOneBotToken: boolean
+  readonly saving: boolean
+  readonly fieldErrors: ReadonlyArray<readonly [string, string]>
+  readonly onWsUrlChange: (value: string) => void
+  readonly onBotQqChange: (value: string) => void
+  readonly onOneBotTokenChange: (value: string) => void
+  readonly onClearOneBotTokenChange: (checked: boolean) => void
+}
+
 /** Props accepted by `QqLoginCard`. */
 export interface QqLoginCardProps {
   readonly session: QqLoginSession
   readonly locale: QqLocale
   readonly t: QqTranslator
+  readonly advancedConnection?: QqAdvancedConnectionProps | undefined
 }
 
 /**
@@ -318,7 +336,7 @@ export interface QqLoginCardProps {
  * @returns Primary QQ connection card.
  */
 export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
-  const { session, locale, t } = props
+  const { session, locale, t, advancedConnection } = props
   const {
     snapshot,
     qqBusyAction,
@@ -391,6 +409,55 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
     if (localImportError) clearLocalImportError()
   }, [clearLocalImportError, localImportError])
 
+  const advancedDisclosureNode = advancedConnection === undefined ? null : (
+    <details
+      className={qqCss.disclosure}
+      open={advancedConnection.open}
+      onToggle={(e) => { advancedConnection.onOpenChange(e.currentTarget.open) }}
+    >
+      <summary>{t.advancedSettingsSummary(snapshot?.mode ?? 'managed')}</summary>
+      <div className={qqCss.disclosureBody}>
+        <div className={qqCss.subHeader}>
+          <h4 className={qqCss.subHeading}>{t.manualOneBotHeading}</h4>
+          <p className={lifeCss.note}>{t.advancedGatewayHint}</p>
+        </div>
+        <div className={qqCss.formGrid}>
+          <TextField
+            label={t.wsUrlField}
+            value={advancedConnection.wsUrl}
+            disabled={advancedConnection.saving}
+            onChange={advancedConnection.onWsUrlChange}
+          />
+          <TextField
+            label={t.botQqField}
+            value={advancedConnection.botQq}
+            disabled={advancedConnection.saving}
+            onChange={advancedConnection.onBotQqChange}
+          />
+          <TextField
+            label={t.oneBotTokenField}
+            type="password"
+            value={advancedConnection.oneBotTokenInput}
+            disabled={advancedConnection.saving}
+            onChange={advancedConnection.onOneBotTokenChange}
+          />
+        </div>
+        {advancedConnection.hasOneBotToken && (
+          <Checkbox
+            label={t.clearOneBotTokenCheck}
+            checked={advancedConnection.clearOneBotToken}
+            disabled={advancedConnection.saving}
+            onChange={advancedConnection.onClearOneBotTokenChange}
+          />
+        )}
+        {advancedConnection.fieldErrors.map(([k, code]) => (
+          <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
+        ))}
+        <NapcatAdvancedControls session={session} locale={locale} t={t} />
+      </div>
+    </details>
+  )
+
   if (!snapshot) {
     return (
       <HomeCard title={t.login.qqCardTitle} subtitle={t.login.qqCardSubtitle}>
@@ -407,6 +474,7 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
             <span>{t.login.loadingLoginState}</span>
           </p>
         )}
+        {advancedDisclosureNode}
       </HomeCard>
     )
   }
@@ -759,6 +827,7 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
           </details>
         </>
       )}
+      {advancedDisclosureNode}
     </HomeCard>
   )
 }

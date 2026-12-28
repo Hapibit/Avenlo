@@ -135,6 +135,7 @@ export function ObservationSettingsPage({
   const [pendingOp, setPendingOp] = useState<'control' | 'ambient' | 'revoke' | 'features' | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [revokeDone, setRevokeDone] = useState(false)
+  const [groundingExpanded, setGroundingExpanded] = useState(false)
   const [groundingDraft, setGroundingDraft] = useState<{ endpoint: string; model: string } | null>(null)
   const [featureSavedDone, setFeatureSavedDone] = useState(false)
   const lifetimeRef = useRef<AbortController | null>(null)
@@ -314,6 +315,10 @@ export function ObservationSettingsPage({
   const groundingModelDraft = groundingDraft?.model ?? savedGroundingModel
   const isGroundingDirty = groundingDraft !== null
     && (groundingDraft.endpoint !== savedGroundingEndpoint || groundingDraft.model !== savedGroundingModel)
+
+  const handleToggleGroundingExpanded = useCallback((): void => {
+    setGroundingExpanded(current => !current)
+  }, [])
 
   const handleToggleCoDrive = useCallback((next: boolean): void => {
     handleUpdateFeatures({ coDriveEnabled: next })
@@ -538,69 +543,103 @@ export function ObservationSettingsPage({
               </div>
 
               <div className={css.settingRow} data-avenlo-settings-card="grounding">
-                <div className={css.rowMain}>
-                  <div className={css.titleGroup}>
-                    <h3>{t('settingsGroundingTitle')}</h3>
-                    <span className={css.statusMeta} data-avenlo-grounding-status="">
-                      {t(isGroundingDirty ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
-                    </span>
-                  </div>
-                  <p className={css.description}>{t('settingsGroundingDesc')}</p>
-                </div>
-                <div className={css.fieldGrid}>
-                  <label className={css.field}>
-                    <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
-                    <Input
-                      type="url"
-                      value={groundingEndpointDraft}
-                      placeholder={t('settingsGroundingEndpointPlaceholder')}
-                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                      data-avenlo-grounding-endpoint=""
-                      onChange={handleEndpointChange}
-                    />
-                  </label>
-                  <label className={css.field}>
-                    <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
-                    <Input
-                      type="text"
-                      value={groundingModelDraft}
-                      placeholder={t('settingsGroundingModelPlaceholder')}
-                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                      data-avenlo-grounding-model=""
-                      onChange={handleModelChange}
-                    />
-                  </label>
-                </div>
-                <div className={css.fieldActions}>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                    data-avenlo-grounding-save=""
-                    onClick={handleSaveGrounding}
-                  >
-                    {t('settingsGroundingSaveButton')}
-                  </Button>
-                  {isGroundingDirty && (
-                    <>
-                      <span className={css.statusMeta} role="status" data-avenlo-grounding-draft="">
-                        {t('settingsGroundingDraft')}
+                <div className={css.rowHeader}>
+                  <div className={css.rowMain}>
+                    <div className={css.titleGroup}>
+                      <h3>{t('settingsGroundingTitle')}</h3>
+                      <span className={css.statusMeta} data-avenlo-grounding-status="">
+                        {t(isGroundingDirty ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
                       </span>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={loading || pendingOp !== null}
-                        data-avenlo-grounding-discard=""
-                        onClick={handleDiscardGrounding}
+                    </div>
+                    <p className={css.description}>{t('settingsGroundingDesc')}</p>
+                  </div>
+                  <div className={css.rowAction}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className={css.advancedToggleBtn}
+                      aria-expanded={groundingExpanded}
+                      aria-controls="avenlo-observation-grounding-panel"
+                      data-avenlo-grounding-toggle=""
+                      onClick={handleToggleGroundingExpanded}
+                    >
+                      <span>{t('settingsGroundingToggle')}</span>
+                      <svg
+                        className={css.disclosureChevron}
+                        data-open={groundingExpanded ? 'true' : undefined}
+                        viewBox="0 0 16 16"
+                        width="12"
+                        height="12"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
                       >
-                        {t('settingsGroundingDiscardButton')}
-                      </Button>
-                    </>
-                  )}
-                  {featureSavedDone && (
-                    <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
-                  )}
+                        <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                      </svg>
+                    </Button>
+                  </div>
                 </div>
+                {groundingExpanded && (
+                  <div id="avenlo-observation-grounding-panel" className={css.advancedPanel} data-avenlo-grounding-panel="">
+                    <div className={css.fieldGrid}>
+                      <label className={css.field}>
+                        <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
+                        <Input
+                          type="url"
+                          value={groundingEndpointDraft}
+                          placeholder={t('settingsGroundingEndpointPlaceholder')}
+                          disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                          data-avenlo-grounding-endpoint=""
+                          onChange={handleEndpointChange}
+                        />
+                      </label>
+                      <label className={css.field}>
+                        <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
+                        <Input
+                          type="text"
+                          value={groundingModelDraft}
+                          placeholder={t('settingsGroundingModelPlaceholder')}
+                          disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                          data-avenlo-grounding-model=""
+                          onChange={handleModelChange}
+                        />
+                      </label>
+                    </div>
+                    <div className={css.fieldActions}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                        data-avenlo-grounding-save=""
+                        onClick={handleSaveGrounding}
+                      >
+                        {t('settingsGroundingSaveButton')}
+                      </Button>
+                      {isGroundingDirty && (
+                        <>
+                          <span className={css.statusMeta} role="status" data-avenlo-grounding-draft="">
+                            {t('settingsGroundingDraft')}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={loading || pendingOp !== null}
+                            data-avenlo-grounding-discard=""
+                            onClick={handleDiscardGrounding}
+                          >
+                            {t('settingsGroundingDiscardButton')}
+                          </Button>
+                        </>
+                      )}
+                      {featureSavedDone && (
+                        <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           )}

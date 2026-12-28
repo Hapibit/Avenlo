@@ -166,7 +166,8 @@
   background: var(--dsw-alias-state-success-primary);
 }
 
-/* The missing-key state reads as clean inline semantic text without a decorative dot. */
+/* The missing-key state reads as clean inline semantic text without a decorative dot.
+   Soften the dark-mode red tint so resting status rows stay legible without harsh glare. */
 .credentialMissing {
   display: inline-flex;
   flex: none;
@@ -174,7 +175,10 @@
   font-size: 12px;
   line-height: 18px;
   font-weight: 500;
-  color: var(--dsw-alias-state-error-primary);
+  color: light-dark(
+    var(--dsw-alias-state-error-primary),
+    color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-secondary))
+  );
 }
 
 .accountStatus {
@@ -1223,7 +1227,10 @@ select.input {
   margin: 0;
   font-size: 12px;
   line-height: 18px;
-  color: var(--dsw-alias-state-error-primary);
+  color: light-dark(
+    var(--dsw-alias-state-error-primary),
+    color-mix(in srgb, var(--dsw-alias-state-error-primary) 84%, var(--dsw-alias-label-primary))
+  );
 }
 
 /* A stored provider failure message. */
@@ -1423,7 +1430,7 @@ select.input {
 .auxiliaryRow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr) minmax(0, 8.5rem);
-  align-items: center;
+  align-items: end;
   gap: 8px;
   overflow-wrap: anywhere;
   font-size: 14px;
@@ -1432,6 +1439,26 @@ select.input {
 
 .auxiliaryRow[data-has-effort='false'] {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+  align-items: center;
+}
+
+.auxiliaryRowLabel {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+}
+
+.auxiliaryControl {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.auxiliaryControlLabel {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .menuHint {
@@ -1506,7 +1533,8 @@ select.input {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .auxiliaryRow > span:first-child {
+  .auxiliaryRow > .auxiliaryRowLabel {
     grid-column: 1 / -1;
+    min-height: 0;
   }
 }

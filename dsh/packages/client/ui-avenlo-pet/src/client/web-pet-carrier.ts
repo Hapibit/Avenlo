@@ -745,6 +745,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       playClipAndReturnToBase: (clipName) => { playClip(state, clipName, false, () => { playBaseLoop(state) }) },
       getLeftSidebarWidth: () => layout.getLeftSidebarAvoidanceWidth(),
       getRightbarWidth: () => layout.getRightbarAvoidanceWidth(),
+      isSplitPaneActive: () => layout.isSplitPaneActive(),
       onStopSpeech: () => {
         emitWithOwner(state, { type: 'bubble-action', generation: state.generation, actionId: 'stop-speech' })
       },
@@ -774,6 +775,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         if (!state.clickSound) voicePack.stop()
         bubbleCtrl.showIfUnlocked(state.clickSound ? copy.webMenuClickSoundOn : copy.webMenuClickSoundOff, 2400, 'default')
       },
+      onDockOpen: () => { layout.syncDockPlacement(state) },
       onStartCall: () => { voicePack.stop() },
       showBubble: (text, durationMs, kind) => { bubbleCtrl.show(text, durationMs, kind) },
     })

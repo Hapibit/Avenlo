@@ -709,10 +709,24 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     const coDriveSwitches = coDriveCard?.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
     const coDriveSwitch = coDriveSwitches?.[0]
     const spotlightSwitch = coDriveSwitches?.[1]
+    const groundingCard = container.querySelector('[data-avenlo-settings-card="grounding"]')
+    const groundingToggle = groundingCard?.querySelector<HTMLButtonElement>('[data-avenlo-grounding-toggle]')
+    assert(coDriveSwitch && spotlightSwitch && groundingCard && groundingToggle)
+
+    // Advanced targeting model fields stay collapsed on first screen (no raw 127.0.0.1 or UI-TARS-1.5-7B exposed).
+    expect(groundingToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(groundingCard.querySelector('[data-avenlo-grounding-endpoint]')).toBeNull()
+    expect(groundingCard.querySelector('[data-avenlo-grounding-model]')).toBeNull()
+    expect(groundingCard.textContent).not.toContain('127.0.0.1')
+    expect(groundingCard.textContent).not.toContain('UI-TARS-1.5-7B')
+
+    await act(async () => { groundingToggle.click() })
+    expect(groundingToggle.getAttribute('aria-expanded')).toBe('true')
+
     const endpointInput = container.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
     const modelInput = container.querySelector<HTMLInputElement>('[data-avenlo-grounding-model]')
     const saveBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')
-    assert(coDriveSwitch && spotlightSwitch && endpointInput && modelInput && saveBtn)
+    assert(endpointInput && modelInput && saveBtn)
 
     expect(coDriveSwitch.getAttribute('aria-checked')).toBe('true')
     expect(spotlightSwitch.getAttribute('aria-checked')).toBe('true')
@@ -928,7 +942,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(setFeatureSettings).toHaveBeenCalledWith({ coDriveEnabled: false }, expect.any(AbortSignal))
   })
 
-  it('keeps grounding inputs flat and visible when clearing endpoint draft so user can retype or save empty', async () => {
+  it('folds grounding inputs by default and keeps them open when clearing endpoint draft so user can retype or save empty', async () => {
     const setFeatureSettings = vi.fn(async (patch: { groundingEndpoint?: string; groundingModel?: string }) => ({
       enableControl: true,
       ambientEnabled: false,
@@ -977,10 +991,15 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
 
     const groundingCard = container.querySelector('[data-avenlo-settings-card="grounding"]')
     const statusBadge = groundingCard?.querySelector('[data-avenlo-grounding-status]')
-    const endpointInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
-    assert(groundingCard && statusBadge && endpointInput)
+    const groundingToggle = groundingCard?.querySelector<HTMLButtonElement>('[data-avenlo-grounding-toggle]')
+    assert(groundingCard && statusBadge && groundingToggle)
     expect(groundingCard.querySelector('details')).toBeNull()
     expect(statusBadge.textContent).toContain(zh.settingsGroundingConfigured)
+    expect(groundingCard.querySelector('[data-avenlo-grounding-endpoint]')).toBeNull()
+
+    await act(async () => { groundingToggle.click() })
+    const endpointInput = groundingCard.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
+    assert(endpointInput)
 
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(endpointInput, '')
@@ -1188,10 +1207,13 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
           )
         })
         const groundingCard = container.querySelector('[data-avenlo-settings-card="grounding"]')
-        const endpointInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
-        const modelInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-model]')
-        const saveBtn = groundingCard?.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')
-        assert(groundingCard && endpointInput && modelInput && saveBtn)
+        const groundingToggle = groundingCard?.querySelector<HTMLButtonElement>('[data-avenlo-grounding-toggle]')
+        assert(groundingCard && groundingToggle)
+        await act(async () => { groundingToggle.click() })
+        const endpointInput = groundingCard.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
+        const modelInput = groundingCard.querySelector<HTMLInputElement>('[data-avenlo-grounding-model]')
+        const saveBtn = groundingCard.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')
+        assert(endpointInput && modelInput && saveBtn)
         expect(groundingCard.querySelector('[data-avenlo-grounding-discard]')).toBeNull()
 
         const valueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')

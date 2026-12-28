@@ -63,14 +63,14 @@ export function HeroMilestonesSection({
                 onClick={onOpenLife}
               >
                 <span className={css.milestoneMark} aria-hidden="true">
-                  {milestone.achieved ? '✓' : '·'}
+                  {milestone.achieved ? '✓' : null}
                 </span>
                 <span className={css.milestoneText}>{milestone.title}</span>
               </button>
             ) : (
               <>
                 <span className={css.milestoneMark} aria-hidden="true">
-                  {milestone.achieved ? '✓' : '·'}
+                  {milestone.achieved ? '✓' : null}
                 </span>
                 <span className={css.milestoneText}>{milestone.title}</span>
               </>

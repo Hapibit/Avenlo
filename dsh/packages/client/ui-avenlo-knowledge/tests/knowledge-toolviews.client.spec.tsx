@@ -228,7 +228,7 @@ describe('avenlo_kb_* tool.call.toolview cards and KnowledgeFileRows virtualizat
     act(() => { root?.render(<KnowledgeStatusToolView {...props} />) })
     const text = container.textContent
     expect(text).toContain('知识库状态')
-    expect(text).toContain('14 份文档 · 230 分块')
+    expect(text).toContain('14 份文档 · 230 处切分')
     expect(text).toContain('scans/form.pdf')
     expect(text).toContain('broken/corrupt.pdf')
     expect(text).not.toContain('C:\\secret\\internal\\workspace\\root')

@@ -99,7 +99,7 @@ export function KnowledgeOcrSettings({
   const [report, setReport] = useState<KnowledgeOcrInspectionResult | null>(null)
   const [diagnoseError, setDiagnoseError] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const sectionRef = useRef<HTMLDetailsElement | null>(null)
+  const sectionRef = useRef<HTMLElement | null>(null)
   const activeInspect = useRef<AbortController | undefined>(undefined)
 
   useDisabledSaveButtonHint({
@@ -221,6 +221,9 @@ export function KnowledgeOcrSettings({
     setAdvancedOpen(false)
     ocr.discard()
   }, [ocr, resetDiagnostics])
+  const handleToggleAdvanced = useCallback((): void => {
+    setAdvancedOpen(current => !current)
+  }, [])
 
   const fieldsNode = (
     <div className={css.localFields}>
@@ -302,22 +305,23 @@ export function KnowledgeOcrSettings({
     </>
   )
 
+  const showOverrideFields = advancedOpen || state.dirty
+
   return (
-    <details ref={sectionRef} className={css.optionDisclosure} aria-label={t('ocrSettingsTitle')}>
-      <summary>
-        <span className={css.optionTitle}>{t('ocrSettingsTitle')}</span>
+    <section ref={sectionRef} className={css.card} aria-label={t('ocrSettingsTitle')}>
+      <div className={css.cardHeader}>
+        <h3>{t('ocrSettingsTitle')}</h3>
         {state.available && (
-          <span role="status">
+          <div role="status">
             <Tag tone={badgeTone} className={css.statusTag}>
               <span className={css.statusInner}>
                 <StateDot state={dotState} size={8} />
                 <span>{t(badgeLabelKey)}</span>
               </span>
             </Tag>
-          </span>
+          </div>
         )}
-        {state.failed && <span className={css.error}>{t('ocrSaveFailed')}</span>}
-      </summary>
+      </div>
       <SettingsForm
         labels={{
           unavailable: t('ocrUnavailable'),
@@ -345,20 +349,27 @@ export function KnowledgeOcrSettings({
             <>
               <p className={css.callout}>{t('ocrBundledHint')}</p>
               {diagnosticsNode}
-              <details
-                className={css.advancedDisclosure}
-                open={advancedOpen || state.dirty}
-                onToggle={(event) => { setAdvancedOpen(event.currentTarget.open) }}
-              >
-                <summary className={css.advancedSummary}>{t('ocrAdvancedOverrideToggle')}</summary>
-                {fieldsNode}
-                {state.incomplete && <p className={css.error} role="status">{t('ocrIncomplete')}</p>}
-                {state.failed && (
-                  <div className={css.actions}>
-                    <Button variant="outline" size="sm" onClick={ocr.discard}>{t('ocrDiscard')}</Button>
-                  </div>
-                )}
-              </details>
+              <div className={css.actions}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={showOverrideFields}
+                  onClick={handleToggleAdvanced}
+                >
+                  {t('ocrAdvancedOverrideToggle')}
+                </Button>
+              </div>
+              {showOverrideFields && (
+                <>
+                  {fieldsNode}
+                  {state.incomplete && <p className={css.error} role="status">{t('ocrIncomplete')}</p>}
+                  {state.failed && (
+                    <div className={css.actions}>
+                      <Button variant="outline" size="sm" onClick={ocr.discard}>{t('ocrDiscard')}</Button>
+                    </div>
+                  )}
+                </>
+              )}
             </>
           ) : (
             <>
@@ -380,6 +391,6 @@ export function KnowledgeOcrSettings({
           )}
         </div>
       </SettingsForm>
-    </details>
+    </section>
   )
 }

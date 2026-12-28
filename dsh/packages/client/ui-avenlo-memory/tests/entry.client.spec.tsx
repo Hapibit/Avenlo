@@ -35,6 +35,12 @@ function requestForget(): void {
   expect(screen.queryByRole('menuitem', { name: zh.forget })).toBeNull()
 }
 
+function requestCorrect(): void {
+  fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '更正' }))
+  expect(screen.queryByRole('menuitem', { name: '更正' })).toBeNull()
+}
+
 it('mounts the same-owner lifestyle resource under the owner page she tab', async () => {
   const f = ownerFixture(data(false)), view = lifestyleFixture(), addresses: string[] = []
   f.props.useResource = ((address: string) => {
@@ -848,7 +854,7 @@ it.each(['搭子', '历史与演化'])('preserves correction text and expiry acr
   const f = fixture(data(false))
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '尚未保存的更正' } })
   fireEvent.change(screen.getByRole('textbox', { name: zh.expiry }), { target: { value: '2030-01-01T00:00:00.000Z' } })
   fireEvent.click(screen.getByRole('tab', { name: tab }))
@@ -863,7 +869,7 @@ it.each(['button', 'escape', 'outside'] as const)('preserves the local correctio
   const f = fixture(data(false))
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '关闭前的编辑' } })
   closePanel(method)
   expect(screen.queryByRole('dialog', { name: '记忆簿' })).toBeNull()
@@ -875,7 +881,7 @@ it.each(['button', 'escape', 'outside'] as const)('preserves the local correctio
 it('preserves correction drafts across failed resource refresh and retry', () => {
   const f = fixture(data(false)), view = render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '刷新前的编辑' } })
   f.setFailed(true); view.rerender(<MemoryEntry {...f.props} />)
   expect(screen.getByRole('alert').textContent).toContain('暂时无法读取')
@@ -893,11 +899,11 @@ it('preserves drafts by record ID across current-record pagination', () => {
   }) as MemoryEntryProps['useResource']
   render(<MemoryEntry {...f.props} useResource={useResource} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '第一页草稿' } })
   fireEvent.click(within(screen.getByRole('navigation', { name: '已记住的现状' })).getByRole('button', { name: '下一页' }))
 
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   expect(screen.getByRole('textbox', { name: '记忆正文' })).toHaveProperty('value', second.text)
   fireEvent.click(within(screen.getByRole('navigation', { name: '已记住的现状' })).getByRole('button', { name: '上一页' }))
 
@@ -908,7 +914,7 @@ it('preserves drafts by record ID across current-record pagination', () => {
 it('keeps a stale draft visible but prevents saving over changed current content', () => {
   const value = data(false), f = fixture(value), view = render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '我的旧编辑' } })
   value.approved[0] = { ...value.approved[0]!, text: 'Host新现状' }
   view.rerender(<MemoryEntry {...f.props} />)
@@ -916,18 +922,18 @@ it('keeps a stale draft visible but prevents saving over changed current content
   expect(screen.getByRole('button', { name: '保存更正' })).toHaveProperty('disabled', true)
   expect(screen.getByRole('alert').textContent).toContain('这条记忆已变化')
   fireEvent.click(screen.getByRole('button', { name: '取消编辑' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   expect(screen.getByRole('textbox', { name: '记忆正文' })).toHaveProperty('value', 'Host新现状')
 })
 
 it('does not move an old draft onto a new Host record version', () => {
   const value = data(false), f = fixture(value), view = render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '旧版本草稿' } })
   value.approved[0] = { ...value.approved[0]!, id: 'new-record-version' as MemoryId, text: '新版本现状' }
   view.rerender(<MemoryEntry {...f.props} />)
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   expect(screen.getByRole('textbox', { name: '记忆正文' })).toHaveProperty('value', '新版本现状')
   expect(f.actions.correct).not.toHaveBeenCalled()
 })
@@ -940,7 +946,7 @@ it.each(['active', 'draft', 'cancelled', 'failed'] as const)('clears a correctio
   })
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '本次更正' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存更正' })) })
   if (outcome === 'active' || outcome === 'draft') expect(screen.queryByRole('textbox', { name: '记忆正文' })).toBeNull()
@@ -952,7 +958,7 @@ it.each(['button', 'escape', 'outside'] as const)('does not reopen after a pendi
     const f = fixture(data(false)), operation = deferred<{}>(), view = render(<MemoryEntry {...f.props} />)
     f.actions.correct.mockImplementationOnce(() => operation.promise)
     fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-    fireEvent.click(screen.getByRole('button', { name: '更正' }))
+    requestCorrect()
     fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '等待中的更正' } })
     fireEvent.click(screen.getByRole('button', { name: '保存更正' }))
     closePanel(method)
@@ -1002,7 +1008,7 @@ it('makes room for the official Session confirmation during a correction', async
   const f = fixture(data(false)), operation = deferred<{ cancelled: boolean }>()
   render(<MemoryEntry {...f.props} correct={() => operation.promise} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '我有高血压' } })
   fireEvent.click(screen.getByRole('button', { name: '保存更正' }))
   expect(screen.queryByRole('dialog', { name: '记忆簿' })).toBeNull()
@@ -1035,7 +1041,7 @@ it('aborts pending work on unmount and does not inherit drafts in a new Session 
   const correct: MemoryEntryProps['correct'] = (_id, _text, _expiry, current) => { signal = current; return operation.promise }
   const view = render(<MemoryEntry {...f.props} correct={correct} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '原会话编辑' } })
   fireEvent.click(screen.getByRole('button', { name: '保存更正' }))
   view.unmount(); expect(signal?.aborted).toBe(true)
@@ -1044,7 +1050,7 @@ it('aborts pending work on unmount and does not inherit drafts in a new Session 
   await act(async () => { operation.resolve({}); await operation.promise })
   expect(screen.queryByRole('dialog', { name: '记忆簿' })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   expect(screen.getByRole('textbox', { name: '记忆正文' })).toHaveProperty('value', '一起讨论过网络')
 })
 
@@ -1132,7 +1138,7 @@ it('routes correction, scope and forget buttons to Host callbacks and reports th
   const f = fixture(data(false))
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  fireEvent.click(screen.getByRole('button', { name: '更正' }))
+  requestCorrect()
   fireEvent.change(screen.getByRole('textbox', { name: '记忆正文' }), { target: { value: '新的原意' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存更正' })) })
   expect(f.actions.correct).toHaveBeenCalledWith('approved-one', '新的原意', undefined, expect.any(AbortSignal))
@@ -1657,7 +1663,8 @@ it('hides single-draft Reject when reject callback is absent and clears forget c
 
   requestForget()
   expect(screen.getByRole('button', { name: zh.confirmForget })).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: zh.edit }))
+  fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: zh.edit }))
   expect(screen.queryByRole('button', { name: zh.confirmForget })).toBeNull()
 })
 

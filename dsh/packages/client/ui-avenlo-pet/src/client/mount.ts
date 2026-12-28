@@ -437,27 +437,26 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   registerPetToolViews(ctx)
 }
 
-function PetCompanionNavIcon({ size }: { size: number }) {
+function PetCompanionNavIcon({ size = 16 }: { readonly size?: number }) {
   return createElement(
     'svg',
     {
-      viewBox: '0 0 24 24',
+      viewBox: '0 0 16 16',
       width: size,
       height: size,
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: '1.45',
+      strokeWidth: '1.5',
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
       'aria-hidden': 'true',
     },
-    createElement('circle', { cx: '4.8', cy: '11.5', r: '1.75' }),
-    createElement('circle', { cx: '9.1', cy: '6.5', r: '1.75' }),
-    createElement('circle', { cx: '14.9', cy: '6.5', r: '1.75' }),
-    createElement('circle', { cx: '19.2', cy: '11.5', r: '1.75' }),
     createElement('path', {
-      d: 'M8.6 14.6C9.5 13 10.7 12.2 12 12.2c1.3 0 2.5.8 3.4 2.4l1.1 1.8c.9 1.5-.2 3.4-2 3.4-1 0-1.6-.5-2.5-.5s-1.5.5-2.5.5c-1.8 0-2.9-1.9-2-3.4l1.1-1.8Z',
+      d: 'M2.75 7.25V3l2.6 1.85a5.6 5.6 0 0 1 5.3 0L13.25 3v4.25C13.25 10.95 10.95 13.25 8 13.25S2.75 10.95 2.75 7.25Z',
     }),
+    createElement('path', { d: 'M6 8.35v.4' }),
+    createElement('path', { d: 'M10 8.35v.4' }),
+    createElement('path', { d: 'M6.85 10.45c.65.5 1.65.5 2.3 0' }),
   )
 }
 

@@ -1046,6 +1046,28 @@
   flex-direction: column;
 }
 
+/* Keep sidebar session titles left-aligned with trailing ellipsis while hovered
+   or selected so leading characters are never translated off the left edge. */
+.root .regionArea [role='treeitem'] [data-marquee],
+.root .regionArea [role='treeitem']:hover [data-marquee],
+.root .regionArea [role='treeitem'][aria-selected='true'] [data-marquee] {
+  text-overflow: ellipsis;
+  mask-image: none;
+  animation: none;
+}
+
+.root .regionArea [role='treeitem'] [data-marquee] > span,
+.root .regionArea [role='treeitem']:hover [data-marquee] > span {
+  display: inline;
+  animation: none;
+  transform: none;
+}
+
+.root .regionArea [role='treeitem']:hover > span:has(> span),
+.root .regionArea [role='treeitem'][aria-selected='true'] > span:has(> span) {
+  text-overflow: ellipsis;
+}
+
 .collapsed .regionArea {
   flex: 1;
 }

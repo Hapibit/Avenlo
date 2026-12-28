@@ -293,6 +293,13 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
 
     const toggle = container?.querySelector<HTMLButtonElement>('[data-avenlo-knowledge-entry] button')
     await act(async () => { toggle?.click() })
+    // Normal popover open stays uncluttered without debug search; external query navigation opens search.
+    expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).toBeNull()
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+        detail: { sessionId: sid, open: true, query: 'Grounded quote' },
+      }))
+    })
 
     await vi.waitFor(async () => {
       await act(async () => { await Promise.resolve() })

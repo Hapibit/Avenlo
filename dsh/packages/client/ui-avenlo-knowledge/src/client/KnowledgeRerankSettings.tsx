@@ -49,7 +49,7 @@ export function KnowledgeRerankSettings({
 }: KnowledgeRerankSettingsProps): React.JSX.Element {
   const state = useRerankSettings(snapshot => snapshot)
   const disabled = !state.writable || state.saving
-  const sectionRef = useRef<HTMLDetailsElement | null>(null)
+  const sectionRef = useRef<HTMLElement | null>(null)
 
   useDisabledSaveButtonHint({
     sectionRef,
@@ -90,21 +90,20 @@ export function KnowledgeRerankSettings({
   const handleModelReset = useCallback(() => { rerank.resetField('model') }, [rerank])
 
   return (
-    <details ref={sectionRef} className={css.optionDisclosure} aria-label={t('rerankTitle')}>
-      <summary>
-        <span className={css.optionTitle}>{t('rerankTitle')}</span>
+    <section ref={sectionRef} className={css.card} aria-label={t('rerankTitle')}>
+      <div className={css.cardHeader}>
+        <h3>{t('rerankTitle')}</h3>
         {state.available && (
-          <span role="status">
+          <div role="status">
             <Tag tone={state.configured ? 'success' : 'neutral'} className={css.statusTag}>
               <span className={css.statusInner}>
                 <StateDot state={state.configured ? 'done' : 'idle'} size={8} />
                 <span>{t(state.configured ? 'rerankConfigured' : 'rerankOffStatus')}</span>
               </span>
             </Tag>
-          </span>
+          </div>
         )}
-        {state.failed && <span className={css.error}>{t('rerankSaveFailed')}</span>}
-      </summary>
+      </div>
       <SettingsForm
         labels={{
           unavailable: t('rerankUnavailable'),
@@ -224,6 +223,6 @@ export function KnowledgeRerankSettings({
           )}
         </div>
       </SettingsForm>
-    </details>
+    </section>
   )
 }

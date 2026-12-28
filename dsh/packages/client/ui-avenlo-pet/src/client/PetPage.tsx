@@ -504,7 +504,6 @@ function PetPageBody({
         {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
         {draft.profileDraft !== null && <>
           <PetProfileIdentityHeader
-            petId={petId}
             fieldId={fieldId}
             data={data}
             profileDraft={draft.profileDraft}
@@ -513,27 +512,28 @@ function PetPageBody({
             followCompanion={draft.followCompanion}
             companionNameValue={companionNameValue}
             validPetName={draft.validPetName}
-            displayedSizeText={draft.displayedSizeText}
-            parsedSizePx={draft.parsedSizePx}
-            validSizePx={draft.validSizePx}
             anchorOptions={anchorOptions}
             t={t}
             onFollowCompanionChange={pageHandlers.onFollowCompanionChange}
             onPetNameChange={pageHandlers.onPetNameChange}
-            onSizePxChange={pageHandlers.onSizePxChange}
-            onRestoreDefaultSize={handleRestoreDefaultSize}
             onAnchorChange={pageHandlers.onAnchorChange}
           />
 
           <PetSizeAndMarginsDetails
+            petId={petId}
             fieldId={fieldId}
             profileDraft={draft.profileDraft}
+            displayedSizeText={draft.displayedSizeText}
+            parsedSizePx={draft.parsedSizePx}
+            validSizePx={draft.validSizePx}
             numericProfileDrafts={draft.numericProfileDrafts}
             validSizePercent={draft.validSizePercent}
             validOffsetX={draft.validOffsetX}
             validOffsetY={draft.validOffsetY}
             ready={ready}
             t={t}
+            onSizePxChange={pageHandlers.onSizePxChange}
+            onRestoreDefaultSize={handleRestoreDefaultSize}
             onSizePercentChange={pageHandlers.onSizePercentChange}
             onSizePercentBlur={pageHandlers.onSizePercentBlur}
             onOffsetXChange={pageHandlers.onOffsetXChange}

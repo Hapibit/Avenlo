@@ -21,7 +21,11 @@ import {
   type PetDesktopNotice,
   type PetWorkCommandState,
 } from './web-pet-carrier-bubble-dom.ts'
-import { getRightbarAvoidanceWidthFromDom } from './web-pet-carrier-geometry.ts'
+import {
+  getRightbarAvoidanceWidthFromDom,
+  hasOpenGraphWorkbenchFromDom,
+  isSplitPaneAvoidanceActive,
+} from './web-pet-carrier-geometry.ts'
 import { getComposerAvoidanceRect, resolveBubblePlacement } from './web-pet-carrier-layout.ts'
 
 export {
@@ -75,6 +79,7 @@ export interface WebPetBubbleHost {
   playClipAndReturnToBase(clipName: string): void
   getLeftSidebarWidth?: () => number
   getRightbarWidth?: () => number
+  isSplitPaneActive?: () => boolean
   onStopSpeech?: () => void
   onReplaySpeech?: () => void
 }
@@ -123,12 +128,22 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
   let activeNoticeId: string | undefined
   const pendingTodoConfirmIds = new Set<string>()
 
+  const isNonInteractiveBubble = (): boolean => {
+    if (bubbleInteractiveLock) return false
+    const kind = bubble.dataset.kind
+    return kind !== 'interactive' && kind !== 'todo' && kind !== 'reminder' && kind !== 'call'
+  }
+
   const syncBubblePlacement = (): void => {
     const parent = bubble.parentElement
     if (parent === null) return
     const spriteEl = parent.querySelector<HTMLElement>('.avenlo-web-pet-hitbox')
       ?? parent.querySelector<HTMLElement>('.avenlo-web-pet-stage')
     const bubbleRect = bubble.getBoundingClientRect()
+    const viewportWidth = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+    const viewportHeight = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800
+    const leftSidebarWidth = host.getLeftSidebarWidth?.() ?? 0
+    const rightbarWidth = host.getRightbarWidth?.() ?? getRightbarAvoidanceWidthFromDom()
     const resolved = resolveBubblePlacement({
       rootRect: parent.getBoundingClientRect(),
       spriteRect: spriteEl?.getBoundingClientRect(),
@@ -136,11 +151,25 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
       bubbleRect: bubbleRect.width > 0 && bubbleRect.height > 0 ? bubbleRect : undefined,
       bubbleWidth: bubble.offsetWidth > 0 ? bubble.offsetWidth : 280,
       bubbleHeight: bubble.offsetHeight > 0 ? bubble.offsetHeight : 108,
-      viewportWidth: typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280,
-      viewportHeight: typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800,
-      leftSidebarWidth: host.getLeftSidebarWidth?.(),
-      rightbarWidth: host.getRightbarWidth?.() ?? getRightbarAvoidanceWidthFromDom(),
+      viewportWidth,
+      viewportHeight,
+      leftSidebarWidth,
+      rightbarWidth,
     })
+    const splitPaneActive = host.isSplitPaneActive?.() === true
+      || parent.dataset.splitPane === 'true'
+      || isSplitPaneAvoidanceActive({
+        rightbarWidth,
+        leftSidebarWidth,
+        viewportWidth,
+        splitCompact: parent.dataset.splitCompact === 'true',
+        hasOpenGraphWorkbench: hasOpenGraphWorkbenchFromDom(),
+      })
+    if (splitPaneActive && isNonInteractiveBubble()) {
+      bubble.dataset.splitSuppressed = 'true'
+    } else {
+      delete bubble.dataset.splitSuppressed
+    }
     if (resolved.collapsed) bubble.dataset.composerBlocked = 'true'
     else delete bubble.dataset.composerBlocked
     if (resolved.placement !== undefined) bubble.dataset.placement = resolved.placement
@@ -220,6 +249,7 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     delete bubble.dataset.placement
     delete bubble.dataset.align
     delete bubble.dataset.composerBlocked
+    delete bubble.dataset.splitSuppressed
     bubble.style.removeProperty('--avenlo-bubble-side-right')
     bubble.style.removeProperty('--avenlo-bubble-side-left')
   }

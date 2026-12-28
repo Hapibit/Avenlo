@@ -62,10 +62,7 @@
 .collection { padding: 0 16px; }
 .disclosure { padding: 0 16px 12px; }
 .disclosure:not([open]) { padding-bottom: 0; }
-.disclosure > summary,
-.optionDisclosure > summary,
-.searchSection > summary,
-.advancedSummary {
+.disclosure > summary {
   box-sizing: border-box;
   display: flex;
   align-items: center;
@@ -81,14 +78,8 @@
   user-select: none;
   overflow-wrap: anywhere;
 }
-.disclosure > summary::-webkit-details-marker,
-.optionDisclosure > summary::-webkit-details-marker,
-.searchSection > summary::-webkit-details-marker,
-.advancedSummary::-webkit-details-marker { display: none; }
-.disclosure > summary::before,
-.optionDisclosure > summary::before,
-.searchSection > summary::before,
-.advancedSummary::before {
+.disclosure > summary::-webkit-details-marker { display: none; }
+.disclosure > summary::before {
   content: '';
   flex: none;
   width: 6px;
@@ -99,10 +90,7 @@
   transform: rotate(-45deg) translate(-1px, -1px);
   transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.disclosure[open] > summary::before,
-.optionDisclosure[open] > summary::before,
-.searchSection[open] > summary::before,
-.advancedDisclosure[open] > .advancedSummary::before {
+.disclosure[open] > summary::before {
   transform: rotate(45deg) translate(-1px, -1px);
 }
 .page summary:focus-visible {
@@ -110,12 +98,7 @@
   outline-offset: -2px;
   border-radius: var(--dsw-radius-sm);
 }
-.disclosure[open] > summary { margin-bottom: 8px; }
-.optionDisclosure { border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.optionDisclosure[open] { padding-bottom: 12px; }
-.optionTitle { margin-inline-end: 0; }
-.searchSection > summary { min-height: 32px; padding-block: 5px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.searchSection[open] > summary { margin-bottom: 8px; }
+.disclosure[open] > summary { margin-bottom: 4px; }
 .management { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; min-width: 0; }
 .fileCount { color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 400; }
 
@@ -123,8 +106,7 @@
 
 .disclosure .card,
 .collection > .card,
-.collection > .linkedFoldersBox,
-.collection > .disclosure {
+.collection > .linkedFoldersBox {
   padding: 14px 0;
   border: 0;
   border-top: 0.5px solid var(--dsw-alias-border-l1);
@@ -133,12 +115,8 @@
   box-shadow: none;
 }
 
-.disclosure .card:first-of-type { padding-top: 4px; border-top: 0; }
+.disclosure > .card:first-of-type { padding-top: 4px; border-top: 0; }
 .collection > .card:first-child { border-top: 0; }
-.collection > .disclosure { padding-block: 0; }
-.collection > .disclosure[open] { padding-bottom: 12px; }
-.collection .card:has(> .searchSection) { gap: 4px; padding-bottom: 8px; }
-.collection .card:has(> .searchSection[open]) { padding-bottom: 14px; }
 
 .card h3 { font-size: 14px; font-weight: 500; line-height: 22px; color: var(--dsw-alias-label-primary); }
 
@@ -415,9 +393,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.advancedDisclosure { display: flex; flex-direction: column; gap: 10px; }
-.advancedSummary { min-height: 32px; padding-block: 4px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; }
-
 .libraryBindMeta {
   display: flex;
   flex: 1;
@@ -542,8 +517,6 @@
 }
 
 @media (pointer: coarse) {
-  .searchSection > summary,
-  .advancedSummary,
   .candidatePill,
   .textInput {
     min-height: 44px;
@@ -552,9 +525,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .disclosure > summary::before,
-  .optionDisclosure > summary::before,
-  .searchSection > summary::before,
-  .advancedSummary::before,
   .candidatePill,
   .dropZone,
   .checkOptionRow,

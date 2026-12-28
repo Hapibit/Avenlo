@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-agent-team/client'
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ModelReasoningEffort } from '@deepseek-ai/dsh-api-settings-controller/types'
 import {
-  IconCheckOutlineRegular, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular,
+  focusWithoutRing, IconCheckOutlineRegular, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular,
   IconCloseFillRegular, IconDataOutlineRegular, IconWarningOutlineRegular,
   Input, StateDot, Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -255,7 +255,9 @@ export function ModelSelect(
     setReturning(false)
     setOpen(false)
     setPane(ROOT_PANE)
-    if (restoreFocus) queueMicrotask(() => { triggerRef.current?.focus() })
+    if (restoreFocus) queueMicrotask(() => {
+      if (triggerRef.current !== null) focusWithoutRing(triggerRef.current)
+    })
   }, [])
   const closeAfterSelection = useCallback((): void => {
     setSelectionFocus(true)
@@ -288,7 +290,7 @@ export function ModelSelect(
     if (closeOnSuccess) {
       // Disabled option rows cannot retain focus while a selection is pending.
       setSelectionFocus(true)
-      triggerRef.current?.focus()
+      if (triggerRef.current !== null) focusWithoutRing(triggerRef.current)
     }
     void select(selection).then(
       (result) => { settleSelection(result, closeOnSuccess) },
@@ -319,7 +321,7 @@ export function ModelSelect(
     setSelectionFocus(false)
     setEffortPreview(null)
     setReturning(false)
-    triggerRef.current?.focus()
+    if (triggerRef.current !== null) focusWithoutRing(triggerRef.current)
     setQuery('')
     setHighlightedIndex(null)
     if (hasEffortSlider) {
@@ -365,7 +367,7 @@ export function ModelSelect(
     locked: locked || busy,
     dismiss: () => {
       close()
-      triggerRef.current?.focus()
+      if (triggerRef.current !== null) focusWithoutRing(triggerRef.current)
     },
     reportFailure: (message) => { setToast({ seq: ++toastSeq.current, text: message }) },
   }

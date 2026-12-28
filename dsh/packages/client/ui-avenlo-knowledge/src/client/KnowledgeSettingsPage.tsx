@@ -5,19 +5,19 @@ import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/cl
 import type {
   KnowledgeFileDetail,
   KnowledgeSearchFilter,
+  KnowledgeSearchResponse,
   KnowledgeStatus,
   KnowledgeSyncSummary,
   WorkspaceLibraryBinding,
 } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { SelectMenu, pickDefined, type SelectMenuOption } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import {
-  Button,
   PathLabel,
   StateDot,
-  type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { KnowledgeIndexOverviewCard } from './KnowledgeIndexOverviewCard.tsx'
 import { KnowledgeIndexSearch } from './KnowledgeIndexSearch.tsx'
 import { KnowledgeEmbeddingSettings } from './KnowledgeEmbeddingSettings.tsx'
 import { KnowledgeLibraryManager } from './KnowledgeLibraryManager.tsx'
@@ -76,26 +76,20 @@ interface ManualWorkspaceSelection {
   readonly workspaceId: string
 }
 
-function indexState(status: KnowledgeStatus, syncing: boolean, error: string | null): StateDotState {
-  if (syncing) return 'ongoing'
-  if (error !== null || status.errorFiles.length > 0) return 'error'
-  if (status.ocrRequiredFiles.length > 0 || status.skippedLargeFiles > 0
-    || (status.ragflow !== undefined && status.ragflow.state !== 'ready')) return 'warning'
-  return status.indexedFileCount > 0 || status.lastSyncedAt !== null ? 'done' : 'idle'
-}
-
-function formatSyncTime(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date)
+interface ScopeSearchContext {
+  readonly targetId: string
+  readonly citationWorkspaceId: string
+  readonly targetLibraryId?: string
+  readonly search: (
+    id: string,
+    query: string,
+    signal: AbortSignal,
+    filter?: KnowledgeSearchFilter,
+  ) => Promise<KnowledgeSearchResponse>
+  readonly onResyncCitation: () => Promise<void>
+  readonly refreshToken?: number
+  readonly hidePathPrefix?: boolean
+  readonly allowRenderOriginal: boolean
 }
 
 /**
@@ -131,6 +125,7 @@ export function KnowledgeSettings({
   const [bindingState, setBindingState] = useState<WorkspaceBindingState>({ kind: 'idle' })
   const [libraryRefresh, setLibraryRefresh] = useState(0)
   const [manualSelection, setManualSelection] = useState<ManualWorkspaceSelection | null>(null)
+  const [scopeSearch, setScopeSearch] = useState<ScopeSearchContext | null>(null)
   const current = sessionId === undefined ? undefined : workspaces.find(workspace => workspace.sessionIds.some(id => id === sessionId))
   const currentWorkspaceId = current?.workspaceId ?? ''
   const manualWorkspaceId = manualSelection !== null && manualSelection.forDefaultId === currentWorkspaceId
@@ -143,6 +138,7 @@ export function KnowledgeSettings({
   useEffect(() => {
     setLibrariesUnsupported(false)
     setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+    setScopeSearch(null)
   }, [actions.libraries, backendRevision, ragflowActive])
   useEffect(() => {
     setManualSelection(prev => (prev !== null && prev.forDefaultId !== currentWorkspaceId ? null : prev))
@@ -235,20 +231,66 @@ export function KnowledgeSettings({
                 onLibraryMutated: bumpLibraries,
               }}
               uploadWorkspaceFile={actions.uploadWorkspaceFile}
-              renderOriginal={actions.renderOriginal}
-              {...pickDefined({ readCitationPreview: actions.readCitationPreview })}
               subscribeReset={actions.subscribeReset}
               embeddingMode={embeddingMode}
               authorizedWorkspaceIds={authorizedWorkspaceIds}
+              onSearchContextChange={setScopeSearch}
               t={t}
             />
           )}
-          <details className={css.disclosure}>
-            <summary>
-              {t('workspaceScopeSectionTitle')}
-              {activeWorkspace !== undefined && <span className={css.fileCount}>{activeWorkspace.title}</span>}
-              {bindingState.kind === 'failed' && <StateDot state="error" size={8} />}
-            </summary>
+        </div>
+      ) : workspaces.length > 0 ? (
+        <div className={css.collection}>
+          <WorkspaceSelection
+            selectedWorkspaceId={effectiveWorkspaceId}
+            workspaces={workspaces}
+            backendRevision={backendRevision}
+            embeddingMode={embeddingMode}
+            authorizedWorkspaceIds={authorizedWorkspaceIds}
+            onSelectWorkspace={handleSelectWorkspace}
+            onSearchContextChange={setScopeSearch}
+            {...actions}
+          />
+        </div>
+      ) : (
+        workspaceError === null && (
+          <p role="status" className={css.callout}>{t(workspacePhase === 'ready' ? 'openWorkspaceHelp' : 'loadingWorkspaces')}</p>
+        )
+      )}
+      <details className={css.disclosure}>
+        <summary>
+          {t('engineSectionHeading')}
+          {bindingState.kind === 'failed' && <StateDot state="error" size={8} />}
+        </summary>
+        {scopeSearch !== null && (
+          <section className={css.card} aria-label={t('searchIndex')}>
+            <h3>{t('searchIndex')}</h3>
+            <KnowledgeIndexSearch
+              targetId={scopeSearch.targetId}
+              citationWorkspaceId={scopeSearch.citationWorkspaceId}
+              {...(scopeSearch.targetLibraryId === undefined ? {} : { targetLibraryId: scopeSearch.targetLibraryId })}
+              search={scopeSearch.search}
+              t={t}
+              inline
+              compactFilters={false}
+              onResyncCitation={scopeSearch.onResyncCitation}
+              {...pickDefined({
+                refreshToken: scopeSearch.refreshToken,
+                hidePathPrefix: scopeSearch.hidePathPrefix,
+                renderOriginal: scopeSearch.allowRenderOriginal ? actions.renderOriginal : undefined,
+                readCitationPreview: actions.readCitationPreview,
+              })}
+            />
+          </section>
+        )}
+        {libs !== undefined && (
+          <section className={css.card} aria-label={t('workspaceScopeSectionTitle')}>
+            <div className={css.cardHeader}>
+              <h3>
+                {t('workspaceScopeSectionTitle')}
+                {activeWorkspace !== undefined && <span className={css.fileCount}> · {activeWorkspace.title}</span>}
+              </h3>
+            </div>
             <p className={css.callout}>{t('workspaceScopeSectionHint')}</p>
             {workspaces.length > 0 ? (
               <WorkspaceScopeSection
@@ -270,36 +312,22 @@ export function KnowledgeSettings({
                 <p role="status" className={css.callout}>{t(workspacePhase === 'ready' ? 'openWorkspaceHelp' : 'loadingWorkspaces')}</p>
               )
             )}
-          </details>
-        </div>
-      ) : workspaces.length > 0 ? (
-        <WorkspaceSelection
-          selectedWorkspaceId={effectiveWorkspaceId}
-          workspaces={workspaces}
-          backendRevision={backendRevision}
-          embeddingMode={embeddingMode}
-          authorizedWorkspaceIds={authorizedWorkspaceIds}
-          onSelectWorkspace={handleSelectWorkspace}
-          {...actions}
+          </section>
+        )}
+        <EngineSettingsSection
+          ragflow={actions.ragflow}
+          {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
+          embedding={embedding}
+          useEmbeddingSettings={useEmbeddingSettings}
+          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+          {...rerankProps}
+          {...ocrProps}
+          onRagflowActiveChange={setRagflowActive}
+          onBackendChanged={handleBackendChanged}
+          t={t}
         />
-      ) : (
-        workspaceError === null && (
-          <p role="status" className={css.callout}>{t(workspacePhase === 'ready' ? 'openWorkspaceHelp' : 'loadingWorkspaces')}</p>
-        )
-      )}
-      <EngineSettingsSection
-        ragflow={actions.ragflow}
-        {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
-        embedding={embedding}
-        useEmbeddingSettings={useEmbeddingSettings}
-        {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-        {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
-        {...rerankProps}
-        {...ocrProps}
-        onRagflowActiveChange={setRagflowActive}
-        onBackendChanged={handleBackendChanged}
-        t={t}
-      />
+      </details>
     </section>
   )
 }
@@ -328,42 +356,39 @@ function EngineSettingsSection({
   readonly t: Translator
 }): React.JSX.Element {
   return (
-    <details className={css.disclosure}>
-      <summary>{t('engineSectionHeading')}</summary>
-      <RagflowSettings
-        controls={ragflow}
-        {...(workspace === undefined ? {} : { workspaceId: workspace.workspaceId })}
+    <RagflowSettings
+      controls={ragflow}
+      {...(workspace === undefined ? {} : { workspaceId: workspace.workspaceId })}
+      t={t}
+      onActiveChange={onRagflowActiveChange}
+      onChanged={onBackendChanged}
+    >
+      <KnowledgeEmbeddingSettings
+        embedding={embedding}
+        useEmbeddingSettings={useEmbeddingSettings}
+        {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+        {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
         t={t}
-        onActiveChange={onRagflowActiveChange}
-        onChanged={onBackendChanged}
-      >
-        <KnowledgeEmbeddingSettings
-          embedding={embedding}
-          useEmbeddingSettings={useEmbeddingSettings}
-          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+        {...(workspace === undefined ? {} : { workspace })}
+      />
+      {rerank !== undefined && useRerankSettings !== undefined && (
+        <KnowledgeRerankSettings
+          rerank={rerank}
+          useRerankSettings={useRerankSettings}
           t={t}
           {...(workspace === undefined ? {} : { workspace })}
         />
-        {rerank !== undefined && useRerankSettings !== undefined && (
-          <KnowledgeRerankSettings
-            rerank={rerank}
-            useRerankSettings={useRerankSettings}
-            t={t}
-            {...(workspace === undefined ? {} : { workspace })}
-          />
-        )}
-        {ocr !== undefined && useOcrSettings !== undefined && (
-          <KnowledgeOcrSettings
-            ocr={ocr}
-            useOcrSettings={useOcrSettings}
-            {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
-            {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
-            t={t}
-          />
-        )}
-      </RagflowSettings>
-    </details>
+      )}
+      {ocr !== undefined && useOcrSettings !== undefined && (
+        <KnowledgeOcrSettings
+          ocr={ocr}
+          useOcrSettings={useOcrSettings}
+          {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
+          {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
+          t={t}
+        />
+      )}
+    </RagflowSettings>
   )
 }
 
@@ -475,6 +500,7 @@ function WorkspaceSelection({
   embeddingMode,
   authorizedWorkspaceIds,
   onSelectWorkspace,
+  onSearchContextChange,
   ...actions
 }: SelectedProps & {
   readonly selectedWorkspaceId: string
@@ -483,9 +509,13 @@ function WorkspaceSelection({
   readonly embeddingMode: EmbeddingSettingsState['mode']
   readonly authorizedWorkspaceIds: readonly string[]
   readonly onSelectWorkspace: (workspaceId: string) => void
+  readonly onSearchContextChange: (context: ScopeSearchContext | null) => void
 }): React.JSX.Element {
   const workspace = workspaces.find(item => item.workspaceId === selectedWorkspaceId)
   const { t } = actions
+  useEffect(() => {
+    if (workspace === undefined) onSearchContextChange(null)
+  }, [onSearchContextChange, workspace])
   return (
     <>
       <WorkspacePickerCard
@@ -508,11 +538,10 @@ function WorkspaceSelection({
             removeWorkspaceOriginal: actions.removeWorkspaceOriginal,
           }}
           uploadWorkspaceFile={actions.uploadWorkspaceFile}
-          renderOriginal={actions.renderOriginal}
-          {...pickDefined({ readCitationPreview: actions.readCitationPreview })}
           subscribeReset={actions.subscribeReset}
           embeddingMode={embeddingMode}
           authorizedWorkspaceIds={authorizedWorkspaceIds}
+          onSearchContextChange={onSearchContextChange}
           t={t}
         />
       )}
@@ -544,20 +573,18 @@ type ScopeDetailsTarget =
 function ScopeDetails({
   scope,
   uploadWorkspaceFile,
-  renderOriginal,
-  readCitationPreview,
   subscribeReset,
   embeddingMode,
   authorizedWorkspaceIds,
+  onSearchContextChange,
   t,
 }: {
   readonly scope: ScopeDetailsTarget
   readonly uploadWorkspaceFile: SelectedProps['uploadWorkspaceFile']
-  readonly renderOriginal: SelectedProps['renderOriginal']
-  readonly readCitationPreview?: SelectedProps['readCitationPreview']
   readonly subscribeReset: SelectedProps['subscribeReset']
   readonly embeddingMode: EmbeddingSettingsState['mode']
   readonly authorizedWorkspaceIds: readonly string[]
+  readonly onSearchContextChange: (context: ScopeSearchContext | null) => void
   readonly t: Translator
 }): React.JSX.Element {
   const [status, setStatus] = useState<KnowledgeStatus | null>(null)
@@ -714,12 +741,44 @@ function ScopeDetails({
       })
   const showSearch = accessible && (isLibrary || remote?.state === 'ready' || status.lastSyncedAt !== null)
   const showUpload = isLibrary || accessible || (statusLoaded && status === null && statusError === null)
-  const allowRenderOriginal = isLibrary ? renderOriginal !== undefined : raglite && statusError === null && renderOriginal !== undefined
-  const lastSyncedLine = status === null
-    ? null
-    : status.lastSyncedAt === null
-      ? t('neverSynced')
-      : t('lastSyncedLabel', { time: formatSyncTime(status.lastSyncedAt) })
+  const allowRenderOriginal = isLibrary ? true : raglite && statusError === null
+  const workspaceSearch = isLibrary ? undefined : scope.searchWorkspaceIndex
+  useEffect(() => {
+    if (!showSearch) {
+      onSearchContextChange(null)
+      return
+    }
+    const targetId = isLibrary ? libraryId : scopeWorkspaceId
+    const searchHandler = isLibrary ? searchLib : workspaceSearch
+    if (targetId === undefined || searchHandler === undefined) {
+      onSearchContextChange(null)
+      return
+    }
+    onSearchContextChange({
+      targetId,
+      citationWorkspaceId: scopeWorkspaceId ?? '',
+      ...(isLibrary && libraryId !== undefined ? { targetLibraryId: libraryId } : {}),
+      search: searchHandler,
+      onResyncCitation: sync,
+      ...(isLibrary || raglite ? { refreshToken: fileRefresh } : {}),
+      ...(!isLibrary && remote !== undefined ? { hidePathPrefix: true } : {}),
+      allowRenderOriginal,
+    })
+  }, [
+    allowRenderOriginal,
+    fileRefresh,
+    isLibrary,
+    libraryId,
+    onSearchContextChange,
+    raglite,
+    remote,
+    scopeWorkspaceId,
+    searchLib,
+    showSearch,
+    sync,
+    workspaceSearch,
+  ])
+  useEffect(() => () => { onSearchContextChange(null) }, [onSearchContextChange])
   const embeddingAuthorized = embeddingMode === 'local'
     || (embeddingMode === 'bailian' && scope.workspaceId !== undefined && authorizedWorkspaceIds.includes(scope.workspaceId))
   const fileRevision = isLibrary || status === null
@@ -751,102 +810,21 @@ function ScopeDetails({
           t={t}
         />
       )}
-      <section className={css.card} aria-label={t('indexOverview')}>
-        <div className={css.cardHeader}>
-          <h3>{t('indexOverview')}</h3>
-          {status !== null && (
-            <div className={css.overviewSummary} role="status">
-              <StateDot state={indexState(status, syncing, statusError)} size={8} />
-              {isLibrary ? (
-                <>
-                  {status.indexedFileCount > 0 && (
-                    <p className={css.overviewPrimary}>
-                      {t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}
-                    </p>
-                  )}
-                  <p className={css.hint}>{lastSyncedLine}</p>
-                </>
-              ) : remote === undefined ? (
-                <>
-                  <p className={css.hint}>{t('indexedSummary', { files: status.indexedFileCount, chunks: status.totalChunks })}</p>
-                  <p className={css.hint}>{lastSyncedLine}</p>
-                </>
-              ) : remote.state === 'ready' ? (
-                <>
-                  <p className={css.hint}>
-                    {t('ragflowCounts', {
-                      files: remote.documentCount ?? 0,
-                      parsed: remote.parsedDocumentCount ?? 0,
-                      chunks: status.totalChunks,
-                    })}
-                  </p>
-                  {remote.embeddingModel && <p className={css.hint}>{t('ragflowModel', { model: remote.embeddingModel })}</p>}
-                  {remote.embeddingProvider === 'other' && <p className={css.hint}>{t('ragflowOtherModel')}</p>}
-                </>
-              ) : (
-                <p role="status" className={css.hint}>
-                  {t(
-                    remote.state === 'unconfigured'
-                      ? 'ragflowUnconfigured'
-                      : remote.state === 'unbound'
-                        ? 'ragflowUnbound'
-                        : 'ragflowUnavailable',
-                  )}
-                </p>
-              )}
-              {status.ocrRequiredFiles.length > 0 && (
-                <p className={css.hint}>{t('ocrSectionTitle', { count: status.ocrRequiredFiles.length })}</p>
-              )}
-              {status.errorFiles.length > 0 && <p className={css.hint}>{t('indexErrors', { count: status.errorFiles.length })}</p>}
-              {status.skippedLargeFiles > 0 && (
-                <p className={css.hint}>{t('skippedLargeLabel', { count: status.skippedLargeFiles })}</p>
-              )}
-            </div>
-          )}
-          <Button variant="outline" size="sm" disabled={syncing || !accessible} onClick={handleSyncClick}>
-            {t(syncing ? 'syncingButton' : 'syncButton')}
-          </Button>
-        </div>
-        {showSearch && (
-          <details className={css.searchSection}>
-            <summary>{t('searchIndex')}</summary>
-            <KnowledgeIndexSearch
-              targetId={isLibrary ? scope.libraryId : scope.workspaceId}
-              citationWorkspaceId={scope.workspaceId ?? ''}
-              {...(isLibrary ? { targetLibraryId: scope.libraryId } : {})}
-              search={isLibrary ? searchLib : scope.searchWorkspaceIndex}
-              t={t}
-              inline
-              compactFilters
-              onResyncCitation={sync}
-              {...pickDefined({
-                refreshToken: isLibrary || raglite ? fileRefresh : undefined,
-                hidePathPrefix: isLibrary ? undefined : remote !== undefined,
-                renderOriginal: allowRenderOriginal ? renderOriginal : undefined,
-                readCitationPreview,
-              })}
-            />
-          </details>
-        )}
-        {status === null && statusError === null && <p role="status" className={css.hint}>{t('loadingIndex')}</p>}
-        {statusError !== null && (
-          <div className={css.feedback}>
-            <p role="alert" className={css.error}>{statusError === '' ? t('statusUnavailable') : statusError}</p>
-            <div className={css.actions}>
-              <Button variant="outline" size="sm" onClick={retry}>{t('retryStatus')}</Button>
-              <Button variant="ghost" size="sm" onClick={dismissStatusError}>{t('dismissError')}</Button>
-            </div>
-          </div>
-        )}
-        {syncNotice !== null && <p role="status" className={css.hint}>{syncNotice}</p>}
-        {summary?.bailianEmbeddingFailed === true && <p role="alert" className={css.error}>{t('embeddingBailianFailed')}</p>}
-        {syncError !== null && (
-          <div className={css.feedback}>
-            <p role="alert" className={css.error}>{syncError}</p>
-            <Button variant="ghost" size="sm" onClick={dismissSyncError}>{t('dismissError')}</Button>
-          </div>
-        )}
-      </section>
+      <KnowledgeIndexOverviewCard
+        isLibrary={isLibrary}
+        status={status}
+        statusError={statusError}
+        syncing={syncing}
+        accessible={accessible}
+        summary={summary}
+        syncNotice={syncNotice}
+        syncError={syncError}
+        onSync={handleSyncClick}
+        onRetryStatus={retry}
+        onDismissStatusError={dismissStatusError}
+        onDismissSyncError={dismissSyncError}
+        t={t}
+      />
       {accessible && (
         <FileDetails
           revision={fileRevision}

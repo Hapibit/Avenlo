@@ -534,22 +534,13 @@ describe('KnowledgeIndexSearch Search Pro UI', () => {
       await Promise.resolve()
     })
 
-    // Retrieval & OCR readiness pills clearly shown on first open
+    // Retrieval & OCR readiness pills clearly shown on first open, with no bloated quick-create or search form
     const readiness = document.body.querySelector('[data-avenlo-kb-readiness]')
     expect(readiness?.textContent).toContain(zh.readinessSemanticLocal)
     expect(readiness?.textContent).toContain(zh.readinessOcrBundled)
-
-    // Inline create library workflow
-    const createToggle = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-quick-create-toggle]')!
-    await act(async () => { createToggle.click() })
-    const nameInput = document.body.querySelector<HTMLInputElement>('input[aria-label="' + zh.quickCreateLibraryPlaceholder + '"]')!
-    await act(async () => { setInputValue(nameInput, '操作系统课件') })
-    const submitBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-quick-create-submit]')!
-    await act(async () => {
-      submitBtn.click()
-      await Promise.resolve()
-    })
-    expect(createLibrary).toHaveBeenCalledWith('操作系统课件', expect.any(AbortSignal))
+    expect(document.body.querySelector('[data-avenlo-kb-quick-create-toggle]')).toBeNull()
+    expect(document.body.querySelector('input[type="search"]')).toBeNull()
+    expect(createLibrary).not.toHaveBeenCalled()
 
     // Manage settings shortcut opens Knowledge Base settings and closes popover
     const settingsBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-open-settings]')!

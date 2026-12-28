@@ -1,8 +1,7 @@
 import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from 'react'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { HomeCard, HomeChoices, HomeField } from '../HomeCard.tsx'
-import { TextField } from '../LifestyleFields.tsx'
 import lifeCss from '../LifestylePanels.module.css'
 import homeCss from '../MemoryEntry.module.css'
 import { PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT, PANIC_TOGGLE_RESULT_SYMBOL } from '../PanicSwitch.tsx'
@@ -35,7 +34,7 @@ import { QqChatPanel } from './QqChatPanel.tsx'
 import qqCss from './QqCompanionPane.module.css'
 import { OwnerQqCallout, QqSubTabs, type QqSubTabItem } from './QqGatewayParts.tsx'
 import { QqLedgerPanel } from './QqLedgerPanel.tsx'
-import { NapcatAdvancedControls, QqLoginCard } from './QqLoginCard.tsx'
+import { QqLoginCard } from './QqLoginCard.tsx'
 import { QqProactiveSection } from './QqProactiveSection.tsx'
 import { QqStickersPanel } from './QqStickersPanel.tsx'
 import { QqVoiceSection } from './QqVoiceSection.tsx'
@@ -709,7 +708,28 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
 
       {isReady && draft && activeSubTab === 'gateway' && (
         <div id={`${navId}-gw-p`} role="tabpanel" aria-labelledby={`${navId}-gw`} className={lifeCss.stack}>
-          {remote && <QqLoginCard session={loginSession} locale={locale} t={t} />}
+          {remote && (
+            <QqLoginCard
+              session={loginSession}
+              locale={locale}
+              t={t}
+              advancedConnection={{
+                open: advancedOpen,
+                onOpenChange: setAdvancedOpen,
+                wsUrl: draft.wsUrl,
+                botQq: draft.botQq,
+                oneBotTokenInput: draft.oneBotTokenInput,
+                clearOneBotToken: draft.clearOneBotToken,
+                hasOneBotToken: ov?.hasOneBotToken === true,
+                saving: state.saving,
+                fieldErrors: advancedErrorEntries,
+                onWsUrlChange: handleWsUrlChange,
+                onBotQqChange: handleBotQqChange,
+                onOneBotTokenChange: handleOneBotTokenChange,
+                onClearOneBotTokenChange: handleClearOneBotTokenChange,
+              }}
+            />
+          )}
           {isQqConnected && !draft.ownerQq.trim() && (
             <OwnerQqCallout copy={gatewayCopy} onFocusOwnerQq={focusOwnerQqInput} />
           )}
@@ -822,33 +842,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                 </div>
               </div>
             )}
-
-            <details className={qqCss.disclosure} open={advancedOpen} onToggle={(e) => { setAdvancedOpen(e.currentTarget.open) }}>
-              <summary>{t.advancedSettingsSummary(loginSession.snapshot?.mode ?? 'managed')}</summary>
-              <div className={qqCss.disclosureBody}>
-                <div className={qqCss.subHeader}>
-                  <h4 className={qqCss.subHeading}>{t.manualOneBotHeading}</h4>
-                  <p className={lifeCss.note}>{t.advancedGatewayHint}</p>
-                </div>
-                <div className={qqCss.formGrid}>
-                  <TextField label={t.wsUrlField} value={draft.wsUrl} disabled={state.saving} onChange={handleWsUrlChange} />
-                  <TextField label={t.botQqField} value={draft.botQq} disabled={state.saving} onChange={handleBotQqChange} />
-                  <TextField label={t.oneBotTokenField} type="password" value={draft.oneBotTokenInput} disabled={state.saving} onChange={handleOneBotTokenChange} />
-                </div>
-                {ov?.hasOneBotToken && (
-                  <Checkbox
-                    label={t.clearOneBotTokenCheck}
-                    checked={draft.clearOneBotToken}
-                    disabled={state.saving}
-                    onChange={handleClearOneBotTokenChange}
-                  />
-                )}
-                {advancedErrorEntries.map(([k, code]) => (
-                  <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
-                ))}
-                {remote && <NapcatAdvancedControls session={loginSession} locale={locale} t={t} />}
-              </div>
-            </details>
           </HomeCard>
         </div>
       )}

@@ -410,7 +410,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     await renderSettings(alpha)
     expect(selectTrigger().getAttribute('data-selected-value')).toBe('ws-alpha')
     expect(container.textContent).toContain('/repo/alpha')
-    expect(container.textContent).toContain('已索引 6 个文档')
+    expect(container.textContent).toContain('已收录 6 份文档')
     expect(container.textContent).toContain('first.md')
     const nextPage = [...container.querySelectorAll('button')].find(button => button.textContent === '下一页')
     assert(nextPage)
@@ -443,7 +443,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     assert(form)
     await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
     expect(searchWorkspaceIndex).toHaveBeenCalledExactlyOnceWith('ws-beta', 'workspace needle', expect.any(AbortSignal))
-    expect(container.textContent).toContain('本次使用关键词检索。')
+    expect(container.textContent).toContain('本次使用关键词匹配。')
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
   })
 
@@ -622,7 +622,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       picker.dispatchEvent(new Event('change', { bubbles: true }))
     })
     expect(uploadWorkspaceFile.mock.calls.map(([id, file]) => [id, file])).toEqual(files.map(file => ['ws-beta', file]))
-    expect(container.textContent).toContain('已索引 1 个文档')
+    expect(container.textContent).toContain('已收录 1 份文档')
     expect(container.querySelector('[aria-label="文件明细"]')?.textContent).toContain('research.md')
     expect(container.textContent).toContain('scanned.pdf')
     expect(container.textContent).toContain('扫描件需要 OCR')
@@ -800,8 +800,8 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     expect(dialog).not.toBeNull()
     expect(dialog?.style.left).not.toBe('')
     expect(dialog?.style.top).not.toBe('')
-    expect(dialog?.textContent).toContain('projects/avenlo-docs')
-    expect(dialog?.textContent).toContain('已索引 5 个文档 · 38 个分块')
+    expect(dialog?.textContent).toContain('avenlo-docs')
+    expect(dialog?.textContent).toContain('已收录 5 份文档 · 38 处文档切分')
     expect(dialog?.textContent).toContain('已跳过超大文件：2 个')
     expect(dialog?.textContent).toContain('scans/lecture1.pdf')
 
@@ -818,7 +818,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       syncButton!.click()
     })
     expect(syncFn).toHaveBeenCalledWith('sess-ws-1', expect.any(AbortSignal))
-    expect(dialog?.textContent).toContain('已索引 6 个文档 · 42 个分块')
+    expect(dialog?.textContent).toContain('已收录 6 份文档 · 42 处文档切分')
     expect(dialog?.textContent).toContain('新增 1')
 
     // Outside pointerdown closes the portaled popover
@@ -1004,6 +1004,11 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       t={formatZh} status={status} searchIndex={searchIndex} sync={sync}
     />)
     const toggle = async () => act(async () => { container.querySelector('button')?.click() })
+    const openWithQuery = async (query: string) => act(async () => {
+      window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+        detail: { sessionId, open: true, query },
+      }))
+    })
     const submit = async (query: string) => {
       const field = document.querySelector<HTMLInputElement>('input[type="search"]')
       expect(field).not.toBeNull()
@@ -1015,8 +1020,8 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     }
     await act(async () => { render(oldPath) })
     await toggle()
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('reference.md')
-    await submit('关键词')
+    expect(document.querySelector('[role="dialog"]')?.querySelector('input[type="search"]')).toBeNull()
+    await openWithQuery('关键词')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('合成检索命中')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2–4')
     await submit('继续检索')
@@ -1024,8 +1029,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     expect(closed?.aborted).toBe(false)
     await toggle()
     expect(closed?.aborted).toBe(true)
-    await toggle()
-    await submit('切换工作区')
+    await openWithQuery('切换工作区')
     const switched = searchIndex.mock.calls[2]?.[2]
     expect(switched?.aborted).toBe(false)
     status.mockResolvedValue({ ...statusFor(newPath, 0), lastSyncedAt: null })
@@ -1034,7 +1038,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     await act(async () => { late.resolve(found); await late.promise })
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     await toggle()
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('/work/new')
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('new')
     expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain('reference.md')
     expect(sync).not.toHaveBeenCalled()
   })
@@ -1087,14 +1091,13 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
           workspaceActions={{ status, searchIndex, sync: vi.fn() }}
         />)
       })
-      await act(async () => { container.querySelector('button')?.click() })
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+          detail: { sessionId, open: true, query: '正文' },
+        }))
+      })
       const field = document.querySelector<HTMLInputElement>('input[type="search"]')
       expect(field).not.toBeNull()
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, '正文')
-        field?.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-      await act(async () => { field?.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
       const citeBtn = [...document.querySelectorAll('button')].find(btn => btn.textContent?.includes('handbook.pdf · 第 2 页'))
       expect(citeBtn).toBeDefined()
       await act(async () => { citeBtn?.click() })
@@ -1725,22 +1728,16 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
           />,
         )
       })
-      const capsuleBtn = container.querySelector<HTMLButtonElement>('button')
-      await act(async () => { capsuleBtn?.click() })
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+          detail: { sessionId, open: true, query: '线性代数' },
+        }))
+      })
       const popover = document.body.querySelector<HTMLDivElement>('[role="dialog"]')
       expect(popover).not.toBeNull()
 
       const searchInput = popover!.querySelector<HTMLInputElement>('input[type="search"]')!
-      await act(async () => {
-        const tracker = (searchInput as HTMLInputElement & { _valueTracker?: { setValue(value: string): void } })._valueTracker
-        searchInput.value = '线性代数'
-        tracker?.setValue('')
-        searchInput.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-      const form = popover!.querySelector<HTMLFormElement>('form')!
-      await act(async () => {
-        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      })
+      expect(searchInput).not.toBeNull()
 
       expect(popover!.querySelectorAll('ol li')).toHaveLength(5)
       const showAllBtn = Array.from(popover!.querySelectorAll('button')).find(btn => btn.textContent?.includes('7'))
@@ -1873,10 +1870,14 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
         />,
       )
     })
-    const capsuleBtn = container.querySelector<HTMLButtonElement>('button')!
-    await act(async () => { capsuleBtn.click() })
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
+        detail: { sessionId, open: true, query: '初查' },
+      }))
+    })
     const popover = document.body.querySelector<HTMLDivElement>('[role="dialog"]')!
     expect(popover).not.toBeNull()
+    searchIndex.mockClear()
     const searchInput = popover.querySelector<HTMLInputElement>('input[type="search"]')!
     await act(async () => {
       const tracker = (searchInput as HTMLInputElement & { _valueTracker?: { setValue(value: string): void } })._valueTracker

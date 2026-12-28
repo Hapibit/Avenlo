@@ -413,7 +413,7 @@ describe('LifePane companion journal Markdown export UI', () => {
     return lifeZh[key]
   }
 
-  it('disables the Export Journal button when there are no diaries, reviews, promises, or achieved milestones', () => {
+  it('hides the Export Journal button when there are zero diaries', () => {
     render(
       <LifePane
         life={makeLife()}
@@ -428,7 +428,7 @@ describe('LifePane companion journal Markdown export UI', () => {
         removeLifeHistory={undefined}
       />,
     )
-    expect(screen.getByRole('button', { name: lifeZh.lifeExportJournal })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: lifeZh.lifeExportJournal })).toBeNull()
   })
 
   it('downloads Markdown journal archive with diaries, reviews, promises, milestones and revokes Blob URL', async () => {

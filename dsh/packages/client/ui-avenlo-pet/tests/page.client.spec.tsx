@@ -588,18 +588,24 @@ it('saves automatic whisper intervals and rejects an invalid interval', async ()
   expect(screen.getByRole('button', { name: zh.save })).toHaveProperty('disabled', true)
 })
 
-it('renders core and advanced pet settings directly without nested <details> disclosures', () => {
+it('renders core pet settings directly while collapsing size and margin pixel parameters into one compact disclosure', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
-  for (const label of [zh.petName, zh.petSize, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
+  for (const label of [zh.petName, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
     expect(screen.getByLabelText(label).closest('details')).toBeNull()
   }
-  for (const label of [zh.sizeAndMargins, zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
+  for (const label of [zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
     expect(screen.getByText(label).closest('details')).toBeNull()
   }
   expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')).toBeNull()
-  expect(screen.getByLabelText(zh.screenLimit).closest('details')).toBeNull()
-  expect(document.querySelectorAll('details')).toHaveLength(0)
+  const detailsList = document.querySelectorAll<HTMLDetailsElement>('details')
+  expect(detailsList).toHaveLength(1)
+  const sizeDetails = detailsList[0]!
+  expect(sizeDetails.hasAttribute('data-pet-size-margins-details')).toBe(true)
+  expect(sizeDetails.open).toBe(false)
+  for (const label of [zh.petSize, zh.screenLimit, zh.offsetX, zh.offsetY]) {
+    expect(screen.getByLabelText(label).closest('details')).toBe(sizeDetails)
+  }
   expect(screen.queryByText('拖文件喂桌宠')).toBeNull()
 })
 

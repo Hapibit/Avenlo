@@ -177,14 +177,20 @@ function PreferenceRow({ label, setting, selection, disabled, defaultEffort, bus
   }, [selection, setting, write])
   return (
     <div className={css.auxiliaryRow} data-auxiliary-slot={id} data-has-effort={canSelectEffort ? 'true' : 'false'}>
-      <span>{label}</span>
-      <PreferenceMenu label={label} items={[...models, ...groups]} value={current} busy={rowBusy}
-        hint={id === undefined ? t('auxiliaryAutomaticHint') : undefined} disabled={Boolean(disabled)} onSelect={selectModel} />
+      <span className={css.auxiliaryRowLabel}>{label}</span>
+      <div className={css.auxiliaryControl}>
+        {canSelectEffort ? <span className={css.auxiliaryControlLabel} aria-hidden="true">{t('model')}</span> : null}
+        <PreferenceMenu label={label} items={[...models, ...groups]} value={current} busy={rowBusy}
+          hint={id === undefined ? t('auxiliaryAutomaticHint') : undefined} disabled={Boolean(disabled)} onSelect={selectModel} />
+      </div>
       {canSelectEffort ? (
-        <PreferenceMenu label={`${label} · ${t('modelReasoning')}`} title={t('modelReasoning')} value={reasoningEffort ?? ''}
-          items={[...levels, ...efforts.map(item => ({ id: item.id, label: item.name }))]}
-          disabled={Boolean(disabled)} busy={rowBusy}
-          onSelect={selectEffort} />
+        <div className={css.auxiliaryControl}>
+          <span className={css.auxiliaryControlLabel} aria-hidden="true">{t('modelReasoning')}</span>
+          <PreferenceMenu label={`${label} · ${t('modelReasoning')}`} title={t('modelReasoning')} value={reasoningEffort ?? ''}
+            items={[...levels, ...efforts.map(item => ({ id: item.id, label: item.name }))]}
+            disabled={Boolean(disabled)} busy={rowBusy}
+            onSelect={selectEffort} />
+        </div>
       ) : null}
     </div>
   )

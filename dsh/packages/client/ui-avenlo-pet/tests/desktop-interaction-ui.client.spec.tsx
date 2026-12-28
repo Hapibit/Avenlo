@@ -197,6 +197,6 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     expect(screen.queryByRole('switch', { name: zh.systemNotify })).toBeNull()
     expect(screen.queryByRole('switch', { name: zh.lockScreen })).toBeNull()
     expect(document.querySelectorAll('[data-pet-desktop-only="true"]')).toHaveLength(1)
-    expect(document.querySelectorAll('details')).toHaveLength(0)
+    expect(document.querySelector('[data-pet-desktop-only="true"]')?.querySelectorAll('details')).toHaveLength(0)
   })
 })

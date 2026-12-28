@@ -422,9 +422,9 @@
   width: 100%;
   min-width: 0;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 7px;
   padding: 3px 0;
   border: 0;
   border-radius: 0;
@@ -445,9 +445,9 @@
   min-width: 0;
   min-height: 28px;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 7px;
   padding: 3px 6px;
   margin-inline: -6px;
   border: 0;
@@ -463,14 +463,27 @@
 
 .milestoneMark {
   flex: none;
-  width: 12px;
-  text-align: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
   font-size: 12px;
   line-height: 1;
 }
 .milestoneText { min-width: 0; }
 .milestoneChip[data-achieved="true"] .milestoneMark { color: var(--dsw-alias-state-success-primary); }
-.milestoneChip[data-achieved="false"] .milestoneMark { color: var(--dsw-alias-label-tertiary); }
+.milestoneChip[data-achieved="false"] .milestoneMark::before {
+  content: '';
+  display: block;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dsw-alias-label-secondary);
+  background: transparent;
+}
+.milestoneChip[data-achieved="false"] .milestoneText { opacity: 0.55; }
 
 .rhythmNowTag,
 .mindPromiseDone { margin-left: auto; color: var(--dsw-alias-label-secondary); }

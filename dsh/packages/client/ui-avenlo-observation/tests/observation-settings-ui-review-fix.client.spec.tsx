@@ -99,6 +99,8 @@ describe('F-18 & V-07 UI review fixes (ObservationSettingsPage switch parity & s
       'su',
     )
     expect(cssSource).not.toMatch(combinedDisabledSelector)
+    expect(cssSource).not.toMatch(/\.settingRow\[data-control-inactive="true"\]\s+\.rowMain\s*\{\s*opacity:/su)
+    expect(cssSource).toMatch(/\.page\s+button:not\(\[role="switch"\]\):disabled\s*\{[^}]*--dsw-alias-label-secondary/su)
     expect(cssSource).toMatch(/\.fieldGrid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/su)
     expect(cssSource).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/u)
     for (const match of cssSource.matchAll(/(\d+)ms/gu)) {

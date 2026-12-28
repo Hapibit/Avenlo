@@ -386,7 +386,8 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
 
     render(<MemoryEntry {...props} />)
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
-    fireEvent.click(screen.getByRole('button', { name: zh.edit }))
+    fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.edit }))
 
     const changeBtn = screen.getByRole('button', { name: zh.correctionIntentChange })
     const correctBtn = screen.getByRole('button', { name: zh.correctionIntentCorrect })
@@ -399,7 +400,8 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
     expect(correct).not.toHaveBeenCalled()
 
     // Re-open editor and explicitly choose 'correct' (纠错)
-    fireEvent.click(screen.getByRole('button', { name: zh.edit }))
+    fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.edit }))
     fireEvent.click(screen.getByRole('button', { name: zh.correctionIntentCorrect }))
     expect(screen.getByRole('button', { name: zh.correctionIntentCorrect }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByRole('button', { name: zh.correctionIntentChange }).getAttribute('aria-pressed')).toBe('false')
