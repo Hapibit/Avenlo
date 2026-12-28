@@ -301,27 +301,30 @@ export class ObservationConsentManager {
 
   /**
    * Record whether the active call for `sessionId` explicitly authorized screen sharing.
-   * When set to `false` (audio-only call), existing screen-scope grants are revoked immediately
-   * and subsequent screen-scope grants/authorizations fail closed.
+   * When set to `false` (audio-only call), all existing visual `observe` and `control` grants
+   * and in-flight leases for the session are revoked immediately, pending session/control signals
+   * are aborted (without invoking call-teardown callbacks), and subsequent visual grants,
+   * authorizations, and grant queries fail closed regardless of target scope.
    * @param sessionId - Root session identity.
    * @param allowed - Whether the active call authorized screen sharing.
    */
   setScreenShareAllowed(sessionId: SessionId, allowed: boolean): void {
     this.screenShareAllowed.set(sessionId, allowed)
     if (allowed) return
-    let removed = false
-    for (const map of [this.observeGrants, this.controlGrants]) {
-      const sessionGrants = map.get(sessionId)
-      if (sessionGrants === undefined) continue
-      for (const [key, label] of [...sessionGrants.entries()]) {
-        if (parseScreenScope(label) !== undefined) {
-          sessionGrants.delete(key)
-          removed = true
-        }
-      }
-      if (sessionGrants.size === 0) map.delete(sessionId)
+    const hadObserve = this.observeGrants.delete(sessionId)
+    const hadControl = this.controlGrants.delete(sessionId)
+    const hadObserveLease = this.inFlightObserve.delete(sessionId)
+    const hadControlLease = this.inFlightControl.delete(sessionId)
+    const sessAbort = this.sessionAborts.get(sessionId)
+    this.sessionAborts.delete(sessionId)
+    const ctrlAbort = this.controlAborts.get(sessionId)
+    this.controlAborts.delete(sessionId)
+    if (hadControl || hadControlLease || ctrlAbort !== undefined) {
+      this.bumpControlGeneration(sessionId)
     }
-    if (removed) {
+    sessAbort?.abort(new ObservationError('OBSERVE_DENIED', 'observation: 当前通话未开启屏幕共享，已拒绝视觉观察与控制授权'))
+    ctrlAbort?.abort(new ObservationError('CONTROL_DENIED', 'observation: 当前通话未开启屏幕共享，已拒绝视觉观察与控制授权'))
+    if (hadObserve || hadControl || hadObserveLease || hadControlLease || sessAbort !== undefined || ctrlAbort !== undefined) {
       this.notify(sessionId)
       this.emitConsentChanged(sessionId, 'screen-share-denied')
     }
@@ -346,17 +349,16 @@ export class ObservationConsentManager {
 
   /**
    * Record a Tier-1 (`observe`) or Tier-2 (`control`) grant for a normalized target if absent.
+   * Fails closed when screen sharing is disallowed for the session (audio-only call).
    * @param sessionId - Root session identity.
    * @param tier - Consent tier (`'observe'` or `'control'`).
    * @param rawTarget - Optional raw target selector normalized before recording.
-   * @returns `true` when the grant exists or was recorded, or `false` when control is disabled.
+   * @returns `true` when the grant exists or was recorded, or `false` when control or screen sharing is disabled.
    */
   grantTarget(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
     if (tier === 'control' && this.callbacks.canControl?.() === false) return false
+    if (this.screenShareAllowed.get(sessionId) === false) return false
     const target = normalizeObservationTarget(rawTarget)
-    if (parseScreenScope(target.label) !== undefined && this.screenShareAllowed.get(sessionId) === false) {
-      return false
-    }
     const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
     if (grants.get(sessionId)?.has(target.key) === true) return true
     this.recordGrant(grants, sessionId, target)
@@ -367,7 +369,8 @@ export class ObservationConsentManager {
 
   /**
    * Authorize one `observe` or `control` operation for a live root Agent and target.
-   * Respects the `canControl` feature toggle and aborts immediately when revoked.
+   * Respects the `canControl` feature toggle, fails closed for all visual targets when screen sharing
+   * is disallowed for the session, and aborts immediately when revoked.
    * Ordinary (non-Skydive) R2 operations always require one-shot explicit `ctx.userQuestions` confirmation
    * and fail closed when the confirmation channel is unavailable.
    * @param agent - Live root Agent requesting authorization.
@@ -404,10 +407,10 @@ export class ObservationConsentManager {
           'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制',
         )
       }
-      if (parseScreenScope(target.label) !== undefined && this.screenShareAllowed.get(agent.session.id) === false) {
+      if (this.screenShareAllowed.get(agent.session.id) === false) {
         throw new ObservationError(
           isObserve ? 'OBSERVE_DENIED' : 'CONTROL_DENIED',
-          'observation: 当前通话未开启屏幕共享，已拒绝屏幕观察与控制授权',
+          'observation: 当前通话未开启屏幕共享，已拒绝视觉观察与控制授权',
         )
       }
       if (!isObserve) {
@@ -515,11 +518,13 @@ export class ObservationConsentManager {
 
   /**
    * List unique human-readable target labels currently active for `tier` in `sessionId`.
+   * Returns an empty list when screen sharing is disallowed for the session.
    * @param sessionId - Root session identity.
    * @param tier - Consent tier (`'observe'` or `'control'`).
    * @returns Deduplicated active target labels.
    */
   activeTargets(sessionId: SessionId, tier: ConsentTier): string[] {
+    if (this.screenShareAllowed.get(sessionId) === false) return []
     const grants = tier === 'observe' ? this.observeGrants.get(sessionId) : this.controlGrants.get(sessionId)
     const leases = tier === 'observe' ? this.inFlightObserve.get(sessionId) : this.inFlightControl.get(sessionId)
     const labels = new Set<string>()
@@ -648,6 +653,7 @@ export class ObservationConsentManager {
    * @returns `true` when an exact or primary-screen grant covers the target.
    */
   hasEffectiveSessionGrant(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
+    if (this.screenShareAllowed.get(sessionId) === false) return false
     const target = normalizeObservationTarget(rawTarget)
     const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
     const sessionGrants = grants.get(sessionId)
@@ -660,12 +666,14 @@ export class ObservationConsentManager {
 
   /**
    * Check whether a root session currently holds a saved session-level grant for the given tier and target.
+   * Returns `false` when screen sharing is disallowed for the session.
    * @param sessionId - Root session identity.
    * @param tier - Consent tier (`'observe'` or `'control'`).
    * @param rawTarget - Optional raw target selector normalized before lookup.
    * @returns `true` when a saved session grant exists for the normalized target.
    */
   hasSessionGrant(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
+    if (this.screenShareAllowed.get(sessionId) === false) return false
     const target = normalizeObservationTarget(rawTarget)
     const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
     return grants.get(sessionId)?.has(target.key) === true

@@ -770,6 +770,12 @@ export async function executeControlActionFlow(
     throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
   }
   const sessionId = agent.session.id
+  if (runtime.consent.isScreenShareAllowed(sessionId) === false) {
+    throw new ObservationError(
+      'CONTROL_DENIED',
+      'observation: 当前通话未开启屏幕共享，已拒绝视觉控制与自动赋权',
+    )
+  }
   const inferredTarget = inferRawTargetLabel(runtime.captureStore, sessionId, raw)
   const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, skydive)
   const preliminary = parseObservationAction(preResolved.resolvedRaw, inferredTarget)
@@ -780,12 +786,6 @@ export async function executeControlActionFlow(
   }
   const preliminaryTarget = preliminary.target ?? inferredTarget
   const isScreenTarget = parseScreenScope(preliminaryTarget) !== undefined
-  if (skydive && isScreenTarget && runtime.consent.isScreenShareAllowed(sessionId) === false) {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      'observation: 当前通话未开启屏幕共享，已拒绝屏幕控制与自动赋权',
-    )
-  }
   assertSafeBrowserUriSteps(runtime, sessionId, preliminaryTarget, prelimSteps)
   for (const [idx, step] of prelimSteps.entries()) {
     const meta = preResolved.stepMeta[idx]

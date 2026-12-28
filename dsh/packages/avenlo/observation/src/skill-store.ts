@@ -602,6 +602,13 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         return false
       }
     }
+    const isScreenShareBlocked = (): boolean => (
+      runtime.consent !== undefined
+      && runtime.agent !== undefined
+      && runtime.consent.isScreenShareAllowed(runtime.agent.session.id) === false
+    )
+    const SCREEN_SHARE_DENIED_MSG = 'observation: 当前通话未开启屏幕共享，已拒绝视觉观察与控制授权'
+
     for (const step of recipe.steps) {
       assertSignalNotAborted(signal)
       if (
@@ -610,6 +617,9 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         && runtime.consent.controlGeneration(runtime.agent.session.id) !== initialControlGen
       ) {
         return failReplay('observation: 控制权限已在技能回放期间被撤销，已停止后续步骤')
+      }
+      if (isScreenShareBlocked()) {
+        return failReplay(SCREEN_SHARE_DENIED_MSG)
       }
 
       const stepSignal = AbortSignal.any([signal])
@@ -649,6 +659,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           { target: targetLabel, includeScreenshot: false, includeUiTree: true, ...pickDefined({ uiQuery }) },
           stepSignal,
         )
+        if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
         if (initialInspect.uiTree !== undefined) matchedElement = matchUiElement(initialInspect.uiTree.elements, renderedSelector)
 
         if (matchedElement === undefined && uiQuery !== undefined) {
@@ -656,6 +667,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             { target: targetLabel, includeScreenshot: false, includeUiTree: true },
             stepSignal,
           )
+          if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
           if (broadInspect.uiTree !== undefined) matchedElement = matchUiElement(broadInspect.uiTree.elements, renderedSelector)
         }
 
@@ -664,13 +676,16 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             { target: targetLabel, includeScreenshot: true, includeUiTree: false },
             stepSignal,
           )
+          if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
           if (ocrShot.screenshotPng !== undefined && ocrShot.screenshotPng.byteLength > 0) {
             const ocrRes = await runtime.ocrProvider.recognizePng(ocrShot.screenshotPng, stepSignal)
+            if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
             if (ocrRes.ok) matchedOcrLine = matchOcrLineFuzzy(ocrRes.lines, renderedSelector.name)
           }
         }
 
         if (matchedElement === undefined && matchedOcrLine === undefined) {
+          if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
           if (runtime.llmRecovery === undefined) {
             return failReplay(`observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步元素未匹配且无自愈恢复器`)
           }
@@ -678,6 +693,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             { skillId: recipe.id, step, resolvedTarget: targetLabel, attempt: 1, reason: 'uia_and_ocr_selector_miss' },
             stepSignal,
           )
+          if (isScreenShareBlocked()) return failReplay(SCREEN_SHARE_DENIED_MSG)
           if (recovered === null) return failReplay(`observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步单步自愈恢复失败`)
           recoveredAction = recovered.action
           if (recovered.x !== undefined && recovered.y !== undefined) {
@@ -744,6 +760,9 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
       }
       const riskEval = classifyObservationRisk(riskInput)
       const isR2 = riskEval.rule.tier === 'R2'
+      if (isScreenShareBlocked()) {
+        return failReplay(SCREEN_SHARE_DENIED_MSG)
+      }
       const previewShot = isR2
         ? await runtime.backend.inspectScreen({ target: effectiveTarget, includeScreenshot: true, includeUiTree: false }, stepSignal)
           .catch((error: unknown) => {
