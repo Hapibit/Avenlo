@@ -110,6 +110,9 @@ jobs:
           trap 'rm -rf "$tmp_home"' EXIT
           DSH_HOME="$tmp_home" pnpm run control-avenlo -- doctor --quick
 
+      - name: Measure voice DSP in an isolated process
+        run: pnpm exec vitest run --maxWorkers=1 packages/avenlo/voice/tests/audio-dsp.client.spec.ts
+
       - name: Run full Avenlo, Desktop & Gate test suites
         env:
           # Local-time fixtures use a fixed UTC+08:00 calendar.
@@ -126,6 +129,7 @@ jobs:
               apps/desktop/tests \
               -type f \( -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.test.ts' \) \
               ! -name 'loader-composition.spec.ts' \
+              ! -path 'packages/avenlo/voice/tests/audio-dsp.client.spec.ts' \
               | sort
           )
           DSH_HOME="$tmp_home" pnpm exec vitest run \
