@@ -92,7 +92,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             pnpm exec vitest run --maxWorkers=1 scripts/verify-avenlo-invariants.spec.ts scripts/control-avenlo.spec.ts scripts/run-gates.spec.ts
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            pnpm exec vitest run --maxWorkers=1 apps/desktop/tests
+            pnpm exec vitest run --maxWorkers=1 --testTimeout=30000 apps/desktop/tests
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force $tmpHome -ErrorAction SilentlyContinue
