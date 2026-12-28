@@ -71,8 +71,8 @@ describe('web snapshot shards', () => {
 
 describe('web perf inventory', () => {
   it('collects only the perf files, without the browser lane projects or sequencer', async () => {
-    // A runtime URL keeps the root Vitest configs outside the scripts type program.
-    const perfConfigUrl = pathToFileURL(resolve(import.meta.dirname, '../vitest.web.perf.config.ts')).href
+    // A runtime URL keeps the Vitest configs outside the scripts type program.
+    const perfConfigUrl = pathToFileURL(resolve(import.meta.dirname, '../config/vitest/vitest.web.perf.config.ts')).href
     const { default: webPerfConfig } = await import(perfConfigUrl) as { default: { test?: Record<string, unknown> } }
     expect(webPerfConfig.test).not.toHaveProperty('projects')
     expect(webPerfConfig.test).not.toHaveProperty('sequence')

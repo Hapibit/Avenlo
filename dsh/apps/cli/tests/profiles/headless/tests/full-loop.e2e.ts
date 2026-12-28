@@ -10,7 +10,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 
 /**
  * The first place a REAL model meets the REAL bash tool: the cheap canary
- * before the coding-task e2e. Key-gated (see vitest.e2e.config.ts).
+ * before the coding-task e2e. Key-gated (see config/vitest/vitest.e2e.config.ts).
  */
 
 let ctx: Context | undefined

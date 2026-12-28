@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitest/config'
 import webConfig from './vitest.web.config.ts'
-import { vitestExecArgv } from './vitest.shared.ts'
+import { vitestExecArgv } from '../../vitest.shared.ts'
 
 // The browser lane's `projects` and `sequence` would replace this root
 // `include`, so the perf inventory keeps only the shared test options.

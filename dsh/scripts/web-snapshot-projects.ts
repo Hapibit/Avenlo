@@ -1,5 +1,5 @@
 /**
- * Vitest projects of the web snapshot lane (vitest.web.config.ts).
+ * Vitest projects of the web snapshot lane (config/vitest/vitest.web.config.ts).
  *
  * Project `web-serial` holds the files that rewrite the shared build output; scripts/run-web-snapshots.ts
  * runs them one at a time before the pool of every other project. Project `web` holds the remaining

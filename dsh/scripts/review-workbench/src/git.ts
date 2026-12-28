@@ -86,7 +86,7 @@ export function role(p: string): Role {
       name.includes('.expected.') || p.includes('/workspace.expected/')) return 'output'
     return 'tests'
   }
-  if (/^vitest\.[^/]+\.ts$/.test(p) || p === '.pnpmfile.cjs') return 'config'
+  if (/^(?:config\/vitest\/)?vitest\.[^/]+\.ts$/.test(p) || p === '.pnpmfile.cjs') return 'config'
   if (/(^|\/)(workspace\.expected|__snapshots__)\//.test(p) || name.endsWith('.snap')) return 'output'
   // The expected-output suite stores executable *.expected.e2e.ts files alongside its baselines.
   if (testDriver.test(name)) return 'tests'

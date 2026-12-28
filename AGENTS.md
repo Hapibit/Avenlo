@@ -4,6 +4,7 @@ Desktop AI companion monorepo (`https://github.com/Hapibit/Avenlo`). Overview: [
 
 ## Entry Maps
 
+- [Source guide](dsh/README.zh.md) lists the working directories. The default Vitest entry stays at `dsh/vitest.config.ts`, with [specialized suites](dsh/config/vitest/) and [project policies](dsh/docs/project/) in their own directories.
 - Runtime, commands, and conventions: [dsh/AGENTS.md](dsh/AGENTS.md); visual tokens: [dsh/DESIGN.md](dsh/DESIGN.md); architecture & 10 Avenlo services: [dsh/docs/architecture.md](dsh/docs/architecture.md), [dsh/docs/subsystems/avenlo-services.md](dsh/docs/subsystems/avenlo-services.md).
 - Subtree rules: [dsh/packages/AGENTS.md](dsh/packages/AGENTS.md), [dsh/packages/client/AGENTS.md](dsh/packages/client/AGENTS.md), [dsh/docs/AGENTS.md](dsh/docs/AGENTS.md).
 - **Skydive, live voice & desktop takeover** (`observation`, `voice`, `ui-avenlo-observation`, `apps/desktop`): read [dsh/packages/avenlo/observation/AGENTS.md](dsh/packages/avenlo/observation/AGENTS.md) before editing.

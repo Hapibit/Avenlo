@@ -1,62 +1,44 @@
-# DeepSeek Harness
+# Avenlo source
 
 English | [中文](README.zh.md)
 
-DeepSeek Harness (`dsh`) is an open-source agent harness developed by [DeepSeek AI](https://deepseek.com).
+[Architecture](docs/architecture.md) · [Development](docs/development.md) · [Safety](docs/project/SAFETY.md)
 
-It is built on an **everything-is-a-plugin** architecture and powered by [Cordis](https://github.com/cordiverse/cordis), whose design is described in [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512).
+Run the commands below from `dsh/`, the build directory for Avenlo.
 
-Documentation: [https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
+## Directory guide
 
-## Developer preview
+| Task | Start here |
+| --- | --- |
+| Launch and package | [Desktop](apps/desktop/) · [Web](apps/web/) · [CLI](apps/cli/) |
+| Change companion, memory, knowledge or voice behavior | [Avenlo services](packages/avenlo/) · [Service reference](docs/subsystems/avenlo-services.md) |
+| Change the interface or defaults | [Client components](packages/client/) · [App configuration](packages/bundle/web-app/avenlo.patch.yml) · [Design](DESIGN.md) |
+| Inspect the session loop and tool execution | [Runtime](packages/core/) · [Package map](packages/README.md) |
+| Run checks and benchmarks | [Scripts](scripts/) · [Benchmarks](benchmarks/BENCHMARK.md) · [Replay fixtures](snapshots/) |
+| Locate platform dependencies | [Native modules](native/) · [Python SDK](python/) · [Vendored sources](vendor/) · [Dependency patches](patches/) |
+| Maintain documentation | [Docs](docs/) · [Website](website/) |
 
-DeepSeek Harness is in _developer preview_ and iterating rapidly. **THERE WILL BE COMPATIBILITY-BREAKING CHANGES.**
+<a id="run"></a>
 
-Review the [safety notice](SAFETY.md) before running the project.
+## Run from source
 
-## Run
-
-### Run from `npm`
-
-Install `Node.js`, then run:
-
-```sh
-npx @deepseek-ai/dsh web
-```
-
-The command starts the Web UI at `http://127.0.0.1:3080` by default and opens it in the default browser for a local launch. An SSH launch only prints the host URL because the SSH client or editor owns the local forwarded address. Pass `--no-open` to run the server without opening a browser. See [Web UI guide](docs/user/guide/index.md).
-
-### Run from source
-
-To run from a repository checkout:
+Use Node.js `^24.22.3 || >=26.13.1` and pnpm `11.28.5`.
 
 ```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run build
-pnpm dsh web
+pnpm run start:desktop
 ```
 
-`pnpm run build` prepares the repository artifacts. `pnpm dsh web` uses those built artifacts without rebuilding.
+For a browser preview run `pnpm run start:web`. Use `pnpm run dev:web` to watch for changes. Check the [project conventions](AGENTS.md) and [testing guide](docs/testing.md) before committing.
 
-## Community and support
+## Build files
 
-- Submit feedback or bug reports through [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions).
-- Add the [`dsh-plugin`](https://github.com/topics/dsh-plugin) topic to your plugin repository for discoverability.
-- Join <a href="https://discord.gg/4MrtZUhpxg">DeepSeek Harness Discord community</a>.
+[Vitest configurations](config/vitest/) · [Contribution guide](docs/project/CONTRIBUTING.md) · [Brand guidelines](docs/project/BRAND_GUIDELINES.md)
 
-## Contributing
+The compiler, test runner and workspace read the `tsconfig*`, `vitest*` and `pnpm-*` files at this level. Dependencies live in `node_modules/`. Builds write to package-level `lib/` directories, `apps/web/dist/` and `apps/desktop/.desktop-build/`. Coverage reports go to `coverage/`.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Development
-
-Start with the [development guide](docs/development.md) and [architecture documentation](docs/architecture.md).
-
-`pnpm run dev:web` builds, serves, and rebuilds client bundles on source edits in one terminal, and `make help` lists the matching Make targets for Web and Desktop; the guide's application commands section owns the full table.
-
-For agents, follow [AGENTS.md](AGENTS.md).
+Avenlo uses the DeepSeek Harness session runtime and Cordis plugin architecture. The upstream citation and licensing details follow.
 
 ## Citation
 

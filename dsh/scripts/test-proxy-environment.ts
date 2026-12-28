@@ -24,7 +24,7 @@
  */
 
 import { globSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { resolve, sep } from 'node:path'
 import { PROXY_ENV_NAMES } from '../packages/util/http-proxy/src/policy.ts'
 
 /** The flag a Node process reads before honoring the names above; ambient in the same way. */
@@ -34,14 +34,16 @@ const NODE_PROXY_FLAG = 'NODE_USE_ENV_PROXY'
 export const TEST_PROXY_SETUP_FILE = './scripts/test-proxy-environment.ts'
 
 /**
- * Every Vitest configuration in the repository, discovered rather than listed: the web suites carry
+ * The workspace Vitest configurations, discovered rather than listed: the web suites carry
  * no `setupFiles` today, and a hand-written list would let one of them gain a setup without gaining
  * this one. The wiring test asserts only over the configurations that declare a setup at all.
  *
  * @returns repository-relative config paths, sorted.
  */
 export function vitestConfigFiles(): string[] {
-  return globSync('vitest*.ts', { cwd: resolve(import.meta.dirname, '..') }).sort()
+  return globSync(['vitest.config.ts', 'config/vitest/vitest*.config.ts'], {
+    cwd: resolve(import.meta.dirname, '..'),
+  }).map(config => config.split(sep).join('/')).sort()
 }
 
 /**

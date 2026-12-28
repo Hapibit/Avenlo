@@ -3,7 +3,7 @@
  * report that rescales each endpoint to the reviewed machine profiles.
  *
  * Bench files call {@link recordTimings} in the Vitest worker; the Vitest global setup of
- * `vitest.bench.config.ts` clears {@link REPORT_DIRECTORY} before the run and renders `report.html` after
+ * `config/vitest/vitest.bench.config.ts` clears {@link REPORT_DIRECTORY} before the run and renders `report.html` after
  * it, including after failed cases.
  *
  * A scaled endpoint is `ms × ((1 − io) × cpuScore(measured) / cpuScore(target) × coreFactor + io ×

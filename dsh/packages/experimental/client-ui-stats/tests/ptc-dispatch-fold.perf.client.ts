@@ -6,7 +6,7 @@
  * Run it with the manual Web perf inventory:
  *
  * ```sh
- * pnpm exec vitest run --config vitest.web.perf.config.ts \
+ * pnpm exec vitest run --config config/vitest/vitest.web.perf.config.ts \
  *   packages/experimental/client-ui-stats/tests/ptc-dispatch-fold.perf.client.ts
  * ```
  *

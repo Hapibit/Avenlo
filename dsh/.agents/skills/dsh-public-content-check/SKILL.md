@@ -80,7 +80,7 @@ References to third-party projects are factual, appropriately scoped, and clear 
 - A recommendation shown to users states its basis and who maintains the recommended item.
 - An entry that blocks or warns about a third-party item states the observed behavior and the affected versions.
 - Avoid unsupported judgments about quality, reliability, or intent. Base technical assessments on observable behavior and relevant evidence, and give the version and how the behavior was observed: "version 2.1 returns HTTP 400 for an empty tool list", not "its API is broken".
-- A statement about community packages as a group states facts, for example that this project has not reviewed them. [CONTRIBUTING](../../../CONTRIBUTING.md) states the project's position on community work.
+- A statement about community packages as a group states facts, for example that this project has not reviewed them. [CONTRIBUTING](../../../docs/project/CONTRIBUTING.md) states the project's position on community work.
 
 ### 5. Sample content
 
@@ -94,7 +94,7 @@ Applies to example prompts, test strings, placeholder text, and the content of d
 This skill identifies the following and stops. Tell the requester and name the matter; do not decide it.
 
 - **Licenses and attribution.** The generated [third-party notices](../../../THIRD_PARTY_NOTICES.md) list declared dependencies. Code or assets copied into the tree need the requester's decision.
-- **Brand assets and marks.** The [brand guidelines](../../../BRAND_GUIDELINES.md) own the use of this project's brand assets. Using another owner's mark needs the requester's decision.
+- **Brand assets and marks.** The [brand guidelines](../../../docs/project/BRAND_GUIDELINES.md) own the use of this project's brand assets. Using another owner's mark needs the requester's decision.
 - **Security defects.** How much a commit message, comment, or test may state about a defect before a fixed release is available.
 - **Legal statements.** Privacy policies, terms, and regulatory statements.
 

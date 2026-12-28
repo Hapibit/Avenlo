@@ -4,6 +4,7 @@
   // the same keys, one program cannot see both.
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "./.dsh-build/tsconfig.host.tsbuildinfo",
     "noEmit": true,
     "rewriteRelativeImportExtensions": false
   },

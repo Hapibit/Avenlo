@@ -6,6 +6,7 @@
   // both programs through each client package's own references.
   "extends": "./tsconfig.base.client.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "./.dsh-build/tsconfig.client.tsbuildinfo",
     "noEmit": true,
     "rewriteRelativeImportExtensions": false,
     // Tests execute under vitest on node (e2e files spawn processes); browser
