@@ -525,6 +525,8 @@ export interface MemoryOverview {
   rippleAlerts?: readonly CausalRippleAlert[]
   /** 最近一次预召回元认知门控状态快照（供 UI 与审计透视）。 */
   epistemicStatus?: 'GROUNDED_HIGH' | 'CONFLICTING_EVIDENCE' | 'FORGOTTEN_TOMBSTONE' | 'LOW_EVIDENCE_ABSTAIN'
+  /** 当前会话记忆策略快照（仅会话视角总览填充）。 */
+  sessionPolicy?: SessionMemoryPolicy
 }
 
 /** 只读账本完整性报告；issues 为空才视为通过，损坏文件也以报告返回。 */
@@ -569,7 +571,7 @@ export interface MemoryPreferenceUpdate { pinned?: boolean; importance?: number 
 /** UI只提供意图，不可声明来源或确认权限。 */
 export type MemoryOwnerCommand =
   | { kind: 'remember'; category: MemoryCategory; text: string; scope?: MemoryScope; expiresAt?: string }
-  | { kind: 'correct'; id: MemoryId; text: string; expiresAt?: string }
+  | { kind: 'correct'; id: MemoryId; text: string; expiresAt?: string; evolutionIntent?: 'change' | 'correct' }
   | { kind: 'changeScope'; id: MemoryId; scope: MemoryScope }
   | { kind: 'forget'; ids: MemoryId[] }
   | { kind: 'review'; approveIds: MemoryId[]; rejectIds: MemoryId[] }

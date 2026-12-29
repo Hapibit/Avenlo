@@ -64,7 +64,7 @@ export const InputBar = memo(function InputBar({
   retryFileUpload, registerFileIntake,
   toggleCommandMenu, stop, hangUpVoice, retry, resumeQueue, hasAvailableModel, openModelSettings, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
-  useVoiceActive,
+  useVoiceActive, useVoiceAvailable,
   useAccess, useMobile, useDocumentPortal,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
@@ -75,6 +75,7 @@ export const InputBar = memo(function InputBar({
   const busyEnter = useBusyEnter(s => s)
   const stopKeys = useStopShortcut(keys => keys)
   const voiceActive = useVoiceActive(active => active)
+  const voiceAvailable = useVoiceAvailable(available => available)
   const activeSession = useRef(sessionId)
   activeSession.current = sessionId
   const mobile = useMobile()
@@ -472,7 +473,11 @@ export const InputBar = memo(function InputBar({
   const primaryLabel = primaryResumesQueue ? t('queue.resume') : labelWithoutResume
   // Resuming a queue needs session/resumeQueue, which primaryResumesQueue already requires.
   const sendDenied = promptDenied && !primaryResumesQueue
-  const hidePrimary = !primaryHangsUp && (primaryStops ? cancelDenied : sendDenied)
+  // When the call trigger has its own control and there is nothing to submit yet, it occupies
+  // the submit seat; typing, composing, locking, or a running turn brings Send/Stop back beside it.
+  const voiceSeatReplacesSend = voiceAvailable && !activity && input !== undefined && sessionId !== undefined
+    && empty && !editorComposing && !disabled && !running && !callActive && !primaryContinues && !sending
+  const hidePrimary = voiceSeatReplacesSend || (!primaryHangsUp && (primaryStops ? cancelDenied : sendDenied))
   const onPrimary = (): void => {
     if (primaryHangsUp) {
       void hangUpVoice().catch(() => {
@@ -645,13 +650,17 @@ export const InputBar = memo(function InputBar({
           <div className={clsx(css.trailing, activity && css.trailingActive)}>
             <div className={css.standardControls} hidden={activity}>
               {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
-              {input === undefined || sessionId === undefined
-                ? null
-                : renderSlot('conversation.input.right', {})}
             </div>
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
             </div>}
+            {input === undefined || sessionId === undefined
+              ? null
+              : (
+                <div className={css.voiceSeat} hidden={activity}>
+                  {renderSlot('conversation.input.right', {})}
+                </div>
+              )}
             {hidePrimary ? null : (
               <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled} portal>
                 <button

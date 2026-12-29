@@ -1682,6 +1682,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
     occupants: [
+      'client-ui-avenlo-memory HeroMemoryLensOption id \'avenlo-memory-lens\'',
       'client-ui-worktree WorktreeToggle id \'worktree-ui.option\'',
     ],
     replaceRisk: 'none',

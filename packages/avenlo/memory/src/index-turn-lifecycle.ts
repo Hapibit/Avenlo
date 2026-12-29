@@ -178,6 +178,10 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
   const runPendingCompactionConsolidation = async (sessionId: SessionId): Promise<void> => {
     const state = pendingCompactionConsolidations.get(sessionId)
     if (lifetimeSignal.aborted || state === undefined) return
+    if (store.getSessionPolicy(sessionId).lens === 'incognito') {
+      clearCompactionConsolidation(sessionId)
+      return
+    }
     const liveRoot = findLiveRoot(ctx, sessionId)
     const voiceBucketSessionId = SessionId(`avenlo-pet:voice:${sessionId}`)
     const hasMainCues = store.listUnconsolidatedCues(sessionId).length > 0
@@ -316,7 +320,8 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
         const curSignal = turnAdoptionSignals.get(session.id)
         if (curSignal !== undefined) curSignal.userText = userText
-        if (!isKbEchoForSession(ctx, String(session.id), userText)) {
+        const isIncognito = store.getSessionPolicy(session.id).lens === 'incognito'
+        if (!isIncognito && !isKbEchoForSession(ctx, String(session.id), userText)) {
           const viewWs = memoryView(ctx, session.id).workspaceId
           void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
             if (added !== undefined && !lifetimeSignal.aborted) refreshDigest()
@@ -377,6 +382,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
 
     if (
       event.data.reason.kind === 'completed' && !readOnly && !taintedSessions.has(session.id)
+      && store.getSessionPolicy(session.id).lens !== 'incognito'
       && (autonomousRecoveryDraftsBySession.get(session.id) ?? 0) < MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS
     ) {
       let recoveryView: ReturnType<typeof memoryView> | undefined
@@ -472,7 +478,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       const pending = pendingShadows.get(session.id) ?? new Set<number>()
       for (const seq of event.data.shadowedSeqs) pending.add(seq)
       pendingShadows.set(session.id, pending)
-      if (findLiveRoot(ctx, session.id) !== undefined) {
+      if (findLiveRoot(ctx, session.id) !== undefined && store.getSessionPolicy(session.id).lens !== 'incognito') {
         void trackInFlight(store.noteCompactionCueSummary(session.id, event.data.shadowedSeqs).catch(report))
         pendingCompactionConsolidations.set(session.id, { attempts: 0 })
       }
@@ -512,7 +518,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (EXTERNAL_TAINT_TOOL_RE.test(event.data.name)) taintedSessions.add(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id) && store.getSessionPolicy(session.id).lens !== 'incognito') {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'tool/result') {
@@ -520,7 +526,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (pendingMutatingToolCalls.delete(`${session.id}:${event.data.message.toolCallId}`)) invalidateLivenessForSession(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id) && store.getSessionPolicy(session.id).lens !== 'incognito') {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'turn/start') {

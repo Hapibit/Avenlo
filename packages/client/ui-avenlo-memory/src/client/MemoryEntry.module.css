@@ -165,15 +165,19 @@
 .pendingSummary {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   margin: 0 0 12px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12.5px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
+.pendingSummaryRow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
 .pendingSummaryCounts { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.pendingConsolidateBtn { flex: none; }
 .pendingSummaryHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.5; }
+.pendingSummaryStatus { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }
+.pendingSummaryError { color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; }
 
 .homeNavBar {
   position: sticky;

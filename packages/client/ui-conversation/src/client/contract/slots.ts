@@ -711,6 +711,8 @@ export interface ComposerBarInjected {
     menuLauncher: ObservableSnapshot<string | null>
     /** True while the addressed Session has an active voice call that can be ended from the composer. */
     voiceActive: ObservableSnapshot<boolean>
+    /** True while the composer's voice-call controls are provided for the addressed Session. */
+    voiceAvailable: ObservableSnapshot<boolean>
   }
 }
 

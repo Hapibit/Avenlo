@@ -42,6 +42,7 @@ import type {
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionCapsuleRuntime, CompanionPendingCounts } from './CompanionCapsule.tsx'
 import { SessionMemoryLensBar } from './CompanionCapsule.tsx'
+import { ConversationPendingStrip } from './ConversationPendingStrip.tsx'
 import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import { MemoryHygieneNotice, MemoryScenesBar } from './MemoryScenesBar.tsx'
@@ -373,20 +374,16 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
       )}
       <div className={page ? css.homeContent : css.popoverContent}>
         {showConversationPending && (
-          <div className={css.pendingSummary} data-avenlo-memory-pending-summary="">
-            <span className={css.pendingSummaryCounts}>
-              <span>{t('conversationSavedCount', { count: data.approvedTotal })}</span>
-              {conversationPendingDrafts > 0 && (
-                <span>{t('conversationPendingDrafts', { count: conversationPendingDrafts })}</span>
-              )}
-              {conversationPendingCues > 0 && (
-                <span>{t('capsuleCueBadge', { count: conversationPendingCues })}</span>
-              )}
-            </span>
-            {conversationPendingCues > 0 && (
-              <span className={css.pendingSummaryHint}>{t('conversationPendingCueHint')}</span>
-            )}
-          </div>
+          <ConversationPendingStrip
+            t={t}
+            ready={ready}
+            approvedTotal={data.approvedTotal}
+            drafts={conversationPendingDrafts}
+            cues={conversationPendingCues}
+            sessionId={reviewSessionId}
+            consolidateNow={capsuleRuntime?.consolidateNow}
+            onConsolidated={onBumpRevision}
+          />
         )}
         {page && (!owner || pageSubtitle !== null || recallBadge?.warning) && (
           <div className={css.pageMeta}>
@@ -411,7 +408,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             <button type="button" className={css.inlineActionButton} onClick={onClearActionFailed}>{t('close')}</button>
           </div>
         )}
-        {!page && !owner && memoryOnlyPopover && tab === 'current'
+        {!page && !owner && tab === 'current'
           && reviewSessionId !== undefined && capsuleRuntime?.setSessionLens !== undefined && (
           <SessionMemoryLensBar t={t} sessionId={reviewSessionId} runtime={capsuleRuntime} compact onDataMutated={onBumpRevision} />
         )}
@@ -726,6 +723,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     evolutionSessionId={reviewSessionId}
                     {...(companionSectionRequest === undefined ? {} : { requestedSection: companionSectionRequest })}
                     hideSilentCard={page} hideMood={page} hideVitals={page}
+                    {...(!page ? { onRefreshTelemetry: onBumpRevision } : {})}
                     drafts={companionDrafts} setDrafts={setCompanionDrafts}
                     {...companionActions === undefined ? {} : { actions: companionActions }}
                     onCommitted={onBumpRevision}

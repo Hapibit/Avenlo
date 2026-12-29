@@ -158,6 +158,18 @@ const K1 = 1.5 // Mneme term-frequency saturation
 const B = 0.75 // Mneme length normalization
 
 /**
+ * 计算指定有效语料规模下单个唯一词项（`occurrences = 1`）的平滑 BM25 IDF 上界，
+ * 与 {@link createBM25ScoredIndex} 共享 `smoothedDocs = Math.max(count, occurrences + 2)` 公式。
+ * @param corpusSize - 当前可见有效记忆条数。
+ * @returns 单唯一词项 IDF 值。
+ */
+export function computeBM25SingleTermIdf(corpusSize: number): number {
+  const count = Number.isFinite(corpusSize) && corpusSize > 0 ? Math.trunc(corpusSize) : 0
+  const smoothedDocs = Math.max(count, 3)
+  return Math.log((smoothedDocs - 1 + 0.5) / (1 + 0.5) + 1)
+}
+
+/**
  * 按调用方提供的当前快照建立带原始得分的加权 BM25 检索器（供 MemGAS 得分比/熵门控与 2-hop PPR 融合使用）。
  * @param documents - 参与倒排索引构建的加权文档集合。
  * @returns 接收查询字符串并返回按综合得分降序排列结果的检索函数。

@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
 import type {
   MemoryId,
   MemoryOverview,
+  MemoryOwnerCommand,
   MemoryRecord,
   ResolveConflictResult,
 } from '@deepseek-ai/dsh-avenlo-memory/types'
@@ -74,9 +75,64 @@ export function bindSessionCorrectWithIntent(
   }
 }
 
+type OwnerCorrectCommandWithIntent = Extract<MemoryOwnerCommand, { kind: 'correct' }> & {
+  readonly evolutionIntent?: MemoryCorrectionEvolutionIntent | undefined
+}
+
+/**
+ * Construct an owner `correct` command carrying an explicit optional `evolutionIntent` (`change` vs `correct`).
+ * @param id - Target memory record id.
+ * @param text - Updated memory text.
+ * @param expiresAt - Optional normalized expiry ISO timestamp.
+ * @param evolutionIntent - Optional semantic update mode (`change` keeps history, `correct` fixes a mistake).
+ * @returns Owner command ready for `prepareOwner`.
+ */
+export function buildOwnerCorrectCommand(
+  id: MemoryId,
+  text: string,
+  expiresAt: string | undefined,
+  evolutionIntent?: MemoryCorrectionEvolutionIntent,
+): MemoryOwnerCommand {
+  const command: OwnerCorrectCommandWithIntent = {
+    kind: 'correct',
+    id,
+    text,
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+    ...(evolutionIntent === undefined ? {} : { evolutionIntent }),
+  }
+  return command
+}
+
+/**
+ * Bind owner-scoped intent-aware memory correction via `prepareOwner` + `commitOwner`,
+ * forwarding `evolutionIntent` so full-page owner edits preserve `change` vs `correct` semantics.
+ * @param memoryRemote - Memory Remote client exposing `prepareOwner`, `commitOwner`, and `cancelOwner`.
+ * @returns Intent-aware correction handler compatible with {@link MemoryEntryInjected.correctWithIntent}.
+ */
+export function bindOwnerCorrectWithIntent(
+  memoryRemote: Pick<Context['remote']['avenloMemory'], 'prepareOwner' | 'commitOwner' | 'cancelOwner'>,
+): NonNullable<MemoryEntryInjected['correctWithIntent']> {
+  return async (id, text, expiresAt, evolutionIntent: MemoryCorrectionEvolutionIntent, signal) => {
+    const plan = unwrapDynamicReply(
+      await memoryRemote.prepareOwner(buildOwnerCorrectCommand(id, text, expiresAt, evolutionIntent), signal),
+    )
+    if (signal.aborted) {
+      void memoryRemote.cancelOwner(plan.id, new AbortController().signal).catch((error: unknown) => {
+        console.warn('[avenlo-memory] Failed to cancel aborted owner correction plan', error instanceof Error ? error.name : 'unknown')
+      })
+      signal.throwIfAborted()
+    }
+    const result = unwrapDynamicReply(await memoryRemote.commitOwner(plan.id, signal))
+    return result.write === undefined ? {} : { state: result.write.state }
+  }
+}
+
 /**
  * Bind Memory 4.0 prospective-snooze, causal-ripple dismiss, graph snapshot loader,
  * 4-level conflict resolution, and intent-aware correction remotes.
+ * @param memoryRemote - Memory Remote service proxy.
+ * @param sessionId - Optional active session id; omitted in owner full-page views.
+ * @returns Memory 4.0 action callbacks for the entry UI.
  */
 export function bindMemoryV4EntryActions(
   memoryRemote: Context['remote']['avenloMemory'],
@@ -115,7 +171,9 @@ export function bindMemoryV4EntryActions(
       return res
     },
     loadGraphRecords: createGraphRecordsLoader(memoryRemote, sessionId),
-    ...(sessionId === undefined ? {} : { correctWithIntent: bindSessionCorrectWithIntent(memoryRemote, sessionId) }),
+    correctWithIntent: sessionId === undefined
+      ? bindOwnerCorrectWithIntent(memoryRemote)
+      : bindSessionCorrectWithIntent(memoryRemote, sessionId),
   }
 }
 

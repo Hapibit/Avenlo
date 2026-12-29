@@ -171,11 +171,7 @@ export async function projectPetInteraction(
   kind: PetCompanionInteractionKind,
   marker: { sleepOrdinal: number } | { gestureOrdinal: number } | { feedingPlayback: string },
 ): Promise<boolean> {
-  if (sessionId !== null) {
-    if (!resolveValidatedRootSession(deps.ctx, sessionId)) return false
-  } else if (kind === 'feed') {
-    return false
-  }
+  if (sessionId !== null && !resolveValidatedRootSession(deps.ctx, sessionId)) return false
   const id = parsePetId(petId)
   const companion = readOptionalService(deps.ctx, 'avenloCompanion')
   if (!hasServiceMethod<PetInteractionService>(companion, 'recordPetInteraction') || !deps.store.claimUserInteraction(id, generation, marker)) {

@@ -23,8 +23,7 @@ export interface CompanionPromisesProps {
   onManagePromises?: (() => void) | undefined
 }
 
-function localDay(): string {
-  const now = new Date()
+function localDay(now = new Date()): string {
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
@@ -55,6 +54,7 @@ export function CompanionPromises({
   const [error, setError] = useState<string | null>(null)
   const [celebration, setCelebration] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const controllerRef = useRef<AbortController | null>(null)
   const celebrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clearCelebrationTimer = useCallback(() => {
@@ -97,7 +97,28 @@ export function CompanionPromises({
       subController.abort()
     }
   }, [active, subscribeChanges, companionActions?.applyLife])
-  const day = localDay()
+  useEffect(() => {
+    if (!active) return
+    let timer: number | undefined
+    const tick = () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      const current = Date.now()
+      setNowMs(current)
+      timer = window.setTimeout(tick, 60_000 - (current % 60_000))
+    }
+    tick()
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden') tick()
+    }
+    window.addEventListener('focus', tick)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      window.removeEventListener('focus', tick)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [active])
+  const day = localDay(new Date(nowMs))
   const resource = useResource<'avenlolifestyle'>(active && companionActions?.applyLife !== undefined ? lifestyleAddress(day, day.slice(0, 7), revision) : '')
   const livePromises = active && companionActions?.applyLife !== undefined && resource.status === 'live'
     ? resource.value?.life.promises
@@ -201,7 +222,6 @@ export function CompanionPromises({
   const promises = resource.value.life.promises
   if (promises.length === 0) return null
 
-  const nowMs = Date.now()
   const isOverdue = (promise: (typeof promises)[number]): boolean => (
     promise.status === 'pending' && promise.dueAt > 0 && promise.dueAt < nowMs
   )

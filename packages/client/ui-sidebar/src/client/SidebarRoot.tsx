@@ -335,6 +335,7 @@ export function SidebarRoot({
   const pinnedPanels = panels.filter(({ id }) => id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(id))
   const companionPanel = pinnedPanels.find(({ id }) => id === COMPANION_PANEL_ID)
   const railPanels = pinnedPanels.filter(({ id }) => id !== COMPANION_PANEL_ID)
+  const visibleRailPanels = wide ? railPanels : pinnedPanels
 
   const toggleIconSize = windowsTitlebar ? 16 : 17
   const toggle = (
@@ -519,7 +520,10 @@ export function SidebarRoot({
             </Tooltip>
             {panels.length > 0 && (
               <nav className={clsx(css.panelList, css.railPanelList)} aria-label={t('panels.label')}>
-                {railPanels.map(panel => renderPanel(panel, { railIcon: true }))}
+                {visibleRailPanels.map(panel => renderPanel(panel, {
+                  railIcon: true,
+                  featuredCompanion: panel.id === COMPANION_PANEL_ID,
+                }))}
                 {hasEntryActions && (
                   <PanelMoreMenu wide={false} railIcon {...moreMenuProps} />
                 )}
@@ -531,7 +535,7 @@ export function SidebarRoot({
               {renderSlot('sidebar.footer.action', { wide: false })}
             </div>
             <div className={css.settingsArea}>
-              {renderSlot('sidebar.settings', { wide: false })}
+              {renderSlot('sidebar.settings', { wide })}
             </div>
           </div>
         </div>

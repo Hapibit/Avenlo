@@ -366,11 +366,26 @@ describe('Wave 3: Empirical Procedural Skill Growth Loop & KB Anti-Echo', () => 
     expect(superHandle.agent.ctx.tools.get('avenlo_memory_experience', superHandle.agent)).toBeDefined()
     expect(chatHandle.agent.ctx.tools.get('avenlo_memory_experience', chatHandle.agent)).toBeDefined()
 
-    // Core 3 memory tools remain present on standard/super-agent without leaking chat-only review/forget tools
-    expect(standardHandle.agent.ctx.tools.get('avenlo_memory_search', standardHandle.agent)).toBeDefined()
-    expect(standardHandle.agent.ctx.tools.get('avenlo_memory_forget', standardHandle.agent)).toBeUndefined()
-    expect(superHandle.agent.ctx.tools.get('avenlo_memory_forget', superHandle.agent)).toBeUndefined()
-    expect(chatHandle.agent.ctx.tools.get('avenlo_memory_forget', chatHandle.agent)).toBeDefined()
+    // Core 7 memory tools (including forget/index/study_review/review) remain present on standard/super-agent
+    // without leaking chat-only draft/recent_note tools
+    for (const toolName of [
+      'avenlo_memory_search',
+      'avenlo_memory_remember',
+      'avenlo_memory_correct',
+      'avenlo_memory_forget',
+      'avenlo_memory_index',
+      'avenlo_memory_study_review',
+      'avenlo_memory_review',
+    ]) {
+      expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeDefined()
+      expect(superHandle.agent.ctx.tools.get(toolName, superHandle.agent)).toBeDefined()
+      expect(chatHandle.agent.ctx.tools.get(toolName, chatHandle.agent)).toBeDefined()
+    }
+    expect(standardHandle.agent.ctx.tools.get('avenlo_memory_draft', standardHandle.agent)).toBeUndefined()
+    expect(superHandle.agent.ctx.tools.get('avenlo_memory_draft', superHandle.agent)).toBeUndefined()
+    expect(standardHandle.agent.ctx.tools.get('avenlo_recent_note', standardHandle.agent)).toBeUndefined()
+    expect(chatHandle.agent.ctx.tools.get('avenlo_memory_draft', chatHandle.agent)).toBeDefined()
+    expect(chatHandle.agent.ctx.tools.get('avenlo_recent_note', chatHandle.agent)).toBeDefined()
 
     // Blocked on minimal root & subagents
     expect(minimalHandle.agent.ctx.tools.get('avenlo_memory_experience', minimalHandle.agent)).toBeUndefined()

@@ -17,6 +17,7 @@ import { IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitive
 import { apply as applyLocale, inject as localeInject } from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '../src/client/index.ts'
 import type { JobHoverCommandInjected, JobOutputPanelInjected } from '../src/client/JobActivityViews.tsx'
+import type { JobsHeaderActionInjected } from '../src/client/JobsHeaderAction.tsx'
 import type { SessionPanelActivities } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { apply as applyNode } from '../src/index.ts'
 import { en, NS, zh } from '../src/client/locales.ts'
@@ -33,6 +34,10 @@ let killResult: { ok: boolean } = { ok: true }
 
 /** Boot the browser half over a real slot tree that declares the keyed activity slots. */
 async function bench(options: { withAccess?: boolean; provideSession?: boolean } = {}) {
+  observed.length = 0
+  watched.length = 0
+  unwatched.length = 0
+  kills.length = 0
   const ctx = new Context()
   const state = createSnapshotStore<JobsSnapshot>({ rows: {}, observed: {} })
   let grantKill: (() => () => void) | undefined
@@ -53,6 +58,7 @@ async function bench(options: { withAccess?: boolean; provideSession?: boolean }
       'conversation.session.panel.activity.icon': { kind: 'keyed', scope: 'session', inline: true },
       'conversation.session.panel.activity.item.details': { kind: 'keyed', scope: 'session' },
       'conversation.session.panel.activity.item.content': { kind: 'keyed', scope: 'session' },
+      'conversation.session.header.actions': { kind: 'list', scope: 'session' },
     },
   } as never, () => null)
   ctx.provide('jobs', {
@@ -130,6 +136,41 @@ describe('ui-jobs browser half', () => {
     await fiber.dispose()
     expect(ctx.slots.entries('conversation.session.panel.activity.item.details')).toHaveLength(0)
     expect(ctx.slots.entries('conversation.session.panel.activity.item.content')).toHaveLength(0)
+    expect(ctx.slots.entries('conversation.session.header.actions')).toHaveLength(0)
+  })
+
+  it('registers the conditional header fallback action at order 20 and tracks sessionPanelActivities presence', async () => {
+    const { ctx, fiber } = await bench()
+    const headerEntry = ctx.slots.entries('conversation.session.header.actions')
+      .find(entry => entry.options.id === 'background-jobs')
+    expect(headerEntry?.options.order).toBe(20)
+    const face = (headerEntry?.inject as (() => JobsHeaderActionInjected) | undefined)?.()
+    expect(face?.hooks.sessionPanelActive.getSnapshot()).toBe(false)
+
+    const onPanelChange = vi.fn()
+    const offPanel = face!.hooks.sessionPanelActive.subscribe(onPanelChange)
+    const panelFiber = ctx.plugin((scope) => {
+      scope.provide('sessionPanelActivities', { register: () => () => {} } as never)
+    })
+    await panelFiber.await()
+    await vi.waitFor(() => { expect(face!.hooks.sessionPanelActive.getSnapshot()).toBe(true) })
+    expect(onPanelChange).toHaveBeenCalled()
+
+    await panelFiber.dispose()
+    await vi.waitFor(() => { expect(face!.hooks.sessionPanelActive.getSnapshot()).toBe(false) })
+    offPanel()
+
+    const releaseWatch = face!.watchRows(brandString<SessionId>('header-session'))
+    expect(watched).toContain('header-session')
+    releaseWatch()
+    expect(unwatched).toContain('header-session')
+
+    killResult = { ok: true }
+    await expect(face!.kill(brandString<SessionId>('header-session'), brandString<JobId>('bash-9'))).resolves.toBe(true)
+    expect(kills).toContainEqual(['header-session', 'bash-9'])
+
+    await fiber.dispose()
+    expect(ctx.slots.entries('conversation.session.header.actions')).toHaveLength(0)
   })
 
   it('reports a Session\'s jobs as rich activity items while observed, keeps its roster open meanwhile, and respects job/kill access', async () => {

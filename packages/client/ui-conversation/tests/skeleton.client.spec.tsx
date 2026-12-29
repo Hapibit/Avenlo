@@ -339,6 +339,7 @@ function mount(
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
           useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
           useVoiceActive={select => select(false)}
+          useVoiceAvailable={select => select(false)}
           stop={stop}
           hangUpVoice={undefined}
           t={t}

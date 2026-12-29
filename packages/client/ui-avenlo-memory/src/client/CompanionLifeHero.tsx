@@ -48,7 +48,7 @@ import type {
 import { localDay, planMinute, vitalReservePercent } from './lifestyle-helpers.ts'
 import { Meter } from './LifestyleFields.tsx'
 import { filterUserFacingMoodReason, formatFriendlyMemoryError, withOccurrenceKeys } from './ui-helpers.ts'
-import { useCompanionVitalsPoll } from './useCompanionVitalsPoll.ts'
+import { mergeLiveHeroTelemetry, useCompanionVitalsPoll } from './useCompanionVitalsPoll.ts'
 import { CompanionPortrait } from './CompanionPortrait.tsx'
 import css from './CompanionLifeHero.module.css'
 
@@ -208,6 +208,7 @@ export function CompanionLifeHero({
   const mountedRef = useRef(true)
   const unmountControllerRef = useRef<AbortController | null>(null)
   const pendingOpRef = useRef(false)
+  const deferredExternalRefreshRef = useRef(false)
   const mutationSeqRef = useRef(0)
   const heroFetchInFlightRef = useRef(false)
   const budgetHydratedRef = useRef(false)
@@ -271,6 +272,10 @@ export function CompanionLifeHero({
       queueMicrotask(() => {
         queued = false
         if (controller.signal.aborted || !mountedRef.current) return
+        if (pendingOpRef.current) {
+          deferredExternalRefreshRef.current = true
+          return
+        }
         setChangeTick(value => value + 1)
       })
     }, controller.signal)
@@ -304,13 +309,17 @@ export function CompanionLifeHero({
       setHeroSettled(true)
       const mutationClean = mutationSeqRef.current === seqAtStart
       const canHydrateHero = mutationClean || snapshotRef.current === null
-      if (canHydrateHero && heroRes.status === 'fulfilled' && heroRes.value !== undefined) {
+      if (heroRes.status === 'fulfilled' && heroRes.value !== undefined) {
         const nextHero = heroRes.value
-        setSnapshot(nextHero)
-        setAutoScheduleOn(nextHero.autoScheduleEnabled)
-        if (nextHero.teachingStyle !== undefined) setTeachingStyle(nextHero.teachingStyle)
-        if (!budgetHydratedRef.current && readBudget === undefined) {
-          setBudget(prev => ({ ...prev, vibePreset: nextHero.vibePreset }))
+        if (canHydrateHero) {
+          setSnapshot(nextHero)
+          setAutoScheduleOn(nextHero.autoScheduleEnabled)
+          if (nextHero.teachingStyle !== undefined) setTeachingStyle(nextHero.teachingStyle)
+          if (!budgetHydratedRef.current && readBudget === undefined) {
+            setBudget(prev => ({ ...prev, vibePreset: nextHero.vibePreset }))
+          }
+        } else {
+          setSnapshot(previous => mergeLiveHeroTelemetry(previous, nextHero))
         }
       }
       if (mutationClean && budgetRes.status === 'fulfilled' && budgetRes.value !== undefined) {
@@ -365,6 +374,10 @@ export function CompanionLifeHero({
       if (isMounted()) {
         setBusy(false)
         if (isConsolidate) setConsolidating(false)
+        if (deferredExternalRefreshRef.current) {
+          deferredExternalRefreshRef.current = false
+          setChangeTick(value => value + 1)
+        }
       }
     }
   }, [actions?.getLifeHeroSnapshot, busy, t])

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { collectBodyMetricDeltas } from '../src/body-action-transition.ts'
 import {
   applyBodyMeal,
   applyBodyStateAction,
@@ -111,6 +112,7 @@ describe('ported home body projection', () => {
     const now = local(13, 10)
     const initial = initialBodyState(now)
     const baseView = projectBodyState(initial, '2026-11', '2026-11-13', canonical, now)
+    expect(baseView.derived.find(entry => entry.key === 'energy')?.label).toBe('活力')
     expect(baseView.derived.find(entry => entry.key === 'valence')?.label).toBe('愉悦度')
     expect(baseView.derived.find(entry => entry.key === 'dominance')?.label).toBe('从容感')
 
@@ -126,6 +128,12 @@ describe('ported home body projection', () => {
 
     // Calm cools negative states proportionally without resetting straight to 0
     const calmed = applyBodyStateAction(annoyedTwice, 'calm', canonical, now)
+    const calmedView = projectBodyState(calmed, '2026-11', '2026-11-13', canonical, now)
+    const annoyedTwiceView = projectBodyState(annoyedTwice, '2026-11', '2026-11-13', canonical, now)
+    const calmDeltas = collectBodyMetricDeltas(annoyedTwiceView, calmedView)
+    expect(calmDeltas.some(entry => entry.label === '精力')).toBe(false)
+    const energyDelta = calmDeltas.find(entry => entry.key === 'energy')
+    expect(energyDelta?.label).toBe('活力')
     expect(calmed.physiology.anger).toBeCloseTo(annoyedTwice.physiology.anger * 0.35, 6)
     expect(calmed.physiology.anger).toBeGreaterThan(0)
     expect(calmed.physiology.resentment).toBeCloseTo(annoyedTwice.physiology.resentment * 0.65, 6)

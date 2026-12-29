@@ -866,8 +866,12 @@ it('projects each confirmed explicit sleep, waking and feeding action once to th
   for (const status of ['playing', 'ended'] as const) expect(owner.reportPet(pet, { ...action, status }, signal)).toBe('ok')
   await expect(owner.recordPetFeeding(pet, session, generation, action.playbackId, signal)).resolves.toBe(true)
   await expect(owner.recordPetFeeding(pet, session, generation, action.playbackId, signal)).resolves.toBe(false)
+  const sessionlessAction = await owner.playPet(pet, 'meal', ready.appearance.revision, signal)
+  for (const status of ['playing', 'ended'] as const) expect(owner.reportPet(pet, { ...sessionlessAction, status }, signal)).toBe('ok')
+  await expect(owner.recordPetFeeding(pet, null, generation, sessionlessAction.playbackId, signal)).resolves.toBe(true)
+  await expect(owner.recordPetFeeding(pet, null, generation, sessionlessAction.playbackId, signal)).resolves.toBe(false)
   expect(recordPetInteraction.mock.calls.map(call => call.slice(0, 2))).toEqual([
-    [session, 'sleep'], [session, 'wake'], [session, 'feed'],
+    [session, 'sleep'], [session, 'wake'], [session, 'feed'], [null, 'feed'],
   ])
 })
 

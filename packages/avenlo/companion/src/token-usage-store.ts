@@ -80,6 +80,7 @@ ON CONFLICT(day, source, provider, model, estimated) DO UPDATE SET
   updated_at = MAX(updated_at, excluded.updated_at)`
 
 const SQL_SELECT_CURSOR = 'SELECT revision, last_seq FROM token_usage_session_cursor WHERE session_id = ?'
+const SQL_SELECT_ALL_CURSORS = 'SELECT session_id, revision, last_seq FROM token_usage_session_cursor'
 const SQL_INSERT_LIVE_EVENT = 'INSERT OR IGNORE INTO token_usage_live_events (session_id, seq) VALUES (?, ?)'
 const SQL_SELECT_LIVE_EVENTS = 'SELECT seq FROM token_usage_live_events WHERE session_id = ?'
 const SQL_PRUNE_LIVE_EVENTS = 'DELETE FROM token_usage_live_events WHERE session_id = ? AND seq <= ?'
@@ -429,8 +430,27 @@ function normalizeSourceFilter(source?: string): TokenUsageSourceFilter {
 export class TokenUsageStore {
   private readonly listeners = new Set<() => void>()
   private revision = 0
+  private tablesEnsured = false
 
   constructor(private readonly coreDb: AvenloCoreDbPort) {}
+
+  private ensureTablesCached(db: DatabaseSync, prepare: (sql: string) => StatementSync): boolean {
+    if (this.tablesEnsured) return true
+    if (ensureTables(db, prepare)) {
+      this.tablesEnsured = true
+      return true
+    }
+    return false
+  }
+
+  private hasTablesForRead(prepare: (sql: string) => StatementSync): boolean {
+    if (this.tablesEnsured) return true
+    const exists = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_daily'").get() !== undefined
+      && prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_session_cursor'").get() !== undefined
+      && prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_live_events'").get() !== undefined
+    if (exists) this.tablesEnsured = true
+    return exists
+  }
 
   /**
    * Subscribe to local write notifications (coalescing is handled by the Remote stream layer).
@@ -450,6 +470,11 @@ export class TokenUsageStore {
     return this.revision
   }
 
+  /** Emit one coalesced local change notification after batched mutations complete. */
+  notifyChanged(): void {
+    this.emitChanged()
+  }
+
   private emitChanged(): void {
     this.revision += 1
     for (const listener of this.listeners) listener()
@@ -464,7 +489,7 @@ export class TokenUsageStore {
     const sample = normalizeTokenUsageSample(input)
     if (sample === null) return false
     const written = this.coreDb.withImmediateTx((db, prepare) => {
-      if (!ensureTables(db, prepare)) return false
+      if (!this.ensureTablesCached(db, prepare)) return false
       prepare(SQL_UPSERT_DAILY).run(
         sample.day,
         sample.source,
@@ -502,7 +527,7 @@ export class TokenUsageStore {
   ): boolean {
     if (!sessionId.trim() || !Number.isSafeInteger(seq) || seq < 0) return false
     const written = this.coreDb.withImmediateTx((db, prepare) => {
-      if (!ensureTables(db, prepare)) return false
+      if (!this.ensureTablesCached(db, prepare)) return false
       const existing = prepare(SQL_SELECT_CURSOR).get(sessionId) as Record<string, unknown> | undefined
       const prevSeq = existing !== undefined && typeof existing.last_seq === 'number' && Number.isSafeInteger(existing.last_seq)
         ? existing.last_seq
@@ -538,8 +563,7 @@ export class TokenUsageStore {
    */
   getSessionCursor(sessionId: string): TokenUsageSessionCursor | null {
     return this.coreDb.withRead((_db, prepare) => {
-      const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_session_cursor'").get() !== undefined
-      if (!hasTable) return null
+      if (!this.hasTablesForRead(prepare)) return null
       const row = prepare(SQL_SELECT_CURSOR).get(sessionId) as Record<string, unknown> | undefined
       if (row === undefined) return null
       return {
@@ -550,13 +574,35 @@ export class TokenUsageStore {
   }
 
   /**
+   * Batch-read all stored session ingestion cursors in a single SQLite query.
+   * @returns Map from `sessionId` to its stored `{ revision, lastSeq }` cursor.
+   */
+  getAllSessionCursors(): Map<string, TokenUsageSessionCursor> {
+    return this.coreDb.withRead((_db, prepare) => {
+      const out = new Map<string, TokenUsageSessionCursor>()
+      if (!this.hasTablesForRead(prepare)) return out
+      const rows = prepare(SQL_SELECT_ALL_CURSORS).all() as Record<string, unknown>[]
+      for (const row of rows) {
+        const id = typeof row.session_id === 'string' ? row.session_id : ''
+        if (id.length === 0) continue
+        out.set(id, {
+          revision: typeof row.revision === 'string' ? row.revision : '',
+          lastSeq: typeof row.last_seq === 'number' && Number.isSafeInteger(row.last_seq) ? row.last_seq : -1,
+        })
+      }
+      return out
+    }, new Map<string, TokenUsageSessionCursor>())
+  }
+
+  /**
    * Atomically advance a session's ingestion cursor and upsert only events strictly newer than `last_seq`.
    * Prevents live `session/event` listeners and deferred persistence backfills from ever double-counting.
    * @param sessionId - Persisted session identifier.
-   * @param revision - Latest session persistence revision string.
+   * @param revision - Latest normalized session persistence revision string.
    * @param maxSeenSeq - Highest event sequence number observed during this read pass.
    * @param entries - Sequenced token usage samples extracted from newly read events.
    * @param nowMs - Optional write timestamp in Unix milliseconds (defaults to `Date.now()`).
+   * @param opts - Optional notification control (`notify: false` defers to a slice-level notification).
    * @returns Number of newly applied usage samples.
    */
   recordSessionEvents(
@@ -565,10 +611,11 @@ export class TokenUsageStore {
     maxSeenSeq: number,
     entries: readonly SequencedTokenUsageSample[],
     nowMs = Date.now(),
+    opts?: { readonly notify?: boolean | undefined },
   ): number {
     if (!sessionId.trim()) return 0
     const inserted = this.coreDb.withImmediateTx((db, prepare) => {
-      if (!ensureTables(db, prepare)) return 0
+      if (!this.ensureTablesCached(db, prepare)) return 0
       const existing = prepare(SQL_SELECT_CURSOR).get(sessionId) as Record<string, unknown> | undefined
       const prevSeq = existing !== undefined && typeof existing.last_seq === 'number' && Number.isSafeInteger(existing.last_seq)
         ? existing.last_seq
@@ -585,19 +632,9 @@ export class TokenUsageStore {
         if (!Number.isSafeInteger(entry.seq) || entry.seq <= prevSeq || seenLiveSeqs.has(entry.seq)) continue
         const s = entry.sample
         upsert.run(
-          s.day,
-          s.source,
-          s.provider,
-          s.model,
-          s.inputTokens,
-          s.cacheReadTokens,
-          s.cacheWriteTokens,
-          s.outputTokens,
-          s.reasoningTokens,
-          s.totalTokens,
-          s.callCount,
-          s.estimated ? 1 : 0,
-          s.updatedAtMs,
+          s.day, s.source, s.provider, s.model,
+          s.inputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.outputTokens, s.reasoningTokens, s.totalTokens,
+          s.callCount, s.estimated ? 1 : 0, s.updatedAtMs,
         )
         applied += 1
         if (entry.seq > highestSeq) highestSeq = entry.seq
@@ -611,19 +648,36 @@ export class TokenUsageStore {
       }
       return applied
     })
-    if (inserted > 0) this.emitChanged()
+    if (inserted > 0 && opts?.notify !== false) this.emitChanged()
     return inserted
   }
 
   /**
    * Idempotently fold historical rows from `companion_surf_log` (when present in the same SQLite DB)
    * into `source = 'surf', estimated = 1` using a monotonic cursor on `id`.
+   * Checks for new rows via a read-only query first to avoid acquiring a write lock when empty.
    * @param nowMs - Optional fallback timestamp in Unix milliseconds (defaults to `Date.now()`).
+   * @param opts - Optional notification control (`notify: false` defers to a slice-level notification).
    * @returns Number of surf log rows folded into `token_usage_daily`.
    */
-  syncSurfLogRows(nowMs = Date.now()): number {
+  syncSurfLogRows(nowMs = Date.now(), opts?: { readonly notify?: boolean | undefined }): number {
+    const hasNewRows = this.coreDb.withRead((_db, prepare) => {
+      const hasSurf = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'companion_surf_log'").get() !== undefined
+      if (!hasSurf) return false
+      const maxRow = prepare('SELECT MAX(id) AS max_id FROM companion_surf_log').get() as Record<string, unknown> | undefined
+      const maxId = asNumber(maxRow?.max_id)
+      if (maxId <= 0) return false
+      if (!this.hasTablesForRead(prepare)) return true
+      const cursorRow = prepare(SQL_SELECT_CURSOR).get(SURF_LOG_CURSOR_ID) as Record<string, unknown> | undefined
+      const lastId = cursorRow !== undefined && typeof cursorRow.last_seq === 'number' && Number.isSafeInteger(cursorRow.last_seq)
+        ? cursorRow.last_seq
+        : 0
+      return maxId > lastId
+    }, false)
+    if (!hasNewRows) return 0
+
     const synced = this.coreDb.withImmediateTx((db, prepare) => {
-      if (!ensureTables(db, prepare)) return 0
+      if (!this.ensureTablesCached(db, prepare)) return 0
       const hasSurf = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'companion_surf_log'").get() !== undefined
       if (!hasSurf) return 0
       const cursorRow = prepare(SQL_SELECT_CURSOR).get(SURF_LOG_CURSOR_ID) as Record<string, unknown> | undefined
@@ -653,7 +707,7 @@ export class TokenUsageStore {
       }
       return count
     })
-    if (synced > 0) this.emitChanged()
+    if (synced > 0 && opts?.notify !== false) this.emitChanged()
     return synced
   }
 
@@ -674,8 +728,7 @@ export class TokenUsageStore {
     const startDay = shiftCalendarDay(today, -(days - 1))
 
     const allRows = this.coreDb.withRead((_db, prepare) => {
-      const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_daily'").get() !== undefined
-      if (!hasTable) return [] as RawDailyRow[]
+      if (!this.hasTablesForRead(prepare)) return [] as RawDailyRow[]
       const raw = prepare(SQL_SELECT_RANGE_ROWS).all(startDay, today) as Record<string, unknown>[]
       const out: RawDailyRow[] = []
       for (const item of raw) {
@@ -802,20 +855,23 @@ export class TokenUsageStore {
   /**
    * Query exact per-model and per-surface drill-down for one clicked calendar day (`YYYY-MM-DD`).
    * @param day - Valid `YYYY-MM-DD` calendar day string.
+   * @param source - Optional surface filter (`'all'` by default).
    * @returns Totals plus per-model and per-surface breakdowns for that day.
    */
-  queryDayDetail(day: string): TokenUsageDayDetail {
+  queryDayDetail(day: string, source?: TokenUsageSourceFilter): TokenUsageDayDetail {
     if (!isValidCalendarDay(day)) {
       throw new RangeError(`Invalid calendar day: "${day}" (expected YYYY-MM-DD)`)
     }
+    const sourceFilter = normalizeSourceFilter(source)
     const rows = this.coreDb.withRead((_db, prepare) => {
-      const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_daily'").get() !== undefined
-      if (!hasTable) return [] as RawDailyRow[]
+      if (!this.hasTablesForRead(prepare)) return [] as RawDailyRow[]
       const raw = prepare(SQL_SELECT_DAY_ROWS).all(day) as Record<string, unknown>[]
       const out: RawDailyRow[] = []
       for (const item of raw) {
         const parsed = parseRawRow(item)
-        if (parsed !== null) out.push(parsed)
+        if (parsed !== null && (sourceFilter === 'all' || parsed.source === sourceFilter)) {
+          out.push(parsed)
+        }
       }
       return out
     }, [] as RawDailyRow[])

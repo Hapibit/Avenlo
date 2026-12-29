@@ -657,28 +657,28 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     })
     const disposeCore = registerMemoryTools(standardHandle.agent, store, host, lifetime.signal, observe, { toolFilter: 'core' })
 
-    const coreThree = [
+    const coreTools = [
       'avenlo_memory_search',
       'avenlo_memory_remember',
       'avenlo_memory_correct',
-    ]
-    const extendedTools = [
-      'avenlo_memory_index',
-      'avenlo_memory_draft',
-      'avenlo_memory_review',
       'avenlo_memory_forget',
-      'avenlo_recent_note',
+      'avenlo_memory_index',
       'avenlo_memory_study_review',
+      'avenlo_memory_review',
+    ]
+    const chatOnlyTools = [
+      'avenlo_memory_draft',
+      'avenlo_recent_note',
       'avenlo_memory_experience',
     ]
-    for (const toolName of coreThree) {
+    for (const toolName of coreTools) {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeDefined()
     }
-    for (const toolName of extendedTools) {
+    for (const toolName of chatOnlyTools) {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeUndefined()
     }
     disposeCore()
-    for (const toolName of coreThree) {
+    for (const toolName of coreTools) {
       expect(standardHandle.agent.ctx.tools.get(toolName, standardHandle.agent)).toBeUndefined()
     }
 
@@ -689,7 +689,7 @@ describe('Phase 1A Avenlo memory SOTA upgrades', () => {
     })
     const disposeMem = registerMemoryTools(chatHandle.agent, store, host, lifetime.signal, observe, { toolFilter: 'all' })
     const disposeExp = registerExperienceTools(chatHandle.agent, store, host, lifetime.signal, observe)
-    const allRootTools = [...coreThree, ...extendedTools]
+    const allRootTools = [...coreTools, ...chatOnlyTools]
     for (const toolName of allRootTools) {
       expect(chatHandle.agent.ctx.tools.get(toolName, chatHandle.agent)).toBeDefined()
     }

@@ -280,7 +280,8 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<MemoryOverview> {
     this.requireOwner()
     const { combined, view } = this.control(agent, signal)
-    return this.loadOverview(() => this.store.sessionOverview(view, 'all', pendingPage, approvedPage, historyPage, evolutionPage, undefined, combined))
+    const result = await this.loadOverview(() => this.store.sessionOverview(view, 'all', pendingPage, approvedPage, historyPage, evolutionPage, undefined, combined))
+    return { ...result, sessionPolicy: this.store.getSessionPolicy(agent.session.id) }
   }
 
   /**
@@ -302,8 +303,9 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<MemoryOverview> {
     this.requireOwner()
     const { combined, view } = this.control(agent, signal)
-    return this.loadOverview(() =>
+    const result = await this.loadOverview(() =>
       this.store.sessionOverview(view, filter, pendingPage, approvedPage, historyPage, evolutionPage, query, combined))
+    return { ...result, sessionPolicy: this.store.getSessionPolicy(agent.session.id) }
   }
 
   /**

@@ -344,10 +344,11 @@ export async function executePetInteraction(
   live: () => boolean,
   signal: AbortSignal,
 ): Promise<boolean> {
-  if (!live() || !host.moodEnabled()) return false
+  if (!live()) return false
   if (session !== null && !host.isSessionAttached(session)) return false
   if (!Object.hasOwn(PET_INTERACTION_SPECS, action)) return false
   const spec = PET_INTERACTION_SPECS[action]
+  if (spec.kind === 'mood' && !host.moodEnabled()) return false
   const now = Date.now()
   if (spec.kind === 'mood' && spec.cooldownMs !== undefined && now - host.state.lastPettingAt < spec.cooldownMs) {
     return false

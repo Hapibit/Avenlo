@@ -238,6 +238,14 @@ describe('avenlo/silent-changed event contract', () => {
       signal: sig,
     })
     expect(moodToolRes.isError).toBe(false)
+    const vitalsToolRes = await executeSingleTool(ctx, {
+      name: 'avenlo_companion_vitals',
+      callId: ToolCallId('ev-vitals-ok'),
+      arguments: { event: 'drank' },
+      agent,
+      signal: sig,
+    })
+    expect(vitalsToolRes.isError).toBe(false)
     adapter.nextToolCall = {
       name: 'avenlo_companion_growth',
       arguments: { action: 'add', text: '回答前先给出核心要点' },
@@ -248,6 +256,7 @@ describe('avenlo/silent-changed event contract', () => {
     expect(updatedEvents.slice(countBeforeTools)).toEqual([
       { kind: 'persona' },
       { kind: 'mood' },
+      { kind: 'vitals' },
       { kind: 'growth' },
     ])
 

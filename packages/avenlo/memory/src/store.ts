@@ -67,7 +67,7 @@ export class MemoryStore {
     private readonly onMemoryUpdated?: (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => void,
     resolveEmbedding?: () => ResolvedMemoryEmbedding, private readonly cueBuffer?: CueBuffer, onCueChanged?: () => void,
   ) {
-    this.sessionPolicyRegistry = new SessionPolicyRegistry(undefined, {
+    this.sessionPolicyRegistry = new SessionPolicyRegistry(() => { this.revisionHub.notify() }, {
       coreDb,
       onError: (error) => { this.debugLogger?.('avenlo-memory: persist session lens failed: %s', error instanceof Error ? error.message : error) },
     })
@@ -143,9 +143,7 @@ export class MemoryStore {
   /** 恢复当前会话中被临时忽略的记忆条目。 */
   unmuteRecordForSession(sid: SessionId, id: MemoryId): SessionMemoryPolicy { return this.sessionPolicyRegistry.unmuteRecord(sid, id) }
   /** 清理会话临时内存策略；默认同时删除已持久化透镜（`keepPersistedLens` 仅释放内存，供会话销毁后重开恢复）。 */
-  clearSessionPolicy(sessionId: SessionId, options?: { readonly keepPersistedLens?: boolean }): void {
-    this.sessionPolicyRegistry.clear(sessionId, options)
-  }
+  clearSessionPolicy(sid: SessionId, opts?: { readonly keepPersistedLens?: boolean }): void { this.sessionPolicyRegistry.clear(sid, opts) }
   /** 为 AI 召回、工具操作与上下文投影附加当前会话临时策略（保留调用方显式值，缺省时补齐会话策略）。 */
   applySessionPolicyToView(view: MemoryView): MemoryView {
     const applied = this.sessionPolicyRegistry.applyToView(view)
@@ -295,6 +293,7 @@ export class MemoryStore {
   async stageAutonomousRecoveryDraft(
     input: AutonomousRecoveryDraftInput, view: MemoryView, signal?: AbortSignal, beforeCommit?: () => void,
   ): Promise<MemoryDraft | undefined> {
+    if (view.lens === 'incognito' || this.sessionPolicyRegistry.isIncognito(view.sessionId)) return undefined
     const promotionState = { promoted: false }
     const staged = await stageAutonomousRecoveryDraftInStore({
       input, view, resolveView: v => this.resolve(v),
@@ -861,18 +860,20 @@ export class MemoryStore {
   }
   /** 记录根会话真实用户消息或 ASR 的情境线索至 `cues.json`。 */
   async recordUserCue(sessionId: SessionId, seq: number, text: string, signal?: AbortSignal): Promise<MemoryCue | undefined> {
-    return this.cueBuffer?.recordUserMessage(sessionId, seq, text, signal)
+    return this.sessionPolicyRegistry.isIncognito(sessionId) ? undefined : this.cueBuffer?.recordUserMessage(sessionId, seq, text, signal)
   }
   /** 记录桌宠自由聊等轻量对话的情境线索至 `cues.json`。 */
   async recordEphemeralCue(
     payload: Parameters<CueBuffer['recordEphemeralCue']>[0], signal?: AbortSignal,
   ): Promise<MemoryCue | undefined> {
+    if (payload.sessionId !== undefined && this.sessionPolicyRegistry.isIncognito(payload.sessionId)) return undefined
     return this.cueBuffer?.recordEphemeralCue(payload, signal)
   }
   /** 记录根会话共创工具调用的情境线索。 */
   async recordToolCue(
     sessionId: SessionId, seq: number, toolName: string, rawArgs: unknown, signal?: AbortSignal,
   ): Promise<MemoryCue | undefined> {
+    if (this.sessionPolicyRegistry.isIncognito(sessionId)) return undefined
     return this.cueBuffer?.recordToolCollaboration(sessionId, seq, toolName, rawArgs, signal)
   }
   /** 记录压缩折叠事件序号对未巩固线索的覆盖状态。 */
@@ -888,9 +889,7 @@ export class MemoryStore {
   /** 读取顶栏胶囊所需的未巩固线索统计与轻提示标记。 */
   getCueStatus(sessionId?: string): MemoryCueStatus { return this.cueBuffer?.getStatus(sessionId) ?? { count: 0, shouldPrompt: false } }
   /** 忽略当前会话或全局的未巩固线索整理提示。 */
-  async dismissCuePrompt(sessionId?: string, signal?: AbortSignal): Promise<void> {
-    return this.cueBuffer?.dismissPrompt(sessionId, signal)
-  }
+  async dismissCuePrompt(sid?: string, signal?: AbortSignal): Promise<void> { return this.cueBuffer?.dismissPrompt(sid, signal) }
   /** 将指定线索标记为已完成巩固，并可选记录当日做梦日期。 */
   async markCuesConsolidated(
     cueIds: readonly string[], options?: { sessionId?: string; dreamDay?: string }, signal?: AbortSignal,
@@ -901,6 +900,7 @@ export class MemoryStore {
   ): { readonly items: readonly MemoryPetDigestItem[]; readonly nextStaleAt: number } {
     return buildPetDigestSnapshot({
       approvedRecords: this.listApproved(), memories: this.memories, preferences: this.preferences.items, now,
+      isIncognitoSession: sid => this.sessionPolicyRegistry.isIncognito(sid),
       ...pickDefined({ unconsolidatedCues: this.cueBuffer?.listUnconsolidated(), options }),
     })
   }

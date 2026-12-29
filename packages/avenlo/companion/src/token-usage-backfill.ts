@@ -21,7 +21,12 @@ interface SessionPersistenceReadHandlePort {
 }
 
 interface SessionPersistenceSnapshotLike {
-  readonly header?: { readonly id?: string } | undefined
+  readonly header?: {
+    readonly id?: string
+    readonly createdAt?: number
+    readonly updatedAt?: number
+  } | undefined
+  readonly formatStatus?: string | undefined
   readonly revision?: string | undefined
 }
 
@@ -82,6 +87,51 @@ export function extractSessionEventTokenSample(
 }
 
 const READ_CHUNK_SIZE = 512
+const MAX_FAILED_REVISIONS = 4096
+const FILE_REVISION_PREFIX_RE = /^(\d+:\d+:\d+:\d+:\d+):.+$/u
+const FILE_REVISION_MTIME_RE = /^\d+:\d+:\d+:(\d+):\d+(?::.+)?$/u
+
+/**
+ * Strip any trailing `:corpusDigest` suffix appended to historical session file revisions
+ * (`dev:ino:size:mtimeNs:ctimeNs:<corpusDigest>`) so writes to unrelated sessions do not
+ * invalidate unchanged historical session cursors.
+ * @param revision - Raw persistence revision string returned by `sessionPersistence.list()` or `stat()`.
+ * @returns Stable per-file revision string suitable for cursor comparison and persistence.
+ */
+export function normalizeBackfillRevision(revision: string): string {
+  const match = FILE_REVISION_PREFIX_RE.exec(revision)
+  return match?.[1] ?? revision
+}
+
+function extractSummaryRecencyNs(summary: SessionPersistenceSnapshotLike | undefined): bigint {
+  if (summary === undefined) return 0n
+  if (typeof summary.revision === 'string') {
+    const match = FILE_REVISION_MTIME_RE.exec(summary.revision)
+    if (match?.[1] !== undefined) return BigInt(match[1])
+  }
+  const updatedAt = summary.header?.updatedAt
+  if (typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0) {
+    return BigInt(Math.trunc(updatedAt)) * 1_000_000n
+  }
+  const createdAt = summary.header?.createdAt
+  if (typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0) {
+    return BigInt(Math.trunc(createdAt)) * 1_000_000n
+  }
+  return 0n
+}
+
+function rememberFailedRevision(
+  failedRevisions: Map<string, string> | undefined,
+  sessionId: string,
+  revision: string,
+): void {
+  if (failedRevisions === undefined || revision.length === 0) return
+  if (failedRevisions.size >= MAX_FAILED_REVISIONS && !failedRevisions.has(sessionId)) {
+    const oldest = failedRevisions.keys().next()
+    if (!oldest.done) failedRevisions.delete(oldest.value)
+  }
+  failedRevisions.set(sessionId, revision)
+}
 
 function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => {
@@ -98,12 +148,12 @@ export interface BackfillPassResult {
 
 /**
  * Incrementally backfill historical persisted sessions into {@link TokenUsageStore}.
- * Skips sessions whose `revision` already matches the cursor, skips fork-inherited prefixes
- * (`handle.inheritedEventCount`) to avoid double-counting branched sessions, and stops cleanly
- * when `maxDurationMs` expires so UI reads never stall.
+ * Batch-loads all cursors up front, normalizes historical `fileRevision:corpusDigest` tokens,
+ * scans newest sessions first, skips fork-inherited prefixes (`handle.inheritedEventCount`),
+ * remembers corrupt/unsupported revisions, and emits at most one coalesced notification per pass.
  * @param ctx - Cordis context providing the optional `sessionPersistence` service and logger.
  * @param store - Target token usage store to receive ingested session samples.
- * @param options - Optional abort signal and per-pass wall-clock duration budget.
+ * @param options - Optional abort signal, duration budget, failed-revision cache, and notification flag.
  * @returns Counts of scanned sessions, ingested events, and whether more sessions remain.
  */
 export async function backfillPersistedSessions(
@@ -112,6 +162,8 @@ export async function backfillPersistedSessions(
   options: {
     readonly signal?: AbortSignal | undefined
     readonly maxDurationMs?: number | undefined
+    readonly failedRevisions?: Map<string, string> | undefined
+    readonly notify?: boolean | undefined
   } = {},
 ): Promise<BackfillPassResult> {
   const persistence = readSessionPersistencePort(ctx)
@@ -122,10 +174,6 @@ export async function backfillPersistedSessions(
   if (signal?.aborted) {
     return { scannedSessions: 0, ingestedEvents: 0, hasMore: true }
   }
-  const deadlineMs = options.maxDurationMs !== undefined && Number.isFinite(options.maxDurationMs) && options.maxDurationMs > 0
-    ? Date.now() + options.maxDurationMs
-    : Number.POSITIVE_INFINITY
-
   let summaries: readonly SessionPersistenceSnapshotLike[]
   try {
     summaries = await persistence.list(signal ? { signal } : undefined)
@@ -136,32 +184,70 @@ export async function backfillPersistedSessions(
     return { scannedSessions: 0, ingestedEvents: 0, hasMore: false }
   }
 
+  // Compute the slice deadline after `persistence.list()` finishes and require >= 1 scanned
+  // session before stopping early so slow disks always make guaranteed forward progress.
+  const deadlineMs = options.maxDurationMs !== undefined && Number.isFinite(options.maxDurationMs) && options.maxDurationMs > 0
+    ? Date.now() + options.maxDurationMs
+    : Number.POSITIVE_INFINITY
+
+  const ordered = summaries
+    .map((summary, index) => ({ summary, index, recencyNs: extractSummaryRecencyNs(summary) }))
+    .sort((a, b) => (b.recencyNs > a.recencyNs ? 1 : b.recencyNs < a.recencyNs ? -1 : a.index - b.index))
+  const cursors = store.getAllSessionCursors()
+  const failedRevisions = options.failedRevisions
+
   let scannedSessions = 0
   let ingestedEvents = 0
+  let hasMore = false
 
-  for (let i = 0; i < summaries.length; i += 1) {
-    if (signal?.aborted || Date.now() >= deadlineMs) {
-      return { scannedSessions, ingestedEvents, hasMore: true }
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (signal?.aborted) {
+      hasMore = true
+      break
     }
-    const summary = summaries[i]
+    const summary = ordered[i]?.summary
     const sessionId = typeof summary?.header?.id === 'string' ? summary.header.id : ''
     if (sessionId.length === 0) continue
 
-    const cursor = store.getSessionCursor(sessionId)
-    let revision = typeof summary?.revision === 'string' ? summary.revision : ''
-    if (revision.length === 0 && typeof persistence.stat === 'function') {
+    const cursor = cursors.get(sessionId) ?? null
+    let rawRevision = typeof summary?.revision === 'string' ? summary.revision : ''
+    if (rawRevision.length > 0) {
+      const preNormalized = normalizeBackfillRevision(rawRevision)
+      if (cursor !== null && normalizeBackfillRevision(cursor.revision) === preNormalized) {
+        continue
+      }
+      if (failedRevisions?.get(sessionId) === preNormalized) {
+        continue
+      }
+    }
+    if (scannedSessions > 0 && Date.now() >= deadlineMs) {
+      hasMore = true
+      break
+    }
+    if (rawRevision.length === 0 && typeof persistence.stat === 'function') {
       try {
         const stat = await persistence.stat(sessionId, signal ? { signal } : undefined)
         if (stat !== null && stat !== undefined && typeof stat.revision === 'string') {
-          revision = stat.revision
+          rawRevision = stat.revision
         }
       } catch (error: unknown) {
-        if (signal?.aborted) return { scannedSessions, ingestedEvents, hasMore: true }
+        if (signal?.aborted) {
+          hasMore = true
+          break
+        }
         ctx.logger.debug('avenlo-token-usage: sessionPersistence.stat(%s) skipped: %s', sessionId, error)
       }
     }
 
-    if (cursor !== null && revision.length > 0 && cursor.revision === revision) {
+    const revision = normalizeBackfillRevision(rawRevision)
+    if (cursor !== null && revision.length > 0 && normalizeBackfillRevision(cursor.revision) === revision) {
+      continue
+    }
+    if (revision.length > 0 && failedRevisions?.get(sessionId) === revision) {
+      continue
+    }
+    if (summary?.formatStatus === 'corrupt' || summary?.formatStatus === 'unsupported') {
+      rememberFailedRevision(failedRevisions, sessionId, revision)
       continue
     }
 
@@ -188,12 +274,17 @@ export async function backfillPersistedSessions(
       }
 
       if (!signal?.aborted) {
-        const applied = store.recordSessionEvents(sessionId, revision, maxSeenSeq, samples)
+        const applied = store.recordSessionEvents(sessionId, revision, maxSeenSeq, samples, Date.now(), { notify: false })
+        failedRevisions?.delete(sessionId)
         ingestedEvents += applied
         scannedSessions += 1
       }
     } catch (error: unknown) {
-      if (signal?.aborted) return { scannedSessions, ingestedEvents, hasMore: true }
+      if (signal?.aborted) {
+        hasMore = true
+        break
+      }
+      rememberFailedRevision(failedRevisions, sessionId, revision)
       ctx.logger.debug('avenlo-token-usage: backfill session %s skipped: %s', sessionId, error)
     } finally {
       if (handle !== undefined) {
@@ -210,5 +301,8 @@ export async function backfillPersistedSessions(
     }
   }
 
-  return { scannedSessions, ingestedEvents, hasMore: false }
+  if (ingestedEvents > 0 && options.notify !== false) {
+    store.notifyChanged()
+  }
+  return { scannedSessions, ingestedEvents, hasMore }
 }

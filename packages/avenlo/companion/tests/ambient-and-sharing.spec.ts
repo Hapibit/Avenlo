@@ -16,6 +16,7 @@ import { checkNoCredentialRetention } from '../src/growth-retention.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule } from '../src/life.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { streamLifestyleChanges, waitForObserverChange } from '../src/remote-extra-ops.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class IdleAdapter extends LlmAdapter {
@@ -223,6 +224,125 @@ it('pushes cross-slot watchAmbient updates via 60_000ms timer without disk write
     const abortedNext = iter.next()
     streamAbort.abort(new Error('ambient timer cleanup'))
     await expect(abortedNext).rejects.toThrow('ambient timer cleanup')
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers + 1)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('pushes passive 60_000ms timer updates on watchLifestyle and watchExpression with dedup and clean abort', async () => {
+  const root = await makeTempDir()
+  vi.stubEnv('DSH_HOME', root)
+
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(TestSessionQueryEngine)
+  await ctx.plugin(PluginState)
+  ctx.llm.registerAdapter(['mock'], new IdleAdapter())
+  await ctx.plugin(companion)
+
+  const owner = asOwner(ctx, { kind: 'owner' }).avenloCompanionUi
+  vi.useFakeTimers()
+  try {
+    const targetDate = new Date(Date.now() + 2 * 86_400_000)
+    targetDate.setHours(10, 0, 0, 0)
+    const startMs = targetDate.getTime()
+    const pad2 = (n: number) => String(n).padStart(2, '0')
+    const month = `${targetDate.getFullYear()}-${pad2(targetDate.getMonth() + 1)}`
+    const day = `${month}-${pad2(targetDate.getDate())}`
+    vi.setSystemTime(startMs)
+    await ctx.avenloCompanion.recordPetInteraction(null, 'sleep', signal())
+    await owner.actBody('comfort', day, signal())
+
+    const baselineTimers = vi.getTimerCount()
+    const lifeAbort = new AbortController()
+    const exprAbort = new AbortController()
+    const lifeIter = owner.watchLifestyle(day, month, lifeAbort.signal)[Symbol.asyncIterator]()
+    const exprIter = owner.watchExpression(exprAbort.signal)[Symbol.asyncIterator]()
+
+    const firstLife = await lifeIter.next()
+    if (firstLife.done) throw new Error('expected initial lifestyle frame')
+    const initialSleepiness = firstLife.value.body.physical.sleepiness
+
+    const firstExpr = await exprIter.next()
+    if (firstExpr.done) throw new Error('expected initial expression frame')
+    expect(firstExpr.value.moodLabel).not.toBe('平静')
+
+    // Unchanged 60s tick (still same mood label) must NOT emit a duplicate expression frame
+    let exprEmittedEarly = false
+    const nextExprPromise = exprIter.next().then((res) => {
+      exprEmittedEarly = true
+      return res
+    })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(exprEmittedEarly).toBe(false)
+
+    // Advancing clock by 2 hours + one 60s tick pushes updated settled physical sleepiness on watchLifestyle
+    const nextLifePromise = lifeIter.next()
+    vi.setSystemTime(startMs + 2 * 3_600_000)
+    await vi.advanceTimersByTimeAsync(60_000)
+    const tickedLife = await nextLifePromise
+    if (tickedLife.done) throw new Error('expected timer-driven lifestyle frame')
+    expect(tickedLife.value.body.physical.sleepiness).toBeGreaterThan(initialSleepiness)
+
+    // Advancing clock past 24h mood decay + one 60s tick emits decayed '平静' on watchExpression
+    vi.setSystemTime(startMs + 25 * 3_600_000)
+    await vi.advanceTimersByTimeAsync(60_000)
+    const decayedExpr = await nextExprPromise
+    if (decayedExpr.done) throw new Error('expected decayed expression frame')
+    expect(decayedExpr.value).toEqual({ silent: false, moodLabel: '平静' })
+
+    const abortedLife = lifeIter.next()
+    const abortedExpr = exprIter.next()
+    lifeAbort.abort(new Error('lifestyle stream closed'))
+    exprAbort.abort(new Error('expression stream closed'))
+    await expect(abortedLife).rejects.toThrow('lifestyle stream closed')
+    await expect(abortedExpr).rejects.toThrow('expression stream closed')
+
+    // Pure streamLifestyleChanges dedup check: unchanged 60s ticks skip emission, visual changes and revision bumps emit
+    let revision = 0
+    const observers = new Set<() => void>()
+    let snapshot = structuredClone(firstLife.value)
+    snapshot.body.physical.sleepiness = 0.25
+    const unitAbort = new AbortController()
+    const unitIter = streamLifestyleChanges({
+      signal: unitAbort.signal,
+      readCurrent: () => snapshot,
+      readRevision: () => revision,
+      waitForChange: (version, waitSignal) => waitForObserverChange(observers, () => revision, version, waitSignal),
+    })[Symbol.asyncIterator]()
+    expect((await unitIter.next()).done).toBe(false)
+
+    let unitEmitted = false
+    const unitNext = unitIter.next().then((res) => {
+      unitEmitted = true
+      return res
+    })
+    // Sub-percent float noise does not spam UI
+    snapshot = structuredClone(snapshot)
+    snapshot.body.physical.sleepiness = Math.min(1, snapshot.body.physical.sleepiness + 0.0005)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(unitEmitted).toBe(false)
+
+    // Crossing a displayed percentage boundary emits on the next 60s tick
+    snapshot = structuredClone(snapshot)
+    snapshot.body.physical.sleepiness = Math.min(1, snapshot.body.physical.sleepiness + 0.05)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(unitEmitted).toBe(true)
+    const visualFrame = await unitNext
+    if (visualFrame.done) throw new Error('expected visual-change frame')
+    expect(visualFrame.value.body.physical.sleepiness).toBeCloseTo(snapshot.body.physical.sleepiness, 10)
+
+    // Revision bump emits immediately even when visual fingerprint is unchanged
+    const revNext = unitIter.next()
+    revision += 1
+    for (const notify of observers) notify()
+    expect((await revNext).done).toBe(false)
+
+    const unitAborted = unitIter.next()
+    unitAbort.abort(new Error('unit lifestyle closed'))
+    await expect(unitAborted).rejects.toThrow('unit lifestyle closed')
     expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers + 1)
   } finally {
     vi.useRealTimers()

@@ -1,8 +1,9 @@
 /** 会话临时记忆策略、工作区代码锚点活性/槽位缓存、变更订阅中心与写校验辅助。 */
 
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
+import { voiceOriginSessionId } from './cues.ts'
 import { parseProceduralSkillSpec, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
 import { evictMapHead, pickDefined } from './internal-helpers.ts'
@@ -269,6 +270,18 @@ export class SessionPolicyRegistry {
   }
 
   /**
+   * 检查指定会话（含语音隔离桶来源根会话）是否处于无痕记忆模式。
+   * @param sessionId - 会话标识或语音线索桶会话标识。
+   * @returns 当前或持久化记忆透镜为 `incognito` 时返回 `true`。
+   */
+  isIncognito(sessionId: SessionId | string): boolean {
+    const sid = SessionId(String(sessionId))
+    if (this.getPolicy(sid).lens === 'incognito') return true
+    const origin = voiceOriginSessionId(String(sessionId))
+    return origin !== undefined && this.getPolicy(origin).lens === 'incognito'
+  }
+
+  /**
    * 切换指定会话的临时记忆滤镜模式（`'full' | 'workspace' | 'incognito'`）。
    * @param sessionId - 会话标识。
    * @param lens - 目标滤镜模式。
@@ -280,10 +293,10 @@ export class SessionPolicyRegistry {
       throw new Error('memory: invalid session memory lens')
     }
     const existing = this.sessionPolicies.get(sessionId)
-    this.bumpEpoch()
     if (lens === 'full' && (existing === undefined || existing.mutedIds.size === 0)) {
       this.sessionPolicies.delete(sessionId)
       this.recordLens(sessionId, lens)
+      this.bumpEpoch()
       return { lens: 'full', mutedIds: [] }
     }
     const next = existing ?? { lens: 'full', mutedIds: new Set<MemoryId>() }
@@ -292,6 +305,7 @@ export class SessionPolicyRegistry {
     this.sessionPolicies.set(sessionId, next)
     this.evictOldestIfNeeded()
     this.recordLens(sessionId, lens)
+    this.bumpEpoch()
     return { lens: next.lens, mutedIds: [...next.mutedIds] }
   }
 
@@ -325,11 +339,12 @@ export class SessionPolicyRegistry {
     const existing = this.sessionPolicies.get(sessionId)
     if (existing === undefined) return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
     const removed = existing.mutedIds.delete(id)
-    if (removed) this.bumpEpoch()
     if (existing.lens === 'full' && existing.mutedIds.size === 0) {
       this.sessionPolicies.delete(sessionId)
+      if (removed) this.bumpEpoch()
       return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
     }
+    if (removed) this.bumpEpoch()
     return resolveSessionPolicy({ lens: existing.lens, mutedIds: [...existing.mutedIds] }, this.persistedLenses.get(sessionId))
   }
 

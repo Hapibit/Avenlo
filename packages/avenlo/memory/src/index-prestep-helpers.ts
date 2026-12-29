@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import { createBM25Index } from './bm25.ts'
+import { computeBM25SingleTermIdf, createBM25ScoredIndex } from './bm25.ts'
 import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
@@ -16,6 +16,7 @@ import {
   computeAdoptedMemoryIds, computeAdoptionBlameWeights, type CausalOutcomeTracker, type RetrievalFeedbackKind,
 } from './retrieval-harness.ts'
 import type { MemoryStore } from './store.ts'
+import { isSessionSource } from './store-evolution.ts'
 import { expandRecallQuery } from './store-recall-bm25.ts'
 import { isAgentInReadOnlyPlanMode, isLiveNonSubagentRoot } from './subagent-bridge.ts'
 export { isAgentInReadOnlyPlanMode }
@@ -134,13 +135,51 @@ export function schedulePreStepUsagePromotion(params: {
 }
 
 /**
- * 仅在已送达 `<core_memory>` 的小集合内做扩展 BM25 与个人事实槽位关键词匹配，避免 `pre-step` 在已跑过混合召回后重复全库 `store.search`。
+ * 收集当前轮次已进入模型可见上下文（核心记忆、历史已召回记忆、当前对话窗口原话、或近期已召回文本去重集）的记忆 ID，
+ * 仅用于四态元认知门控证据核验，不改变 `<recalled_memory>` 的去重与注入策略。
+ * @param params - 当前会话 ID、可见消息序号、活跃记忆、已送达核心/召回 ID 与近期已召回文本集合。
+ * @returns 已在模型上下文内可见的去重记忆 ID 集合。
+ */
+export function collectInContextEpistemicIds(params: {
+  readonly sessionId: SessionId
+  readonly visibleSeqs: ReadonlySet<number>
+  readonly approvedRecords: readonly MemoryRecord[]
+  readonly deliveredCoreIds: ReadonlySet<MemoryId>
+  readonly deliveredRecalledIds?: ReadonlySet<MemoryId> | undefined
+  readonly recentRecalledTexts?: ReadonlySet<string> | undefined
+}): ReadonlySet<MemoryId> {
+  const { sessionId, visibleSeqs, approvedRecords, deliveredCoreIds, deliveredRecalledIds, recentRecalledTexts } = params
+  const ids = new Set<MemoryId>(deliveredCoreIds)
+  if (deliveredRecalledIds !== undefined) {
+    for (const id of deliveredRecalledIds) ids.add(id)
+  }
+  for (const record of approvedRecords) {
+    if (ids.has(record.id) || record.mastery === 'mastered' || record.mastery === 'resolved') continue
+    const inCurrentWindow = isSessionSource(record.source)
+      && record.source.sessionId === sessionId
+      && record.source.seqs.some(seq => visibleSeqs.has(seq))
+    if (inCurrentWindow) {
+      ids.add(record.id)
+      continue
+    }
+    if (recentRecalledTexts !== undefined && recentRecalledTexts.size > 0) {
+      const trimmed = record.text.trim()
+      if (recentRecalledTexts.has(trimmed) || recentRecalledTexts.has(`[historical] ${trimmed}`)) {
+        ids.add(record.id)
+      }
+    }
+  }
+  return ids
+}
+
+/**
+ * 仅在已送达 `<core_memory>` 或模型上下文可见集合内做扩展 BM25 与个人事实槽位关键词匹配，避免 `pre-step` 重复全库 `store.search`。
  * @param store - 记忆存储。
- * @param deliveredIds - 已送达核心记忆 ID 集合。
+ * @param deliveredIds - 已送达核心或上下文可见记忆 ID 集合。
  * @param view - 当前记忆视图。
  * @param query - 本轮用户查询。
  * @param limit - 最多返回条数。
- * @returns 命中的已送达核心记录列表。
+ * @returns 命中的已送达或上下文可见记录列表。
  */
 export function matchDeliveredCoreRecords(
   store: MemoryStore,
@@ -148,16 +187,21 @@ export function matchDeliveredCoreRecords(
   view: MemoryView,
   query: string,
   limit = 4,
+  corpusSize?: number,
 ): MemoryRecord[] {
   if (deliveredIds.size === 0 || query.trim().length < 2) return []
   const delivered: MemoryRecord[] = []
   for (const id of deliveredIds) {
     const rec = store.get(id, view)
-    if (rec !== undefined) delivered.push(rec)
+    if (rec !== undefined && rec.mastery !== 'mastered' && rec.mastery !== 'resolved') delivered.push(rec)
   }
   if (delivered.length === 0) return []
-  const bm25 = createBM25Index(delivered.map(record => ({ record, content: record.text })))
-  const matched = bm25(expandRecallQuery(query) ?? query).slice(0, limit).map(entry => entry.record)
+  const minLexicalScore = resolveLowEvidenceLexicalThreshold(corpusSize ?? delivered.length)
+  const bm25 = createBM25ScoredIndex(delivered.map(record => ({ record, content: record.text })))
+  const matched = bm25(expandRecallQuery(query) ?? query)
+    .filter(entry => entry.lexicalScore >= minLexicalScore)
+    .slice(0, limit)
+    .map(entry => entry.document.record)
   const seen = new Set(matched.map(record => record.id))
   for (const record of delivered) {
     if (matched.length >= limit) break
@@ -209,12 +253,26 @@ export function settleTurnEndFeedbackAndPromotion(params: {
 }
 
 /**
+ * 按当前可见有效记忆语料规模动态校准未归一化词法最低门槛：
+ * 小库因 `smoothedDocs = Math.max(N, 3)` 压低单唯一词项 IDF，按 `min(1.2, singleTermIdf * 0.75)` 缩放；
+ * 未提供语料规模或大库回落至 `LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD`（`1.2`）。
+ * @param corpusSize - 可选当前可见有效记忆条数。
+ * @returns 当前语料对应的未归一化词法证据阈值。
+ */
+export function resolveLowEvidenceLexicalThreshold(corpusSize?: number): number {
+  if (corpusSize === undefined || !Number.isFinite(corpusSize) || corpusSize <= 0) {
+    return LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD
+  }
+  return Math.min(LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD, computeBM25SingleTermIdf(corpusSize) * 0.75)
+}
+
+/**
  * 解析 `pre-step` 元认知门控所需的最高命中分与低证据弃权阈值：
- * 优先校验未归一化 `topRawLexicalScore`（阈值 `1.2`）与可选 `topSemanticScore`（阈值 `0.45`）——
- * 任一通道达标即放行，两者均偏弱时强制保留未归一化低分以防 `baseFactor = 0.5` 归一化击穿 `LOW_EVIDENCE_ABSTAIN`；
+ * 优先校验未归一化 `topRawLexicalScore`（按语料规模动态校准，大库封顶 `1.2`）与可选 `topSemanticScore`（阈值 `0.45`）——
+ * 任一通道达标或已有已送达/同窗上下文命中即放行，两者均偏弱时强制保留未归一化低分以防 `baseFactor = 0.5` 归一化击穿 `LOW_EVIDENCE_ABSTAIN`；
  * 二者均缺失时安全回退至 `topScore`（`0.05`）。
  * @param recalledOutcome - 本轮预召回结果（含命中 ID、可选 `topScore`、`topRawLexicalScore` 与 `topSemanticScore`）。
- * @param options - 可选证据判定覆盖；`personalFactEvidence` 为 `true` 时已命中个人事实槽位关键词，不再因小语料原始 BM25 分偏低而弃权。
+ * @param options - 可选证据判定覆盖（个人事实槽位命中、当前有效语料条数与已送达上下文命中标记）。
  * @returns 传入 `buildPreStepEnrichment` 的 `topHitScore` 与 `minHitScore`；无命中时返回空对象。
  */
 export function resolvePreStepAbstainScore(recalledOutcome: {
@@ -222,23 +280,31 @@ export function resolvePreStepAbstainScore(recalledOutcome: {
   readonly topScore?: number | undefined
   readonly topRawLexicalScore?: number | undefined
   readonly topSemanticScore?: number | undefined
-}, options?: { readonly personalFactEvidence?: boolean | undefined }): { readonly topHitScore?: number; readonly minHitScore?: number } {
+}, options?: {
+  readonly personalFactEvidence?: boolean | undefined
+  readonly corpusSize?: number | undefined
+  readonly groundedContextHit?: boolean | undefined
+}): { readonly topHitScore?: number; readonly minHitScore?: number } {
+  const lexicalThreshold = resolveLowEvidenceLexicalThreshold(options?.corpusSize)
+  if (options?.groundedContextHit === true) {
+    return { topHitScore: lexicalThreshold, minHitScore: lexicalThreshold }
+  }
   if (recalledOutcome.ids.length === 0) return {}
   if (options?.personalFactEvidence === true) {
-    return { topHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+    return { topHitScore: lexicalThreshold, minHitScore: lexicalThreshold }
   }
   const lex = recalledOutcome.topRawLexicalScore
   const sem = recalledOutcome.topSemanticScore
   const hasLex = typeof lex === 'number' && Number.isFinite(lex)
   const hasSem = typeof sem === 'number' && Number.isFinite(sem)
-  if (hasLex && lex >= LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD) {
-    return { topHitScore: lex, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  if (hasLex && lex >= lexicalThreshold) {
+    return { topHitScore: lex, minHitScore: lexicalThreshold }
   }
   if (hasSem && sem >= LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD) {
     return { topHitScore: sem, minHitScore: LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD }
   }
   if (hasLex) {
-    return { topHitScore: lex, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+    return { topHitScore: lex, minHitScore: lexicalThreshold }
   }
   if (hasSem) {
     return { topHitScore: sem, minHitScore: LOW_EVIDENCE_RAW_SEMANTIC_THRESHOLD }
@@ -265,6 +331,8 @@ export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
   readonly turnId?: string | undefined
   readonly workspaceName?: string | undefined
   readonly personalFactEvidence?: boolean | undefined
+  readonly corpusSize?: number | undefined
+  readonly groundedContextHit?: boolean | undefined
   readonly recalledOutcome: {
     readonly ids: readonly MemoryId[]
     readonly topScore?: number | undefined
@@ -273,9 +341,10 @@ export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
   }
 }): Promise<PreStepV3Enrichment> {
   const {
-    store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName, personalFactEvidence, recalledOutcome,
+    store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName,
+    personalFactEvidence, corpusSize, groundedContextHit, recalledOutcome,
   } = params
-  const abstain = resolvePreStepAbstainScore(recalledOutcome, { personalFactEvidence })
+  const abstain = resolvePreStepAbstainScore(recalledOutcome, { personalFactEvidence, corpusSize, groundedContextHit })
   const scope = view.workspaceId !== undefined
     ? { kind: 'workspace' as const, workspaceId: view.workspaceId }
     : { kind: 'session' as const, sessionId }

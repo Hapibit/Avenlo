@@ -3,7 +3,7 @@
  * Opens directly into live local telemetry following `DESIGN.md` Scheme A without decorative chrome.
  */
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
@@ -44,6 +44,10 @@ const SOURCE_FILTER_OPTIONS: readonly TokenUsageSourceFilter[] = [
   'companion',
 ] as const
 
+function noopSubscribe(): () => void {
+  return () => {}
+}
+
 function isAbortErrorLike(error: unknown): boolean {
   return typeof error === 'object' && error !== null && Reflect.get(error, 'name') === 'AbortError'
 }
@@ -65,6 +69,8 @@ function formatUsageErrorDetail(error: unknown, t: TokenUsagePageProps['t']): st
 /** Injected Remote actions supplied by {@link registerTokenUsageUi}. */
 export interface TokenUsagePageInjected {
   readonly available: boolean
+  readonly getAvailable?: () => boolean
+  readonly subscribeAvailable?: (listener: () => void) => () => void
   readonly loadOverview: (
     query: TokenUsageOverviewQuery,
     signal: AbortSignal,
@@ -72,6 +78,7 @@ export interface TokenUsagePageInjected {
   readonly loadDayDetail: (
     day: string,
     signal: AbortSignal,
+    source?: TokenUsageSourceFilter,
   ) => Promise<TokenUsageDayDetail>
   readonly subscribeChanges: (
     onChanged: () => void,
@@ -89,14 +96,26 @@ export type TokenUsagePageProps = PropsRuntime<'main'> & PropsLocale<typeof TOKE
  */
 export function TokenUsagePage({
   t,
-  available,
+  available: availableProp,
+  getAvailable,
+  subscribeAvailable,
   loadOverview,
   loadDayDetail,
   subscribeChanges,
 }: TokenUsagePageProps): React.JSX.Element {
+  const readAvailable = useCallback(
+    () => (getAvailable !== undefined ? getAvailable() : availableProp),
+    [getAvailable, availableProp],
+  )
+  const available = useSyncExternalStore(
+    subscribeAvailable ?? noopSubscribe,
+    readAvailable,
+    readAvailable,
+  )
   const [sourceFilter, setSourceFilter] = useState<TokenUsageSourceFilter>('all')
   const [activityMode, setActivityMode] = useState<TokenActivityMode>('daily')
   const [overview, setOverview] = useState<TokenUsageOverview | null>(null)
+  const [refreshing, setRefreshing] = useState<boolean>(false)
   const [pendingTimedOut, setPendingTimedOut] = useState<boolean>(false)
   const [loadFailed, setLoadFailed] = useState<boolean>(false)
   const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null)
@@ -137,6 +156,7 @@ export function TokenUsagePage({
   useEffect(() => {
     if (!available) {
       setPendingTimedOut(false)
+      setRefreshing(false)
       return
     }
     const ctrl = new AbortController()
@@ -144,6 +164,7 @@ export function TokenUsagePage({
     setLoadFailed(false)
     setLoadErrorDetail(null)
     setPendingTimedOut(false)
+    setRefreshing(!isInitial)
 
     const timeoutId = isInitial
       ? window.setTimeout(() => {
@@ -159,6 +180,7 @@ export function TokenUsagePage({
       clearPendingTimer()
       if (ctrl.signal.aborted) return
       setPendingTimedOut(false)
+      setRefreshing(false)
       setLoadErrorDetail(formatUsageErrorDetail(error, tRef.current))
       setLoadFailed(true)
     }
@@ -183,6 +205,7 @@ export function TokenUsagePage({
           return
         }
         setPendingTimedOut(false)
+        setRefreshing(false)
         setOverview(next)
       })
       .catch(handleOverviewFailure)
@@ -216,7 +239,11 @@ export function TokenUsagePage({
 
     let request: Promise<TokenUsageDayDetail>
     try {
-      request = Promise.resolve(loadDayDetail(selectedDay, ctrl.signal))
+      request = Promise.resolve(
+        sourceFilter === 'all'
+          ? loadDayDetail(selectedDay, ctrl.signal)
+          : loadDayDetail(selectedDay, ctrl.signal, sourceFilter),
+      )
     } catch (error: unknown) {
       handleDayFailure(error)
       return () => { ctrl.abort() }
@@ -234,7 +261,7 @@ export function TokenUsagePage({
       })
       .catch(handleDayFailure)
     return () => { ctrl.abort() }
-  }, [available, selectedDay, reloadNonce, dayReloadNonce, loadDayDetail])
+  }, [available, selectedDay, sourceFilter, reloadNonce, dayReloadNonce, loadDayDetail])
 
   const handleSelectDay = useCallback((day: string): void => {
     setSelectedDay(prev => (prev === day ? null : day))
@@ -296,7 +323,7 @@ export function TokenUsagePage({
       <header className={css.header}>
         <h1 className={css.title}>{t('pageTitle')}</h1>
       </header>
-      <main className={css.container}>
+      <main className={css.container} aria-busy={refreshing || undefined}>
 
         {!available ? (
           <section className={css.stateSheet} aria-live="polite">

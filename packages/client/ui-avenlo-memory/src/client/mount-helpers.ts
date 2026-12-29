@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { callOptionalMethod, getOptionalMethod, isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-companion/remote'
-import type { SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { CompanionVibePreset } from './CompanionCapsule.tsx'
 import type { CompanionRootSessionOption } from './types.ts'
@@ -22,6 +22,7 @@ export interface LiveExpressionSnapshot {
   readonly moodLabel: string
   readonly pendingCount?: number | undefined
   readonly sessionLens?: SessionMemoryLens | undefined
+  readonly mutedIds?: readonly MemoryId[] | undefined
 }
 
 export interface LiveExpressionPatch {
@@ -29,6 +30,7 @@ export interface LiveExpressionPatch {
   readonly moodLabel?: string | undefined
   readonly pendingCount?: number | undefined
   readonly sessionLens?: SessionMemoryLens | undefined
+  readonly mutedIds?: readonly MemoryId[] | undefined
 }
 
 export interface LiveExpressionTracker {
@@ -47,6 +49,34 @@ export function finiteNum(value: unknown): number | undefined {
 
 export function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+/**
+ * Extract validated non-empty {@link MemoryId} strings from an optional remote policy reply.
+ * @param raw - Unknown payload returned by `getSessionPolicy` / `muteRecordForSession` / `unmuteRecordForSession`.
+ * @returns Deduplicated immutable list of memory ids, or `undefined` when absent.
+ */
+export function extractSessionMutedIds(raw: unknown): readonly MemoryId[] | undefined {
+  if (!isPlainRecord(raw) || !Array.isArray(raw.mutedIds)) return undefined
+  const seen = new Set<MemoryId>()
+  const next: MemoryId[] = []
+  for (const entry of raw.mutedIds) {
+    const trimmed = nonEmptyString(entry)
+    if (trimmed === undefined) continue
+    const id = trimmed as MemoryId
+    if (seen.has(id)) continue
+    seen.add(id)
+    next.push(id)
+  }
+  return next
+}
+
+function sameMemoryIdList(a: readonly MemoryId[] | undefined, b: readonly MemoryId[]): boolean {
+  if (a === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
 }
 
 function isAbortError(error: unknown): boolean {
@@ -103,17 +133,20 @@ export function createLiveExpressionTracker(): LiveExpressionTracker {
   }
   const pendingBySession = new Map<string, number>()
   const lensBySession = new Map<string, SessionMemoryLens>()
+  const mutedBySession = new Map<string, readonly MemoryId[]>()
   const snapshotsBySession = new Map<string, LiveExpressionSnapshot>()
   const listeners = new Set<() => void>()
 
   const buildSnapshot = (sessionId?: string): LiveExpressionSnapshot => {
     const pendingCount = sessionId === undefined ? defaultPendingCount : pendingBySession.get(sessionId)
     const sessionLens = sessionId === undefined ? undefined : lensBySession.get(sessionId)
+    const mutedIds = sessionId === undefined ? undefined : mutedBySession.get(sessionId)
     return {
       silent,
       moodLabel,
       ...(pendingCount === undefined ? {} : { pendingCount }),
       ...(sessionLens === undefined ? {} : { sessionLens }),
+      ...(mutedIds === undefined ? {} : { mutedIds }),
     }
   }
 
@@ -167,6 +200,18 @@ export function createLiveExpressionTracker(): LiveExpressionTracker {
           if (lensBySession.size > 64) {
             const oldest = lensBySession.keys().next()
             if (!oldest.done) lensBySession.delete(oldest.value)
+          }
+          snapshotsBySession.delete(sessionId)
+          changed = true
+        }
+      }
+      if (patch.mutedIds !== undefined && sessionId !== undefined) {
+        const nextMuted = [...patch.mutedIds]
+        if (!sameMemoryIdList(mutedBySession.get(sessionId), nextMuted)) {
+          mutedBySession.set(sessionId, nextMuted)
+          if (mutedBySession.size > 64) {
+            const oldest = mutedBySession.keys().next()
+            if (!oldest.done) mutedBySession.delete(oldest.value)
           }
           snapshotsBySession.delete(sessionId)
           changed = true

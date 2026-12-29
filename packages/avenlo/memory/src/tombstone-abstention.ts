@@ -63,7 +63,7 @@ const SHINGLE_STOPWORDS = new Set([
 const PERSONAL_FACT_QUERY_RE = new RegExp([
   String.raw`(?:(?:我|咱|本人).{0,24}(?:吗|呢|什么|多少|哪(?:里|儿|个|些|家)?|谁|几|是否|有没有|是不是|还是))`,
   String.raw`|(?:你还?记得我.{1,24}|我(?:的)?.{1,12}(?:是什么|是多少|叫什么|在哪|几个|哪家|哪个))`,
-  String.raw`|\b(?:what\s+is\s+my|where\s+do\s+i|do\s+i\s+(?:have|live|use|prefer|like)|did\s+i\s+(?:tell|say)|remember\s+my)\b`,
+  String.raw`|\b(?:what\s+(?:is\s+my|am\s+i)|where\s+do\s+i|am\s+i\s+(?:allergic|from|living|working)|do\s+i\s+(?:have|live|use|prefer|like)|did\s+i\s+(?:tell|say)|remember\s+my)\b`,
 ].join(''), 'iu')
 
 const NEGATION_CUES_RE = /(?:不(?:喜欢|用|要|喝|吃|住|再|去)|讨厌|忌口|过敏|禁用|避免|never|hate|avoid|no\s+longer|allergic|don't)/iu
@@ -504,7 +504,7 @@ export function evaluateEpistemicRecallState(
     return {
       status: 'LOW_EVIDENCE_ABSTAIN',
       shouldAskPersonalFact,
-      guidance: '当前问题询问个人事实但记忆库缺少有效命中，请直接诚实说明目前没有记录或记不清，切勿幻觉补充。',
+      guidance: '长期记忆库中目前没有记录该个人事实；若当前对话上下文中用户已明确提及，请以当前对话为准、切勿否认或违背前文事实；若当前对话也未提及，请诚实说明没有记录或记不清，切勿幻觉补充。',
     }
   }
 
@@ -522,7 +522,7 @@ export function formatEpistemicGateContext(evaluation: EpistemicRecallEvaluation
     const body = escapeXmlAngles(evaluation.guidance ?? '相关内容已被用户遗忘，严禁编造或复活。')
     return `<memory_forgotten_tombstone>\n${body}\n</memory_forgotten_tombstone>`
   }
-  const body = escapeXmlAngles(evaluation.guidance ?? '缺少对应个人记忆证据，请诚实拒答。')
+  const body = escapeXmlAngles(evaluation.guidance ?? '长期记忆库缺少对应个人事实记录；若当前对话未提及请诚实说明没有记录，切勿否认前文已说内容或幻觉补充。')
   return `<memory_evidence_gap>\n${body}\n</memory_evidence_gap>`
 }
 

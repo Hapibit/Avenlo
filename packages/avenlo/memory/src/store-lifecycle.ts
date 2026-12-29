@@ -461,7 +461,7 @@ function prepareOwnerCommandInDocument(params: {
   } = params
   const allowed: Record<MemoryOwnerCommand['kind'], string[]> = {
     remember: ['kind', 'category', 'text', 'scope', 'expiresAt', 'domain', 'memoryKind', 'topic', 'tags'],
-    correct: ['kind', 'id', 'text', 'expiresAt'],
+    correct: ['kind', 'id', 'text', 'expiresAt', 'evolutionIntent'],
     changeScope: ['kind', 'id', 'scope'],
     forget: ['kind', 'ids'],
     review: ['kind', 'approveIds', 'rejectIds'],
@@ -552,10 +552,15 @@ function prepareOwnerCommandInDocument(params: {
       ? (resolveWorkspaceRoot?.(scope.workspaceId) ?? workspaceRoot)
       : workspaceRoot
     if (old !== undefined) checkSafeWorkspacePaths(old, targetWorkspaceRoot)
+    const rawEvolutionIntent: unknown = command.kind === 'correct' ? command.evolutionIntent : undefined
+    if (rawEvolutionIntent !== undefined && rawEvolutionIntent !== 'change' && rawEvolutionIntent !== 'correct') {
+      throw new Error('memory: evolutionIntent 必须为 "change" 或 "correct"。')
+    }
+    const evolutionIntent: 'change' | 'correct' | undefined = rawEvolutionIntent
     const preserveOldMeta = command.kind === 'correct' || command.kind === 'changeScope'
     const input: MemoryProposal = {
       text, category, scope, source,
-      ...pickDefined({ replaces: old?.id, expiresAt }),
+      ...pickDefined({ replaces: old?.id, expiresAt, evolutionIntent }),
       ...(preserveOldMeta && old !== undefined
         ? inheritRecordMetadata(old)
         : pickDefined({

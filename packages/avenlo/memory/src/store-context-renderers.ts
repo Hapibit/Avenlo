@@ -158,10 +158,11 @@ export function buildPetDigestSnapshot(params: {
   readonly memories: MemoryDocument
   readonly preferences: readonly MemoryPreference[]
   readonly unconsolidatedCues?: readonly MemoryCue[] | undefined
+  readonly isIncognitoSession?: ((sessionId: SessionId) => boolean) | undefined
   readonly now?: number | undefined
   readonly options?: MemoryPetDigestOptions | undefined
 }): { readonly items: readonly MemoryPetDigestItem[]; readonly nextStaleAt: number } {
-  const { approvedRecords, memories, preferences, unconsolidatedCues, now = Date.now(), options } = params
+  const { approvedRecords, memories, preferences, unconsolidatedCues, isIncognitoSession, now = Date.now(), options } = params
   const safeNow = Number.isFinite(now) ? now : Date.now()
   const rawMax = options?.maxItems
   const maxItems = rawMax !== undefined && Number.isFinite(rawMax)
@@ -227,6 +228,7 @@ export function buildPetDigestSnapshot(params: {
     const blockedRecords = memories.records.filter(row => row.status !== 'active' || row.scope.kind !== 'global')
     const pendingDrafts = memories.drafts
     for (const cue of unconsolidatedCues) {
+      if (isIncognitoSession?.(cue.sessionId) === true) continue
       if (cue.kind !== 'promise' && cue.kind !== 'blocker') continue
       if (cue.kind === 'blocker' && (isProjectMemoryText(cue.snippet) || isStudyMemoryText(cue.snippet))) continue
       const cueMs = Date.parse(cue.at)

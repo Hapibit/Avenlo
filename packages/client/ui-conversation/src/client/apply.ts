@@ -338,6 +338,17 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   let voiceControls: ComposerVoiceControls | undefined
   const voiceRevision = createSnapshotStore(0)
   const refreshVoice = (): void => { voiceRevision.set(voiceRevision.getSnapshot() + 1) }
+  const voiceAvailable = {
+    getSnapshot: () => voiceControls !== undefined && slots.entries('conversation.input.right').length > 0,
+    subscribe: (listener: () => void) => {
+      const offVoice = voiceRevision.subscribe(listener)
+      const offSlot = slots.subscribe('conversation.input.right', listener)
+      return () => {
+        offSlot()
+        offVoice()
+      }
+    },
+  }
   ctx.inject(['composerVoiceControls'], (scope) => {
     scope.effect(() => {
       const controls = scope.composerVoiceControls
@@ -587,6 +598,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             lexicon: ABSENT_LEXICON,
             menuLauncher: ABSENT_MENU_LAUNCHER,
             voiceActive: INACTIVE_VOICE,
+            voiceAvailable: INACTIVE_VOICE,
           },
         }
       }
@@ -678,6 +690,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             getSnapshot: () => voiceControls?.isActive(sessionId) ?? false,
             subscribe: listener => voiceRevision.subscribe(listener),
           },
+          voiceAvailable,
         },
       }
     },

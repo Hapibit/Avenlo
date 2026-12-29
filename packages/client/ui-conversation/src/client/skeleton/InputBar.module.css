@@ -586,7 +586,8 @@
 
   .modes button,
   .standardControls button,
-  .activity button {
+  .activity button,
+  .voiceSeat button {
     min-width: 40px;
     min-height: 40px;
   }
@@ -631,6 +632,10 @@
 .activity { display: flex; align-items: center; flex: none; }
 .activity:empty { display: none; }
 .activityExpanded { flex: 1; min-width: 0; }
+/* Voice-call controls sit at the submit seat; an empty idle composer lets the
+   call trigger take that seat until a draft, run, or call needs it. */
+.voiceSeat { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.voiceSeat[hidden] { display: none; }
 
 /* Solid artwork uses a smaller footprint than the thin send arrow. */
 .continueIcon {

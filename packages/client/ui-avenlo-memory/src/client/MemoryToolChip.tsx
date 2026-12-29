@@ -1,5 +1,5 @@
 /** Inline `tool.call.toolview` card for memory search recall attribution and memory write/forget actions. */
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import {
   IconEditOutlineRegular,
   IconSearchOutlineRegular,
@@ -68,6 +68,10 @@ export interface MemoryToolChipProps {
   readonly undoMemoryWrite: (sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>
   readonly muteMemoryForSession?: ((sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>) | undefined
   readonly unmuteMemoryForSession?: ((sessionId: SessionId, memoryId: string, signal: AbortSignal) => Promise<void>) | undefined
+  readonly initialMutedIds?: readonly string[] | undefined
+  readonly getMutedIds?: (() => readonly string[]) | undefined
+  readonly subscribeMutedIds?: ((listener: () => void) => () => void) | undefined
+  readonly hydrateMutedIds?: ((signal: AbortSignal) => Promise<void>) | undefined
   readonly openMemoryPanel?: ((sessionId: SessionId) => void) | undefined
   readonly useDisclosure?: UseDisclosureLike | undefined
   readonly inspect?: (() => void) | undefined
@@ -76,6 +80,9 @@ export interface MemoryToolChipProps {
 
 const EMPTY_SEARCH_PAYLOAD: ParsedSearchPayload = { items: [] }
 const EMPTY_WRITE_PAYLOAD: ParsedWritePayload = {}
+const EMPTY_MUTED_IDS: readonly string[] = []
+const subscribeMutedNoop = (): (() => void) => () => {}
+const getEmptyMutedIds = (): readonly string[] => EMPTY_MUTED_IDS
 
 function readNonEmptyId(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
@@ -202,6 +209,10 @@ export const MemoryToolChip = memo(function MemoryToolChip({
   undoMemoryWrite,
   muteMemoryForSession,
   unmuteMemoryForSession,
+  initialMutedIds,
+  getMutedIds,
+  subscribeMutedIds,
+  hydrateMutedIds,
   openMemoryPanel,
   useDisclosure,
   inspect,
@@ -211,6 +222,30 @@ export const MemoryToolChip = memo(function MemoryToolChip({
   const [mutedMap, setMutedMap] = useState<Readonly<Record<string, 'idle' | 'muting' | 'muted' | 'mute_failed' | 'unmuting' | 'unmute_failed'>>>({})
   const controllerRef = useRef<AbortController | null>(null)
   const muteControllersRef = useRef<Set<AbortController>>(new Set())
+  const subscribedMutedIds = useSyncExternalStore(
+    subscribeMutedIds ?? subscribeMutedNoop,
+    getMutedIds ?? getEmptyMutedIds,
+    getEmptyMutedIds,
+  )
+
+  useEffect(() => {
+    if (toolName !== 'avenlo_memory_search' || hydrateMutedIds === undefined) return
+    const controller = new AbortController()
+    void hydrateMutedIds(controller.signal).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        console.warn('[avenlo-memory] Failed to hydrate session muted ids', error instanceof Error ? error.name : 'unknown')
+      }
+    })
+    return () => { controller.abort() }
+  }, [toolName, sessionId, hydrateMutedIds])
+
+  const externalMutedSet = useMemo(() => {
+    const next = new Set<string>(subscribedMutedIds)
+    if (initialMutedIds !== undefined) {
+      for (const id of initialMutedIds) next.add(id)
+    }
+    return next
+  }, [initialMutedIds, subscribedMutedIds])
 
   useEffect(() => () => {
     controllerRef.current?.abort()
@@ -307,16 +342,29 @@ export const MemoryToolChip = memo(function MemoryToolChip({
       )
     }
 
+    const isItemMuted = (memoryId: string): boolean => {
+      const local = mutedMap[memoryId]
+      if (local === 'muted' || local === 'unmuting' || local === 'unmute_failed') return true
+      if (local === 'idle' || local === 'muting' || local === 'mute_failed') return false
+      return externalMutedSet.has(memoryId)
+    }
+
     const handleMute = (memoryId: string): void => {
       if (muteMemoryForSession === undefined) return
-      const existingState = mutedMap[memoryId] ?? 'idle'
-      if (existingState !== 'idle' && existingState !== 'mute_failed') return
+      const existingState = mutedMap[memoryId]
+      if (existingState === 'muting' || existingState === 'unmuting' || isItemMuted(memoryId)) return
       const controller = new AbortController()
       muteControllersRef.current.add(controller)
       setMutedMap(prev => ({ ...prev, [memoryId]: 'muting' }))
       void muteMemoryForSession(sessionId, memoryId, controller.signal).then(() => {
         if (!controller.signal.aborted) {
-          setMutedMap(prev => ({ ...prev, [memoryId]: 'muted' }))
+          setMutedMap((prev) => {
+            if (subscribeMutedIds !== undefined) {
+              const { [memoryId]: _removed, ...rest } = prev
+              return rest
+            }
+            return { ...prev, [memoryId]: 'muted' }
+          })
         }
       }, () => {
         if (!controller.signal.aborted) {
@@ -329,14 +377,20 @@ export const MemoryToolChip = memo(function MemoryToolChip({
 
     const handleUnmute = (memoryId: string): void => {
       if (unmuteMemoryForSession === undefined) return
-      const existingState = mutedMap[memoryId] ?? 'idle'
-      if (existingState !== 'muted' && existingState !== 'unmute_failed') return
+      const existingState = mutedMap[memoryId]
+      if (existingState === 'muting' || existingState === 'unmuting' || !isItemMuted(memoryId)) return
       const controller = new AbortController()
       muteControllersRef.current.add(controller)
       setMutedMap(prev => ({ ...prev, [memoryId]: 'unmuting' }))
       void unmuteMemoryForSession(sessionId, memoryId, controller.signal).then(() => {
         if (!controller.signal.aborted) {
-          setMutedMap(prev => ({ ...prev, [memoryId]: 'idle' }))
+          setMutedMap((prev) => {
+            if (subscribeMutedIds !== undefined) {
+              const { [memoryId]: _removed, ...rest } = prev
+              return rest
+            }
+            return { ...prev, [memoryId]: 'idle' }
+          })
         }
       }, () => {
         if (!controller.signal.aborted) {
@@ -361,8 +415,8 @@ export const MemoryToolChip = memo(function MemoryToolChip({
       >
         <ul className={css.attributionList}>
           {recalledItems.map((item) => {
-            const muteStatus = mutedMap[item.id] ?? 'idle'
-            const isMutedVisual = muteStatus === 'muted' || muteStatus === 'unmuting' || muteStatus === 'unmute_failed'
+            const muteStatus = mutedMap[item.id]
+            const isMutedVisual = isItemMuted(item.id)
             return (
               <li key={item.id} className={css.attributionItem} data-muted={isMutedVisual ? 'true' : undefined}>
                 <span className={css.attributionText}>{item.text}</span>

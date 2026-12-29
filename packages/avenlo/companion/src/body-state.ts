@@ -451,7 +451,7 @@ function affect(p: BodyPhysiology, v: CanonicalVitals): { derived: BodyMetric[];
   if (ade > 0.65) { score.满足 *= 0.7; score.兴奋 *= 0.6 }
   const candidates = Object.entries(score).filter(([, value]) => value > 0.40).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([key]) => key)
   return { derived: [
-    { key: 'energy', label: '精力', value: percent(energy) }, { key: 'valence', label: '愉悦度', value: percent(valence) },
+    { key: 'energy', label: '活力', value: percent(energy) }, { key: 'valence', label: '愉悦度', value: percent(valence) },
     { key: 'clinginess', label: '黏人', value: percent(clinginess) }, { key: 'irritability', label: '易怒', value: percent(irritability) },
     { key: 'loneliness', label: '孤独', value: percent(loneliness) }, { key: 'dominance', label: '从容感', value: Math.round((dominance + 1) * 50) },
   ], candidates: candidates.length ? candidates : ['平静'] }

@@ -23,7 +23,7 @@ Knowledge base files and long-term memories are stored on your device, and OCR f
 ## Features
 
 - **Read documents and check sources.** Import papers, scanned PDFs, Office documents, notes, or code. Search across Chinese and English and use built-in PDF tables of contents. Verified PDF citations open the source page, while citations to plain text and code show the relevant lines.
-- **Draw and explore as you chat.** Edit architecture diagrams, flowcharts, and knowledge maps on a canvas beside the conversation. Pick a node to ask a follow-up. Once the model creates an interactive explainer, change its parameters locally. Use the execution graph to follow tools and subtasks.
+- **Draw and explore as you chat.** Edit architecture diagrams, flowcharts, and knowledge maps on a canvas beside the conversation. Pick a node to ask a follow-up. Once the model creates an interactive explainer, change its parameters locally.
 - **Manage long-term memory.** Avenlo stores memories and reusable skill cards on your device. You can review, correct, or undo memories. **Know me** uses long-term preferences and project context, **Project only** uses context from the current project, and **Incognito** pauses long-term memory recall for the current chat.
 - **Talk through a desktop task.** Switch from text to live voice and share your screen as needed. On Windows, you can authorize desktop actions and mute, stop, or hang up at any time.
 - **Chat with your companion.** Customize its personality and routines, check milestones, or enable the desktop pet. When you chat with your companion from your linked QQ account, some long-term memories carry over from the desktop app. Use desktop tidy to move files and restore them later.

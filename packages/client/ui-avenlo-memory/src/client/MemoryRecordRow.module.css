@@ -59,6 +59,27 @@ ul > li.record {
 
 .meta .pinned { color: color-mix(in srgb, var(--avenlo-hue-tangerine) 75%, var(--dsw-alias-label-primary)); gap: 4px; }
 
+.record[data-session-muted="true"] .text,
+.record[data-session-paused] .text {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.unmuteBtn {
+  border: none;
+  background: transparent;
+  padding: 0 4px;
+  color: var(--dsw-alias-link);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.unmuteBtn:disabled { opacity: 0.5; cursor: default; }
+
+@media (hover: hover) and (pointer: fine) {
+  .unmuteBtn:hover:not(:disabled) { text-decoration: underline; }
+}
+
 .controls,
 .confirmation {
   display: flex;

@@ -30,6 +30,65 @@ export function waitForObserverChange(
   })
 }
 
+const PASSIVE_STREAM_TICK_MS = 60_000
+
+async function waitForChangeOrTick(
+  waitForChange: (version: number, raceSignal: AbortSignal) => Promise<void>,
+  version: number,
+  combined: AbortSignal,
+  tickMs: number,
+  onStepError?: (error: unknown) => void,
+): Promise<void> {
+  const stepAbort = new AbortController()
+  const raceSignal = AbortSignal.any([combined, stepAbort.signal])
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const changeWait = waitForChange(version, raceSignal)
+  changeWait.catch((error: unknown) => {
+    if (!raceSignal.aborted) onStepError?.(error)
+  })
+  try {
+    await Promise.race([
+      changeWait,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, tickMs)
+        timer.unref()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    stepAbort.abort()
+  }
+}
+
+function lifestyleVisualFingerprint(view: CompanionLifestyleView): string {
+  const { body, life } = view
+  return JSON.stringify({
+    day: body.day,
+    month: body.month,
+    moodEnabled: body.moodEnabled,
+    moodLabel: body.moodLabel,
+    phase: body.phase,
+    flow: body.flow,
+    pain: body.pain,
+    dream: body.dream,
+    symptoms: body.symptoms,
+    emotionCandidates: body.emotionCandidates,
+    physical: {
+      hunger: Math.round(body.physical.hunger * 100),
+      thirst: Math.round(body.physical.thirst * 100),
+      sleepiness: Math.round(body.physical.sleepiness * 100),
+      glucose: Math.round(body.physical.glucose * 100),
+      coreTemp: body.physical.coreTemp,
+      sleeping: body.physical.sleeping,
+      sleepMode: body.physical.sleepMode,
+    },
+    derived: body.derived.map(metric => [metric.key, metric.value]),
+    neurotransmitters: body.neurotransmitters.map(metric => [metric.key, metric.value]),
+    state: body.state.map(metric => [metric.key, metric.value]),
+    todayDate: life.today?.date ?? null,
+  })
+}
+
 /**
  * 推送搭子快层模拟日常状态并在修订号变更或每 60 秒时段跨界检查时去重输出。
  * @param input - 状态读取、修订号等待、取消信号与调试错误回调。
@@ -60,31 +119,13 @@ export async function* streamAmbientChanges(input: {
       previousKey = key
       yield current
     }
-    const stepAbort = new AbortController()
-    const raceSignal = AbortSignal.any([combined, stepAbort.signal])
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const changeWait = waitForChange(version, raceSignal)
-    changeWait.catch((error: unknown) => {
-      if (!raceSignal.aborted) onStepError(error)
-    })
-    try {
-      await Promise.race([
-        changeWait,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, 60_000)
-          timer.unref()
-        }),
-      ])
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-      stepAbort.abort()
-    }
+    await waitForChangeOrTick(waitForChange, version, combined, PASSIVE_STREAM_TICK_MS, onStepError)
   }
   combined.throwIfAborted()
 }
 
 /**
- * 推送桌宠表达需要的去重静默判定与模拟心情标签流。
+ * 推送桌宠表达需要的去重静默判定与模拟心情标签流；除修订号变更外，每 60 秒复查时间衰减并在标签变化时推送。
  * @param input - 表达读取、修订号等待与组合取消信号。
  * @returns 去重后的表达状态异步流。
  */
@@ -93,8 +134,10 @@ export async function* streamExpressionChanges(input: {
   readonly readCurrent: () => { silent: boolean; moodLabel: string }
   readonly readRevision: () => number
   readonly waitForChange: (version: number, signal: AbortSignal) => Promise<void>
+  readonly tickMs?: number
+  readonly onStepError?: (error: unknown) => void
 }): AsyncIterable<{ silent: boolean; moodLabel: string }> {
-  const { signal: combined, readCurrent, readRevision, waitForChange } = input
+  const { signal: combined, readCurrent, readRevision, waitForChange, tickMs = PASSIVE_STREAM_TICK_MS, onStepError } = input
   let previous: { silent: boolean; moodLabel: string } | undefined
   while (!combined.aborted) {
     const version = readRevision()
@@ -103,8 +146,9 @@ export async function* streamExpressionChanges(input: {
       previous = current
       yield current
     }
-    await waitForChange(version, combined)
+    await waitForChangeOrTick(waitForChange, version, combined, tickMs, onStepError)
   }
+  combined.throwIfAborted()
 }
 
 /**
@@ -130,7 +174,7 @@ export async function* streamSettingsRevisions(input: {
 }
 
 /**
- * 推送指定日与指定月的生活页与身体面板整合视图流。
+ * 推送指定日与指定月的生活页与身体面板整合视图流；除显式修订号变更外，每 60 秒重算结算值并在展示数值变化时去重推送。
  * @param input - 视图读取、修订号等待与组合取消信号。
  * @returns 生活与身体概览异步流。
  */
@@ -139,13 +183,24 @@ export async function* streamLifestyleChanges(input: {
   readonly readCurrent: () => CompanionLifestyleView
   readonly readRevision: () => number
   readonly waitForChange: (version: number, signal: AbortSignal) => Promise<void>
+  readonly tickMs?: number
+  readonly onStepError?: (error: unknown) => void
 }): AsyncIterable<CompanionLifestyleView> {
-  const { signal: combined, readCurrent, readRevision, waitForChange } = input
+  const { signal: combined, readCurrent, readRevision, waitForChange, tickMs = PASSIVE_STREAM_TICK_MS, onStepError } = input
+  let lastYieldedVersion: number | undefined
+  let lastVisualKey: string | undefined
   while (!combined.aborted) {
     const version = readRevision()
-    yield readCurrent()
-    await waitForChange(version, combined)
+    const current = readCurrent()
+    const visualKey = lifestyleVisualFingerprint(current)
+    if (lastYieldedVersion === undefined || version !== lastYieldedVersion || visualKey !== lastVisualKey) {
+      lastYieldedVersion = version
+      lastVisualKey = visualKey
+      yield current
+    }
+    await waitForChangeOrTick(waitForChange, version, combined, tickMs, onStepError)
   }
+  combined.throwIfAborted()
 }
 
 /**

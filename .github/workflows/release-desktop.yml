@@ -145,8 +145,22 @@ jobs:
           DSH_DESKTOP_SKIP_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '1' || '0' }}
           DSH_DESKTOP_WIN_TARGET: ${{ inputs.win_format || 'nsis' }}
           DSH_DESKTOP_BUILD_ROOT: C:\b
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          pnpm run package:desktop:win:x64:unsigned
+          $tagName = if ($env:EVENT_NAME -eq 'push') {
+            if ($env:REF_NAME) { $env:REF_NAME.Trim() } else { '' }
+          } elseif ($env:INPUT_RELEASE_TAG) {
+            $env:INPUT_RELEASE_TAG.Trim()
+          } else {
+            ''
+          }
+          $pkgArgs = @()
+          if ($tagName -match '^v(\d+\.\d+\.\d+)$') {
+            $pkgArgs = @('--', '--app-version', $Matches[1])
+          }
+          pnpm run package:desktop:win:x64:unsigned @pkgArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage installer and compute SHA256SUMS

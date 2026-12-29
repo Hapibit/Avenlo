@@ -2,6 +2,7 @@
 import type React from 'react'
 import type { BodyAction } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { formatSignedBodyDelta } from './body-action-outcome.ts'
+import { stateLabels } from './lifestyle-helpers.ts'
 import type { LifeKey } from './lifestyle-locales.ts'
 import type { CompanionBodyActionOutcome } from './types.ts'
 import css from './BodyActionFeedback.module.css'
@@ -59,15 +60,19 @@ export function BodyActionFeedback({ feedback, t, className }: BodyActionFeedbac
       </div>
       {hasCapsules && (
         <div className={css.deltaRow}>
-          {outcome.deltas.map(item => (
-            <span
-              key={item.key}
-              className={css.deltaPill}
-              data-sign={item.delta > 0 ? 'up' : item.delta < 0 ? 'down' : 'flat'}
-            >
-              {item.label} {formatSignedBodyDelta(item.delta)}
-            </span>
-          ))}
+          {outcome.deltas.map((item) => {
+            const labelKey = stateLabels[item.key]
+            const displayLabel = labelKey === undefined ? item.label : t(labelKey)
+            return (
+              <span
+                key={item.key}
+                className={css.deltaPill}
+                data-sign={item.delta > 0 ? 'up' : item.delta < 0 ? 'down' : 'flat'}
+              >
+                {displayLabel} {formatSignedBodyDelta(item.delta)}
+              </span>
+            )
+          })}
           {outcome.intimacyDelta !== 0 && (
             <span
               className={css.deltaPill}

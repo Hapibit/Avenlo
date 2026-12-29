@@ -621,6 +621,7 @@ export function registerCompanionTools(
         assertNoUnknownCompanionKeys({ ...args }, new Set(['event', 'delta']), ['event', 'delta'], 'vitals')
         await store.setVitals(agent.session.id, { event: args.event, ...pickDefined({ delta: args.delta }) }, signal)
         publish()
+        onUpdated('vitals')
         return { result: JSON.stringify(store.snapshot(agent.session.id).vitals) }
       },
     }),

@@ -70,6 +70,7 @@ type Props = CompanionPageView & { t: PropsLocale<typeof NS>['t']
   hideSilentCard?: boolean | undefined
   hideMood?: boolean | undefined
   hideVitals?: boolean | undefined
+  onRefreshTelemetry?: (() => void) | undefined
   onCommitted: () => void
   onGrowthEnabled?: (enabled: boolean) => void
   drafts: CompanionEditDrafts
@@ -133,6 +134,7 @@ export function CompanionSettings({
   hideSilentCard = false,
   hideMood = false,
   hideVitals = false,
+  onRefreshTelemetry,
   onCommitted,
   onGrowthEnabled,
   drafts,
@@ -1279,6 +1281,9 @@ export function CompanionSettings({
           </div>
         </section>}
         {showRightSummary && <CompanionSummary persona={persona} current={current} t={t} ready={available}
+          {...trialSessionId === undefined ? {} : { sessionId: trialSessionId }}
+          {...actions?.getLifeHeroSnapshot === undefined ? {} : { readVitals: actions.getLifeHeroSnapshot }}
+          {...onRefreshTelemetry === undefined ? {} : { onRefresh: onRefreshTelemetry }}
           {...changeGrowth === undefined ? {} : { onGrowthEnabled: changeGrowth }}
           hideTelemetry={hideMood && hideVitals} hidePersona={summaryHidePersona} hideGrowth={summaryHideGrowth}
           hideMood={hideMood} hideVitals={hideVitals} hideName />}

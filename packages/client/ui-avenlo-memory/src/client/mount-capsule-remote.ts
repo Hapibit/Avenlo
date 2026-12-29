@@ -11,6 +11,7 @@ import type { CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
 import type { CompanionTeachingStyle } from './types.ts'
 import {
   callBestEffort,
+  extractSessionMutedIds,
   logOptionalError,
   optionalCompanion,
   optionalService,
@@ -85,9 +86,18 @@ export function createCapsuleRuntime(
       let sessionLens: SessionMemoryLens | undefined
       try {
         const rawPolicy = await callOptionalMethod(memoryRemote, 'getSessionPolicy', effectiveSession, signal)
+        const mutedIds = extractSessionMutedIds(rawPolicy)
         if (isPlainRecord(rawPolicy) && (rawPolicy.lens === 'full' || rawPolicy.lens === 'workspace' || rawPolicy.lens === 'incognito')) {
           sessionLens = rawPolicy.lens
-          liveExpression.update({ sessionLens }, effectiveSession)
+        }
+        if (sessionLens !== undefined || mutedIds !== undefined) {
+          liveExpression.update(
+            {
+              ...(sessionLens === undefined ? {} : { sessionLens }),
+              ...(mutedIds === undefined ? {} : { mutedIds }),
+            },
+            effectiveSession,
+          )
         }
       } catch (error: unknown) {
         logOptionalError(ctx.logger, 'avenloMemory.getSessionPolicy', error, signal)

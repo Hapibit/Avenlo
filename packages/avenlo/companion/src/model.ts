@@ -362,22 +362,33 @@ export function createCircadianVitals(
   }
 }
 
-function settleSleepiness(
+const MAX_PASSIVE_SLEEPINESS = 0.92
+
+function advancePassiveSleepiness(value: number, rate: number, hours: number): number {
+  if (value > MAX_PASSIVE_SLEEPINESS) {
+    return follow(value, MAX_PASSIVE_SLEEPINESS, hours, 1.0)
+  }
+  return Math.min(MAX_PASSIVE_SLEEPINESS, clamp01(value + rate * hours))
+}
+
+function settleActiveSleepiness(
   value: number,
   start: number,
   end: number,
   schedule: CircadianSchedule = DEFAULT_CIRCADIAN_SCHEDULE,
 ): number {
-  // 按作息对齐后的相位逐小时推进：10..20点醒着累积，21..5点追夜间目标，6..9点围绕醒来时刻平滑过渡至清醒基线。
+  // 按作息对齐后的相位逐小时推进：10..20点醒着累积（被动上限 0.92 避免白日 0% 冻结），21..5点只向上追夜间目标（不反向提神且封顶 0.92），6..9点平滑过渡至清醒基线。
   for (let cursor = start; cursor < end;) {
     const date = new Date(cursor)
     const refHour = toReferenceCircadianHour(localDecimalHour(cursor), schedule)
     date.setMinutes(60, 0, 0)
     const next = Math.min(end, date.getTime())
     const hours = (next - cursor) / 3_600_000
-    value = clamp01(value + (refHour >= 23 || refHour < 7 ? 0.020 : 0.042) * hours)
+    const rate = refHour >= 23 || refHour < 7 ? 0.020 : 0.042
+    value = advancePassiveSleepiness(value, rate, hours)
     if (refHour >= 21 || refHour < 6) {
-      value = follow(value, nightLevel(Math.floor(refHour)), hours, 0.7)
+      const nightTarget = Math.min(MAX_PASSIVE_SLEEPINESS, nightLevel(Math.floor(refHour)))
+      value = Math.max(value, follow(value, nightTarget, hours, 0.7))
     } else if (refHour < 8) {
       const preWakeTarget = 0.85 - ((refHour - 6) / 2) * 0.30
       value = follow(value, preWakeTarget, hours, 1.1)
@@ -405,7 +416,7 @@ function vitalsPresentation(current: VitalsState['current']): Pick<VitalsSnapsho
 }
 
 /** 惰性结算副本，最多结算最近 24 小时窗口 [now - 24h, now]；保留事件时间和来源，昼夜节律按实际采样时间结算。
- * 饥渴前 6 小时按各经过小时的实际餐点/夜间倍率逐段积分；超过 6 小时后以 2 小时半衰期回落至舒适基线（饥 0.42、渴 0.25）。
+ * 饥渴困前 6 小时按各经过小时的实际餐点/夜间倍率与清醒累积规则逐段积分；超过 6 小时后三项均以 2 小时半衰期跟随当日的昼夜节律锚点（睡前晚间困意不反向下降、被动上限 0.92），使空闲期间自然随昼夜变化。
  * @param state - 最近持久化事件值。
  * @param now - 本次只读取样时间，默认当前时间。
  * @param schedule - 可选本地作息配置，默认 `{ wakeHour: 9, sleepHour: 1 }`。
@@ -419,7 +430,6 @@ export function settleCanonicalVitals(
   const dt = Math.min(Math.max(0, now - state.updatedAt), 86_400_000)
   const effectiveNow = Math.max(state.updatedAt, now)
   const windowStart = effectiveNow - dt
-  const hours = dt / 3_600_000
   const activeEnd = Math.min(effectiveNow, windowStart + 6 * 3_600_000)
   let hunger = state.current.hunger
   let thirst = state.current.thirst
@@ -438,14 +448,32 @@ export function settleCanonicalVitals(
     thirst = clamp01(thirst + 0.070 * sliceHours * (night ? 0.30 : 1.0) * 0.60)
     cursor = next
   }
-  if (hours > 6) {
-    hunger = follow(hunger, 0.42, hours - 6, 2)
-    thirst = follow(thirst, 0.25, hours - 6, 2)
+  let sleepiness = settleActiveSleepiness(state.current.sleepiness, windowStart, activeEnd, schedule)
+  for (let cursor = windowStart + 6 * 3_600_000; cursor < effectiveNow;) {
+    const date = new Date(cursor)
+    const refHour = toReferenceCircadianHour(localDecimalHour(cursor), schedule)
+    date.setMinutes(60, 0, 0)
+    const next = Math.min(effectiveNow, date.getTime())
+    const sliceHours = (next - cursor) / 3_600_000
+    hunger = follow(hunger, interpolateAnchors(refHour, HUNGER_CIRCADIAN_ANCHORS), sliceHours, 2)
+    thirst = follow(thirst, interpolateAnchors(refHour, THIRST_CIRCADIAN_ANCHORS), sliceHours, 2)
+    const sleepTarget = Math.min(MAX_PASSIVE_SLEEPINESS, interpolateAnchors(refHour, SLEEPINESS_CIRCADIAN_ANCHORS))
+    const sleepTau = refHour >= 6 && refHour < 10 ? 1.0 : (refHour >= 21 || refHour < 3 ? 1.2 : 2)
+    const followedSleep = follow(sleepiness, sleepTarget, sliceHours, sleepTau)
+    if (refHour >= 21 || refHour < 2.5) {
+      const eveningFloor = sleepiness > MAX_PASSIVE_SLEEPINESS
+        ? follow(sleepiness, MAX_PASSIVE_SLEEPINESS, sliceHours, 1.0)
+        : sleepiness
+      sleepiness = Math.max(eveningFloor, followedSleep)
+    } else {
+      sleepiness = followedSleep
+    }
+    cursor = next
   }
   return {
     hunger,
     thirst,
-    sleepiness: settleSleepiness(state.current.sleepiness, windowStart, effectiveNow, schedule),
+    sleepiness: clamp01(sleepiness),
   }
 }
 

@@ -121,6 +121,7 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   voiceActive?: boolean
+  voiceAvailable?: boolean
   hangUpVoice?: () => Promise<void>
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
   /** The page's `useMobile` answer (absent = a desktop device). */
@@ -181,6 +182,7 @@ function bench(over?: BenchOptions) {
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
   const voiceActive = createSnapshotStore(over?.voiceActive ?? false)
+  const voiceAvailable = createSnapshotStore(over?.voiceAvailable ?? false)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
     slotCalls.push({ key, owner })
@@ -243,6 +245,7 @@ function bench(over?: BenchOptions) {
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
     useVoiceActive: bindSnapshotSelector(voiceActive),
+    useVoiceAvailable: bindSnapshotSelector(voiceAvailable),
     stop,
     hangUpVoice: over?.hangUpVoice,
     // Mirrors the real lookup chain (conversation namespace, then common).
@@ -292,7 +295,8 @@ function bench(over?: BenchOptions) {
   const button = view.container.querySelector<HTMLButtonElement>(`button[aria-label="${primaryLabel}"]`)!
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
-    view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls, voiceActive,
+    view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
+    voiceActive, voiceAvailable,
     menuLauncher, busyEnter, stopShortcut, retry, resumeQueue,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
@@ -2347,7 +2351,7 @@ describe('command launcher chrome and control seats', () => {
     expect([...new Set(slotCalls.map(c => c.key))]).toEqual([
       'conversation.input.overlay', 'conversation.input.attachments',
       'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
-      'conversation.input.model', 'conversation.input.right', 'conversation.input.activity',
+      'conversation.input.model', 'conversation.input.activity', 'conversation.input.right',
       'conversation.composer.dock',
     ])
     expect(view.queryByLabelText('Plan mode')).toBeNull()
@@ -2467,6 +2471,7 @@ it('places context usage below the composer and hides it until the activity clos
 
 describe('composer voice controls', () => {
   const voiceBench = (over?: Omit<BenchOptions, 'hangUpVoice'> & { hangUpVoice?: () => Promise<void> }) => bench({
+    voiceAvailable: true,
     hangUpVoice: over?.hangUpVoice ?? vi.fn(() => Promise.resolve()),
     modelEntry: <button type="button">model</button>,
     rightItems: (
@@ -2477,14 +2482,16 @@ describe('composer voice controls', () => {
     ...over,
   })
 
-  it('orders model before the voice chip and keeps Send at the trailing edge', () => {
+  it('lets the idle voice call trigger take the submit seat, with Send returning once drafting', () => {
     const { view } = voiceBench()
     const model = view.getByRole('button', { name: 'model' })
     const voice = view.getByRole('button', { name: '开始语音通话' })
-    const send = view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement
     expect(model.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(voice.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(send.disabled).toBe(true)
+    expect(view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    cleanup()
+    const drafted = voiceBench({ draft: 'hello' })
+    const send = drafted.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement
+    expect(send.disabled).toBe(false)
   })
 
   it('keeps the voice chip visible while drafting, running, and sending', () => {
@@ -2606,6 +2613,29 @@ describe('composer voice controls', () => {
     fireEvent.click(withActivity.view.getByRole('button', { name: 'dictate' }))
     expect(withActivity.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
     expect(withActivity.view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+  })
+
+  it('does not hide Send behind the idle voice trigger while composing, disabled, or when voice is unavailable', () => {
+    // IME composition on an idle empty composer restores Send.
+    const idle = voiceBench()
+    expect(idle.view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    fireEvent.compositionStart(idle.textarea)
+    expect(idle.view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+    fireEvent.compositionEnd(idle.textarea, { data: '' })
+    expect(idle.view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    cleanup()
+
+    // Disabled and blocked composers keep the disabled Send button visible.
+    for (const opts of [{ disabled: true }, { blocked: { reason: 'select model' } }]) {
+      const locked = voiceBench(opts)
+      const send = locked.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement
+      expect(send.disabled).toBe(true)
+      cleanup()
+    }
+
+    // When voiceAvailable is false (e.g., conversation.input.right has no registered entry), Send remains visible.
+    const unavailable = voiceBench({ voiceAvailable: false, rightItems: null })
+    expect((unavailable.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
 })

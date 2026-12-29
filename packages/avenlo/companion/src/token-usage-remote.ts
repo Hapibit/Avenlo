@@ -11,6 +11,7 @@ import type {
   TokenUsageDayDetail,
   TokenUsageOverview,
   TokenUsageOverviewQuery,
+  TokenUsageSourceFilter,
 } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -37,32 +38,11 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-/** Callback allowing the Remote layer to trigger lifetime-scoped single-flight backfill. */
-export type EnsureTokenUsageFreshFn = () => Promise<{ readonly backfilling: boolean }>
-
-function toAbortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError')
-}
-
-function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(toAbortError(signal))
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(toAbortError(signal))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      },
-    )
-  })
-}
+/**
+ * Non-blocking callback that kicks off lifetime-scoped background backfill when stale/unwarmed
+ * and synchronously reports whether a backfill slice is running or pending continuation.
+ */
+export type EnsureTokenUsageFreshFn = () => { readonly backfilling: boolean }
 
 /** Owner-authenticated Remote service for Avenlo's Token Statistics & Heatmap workspace. */
 export class TokenUsageUiRemote extends TypertRemoteService {
@@ -98,12 +78,6 @@ export class TokenUsageUiRemote extends TypertRemoteService {
     for (const notify of this.observers) notify()
   }
 
-  private assertOwner(): void {
-    if (this.ctx.invocation?.peer.principal.kind !== 'owner') {
-      throw new Error('avenlo-token-usage: 仅拥有者界面可查看本地 Token 统计与热力图。')
-    }
-  }
-
   private requireOwner(signal?: AbortSignal): AbortSignal {
     if (this.ctx.invocation?.peer.principal.kind !== 'owner') {
       throw new Error('avenlo-token-usage: 仅拥有者界面可查看本地 Token 统计与热力图。')
@@ -116,6 +90,7 @@ export class TokenUsageUiRemote extends TypertRemoteService {
 
   /**
    * Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.
+   * Reads SQLite immediately without waiting on disk backfill and kicks off background refresh if stale.
    * @param input - Optional range, surface filter, and caller timezone offset.
    * @param signal - Caller cancellation signal.
    * @returns Aggregated local token usage snapshot.
@@ -125,9 +100,9 @@ export class TokenUsageUiRemote extends TypertRemoteService {
     input?: TokenUsageOverviewQuery,
     signal?: AbortSignal,
   ): Promise<TokenUsageOverview> {
-    this.assertOwner()
     const combined = this.requireOwner(signal)
-    const { backfilling } = await awaitWithAbort(this.ensureFresh(), combined)
+    await Promise.resolve()
+    const { backfilling } = this.ensureFresh()
     combined.throwIfAborted()
     // Standardize overview day boundaries on host-local calendar day matching all SQLite writers.
     return this.store.queryOverview(
@@ -138,17 +113,23 @@ export class TokenUsageUiRemote extends TypertRemoteService {
 
   /**
    * Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).
-   * @param day - Calendar date in `YYYY-MM-DD` format.
+   * Reads SQLite immediately without waiting on disk backfill and accepts an optional surface filter.
+   * @param day - Calendar date in `YYYY-MM-DD` format, or `{ day, source }` query object.
    * @param signal - Caller cancellation signal.
    * @returns Single-day token usage detail.
    */
   @Remote
-  async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail> {
-    this.assertOwner()
+  async getDayDetail(
+    day: string | { readonly day: string; readonly source?: TokenUsageSourceFilter | undefined },
+    signal?: AbortSignal,
+  ): Promise<TokenUsageDayDetail> {
     const combined = this.requireOwner(signal)
-    await awaitWithAbort(this.ensureFresh(), combined)
+    await Promise.resolve()
+    this.ensureFresh()
     combined.throwIfAborted()
-    return this.store.queryDayDetail(day)
+    const dayValue = typeof day === 'string' ? day : day.day
+    const source = typeof day === 'string' ? undefined : day.source
+    return this.store.queryDayDetail(dayValue, source)
   }
 
   /**
@@ -158,7 +139,6 @@ export class TokenUsageUiRemote extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   watchChanges(signal: AbortSignal): AsyncIterable<number> {
-    this.assertOwner()
     const combined = this.requireOwner(signal)
     return this.streamChanges(combined)
   }

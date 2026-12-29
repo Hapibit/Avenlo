@@ -334,7 +334,7 @@ function IdleGlyph(): React.JSX.Element {
         d="M6.9 10.5v3M10.3 7.5v9M13.7 9v6M17.1 11v2"
         fill="none"
         stroke="var(--live-idle-glyph-stroke, var(--dsw-alias-label-on-color))"
-        strokeWidth="1.5"
+        strokeWidth="1.4"
         strokeLinecap="round"
       />
     </svg>

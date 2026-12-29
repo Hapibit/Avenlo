@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Espacio de trabajo de grafos de Avenlo",
-    "description": "Espacio interactivo de diagramas con React Flow con persistencia del espacio de trabajo, subgrafos por capas, grafos de ejecución y sincronización de selección."
+    "description": "Espacio interactivo de diagramas con React Flow con persistencia del espacio de trabajo, subgrafos por capas y sincronización de selección."
   }
 }

@@ -14,9 +14,10 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
-import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embedding-settings.ts'
+import { HeroMemoryLensOption } from './HeroMemoryLensOption.tsx'
 import { MemoryEntry } from './MemoryEntry.tsx'
 import { readCompanionClip } from './companion-appearance.ts'
 import { LazyMemorySettingsPage } from './memory-lazy-panels.tsx'
@@ -33,6 +34,7 @@ import type {
 import {
   callBestEffort,
   createLiveExpressionTracker,
+  extractSessionMutedIds,
   isVibePreset,
   logOptionalError,
   nonEmptyString,
@@ -114,6 +116,62 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   })
   const t = ctx.locale.bind(NS)
   const liveExpression = createLiveExpressionTracker()
+  const EMPTY_MUTED_IDS: readonly MemoryId[] = []
+  const policyHydrationInFlight = new Map<SessionId, Promise<void>>()
+  const policyMutationGen = new Map<SessionId, number>()
+  const bumpPolicyMutationGen = (targetSessionId: SessionId): void => {
+    policyMutationGen.set(targetSessionId, (policyMutationGen.get(targetSessionId) ?? 0) + 1)
+  }
+  const mountAbort = new AbortController()
+  ctx.effect(() => () => { mountAbort.abort() })
+  const hydrateSessionPolicy = (targetSessionId: SessionId, _signal: AbortSignal): Promise<void> => {
+    if (mountAbort.signal.aborted || getOptionalMethod(ctx.remote.avenloMemory, 'getSessionPolicy') === undefined) {
+      return Promise.resolve()
+    }
+    const existing = policyHydrationInFlight.get(targetSessionId)
+    if (existing !== undefined) return existing
+    const genAtStart = policyMutationGen.get(targetSessionId) ?? 0
+    const task = callOptionalMethod(ctx.remote.avenloMemory, 'getSessionPolicy', targetSessionId, mountAbort.signal)
+      .then((rawPolicy) => {
+        if (mountAbort.signal.aborted) return
+        if ((policyMutationGen.get(targetSessionId) ?? 0) !== genAtStart) return
+        const mutedIds = extractSessionMutedIds(rawPolicy)
+        const sessionLens = isPlainRecord(rawPolicy)
+          && (rawPolicy.lens === 'full' || rawPolicy.lens === 'workspace' || rawPolicy.lens === 'incognito')
+          ? rawPolicy.lens
+          : undefined
+        if (sessionLens !== undefined || mutedIds !== undefined) {
+          liveExpression.update(
+            {
+              ...(sessionLens === undefined ? {} : { sessionLens }),
+              ...(mutedIds === undefined ? {} : { mutedIds }),
+            },
+            targetSessionId,
+          )
+        }
+      })
+      .catch((error: unknown) => {
+        logOptionalError(ctx.logger, 'avenloMemory.getSessionPolicy', error, mountAbort.signal)
+      })
+      .finally(() => {
+        if (policyHydrationInFlight.get(targetSessionId) === task) {
+          policyHydrationInFlight.delete(targetSessionId)
+        }
+      })
+    policyHydrationInFlight.set(targetSessionId, task)
+    return task
+  }
+  const setSessionLensForSession = async (
+    targetSessionId: SessionId,
+    lens: SessionMemoryLens,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (getOptionalMethod(ctx.remote.avenloMemory, 'setSessionLens') === undefined) return
+    bumpPolicyMutationGen(targetSessionId)
+    await callOptionalMethod(ctx.remote.avenloMemory, 'setSessionLens', targetSessionId, lens, signal)
+    bumpPolicyMutationGen(targetSessionId)
+    liveExpression.update({ sessionLens: lens }, targetSessionId)
+  }
 
   const subscribeChanges: MemoryChangeSubscription = (refresh, signal) => {
     let attempt: AbortController | undefined
@@ -222,10 +280,24 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     unwrapDynamicReply(await memoryRemote.revertWrite(sessionId, memoryId as MemoryId, signal))
   }
   const muteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
-    await callOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession', sessionId, memoryId as MemoryId, signal)
+    bumpPolicyMutationGen(sessionId)
+    const raw = await callOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession', sessionId, memoryId as MemoryId, signal)
+    bumpPolicyMutationGen(sessionId)
+    const serverMuted = extractSessionMutedIds(raw)
+    const currentMuted = liveExpression.getSnapshot(sessionId).mutedIds ?? EMPTY_MUTED_IDS
+    const targetId = memoryId as MemoryId
+    const nextMuted = serverMuted ?? (currentMuted.includes(targetId) ? currentMuted : [...currentMuted, targetId])
+    liveExpression.update({ mutedIds: nextMuted }, sessionId)
   }
   const unmuteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
-    await callOptionalMethod(ctx.remote.avenloMemory, 'unmuteRecordForSession', sessionId, memoryId as MemoryId, signal)
+    bumpPolicyMutationGen(sessionId)
+    const raw = await callOptionalMethod(ctx.remote.avenloMemory, 'unmuteRecordForSession', sessionId, memoryId as MemoryId, signal)
+    bumpPolicyMutationGen(sessionId)
+    const serverMuted = extractSessionMutedIds(raw)
+    const currentMuted = liveExpression.getSnapshot(sessionId).mutedIds ?? EMPTY_MUTED_IDS
+    const targetId = memoryId as MemoryId
+    const nextMuted = serverMuted ?? currentMuted.filter(id => id !== targetId)
+    liveExpression.update({ mutedIds: nextMuted }, sessionId)
   }
   const openMemoryPanel = (sessionId: SessionId): void => {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
@@ -236,9 +308,25 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     undoMemoryWrite,
     muteMemoryForSession,
     unmuteMemoryForSession,
+    getMutedIds: () => liveExpression.getSnapshot(sessionId).mutedIds ?? EMPTY_MUTED_IDS,
+    subscribeMutedIds: (listener: () => void) => liveExpression.subscribe(listener),
+    hydrateMutedIds: (signal: AbortSignal) => hydrateSessionPolicy(sessionId, signal),
     openMemoryPanel,
     sessionId,
   })
+  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
+    name: 'conversation.hero.options',
+    id: 'avenlo-memory-lens',
+    order: 20,
+    locale: NS,
+    inject: sessionId => ({
+      sessionId,
+      getLens: () => liveExpression.getSnapshot(sessionId).sessionLens ?? 'full',
+      subscribeLens: (listener: () => void) => liveExpression.subscribe(listener),
+      hydratePolicy: (signal: AbortSignal) => hydrateSessionPolicy(sessionId, signal),
+      setSessionLens: setSessionLensForSession,
+    }),
+  }, HeroMemoryLensOption))
   registerAvenloToolViews(ctx.slots, NS, [
     ...(['avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget'] as const).map(
       key => ({ key, component: MemoryToolChip, inject: memoryChipInject }),
@@ -578,6 +666,15 @@ function entryActions(
     },
     correct: async (id, text, expiresAt, signal) =>
       unwrapDynamicReply(await memoryRemote.correct(sessionId, id, text, expiresAt, signal)),
+    unmuteForSession: async (id, signal) => {
+      const raw = await callOptionalMethod(memoryRemote, 'unmuteRecordForSession', sessionId, id, signal)
+      if (liveExpression !== undefined) {
+        const serverMuted = extractSessionMutedIds(raw)
+        const currentMuted = liveExpression.getSnapshot(sessionId).mutedIds ?? []
+        const nextMuted = serverMuted ?? currentMuted.filter(item => item !== id)
+        liveExpression.update({ mutedIds: nextMuted }, sessionId)
+      }
+    },
     forget: async (ids, signal) => {
       unwrapDynamicReply(await memoryRemote.forget(sessionId, ids, signal))
       return {}

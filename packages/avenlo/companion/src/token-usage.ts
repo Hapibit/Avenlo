@@ -20,6 +20,7 @@ import type {
   TokenUsageOverview,
   TokenUsageOverviewQuery,
   TokenUsageRecordInput,
+  TokenUsageSourceFilter,
 } from './types.ts'
 
 export {
@@ -34,7 +35,11 @@ export {
   shiftCalendarDay,
 } from './token-usage-types.ts'
 export { TokenUsageStore, TOKEN_USAGE_SCHEMA_SQL, computeHeatmapThresholds } from './token-usage-store.ts'
-export { backfillPersistedSessions, extractSessionEventTokenSample } from './token-usage-backfill.ts'
+export {
+  backfillPersistedSessions,
+  extractSessionEventTokenSample,
+  normalizeBackfillRevision,
+} from './token-usage-backfill.ts'
 export { TokenUsageUiRemote } from './token-usage-remote.ts'
 
 /** Cordis plugin name for local token statistics and calendar heatmap aggregation. */
@@ -84,9 +89,10 @@ export interface AvenloTokenUsageService {
   /**
    * Query detailed per-model and per-surface breakdown for one calendar day.
    * @param day - Local calendar date in `YYYY-MM-DD` format.
+   * @param source - Optional surface filter (`'all'` by default).
    * @returns Single-day token usage breakdown.
    */
-  getDayDetail(day: string): TokenUsageDayDetail
+  getDayDetail(day: string, source?: TokenUsageSourceFilter): TokenUsageDayDetail
   /**
    * Trigger an incremental historical backfill pass.
    * @param signal - Optional cancellation signal.
@@ -137,62 +143,128 @@ export function apply(ctx: Context, config: ResolvedTokenUsageConfig): void {
     const lifetime = new AbortController()
     const store = new TokenUsageStore(coreDb)
 
+    const BACKFILL_CONTINUATION_DELAY_MS = 120
     let inflightBackfill: Promise<{ readonly backfilling: boolean }> | undefined
+    let hasPendingBackfill = false
     let lastCompletedBackfillMs = 0
     let backgroundBackfillTimer: ReturnType<typeof setTimeout> | undefined
+    let continuationTimer: ReturnType<typeof setTimeout> | undefined
+    const failedSessionRevisions = new Map<string, string>()
 
-    const runBackfill = async (options: {
+    const isBackfilling = (): boolean => inflightBackfill !== undefined || hasPendingBackfill
+
+    const clearScheduledTimers = (): void => {
+      if (backgroundBackfillTimer !== undefined) {
+        clearTimeout(backgroundBackfillTimer)
+        backgroundBackfillTimer = undefined
+      }
+      if (continuationTimer !== undefined) {
+        clearTimeout(continuationTimer)
+        continuationTimer = undefined
+      }
+    }
+
+    const scheduleContinuation = (budgetMs: number): void => {
+      if (lifetime.signal.aborted || continuationTimer !== undefined) return
+      hasPendingBackfill = true
+      continuationTimer = setTimeout(() => {
+        continuationTimer = undefined
+        if (lifetime.signal.aborted) {
+          hasPendingBackfill = false
+          return
+        }
+        void runBackfill({ budgetMs, force: true })
+      }, BACKFILL_CONTINUATION_DELAY_MS)
+      continuationTimer.unref()
+    }
+
+    const runBackfill = (options: {
       readonly budgetMs?: number | undefined
       readonly force?: boolean | undefined
     }): Promise<{ readonly backfilling: boolean }> => {
-      if (lifetime.signal.aborted) return { backfilling: false }
+      if (lifetime.signal.aborted) {
+        hasPendingBackfill = false
+        return Promise.resolve({ backfilling: false })
+      }
+      if (inflightBackfill !== undefined) return inflightBackfill
       const now = Date.now()
       const withinCooldown = !options.force
-        && inflightBackfill === undefined
+        && !hasPendingBackfill
         && lastCompletedBackfillMs > 0
         && now - lastCompletedBackfillMs < config.minBackfillIntervalMs
       if (withinCooldown) {
-        return { backfilling: false }
+        return Promise.resolve({ backfilling: false })
       }
-      if (inflightBackfill !== undefined) return inflightBackfill
+      clearScheduledTimers()
+      const sliceBudgetMs = options.budgetMs ?? config.onDemandBackfillBudgetMs
 
       const work = (async (): Promise<{ readonly backfilling: boolean }> => {
+        let wroteAny = false
+        let hasMore = false
         try {
-          store.syncSurfLogRows()
+          const surfSynced = store.syncSurfLogRows(Date.now(), { notify: false })
+          if (surfSynced > 0) wroteAny = true
           const result = await backfillPersistedSessions(inner, store, {
             signal: lifetime.signal,
-            maxDurationMs: options.budgetMs ?? config.onDemandBackfillBudgetMs,
+            maxDurationMs: sliceBudgetMs,
+            failedRevisions: failedSessionRevisions,
+            notify: false,
           })
-          if (!result.hasMore) {
+          if (result.ingestedEvents > 0) wroteAny = true
+          hasMore = result.hasMore && !lifetime.signal.aborted
+          if (!result.hasMore && !lifetime.signal.aborted) {
             lastCompletedBackfillMs = Date.now()
           }
-          return { backfilling: result.hasMore }
+          return { backfilling: hasMore }
         } catch (error: unknown) {
           if (!lifetime.signal.aborted) {
             inner.logger.warn('avenlo-token-usage: backfill failed: %s', error)
           }
+          hasMore = false
           return { backfilling: false }
         } finally {
           inflightBackfill = undefined
+          if (hasMore && !lifetime.signal.aborted) {
+            scheduleContinuation(sliceBudgetMs)
+          } else {
+            hasPendingBackfill = false
+          }
+          if (!lifetime.signal.aborted) {
+            if (wroteAny) {
+              store.notifyChanged()
+            } else if (!isBackfilling()) {
+              remote.changed()
+            }
+          }
         }
       })()
       inflightBackfill = work
       return work
     }
 
+    const kickBackfill = (): { readonly backfilling: boolean } => {
+      if (lifetime.signal.aborted) return { backfilling: false }
+      const now = Date.now()
+      const withinCooldown = !hasPendingBackfill
+        && inflightBackfill === undefined
+        && lastCompletedBackfillMs > 0
+        && now - lastCompletedBackfillMs < config.minBackfillIntervalMs
+      if (!withinCooldown && !isBackfilling()) {
+        void runBackfill({ budgetMs: config.onDemandBackfillBudgetMs })
+      }
+      return { backfilling: isBackfilling() }
+    }
+
     const service: AvenloTokenUsageService = {
       record: sample => store.recordSample(sample),
       getOverview: query => store.queryOverview(query),
-      getDayDetail: day => store.queryDayDetail(day),
+      getDayDetail: (day, source) => store.queryDayDetail(day, source),
       backfillNow: () => runBackfill({ force: true }),
     }
     inner.provide('avenloTokenUsage')
     inner.set('avenloTokenUsage', service)
 
-    const remote = new TokenUsageUiRemote(inner, store, lifetime.signal, () => (
-      runBackfill({ budgetMs: config.onDemandBackfillBudgetMs })
-    ))
-    void remote
+    const remote = new TokenUsageUiRemote(inner, store, lifetime.signal, kickBackfill)
 
     const offSessionEvent = inner.on('session/event', (session: Session, event: SessionEvent) => {
       if (lifetime.signal.aborted) return
@@ -224,10 +296,9 @@ export function apply(ctx: Context, config: ResolvedTokenUsageConfig): void {
     backgroundBackfillTimer.unref()
 
     inner.effect(() => () => {
-      if (backgroundBackfillTimer !== undefined) {
-        clearTimeout(backgroundBackfillTimer)
-        backgroundBackfillTimer = undefined
-      }
+      clearScheduledTimers()
+      hasPendingBackfill = false
+      failedSessionRevisions.clear()
       lifetime.abort()
       offSessionEvent()
       offRecordedEvent()

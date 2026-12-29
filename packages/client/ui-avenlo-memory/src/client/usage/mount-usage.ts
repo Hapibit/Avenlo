@@ -8,6 +8,7 @@ import type {
   TokenUsageDayDetail,
   TokenUsageOverview,
   TokenUsageOverviewQuery,
+  TokenUsageSourceFilter,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { LazyTokenUsagePage } from '../memory-lazy-panels.tsx'
 import { TOKEN_USAGE_NS, TOKEN_USAGE_PANEL_ID, en, zh } from './token-usage-locales.ts'
@@ -20,10 +21,15 @@ interface TokenUsageRemoteClient {
     signal?: AbortSignal,
   ): Promise<RemoteResult<TokenUsageOverview>>
   getDayDetail?(
-    day: string,
+    day: string | { readonly day: string; readonly source?: TokenUsageSourceFilter | undefined },
     signal?: AbortSignal,
   ): Promise<RemoteResult<TokenUsageDayDetail>>
   watchChanges?(signal?: AbortSignal): AsyncIterable<number>
+}
+
+interface AvailabilityStore {
+  readonly getAvailable: () => boolean
+  readonly subscribe: (listener: () => void) => () => void
 }
 
 function isTokenUsageRemoteClient(value: unknown): value is TokenUsageRemoteClient {
@@ -57,22 +63,67 @@ function unwrapRemoteResult<T>(reply: RemoteResult<T>): T {
   return value as T
 }
 
-function createTokenUsageInjected(ctx: Context): TokenUsagePageInjected {
+function createAvailabilityStore(ctx: Context): AvailabilityStore {
+  const listeners = new Set<() => void>()
+  let available = optionalTokenUsageRemote(ctx) !== undefined
+
+  const setAvailable = (next: boolean): void => {
+    if (next === available) return
+    available = next
+    for (const listener of listeners) listener()
+  }
+
+  const sync = (): void => {
+    setAvailable(optionalTokenUsageRemote(ctx) !== undefined)
+  }
+
+  ctx.inject(['remote:avenloTokenUsage'], (scope) => {
+    setAvailable(optionalTokenUsageRemote(scope) !== undefined || optionalTokenUsageRemote(ctx) !== undefined)
+    scope.effect(() => () => {
+      setAvailable(false)
+    })
+  })
+
+  ctx.effect(() => {
+    const offReset = ctx.on('connection/reset', sync)
+    return () => {
+      offReset()
+      listeners.clear()
+    }
+  })
+
+  return {
+    getAvailable: () => {
+      const current = optionalTokenUsageRemote(ctx) !== undefined
+      if (current !== available) available = current
+      return available
+    },
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+}
+
+function createTokenUsageInjected(ctx: Context, availability: AvailabilityStore): TokenUsagePageInjected {
   return {
     get available(): boolean {
-      return optionalTokenUsageRemote(ctx) !== undefined
+      return availability.getAvailable()
     },
+    getAvailable: availability.getAvailable,
+    subscribeAvailable: availability.subscribe,
     loadOverview: async (query, signal) => {
       const remote = optionalTokenUsageRemote(ctx)
       if (remote === undefined) throw new Error('avenloTokenUsage remote unavailable')
       return unwrapRemoteResult(await remote.getOverview(query, signal))
     },
-    loadDayDetail: async (day, signal) => {
+    loadDayDetail: async (day, signal, source) => {
       const remote = optionalTokenUsageRemote(ctx)
       if (remote === undefined || typeof remote.getDayDetail !== 'function') {
         throw new Error('avenloTokenUsage.getDayDetail remote unavailable')
       }
-      return unwrapRemoteResult(await remote.getDayDetail(day, signal))
+      const query = source !== undefined && source !== 'all' ? { day, source } : day
+      return unwrapRemoteResult(await remote.getDayDetail(query, signal))
     },
     subscribeChanges: (onChanged, signal) => {
       let attempt: AbortController | undefined
@@ -118,12 +169,13 @@ function createTokenUsageInjected(ctx: Context): TokenUsagePageInjected {
 export function registerTokenUsageUi(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(TOKEN_USAGE_NS, { zh, en }))
   const t = ctx.locale.bind(TOKEN_USAGE_NS)
+  const availability = createAvailabilityStore(ctx)
 
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: TOKEN_USAGE_PANEL_ID,
     locale: TOKEN_USAGE_NS,
-    inject: (): TokenUsagePageInjected => createTokenUsageInjected(ctx),
+    inject: (): TokenUsagePageInjected => createTokenUsageInjected(ctx, availability),
   }, LazyTokenUsagePage))
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({

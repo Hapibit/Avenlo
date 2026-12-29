@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Atelier de graphes Avenlo",
-    "description": "Atelier de diagrammes interactif basé sur React Flow avec persistance de l'espace de travail, sous-graphes hiérarchiques, graphes d'exécution et synchronisation de sélection."
+    "description": "Atelier de diagrammes interactif basé sur React Flow avec persistance de l'espace de travail, sous-graphes hiérarchiques et synchronisation de sélection."
   }
 }

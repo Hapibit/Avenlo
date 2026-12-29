@@ -8,12 +8,14 @@
 import { createElement, type ReactNode } from 'react'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { JobView } from '@deepseek-ai/dsh-api-job-controller/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionPanelActivityItem } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import {
   jobActivities, JobHoverCommand, JobOutputPanel,
   type JobHoverCommandInjected, type JobOutputPanelInjected,
 } from './JobActivityViews.tsx'
+import { JobsHeaderAction, type JobsHeaderActionInjected } from './JobsHeaderAction.tsx'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -24,6 +26,25 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     /** Background-job list copy. */
     'job': JobKey
   }
+}
+
+/** Structural subset of `ctx.slots` for the optional conversation header action slot. */
+interface OptionalHeaderActionsSlots {
+  inject(slotName: 'conversation.session.header.actions', callback: () => () => void): () => void
+  register(
+    options: {
+      readonly name: 'conversation.session.header.actions'
+      readonly id: string
+      readonly order: number
+      readonly locale: typeof NS
+      readonly inject: () => JobsHeaderActionInjected
+    },
+    component: typeof JobsHeaderAction,
+  ): () => void
+}
+
+function asOptionalHeaderActionsSlots(slots: unknown): OptionalHeaderActionsSlots {
+  return slots as OptionalHeaderActionsSlots
 }
 
 /** Required services: the jobs rosters, observations, and kill, the slot registry, and dictionaries. */
@@ -46,6 +67,13 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-jobs: dictionaries')
   const t = ctx.locale.bind(NS)
   const jobs = ctx.jobs
+  const sessionPanelActive = createSnapshotStore(false)
+  ctx.inject(['sessionPanelActivities'], (scope) => {
+    scope.effect(() => {
+      sessionPanelActive.set(true)
+      return () => { sessionPanelActive.set(false) }
+    }, 'ui-jobs: session-panel presence')
+  })
   // The Session panel and Session shell provide these services; slot registrations below do not wait for them.
   ctx.inject(['sessionPanelActivities', 'uiSession'], (scope) => {
     const uiSession = scope.uiSession
@@ -138,5 +166,25 @@ export function apply(ctx: ClientContext): void {
         observe: (sessionId, id) => ctx.jobs.observe(sessionId, id),
       }),
     }, JobOutputPanel),
+  )
+  const headerSlots = asOptionalHeaderActionsSlots(ctx.slots)
+  headerSlots.inject(
+    'conversation.session.header.actions',
+    () => headerSlots.register({
+      name: 'conversation.session.header.actions',
+      id: 'background-jobs',
+      // After preset label (-10) and subagent catalog (10).
+      order: 20,
+      locale: NS,
+      inject: (): JobsHeaderActionInjected => ({
+        hooks: {
+          jobs: ctx.jobs.state,
+          sessionPanelActive,
+        },
+        watchRows: sessionId => ctx.jobs.watchRows(sessionId),
+        observe: (sessionId, id) => ctx.jobs.observe(sessionId, id),
+        kill: async (sessionId, id) => (await ctx.jobs.kill(sessionId, id)).ok,
+      }),
+    }, JobsHeaderAction),
   )
 }

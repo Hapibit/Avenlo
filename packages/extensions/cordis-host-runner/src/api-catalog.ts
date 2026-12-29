@@ -2770,9 +2770,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Aggregated local token usage overview snapshot.',
       },
       {
-        signature: 'getDayDetail(day: string): TokenUsageDayDetail',
+        signature: 'getDayDetail(day: string, source?: TokenUsageSourceFilter): TokenUsageDayDetail',
         description: 'Query detailed per-model and per-surface breakdown for one calendar day.',
-        parameters: [{ name: 'day', description: 'Local calendar date in `YYYY-MM-DD` format.' }],
+        parameters: [{ name: 'day', description: 'Local calendar date in `YYYY-MM-DD` format.' }, { name: 'source', description: 'Optional surface filter (`\'all\'` by default).' }],
         returns: 'Single-day token usage breakdown.',
       },
       {
@@ -2795,14 +2795,14 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote async getOverview( input?: TokenUsageOverviewQuery, signal?: AbortSignal, ): Promise<TokenUsageOverview>',
-        description: 'Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.',
+        description: 'Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns. Reads SQLite immediately without waiting on disk backfill and kicks off background refresh if stale.',
         parameters: [{ name: 'input', description: 'Optional range, surface filter, and caller timezone offset.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
         returns: 'Aggregated local token usage snapshot.',
       },
       {
-        signature: '@Remote async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail>',
-        description: 'Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).',
-        parameters: [{ name: 'day', description: 'Calendar date in `YYYY-MM-DD` format.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        signature: '@Remote async getDayDetail( day: string | { readonly day: string; readonly source?: TokenUsageSourceFilter | undefined }, signal?: AbortSignal, ): Promise<TokenUsageDayDetail>',
+        description: 'Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`). Reads SQLite immediately without waiting on disk backfill and accepts an optional surface filter.',
+        parameters: [{ name: 'day', description: 'Calendar date in `YYYY-MM-DD` format, or `{ day, source }` query object.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
         returns: 'Single-day token usage detail.',
       },
       {
@@ -14099,7 +14099,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryOverview',
-    declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    emergentScenes?: readonly MemorySceneSummary[];\n    rippleAlerts?: readonly CausalRippleAlert[];\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n}',
+    declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    emergentScenes?: readonly MemorySceneSummary[];\n    rippleAlerts?: readonly CausalRippleAlert[];\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n    sessionPolicy?: SessionMemoryPolicy;\n}',
   },
   {
     name: 'MemoryOwnerBackupImportInput',
@@ -14107,7 +14107,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryOwnerCommand',
-    declaration: 'export type MemoryOwnerCommand = {\n    kind: \'remember\';\n    category: MemoryCategory;\n    text: string;\n    scope?: MemoryScope;\n    expiresAt?: string;\n} | {\n    kind: \'correct\';\n    id: MemoryId;\n    text: string;\n    expiresAt?: string;\n} | {\n    kind: \'changeScope\';\n    id: MemoryId;\n    scope: MemoryScope;\n} | {\n    kind: \'forget\';\n    ids: MemoryId[];\n} | {\n    kind: \'review\';\n    approveIds: MemoryId[];\n    rejectIds: MemoryId[];\n} | {\n    kind: \'undo\';\n    id: string;\n} | {\n    kind: \'cautious\';\n    enabled: boolean;\n};',
+    declaration: 'export type MemoryOwnerCommand = {\n    kind: \'remember\';\n    category: MemoryCategory;\n    text: string;\n    scope?: MemoryScope;\n    expiresAt?: string;\n} | {\n    kind: \'correct\';\n    id: MemoryId;\n    text: string;\n    expiresAt?: string;\n    evolutionIntent?: \'change\' | \'correct\';\n} | {\n    kind: \'changeScope\';\n    id: MemoryId;\n    scope: MemoryScope;\n} | {\n    kind: \'forget\';\n    ids: MemoryId[];\n} | {\n    kind: \'review\';\n    approveIds: MemoryId[];\n    rejectIds: MemoryId[];\n} | {\n    kind: \'undo\';\n    id: string;\n} | {\n    kind: \'cautious\';\n    enabled: boolean;\n};',
   },
   {
     name: 'MemoryOwnerFilter',

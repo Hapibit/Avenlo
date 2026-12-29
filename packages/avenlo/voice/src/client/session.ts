@@ -1220,7 +1220,7 @@ export class LiveClientSession {
   private trace(label: string): void {
     const started = this.state.dialStartedAt
     const elapsed = started === undefined ? 0 : Date.now() - started
-    console.log(`[avenlo-voice] +${elapsed}ms ${label}`)
+    console.debug(`[avenlo-voice] +${elapsed}ms ${label}`)
   }
 
   private patch(patch: Partial<LiveClientState>): void {

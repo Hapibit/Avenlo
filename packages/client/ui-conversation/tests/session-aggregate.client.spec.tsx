@@ -357,6 +357,7 @@ describe('InputBar voice hang-up action', () => {
       useLexicon: bindSnapshotSelector(shell.lexicon),
       useMenuLauncher: bindSnapshotSelector(createSnapshotStore<string | null>(null)),
       useVoiceActive: select => select(true),
+      useVoiceAvailable: select => select(false),
       stop: vi.fn(),
       hangUpVoice,
       t: makeTranslate(en, commonZh),

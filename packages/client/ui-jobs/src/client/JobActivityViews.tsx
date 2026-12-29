@@ -24,12 +24,23 @@ const ACTIVITY_STATUS: Record<JobView['status'], SessionPanelActivityItemStatus>
   failed: 'failed',
 }
 
-function activityStatusOf(job: JobView): SessionPanelActivityItemStatus {
+/**
+ * Map a job's wire status and exit code to an activity item status.
+ * @param job - background job view.
+ * @returns activity status used by list items and status dots.
+ */
+export function jobActivityStatusOf(job: JobView): SessionPanelActivityItemStatus {
   if (job.status === 'completed' && job.exitCode !== undefined && job.exitCode !== 0) return 'failed'
   return ACTIVITY_STATUS[job.status]
 }
 
-function stateLabelOf(job: JobView, t: TranslateNS<typeof NS>): string {
+/**
+ * Resolve the concise localized status label for one background job.
+ * @param job - background job view.
+ * @param t - localized `job` namespace translator.
+ * @returns progress, detail, nonzero exit text, or localized lifecycle label.
+ */
+export function jobStateLabelOf(job: JobView, t: TranslateNS<typeof NS>): string {
   if (job.progress !== undefined) return job.progress
   if (job.detail !== undefined) return job.detail
   if (job.status === 'completed' && job.exitCode !== undefined && job.exitCode !== 0) {
@@ -60,13 +71,22 @@ function truncateJobCommand(command: string): string {
   return `${command.slice(0, JOB_HOVER_COMMAND_MAX_CHARS)}…`
 }
 
-function isLive(job: JobView): boolean {
+/**
+ * Whether a job is still actively executing or winding down.
+ * @param job - background job view.
+ * @returns true while the job is running or stopping.
+ */
+export function isJobLive(job: JobView): boolean {
   return job.status === 'running' || job.status === 'stopping'
 }
 
-/** Whether a job row offers an expandable output panel: every live job or a settled one with retained output. */
-function isObservable(job: JobView): boolean {
-  return isLive(job) || job.output.total > 0
+/**
+ * Whether a job row offers an expandable output panel: every live job or a settled one with retained output.
+ * @param job - background job view.
+ * @returns true when live or retained output can be observed.
+ */
+export function isJobObservable(job: JobView): boolean {
+  return isJobLive(job) || job.output.total > 0
 }
 
 function statusLabel(status: JobView['status'], t: TranslateNS<typeof NS>): string {
@@ -125,16 +145,16 @@ export function jobActivities(
 ): SessionPanelActivityItem[] {
   const { mayKill, stopHandler, t } = options
   return rows.map((job): SessionPanelActivityItem => {
-    const live = isLive(job)
-    const stateLabel = stateLabelOf(job, t)
+    const live = isJobLive(job)
+    const stateLabel = jobStateLabelOf(job, t)
     const durationMs = live ? undefined : Math.max(0, (job.finishedAt ?? job.startedAt) - job.startedAt)
     return {
       id: String(job.id),
-      status: activityStatusOf(job),
+      status: jobActivityStatusOf(job),
       text: job.description ?? job.label,
       time: live ? job.startedAt : (job.finishedAt ?? job.startedAt),
       weight: live ? undefined : 0,
-      action: isObservable(job) ? { kind: 'expand' } : undefined,
+      action: isJobObservable(job) ? { kind: 'expand' } : undefined,
       onStop: job.status === 'running' && mayKill ? stopHandler(job.id) : undefined,
       details: {
         title: job.description ?? jobTitleOf(job.kind, t),
@@ -194,18 +214,21 @@ export type JobOutputPanelProps =
   & PropsLocale<typeof NS>
   & InjectFace<JobOutputPanelInjected>
 
+/** Minimal props needed to stream and render one job's terminal output. */
+export type JobOutputViewProps = Pick<JobOutputPanelProps, 'sessionId' | 'itemId' | 'useJobs' | 'observe' | 't'>
+
 /**
  * Render one expanded background job's live terminal output. Mounting opens
  * its observation stream and unmounting releases it, so output flows only
  * while the item stays expanded.
- * @param props - Session identity, activity item identity, jobs hook, observation control, and copy.
+ * @param props - Session identity, job identity, jobs hook, observation control, and copy.
  * @returns the terminal block and any stream notices, or null while no snapshot is ready.
  */
-export function JobOutputPanel({ sessionId, itemId, useJobs, observe, t }: JobOutputPanelProps): ReactNode {
+export function JobOutputView({ sessionId, itemId, useJobs, observe, t }: JobOutputViewProps): ReactNode {
   const job = useJobs(state => state.rows[sessionId]?.find(candidate => String(candidate.id) === itemId))
   const view = useJobs(state => state.observed[itemId])
   const labels = useMemo(() => terminalLabels(t), [t])
-  const observableJobId = job !== undefined && isObservable(job) ? job.id : undefined
+  const observableJobId = job !== undefined && isJobObservable(job) ? job.id : undefined
 
   useEffect(() => {
     if (observableJobId === undefined) return
@@ -222,7 +245,7 @@ export function JobOutputPanel({ sessionId, itemId, useJobs, observe, t }: JobOu
       <TerminalBlock
         command={job.label}
         output={view.text}
-        running={isLive(job)}
+        running={isJobLive(job)}
         copyText={job.label}
         // The row above the panel already carries the status icon.
         runStateDot={false}
@@ -232,4 +255,13 @@ export function JobOutputPanel({ sessionId, itemId, useJobs, observe, t }: JobOu
       />
     </div>
   )
+}
+
+/**
+ * Render one expanded background job's live terminal output inside the Session panel slot.
+ * @param props - Session identity, activity item identity, jobs hook, observation control, and copy.
+ * @returns the terminal block and any stream notices, or null while no snapshot is ready.
+ */
+export function JobOutputPanel({ sessionId, itemId, useJobs, observe, t }: JobOutputPanelProps): ReactNode {
+  return <JobOutputView sessionId={sessionId} itemId={itemId} useJobs={useJobs} observe={observe} t={t} />
 }

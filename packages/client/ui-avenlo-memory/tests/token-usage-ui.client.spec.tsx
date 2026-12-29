@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type {
@@ -613,5 +615,99 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     })
     expect(screen.getByText('185.0K')).toBeTruthy()
     expect(loadOverview).toHaveBeenCalledTimes(2)
+  })
+
+  it('reactively transitions from unavailable to ready via subscribeAvailable without parent rerender', async () => {
+    let currentAvailable = false
+    const listeners = new Set<() => void>()
+    const subscribeAvailable = vi.fn((listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    })
+    const loadOverview = vi.fn<TokenUsagePageProps['loadOverview']>(async () => makeSampleOverview())
+    const subscribeChanges = vi.fn()
+
+    render(
+      <TokenUsagePage
+        {...makeBaseProps({
+          available: false,
+          getAvailable: () => currentAvailable,
+          subscribeAvailable,
+          loadOverview,
+          subscribeChanges,
+        })}
+      />,
+    )
+
+    expect(screen.getByText(zh.unavailableTitle)).toBeTruthy()
+    expect(loadOverview).not.toHaveBeenCalled()
+    expect(subscribeChanges).not.toHaveBeenCalled()
+
+    act(() => {
+      currentAvailable = true
+      for (const listener of listeners) listener()
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('185.0K')).toBeTruthy()
+    })
+    expect(loadOverview).toHaveBeenCalledTimes(1)
+    expect(subscribeChanges).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes active sourceFilter to loadDayDetail, re-fetches on filter change, and exposes aria-busy during refresh', async () => {
+    let resolveFilteredOverview!: (value: TokenUsageOverview) => void
+    const filteredPending = new Promise<TokenUsageOverview>((resolve) => {
+      resolveFilteredOverview = resolve
+    })
+    const loadOverview = vi.fn<TokenUsagePageProps['loadOverview']>(async query => (
+      query.source === 'qq' ? filteredPending : makeSampleOverview()
+    ))
+    const loadDayDetail = vi.fn<TokenUsagePageProps['loadDayDetail']>(async (day: string) => ({
+      day,
+      totals: makeSampleOverview().totals,
+      byModel: makeSampleOverview().byModel,
+      bySource: makeSampleOverview().bySource,
+    }))
+
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview, loadDayDetail })} />)
+    await waitFor(() => {
+      expect(screen.getByText('185.0K')).toBeTruthy()
+    })
+
+    // Select a day under 'all' -> calls loadDayDetail(day, signal).
+    fireEvent.click(screen.getByRole('button', { name: /2026-12-23/u }))
+    await waitFor(() => {
+      expect(loadDayDetail).toHaveBeenCalledWith('2026-12-23', expect.any(AbortSignal))
+    })
+
+    // Switch filter to QQ while day detail is open -> re-fetches day detail with 'qq' and marks main aria-busy.
+    fireEvent.click(screen.getByRole('button', { name: 'QQ' }))
+    const mainEl = document.querySelector('main')
+    expect(mainEl?.getAttribute('aria-busy')).toBe('true')
+    await waitFor(() => {
+      expect(loadDayDetail).toHaveBeenCalledWith('2026-12-23', expect.any(AbortSignal), 'qq')
+    })
+
+    act(() => {
+      resolveFilteredOverview(makeSampleOverview({ sourceFilter: 'qq' }))
+    })
+    await waitFor(() => {
+      expect(mainEl?.getAttribute('aria-busy')).toBeNull()
+    })
+  })
+
+  it('preserves restored TokenUsagePage.module.css dot-matrix variables and responsive layout rules', () => {
+    const cssSource = readFileSync(
+      resolve(process.cwd(), 'packages/client/ui-avenlo-memory/src/client/usage/TokenUsagePage.module.css'),
+      'utf8',
+    )
+    expect(cssSource).toContain('--dot-w:')
+    expect(cssSource).toContain('--dot-h:')
+    expect(cssSource).toContain('--dot-gap:')
+    expect(cssSource).toContain('container-type: inline-size;')
+    expect(cssSource).toContain(".kpiStrip[data-cols='3']")
+    expect(cssSource).toContain('.filterTab')
+    expect(cssSource).not.toContain('--col-label-6')
   })
 })

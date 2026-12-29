@@ -1,7 +1,7 @@
 /** A current record editor; drafts remain local until the Host commits the action. */
 import { memo, useCallback, useId, useMemo, useState } from 'react'
 import type React from 'react'
-import type { MemoryId, MemoryPreference, MemoryRecord, MemoryReusableKind, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, MemoryPreference, MemoryRecord, MemoryReusableKind, MemoryScope, SessionMemoryPolicy } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import type { MemoryEntryInjected, EntryActionResult, MemoryEditDraft } from './types.ts'
@@ -32,6 +32,8 @@ type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' |
   owner?: boolean
   currentSessionId?: import('@deepseek-ai/dsh-session/types').SessionId | undefined
   actionWorkspaceId?: Extract<MemoryScope, { kind: 'workspace' }>['workspaceId']
+  sessionPolicy?: SessionMemoryPolicy | undefined
+  onUnmuteFromSession?: ((id: MemoryId, signal: AbortSignal) => Promise<void>) | undefined
   draft: MemoryEditDraft | undefined
   edit?: (() => void) | undefined
   changeDraft?: ((patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry' | 'evolutionIntent'>>) => void) | undefined
@@ -110,7 +112,7 @@ function formatFriendlyCardRef(bodyRef: string): string {
 export const MemoryRecordRow = memo(function MemoryRecordRow({
   record, ready, draft, edit, changeDraft, cancelDraft, onEdit, onChangeDraft, onCancelDraft,
   t, correct, correctWithIntent, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
-  owner = false, currentSessionId, actionWorkspaceId, preference, setPreference,
+  owner = false, currentSessionId, actionWorkspaceId, sessionPolicy, onUnmuteFromSession, preference, setPreference,
 }: Props): React.JSX.Element {
   const handleEdit = useCallback((): void => {
     if (onEdit !== undefined) onEdit(record)
@@ -154,6 +156,18 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     && record.mastery !== 'mastered'
     && record.mastery !== 'resolved'
   const skill = record.proceduralSkill
+  const mutedInSession = !owner && sessionPolicy !== undefined && sessionPolicy.mutedIds.includes(record.id)
+  const pausedByLens: 'incognito' | 'workspace' | undefined = !owner && sessionPolicy !== undefined
+    ? (sessionPolicy.lens === 'incognito'
+      ? 'incognito'
+      : sessionPolicy.lens === 'workspace' && record.scope.kind === 'global'
+        ? 'workspace'
+        : undefined)
+    : undefined
+  const handleUnmuteFromSession = useCallback(() => {
+    if (onUnmuteFromSession === undefined) return
+    void perform(signal => onUnmuteFromSession(record.id, signal).then(() => ({})), 'memoryRowUnmutedFeedback')
+  }, [onUnmuteFromSession, perform, record.id])
   const promote = record.scope.kind !== 'global' ? promoteToGlobal : undefined
   const handleToggleDetails = useCallback(() => { setDetailsOpen(value => !value) }, [])
   const handleStartEdit = useCallback(() => {
@@ -234,7 +248,12 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     }
   }, [changeScope, perform, record])
 
-  return <li className={row.record} data-pinned={preference?.pinned ? 'true' : undefined}>
+  return <li
+    className={row.record}
+    data-pinned={preference?.pinned ? 'true' : undefined}
+    data-session-muted={mutedInSession ? 'true' : undefined}
+    data-session-paused={pausedByLens}
+  >
     <div className={row.content}>
       <p className={row.text}>{record.text}</p>
       <div className={row.meta}>
@@ -243,6 +262,27 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
         <span>{t(scopeBadgeKey)}</span>
         {masteryBadgeKey !== undefined && <span>{t(masteryBadgeKey)}</span>}
         {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
+        {mutedInSession && (
+          <>
+            <Tag tone="warning" data-avenlo-record-muted="">{t('memoryRowMutedInSession')}</Tag>
+            {onUnmuteFromSession !== undefined && (
+              <button
+                type="button"
+                className={row.unmuteBtn}
+                disabled={!ready}
+                aria-label={t('memoryAttributionUnmuteAria', { text: record.text })}
+                onClick={handleUnmuteFromSession}
+              >
+                {t('memoryAttributionUnmute')}
+              </button>
+            )}
+          </>
+        )}
+        {!mutedInSession && pausedByLens !== undefined && (
+          <Tag tone="neutral" data-avenlo-record-paused={pausedByLens}>
+            {t(pausedByLens === 'incognito' ? 'memoryRowPausedIncognito' : 'memoryRowPausedWorkspace')}
+          </Tag>
+        )}
       </div>
     </div>
     <div className={row.controls}>

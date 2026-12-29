@@ -93,6 +93,7 @@ export function CompanionLifestyle({
   const [lateNotice, setLateNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
   const mountedRef = useRef(true)
   const lateControllerRef = useRef<AbortController | null>(null)
+  const lastBodyUpdateAtRef = useRef(Date.now())
   const tabId = useId()
   useEffect(() => {
     setLateNotice(null)
@@ -109,6 +110,37 @@ export function CompanionLifestyle({
     active ? lifestyleAddress(day, month, revision + refreshKey) : '',
   )
   const ready = active && resource.status === 'live' && resource.value !== undefined
+  const liveBody = resource.value?.body
+  useEffect(() => {
+    if (liveBody !== undefined) lastBodyUpdateAtRef.current = Date.now()
+  }, [liveBody])
+  useEffect(() => {
+    if (!active || tab !== 'body') return
+    const BODY_FALLBACK_REFRESH_MS = 60_000
+    let timer: number | undefined
+    const refreshIfStale = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (Date.now() - lastBodyUpdateAtRef.current < BODY_FALLBACK_REFRESH_MS) return
+      lastBodyUpdateAtRef.current = Date.now()
+      setRevision(value => value + 1)
+    }
+    const schedule = () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        refreshIfStale()
+        schedule()
+      }, BODY_FALLBACK_REFRESH_MS)
+    }
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden') refreshIfStale()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [active, tab])
   const error = resource.status === 'failed' ? formatFriendlyMemoryError(resource.failure, t('lifeActionFailed')) : undefined
   const generate = companionActions?.generate
   const generateSilently = companionActions?.generateSilently

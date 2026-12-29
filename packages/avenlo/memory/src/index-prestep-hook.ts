@@ -9,16 +9,16 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { budgetDynamicPreStepBlocks } from './budget-ledger.ts'
 import { isStudyMemoryText } from './confirmation-policy.ts'
 import {
-  buildRootCorePreStepDeltas, extractRecallTexts, isAgentInReadOnlyPlanMode, matchDeliveredCoreRecords,
-  resolvePreStepTurnId, resolvePreStepWorkspaceName, runPreStepV3EnrichmentWithDeferredProspective,
-  schedulePreStepUsagePromotion, shouldRunPreStepRecall,
+  buildRootCorePreStepDeltas, collectInContextEpistemicIds, extractRecallTexts, isAgentInReadOnlyPlanMode,
+  matchDeliveredCoreRecords, resolvePreStepAbstainScore, resolvePreStepTurnId, resolvePreStepWorkspaceName,
+  runPreStepV3EnrichmentWithDeferredProspective, schedulePreStepUsagePromotion, shouldRunPreStepRecall,
   type PendingRootDelta, type RecallMessageLike, type RootCoreProjection, type TextMessageLike,
 } from './index-prestep-helpers.ts'
 import {
   joinNonCompanionText, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
-import { hasPersonalFactRecallEvidence, personalFactRecallKeywords } from './personal-fact-query.ts'
+import { hasPersonalFactRecallEvidence } from './personal-fact-query.ts'
 import { CORE_UPDATE_HEADER } from './prestep-token-budget.ts'
 import {
   buildPitfallGuidanceDelta, extractRecentlyFailedToolsFromMessages, filterCoreUpdateEntriesForActiveKbTurn,
@@ -29,6 +29,7 @@ import { isSkydiveContinuation } from './sources.ts'
 import type { MemoryStore } from './store.ts'
 import { detectScopedHitContradictions } from './store-health.ts'
 import { isLiveNonSubagentRoot, renderSubagentWorkspaceSnapshot } from './subagent-bridge.ts'
+import { detectPersonalFactQuery } from './tombstone-abstention.ts'
 import type { MemoryId, MemoryRecord, SessionMemoryLens } from './types.ts'
 import { memoryView } from './workspace.ts'
 
@@ -313,13 +314,14 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       recentlyFailedTools.length > 0 ? [] : (rootProj?.deliveredCoreIds ?? []),
     )
     if (view.mutedIds !== undefined) for (const mutedId of view.mutedIds) pitfallExcludeIds.add(mutedId)
+    const approvedRecords = currentLens === 'incognito' ? [] : store.listApproved(view)
     const pitfallGuidance = currentLens === 'incognito'
       ? { block: '', ids: [] as readonly MemoryId[] }
       : buildPitfallGuidanceDelta({
         lens: currentLens,
         query: latestUserText,
         recentlyFailedTools,
-        approvedRecords: store.listApproved(view),
+        approvedRecords,
         excludeIds: pitfallExcludeIds,
         hasWorkspace: view.workspaceId !== undefined,
         isPinned: id => store.isPinned(id),
@@ -398,13 +400,25 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       const directHits = rawRecalledIds
         .map(id => store.getVisibleRecordIncludingHistorical(id, view))
         .filter((rec): rec is MemoryRecord => rec !== undefined)
-      const coreMatches = directHits.length === 0 || personalFactRecallKeywords(latestUserText).length > 0
-        ? matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
+      const inContextIds = directHits.length === 0 || detectPersonalFactQuery(latestUserText)
+        ? collectInContextEpistemicIds({
+          sessionId: agent.session.id,
+          visibleSeqs,
+          approvedRecords,
+          deliveredCoreIds: effectiveDeliveredIds,
+          deliveredRecalledIds: rootProj?.deliveredRecalledIds,
+          recentRecalledTexts: recentRecalled,
+        })
+        : undefined
+      const activeCorpusSize = approvedRecords.length
+      const coreMatches = inContextIds !== undefined
+        ? matchDeliveredCoreRecords(store, inContextIds, view, latestUserText, 4, activeCorpusSize)
         : []
       const directHitIds = new Set(directHits.map(record => record.id))
       const gateHits = directHits.length > 0
         ? [...directHits, ...coreMatches.filter(record => !directHitIds.has(record.id))]
         : coreMatches
+      const groundedContextHit = coreMatches.length > 0
       const personalFactEvidence = gateHits.some(record => hasPersonalFactRecallEvidence(record.text, latestUserText))
       const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
       const workspaceName = resolvePreStepWorkspaceName(store, view)
@@ -412,12 +426,27 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       const v3Enrichment = await runPreStepV3EnrichmentWithDeferredProspective({
         store, userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
         readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: agent.session.id, view,
-        recalledOutcome, personalFactEvidence, ...pickDefined({ turnId, workspaceName }),
+        recalledOutcome, personalFactEvidence, corpusSize: activeCorpusSize, groundedContextHit,
+        ...pickDefined({ turnId, workspaceName }),
       })
       v3Block = v3Enrichment.block
       if (v3Enrichment.epistemic.status === 'LOW_EVIDENCE_ABSTAIN' || v3Enrichment.epistemic.status === 'FORGOTTEN_TOMBSTONE') {
         rawRecalledBlock = ''
         rawRecalledIds = []
+      } else if (groundedContextHit && rawRecalledIds.length > 0) {
+        const directPersonalEvidence = directHits.some(record => hasPersonalFactRecallEvidence(record.text, latestUserText))
+        const directAbstain = resolvePreStepAbstainScore(recalledOutcome, {
+          personalFactEvidence: directPersonalEvidence,
+          corpusSize: activeCorpusSize,
+        })
+        if (
+          directAbstain.topHitScore !== undefined
+          && directAbstain.minHitScore !== undefined
+          && directAbstain.topHitScore < directAbstain.minHitScore
+        ) {
+          rawRecalledBlock = ''
+          rawRecalledIds = []
+        }
       }
     }
     const budgeted = budgetDynamicPreStepBlocks<MemoryId>({

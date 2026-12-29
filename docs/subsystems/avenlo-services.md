@@ -2801,9 +2801,10 @@ getOverview(query?: TokenUsageOverviewQuery): TokenUsageOverview
 /**
  * Query detailed per-model and per-surface breakdown for one calendar day.
  * @param day - Local calendar date in `YYYY-MM-DD` format.
+ * @param source - Optional surface filter (`'all'` by default).
  * @returns Single-day token usage breakdown.
  */
-getDayDetail(day: string): TokenUsageDayDetail
+getDayDetail(day: string, source?: TokenUsageSourceFilter): TokenUsageDayDetail
 
 /**
  * Trigger an incremental historical backfill pass.
@@ -2827,6 +2828,7 @@ changed(): void
 
 /**
  * Read the contiguous 90/180/365-day token usage overview, heatmap cells, streaks, and breakdowns.
+ * Reads SQLite immediately without waiting on disk backfill and kicks off background refresh if stale.
  * @param input - Optional range, surface filter, and caller timezone offset.
  * @param signal - Caller cancellation signal.
  * @returns Aggregated local token usage snapshot.
@@ -2835,11 +2837,12 @@ changed(): void
 
 /**
  * Read exact per-model and per-surface breakdown for a single clicked calendar day (`YYYY-MM-DD`).
- * @param day - Calendar date in `YYYY-MM-DD` format.
+ * Reads SQLite immediately without waiting on disk backfill and accepts an optional surface filter.
+ * @param day - Calendar date in `YYYY-MM-DD` format, or `{ day, source }` query object.
  * @param signal - Caller cancellation signal.
  * @returns Single-day token usage detail.
  */
-@Remote async getDayDetail(day: string, signal?: AbortSignal): Promise<TokenUsageDayDetail>
+@Remote async getDayDetail( day: string | { readonly day: string; readonly source?: TokenUsageSourceFilter | undefined }, signal?: AbortSignal, ): Promise<TokenUsageDayDetail>
 
 /**
  * Subscribe to coalesced monotonic revision ticks whenever local token usage updates.

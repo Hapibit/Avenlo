@@ -278,6 +278,12 @@ function resolveConsolidationScope(
   view: MemoryView,
   isPetSession: boolean,
 ): MemoryScope {
+  if (view.lens === 'workspace') {
+    if (isTemporaryMemory(combinedSource) || candidateScope === 'session' || view.workspaceId === undefined) {
+      return { kind: 'session', sessionId: view.sessionId }
+    }
+    return { kind: 'workspace', workspaceId: view.workspaceId }
+  }
   if (isPetSession) return { kind: 'global' }
   if (candidateScope === 'global') return { kind: 'global' }
   if (isTemporaryMemory(combinedSource) || candidateScope === 'session') return { kind: 'session', sessionId: view.sessionId }
@@ -343,6 +349,11 @@ export async function consolidateCues(options: {
   if (agent === undefined) return { committed: [], drafts: [], skippedReason: 'missing-root-session' }
 
   const targetSessionId = isPetSession ? SessionId(trimmedSessionId) : agent.session.id
+  const voiceOrigin = voiceOriginSessionId(trimmedSessionId)
+  const policySessionId = voiceOrigin ?? targetSessionId
+  if (store.getSessionPolicy(policySessionId).lens === 'incognito') {
+    return { committed: [], drafts: [], skippedReason: 'incognito' }
+  }
   const unconsolidated = store.listUnconsolidatedCues(targetSessionId)
   if (trigger === 'manual') consolidation.clearParseFailure(targetSessionId)
   else if (unconsolidated.length > 0 && consolidation.isParseBackedOff(targetSessionId, Date.now())) {
@@ -354,9 +365,11 @@ export async function consolidateCues(options: {
   }
   if (consolidation.isInFlight(targetSessionId)) return { committed: [], drafts: [], skippedReason: 'in-flight' }
 
-  const voiceOrigin = voiceOriginSessionId(trimmedSessionId)
-  const resolveConsolidationView = (): MemoryView => (voiceOrigin !== undefined
-    ? memoryView(ctx, voiceOrigin) : isPetSession ? { sessionId: targetSessionId } : memoryView(ctx, targetSessionId))
+  const resolveConsolidationView = (): MemoryView => {
+    const baseView: MemoryView = voiceOrigin !== undefined
+      ? memoryView(ctx, voiceOrigin) : isPetSession ? { sessionId: targetSessionId } : memoryView(ctx, targetSessionId)
+    return store.applySessionPolicyToView(baseView)
+  }
   const prelimView = resolveConsolidationView()
   const leaseScopeKey = isPetSession && voiceOrigin === undefined
     ? `pet:${targetSessionId}`
@@ -448,6 +461,7 @@ export async function consolidateCues(options: {
     if (runtimeDb.isClosed() || !runtimeDb.isConsolidationLeaseValid(lease)) return { committed: [], drafts: [], skippedReason: 'in-flight' }
     const preCommitGate = verifyStoreWriteGateBeforeAsyncCommit(store, batchGate)
     if (!preCommitGate.ok) return { committed: [], drafts: [], skippedReason: 'stale-write-gate' }
+    if (store.getSessionPolicy(policySessionId).lens === 'incognito') return { committed: [], drafts: [], skippedReason: 'incognito' }
     ;({ activeSnapshot, batchGate } = refreshBatchSnapshotAfterAsyncStep({ store, view, batchGate, preStepSnapshot: activeSnapshot }))
     let slotBaselineSnapshot = activeSnapshot
     const allowedTargetIds = new Set(keptExistingRecords.slice(0, keptExistingLines.length).map(row => String(row.id)))

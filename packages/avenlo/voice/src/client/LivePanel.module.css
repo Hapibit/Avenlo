@@ -10,7 +10,7 @@
   max-width: 100%;
 }
 
-/* Align the idle voice call trigger with the 32px primary send seat; active controls grow left. */
+/* Align the call button with the 30px primary send seat. Optional call controls grow toward the left. */
 .trigger {
   position: relative;
   order: 1;
@@ -19,8 +19,8 @@
   align-items: center;
   justify-content: center;
   gap: 0;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: none;
   border-radius: 999px;
@@ -41,17 +41,16 @@
 .trigger:disabled { cursor: default; opacity: 0.55; }
 
 .icon {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   display: block;
   flex: none;
-  color: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-state-business-primary);
   transition: color var(--ds-transition-duration, 140ms) var(--ds-ease-in-out, ease-out);
 }
 .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
 .trigger[data-error] .icon {
-  color: var(--dsw-alias-button-primary-dimmed);
-  --live-idle-glyph-stroke: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .trigger[data-error]::after {
@@ -75,57 +74,6 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-.errorPopover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 10px);
-  z-index: 30;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: max-content;
-  max-width: min(320px, calc(100vw - 32px));
-  padding: 8px 10px;
-  border: 0;
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--dsw-elevation-panel);
-  color: var(--dsw-alias-label-primary);
-}
-
-.errorPopoverBody {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  min-width: 0;
-}
-
-.errorDot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  margin-top: 6px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-state-error-primary);
-}
-
-.errorPopoverActions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-}
-
-.errorPopoverActions .callAction {
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-secondary);
 }
 
 .error {
@@ -246,15 +194,15 @@
 
 @media (max-width: 640px), (pointer: coarse) {
   .trigger {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
   }
 
   .icon {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .trigger[data-error]::after {
@@ -264,15 +212,10 @@
 }
 
 @media (max-width: 688px), (pointer: coarse) {
-  .callAction,
-  .errorPopoverActions .callAction {
+  .callAction {
     min-width: 40px;
     min-height: 40px;
     height: 40px;
-  }
-
-  .errorPopover {
-    max-width: min(300px, calc(100vw - 24px));
   }
 }
 
@@ -285,7 +228,7 @@
     color: var(--dsw-alias-button-primary-hover);
   }
   .trigger[data-error]:hover:not(:disabled):not([data-live]) .icon {
-    color: var(--dsw-alias-interactive-bg-hover-solid);
+    color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 86%, var(--dsw-alias-ink-black));
   }
   .callAction:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }

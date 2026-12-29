@@ -34,11 +34,15 @@ import {
   MEMORY_WRITE_OUTPUT, RECENT_NOTE_PARAMETERS,
 } from './tools-schemas.ts'
 
-/** `standard` 预设静态冻结注册的 3 个核心长期记忆工具（`chat` 预设注册全部 10 个）。 */
+/** `standard` 与 `super-agent` 预设静态冻结注册的 7 个核心长期记忆工具（`chat` 预设额外注册草稿与近期要点工具）。 */
 export const STANDARD_CORE_MEMORY_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_memory_search',
   'avenlo_memory_remember',
   'avenlo_memory_correct',
+  'avenlo_memory_forget',
+  'avenlo_memory_index',
+  'avenlo_memory_study_review',
+  'avenlo_memory_review',
 ])
 
 const toOptId = (id?: string): MemoryId | undefined => (id === undefined ? undefined : memoryId(id))

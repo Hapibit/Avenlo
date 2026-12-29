@@ -8,9 +8,10 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { Button, IconUserOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { MemoryId, MemoryOwnerCommand, MemoryOwnerPlan, MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { CompanionRootSessionOption, MemoryLocaleHookFace, MemoryOwnerInjected, EntryActionResult } from './types.ts'
+import type { CompanionRootSessionOption, MemoryCorrectionEvolutionIntent, MemoryLocaleHookFace, MemoryOwnerInjected, EntryActionResult } from './types.ts'
 import type { ImportedMemoryCandidate } from './memory-export.ts'
 import { MemoryEntry } from './MemoryEntry.tsx'
+import { buildOwnerCorrectCommand } from './v4-actions.ts'
 import { withOccurrenceKeys } from './ui-helpers.ts'
 import type { NS, MemoryKey } from './locales.ts'
 import css from './MemoryEntry.module.css'
@@ -252,7 +253,16 @@ export function CompanionPage({
     }
   }, [actionSessionId, actionWorkspaceId, importOwnerMemory, t])
   const handleCorrect = useCallback((id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal) => (
-    execute({ kind: 'correct', id, text, ...expiresAt === undefined ? {} : { expiresAt } }, signal)
+    execute(buildOwnerCorrectCommand(id, text, expiresAt), signal)
+  ), [execute])
+  const handleCorrectWithIntent = useCallback((
+    id: MemoryId,
+    text: string,
+    expiresAt: string | undefined,
+    evolutionIntent: MemoryCorrectionEvolutionIntent,
+    signal: AbortSignal,
+  ) => (
+    execute(buildOwnerCorrectCommand(id, text, expiresAt, evolutionIntent), signal)
   ), [execute])
   const handleForget = useCallback((ids: MemoryId[], signal: AbortSignal) => (
     execute({ kind: 'forget', ids }, signal)
@@ -319,6 +329,7 @@ export function CompanionPage({
       remember={handleRemember}
       {...(handleImportBackupItem === undefined ? {} : { importBackupItem: handleImportBackupItem })}
       correct={handleCorrect}
+      correctWithIntent={handleCorrectWithIntent}
       forget={handleForget} changeScope={changeScope}
       undo={handleUndo}
       setCautious={handleSetCautious} />

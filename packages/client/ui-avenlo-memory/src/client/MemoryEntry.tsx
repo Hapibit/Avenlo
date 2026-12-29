@@ -99,7 +99,7 @@ declare global {
 
 export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const {
-    t, useResource, useLocale, review, remember, importBackupItem, correct, correctWithIntent,
+    t, useResource, useLocale, review, remember, importBackupItem, correct, correctWithIntent, unmuteForSession,
     forget, changeScope, undo, promoteToGlobal, reverifyRecord,
     listDueStudyReviews, recordStudyReview, listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
     rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
@@ -605,7 +605,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         hasSettlePendingSuggestions: settlePendingSuggestions !== undefined,
         hasDismissPendingSuggestions: dismissPendingSuggestions !== undefined,
         hasRecordStudyReview: recordStudyReview !== undefined,
-        setPreference: props.setPreference, correct, correctWithIntent, forget, changeScope,
+        setPreference: props.setPreference, correct, correctWithIntent, unmuteForSession, forget, changeScope,
         promoteToGlobal, recordStudyReview, listProspectiveTriggers, addProspectiveTrigger,
         resolveProspectiveTrigger, snoozeProspectiveTrigger, removeProspectiveTrigger,
       }}

@@ -32,6 +32,7 @@
    Both expanded and collapsed share the exact same 56px .iconRail column so
    top & bottom rail icons never shift a single pixel on collapse/expand. */
 .root.twoPane {
+  position: relative;
   flex-direction: row;
   padding: 0;
 }
@@ -229,6 +230,18 @@
   width: auto;
 }
 
+.root.twoPane:not(.collapsed) .railBottom .settingsArea {
+  position: absolute;
+  left: 56px;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: block;
+  box-sizing: border-box;
+  width: auto;
+  padding: 0 var(--dsh-sidebar-inline-padding) 8px 8px;
+}
+
 .sidebarBody {
   flex: 1;
   min-width: 0;
@@ -239,8 +252,13 @@
   overflow: hidden;
 }
 
-/* Collapse phase 1: fade ONLY the workspace drawer; keep the 56px icon rail rock-solid. */
-.fading > .sidebarBody {
+.root.twoPane:not(.collapsed) .sidebarBody {
+  padding-bottom: 58px;
+}
+
+/* Collapse phase 1: fade ONLY the workspace drawer and its footer strip; keep the 56px icon rail rock-solid. */
+.fading > .sidebarBody,
+.twoPane.fading .railBottom .settingsArea {
   opacity: 0;
   transition: opacity 150ms var(--ds-ease-in-out);
 }
@@ -1131,6 +1149,7 @@
 @media (prefers-reduced-motion: reduce) {
   .wide,
   .fading > *,
+  .twoPane.fading .railBottom .settingsArea,
   .railIn .iconButton,
   .railIn .newSession,
   .railIn .panelList,
@@ -1242,6 +1261,7 @@
 :global(html[data-theme-switching]) .panelRow,
 :global(html[data-theme-switching]) .companionRow,
 :global(html[data-theme-switching]) .panelUnpin,
+:global(html[data-theme-switching]) .twoPane.fading .railBottom .settingsArea,
 :global(html[data-theme-switching]) .fading > * {
   transition: none;
 }

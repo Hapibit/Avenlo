@@ -112,12 +112,25 @@ it('rechecks the owner switches before recording a queued Pet action', async () 
   }
   const remote = h.ctx.extend({ invocation }).avenloCompanionUi
   const before = await h.files()
-  const [, feedApplied] = await Promise.all([
+  const [, wakeBlocked] = await Promise.all([
     remote.applyLife({ kind: 'settings', settings: { moodEnabled: false } }, signal),
-    Promise.resolve().then(() => service.recordPetInteraction(h.a.session.id, 'feed', signal)),
+    Promise.resolve().then(() => service.recordPetInteraction(h.a.session.id, 'wake', signal)),
   ])
-  expect(feedApplied).toBe(false)
+  expect(wakeBlocked).toBe(false)
   expect(await h.files()).toEqual(before)
+
+  // Vitals pet interactions (feed / drink / sleep) must remain active even when moodEnabled is false
+  const beforeFeed = service.snapshot().vitals!.current
+  await expect(service.recordPetInteraction(h.a.session.id, 'feed', signal)).resolves.toBe(true)
+  expect(service.snapshot().vitals!.current.hunger).toBeLessThan(beforeFeed.hunger)
+  const beforeDrink = service.snapshot().vitals!.current
+  await expect(service.recordPetInteraction(null, 'drink', signal)).resolves.toBe(true)
+  expect(service.snapshot().vitals!.current.thirst).toBeLessThan(beforeDrink.thirst)
+  const beforeSleep = service.snapshot().vitals!.current
+  await expect(service.recordPetInteraction(null, 'sleep', signal)).resolves.toBe(true)
+  expect(service.snapshot().vitals!.current.sleepiness).toBeLessThanOrEqual(beforeSleep.sleepiness)
+  await expect(service.recordPetInteraction(null, 'feed', signal)).resolves.toBe(true)
+
   await remote.applyLife({ kind: 'settings', settings: { moodEnabled: true } }, signal)
   const [, wakeApplied] = await Promise.all([
     remote.updateBody({ enabled: false }, signal),

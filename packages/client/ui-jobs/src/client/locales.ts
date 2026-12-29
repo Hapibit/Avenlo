@@ -30,6 +30,9 @@ export const zh = {
   'terminal.collapseAria': '收起输出',
   'terminal.expand': '展开其余 {n} 行',
   'terminal.expandAria': '展开被折叠的 {n} 行输出',
+  'action.stop': '停止',
+  'action.output': '查看输出',
+  'action.hideOutput': '收起输出',
 } as const
 
 /** English dictionary, key-identical to the Chinese source of truth. */
@@ -59,6 +62,9 @@ export const en: Record<JobKey, string> = {
   'terminal.collapseAria': 'Collapse output',
   'terminal.expand': 'Show {n} more lines',
   'terminal.expandAria': 'Expand {n} collapsed output lines',
+  'action.stop': 'Stop',
+  'action.output': 'Show output',
+  'action.hideOutput': 'Hide output',
 }
 
 /** Key domain of the `job` namespace (zh is the source of truth). */
@@ -91,6 +97,9 @@ export const ja = {
   'terminal.collapseAria': '出力を折りたたむ',
   'terminal.expand': '残り {n} 行を表示',
   'terminal.expandAria': '折りたたまれた出力 {n} 行を展開',
+  'action.stop': '停止',
+  'action.output': '出力を表示',
+  'action.hideOutput': '出力を隠す',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -120,6 +129,9 @@ export const es = {
   'terminal.collapseAria': 'Contraer salida',
   'terminal.expand': 'Mostrar {n} más líneas',
   'terminal.expandAria': 'Expandir líneas de salida colapsadas {n}',
+  'action.stop': 'Detener',
+  'action.output': 'Mostrar salida',
+  'action.hideOutput': 'Ocultar salida',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -149,6 +161,9 @@ export const fr = {
   'terminal.collapseAria': 'Réduire la sortie',
   'terminal.expand': 'Afficher {n} plus de lignes',
   'terminal.expandAria': 'Développer les lignes de sortie réduites {n}',
+  'action.stop': 'Arrêter',
+  'action.output': 'Afficher la sortie',
+  'action.hideOutput': 'Masquer la sortie',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -178,6 +193,9 @@ export const de = {
   'terminal.collapseAria': 'Ausgabe reduzieren',
   'terminal.expand': 'Zeige {n} weitere Zeilen',
   'terminal.expandAria': 'Erweitern Sie die minimierten Ausgabezeilen {n}',
+  'action.stop': 'Stoppen',
+  'action.output': 'Ausgabe anzeigen',
+  'action.hideOutput': 'Ausgabe ausblenden',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -207,6 +225,9 @@ export const ru = {
   'terminal.collapseAria': 'Свернуть вывод',
   'terminal.expand': 'Показать еще строк: {n}',
   'terminal.expandAria': 'Развернуть свернутые строки вывода: {n}',
+  'action.stop': 'Остановить',
+  'action.output': 'Показать вывод',
+  'action.hideOutput': 'Скрыть вывод',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -236,4 +257,7 @@ export const pt = {
   'terminal.collapseAria': 'Recolher saída',
   'terminal.expand': 'Mostrar mais {n} linhas',
   'terminal.expandAria': 'Expanda {n} linhas de saída recolhidas',
+  'action.stop': 'Parar',
+  'action.output': 'Mostrar saída',
+  'action.hideOutput': 'Ocultar saída',
 } satisfies Record<keyof typeof en, string>

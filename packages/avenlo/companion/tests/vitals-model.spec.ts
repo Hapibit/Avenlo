@@ -56,14 +56,20 @@ it('adapts the night target into evening sleepiness and morning recovery without
   expect(overnight).toBeGreaterThan(evening)
   expect(morning).toBeLessThan(overnight)
 })
-it('caps high values and returns hunger and thirst to comfortable non-dry-mouth baselines after long idle', () => {
+it('caps high values and follows the daily circadian anchors after long idle', () => {
   const state = createVitals(local(10)); state.current = { hunger: 1, thirst: 1, sleepiness: 1 }
   expect(settleVitals(state, local(10) + 6 * HOUR).current.hunger).toBe(1)
   expect(settleVitals(state, local(10) + 6 * HOUR).current.thirst).toBe(1)
   const result = settleVitals(state, local(10) + 24 * HOUR)
-  expect(result.current.hunger).toBeCloseTo(0.4211328125, 14)
-  expect(result.current.thirst).toBeCloseTo(0.25146484375, 14)
+  expect(result.current.hunger).toBeGreaterThan(0.25)
+  expect(result.current.hunger).toBeLessThan(0.6)
+  expect(result.current.thirst).toBeGreaterThan(0.18)
+  expect(result.current.thirst).toBeLessThan(0.35)
   expect(result.hints).not.toContain('嘴里有点干')
+  // 长时间空闲后仍随昼夜节律变化：晚餐前（18:30）的饥饿高于晚餐后（20:30），而不是冻结在固定基线。
+  const beforeDinner = settleVitals(state, local(10) + 24 * HOUR + 8.5 * HOUR)
+  const afterDinner = settleVitals(state, local(10) + 24 * HOUR + 10.5 * HOUR)
+  expect(beforeDinner.current.hunger).toBeGreaterThan(afterDinner.current.hunger)
   for (const value of Object.values(result.current)) expect(value).toBeGreaterThanOrEqual(0)
 })
 it('keeps reads pure and uses the [now - 24h, now] window for circadian rhythm after long offline', () => {
@@ -156,4 +162,63 @@ it('keeps physiological events independent of the unchanged mood half-life', () 
   expect(mood).toEqual(before)
   expect(mood.current.energy).toBe(1)
   expect(decayMood(mood, now + 6 * HOUR).current.energy).toBeCloseTo(0.75, 14)
+})
+
+it('prevents 11h daytime 0% freeze, bedtime reverse energy jump, deep-night 0% pin, and aligns sleepiness circadianly after 6h idle', () => {
+  // 1. Daytime saturated sleepiness (= 1.0) relaxes off 1.0 within 1h instead of freezing at 0% energy for 11h
+  const tiredMorning = createVitals(local(10))
+  tiredMorning.current.sleepiness = 1.0
+  const after1h = settleVitals(tiredMorning, local(11)).current.sleepiness
+  const after6h = settleVitals(tiredMorning, local(16)).current.sleepiness
+  const after9h = settleVitals(tiredMorning, local(19)).current.sleepiness
+  expect(after1h).toBeLessThan(1.0)
+  expect(after6h).toBeLessThan(0.95)
+  expect(after9h).toBeLessThan(0.70)
+
+  // Passive daytime accumulation starting near saturation caps at 0.92 (never hits 0% energy)
+  const drowsyMorning = createVitals(local(10))
+  drowsyMorning.current.sleepiness = 0.85
+  for (let offset = 1; offset <= 6; offset++) {
+    expect(settleVitals(drowsyMorning, local(10) + offset * HOUR).current.sleepiness).toBeLessThanOrEqual(0.92)
+  }
+
+  // 2. Bedtime wind-down under { wakeHour: 8, sleepHour: 23 } never jumps energy UP from 15% to ~34%
+  const earlySchedule = { wakeHour: 8, sleepHour: 23 }
+  const eveningTired = createVitals(local(20))
+  eveningTired.current.sleepiness = 0.85
+  let prevSleepiness = eveningTired.current.sleepiness
+  for (let offset = 1; offset <= 4; offset++) {
+    const settled = settleVitals(eveningTired, local(20) + offset * HOUR, earlySchedule).current.sleepiness
+    expect(settled).toBeGreaterThanOrEqual(prevSleepiness - 1e-12)
+    expect(settled).toBeLessThanOrEqual(0.92)
+    prevSleepiness = settled
+  }
+
+  // Crossing the 6h idle boundary into pre-sleep evening also never jumps energy upward
+  const afternoonTired = createVitals(local(14))
+  afternoonTired.current.sleepiness = 0.80
+  let prevCrossing = settleVitals(afternoonTired, local(20), earlySchedule).current.sleepiness
+  for (let offset = 1; offset <= 4; offset++) {
+    const settled = settleVitals(afternoonTired, local(20) + offset * HOUR, earlySchedule).current.sleepiness
+    expect(settled).toBeGreaterThanOrEqual(prevCrossing - 1e-12)
+    expect(settled).toBeLessThanOrEqual(0.92)
+    prevCrossing = settled
+  }
+
+  // 3. Deep night (00:00..06:00) never hard-pins sleepiness at 1.0 (0% energy) under default or early schedule
+  for (const schedule of [{ wakeHour: 9, sleepHour: 1 }, earlySchedule]) {
+    const nightStart = createVitals(local(21))
+    nightStart.current.sleepiness = 0.65
+    for (let halfHours = 6; halfHours <= 18; halfHours++) {
+      const sample = settleVitals(nightStart, local(21) + halfHours * 1_800_000, schedule).current.sleepiness
+      expect(sample).toBeLessThanOrEqual(0.92)
+    }
+  }
+
+  // 4. Long-idle (>6h) sleepiness follows daily circadian anchors (refreshed morning vs drowsy deep night)
+  const dayAfter = settleVitals(tiredMorning, local(10) + 24 * HOUR).current.sleepiness
+  const deepNightAfter = settleVitals(tiredMorning, local(10) + 39 * HOUR).current.sleepiness
+  expect(dayAfter).toBeLessThan(0.45)
+  expect(deepNightAfter).toBeGreaterThan(0.65)
+  expect(deepNightAfter).toBeLessThanOrEqual(0.92)
 })

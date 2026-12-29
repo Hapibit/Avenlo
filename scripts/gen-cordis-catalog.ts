@@ -1589,6 +1589,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   PersonaRecord: 'companion persona record is owned by packages/avenlo/companion/README.md',
   PersonaUpdate: 'companion persona update is owned by packages/avenlo/companion/README.md',
   TokenUsageRecordInput: 'local token usage sample payload is owned by packages/avenlo/companion/README.md',
+  TokenUsageSourceFilter: 'local token usage surface filter is owned by packages/avenlo/companion/README.md',
   TokenUsageOverviewQuery: 'local token usage overview filter is owned by packages/avenlo/companion/README.md',
   TokenUsageOverview: 'local token usage overview and heatmap snapshot is owned by packages/avenlo/companion/README.md',
   TokenUsageDayDetail: 'local token usage single-day breakdown is owned by packages/avenlo/companion/README.md',

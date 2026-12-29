@@ -1306,7 +1306,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
                 get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
               }])
             }
-            await liveCtx.plugin(AvenloMemory)
+            await liveCtx.plugin(AvenloMemory, { recallStrategy: 'lexical' })
             const liveAdapter = new CountingZeroCallAdapter()
             liveCtx.llm.registerAdapter(['mock'], liveAdapter)
             const liveLoop = await mountAgentLoopTestHarness(liveCtx)
@@ -1395,7 +1395,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
                   get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
                 }])
               }
-              await regCtx.plugin(AvenloMemory)
+              await regCtx.plugin(AvenloMemory, { recallStrategy: 'lexical' })
               const regAdapter = new CountingZeroCallAdapter()
               regCtx.llm.registerAdapter(['mock'], regAdapter)
               const regLoop = await mountAgentLoopTestHarness(regCtx)

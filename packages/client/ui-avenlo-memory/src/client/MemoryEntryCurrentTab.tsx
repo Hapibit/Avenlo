@@ -60,6 +60,7 @@ export interface MemoryEntryCapabilities {
   readonly setPreference: MemoryEntryInjected['setPreference']
   readonly correct: MemoryEntryInjected['correct']
   readonly correctWithIntent: MemoryEntryInjected['correctWithIntent']
+  readonly unmuteForSession: MemoryEntryInjected['unmuteForSession']
   readonly forget: MemoryEntryInjected['forget']
   readonly changeScope: MemoryEntryInjected['changeScope']
   readonly promoteToGlobal: MemoryEntryInjected['promoteToGlobal']
@@ -250,6 +251,8 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
                 onCancelDraft={actions.cancelDraft}
                 t={t} correct={capabilities.correct}
                 {...capabilities.correctWithIntent === undefined ? {} : { correctWithIntent: capabilities.correctWithIntent }}
+                {...!owner && data.sessionPolicy !== undefined ? { sessionPolicy: data.sessionPolicy } : {}}
+                {...!owner && capabilities.unmuteForSession !== undefined ? { onUnmuteFromSession: capabilities.unmuteForSession } : {}}
                 forget={capabilities.forget} changeScope={capabilities.changeScope} perform={actions.performStable} owner={owner}
                 {...capabilities.promoteToGlobal === undefined ? {} : { promoteToGlobal: capabilities.promoteToGlobal }}
                 {...capabilities.recordStudyReview === undefined ? {} : { recordStudyReview: capabilities.recordStudyReview }}

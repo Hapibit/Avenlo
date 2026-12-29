@@ -717,6 +717,58 @@ describe('Conversation inject API', () => {
     await b.runtime.dispose()
   })
 
+  it('requires both composerVoiceControls and a conversation.input.right entry for voiceAvailable', async () => {
+    const b = await bench()
+    const voiceAvailable = b.composerApi(ROOT).hooks.voiceAvailable
+    const changes = vi.fn()
+    const off = voiceAvailable.subscribe(changes)
+
+    expect(voiceAvailable.getSnapshot()).toBe(false)
+
+    // Providing composerVoiceControls without any conversation.input.right slot entry stays false.
+    const controlsFiber = b.runtime.ctx.plugin((scope) => {
+      scope.provide('composerVoiceControls', {
+        isActive: () => false,
+        hangUp: vi.fn(async () => {}),
+        subscribe: () => () => {},
+      } as never)
+    })
+    await controlsFiber.await()
+    expect(voiceAvailable.getSnapshot()).toBe(false)
+
+    // Registering into conversation.input.right flips voiceAvailable to true and notifies subscribers (microtask-batched).
+    changes.mockClear()
+    const disposeEntry = b.runtime.slots.register({
+      name: 'conversation.input.right',
+      id: 'voice-probe',
+    }, () => null)
+    expect(voiceAvailable.getSnapshot()).toBe(true)
+    await Promise.resolve()
+    expect(changes).toHaveBeenCalled()
+
+    // Disposing the slot entry flips voiceAvailable back to false even while controls remain provided.
+    changes.mockClear()
+    disposeEntry()
+    expect(voiceAvailable.getSnapshot()).toBe(false)
+    await Promise.resolve()
+    expect(changes).toHaveBeenCalled()
+
+    // Re-registering and unloading composerVoiceControls also flips back to false.
+    const disposeAgain = b.runtime.slots.register({
+      name: 'conversation.input.right',
+      id: 'voice-probe',
+    }, () => null)
+    expect(voiceAvailable.getSnapshot()).toBe(true)
+    changes.mockClear()
+    await controlsFiber.dispose()
+    expect(voiceAvailable.getSnapshot()).toBe(false)
+    expect(changes).toHaveBeenCalled()
+
+    disposeAgain()
+    off()
+    await b.runtime.dispose()
+  })
+
   it('moves a draft only when Workspace navigation changes Session', async () => {
     const b = await bench()
     const { state, actions } = b.inputApi(ROOT)

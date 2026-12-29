@@ -136,7 +136,7 @@ export async function withIsolatedCordisMemoryHost<T>(
       if (options.beforePlugin !== undefined) {
         await options.beforePlugin(ctx, home)
       }
-      await ctx.plugin(AvenloMemory)
+      await ctx.plugin(AvenloMemory, { recallStrategy: 'lexical' })
       const adapter = new CountingZeroCallAdapter()
       ctx.llm.registerAdapter(['mock'], adapter)
       const loop = await mountAgentLoopTestHarness(ctx)

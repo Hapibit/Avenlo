@@ -424,6 +424,7 @@ export interface MemoryEntryInjected {
     evolutionIntent: MemoryCorrectionEvolutionIntent,
     signal: AbortSignal,
   ) => Promise<EntryActionResult>
+  unmuteForSession?: (id: MemoryId, signal: AbortSignal) => Promise<void>
   forget: (ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult>
   changeScope: (id: MemoryId, kind: MemoryScope['kind'], signal: AbortSignal, record?: MemoryRecord) => Promise<EntryActionResult>
   undo: (id: string, signal: AbortSignal) => Promise<EntryActionResult>

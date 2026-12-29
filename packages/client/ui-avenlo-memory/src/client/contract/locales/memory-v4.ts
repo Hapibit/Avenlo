@@ -42,6 +42,12 @@ export const memoryV4Zh = {
   correctionIntentLabel: '更新方式',
   correctionIntentChange: '状态变更（保留历史演变）',
   correctionIntentCorrect: '纠错（修正错误记忆）',
+  popoverConsolidateNowBtn: '立即整理',
+  popoverConsolidatingBtn: '整理中…',
+  memoryRowMutedInSession: '本会话已忽略',
+  memoryRowUnmutedFeedback: '已恢复本会话参考',
+  memoryRowPausedIncognito: '无痕模式已暂停',
+  memoryRowPausedWorkspace: '仅本项目模式已暂停',
 } as const
 
 export const memoryV4En: Record<keyof typeof memoryV4Zh, string> = {
@@ -86,4 +92,10 @@ export const memoryV4En: Record<keyof typeof memoryV4Zh, string> = {
   correctionIntentLabel: 'Update mode',
   correctionIntentChange: 'State change (keep history)',
   correctionIntentCorrect: 'Correction (fix error)',
+  popoverConsolidateNowBtn: 'Consolidate now',
+  popoverConsolidatingBtn: 'Consolidating…',
+  memoryRowMutedInSession: 'Muted in this chat',
+  memoryRowUnmutedFeedback: 'Restored for this chat',
+  memoryRowPausedIncognito: 'Paused (Incognito)',
+  memoryRowPausedWorkspace: 'Paused (Project only)',
 }

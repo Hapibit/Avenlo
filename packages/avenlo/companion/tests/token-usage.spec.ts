@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
@@ -14,6 +14,7 @@ import {
   Config as TokenUsageConfig,
   estimateModelReferenceCost,
   extractSessionEventTokenSample,
+  normalizeBackfillRevision,
   TokenUsageStore,
   TokenUsageUiRemote,
 } from '../src/token-usage.ts'
@@ -424,5 +425,273 @@ describe('avenlo-token-usage store, backfill, and remote', () => {
     })
     expect(Number(emitted[1]?.['outputTokens'])).toBeGreaterThan(0)
     expect(Number(emitted[1]?.['totalTokens'])).toBeGreaterThan(0)
+  })
+
+  it('returns getOverview and getDayDetail immediately while background backfill is pending, and filters day detail by source', async () => {
+    const fixture = createInMemoryCoreDb()
+    cleanups.push(fixture.cleanup)
+    const store = new TokenUsageStore(fixture.port)
+    const nowMs = Date.now()
+    const today = new Date(nowMs)
+    const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+    store.recordSample({
+      source: 'chat',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      inputTokens: 8_000,
+      outputTokens: 2_000,
+      day,
+      occurredAtMs: nowMs,
+    })
+    store.recordSample({
+      source: 'qq',
+      provider: 'aliyun-bailian',
+      model: 'qwen3-plus',
+      inputTokens: 3_000,
+      outputTokens: 1_000,
+      day,
+      occurredAtMs: nowMs,
+    })
+
+    let resolveList!: (items: readonly unknown[]) => void
+    const listPending = new Promise<readonly unknown[]>((resolve) => { resolveList = resolve })
+    const ctx = new Context()
+    ctx.provide('avenloCoreDb' as never)
+    ctx.set('avenloCoreDb' as never, fixture.port as never)
+    ctx.provide('sessionPersistence' as never)
+    ctx.set('sessionPersistence' as never, {
+      list: () => listPending,
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+    } as never)
+    applyTokenUsage(ctx, TokenUsageConfig({}))
+
+    const ownerSignal = new AbortController().signal
+    const ownerRemote = ctx.extend({
+      invocation: { peer: { principal: { kind: 'owner' } }, signal: ownerSignal } as never,
+    }).avenloTokenUsageUi
+
+    // Both getOverview and getDayDetail must resolve from SQLite immediately without awaiting listPending.
+    const overview = await ownerRemote.getOverview({ days: 90 }, ownerSignal)
+    expect(overview.backfilling).toBe(true)
+    expect(overview.totals.totalTokens).toBe(14_000)
+
+    const allDetail = await ownerRemote.getDayDetail(day, ownerSignal)
+    expect(allDetail.totals.totalTokens).toBe(14_000)
+
+    const qqDetail = await ownerRemote.getDayDetail({ day, source: 'qq' }, ownerSignal)
+    expect(qqDetail.totals.totalTokens).toBe(4_000)
+    expect(qqDetail.bySource.find(row => row.source === 'qq')?.totalTokens).toBe(4_000)
+    expect(qqDetail.bySource.find(row => row.source === 'chat')?.totalTokens).toBe(0)
+    expect(ctx.get('avenloTokenUsage')?.getDayDetail(day, 'chat').totals.totalTokens).toBe(10_000)
+
+    // Completing the slow backfill clears backfilling on subsequent reads.
+    resolveList([])
+    await new Promise((resolve) => { setImmediate(resolve) })
+    await new Promise((resolve) => { setImmediate(resolve) })
+    const warmOverview = await ownerRemote.getOverview({ days: 90 }, ownerSignal)
+    expect(warmOverview.backfilling).toBe(false)
+    await ctx.fiber.dispose()
+  })
+
+  it('normalizes historical fileRevision:corpusDigest tokens, caches failed revisions, and emits one coalesced notification per pass', async () => {
+    expect(normalizeBackfillRevision('100:200:4096:1700000000000000000:1700000000000000000:abcdef0123456789'))
+      .toBe('100:200:4096:1700000000000000000:1700000000000000000')
+    expect(normalizeBackfillRevision('100:200:4096:1700000000000000000:1700000000000000000'))
+      .toBe('100:200:4096:1700000000000000000:1700000000000000000')
+    expect(normalizeBackfillRevision('rev-1')).toBe('rev-1')
+
+    const fixture = createInMemoryCoreDb()
+    cleanups.push(fixture.cleanup)
+    const store = new TokenUsageStore(fixture.port)
+    const t0 = Date.UTC(2026, 5, 15, 8, 0, 0)
+
+    const makeEvent = (seq: number, tokens: number): SessionEvent<'assistant/message'> => ({
+      seq: SessionSeq(seq),
+      time: t0,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: MessageId(`hist-msg-${seq}`),
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+        },
+        usage: { inputTokens: tokens, outputTokens: 100, totalTokens: tokens + 100 },
+        stream: [],
+      },
+    })
+
+    // Seed a legacy 6-segment cursor (as stored before normalization) so upgrading users skip immediately.
+    store.recordSessionEvents('sess-legacy', '1:2:3:100:100:oldCorpusDigest', 1, [])
+
+    let corpusSuffix = 'corpusDigestA'
+    let corruptRev = '9:9:50:150:150'
+    let corruptFails = true
+    const opened: string[] = []
+    const ctx = new Context()
+    ctx.provide('sessionPersistence' as never)
+    ctx.set('sessionPersistence' as never, {
+      list: async () => [
+        { header: { id: 'sess-legacy' }, revision: `1:2:3:100:100:${corpusSuffix}` },
+        { header: { id: 'sess-hist-1' }, revision: `1:2:4:200:200:${corpusSuffix}` },
+        { header: { id: 'sess-hist-2' }, revision: `1:2:5:300:300:${corpusSuffix}` },
+        { header: { id: 'sess-corrupt' }, revision: `${corruptRev}:${corpusSuffix}` },
+      ],
+      open: async (id: string) => {
+        opened.push(id)
+        if (id === 'sess-corrupt' && corruptFails) {
+          throw new Error('corrupt jsonl header')
+        }
+        return {
+          read: async () => ({ events: [makeEvent(1, 500)] }),
+          close: async () => {},
+        }
+      },
+    } as never)
+
+    const failedRevisions = new Map<string, string>()
+    let notifications = 0
+    const unsub = store.subscribe(() => { notifications += 1 })
+
+    const pass1 = await backfillPersistedSessions(ctx, store, { failedRevisions })
+    expect(pass1).toEqual({ scannedSessions: 2, ingestedEvents: 2, hasMore: false })
+    // Newest-first order by mtimeNs (300 -> 200 -> 150); sess-legacy skipped despite different corpus digest!
+    expect(opened).toEqual(['sess-hist-2', 'sess-hist-1', 'sess-corrupt'])
+    // Both ingested sessions coalesced into ONE store change notification.
+    expect(notifications).toBe(1)
+
+    // Pass 2: corpus digest changes (every chat message changes corpusDigest), nothing should re-open.
+    corpusSuffix = 'corpusDigestB'
+    opened.length = 0
+    const pass2 = await backfillPersistedSessions(ctx, store, { failedRevisions })
+    expect(pass2).toEqual({ scannedSessions: 0, ingestedEvents: 0, hasMore: false })
+    expect(opened).toEqual([])
+
+    // Pass 3: corrupt session file revision changes and becomes readable -> retried and ingested.
+    corruptRev = '9:9:99:400:400'
+    corruptFails = false
+    const pass3 = await backfillPersistedSessions(ctx, store, { failedRevisions })
+    expect(pass3).toEqual({ scannedSessions: 1, ingestedEvents: 1, hasMore: false })
+    expect(opened).toEqual(['sess-corrupt'])
+
+    unsub()
+    await ctx.fiber.dispose()
+  })
+
+  it('self-schedules continuation slices and notifies UI even when the final slice ingests zero new events', async () => {
+    const fixture = createInMemoryCoreDb()
+    cleanups.push(fixture.cleanup)
+    const t0 = Date.now()
+    const opened: string[] = []
+
+    const ctx = new Context()
+    ctx.provide('avenloCoreDb' as never)
+    ctx.set('avenloCoreDb' as never, fixture.port as never)
+    ctx.provide('sessionPersistence' as never)
+    ctx.set('sessionPersistence' as never, {
+      list: async () => [
+        { header: { id: 'sess-older-empty' }, revision: '1:1:10:100:100' },
+        { header: { id: 'sess-newer-slow' }, revision: '1:2:20:500:500' },
+      ],
+      open: async (id: string) => {
+        opened.push(id)
+        if (id === 'sess-newer-slow') {
+          await new Promise((resolve) => { setTimeout(resolve, 115) })
+          return {
+            read: async () => ({
+              events: [{
+                seq: SessionSeq(1),
+                time: t0,
+                type: 'assistant/message',
+                surfaceOp: 'append',
+                data: {
+                  turn: 1,
+                  step: 1,
+                  message: {
+                    id: MessageId('cont-1'),
+                    role: 'assistant',
+                    content: [{ type: 'text', text: 'done' }],
+                    source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' },
+                  },
+                  usage: { inputTokens: 900, outputTokens: 100, totalTokens: 1_000 },
+                  stream: [],
+                },
+              }],
+            }),
+            close: async () => {},
+          }
+        }
+        // Final slice has zero assistant usage events.
+        return {
+          read: async () => ({ events: [] }),
+          close: async () => {},
+        }
+      },
+    } as never)
+
+    applyTokenUsage(ctx, TokenUsageConfig({ onDemandBackfillBudgetMs: 100, minBackfillIntervalMs: 60_000 }))
+    const remote = ctx.get('avenloTokenUsageUi') as TokenUsageUiRemote
+    const changedSpy = vi.spyOn(remote, 'changed')
+    const ownerSignal = new AbortController().signal
+    const ownerRemote = ctx.extend({
+      invocation: { peer: { principal: { kind: 'owner' } }, signal: ownerSignal } as never,
+    }).avenloTokenUsageUi
+
+    const firstOverview = await ownerRemote.getOverview({ days: 90 }, ownerSignal)
+    expect(firstOverview.backfilling).toBe(true)
+
+    // Wait for slice 1 (~115ms) + continuation yield (120ms) + slice 2 to finish.
+    await new Promise((resolve) => { setTimeout(resolve, 380) })
+
+    expect(opened).toEqual(['sess-newer-slow', 'sess-older-empty'])
+    // Slice 1 notified on 1 ingested event; slice 2 notified on backfilling true -> false despite 0 new events.
+    expect(changedSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+    const doneOverview = await ownerRemote.getOverview({ days: 90 }, ownerSignal)
+    expect(doneOverview.backfilling).toBe(false)
+    expect(doneOverview.totals.totalTokens).toBe(1_000)
+    await ctx.fiber.dispose()
+  })
+
+  it('skips SQLite write transactions in syncSurfLogRows when companion_surf_log is absent, empty, or already caught up', () => {
+    const fixture = createInMemoryCoreDb()
+    cleanups.push(fixture.cleanup)
+    let writeTxCount = 0
+    const instrumentedPort: AvenloCoreDbPort = {
+      ...fixture.port,
+      withImmediateTx(fn) {
+        writeTxCount += 1
+        return fixture.port.withImmediateTx(fn)
+      },
+    }
+    const store = new TokenUsageStore(instrumentedPort)
+    const nowMs = Date.UTC(2026, 5, 15, 10, 0, 0)
+
+    // 1. Table does not exist -> zero write transactions.
+    expect(store.syncSurfLogRows(nowMs)).toBe(0)
+    expect(writeTxCount).toBe(0)
+
+    // 2. Table exists but empty -> zero write transactions.
+    fixture.db.exec(`
+      CREATE TABLE companion_surf_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        tokens_used INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+    `)
+    expect(store.syncSurfLogRows(nowMs)).toBe(0)
+    expect(writeTxCount).toBe(0)
+
+    // 3. New row arrives -> exactly 1 write transaction.
+    fixture.db.exec(`INSERT INTO companion_surf_log (platform, tokens_used, created_at_ms) VALUES ('bilibili', 600, ${nowMs});`)
+    expect(store.syncSurfLogRows(nowMs)).toBe(1)
+    expect(writeTxCount).toBe(1)
+
+    // 4. Caught up -> zero additional write transactions.
+    expect(store.syncSurfLogRows(nowMs)).toBe(0)
+    expect(writeTxCount).toBe(1)
   })
 })

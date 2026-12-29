@@ -3,9 +3,12 @@
  * Display only: values come from the existing Avenlo Host owners.
  */
 import type React from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, Checkbox, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { CompanionPageView } from './types.ts'
+import type { VitalsDimension } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { CompanionHumanActions, CompanionPageView } from './types.ts'
 import type { NS } from './locales.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
@@ -18,6 +21,16 @@ import { Meter } from './LifestyleFields.tsx'
 
 type Translate = PropsLocale<typeof NS>['t']
 
+const SUMMARY_POLL_INTERVAL_MS = 60_000
+
+interface LiveSummaryTelemetry {
+  readonly vitals: {
+    readonly current: Record<VitalsDimension, number>
+    readonly label: string
+  }
+  readonly moodLabel: string
+}
+
 /**
  * Render the same settled global state in the page and conversation entry.
  * @param props - Existing Host snapshots, localized copy and an optional root-only growth action.
@@ -25,11 +38,15 @@ type Translate = PropsLocale<typeof NS>['t']
  */
 export function CompanionSummary({
   persona, current, t, ready = false, onGrowthEnabled, onEditPersona,
+  sessionId, readVitals, onRefresh,
   hideGrowth = false, hidePersona = false, hidePosture = false,
   hideName = false, hideTelemetry = false, hideMood = false, hideVitals = false,
 }: CompanionPageView & {
   t: Translate
   ready?: boolean
+  sessionId?: SessionId | undefined
+  readVitals?: CompanionHumanActions['getLifeHeroSnapshot'] | undefined
+  onRefresh?: (() => void) | undefined
   onGrowthEnabled?: (enabled: boolean) => void
   onEditPersona?: () => void
   hideGrowth?: boolean
@@ -40,7 +57,69 @@ export function CompanionSummary({
   hideMood?: boolean
   hideVitals?: boolean
 }): React.JSX.Element {
-  const vitals = current.vitals
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveSummaryTelemetry | null>(null)
+  const lastPollAtRef = useRef(Date.now())
+  useEffect(() => {
+    setLiveTelemetry(null)
+    lastPollAtRef.current = Date.now()
+  }, [current])
+  const shouldPoll = !hideTelemetry && (!hideVitals || !hideMood) && (readVitals !== undefined || onRefresh !== undefined)
+  useEffect(() => {
+    if (!shouldPoll) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    const runRefresh = async (): Promise<void> => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      lastPollAtRef.current = Date.now()
+      if (readVitals !== undefined) {
+        try {
+          const next = await readVitals(controller.signal, sessionId)
+          if (!controller.signal.aborted) {
+            setLiveTelemetry({
+              vitals: {
+                current: {
+                  hunger: next.vitals.hunger,
+                  thirst: next.vitals.thirst,
+                  sleepiness: next.vitals.sleepiness,
+                },
+                label: next.vitals.label,
+              },
+              moodLabel: next.moodLabel,
+            })
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            console.warn('[avenlo-memory] Failed to poll companion summary vitals', error instanceof Error ? error.name : 'unknown')
+          }
+        }
+      }
+      if (!controller.signal.aborted) onRefresh?.()
+    }
+    const schedule = (): void => {
+      if (controller.signal.aborted) return
+      timer = window.setTimeout(() => {
+        void runRefresh().finally(() => {
+          schedule()
+        })
+      }, SUMMARY_POLL_INTERVAL_MS)
+    }
+    const onVisible = (): void => {
+      if (document.visibilityState === 'hidden') return
+      if (Date.now() - lastPollAtRef.current >= SUMMARY_POLL_INTERVAL_MS) {
+        void runRefresh()
+      }
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      controller.abort()
+      if (timer !== undefined) window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [shouldPoll, readVitals, onRefresh, sessionId])
+
+  const vitals = liveTelemetry?.vitals ?? current.vitals
+  const moodLabel = liveTelemetry?.moodLabel ?? current.mood.label
   const locale = detectLocaleFromCopy(t('close'))
   const moodReason = current.moodEnabled !== false ? filterUserFacingMoodReason(current.mood.reason) : ''
   const postureLabel = current.posture?.label.trim() ?? ''
@@ -56,7 +135,7 @@ export function CompanionSummary({
   const silent = typeof savedSilent === 'boolean' ? savedSilent : current.silent
   return <>
     {!hideTelemetry && (!hideMood || !hideVitals) && <div className={css.stateGroups}>
-      {!hideMood && <HomeCard title={t('mood')} className={settings.summaryCard ?? ''} extra={<Tag tone="neutral">{current.moodEnabled === false ? t('off') : current.mood.label}</Tag>}>
+      {!hideMood && <HomeCard title={t('mood')} className={settings.summaryCard ?? ''} extra={<Tag tone="neutral">{current.moodEnabled === false ? t('off') : moodLabel}</Tag>}>
         {current.moodEnabled !== false && <>
           {moodReason.length > 0 && <p className={settings.summaryText} data-mood-reason="true">{moodReason}</p>}
           {(['energy', 'warmth', 'calm'] as const).map((key) => {
