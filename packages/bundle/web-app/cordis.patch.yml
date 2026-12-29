@@ -420,8 +420,13 @@
     - id: ui-approval
       name: '@deepseek-ai/dsh-client-ui-approval'
 
+    # Selection quotes: the floating quote action over assistant text and the
+    # keyed quoted-text node. Avenlo keeps the pre-0.4 conversation surface,
+    # so the browser plugin stays unmounted while the package remains in the
+    # workspace.
     - id: message-quotes
       name: '@deepseek-ai/dsh-message-quotes'
+      disabled: true
 
     - id: ui-chat
       name: '@deepseek-ai/dsh-client-ui-chat'
@@ -496,8 +501,12 @@
     - id: ui-skill
       name: '@deepseek-ai/dsh-client-ui-skill'
 
+    # Agent teamwork UI: header action, model-menu switch, team icon, and the
+    # shared-tasks panel activity. Off by default in the pre-0.4 surface; the
+    # agent-team host service and tools stay available through their own rows.
     - id: ui-agent-team
       name: '@deepseek-ai/dsh-client-ui-agent-team'
+      disabled: true
 
     - id: ui-subagent
       name: '@deepseek-ai/dsh-client-ui-subagent'

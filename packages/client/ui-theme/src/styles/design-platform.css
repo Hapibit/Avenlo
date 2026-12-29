@@ -340,8 +340,8 @@ body {
   --dsw-specific-sidebar-right-flash: var(--dsw-alias-brand-primary);
   --dsw-specific-input-major: rgb(255, 255, 255);
   --dsw-specific-login-input: rgb(248, 248, 250);
-  --dsw-menu-surface-fill: rgba(252, 253, 254, 0.7);
-  --dsw-alias-menu-group-header-fill: rgba(248, 249, 250, 0.94);
+  --dsw-menu-surface-fill: rgba(255, 255, 255, 0.96);
+  --dsw-alias-menu-group-header-fill: rgba(255, 255, 255, 0.95);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
   --dsw-specific-selector: var(--dsw-alias-bg-layer-2);
   --dsw-specific-sidebar-bg: rgb(248, 249, 251);
@@ -351,26 +351,28 @@ body {
   --dsw-specific-sidebar-nav-item-hover: rgba(25, 37, 54, 0.035);
   --dsw-specific-tip: rgb(248, 249, 251);
   /* Settings cards and wells share the workspace surface scale. */
+  --dsw-alias-settings-nav-fill: var(--dsw-specific-sidebar-fill);
   --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
-  --dsw-alias-settings-well-fill: rgb(240, 242, 245);
+  --dsw-alias-settings-well-fill: var(--dsw-alias-bg-layer-2);
+  --dsw-alias-settings-segment-active: var(--dsw-alias-bg-layer-3);
   --dsw-alias-settings-input-fill: rgb(255, 255, 255);
   --dsw-alias-settings-input-stroke: rgba(20, 30, 45, 0.13);
   --dsw-alias-switch-track-off: rgb(209, 209, 214);
   --dsw-alias-switch-track-on: rgb(0, 113, 227);
   --dsw-alias-switch-thumb-off: rgb(255, 255, 255);
   --dsw-alias-switch-thumb-on: rgb(255, 255, 255);
-  --avenlo-graph-dot: rgba(41, 60, 82, 0.15);
-  --avenlo-meter-track: rgb(232, 235, 240);
   --avenlo-card-shadow: 0 2px 8px rgba(20, 30, 45, 0.045);
+  --avenlo-graph-dot: rgba(41, 60, 82, 0.15);
+  --avenlo-meter-track: rgb(240, 242, 245);
   --avenlo-outline-button-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
     0 1px 2px rgba(0, 0, 0, 0.055),
     0 2px 6px -2px rgba(0, 0, 0, 0.04);
   --avenlo-mermaid-image-filter: none;
   --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
-  --avenlo-bg-hero-aurora: var(--dsw-alias-bg-base);
+  --avenlo-bg-hero-aurora: linear-gradient(180deg, #fafafa 0%, #ffffff 34%, #ffffff 100%);
   --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
@@ -378,9 +380,61 @@ body {
   --avenlo-gradient-bubble: var(--dsw-specific-bubble);
   --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #0071E3 100%);
   --avenlo-gradient-effort-max: linear-gradient(90deg, #0EA5E9 0%, #005BBF 100%);
+  --avenlo-gradient-mint: linear-gradient(90deg, #06C694 0%, #38BDF8 100%);
+  --avenlo-gradient-sunset: linear-gradient(90deg, #F59E0B 0%, #FB923C 100%);
+  --avenlo-gradient-berry: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 100%);
+  --avenlo-gradient-nebula: linear-gradient(90deg, #0071E3 0%, #0EA5E9 100%);
+  --avenlo-gradient-ocean: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 55%, #06D6A0 100%);
+  --avenlo-mesh-stage:
+    radial-gradient(64% 68% at 18% 18%, rgba(0, 0, 0, 0.025) 0%, transparent 72%),
+    linear-gradient(155deg, #f7f7f8 0%, #f5f5f7 52%, #f8f8fa 100%);
+
+  /* Avenlo restored surfaces and ink; every token is paired in the dark block. */
+  --dsw-alias-control-quiet-ink: rgb(104, 104, 110);
+  --dsw-alias-control-quiet-hover-fill: rgb(240, 240, 242);
+  --dsw-alias-control-quiet-hover-ink: rgb(13, 13, 13);
+  --dsw-alias-control-active-ink: rgb(24, 24, 27);
+  --dsw-alias-control-active-hover-fill: rgb(240, 240, 242);
+  --dsw-alias-control-active-hover-ink: rgb(13, 13, 13);
+  --dsw-alias-status-live-dot: #7da4f8;
+  --dsw-alias-ink-black: rgb(0, 0, 0);
+  --dsw-alias-bg-mask: rgba(0, 0, 0, 0.42);
+  --dsw-alias-composer-glass: rgba(255, 255, 255, 0.96);
+  --dsw-alias-node-shadow: rgba(0, 0, 0, 0.08);
+  --dsw-alias-cloud-shade: rgb(23, 37, 84);
+  --dsw-alias-cloud-canvas-start: rgb(147, 197, 253);
+  --dsw-alias-cloud-canvas-end: rgb(59, 130, 246);
+  --dsw-alias-skydive-accent: rgb(96, 165, 250);
+  --dsw-alias-effort-sweep: rgba(255, 255, 255, 0.55);
+  --dsw-alias-effort-tick-on: rgba(255, 255, 255, 0.62);
+  --dsw-alias-effort-spark: #ffffff;
+  --dsw-alias-session-card-backdrop: rgba(0, 0, 0, 0.36);
+  --dsw-alias-session-card-stroke: rgba(0, 0, 0, 0.065);
+  --dsw-alias-session-card-divider: #f0f0f3;
+  --dsw-alias-session-card-add-ink: #8e8e93;
+  --dsw-alias-session-card-add-hover-fill: #f3f3f5;
+  --dsw-alias-session-card-add-hover-ink: #1f1f23;
+  --dsw-alias-session-card-muted-ink: #5c5c64;
+  --dsw-alias-session-card-chevron-ink: #9a9aa0;
+  --dsw-alias-session-card-empty-ink: #62626a;
+  --dsw-alias-session-card-output-ink: #e25062;
+  --dsw-alias-session-card-link-ink: rgb(74, 80, 92);
+  --dsw-alias-session-card-overflow-ink: rgb(74, 80, 92);
+  --dsw-alias-session-card-dot-running: #a8c7f8;
+  --dsw-alias-session-card-dot-done: #9adbb9;
+  --dsw-alias-session-card-dot-error: #f0b4c8;
+  --dsw-alias-session-card-icon-fill: rgb(243, 243, 246);
+  --dsw-alias-session-card-icon-ink: rgb(76, 80, 90);
+  --dsw-alias-session-card-tag-fill: rgb(242, 242, 245);
+  --dsw-alias-session-card-tag-ink: rgb(66, 72, 84);
+  --dsw-alias-session-card-subtitle-ink: rgb(66, 72, 84);
+  --dsw-alias-session-card-metrics-ink: rgb(66, 72, 84);
+  --dsw-alias-session-card-source-ink: #6e6e75;
+  --dsw-alias-session-card-source-link-ink: rgb(66, 72, 84);
+  --dsw-alias-session-card-action-ink: #6e6e75;
 
   color-scheme: light;
-  background: var(--avenlo-bg-canvas-gradient);
+  background-color: var(--dsw-alias-bg-base);
 }
 
 body[data-ds-dark-theme] {
@@ -461,10 +515,10 @@ body[data-ds-dark-theme] {
   --dsw-alias-json-tree-property: #5db0d7;
   --dsw-alias-json-tree-punctuation: #e8eaed;
   --dsw-alias-json-tree-string: #f28b82;
-  --dsw-alias-label-caption: rgb(161, 165, 173);
+  --dsw-alias-label-caption: rgb(152, 152, 157);
   --dsw-alias-label-deep-diving: rgb(78, 166, 255);
   --dsw-alias-label-deep-diving-shimmer: rgb(147, 197, 253);
-  --dsw-alias-label-dimmed: rgb(156, 158, 166);
+  --dsw-alias-label-dimmed: rgb(124, 124, 130);
   --dsw-alias-label-on-color: var(--dsw-static-neutral-bluish-00);
   --dsw-alias-label-primary-bluish: rgb(245, 245, 247);
   --dsw-alias-label-primary-dimmed: rgb(229, 229, 234);
@@ -473,7 +527,7 @@ body[data-ds-dark-theme] {
   --dsw-alias-label-primary: rgb(245, 245, 247);
   --dsw-alias-label-secondary: rgb(199, 199, 204);
   --dsw-alias-label-shimmer: color-mix(in srgb, var(--dsw-static-neutral-00) 42%, transparent);
-  --dsw-alias-label-tertiary: rgb(161, 165, 173);
+  --dsw-alias-label-tertiary: rgb(152, 152, 157);
   --dsw-alias-menu-icon: rgb(184, 184, 190);
   --dsw-alias-link: rgb(96, 176, 255);
   --dsw-alias-markdown-citation: rgb(34, 34, 37);
@@ -519,15 +573,15 @@ body[data-ds-dark-theme] {
   --dsw-alias-tooltip-key-bg: color-mix(in srgb, var(--dsw-alias-tooltip-bg), white 18%);
   --dsw-alias-tooltip-label: var(--dsw-static-neutral-bluish-00);
   --dsw-alias-trajectory-accent: var(--dsw-static-blue-500);
-  --dsw-specific-bubble-highlight: rgb(68, 70, 76);
+  --dsw-specific-bubble-highlight: var(--dsw-alias-bg-layer-3);
   --dsw-specific-bubble: var(--dsw-alias-bg-layer-2);
   --dsw-specific-file-upload-track: rgba(255, 255, 255, 0.12);
   --dsw-specific-guide-hero: var(--dsw-static-neutral-700);
   --dsw-specific-sidebar-right-flash: var(--dsw-static-neutral-00);
   --dsw-specific-input-major: var(--dsw-alias-bg-layer-2);
   --dsw-specific-login-input: rgb(19, 19, 21);
-  --dsw-menu-surface-fill: rgba(48, 49, 54, 0.64);
-  --dsw-alias-menu-group-header-fill: rgba(48, 49, 54, 0.94);
+  --dsw-menu-surface-fill: rgba(67, 69, 74, 0.45);
+  --dsw-alias-menu-group-header-fill: rgba(28, 28, 30, 0.95);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
   --dsw-specific-selector: var(--dsw-alias-bg-layer-3);
   --dsw-specific-sidebar-bg: rgb(28, 29, 32);
@@ -536,10 +590,12 @@ body[data-ds-dark-theme] {
   --dsw-specific-sidebar-nav-item-active: rgb(46, 48, 54);
   --dsw-specific-sidebar-nav-item-hover: rgba(255, 255, 255, 0.06);
   --dsw-specific-tip: var(--dsw-alias-bg-layer-3);
+  --dsw-alias-settings-nav-fill: var(--dsw-specific-sidebar-fill);
   --dsw-alias-settings-canvas-fill: var(--dsw-alias-bg-document-preview);
   --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-1);
   --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l1);
   --dsw-alias-settings-well-fill: rgb(32, 33, 36);
+  --dsw-alias-settings-segment-active: var(--dsw-alias-bg-layer-3);
   --dsw-alias-settings-input-fill: rgb(40, 41, 45);
   --dsw-alias-settings-input-stroke: rgba(255, 255, 255, 0.14);
   --dsw-alias-switch-track-off: rgb(62, 62, 66);
@@ -558,15 +614,16 @@ body[data-ds-dark-theme] {
   --avenlo-hue-copper: rgb(220, 153, 113);
   --avenlo-hue-slate: rgb(157, 174, 214);
   --avenlo-hue-tangerine: rgb(255, 152, 82);
-  --avenlo-graph-dot: rgba(255, 255, 255, 0.10);
-  --avenlo-meter-track: rgb(62, 63, 67);
   --avenlo-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  --avenlo-graph-dot: rgba(255, 255, 255, 0.10);
+  /* White at 7% over graphite L1, opaque for consistent meter contrast. */
+  --avenlo-meter-track: rgb(62, 63, 67);
   --avenlo-outline-button-shadow:
     inset 0 0.5px 0 rgba(255, 255, 255, 0.08),
     0 1px 3px rgba(0, 0, 0, 0.32);
   --avenlo-mermaid-image-filter: invert(0.92) hue-rotate(180deg);
   --avenlo-bg-canvas-gradient: var(--dsw-alias-bg-base);
-  --avenlo-bg-hero-aurora: var(--dsw-alias-bg-base);
+  --avenlo-bg-hero-aurora: linear-gradient(180deg, #28292d 0%, var(--dsw-alias-bg-base) 38%);
   --avenlo-bg-sidebar-gradient: var(--dsw-specific-sidebar-fill);
   --avenlo-gradient-primary: var(--dsw-alias-button-primary-fill);
   --avenlo-gradient-primary-hover: var(--dsw-alias-button-primary-hover);
@@ -574,7 +631,56 @@ body[data-ds-dark-theme] {
   --avenlo-gradient-bubble: var(--dsw-specific-bubble);
   --avenlo-gradient-effort: linear-gradient(90deg, #38BDF8 0%, #3094FF 100%);
   --avenlo-gradient-effort-max: linear-gradient(90deg, #38BDF8 0%, #0A84FF 100%);
-
+  --avenlo-gradient-mint: linear-gradient(90deg, #10E0A8 0%, #38BDF8 100%);
+  --avenlo-gradient-sunset: linear-gradient(90deg, #FBBF24 0%, #FB923C 100%);
+  --avenlo-gradient-berry: linear-gradient(90deg, #38BDF8 0%, #60A5FA 100%);
+  --avenlo-gradient-nebula: linear-gradient(90deg, #3094FF 0%, #38BDF8 100%);
+  --avenlo-gradient-ocean: linear-gradient(90deg, #38BDF8 0%, #67E8F9 55%, #2DD4BF 100%);
+  --avenlo-mesh-stage:
+    radial-gradient(64% 68% at 18% 18%, rgba(255, 255, 255, 0.035) 0%, transparent 72%),
+    linear-gradient(155deg, #28292d 0%, #252629 52%, #26272b 100%);
+  --dsw-alias-control-quiet-ink: rgba(224, 228, 238, 0.86);
+  --dsw-alias-control-quiet-hover-fill: rgba(255, 255, 255, 0.09);
+  --dsw-alias-control-quiet-hover-ink: rgb(255, 255, 255);
+  --dsw-alias-control-active-ink: rgb(255, 255, 255);
+  --dsw-alias-control-active-hover-fill: rgba(255, 255, 255, 0.12);
+  --dsw-alias-control-active-hover-ink: rgb(255, 255, 255);
+  --dsw-alias-status-live-dot: #7da4f8;
+  --dsw-alias-ink-black: rgb(0, 0, 0);
+  --dsw-alias-bg-mask: rgba(0, 0, 0, 0.42);
+  --dsw-alias-composer-glass: var(--dsw-specific-input-major);
+  --dsw-alias-node-shadow: rgba(0, 0, 0, 0.08);
+  --dsw-alias-cloud-shade: rgb(23, 37, 84);
+  --dsw-alias-cloud-canvas-start: rgb(147, 197, 253);
+  --dsw-alias-cloud-canvas-end: rgb(59, 130, 246);
+  --dsw-alias-skydive-accent: rgb(96, 165, 250);
+  --dsw-alias-effort-sweep: rgba(255, 255, 255, 0.55);
+  --dsw-alias-effort-tick-on: rgba(255, 255, 255, 0.62);
+  --dsw-alias-effort-spark: #ffffff;
+  --dsw-alias-session-card-backdrop: rgba(4, 8, 18, 0.64);
+  --dsw-alias-session-card-stroke: var(--dsw-alias-border-l2);
+  --dsw-alias-session-card-divider: rgba(255, 255, 255, 0.08);
+  --dsw-alias-session-card-add-ink: rgb(156, 162, 176);
+  --dsw-alias-session-card-add-hover-fill: var(--dsw-alias-interactive-bg-hover);
+  --dsw-alias-session-card-add-hover-ink: var(--dsw-alias-label-primary);
+  --dsw-alias-session-card-muted-ink: rgb(186, 192, 206);
+  --dsw-alias-session-card-chevron-ink: rgb(168, 176, 192);
+  --dsw-alias-session-card-empty-ink: rgb(164, 170, 184);
+  --dsw-alias-session-card-output-ink: #f47284;
+  --dsw-alias-session-card-link-ink: rgb(180, 188, 202);
+  --dsw-alias-session-card-overflow-ink: rgb(186, 192, 206);
+  --dsw-alias-session-card-dot-running: #74a9ff;
+  --dsw-alias-session-card-dot-done: #5fd294;
+  --dsw-alias-session-card-dot-error: #f28cb0;
+  --dsw-alias-session-card-icon-fill: rgba(255, 255, 255, 0.08);
+  --dsw-alias-session-card-icon-ink: rgb(206, 212, 224);
+  --dsw-alias-session-card-tag-fill: rgba(255, 255, 255, 0.08);
+  --dsw-alias-session-card-tag-ink: rgb(206, 212, 224);
+  --dsw-alias-session-card-subtitle-ink: rgb(186, 194, 210);
+  --dsw-alias-session-card-metrics-ink: rgb(192, 200, 216);
+  --dsw-alias-session-card-source-ink: rgb(174, 182, 198);
+  --dsw-alias-session-card-source-link-ink: rgb(190, 198, 212);
+  --dsw-alias-session-card-action-ink: rgb(164, 172, 188);
   color-scheme: dark;
 }
 

@@ -336,15 +336,6 @@ export async function expandOwningTurnProcess(page: Page, target: Locator): Prom
   if (await header.isVisible() && await header.getAttribute('aria-expanded') === 'false') await header.click()
 }
 
-/**
- * Open every visible collapsed program call, including those nested in an opened one.
- * @param page - page containing the Chat view.
- */
-export async function expandProgramCalls(page: Page): Promise<void> {
-  const collapsed = page.locator('[data-program-call] > div > [data-disclosure-header] > [aria-expanded="false"]').locator('visible=true')
-  while (await collapsed.count() > 0) await collapsed.first().click()
-}
-
 /** Fail loud on a stale checkout instead of testing yesterday's bundle. */
 export function requireDist(): void {
   if (!existsSync(DIST_INDEX)) {
@@ -374,15 +365,26 @@ export function probeFreePort(): Promise<number> {
  * @param locale - current UI language.
  */
 export async function revealNavigationDrawer(page: Page, locale: 'en' | 'zh' | 'ja' | 'de'): Promise<void> {
-  const drawer = await page.evaluate(() => window.innerWidth < 768
+  const narrow = await page.evaluate(() => window.innerWidth < 768
     && !document.documentElement.hasAttribute('data-windows-titlebar'))
-  await page.waitForFunction(expected => Boolean(document.querySelector('[data-sidebar-drawer]')) === expected, drawer)
+  if (!narrow) return
+  if (await page.locator('[data-sidebar-drawer]:not([data-sidebar-collapsed])').count() > 0) return
+  // The restored pre-0.4 frame starts narrow frames with the sidebar closed:
+  // open the overlay drawer from the leading opener, then wait for its panel.
+  const opener = page.locator('[data-sidebar-opener]')
+  if (await opener.first().isVisible().catch(() => false)) {
+    await opener.first().click()
+  } else {
+    await page.getByRole('button', {
+      name: { en: 'Open sidebar', zh: '打开侧边栏', ja: 'サイドバーを開く', de: 'Seitenleiste öffnen' }[locale], exact: true,
+    }).click()
+  }
+  await page.locator('[data-sidebar-drawer]').waitFor({ state: 'attached', timeout: 10_000 })
   const closed = page.locator('[data-sidebar-drawer][data-sidebar-collapsed]')
-  if (await closed.count() === 0) return
-  await page.locator('[data-shell-leading]').getByRole('button', {
-    name: { en: 'Open sidebar', zh: '打开侧边栏', ja: 'サイドバーを開く', de: 'Seitenleiste öffnen' }[locale], exact: true,
-  }).click()
-  await closed.waitFor({ state: 'detached' })
+  if (await closed.count() > 0) {
+    await opener.first().click()
+    await closed.waitFor({ state: 'detached' })
+  }
 }
 
 /**
@@ -541,7 +543,7 @@ export function credentialOnboardingStarted(page: Page): Promise<Request> {
   return page.waitForRequest(request => new URL(request.url()).pathname === '/api/llm/listConfigurableProviders')
 }
 
-/** Open Settings through the sidebar account menu.
+/** Open Settings through the sidebar Settings & Help launcher (the restored pre-0.4 surface).
  * A panel opened before the first Session-list pull lands closes again when
  * the onboarding coordinator mounts its first-run steps on that pull (#9234),
  * so a caller that opens Settings right after loading first waits for a state
@@ -551,7 +553,7 @@ export function credentialOnboardingStarted(page: Page): Promise<Request> {
  * @param locale - current UI language.
  */
 export async function openSettings(page: Page, locale: 'en' | 'zh' | 'ja'): Promise<void> {
-  const labels = { en: ['Account menu', 'Settings'], zh: ['账号菜单', '设置'], ja: ['アカウントメニュー', '設定'] } as const
+  const labels = { en: ['Settings & Help', 'Settings'], zh: ['设置与帮助', '设置'], ja: ['Settings & Help', 'Settings'] } as const
   const trigger = page.getByRole('button', {
     name: labels[locale][0], exact: true, includeHidden: true,
   })

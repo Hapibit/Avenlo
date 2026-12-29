@@ -218,8 +218,11 @@ describe('Sprint F Wave F1 ExplainWidgetCard Poteto Regressions (P1-U1 + P2-UI-2
     const cardB = container.querySelector<HTMLElement>('[data-card="b"]')!
 
     const openDistill = async (card: HTMLElement) => {
-      const distillBtn = card.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="graph"]')
-      expect(distillBtn).not.toBeNull()
+      const more = card.querySelector<HTMLButtonElement>('[data-avenlo-explain-action="more"]')
+      await act(async () => { more?.click() })
+      const distillBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+        .find(item => item.textContent === zh.actionDistillGraph)
+      expect(distillBtn).toBeDefined()
       await act(async () => { distillBtn?.click() })
     }
 

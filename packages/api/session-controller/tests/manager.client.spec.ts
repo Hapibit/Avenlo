@@ -968,6 +968,66 @@ describe('subagent catalogs', () => {
     await manager.dispose()
   })
 
+  it('tracks a continuable child tree root through root Agent availability summaries', async ({ mock, remote }) => {
+    const address: SubagentAddress = { parentSessionId: S1, childSessionId: S2, mode: 'continuable' }
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    mock.unary('subagents/continuationAvailability', ok({ treeRootAvailable: true, rootSessionId: S1 }))
+    manager.resolveTarget(address)
+    manager.handleSessionAdded(summary(S1))
+    const child = manager.get(S2)
+
+    await vi.waitFor(() => {
+      expect(child.getSnapshot().subagent).toEqual({ address, treeRootAvailable: true })
+    })
+    expect(remote.subagents.continuationAvailability).toHaveBeenCalledExactlyOnceWith(S2)
+
+    manager.handleSessionAdded(summary(S1, { agentAvailable: false }))
+    expect(child.getSnapshot().subagent?.treeRootAvailable).toBe(false)
+    manager.handleSessionAdded(summary(S1, { agentAvailable: true }))
+    expect(child.getSnapshot().subagent?.treeRootAvailable).toBe(true)
+    manager.handleSessionRemoved(S1)
+    expect(child.getSnapshot().subagent?.treeRootAvailable).toBe(false)
+    manager.handleSessionStatus(S1, false)
+    expect(child.getSnapshot().subagent?.treeRootAvailable).toBe(true)
+  })
+
+  it('reads availability when an unknown browsing mode resolves to continuable', async ({ mock, remote }) => {
+    const address: SubagentAddress = { parentSessionId: S1, childSessionId: S2, mode: 'unknown' }
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    mock.unary('subagents/continuationAvailability', ok({ treeRootAvailable: false, rootSessionId: S1 }))
+    manager.resolveTarget(address)
+    const child = manager.get(S2)
+    expect(remote.subagents.continuationAvailability).not.toHaveBeenCalled()
+
+    manager.handleControlFrame({
+      type: 'projection', sessionId: S2, seq: 0, changes: [
+        { key: 'subagent', val: { seq: SessionSeq(0), mode: 'continuable', label: 'worker' } },
+      ],
+    })
+
+    await vi.waitFor(() => {
+      expect(child.getSnapshot().subagent).toEqual({
+        address: { ...address, mode: 'continuable' },
+        treeRootAvailable: false,
+      })
+    })
+    expect(remote.subagents.continuationAvailability).toHaveBeenCalledExactlyOnceWith(S2)
+  })
+
+  it('skips tree-root availability reads for non-continuable Sessions', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.handleSessionAdded(summary(S1))
+    manager.get(S1)
+    manager.resolveTarget({ parentSessionId: S1, childSessionId: S2, mode: 'one-shot' })
+    manager.get(S2)
+    await Promise.resolve()
+
+    expect(remote.subagents.continuationAvailability).not.toHaveBeenCalled()
+  })
+
   it('publishes pushed membership without a catalog request or an instantiated parent', ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     manager.handleSessionAdded(summary(S2, { origin: 'subagent', parentSessionId: S1, running: true }))
@@ -1605,6 +1665,7 @@ describe('connected generation', () => {
     })
     expect(manager.get(S2).getSnapshot().subagent).toEqual({
       address,
+      treeRootAvailable: true,
     })
     expect(manager.subagentAddress(S2)).toEqual(address)
   })

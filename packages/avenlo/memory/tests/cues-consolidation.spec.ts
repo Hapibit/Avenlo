@@ -415,7 +415,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
       await ctx.plugin(UserQuestions)
-      await ctx.plugin(memory)
+      await ctx.plugin(memory, { recallStrategy: 'lexical' })
       const loop = await mountAgentLoopTestHarness(ctx)
       const sig = new AbortController().signal
       const petSessionId = SessionId('avenlo-pet:momo')
@@ -812,7 +812,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
       await ctx.plugin(UserQuestions)
-      await ctx.plugin(memory)
+      await ctx.plugin(memory, { recallStrategy: 'lexical' })
       const loop = await mountAgentLoopTestHarness(ctx)
       const root = await loop.create(SessionId('compaction-auto-s1'), { provider: 'mock', model: 'stub' })
 

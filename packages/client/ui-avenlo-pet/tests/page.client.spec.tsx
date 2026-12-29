@@ -511,14 +511,14 @@ it('saves either whisper switch immediately without saving unrelated drafts', as
   render(<PetPage {...f.props} />)
   fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '未保存的名字' } })
 
-  fireEvent.click(screen.getByRole('switch', { name: zh.whisperFeature }))
-  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('true') })
+  fireEvent.click(screen.getByRole('checkbox', { name: zh.whisperFeature }))
+  await waitFor(() => { expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.whisperFeature }).checked).toBe(true) })
   expect(f.configure).toHaveBeenNthCalledWith(1, {
     profile: { automaticWhisper: { enabled: true, minMinutes: 60, maxMinutes: 180 } },
   }, f.view.revision, expect.any(AbortSignal))
-  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false) })
-  fireEvent.click(screen.getByRole('switch', { name: zh.voiceBroadcast }))
-  await waitFor(() => { expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('true') })
+  await waitFor(() => { expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false) })
+  fireEvent.click(screen.getByRole('checkbox', { name: zh.voiceBroadcast }))
+  await waitFor(() => { expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.voiceBroadcast }).checked).toBe(true) })
   expect(f.configure).toHaveBeenNthCalledWith(2, { profile: { voiceBroadcast: true } }, f.view.revision + 1, expect.any(AbortSignal))
   expect(screen.getByRole('textbox', { name: zh.petName })).toHaveProperty('value', '未保存的名字')
   expect(stored.profile.name).toBe(f.view.profile.name)
@@ -528,9 +528,9 @@ it('keeps a failed whisper switch at the saved value and reports the failure bes
   const f = fixture()
   f.configure.mockRejectedValue(new Error('fixture persistence failure'))
   render(<PetPage {...f.props} />)
-  fireEvent.click(screen.getByRole('switch', { name: zh.voiceBroadcast }))
+  fireEvent.click(screen.getByRole('checkbox', { name: zh.voiceBroadcast }))
   await screen.findByText('碎碎念设置保存失败，请重试。')
-  expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.voiceBroadcast }).checked).toBe(false)
 })
 
 it('commits the current minute draft when enabling whispers and leaves other edits unsaved', async () => {
@@ -542,9 +542,9 @@ it('commits the current minute draft when enabling whispers and leaves other edi
   fireEvent.change(screen.getByRole('textbox', { name: zh.petName }), { target: { value: '未保存的名字' } })
   fireEvent.change(screen.getByRole('spinbutton', { name: zh.whisperMinimum }), { target: { value: '90' } })
   fireEvent.change(screen.getByRole('spinbutton', { name: zh.whisperMaximum }), { target: { value: '240' } })
-  fireEvent.click(screen.getByRole('switch', { name: zh.whisperFeature }))
+  fireEvent.click(screen.getByRole('checkbox', { name: zh.whisperFeature }))
   await waitFor(() => {
-    expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.whisperFeature }).checked).toBe(true)
   })
   expect(f.configure).toHaveBeenCalledExactlyOnceWith({
     profile: { automaticWhisper: { enabled: true, minMinutes: 90, maxMinutes: 240 } },
@@ -588,24 +588,23 @@ it('saves automatic whisper intervals and rejects an invalid interval', async ()
   expect(screen.getByRole('button', { name: zh.save })).toHaveProperty('disabled', true)
 })
 
-it('renders core pet settings directly while collapsing size and margin pixel parameters into one compact disclosure', () => {
+it('keeps daily controls visible and groups advanced pet preferences behind disclosures', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
-  for (const label of [zh.petName, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
+  for (const label of [zh.petName, zh.petSize, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
     expect(screen.getByLabelText(label).closest('details')).toBeNull()
   }
-  for (const label of [zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
-    expect(screen.getByText(label).closest('details')).toBeNull()
+  for (const label of [zh.sizeAndMargins, zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
+    const summary = screen.getByText(label).closest('summary')!
+    const group = summary.closest('details')!
+    expect(group.open).toBe(false)
+    fireEvent.click(summary)
+    expect(group.open).toBe(true)
+    fireEvent.click(summary)
+    expect(group.open).toBe(false)
   }
-  expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')).toBeNull()
-  const detailsList = document.querySelectorAll<HTMLDetailsElement>('details')
-  expect(detailsList).toHaveLength(1)
-  const sizeDetails = detailsList[0]!
-  expect(sizeDetails.hasAttribute('data-pet-size-margins-details')).toBe(true)
-  expect(sizeDetails.open).toBe(false)
-  for (const label of [zh.petSize, zh.screenLimit, zh.offsetX, zh.offsetY]) {
-    expect(screen.getByLabelText(label).closest('details')).toBe(sizeDetails)
-  }
+  expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')?.open).toBe(false)
+  expect(screen.getByLabelText(zh.screenLimit).closest('details')?.open).toBe(false)
   expect(screen.queryByText('拖文件喂桌宠')).toBeNull()
 })
 
@@ -615,8 +614,8 @@ it('hides unsupported placeholders in the legacy pet view while keeping implemen
   expect(screen.queryByText('自动余额提示')).toBeNull()
   expect(screen.getByText(zh.whisperFeature)).toBeTruthy()
   expect(screen.getByText('可在桌宠右键菜单手动触发碎碎念。')).toBeTruthy()
-  expect(screen.getByRole('switch', { name: zh.whisperFeature }).getAttribute('aria-checked')).toBe('false')
-  expect(screen.getByRole('switch', { name: zh.voiceBroadcast }).getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.whisperFeature }).checked).toBe(false)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: zh.voiceBroadcast }).checked).toBe(false)
   expect(screen.queryByText('人设（可选）')).toBeNull()
   expect(screen.queryByText('宠物互撞')).toBeNull()
   expect(screen.queryByRole('button', { name: zh.addPet })).toBeNull()
@@ -629,35 +628,35 @@ it('hides unsupported placeholders in the legacy pet view while keeping implemen
 it('leaves supported pet behavior toggles editable', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
-  expect(screen.getByRole('switch', { name: zh.workFeature })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('switch', { name: zh.topBounce })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('switch', { name: zh.collisionShake })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('switch', { name: zh.clickSound })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('switch', { name: zh.systemNotify })).toHaveProperty('disabled', false)
-  expect(screen.getByRole('switch', { name: zh.lockScreen })).toHaveProperty('disabled', false)
-  expect(screen.queryByRole('switch', { name: '系统托盘' })).toBeNull()
-  expect(screen.queryByRole('switch', { name: '摇一摇抛出' })).toBeNull()
-  expect(screen.queryByRole('switch', { name: '倾斜控制重力' })).toBeNull()
+  expect(screen.getByRole('checkbox', { name: zh.workFeature })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('checkbox', { name: zh.topBounce })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('checkbox', { name: zh.collisionShake })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('checkbox', { name: zh.clickSound })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('checkbox', { name: zh.systemNotify })).toHaveProperty('disabled', false)
+  expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toHaveProperty('disabled', false)
+  expect(screen.queryByRole('checkbox', { name: '系统托盘' })).toBeNull()
+  expect(screen.queryByRole('checkbox', { name: '摇一摇抛出' })).toBeNull()
+  expect(screen.queryByRole('checkbox', { name: '倾斜控制重力' })).toBeNull()
 })
 
-it('collapses desktop-only toggles and placement into one summary in web carrier mode while keeping clickSound editable', () => {
+it('labels desktop-only toggles and placement with badges in web carrier mode while keeping clickSound editable', () => {
   const f = fixture()
   f.props.desktopAvailable = true
   f.props.isWebCarrier = true
   render(<PetPage {...f.props} />)
-  expect(screen.getByRole('switch', { name: zh.clickSound })).toHaveProperty('disabled', false)
-  expect(screen.getByText(zh.webDesktopOnlySummaryTitle)).toBeTruthy()
-  expect(screen.queryByText(zh.petList)).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.systemNotify })).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.lockScreen })).toBeNull()
-  expect(screen.queryByRole('spinbutton', { name: zh.x })).toBeNull()
-  expect(screen.queryByRole('spinbutton', { name: zh.y })).toBeNull()
-  expect(screen.queryByRole('button', { name: zh.savePlacement })).toBeNull()
-  expect(screen.queryByRole('button', { name: zh.voiceHotkeyLabel })).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.ambientSightEnabled })).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.desktopWatchEnabled })).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.edgePeekEnabled })).toBeNull()
-  expect(screen.queryByRole('switch', { name: zh.windowSupervisorEnabled })).toBeNull()
+  expect(screen.getByRole('checkbox', { name: zh.clickSound })).toHaveProperty('disabled', false)
+  expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
+  expect(screen.getByText(zh.petList)).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.systemNotify })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toBeTruthy()
+  expect(screen.getByRole('spinbutton', { name: zh.x })).toBeTruthy()
+  expect(screen.getByRole('spinbutton', { name: zh.y })).toBeTruthy()
+  expect(screen.getByRole('button', { name: zh.savePlacement })).toBeTruthy()
+  expect(screen.getByRole('button', { name: zh.voiceHotkeyLabel })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.ambientSightEnabled })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.desktopWatchEnabled })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.edgePeekEnabled })).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: zh.windowSupervisorEnabled })).toBeTruthy()
 })
 
 it.each([

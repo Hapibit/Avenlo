@@ -82,3 +82,4 @@
   .body[data-open="true"] > .inner { transform: none; }
   .inner { transition: opacity 120ms ease; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

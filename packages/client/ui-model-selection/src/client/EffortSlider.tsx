@@ -1,10 +1,12 @@
 /**
  * Tactile capsule reasoning-effort slider for the model card.
  *
- * Uses strict 1:1 linear pointer tracking while dragging (zero magnetic warp
- * or rAF delay), an optimistic lock across release-to-commit so the thumb and
- * caption never snap back, crisp zero-overshoot snap easing on tap/release/key,
- * and full keyboard stepping (`ArrowLeft`/`ArrowRight`/`ArrowUp`/`ArrowDown`/`Home`/`End`).
+ * Restores the Avenlo capsule slider: magnetic detent attraction near the
+ * discrete stops, rAF-throttled pointer tracking, spring-snap release easing,
+ * pulsing stop ticks, clickable tick labels, and the Max burst. An optimistic
+ * lock keeps the chosen effort while the selection round-trip is in flight;
+ * secondary-button presses, pointer cancel/lost capture, and window blur abort
+ * the drag without leaving the card locked open.
  */
 import {
   useEffect, useLayoutEffect, useRef, useState,
@@ -20,11 +22,25 @@ export interface EffortChoice {
   label: string
 }
 
-/** Center inset (3px track bezel + 12px half-thumb) aligning track ends, ticks, and 24px thumb. */
+/** Half the 30px slider thumb diameter; aligns track ends and tick centers. */
 const SLIDER_PAD = 15
 
 /** Minimum horizontal movement (px) before a press becomes a live drag. */
 const DRAG_THRESHOLD_PX = 2
+
+/**
+ * Apply subtle magnetic detent attraction near discrete stops while keeping
+ * pointer travel continuous and liquid-smooth (zero abrupt jumps).
+ */
+function magneticRatio(raw: number, steps: number): number {
+  if (steps <= 0) return 1
+  const clamped = Math.max(0, Math.min(1, raw))
+  const nearest = Math.round(clamped * steps) / steps
+  const delta = clamped - nearest
+  const half = 0.5 / steps
+  const normalized = half > 0 ? Math.max(-1, Math.min(1, delta / half)) : 0
+  return Math.max(0, Math.min(1, nearest + delta * (0.76 + 0.24 * normalized * normalized)))
+}
 
 interface EffortSliderProps {
   /** Localized accessible label for the slider. */
@@ -54,11 +70,9 @@ interface EffortSliderProps {
 }
 
 /**
- * Render the discrete capsule slider.
- * The active stop name is shown in the card headline above, so the slider stays
- * visually clean with tactile stop dots on the track and zero duplicate labels below.
+ * Render the discrete capsule slider with its tick labels.
  * @param props - Stops, committed/pending indices, refs, and callbacks.
- * @returns the slider track, thumb, and stop dots.
+ * @returns the slider track, thumb, stop ticks, and clickable tick labels.
  */
 export function EffortSlider({
   label,
@@ -84,25 +98,87 @@ export function EffortSlider({
   const dragMovedRef = useRef(false)
   const pointerDownXRef = useRef(0)
   const dragIndexRef = useRef<number | null>(null)
+  const pendingRatioRef = useRef<number | null>(null)
+  const rafIdRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastRevertSeqRef = useRef(revertSeq)
-  const wasMaxRef = useRef<boolean | null>(null)
+  const wasMaxRef = useRef(false)
 
-  const maxIndex = Math.max(0, choices.length - 1)
+  const maxEffortIndex = Math.max(0, choices.length - 1)
   const clampedOptimistic = optimisticIndex !== null && optimisticIndex >= 0 && optimisticIndex < choices.length
     ? optimisticIndex
     : null
-  const rawLiveIndex = dragIndex ?? clampedOptimistic ?? pendingIndex ?? committedIndex
-  const hasMatchedStop = rawLiveIndex >= 0 && rawLiveIndex < choices.length
-  const visualIndex = hasMatchedStop ? rawLiveIndex : 0
-  const liveChoice = hasMatchedStop ? choices[visualIndex] : undefined
-  const isAtMax = hasMatchedStop && maxIndex > 0 && visualIndex === maxIndex
-  const settledRatio = maxIndex === 0 ? 1 : visualIndex / maxIndex
-  const valueText = liveChoice?.label ?? fallbackValueText
+  const resolvedCommittedIndex = committedIndex >= 0 && committedIndex < choices.length ? committedIndex : -1
+  const liveEffortIndex = dragIndex ?? clampedOptimistic ?? pendingIndex ?? resolvedCommittedIndex
+  const hasMatchedStop = liveEffortIndex >= 0 && liveEffortIndex < choices.length
+  const visualIndex = hasMatchedStop ? liveEffortIndex : 0
+  const liveEffortChoice = hasMatchedStop ? choices[visualIndex] : undefined
+  const isAtMax = hasMatchedStop && maxEffortIndex > 0 && visualIndex === maxEffortIndex
+  const settledRatio = maxEffortIndex === 0 ? 1 : visualIndex / maxEffortIndex
+  const valueText = liveEffortChoice?.label ?? fallbackValueText
   const previewIndex = dragIndex ?? clampedOptimistic
+
+  const pulseTick = (index: number): void => {
+    if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+    setPulsedTick(index)
+    pulseTimerRef.current = setTimeout(() => {
+      setPulsedTick(null)
+      pulseTimerRef.current = null
+    }, 180)
+  }
+
+  const ratioAt = (clientX: number): number => {
+    const rect = sliderRef.current?.getBoundingClientRect()
+    if (rect === undefined) return settledRatio
+    const usable = rect.width - SLIDER_PAD * 2
+    if (usable <= 0) return settledRatio
+    return Math.max(0, Math.min(1, (clientX - rect.left - SLIDER_PAD) / usable))
+  }
+
+  const flushRatioToDom = (ratio: number): void => {
+    pendingRatioRef.current = ratio
+    if (typeof requestAnimationFrame !== 'function') {
+      sliderRef.current?.style.setProperty('--r', ratio.toFixed(4))
+      return
+    }
+    if (rafIdRef.current !== null) return
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null
+      const next = pendingRatioRef.current
+      if (next !== null) sliderRef.current?.style.setProperty('--r', next.toFixed(4))
+    })
+  }
+
+  const cancelPendingRatioFrame = (): void => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    pendingRatioRef.current = null
+  }
+
+  const endDrag = (): void => {
+    draggingRef.current = false
+    dragMovedRef.current = false
+    dragIndexRef.current = null
+    setDragging(false)
+    setDragIndex(null)
+  }
+
+  /** Abort an active drag without committing, restoring the settled ratio. */
+  const abortDrag = (): void => {
+    if (!draggingRef.current) return
+    cancelPendingRatioFrame()
+    setSnapping(true)
+    endDrag()
+    sliderRef.current?.style.setProperty('--r', settledRatio.toFixed(4))
+  }
 
   useEffect(() => () => {
     if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current)
+    }
     draggingRef.current = false
   }, [draggingRef])
 
@@ -110,14 +186,7 @@ export function EffortSlider({
   useEffect(() => {
     if (!dragging) return
     const handleWindowBlur = (): void => {
-      if (!draggingRef.current) return
-      setSnapping(true)
-      draggingRef.current = false
-      dragMovedRef.current = false
-      dragIndexRef.current = null
-      setDragging(false)
-      setDragIndex(null)
-      sliderRef.current?.style.setProperty('--r', settledRatio.toFixed(4))
+      abortDrag()
     }
     window.addEventListener('blur', handleWindowBlur)
     return () => { window.removeEventListener('blur', handleWindowBlur) }
@@ -156,37 +225,20 @@ export function EffortSlider({
       onPreviewChange(null)
       return
     }
-    onPreviewChange({ label: stop.label, isMax: maxIndex > 0 && previewIndex === maxIndex })
-  }, [previewIndex, choices, maxIndex, onPreviewChange])
+    onPreviewChange({ label: stop.label, isMax: maxEffortIndex > 0 && previewIndex === maxEffortIndex })
+  }, [previewIndex, choices, maxEffortIndex, onPreviewChange])
 
-  // Trigger the burst only when transitioning into Max after initial mount.
+  // Trigger the burst whenever the slider enters Max, including on initial open.
   useEffect(() => {
-    if (wasMaxRef.current === null) {
-      wasMaxRef.current = isAtMax
+    if (!isAtMax) {
+      wasMaxRef.current = false
       return
     }
-    if (isAtMax && !wasMaxRef.current) {
+    if (!wasMaxRef.current) {
+      wasMaxRef.current = true
       setMaxBurstSeq(seq => seq + 1)
     }
-    wasMaxRef.current = isAtMax
   }, [isAtMax])
-
-  const pulseTick = (index: number): void => {
-    if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
-    setPulsedTick(index)
-    pulseTimerRef.current = setTimeout(() => {
-      setPulsedTick(null)
-      pulseTimerRef.current = null
-    }, 180)
-  }
-
-  const ratioAt = (clientX: number): number => {
-    const rect = sliderRef.current?.getBoundingClientRect()
-    if (rect === undefined) return settledRatio
-    const usable = rect.width - SLIDER_PAD * 2
-    if (usable <= 0) return settledRatio
-    return Math.max(0, Math.min(1, (clientX - rect.left - SLIDER_PAD) / usable))
-  }
 
   const commitTarget = (targetIndex: number): void => {
     const target = choices[targetIndex]
@@ -215,20 +267,28 @@ export function EffortSlider({
         }
       }
     }
-    setSnapping(false)
+    cancelPendingRatioFrame()
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextIndex = Math.round(rawRatio * maxEffortIndex)
+    const targetRatio = magneticRatio(rawRatio, maxEffortIndex)
+    setSnapping(true)
     setDragging(true)
+    sliderRef.current?.style.setProperty('--r', targetRatio.toFixed(4))
+    dragIndexRef.current = nextIndex
+    setDragIndex(nextIndex)
+    if (nextIndex !== visualIndex) pulseTick(nextIndex)
   }
 
   const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
     if (!draggingRef.current) return
-    if (!dragMovedRef.current) {
-      if (Math.abs(event.clientX - pointerDownXRef.current) < DRAG_THRESHOLD_PX) return
+    if (!dragMovedRef.current && Math.abs(event.clientX - pointerDownXRef.current) >= DRAG_THRESHOLD_PX) {
       dragMovedRef.current = true
       setSnapping(false)
     }
-    const rawRatio = maxIndex === 0 ? 1 : ratioAt(event.clientX)
-    const nextIndex = Math.round(rawRatio * maxIndex)
-    sliderRef.current?.style.setProperty('--r', rawRatio.toFixed(4))
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const nextRatio = magneticRatio(rawRatio, maxEffortIndex)
+    const nextIndex = Math.round(rawRatio * maxEffortIndex)
+    flushRatioToDom(nextRatio)
     if (dragIndexRef.current !== nextIndex) {
       dragIndexRef.current = nextIndex
       pulseTick(nextIndex)
@@ -236,29 +296,24 @@ export function EffortSlider({
     }
   }
 
-  const endDrag = (): void => {
+  const finishSliderDrag = (event: PointerEvent<HTMLDivElement>): void => {
+    if (!draggingRef.current) return
+    cancelPendingRatioFrame()
     draggingRef.current = false
     dragMovedRef.current = false
-    dragIndexRef.current = null
+    const rawRatio = maxEffortIndex === 0 ? 1 : ratioAt(event.clientX)
+    const targetIndex = Math.round(rawRatio * maxEffortIndex)
+    const snapped = maxEffortIndex === 0 ? 1 : targetIndex / maxEffortIndex
+    setSnapping(true)
     setDragging(false)
-    setDragIndex(null)
-  }
-
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>): void => {
-    if (!draggingRef.current) return
-    const rawRatio = maxIndex === 0 ? 1 : ratioAt(event.clientX)
-    const targetIndex = Math.round(rawRatio * maxIndex)
-    const snapped = maxIndex === 0 ? 1 : targetIndex / maxIndex
-    endDrag()
     sliderRef.current?.style.setProperty('--r', snapped.toFixed(4))
+    dragIndexRef.current = null
+    setDragIndex(null)
     commitTarget(targetIndex)
   }
 
   const onPointerCancel = (): void => {
-    if (!draggingRef.current) return
-    setSnapping(true)
-    endDrag()
-    sliderRef.current?.style.setProperty('--r', settledRatio.toFixed(4))
+    abortDrag()
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -276,39 +331,40 @@ export function EffortSlider({
       ArrowRight: baseIndex + 1,
       ArrowUp: baseIndex + 1,
       Home: 0,
-      End: maxIndex,
+      End: maxEffortIndex,
     }
     const mapped = keyMap[event.key]
     if (mapped === undefined) return
     event.preventDefault()
     event.stopPropagation()
-    const nextIndex = Math.max(0, Math.min(maxIndex, mapped))
+    const nextIndex = Math.max(0, Math.min(maxEffortIndex, mapped))
+    setSnapping(true)
+    if (nextIndex !== liveEffortIndex) pulseTick(nextIndex)
     commitTarget(nextIndex)
   }
 
   return (
-    <div className={css.effortControl}>
+    <>
       <div
         ref={sliderRef}
         role="slider"
         tabIndex={0}
         className={clsx(
           css.effortSlider,
-          snapping && !dragging && css.effortSliderSnapping,
+          snapping && css.effortSliderSnapping,
           dragging && css.effortSliderDragging,
-          isAtMax && css.effortSliderMax,
           busy && css.effortSliderBusy,
         )}
         data-max-effort={isAtMax ? '' : undefined}
         aria-label={label}
         aria-valuemin={0}
-        aria-valuemax={maxIndex}
+        aria-valuemax={maxEffortIndex}
         aria-valuenow={visualIndex}
         aria-valuetext={valueText}
         aria-disabled={busy || undefined}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
+        onPointerUp={finishSliderDrag}
         onPointerCancel={onPointerCancel}
         onLostPointerCapture={onPointerCancel}
         onKeyDown={onKeyDown}
@@ -318,9 +374,10 @@ export function EffortSlider({
             <div className={clsx(css.effortFill, isAtMax && css.effortFillMax)} />
           </div>
           {choices.map((choice, index) => {
-            const pos = maxIndex === 0 ? 1 : index / maxIndex
+            const pos = maxEffortIndex === 0 ? 1 : index / maxEffortIndex
             const tickStyle = {
               left: `calc(${SLIDER_PAD}px + (100% - ${SLIDER_PAD * 2}px) * ${pos})`,
+              '--tick-i': String(index),
             } as CSSProperties
             return (
               <i
@@ -350,6 +407,42 @@ export function EffortSlider({
           <div className={clsx(css.effortThumb, dragging && css.effortThumbActive, isAtMax && css.effortThumbMax)} />
         </div>
       </div>
-    </div>
+      <div className={css.effortTickLabels} aria-hidden="true">
+        {choices.map((choice, index) => {
+          const pos = maxEffortIndex === 0 ? 0.5 : index / maxEffortIndex
+          const isEdgeStart = index === 0 && maxEffortIndex > 0
+          const isEdgeEnd = index === maxEffortIndex && maxEffortIndex > 0
+          const labelStyle: CSSProperties | undefined = isEdgeStart || isEdgeEnd
+            ? undefined
+            : maxEffortIndex === 0
+              ? { left: '50%' }
+              : { left: `calc(${SLIDER_PAD}px + (100% - ${SLIDER_PAD * 2}px) * ${pos})` }
+          return (
+            <button
+              key={choice.key}
+              type="button"
+              tabIndex={-1}
+              disabled={busy}
+              className={clsx(
+                css.effortTickLabel,
+                index === liveEffortIndex && css.effortTickLabelActive,
+                isEdgeStart && css.effortTickLabelStart,
+                isEdgeEnd && css.effortTickLabelEnd,
+              )}
+              style={labelStyle}
+              onClick={() => {
+                if (busy) return
+                setSnapping(true)
+                if (index !== liveEffortIndex) pulseTick(index)
+                commitTarget(index)
+                sliderRef.current?.focus({ preventScroll: true })
+              }}
+            >
+              {choice.label}
+            </button>
+          )
+        })}
+      </div>
+    </>
   )
 }

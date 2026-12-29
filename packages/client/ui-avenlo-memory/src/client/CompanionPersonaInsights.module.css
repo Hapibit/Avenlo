@@ -446,6 +446,20 @@ button.dangerSolidBtn {
   border-top: 0.5px solid var(--dsw-alias-border-l1);
 }
 
+.bodyDirtyStatus {
+  display: inline-flex;
+  align-items: center;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.bodyDirtyStatus[data-dirty="true"] {
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 68%, var(--dsw-alias-label-primary));
+  font-weight: 500;
+}
+
 .bodySaveActions {
   display: inline-flex;
   align-items: center;
@@ -575,3 +589,4 @@ button.dangerSolidBtn {
     transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
   }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

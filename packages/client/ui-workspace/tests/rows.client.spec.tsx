@@ -17,7 +17,6 @@ import {
 import type { GroupNode, SearchResultNode, SessionNode } from '../src/client/tree.ts'
 import { en, zh } from '../src/client/locales.ts'
 import rowCss from '../src/client/rows/Rows.module.css'
-import { renderMenuButton } from './menu-button.tsx'
 
 afterEach(cleanup)
 beforeEach(() => { vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(any-hover: hover)' })) })
@@ -53,23 +52,23 @@ function realDoubleClick(el: Element): void {
   fireEvent.doubleClick(el)
 }
 
-function SessionNodeItem({ renderSlot = renderNoRowEntries, onRenameRequest = () => {}, renderFactorySlot = renderMenuButton,
+function SessionNodeItem({ renderSlot = renderNoRowEntries, onRenameRequest = () => {},
   useContextMenuOpener = select => select(null), useSessionAccess = allowAllAccess.useSessionAccess, ...props }: Omit<
-    SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'
-  > & Partial<Pick<SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'>>) {
+    SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'
+  > & Partial<Pick<SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'>>) {
   return <SessionNodeItemComponent {...props} renderSlot={renderSlot} onRenameRequest={onRenameRequest}
-    useContextMenu={props.useContextMenu ?? contextMenuHook()} renderFactorySlot={renderFactorySlot}
+    useContextMenu={props.useContextMenu ?? contextMenuHook()}
     useContextMenuOpener={useContextMenuOpener} useSessionAccess={useSessionAccess} />
 }
 
 // Direct header specs hold every access answer unless the case refuses one.
 function ProjectRowItem({
   useWorkspaceAccess = allowAllAccess.useWorkspaceAccess,
-  renderFactorySlot = renderMenuButton, useContextMenuOpener = select => select(null), ...props
-}: Omit<ProjectRowItemProps, 'useWorkspaceAccess' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'>
-  & Partial<Pick<ProjectRowItemProps, 'useWorkspaceAccess' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'>>) {
+  useContextMenuOpener = select => select(null), ...props
+}: Omit<ProjectRowItemProps, 'useWorkspaceAccess' | 'useContextMenuOpener' | 'useContextMenu'>
+  & Partial<Pick<ProjectRowItemProps, 'useWorkspaceAccess' | 'useContextMenuOpener' | 'useContextMenu'>>) {
   return <ProjectRowItemComponent {...props} useWorkspaceAccess={useWorkspaceAccess}
-    useContextMenu={props.useContextMenu ?? contextMenuHook()} renderFactorySlot={renderFactorySlot}
+    useContextMenu={props.useContextMenu ?? contextMenuHook()}
     useContextMenuOpener={useContextMenuOpener} />
 }
 
@@ -358,7 +357,7 @@ describe('workspace browser rows', () => {
 
     expect(screen.getByRole('treeitem').getAttribute('aria-expanded')).toBe('true')
     expect(screen.getByRole('button', { name: '在“Project”中新建会话' }).getAttribute('aria-keyshortcuts')).toBe('Control+N')
-    expect(screen.getByRole('button', { name: '在“Project”中新建会话' }).querySelector('svg')?.getAttribute('width')).toBe('14')
+    expect(screen.getByRole('button', { name: '在“Project”中新建会话' }).querySelector('svg')?.getAttribute('width')).toBe('16')
     fireEvent.click(screen.getByRole('button', { name: '在“Project”中新建会话' }))
     expect(onCreate).toHaveBeenCalledOnce()
     expect(onToggle).not.toHaveBeenCalled()
@@ -612,22 +611,18 @@ describe('workspace browser rows', () => {
     expect(screen.getByRole('treeitem').querySelector('[data-state="done"]')).not.toBeNull()
   })
 
-  it('gives right-click and the shared button the Workspace row target without changing expansion', () => {
+  it('gives right-click the Workspace row target without changing expansion', () => {
     const openMenu = vi.fn(), onToggle = vi.fn()
-    const renderFactorySlot = vi.fn(renderMenuButton)
     const group: GroupNode = {
       key: 'project', workspaceId: wid('project'), cwd: '/projects/project', createdAt: 0, label: 'Project',
       sessionCount: 0, expanded: false, containsCurrent: false, sessions: [],
     }
     const target = { kind: 'workspace', value: { workspaceId: wid('project'), path: '/projects/project', displayTitle: 'Project' } } as const
     const view = render(<ProjectRowItem group={group} onToggle={onToggle} onCreate={vi.fn()}
-      useContextMenu={contextMenuHook(openMenu)} renderFactorySlot={renderFactorySlot} t={t} />)
+      useContextMenu={contextMenuHook(openMenu)} t={t} />)
     fireEvent.contextMenu(screen.getByRole('treeitem'), { clientX: 36, clientY: 48 })
     expect(openMenu).toHaveBeenLastCalledWith(target, { x: 36, y: 48 }, expect.any(String))
     const opener = openMenu.mock.lastCall?.[2] as string
-    expect(renderFactorySlot).toHaveBeenLastCalledWith('contextMenu.button', {
-      target, label: '工作区“Project”的操作', size: 'row', opener,
-    })
     expect(onToggle).not.toHaveBeenCalled()
     // A menu for the same Workspace opened by another element leaves the row unchanged.
     view.rerender(<ProjectRowItem group={group} onToggle={onToggle} onCreate={vi.fn()} t={t}
@@ -648,6 +643,7 @@ describe('workspace browser rows', () => {
     const drag = { start: vi.fn(), end: vi.fn() }
     const props = {
       group, onToggle: vi.fn(), onCreate: vi.fn(), drag, t,
+      actions: { rename: vi.fn(), delete: vi.fn() },
     }
     const view = render(<ProjectRowItem {...props} useWorkspaceAccess={useWorkspaceAccess} />)
     expect(useWorkspaceAccess).toHaveBeenCalledWith(wid('project'), 'session/create')
@@ -657,7 +653,7 @@ describe('workspace browser rows', () => {
     expect(screen.getByRole('button', { name: '工作区“Project”的操作' })).toBeTruthy()
     allowed.clear()
     view.rerender(<ProjectRowItem {...props} useWorkspaceAccess={useWorkspaceAccess} />)
-    expect(screen.getByRole('button', { name: '工作区“Project”的操作' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '工作区“Project”的操作' })).toBeNull()
 
     // Every answer allowed restores the button, the full menu, and the drag handle.
     for (const endpoint of ['session/create', 'workspace/rename', 'workspace/delete', 'workspace/insertBefore']) {
@@ -665,6 +661,7 @@ describe('workspace browser rows', () => {
     }
     view.rerender(<ProjectRowItem {...props} useWorkspaceAccess={useWorkspaceAccess} />)
     expect(screen.getByRole('treeitem').getAttribute('draggable')).toBe('true')
+    expect(screen.getByRole('button', { name: '工作区“Project”的操作' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '在“Project”中新建会话' }))
     expect(props.onCreate).toHaveBeenCalledExactlyOnceWith(props.group.workspaceId)
   })
@@ -923,30 +920,24 @@ describe('workspace browser rows', () => {
     })
   })
 
-  it('gives right-click and the shared button the Session row target and omits blank-row actions', () => {
+  it('gives right-click the Session row target and omits blank-row actions', () => {
     const onOpen = vi.fn(), openMenu = vi.fn()
-    const renderFactorySlot = vi.fn(renderMenuButton)
     const node: SessionNode = {
       id: sid('s1'), title: 'One', blank: false, running: false,
       runningSubagentCount: 0, completed: false, failed: false, updatedAt: 0, pinned: false, archived: false,
     }
     const target = { kind: 'session', value: { sessionId: node.id, displayTitle: 'One' } }
     render(<SessionNodeItem node={node} currentId={sid('other')} now={0} onOpen={onOpen}
-      useContextMenu={contextMenuHook(openMenu)} renderFactorySlot={renderFactorySlot} t={t} />)
+      useContextMenu={contextMenuHook(openMenu)} t={t} />)
     fireEvent.contextMenu(screen.getByRole('treeitem'), { clientX: 31, clientY: 47 })
     expect(openMenu).toHaveBeenLastCalledWith(target, { x: 31, y: 47 }, expect.any(String))
-    expect(renderFactorySlot).toHaveBeenLastCalledWith('contextMenu.button', {
-      target, label: '会话“One”的操作', size: 'row', opener: openMenu.mock.lastCall?.[2] as string,
-    })
     expect(onOpen).not.toHaveBeenCalled()
     cleanup()
     openMenu.mockClear()
-    renderFactorySlot.mockClear()
     render(<SessionNodeItem node={{ ...node, blank: true }} currentId={sid('other')} now={0} onOpen={onOpen}
-      useContextMenu={contextMenuHook(openMenu)} renderFactorySlot={renderFactorySlot} t={t} />)
+      useContextMenu={contextMenuHook(openMenu)} t={t} />)
     fireEvent.contextMenu(screen.getByRole('treeitem'))
     expect(openMenu).not.toHaveBeenCalled()
-    expect(renderFactorySlot).not.toHaveBeenCalled()
   })
 
   it('renders the row action list inside the actions area after the menu trigger', () => {
@@ -1105,7 +1096,7 @@ describe('workspace browser rows', () => {
       expect(row.textContent).toContain(label)
       expect(title.nextElementSibling?.textContent).toBe(compactLabel)
       expect(rowCss.timestamp).toBeTypeOf('string')
-      expect(title.nextElementSibling?.firstElementChild?.classList.contains(rowCss.timestamp!)).toBe(false)
+      expect(title.nextElementSibling?.classList.contains(rowCss.timestamp!)).toBe(false)
       expect(row.querySelector('[class*="time"]')?.getAttribute('aria-hidden')).toBe('true')
       expect(row.textContent).not.toContain('刚刚')
 
@@ -1157,7 +1148,7 @@ describe('workspace browser rows', () => {
     }
   })
 
-  it('unread hover card identifies the reminder without claiming successful completion', () => {
+  it('hover card names the completed reminder', () => {
     vi.useFakeTimers()
     try {
       const node: SessionNode = {
@@ -1168,7 +1159,7 @@ describe('workspace browser rows', () => {
       fireEvent.pointerEnter(screen.getByRole('treeitem').parentElement as HTMLElement)
       act(() => { vi.advanceTimersByTime(800) })
       // Row's visually-hidden reminder label plus the hover card's status line.
-      expect(screen.getAllByText('未读')).toHaveLength(2)
+      expect(screen.getAllByText('已完成')).toHaveLength(2)
     } finally {
       vi.useRealTimers()
     }
@@ -1188,7 +1179,7 @@ describe('workspace browser rows', () => {
       // resting status would restate the same inactivity and stays out.
       expect(screen.getAllByText('已归档')).toHaveLength(1)
       expect(screen.queryByText('空闲')).toBeNull()
-      expect(screen.queryByText('未读')).toBeNull()
+      expect(screen.queryByText('已完成')).toBeNull()
 
       // Live activity on an archived session still shows beside the line.
       rerender(<SessionNodeItem node={{ ...node, running: true }} currentId={undefined} now={0} onOpen={vi.fn()} t={t} />)
@@ -1289,7 +1280,7 @@ describe('workspace browser rows', () => {
     // the pin marker stays off an archived row.
     expect(screen.queryByRole('img', { name: '已归档' })).toBeNull()
     expect(screen.queryByRole('img', { name: '已置顶' })).toBeNull()
-    expect(row.getAttribute('aria-description')).toBe('已归档对话暂时无法查看，请取消归档后查看')
+    expect(row.getAttribute('aria-description')).toBe('已归档会话，点击进入只读查阅')
   })
 
   it('double-clicking the title asks for the rename dialog with the current title, but not on a blank row', () => {
@@ -1387,7 +1378,6 @@ describe('session row decoration seats', () => {
     const icon = view.container.querySelector('[data-seat="sidebar.session.row.trailing"]')!
     expect(renderSlot).toHaveBeenCalledWith('sidebar.session.row.trailing', { sessionId: idle.id })
     expect(icon.previousElementSibling?.textContent).toBe('刚刚')
-    expect(icon.parentElement?.className).toContain('rowResting')
     expect(icon.nextElementSibling?.getAttribute('aria-label') ?? null).toBe(archived ? null : '已置顶')
     view.rerender(<SessionNodeItem node={{ ...idle, blank: true }} currentId={undefined} now={0}
       onOpen={vi.fn()} renderSlot={renderSlot} t={t} />)

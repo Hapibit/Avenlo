@@ -77,7 +77,7 @@ function generalLabel(c: TestClient): string | undefined {
 }
 
 function developerToolsRowOf(c: TestClient): DeveloperToolsRowInjected {
-  const developerRow = c.ctx.slots.entries('settings.general.group.display.item').find(row => row.options.id === 'developer-tools')!
+  const developerRow = c.ctx.slots.entries('settings.general.item').find(row => row.options.id === 'developer-tools')!
   return (developerRow.inject as unknown as () => DeveloperToolsRowInjected)()
 }
 
@@ -111,12 +111,11 @@ describe('ui-settings-general apply', () => {
     // The nav label is a locale-following thunk; owners resolve at read time.
     expect(generalLabel(c)).toBe('通用设置')
     expect(c.ctx.slots.spec('settings.general.item')).toEqual({ kind: 'list', scope: 'root' })
-    // The shared developer-tool control belongs to General; onboarding remains feature-owned.
-    expect(c.ctx.slots.spec('settings.general.group')).toEqual({ kind: 'list', scope: 'root' })
-    expect(c.ctx.slots.entries('settings.general.group.display.item').filter(row => row.locale === NS).map(row => row.options.id)).toEqual(['developer-tools'])
-    const updatesRows = c.ctx.slots.entries('settings.general.group.updates.item').filter(row => row.locale === NS)
-    expect(updatesRows.map(row => row.options.id)).toEqual(['current-version'])
-    expect(updatesRows[0]!.inject!().unlock).toBeUndefined()
+    const ownRows = c.ctx.slots.entries('settings.general.item').filter(row => row.locale === NS)
+    expect(ownRows.map(row => row.options.id)).toEqual(['developer-tools', 'current-version'])
+    expect(ownRows[0]!.options.order).toBe(15)
+    expect(ownRows[1]!.options.order).toBe(100)
+    expect(ownRows[1]!.inject!().unlock).toBeUndefined()
     expect(c.ctx.slots.entries('settings.onboarding').filter(row => row.locale === NS)).toEqual([])
     const developer = developerToolsRowOf(c)
     expect(developer.hooks.developerTools).toBe(c.ctx.configForms.developerTools.enabled)
@@ -237,7 +236,7 @@ describe('ui-settings-general apply', () => {
       status: async () => ({ phase: 'idle' }), open, subscribe: () => () => {} } })
     onTestFinished(() => { vi.unstubAllGlobals() })
     const { c } = await client(mock, start)
-    const versionRow = c.ctx.slots.entries('settings.general.group.updates.item').find(row => row.options.id === 'current-version')!
+    const versionRow = c.ctx.slots.entries('settings.general.item').find(row => row.options.id === 'current-version')!
     const versionInjected = versionRow.inject!()
     const versionHooks = versionInjected.hooks as CurrentVersionRowInjected['hooks']
     const unlock = versionInjected.unlock as CurrentVersionRowInjected['unlock']
@@ -245,8 +244,8 @@ describe('ui-settings-general apply', () => {
     expect(unlock).toBeDefined()
     await unlock!()
     expect(save).toHaveBeenCalledWith('nightly')
-    const row = c.ctx.slots.entries('settings.general.group.updates.item').find(row => row.options.id === 'desktop-update-channel')!
-    expect(row.options.order).toBe(100)
+    const row = c.ctx.slots.entries('settings.general.item').find(row => row.options.id === 'desktop-update-channel')!
+    expect(row.options.order).toBe(99)
     expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'desktop-channel-toast')).toBe(true)
     const select = row.inject!().select as DesktopChannelRowInjected['select']
     await select('stable')
@@ -374,9 +373,8 @@ describe('ui-settings-general apply', () => {
       else expect(ownEntries(c, name)[0]).not.toBe(before[index])
     })
     expect(c.ctx.slots.spec('settings.general.item')).toEqual({ kind: 'list', scope: 'root' })
-    expect(c.ctx.slots.spec('settings.general.group')).toEqual({ kind: 'list', scope: 'root' })
-    expect(c.ctx.slots.entries('settings.general.group.display.item').filter(row => row.locale === NS).map(row => row.options.id)).toEqual(['developer-tools'])
-    expect(c.ctx.slots.entries('settings.general.group.updates.item').filter(row => row.locale === NS).map(row => row.options.id)).toEqual(['current-version'])
+    expect(c.ctx.slots.entries('settings.general.item').filter(row => row.locale === NS).map(row => row.options.id))
+      .toEqual(['developer-tools', 'current-version'])
     // The recovered registrations still ride the locale path.
     const english = localeView('en', 1)
     const chinese = localeView('zh', 2)
@@ -394,16 +392,13 @@ describe('ui-settings-general apply', () => {
     })
   })
 
-  it('removes every seat, group, and child declaration when its row unloads', async ({ mock, start }) => {
+  it('removes every seat and the General item declaration when its row unloads', async ({ mock, start }) => {
     const { c } = await client(mock, start)
     expect(c.ctx.slots.spec('settings.general.item')).toBeDefined()
     await c.unload(SELF)
     await c.flush()
     for (const [name] of SEATS) expect(ownEntries(c, name)).toHaveLength(0)
-    expect(c.ctx.slots.entries('settings.general.group')).toEqual([])
-    for (const name of ['settings.general.item', 'settings.general.group', 'settings.general.group.display.item', 'settings.general.group.updates.item'] as const) {
-      expect(c.ctx.slots.spec(name)).toBeUndefined()
-    }
+    expect(c.ctx.slots.spec('settings.general.item')).toBeUndefined()
   })
 
   it('asks about another Host release in the shell overlay and stops asking once dismissed', async ({ mock, start }) => {

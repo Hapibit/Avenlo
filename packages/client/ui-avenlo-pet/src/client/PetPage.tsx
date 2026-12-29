@@ -3,12 +3,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PetOrganizeUserRules, PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { LEGACY_PET_ID } from './desktop-bridge.ts'
 import type { NS, PetKey } from './locales.ts'
 import {
   PetAppearanceSection,
+  PetAvatarPreview,
   PetBuiltinBox,
   synthesizeStage2Manifest,
   usePetAppearanceController,
@@ -22,18 +23,9 @@ import {
   type PetVibePresetChoice,
 } from './PetProactiveSection.tsx'
 import { PetPlacementSection } from './PetPlacementSection.tsx'
-import {
-  PetCollectionStripCard,
-  PetPhysicsAndGlobalDetails,
-  PetSizeAndMarginsDetails,
-  PetStartupGreetingDetails,
-} from './PetPageDetailsSections.tsx'
-import {
-  PetNumericFieldGrid,
-  PetProfileIdentityHeader,
-  PetSaveBar,
-  type PetNumericGridFieldSpec,
-} from './PetProfileSections.tsx'
+import { PetCollectionStripCard } from './PetPageDetailsSections.tsx'
+import { PetSelectMenu } from './PetSelectMenu.tsx'
+import { PetNumericGridField, type PetNumericGridFieldSpec } from './PetNumericGridField.tsx'
 import { createPetPageHandlers, type PetPageFeedbackScope as FeedbackScope } from './pet-page-handlers.ts'
 import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
 import { formatPetFailureDetail } from './pet-error.ts'
@@ -424,6 +416,22 @@ function PetPageBody({
     pageActionsRef.current.setSizePxText(String(DEFAULT_PET_SIZE_PX))
   }, [])
 
+  const renderGridFields = (fields: readonly PetNumericGridFieldSpec[]): React.JSX.Element => <div className={css.fieldGrid}>
+    {fields.map(field => <PetNumericGridField
+      key={field.key}
+      fieldKey={field.key}
+      id={`${fieldId}-${field.id}`}
+      label={t(field.labelKey)}
+      value={draft.gridDrafts[field.key] ?? (Number.isFinite(field.value) ? String(field.value) : '')}
+      min={field.min}
+      max={field.max}
+      step={field.step}
+      disabled={!ready}
+      onFieldChange={pageHandlers.onGridFieldChange}
+      onFieldBlur={pageHandlers.onGridFieldBlur}
+    />)}
+  </div>
+
   return <div className={css.host} data-pet-theme={themeColorScheme}><main className={css.page} data-dirty={draft.hasUnsavedChanges ? 'true' : undefined}>
     <header className={css.pageHeader}>
       <div>
@@ -466,11 +474,14 @@ function PetPageBody({
     {data === undefined && collectionStatus !== 'failed' && <p role="status">
       {t(collectionStatus === 'loading' ? 'collectionLoading' : collectionStatus === 'legacy' ? 'loading' : 'switchingPet')}
     </p>}
-    {data === undefined && feedbackScope === 'page' && feedback !== null && (
+    {feedbackScope === 'page' && feedback !== null && !(feedback === 'submitted' && data?.pendingAppearance === null) && (
       <p role={failed ? 'alert' : 'status'} className={css.feedback}>{t(feedback)}</p>
     )}
-    {data === undefined && feedbackScope === 'page' && failureDetail !== null && (
+    {feedbackScope === 'page' && failureDetail !== null && (
       <p role="alert" className={css.feedback} data-pet-failure-detail="">{failureDetail}</p>
+    )}
+    {feedbackScope === 'page' && failed && feedback === 'writeFailed' && draft.revisionConflict && (
+      <p className={css.hint}>{t('profileConflictHint')}</p>
     )}
     {data !== undefined && <>
       <section className={css.card}>
@@ -502,45 +513,121 @@ function PetPageBody({
         </div>}
         {data.appearance === null && <p className={css.empty}>{t('empty')}</p>}
         {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
+        {collection === undefined && <><div className={css.kindTabs}>
+          <span className={css.kindTabActive}>{t('builtin')}</span>
+        </div>
+        <div className={css.petTabs}>
+          <span className={css.tabsLabel}>{t('petList')}</span>
+          <span className={css.petTabActive}>{t('petTabLabel', { name: data.profile.name })}</span>
+        </div></>}
         {draft.profileDraft !== null && <>
-          <PetProfileIdentityHeader
-            fieldId={fieldId}
-            data={data}
-            profileDraft={draft.profileDraft}
-            appearance={appearance}
-            ready={ready}
-            followCompanion={draft.followCompanion}
-            companionNameValue={companionNameValue}
-            validPetName={draft.validPetName}
-            anchorOptions={anchorOptions}
-            t={t}
-            onFollowCompanionChange={pageHandlers.onFollowCompanionChange}
-            onPetNameChange={pageHandlers.onPetNameChange}
-            onAnchorChange={pageHandlers.onAnchorChange}
-          />
+          <div className={css.topRow}>
+            <PetAvatarPreview data={data} controller={appearance} t={t} />
+            <div className={css.profileStack}>
+              <div className={css.field}>
+                <div className={css.fieldHeaderRow}>
+                  <label htmlFor={`${fieldId}-pet-name`} className={css.fieldLabel}>{t('petName')}</label>
+                  <Checkbox
+                    label={t('followCompanionName')}
+                    checked={draft.followCompanion}
+                    disabled={!ready || !companionNameValue}
+                    onChange={pageHandlers.onFollowCompanionChange}
+                  />
+                </div>
+                <Input
+                  id={`${fieldId}-pet-name`}
+                  aria-invalid={!draft.validPetName || undefined}
+                  value={draft.profileDraft.name}
+                  disabled={!ready}
+                  onChange={pageHandlers.onPetNameChange}
+                />
+              </div>
+              <div className={css.profileFields}>
+                <div className={css.field}>
+                  <div className={css.fieldHeaderRow}>
+                    <label htmlFor={`pet-size-${petId}`} className={css.fieldLabel}>{t('petSize')}</label>
+                    <button
+                      type="button"
+                      className={css.inlineLinkBtn}
+                      disabled={!ready || draft.parsedSizePx === DEFAULT_PET_SIZE_PX}
+                      onClick={handleRestoreDefaultSize}
+                    >
+                      {t('restoreDefaultSize')}
+                    </button>
+                  </div>
+                  <Input
+                    id={`pet-size-${petId}`}
+                    type="number"
+                    min={1}
+                    max={2048}
+                    value={draft.displayedSizeText}
+                    disabled={!ready}
+                    onChange={pageHandlers.onSizePxChange}
+                  />
+                  {!draft.validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
+                </div>
+                <PetSelectMenu<PetProfile['anchor']>
+                  label={t('positionCorner')}
+                  value={draft.profileDraft.anchor}
+                  disabled={!ready}
+                  onChange={pageHandlers.onAnchorChange}
+                  options={anchorOptions}
+                />
+              </div>
+            </div>
+          </div>
 
-          <PetSizeAndMarginsDetails
-            petId={petId}
-            fieldId={fieldId}
-            profileDraft={draft.profileDraft}
-            displayedSizeText={draft.displayedSizeText}
-            parsedSizePx={draft.parsedSizePx}
-            validSizePx={draft.validSizePx}
-            numericProfileDrafts={draft.numericProfileDrafts}
-            validSizePercent={draft.validSizePercent}
-            validOffsetX={draft.validOffsetX}
-            validOffsetY={draft.validOffsetY}
-            ready={ready}
-            t={t}
-            onSizePxChange={pageHandlers.onSizePxChange}
-            onRestoreDefaultSize={handleRestoreDefaultSize}
-            onSizePercentChange={pageHandlers.onSizePercentChange}
-            onSizePercentBlur={pageHandlers.onSizePercentBlur}
-            onOffsetXChange={pageHandlers.onOffsetXChange}
-            onOffsetXBlur={pageHandlers.onOffsetXBlur}
-            onOffsetYChange={pageHandlers.onOffsetYChange}
-            onOffsetYBlur={pageHandlers.onOffsetYBlur}
-          />
+          <details
+            className={css.detailsCard}
+            data-invalid={!draft.validSizePercent || !draft.validOffsetX || !draft.validOffsetY || undefined}
+          >
+            <summary>{t('sizeAndMargins')}</summary>
+            <div className={css.detailsBody}>
+              <div className={css.fieldGridThree}>
+                <label htmlFor={`${fieldId}-screen-limit`} className={css.field}>
+                  <span className={css.fieldLabel}>{t('screenLimit')}</span>
+                  <Input
+                    id={`${fieldId}-screen-limit`}
+                    type="number"
+                    min={1}
+                    max={100}
+                    aria-invalid={!draft.validSizePercent || undefined}
+                    value={draft.numericProfileDrafts.sizePercent ?? String(draft.profileDraft.sizePercent)}
+                    disabled={!ready}
+                    onChange={pageHandlers.onSizePercentChange}
+                    onBlur={pageHandlers.onSizePercentBlur}
+                  />
+                  {!draft.validSizePercent && <small className={css.hint} role="alert">{t('invalidScreenLimit')}</small>}
+                </label>
+                <label htmlFor={`${fieldId}-offset-x`} className={css.field}>
+                  <span className={css.fieldLabel}>{t('offsetX')}</span>
+                  <Input
+                    id={`${fieldId}-offset-x`}
+                    type="number"
+                    aria-invalid={!draft.validOffsetX || undefined}
+                    value={draft.numericProfileDrafts.offsetX ?? String(draft.profileDraft.offsetX)}
+                    disabled={!ready}
+                    onChange={pageHandlers.onOffsetXChange}
+                    onBlur={pageHandlers.onOffsetXBlur}
+                  />
+                  {!draft.validOffsetX && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
+                </label>
+                <label htmlFor={`${fieldId}-offset-y`} className={css.field}>
+                  <span className={css.fieldLabel}>{t('offsetY')}</span>
+                  <Input
+                    id={`${fieldId}-offset-y`}
+                    type="number"
+                    aria-invalid={!draft.validOffsetY || undefined}
+                    value={draft.numericProfileDrafts.offsetY ?? String(draft.profileDraft.offsetY)}
+                    disabled={!ready}
+                    onChange={pageHandlers.onOffsetYChange}
+                    onBlur={pageHandlers.onOffsetYBlur}
+                  />
+                  {!draft.validOffsetY && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
+                </label>
+              </div>
+            </div>
+          </details>
 
           <PetBuiltinBox data={data} controller={appearance} ready={ready} desktopAvailable={desktopAvailable} t={t} />
 
@@ -565,48 +652,79 @@ function PetPageBody({
               onProactiveSettingsConfirmed={pageHandlers.onProactiveSettingsConfirmed}
             />
 
-            {([
-              {
-                key: 'workEnabled',
-                labelKey: 'workFeature',
-                checked: draft.profileDraft.workEnabled,
-                onChange: pageHandlers.onWorkEnabledChange,
-              },
-              {
-                key: 'fixed',
-                labelKey: 'fixedFeature',
-                checked: draft.profileDraft.fixed,
-                onChange: pageHandlers.onFixedChange,
-              },
-            ] as const).map(item => (
-              <div key={item.key} className={css.settingItem}>
-                <div className={css.switchRow}>
-                  <span className={css.switchTitle}>{t(item.labelKey)}</span>
-                  <Switch
+            <div className={css.settingItem}>
+              <div className={css.checkGrid}>
+                {([
+                  { key: 'workEnabled', labelKey: 'workFeature', checked: draft.profileDraft.workEnabled, onChange: pageHandlers.onWorkEnabledChange },
+                  { key: 'fixed', labelKey: 'fixedFeature', checked: draft.profileDraft.fixed, onChange: pageHandlers.onFixedChange },
+                ] as const).map(item => (
+                  <Checkbox
+                    key={item.key}
                     label={t(item.labelKey)}
                     checked={item.checked}
                     disabled={!ready}
                     onChange={item.onChange}
                   />
-                </div>
+                ))}
               </div>
-            ))}
+            </div>
           </div>
 
-          <PetStartupGreetingDetails
-            petId={petId}
-            ready={ready}
-            desktopAvailable={desktopAvailable}
-            greetingMode={draft.greetingMode}
-            greetingLines={draft.greetingDraft?.lines ?? []}
-            greetingHelpId={greetingHelpId}
-            greetingLineError={draft.greetingLineError}
-            startupStatus={startupStatuses[petId]}
-            t={t}
-            onGreetingModeChange={pageHandlers.onGreetingModeChange}
-            onGreetingLinesChange={pageHandlers.onGreetingLinesChange}
-            onPreviewStartupGreeting={pageHandlers.onPreviewStartupGreeting}
-          />
+          <details className={css.detailsCard} data-invalid={draft.greetingLineError !== undefined || undefined}>
+            <summary>
+              {t('startupGreetingFeature')}
+              <span className={css.summaryValue}>
+                {t(draft.greetingMode === 'off' ? 'startupGreetingOff' : draft.greetingMode === 'display' ? 'startupGreetingDisplay' : 'startupGreetingSpeak')}
+              </span>
+            </summary>
+            <div className={css.detailsBody}>
+              <div className={css.settingMeta}>
+                <PetSelectMenu<'off' | 'display' | 'speak'>
+                  label={t('startupGreetingFeature')}
+                  disabled={!ready}
+                  value={draft.greetingMode}
+                  onChange={pageHandlers.onGreetingModeChange}
+                  options={[
+                    { value: 'off', label: t('startupGreetingOff') },
+                    { value: 'display', label: t('startupGreetingDisplay') },
+                    { value: 'speak', label: t('startupGreetingSpeak') },
+                  ]}
+                />
+                <label className={css.field}>
+                  <span className={css.fieldLabel}>{t('startupGreetingLines')}</span>
+                  <textarea
+                    className={css.greetingInput}
+                    disabled={!ready}
+                    rows={2}
+                    aria-describedby={greetingHelpId}
+                    aria-invalid={draft.greetingLineError !== undefined}
+                    value={(draft.greetingDraft?.lines ?? []).join('\n')}
+                    placeholder={t('startupGreetingDefault')}
+                    onChange={(event) => { pageHandlers.onGreetingLinesChange(event.target.value.split('\n')) }}
+                  />
+                </label>
+                <small id={greetingHelpId} className={`${css.hint} ${css.greetingHelp}`} role={draft.greetingLineError === undefined ? undefined : 'alert'}>
+                  {t(draft.greetingLineError ?? 'startupGreetingLimits')}
+                </small>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || !desktopAvailable || draft.greetingLineError !== undefined}
+                  title={
+                    !desktopAvailable
+                      ? t('disabledHintDesktopOnly')
+                      : draft.greetingLineError !== undefined
+                        ? t(draft.greetingLineError)
+                        : undefined
+                  }
+                  onClick={pageHandlers.onPreviewStartupGreeting}
+                >
+                  {t('startupGreetingPreview')}
+                </Button>
+                {startupStatuses[petId] !== undefined && <small role="status" className={css.hint}>{t(`startupStatus_${startupStatuses[petId]}`)}</small>}
+              </div>
+            </div>
+          </details>
         </>}
       </section>
 
@@ -619,41 +737,61 @@ function PetPageBody({
           {...(removeCustomAppearance === undefined ? {} : { removeCustomAppearance })}
         />
 
-        <PetPhysicsAndGlobalDetails
-          profileDraft={draft.profileDraft}
-          validPhysics={draft.validPhysics}
-          validFrequency={draft.validFrequency}
-          ready={ready}
-          isWebCarrier={isWebCarrier === true}
-          physicsGrid={
-            <PetNumericFieldGrid
-              fields={physicsFields}
-              fieldId={fieldId}
-              gridDrafts={draft.gridDrafts}
-              ready={ready}
-              t={t}
-              onFieldChange={pageHandlers.onGridFieldChange}
-              onFieldBlur={pageHandlers.onGridFieldBlur}
-            />
-          }
-          frequencyGrid={
-            <PetNumericFieldGrid
-              fields={frequencyFields}
-              fieldId={fieldId}
-              gridDrafts={draft.gridDrafts}
-              ready={ready}
-              t={t}
-              onFieldChange={pageHandlers.onGridFieldChange}
-              onFieldBlur={pageHandlers.onGridFieldBlur}
-            />
-          }
-          t={t}
-          onTopBounceChange={pageHandlers.onTopBounceChange}
-          onCollisionShakeChange={pageHandlers.onCollisionShakeChange}
-          onNotificationsChange={pageHandlers.onNotificationsChange}
-          onClickSoundChange={pageHandlers.onClickSoundChange}
-          onLockScreenChange={pageHandlers.onLockScreenChange}
-        />
+        <details className={css.detailsCard} data-invalid={!draft.validPhysics || !draft.validFrequency || undefined}>
+          <summary>{t('physicsTitle')}</summary>
+          <div className={css.detailsBody}>
+            {draft.profileDraft !== null && <>
+              {renderGridFields(physicsFields)}
+              <div className={css.checkGrid}>
+                {([
+                  { key: 'topBounce', labelKey: 'topBounce', checked: draft.profileDraft.physics.topBounce, onChange: pageHandlers.onTopBounceChange },
+                  { key: 'collisionShake', labelKey: 'collisionShake', checked: draft.profileDraft.physics.collisionShake, onChange: pageHandlers.onCollisionShakeChange },
+                ] as const).map(item => (
+                  <Checkbox
+                    key={item.key}
+                    label={t(item.labelKey)}
+                    checked={item.checked}
+                    disabled={!ready}
+                    onChange={item.onChange}
+                  />
+                ))}
+              </div>
+            </>}
+            <h2>{t('frequencyTitle')}</h2>
+            {draft.profileDraft !== null && renderGridFields(frequencyFields)}
+          </div>
+        </details>
+
+        {(() => {
+          const globalCheckGrid = draft.profileDraft !== null && (
+            <div className={css.checkGrid}>
+              {([
+                { key: 'notifications', labelKey: 'systemNotify', checked: draft.profileDraft.notifications, onChange: pageHandlers.onNotificationsChange },
+                { key: 'clickSound', labelKey: 'clickSound', checked: draft.profileDraft.clickSound, onChange: pageHandlers.onClickSoundChange },
+                { key: 'lockScreen', labelKey: 'lockScreen', checked: draft.profileDraft.lockScreen, onChange: pageHandlers.onLockScreenChange },
+              ] as const).map(item => (
+                <Checkbox
+                  key={item.key}
+                  label={t(item.labelKey)}
+                  checked={item.checked}
+                  disabled={!ready}
+                  onChange={item.onChange}
+                />
+              ))}
+            </div>
+          )
+          return (
+            <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
+              <summary>
+                <span>{t('globalTitle')}</span>
+                {isWebCarrier === true && (
+                  <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+                )}
+              </summary>
+              <div className={css.detailsBody}>{globalCheckGrid}</div>
+            </details>
+          )
+        })()}
 
         <PetPlacementSection
           fieldId={fieldId}
@@ -667,37 +805,37 @@ function PetPageBody({
           update={pageHandlers.onUpdate}
           t={t}
         />
-
-        {isWebCarrier === true && (
-          <section className={css.flatSection} data-pet-desktop-only="true">
-            <div className={css.sectionHeader}>
-              <h3 className={css.sectionTitle}>{t('webDesktopOnlySummaryTitle')}</h3>
-              <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-            </div>
-            <p className={css.hint}>{t('webDesktopOnlySummaryBody')}</p>
-          </section>
-        )}
       </div>
-    </>}
-    {data !== undefined && <>
-      {feedbackScope === 'page' && feedback !== null && !(feedback === 'submitted' && data.pendingAppearance === null) && (
-        <p role={failed ? 'alert' : 'status'} className={css.feedback}>{t(feedback)}</p>
-      )}
-      {feedbackScope === 'page' && failureDetail !== null && (
-        <p role="alert" className={css.feedback} data-pet-failure-detail="">{failureDetail}</p>
-      )}
-      {feedbackScope === 'page' && failed && feedback === 'writeFailed' && draft.revisionConflict && (
-        <p className={css.hint}>{t('profileConflictHint')}</p>
-      )}
-      <PetSaveBar
-        hasUnsavedChanges={draft.hasUnsavedChanges}
-        ready={ready}
-        hasProfileDraft={draft.profileDraft !== null}
-        validProfile={draft.validProfile}
-        t={t}
-        onDiscardChanges={pageHandlers.onDiscardChanges}
-        onSaveProfile={pageHandlers.onSaveProfile}
-      />
+
+      <section
+        className={css.saveBar}
+        data-pet-save-bar=""
+        data-dirty={draft.hasUnsavedChanges || undefined}
+        aria-label={draft.hasUnsavedChanges ? t('unsavedChangesTitle') : t('save')}
+      >
+        {draft.hasUnsavedChanges && (
+          <>
+            <span className={css.hint}>{t('unsavedChangesTitle')}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!ready}
+              onClick={pageHandlers.onDiscardChanges}
+            >
+              {t('discardChanges')}
+            </Button>
+          </>
+        )}
+        <Button
+          variant="primary"
+          className={css.saveProfile}
+          disabled={!ready || draft.profileDraft === null || !draft.validProfile}
+          title={draft.validProfile ? undefined : t('disabledHintFixInvalidFields')}
+          onClick={pageHandlers.onSaveProfile}
+        >
+          {t('save')}
+        </Button>
+      </section>
     </>}
   </main></div>
 }

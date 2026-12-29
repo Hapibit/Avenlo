@@ -104,7 +104,6 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
   padding: 16px 20px;
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
@@ -151,15 +150,10 @@
   .discardConfirmButton:hover { background: var(--dsw-alias-interactive-bg-hover-danger); border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
 }
 
-@media (pointer: coarse) {
-  .iconButton { width: 44px; height: 44px; }
-  .textButton,
-  .pill { min-height: 44px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .iconButton,
   .textButton,
   .pill,
   .editor { transition: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

@@ -12,6 +12,8 @@ const selectSessionAwaitingFirstTurn = (s: SessionSnapshot | undefined): boolean
 const selectSessionRunning = (s: SessionSnapshot | undefined): boolean => s?.running ?? false
 const selectSessionPromptAttempted = (s: SessionSnapshot | undefined): boolean => s?.promptAttempted ?? false
 const selectSessionOpenState = (s: SessionSnapshot | undefined) => s?.openState
+const selectParentAvailabilityPending = (s: SessionSnapshot | undefined): boolean =>
+  s?.subagent?.address.mode === 'continuable' && s.subagent.treeRootAvailable === undefined
 const selectConvMissing = (s: ConversationSnapshot | undefined): boolean => s === undefined
 const selectConvActiveTargets = (s: ConversationSnapshot | undefined): boolean => (s?.activeTargets.size ?? 0) > 0
 
@@ -28,6 +30,7 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
   const sessionRunning = useSession(selectSessionRunning)
   const sessionPromptAttempted = useSession(selectSessionPromptAttempted)
   const openState = useSession(selectSessionOpenState)
+  const parentAvailabilityPending = useSession(selectParentAvailabilityPending) === true
   const conversationMissing = useConversation(selectConvMissing)
   const hasActiveTargets = useConversation(selectConvActiveTargets)
   const shellPhase = sessionMissing || conversationMissing
@@ -48,8 +51,12 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
   // The exemption is deliberately open-state-wide, not loading-only: a
   // summary-blank session is the hero before its open starts (`cold`) and
   // after one fails (`error`) for the same reason — there is no history.
+  // A restored continuable subagent waits for the Host to resolve whether its
+  // subagent tree root is live; this keeps the composer hidden instead of
+  // briefly rendering the parent-offline takeover.
   const settling = sessionId !== undefined && (
     (shellPhase === 'blank' && openState === 'loading' && summaryBlank !== true)
+    || parentAvailabilityPending
   )
   const hero = sessionId === undefined
     || (shellPhase === 'blank' && (openState === 'open' || summaryBlank === true))

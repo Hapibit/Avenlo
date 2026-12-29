@@ -857,6 +857,50 @@ it('rests in a looping idle between weighted random draws even with an all-actio
   expect(lastLocalCommand(players).name).toBe('dance')
 })
 
+it('keeps the ambient schedule alive after a chat composer stays open past the dwell timer', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0.9)
+  const rich = appearance()
+  rich.catalog = { ...rich.catalog, actions: [...rich.catalog.actions, { name: 'dance', role: 'action', pool: 'category', category: 'play' }] }
+  const { container, dispatch, players } = await activated(rich)
+  dispatch({ type: 'command', command: { ...homeBehavior(), frequency: { idle: 0, turn: 0, move: 0, action: 100 } } })
+  const player = players[0]!
+  vi.advanceTimersByTime(8500)
+  const dance = lastLocalCommand(players)
+  expect(dance.name).toBe('dance')
+  player.options.onReceipt({ ...dance, status: 'ended' })
+  const idle = lastLocalCommand(players)
+  expect(player.play.mock.calls.at(-1)).toEqual([expect.objectContaining({ name: 'idle' }), { local: true, loop: true }])
+  player.options.onReceipt({ ...idle, status: 'playing' })
+
+  container.querySelector<HTMLButtonElement>('[data-pet-chat]')!.click()
+  expect(container.querySelector<HTMLFormElement>('[data-pet-composer]')!.hidden).toBe(false)
+  vi.advanceTimersByTime(20_000)
+  expect(lastLocalCommand(players)).toBe(idle)
+
+  document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
+  expect(container.querySelector<HTMLFormElement>('[data-pet-composer]')!.hidden).toBe(true)
+  vi.advanceTimersByTime(2_000)
+  expect(lastLocalCommand(players).name).toBe('dance')
+})
+
+it('retries the scheduled ambient action after a transient player rejection instead of dropping the dwell chain', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0.9)
+  const rich = appearance()
+  rich.catalog = { ...rich.catalog, actions: [...rich.catalog.actions, { name: 'dance', role: 'action', pool: 'category', category: 'play' }] }
+  const { dispatch, players } = await activated(rich)
+  dispatch({ type: 'command', command: { ...homeBehavior(), frequency: { idle: 0, turn: 0, move: 0, action: 100 } } })
+  const player = players[0]!
+  player.play.mockReturnValueOnce({ accepted: false, reason: 'busy' })
+  vi.advanceTimersByTime(8500)
+  expect(player.play).toHaveBeenCalledTimes(1)
+  expect(player.play.mock.calls[0]![0].name).toBe('dance')
+  vi.advanceTimersByTime(1_500)
+  expect(player.play).toHaveBeenCalledTimes(2)
+  expect(lastLocalCommand(players).name).toBe('dance')
+})
+
 it.each(['click', 'work', 'speech'] as const)('lets %s interrupt idle immediately and keeps the dwell timer from replacing it', async (event) => {
   vi.useFakeTimers()
   const { container, dispatch, players } = await activated()

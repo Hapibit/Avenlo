@@ -44,7 +44,7 @@ Web 用户需要从同一个 `@` 补全菜单提及文件、文件夹或会话�
 
 ### 已发送的文件与目录引用
 
-在已发送消息、排队行和本地回显中，`@path` 或 `@"path"` token 只有在 Session 的文件系统确认该路径存在后才渲染为文件或目录引用。确认之前，以及路径不存在时（例如手写的 `@notes`），原文保持不变；邮箱地址永远不会匹配。在同一 Session、同一次页面加载内从候选中选择并发送的路径视为已确认，因此其回显会立即显示引用。
+在已发送消息、排队行和本地回显中，`@path` 或 `@"path"` token 会立即渲染为文件或目录引用 chip；邮箱地址永远不会匹配。可交互的文件 chip 在侧边栏中打开文件，同步导航失败时保留引用并提供局部重试／关闭对话框。目录 chip 仍为标签。
 
 ### 失败行为
 
@@ -78,7 +78,7 @@ Web 用户需要从同一个 `@` 补全菜单提及文件、文件夹或会话�
 
 文件选择把共享 `@path` 语法所定义的自然文本（使用绝对路径）保留为隐藏的序列化与剪贴板形式。会话选择使用规范的 `@[label](dsh-session:…)` mention；序列化永远不会根据可见标题重建身份。
 
-插件还向 [UserText](../ui-conversation/README.zh.md#sent-user-text) 注册文件和目录匹配器，并拥有它们的 `conversation.user.text.node` renderer。每次查询返回原文偏移之后的下一个完整候选引用，不执行文件发现；共享计算器按原文位置裁定重叠。两个节点 renderer 都订阅绑定 Session 的 `pathPresence` 键控 Hook，其背后是 `workspaceFiles/stat`：stat 成功或 `workspace-file/not-regular-file` 失败（目录、无论指向何处的符号链接或其他非普通条目）即确认路径存在，`workspace-file/not-found` 判定不存在，其他失败则保持未确认，由下一个订阅者重试。插件持有这些结果，每个 Session 与路径保留一份，并在卸载时中止未完成的 stat；选定 pick 会把其路径记为已确认。存在性不通过 `useResource` 读取 [`file` 资源](../../api/workspace-files/README.zh.md)：该 provider 在有读取方挂载期间为每个 Session 与路径保持一个 Host 变更订阅，而一次提及只需要一个结果。可交互的文件节点还通过 Injection 接收绑定 Session 的 `openFile`；导航失败时保留引用，提供局部重试／关闭对话框。目录节点仍为标签。
+插件还向 [UserText](../ui-conversation/README.zh.md#sent-user-text) 注册文件和目录匹配器，并拥有它们的 `conversation.user.text.node` renderer。每次查询返回原文偏移之后的下一个完整候选引用，不执行文件发现；共享计算器按原文位置裁定重叠。文件节点立即渲染 `ReferenceChip`，并通过 Injection 接收绑定 Session 的 `openFile`；导航失败时保留引用，提供局部重试／关闭对话框。目录节点渲染为标签。文件 chip 还会打开共享文件右键菜单，按 Session 的本地工作目录解析提及路径。
 
 </details>
 
@@ -114,11 +114,10 @@ Web 用户需要从同一个 `@` 补全菜单提及文件、文件夹或会话�
 
 - **候选失败有意保持静默**：Remote 发现调用不可用或失败时，该领域不产生候选行。会话引用准备失败发生在提示词接受后，并会终止该 agent 轮次。
 - **浏览器侧不扫描文件**：Web 补全需要挂载宿主 `ctx.fileReferences` 提供方；浏览器无法回退到自身文件系统。
-- **已发送引用不跟随文件变化**：路径的确认或不存在结果在一次页面加载内保持不变；之后创建或删除该路径，只有刷新页面后才会改变其引用的渲染。
 - **手打的相对引用跟随 Session 的目录**：手打的 `@相对/路径`，以及选中项携带绝对路径之前发出的引用，按 Session 的当前工作目录读取；该目录变化后，它会指向另一个文件或不存在的路径。
 - **放置 Session 需要可见的输入框**：窄窗口把会话列表显示为覆盖在对话之上的抽屉时，抽屉遮罩盖住各输入框，它们不提供放置目标。放置目标保持拖拽开始时测得的矩形。
 - **会话搜索仍仅使用元数据**：发现流程通过 `ctx.sessionReferenceResolver` 筛选 session id、cwd 与以日志为依据的最新标题；不搜索消息主体或完整 transcript。
-- **远程执行主机的文件访问与预览**：选定的 `@` 引用按 Session 所选执行主机（`session.executionWorkingDirectory()`）解析，但 `pathPresence`（`workspaceFiles/stat`）、侧边栏文件预览打开以及文件右键菜单的**添加到对话**当前仍跟随 Session 的本地工作目录与 `workspaceFiles` 后端。
+- **远程执行主机的文件访问与预览**：选定的 `@` 引用按 Session 所选执行主机（`session.executionWorkingDirectory()`）解析，但侧边栏文件预览打开以及文件右键菜单的**添加到对话**当前仍跟随 Session 的本地工作目录与 `workspaceFiles` 后端。
 
 <a id="dev-note"></a>
 ### 开发备注

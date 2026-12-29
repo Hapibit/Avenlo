@@ -143,11 +143,17 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
       workspaceIds: [],
     })
     expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
-    // Internal vector-index jargon, folds, and external links are absent from end-user settings
-    expect(screen.queryByRole('button', { name: /预热|重建|向量/u })).toBeNull()
+    // Folds and external links stay out of end-user settings; the saved vector service exposes
+    // the pre-0.4 on-demand index warmup entry with its inline status feedback.
     expect(document.querySelectorAll('details')).toHaveLength(0)
     expect(document.querySelectorAll('a')).toHaveLength(0)
+    expect(screen.getByRole('button', { name: zh.memoryWarmVectorsAction })).toBeTruthy()
     expect(warmVectors).not.toHaveBeenCalled()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: zh.memoryWarmVectorsAction }))
+    })
+    expect(warmVectors).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(t('memoryWarmVectorsDone', { count: 3 }))).toBeTruthy()
   })
 
   it('renders 3-domain filters, FSRS-6 review buttons, promoteToGlobal, concurrent conflict badges, card scan breaker, and causal rollback', async () => {

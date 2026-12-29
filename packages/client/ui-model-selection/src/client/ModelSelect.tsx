@@ -68,6 +68,7 @@ export function ModelSelect(
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
   const [selectionFocus, setSelectionFocus] = useState(false)
   const [returning, setReturning] = useState(false)
+  const [menuBelow, setMenuBelow] = useState(false)
   const [effortPreview, setEffortPreview] = useState<{ label: string; isMax: boolean } | null>(null)
   const [effortRevertSeq, setEffortRevertSeq] = useState(0)
   // The in-menu error strip serves catalog loads (its Retry re-runs the
@@ -253,6 +254,7 @@ export function ModelSelect(
     draggingRef.current = false
     setEffortPreview(null)
     setReturning(false)
+    setMenuBelow(false)
     setOpen(false)
     setPane(ROOT_PANE)
     if (restoreFocus) queueMicrotask(() => {
@@ -321,6 +323,10 @@ export function ModelSelect(
     setSelectionFocus(false)
     setEffortPreview(null)
     setReturning(false)
+    // In the centered Hero empty-state, anchor below the trigger when space
+    // permits so the popover floats over empty canvas instead of colliding
+    // with the hero heading above; CSS flips it back above when constrained.
+    setMenuBelow(triggerRef.current?.closest('[data-phase="hero"], [data-content-phase="hero"]') != null)
     if (triggerRef.current !== null) focusWithoutRing(triggerRef.current)
     setQuery('')
     setHighlightedIndex(null)
@@ -525,6 +531,7 @@ export function ModelSelect(
     : currentChoice?.model.name ?? t('trigger.fallback')
   const showTeam = teamEnabled && !waiting
   const modelsIcon = <IconDataOutlineRegular size={16} />
+  const teamIcon = showTeam ? renderSlot('conversation.input.model.teamIcon', { size: 14 }) : null
   const triggerLabel = displayEffortLabel === undefined ? modelLabel : `${modelLabel} · ${displayEffortLabel}`
   const triggerDescription = showTeam ? `${triggerLabel} · ${t('trigger.team')}` : triggerLabel
   let triggerAria: string
@@ -596,13 +603,8 @@ export function ModelSelect(
         <span className={css.triggerLabel}>
           {currentChoice === undefined ? modelLabel : renderModelLabel(currentChoice.group.provider, currentChoice.model, 'trigger', true)}
         </span>
-        {showTeam && <span className={css.teamIcon}>{renderSlot('conversation.input.model.teamIcon', { size: 14 })}</span>}
-        {displayEffortLabel !== undefined && (
-          <>
-            <span className={css.triggerSep} aria-hidden="true"> · </span>
-            <span className={css.triggerCaption}>{displayEffortLabel}</span>
-          </>
-        )}
+        {teamIcon != null && <span className={css.teamIcon}>{teamIcon}</span>}
+        {displayEffortLabel !== undefined && <span className={css.triggerEffort}>{displayEffortLabel}</span>}
         {busy && <StateDot state="ongoing" />}
       </button>
 
@@ -619,9 +621,10 @@ export function ModelSelect(
             activePane === 'root' && css.menuSlider,
             activePane === 'model' && css.menuModels,
             activePane === 'detail' && css.menuDetail,
+            menuBelow && css.menuBelow,
           )}
           style={anchorStyle}
-          role="group"
+          role={pane.kind === 'root' ? 'menu' : 'group'}
           aria-label={pane.kind === 'detail' ? pane.pane.title : t('menu.aria')}
           aria-busy={state.status === 'loading' || busy}
         >
@@ -640,7 +643,7 @@ export function ModelSelect(
                 </div>
               ))}
               <div className={css.effortHead}>
-                <span className={css.effortEyebrow}>{t('menu.effort')}</span>
+                <span className={css.effortEyebrow} aria-hidden="true">{t('menu.effort')}</span>
                 <span className={css.effortNowRow}>
                   <span key={displayEffortLabel} className={clsx(css.effortNow, displayEffortIsMax && css.effortNowMax)}>
                     {displayEffortLabel}
@@ -662,7 +665,7 @@ export function ModelSelect(
                   </span>
                   <span className={css.effortModelSep} aria-hidden="true">·</span>
                   <span className={css.effortModelGroup}>{currentChoice.group.provider.name}</span>
-                  <IconChevronRightOutlineRegular className={css.effortModelChevron} size={12} />
+                  <IconChevronRightOutlineRegular className={css.effortModelChevron} />
                 </button>
               </div>
               <EffortSlider

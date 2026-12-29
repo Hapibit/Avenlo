@@ -28,7 +28,7 @@ export interface TranscriptViewRowInjected {
 
 /** Full Settings-row props. */
 export type TranscriptViewRowProps =
-  PropsRuntime<'settings.general.group.display.item'>
+  PropsRuntime<'settings.general.item'>
   & PropsLocale<'chat'>
   & InjectFace<TranscriptViewRowInjected>
 

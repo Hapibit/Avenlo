@@ -1,12 +1,30 @@
-/* Align with the shared compact Button used by the adjacent More action. */
+/* Match the 28px borderless circular Stitch header tools (.head-tools)
+   while keeping the mirrored sidebar glyph accessible via Tooltip & aria-label. */
 .button {
   flex: none;
   width: 28px;
+  min-width: 28px;
+  height: 28px;
   padding: 0;
-  color: var(--dsw-alias-label-secondary);
+  gap: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  box-shadow: none;
+  color: var(--dsw-alias-control-quiet-ink);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+@media (hover: hover) {
+  .button:hover:not(:disabled) {
+    background: var(--dsw-alias-control-quiet-hover-fill);
+    box-shadow: none;
+    color: var(--dsw-alias-control-quiet-hover-ink);
+  }
 }
 
 .button svg {
+  flex: none;
   width: 15px;
   height: 15px;
 }
@@ -18,6 +36,10 @@
 /* The left sidebar's panel icon, mirrored: the divider moves to the right side. */
 .icon {
   transform: scaleX(-1);
+}
+
+.label {
+  display: none;
 }
 
 @media (pointer: coarse) {

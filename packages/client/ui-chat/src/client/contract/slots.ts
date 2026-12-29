@@ -253,6 +253,10 @@ export interface ChatNodeOwnerProps {
   /** Open one model request's inspector record; absent without an inspection target. */
   inspectRequest: ((turn: number, step: number) => void) | undefined
   forkAt: (seq: number) => void
+  /** Resend a prompt into the current session (retry failed turn / regenerate reply). */
+  resendPrompt?: ((text: string) => Promise<boolean>) | undefined
+  /** Load message text back into the current session's composer draft for editing. */
+  editPrompt?: ((text: string) => boolean) | undefined
   /** Session-authorized image loader supplied by the Chat view. */
   loadImage: MessageImageLoader
   /** Turn-process state when this Node belongs to a projected Turn. */
@@ -368,6 +372,10 @@ export interface ChatViewInjected {
     read: () => ChatScrollPosition | null
   }
   forkAt: (seq: number) => void
+  /** Resend a prompt into the current session (retry failed turn / regenerate reply). */
+  resendPrompt?: ((text: string) => Promise<boolean>) | undefined
+  /** Load message text back into the current session's composer draft for editing. */
+  editPrompt?: ((text: string) => boolean) | undefined
 }
 
 /** Session-owned node sources shared with the view, plus the flow's connection state. */
@@ -380,7 +388,7 @@ export type ChatFlowDataInjected = Pick<ChatViewInjected, 'keyedHooks'> & {
 
 /** Ordered rows and reconciled local echoes rendered inside one Chat viewport. */
 export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
-  'cwd' | 'openFile' | 'inspectCall' | 'inspectRequest' | 'forkAt' | 'loadImage'> {
+  'cwd' | 'openFile' | 'inspectCall' | 'inspectRequest' | 'forkAt' | 'resendPrompt' | 'editPrompt' | 'loadImage'> {
   readonly entries: readonly RenderEntry[]
   readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
   readonly lastInputTurn: number | undefined

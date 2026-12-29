@@ -38,7 +38,6 @@ export {
 
 interface ComposerVoiceControls {
   isActive(sessionId: string): boolean
-  hasError?(sessionId: string): boolean
   subscribe(listener: () => void): () => void
   hangUp(sessionId: string): void | Promise<void>
 }
@@ -312,38 +311,20 @@ export function apply(ctx: ClientContext): void {
   const hasActiveSharedConversationCall = (session: LiveClientSession): boolean =>
     isConversationCallOwner(session.callOwner)
     && session.snapshot.phase !== 'idle'
-    && session.snapshot.phase !== 'error'
   const isSharedConversationCall = (session?: LiveClientSession): session is LiveClientSession =>
     session !== undefined && hasActiveSharedConversationCall(session)
-  const isSharedConversationVoiceError = (session?: LiveClientSession): boolean =>
-    session !== undefined
-    && !hasActiveSharedConversationCall(session)
-    && isConversationCallOwner(session.snapshot.errorOwner ?? session.callOwner)
-    && (session.snapshot.phase === 'error' || Boolean(session.snapshot.error))
   const activeCalls = () => [...owner.values()].filter(isSharedConversationCall)
-  const errorCalls = () => [...owner.values()].filter(isSharedConversationVoiceError)
   const composerVoiceControls: ComposerVoiceControls = {
     isActive(sessionId) {
       const session = owner.get(sessionId)
       return isSharedConversationCall(session)
     },
-    hasError(sessionId) {
-      const session = owner.get(sessionId)
-      return isSharedConversationVoiceError(session)
-    },
     subscribe(listener) {
       let active = activeCalls()
-      let errored = errorCalls()
       return owner.subscribeActivity(() => {
-        const nextActive = activeCalls()
-        const nextErrored = errorCalls()
-        const sameActive = nextActive.length === active.length
-          && nextActive.every((session, index) => session === active[index])
-        const sameErrored = nextErrored.length === errored.length
-          && nextErrored.every((session, index) => session === errored[index])
-        if (sameActive && sameErrored) return
-        active = nextActive
-        errored = nextErrored
+        const next = activeCalls()
+        if (next.length === active.length && next.every((session, index) => session === active[index])) return
+        active = next
         listener()
       })
     },

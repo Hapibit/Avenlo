@@ -264,9 +264,11 @@ describe('SidebarRoot shell', () => {
     const b = mountShell()
     expect(screen.getByTestId('custom-brand-mark')).toBeTruthy()
     expect(screen.getByTestId('custom-brand-name')).toBeTruthy()
-    // Expanded, both the wordmark and the capsule start a session and report a sidebar New Session click first.
-    const starters = screen.getAllByRole('button', { name: 'New session' })
-    expect(starters).toHaveLength(2)
+    // Expanded, both the brand home button and the New Session capsule start a session with distinct accessible names.
+    const starters = [
+      screen.getByRole('button', { name: 'Avenlo home (new session)' }),
+      screen.getByRole('button', { name: 'New session' }),
+    ]
     for (const button of starters) fireEvent.click(button)
     expect(b.startSession).toHaveBeenCalledTimes(2)
     expect(b.trackEntryClick.mock.calls).toEqual([
@@ -279,11 +281,12 @@ describe('SidebarRoot shell', () => {
     expect(b.trackEntryClick).toHaveBeenCalledTimes(2)
   })
 
-  it('reports the collapsed rail New Session as a sidebar click outside the Windows caption', () => {
+  it('omits extra collapsed-only rail actions outside the Windows caption and keeps toggle visible', () => {
     const b = mountShell({ collapsed: true, width: 56 })
-    fireEvent.click(screen.getByRole('button', { name: 'New session' }))
-    expect(b.startSession).toHaveBeenCalledOnce()
-    expect(b.trackEntryClick).toHaveBeenCalledExactlyOnceWith({ menu_name: 'new_session', position: 'sidebar' })
+    expect(screen.queryByRole('button', { name: 'New session' })).toBeNull()
+    expect(screen.queryByTestId('region')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
+    expect(b.toggleSidebar).toHaveBeenCalledOnce()
   })
 
   it('offers no New Session control while the access snapshot excludes session/create', () => {
@@ -337,7 +340,7 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo')).toBeTruthy()
     expect(screen.getByText('1.2.3-rc.4-0123456-dirty')).toBeTruthy()
     expect(container.querySelector('svg')).not.toBeNull()
   })
@@ -362,7 +365,7 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo')).toBeTruthy()
     expect(screen.getByText(expected)).toBeTruthy()
   })
 
@@ -393,11 +396,11 @@ describe('SidebarRoot shell', () => {
     vi.useFakeTimers()
 
     const copiedToasts = () => screen.queryAllByRole('alert').map(toast => toast.textContent)
-    await act(async () => { fireEvent.click(screen.getByText('Avenlo Local Build')) })
+    await act(async () => { fireEvent.click(screen.getByText('Avenlo')) })
     expect(writeText).toHaveBeenLastCalledWith('1.2.3-abcdef0')
     expect(copiedToasts()).toEqual(['Version copied'])
     // The brand itself keeps its title and version.
-    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo')).toBeTruthy()
     expect(screen.getByText('1.2.3-abcdef0')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(4000) })
     expect(copiedToasts()).toEqual([])
@@ -409,7 +412,7 @@ describe('SidebarRoot shell', () => {
     // The fallback mark copies too, and its click still reaches document.
     const documentClick = vi.fn()
     document.addEventListener('click', documentClick)
-    const mark = screen.getByText('Avenlo Local Build').closest('[aria-hidden]')!.querySelector('svg')!
+    const mark = screen.getByText('Avenlo').closest('[aria-hidden]')!.querySelector('svg')!
     await act(async () => { fireEvent.click(mark) })
     document.removeEventListener('click', documentClick)
     expect(documentClick).toHaveBeenCalledOnce()
@@ -421,7 +424,8 @@ describe('SidebarRoot shell', () => {
 
     // The rest of the brand button still starts and reports a session.
     if (!darwin) {
-      fireEvent.click(screen.getAllByRole('button', { name: 'New session' })[0]!)
+      // The brand button is the other New Session entry.
+      fireEvent.click(screen.getByRole('button', { name: 'Avenlo home (new session)' }))
       expect(startSession).toHaveBeenCalledOnce()
       expect(trackEntryClick).toHaveBeenCalledExactlyOnceWith({ menu_name: 'new_session', position: 'sidebar' })
     }
@@ -443,7 +447,7 @@ describe('SidebarRoot shell', () => {
         options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
 
-    expect(screen.getByText('Avenlo Local Build')).toBeTruthy()
+    expect(screen.getByText('Avenlo')).toBeTruthy()
   })
 
   it('hands the region its wide flag and clamps expandSidebar to the collapsed state', () => {
@@ -463,39 +467,24 @@ describe('SidebarRoot shell', () => {
     expect(b.toggleSidebar).not.toHaveBeenCalled()
   })
 
-  it('keeps the region mounted through collapse and expands on its request', () => {
+  it('unmounts the wide region after collapse settles without appending extra rail controls', () => {
     vi.useFakeTimers()
     const b = mountShell()
     b.rerender({ collapsed: true })
-    // Wide content survives the crossfade window, then settles into the rail.
+    // Wide content survives the crossfade window, then unmounts cleanly leaving the slim rail.
     expect(b.regionOwner().wide).toBe(true)
     vi.advanceTimersByTime(200)
     b.rerender({})
-    expect(b.regionOwner().wide).toBe(false)
     expect(b.footerActionOwner().wide).toBe(false)
-    expect(b.sessionActionOwner().wide).toBe(false)
-    expect(screen.getByTestId('region')).toBeTruthy()
-    b.regionOwner().expandSidebar()
+    expect(screen.queryByTestId('region')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
     expect(b.toggleSidebar).toHaveBeenCalledOnce()
   })
 
   it('renders statically collapsed on a cold start (no crossfade classes)', () => {
-    const b = mountShell({ collapsed: true })
-    expect(b.regionOwner().wide).toBe(false)
+    mountShell({ collapsed: true })
+    expect(screen.queryByTestId('region')).toBeNull()
     expect(screen.getByRole('button', { name: 'Open sidebar' })).toBeTruthy()
-  })
-
-  it.each([false, true])('returns directly from a closed drawer to the compact layout (previously opened: %s)', (opened) => {
-    vi.useFakeTimers()
-    const b = mountShell({ drawer: true, collapsed: !opened, width: 280 })
-    if (opened) b.rerender({ collapsed: true })
-    b.rerender({ drawer: false, collapsed: true, width: 56 })
-    expect(b.regionOwner().wide).toBe(false)
-    expect(b.settingsOwner().wide).toBe(false)
-    expect(screen.getAllByRole('button', { name: 'New session' })).toHaveLength(1)
-    const root = screen.getByTestId('region').closest<HTMLElement>('[class*="root"]')!
-    expect(root.style.width).toBe('')
-    expect(root.className).not.toMatch(/fading|railIn/)
   })
 
   it('shows only the badge bubble while the rail badge is hovered inside the toggle', () => {
@@ -575,12 +564,12 @@ it('wires the shell.leading controls to the shared sidebar actions', () => {
   expect(screen.queryByRole('button', { name: en['session.new.label'] })).toBeNull()
 })
 
-it.each([undefined, 'darwin', 'win32'] as const)('shows the collapsed-header New Session control only on Desktop (%s)', (platform) => {
+it.each([undefined, 'darwin', 'win32'] as const)('shows the collapsed-header New Session control on every platform (%s)', (platform) => {
   if (platform !== undefined) document.documentElement.dataset.platform = platform
   const props = makeHeaderProps()
   render(<HeaderLeadingControls {...props} />)
   expect(screen.getByRole('button', { name: en['toggle.open'] })).toBeTruthy()
-  expect(screen.queryByRole('button', { name: en['session.new.label'] }) !== null).toBe(platform !== undefined)
+  expect(screen.queryByRole('button', { name: en['session.new.label'] })).toBeTruthy()
 })
 
 describe('Windows caption New Session analytics', () => {
@@ -597,8 +586,10 @@ describe('Windows caption New Session analytics', () => {
   it('reports the expanded brand and New Session button as sidebar clicks', () => {
     document.documentElement.setAttribute('data-windows-titlebar', '')
     const b = mountShell()
-    const starters = screen.getAllByRole('button', { name: 'New session' })
-    expect(starters).toHaveLength(2)
+    const starters = [
+      screen.getByRole('button', { name: 'Avenlo home (new session)' }),
+      screen.getByRole('button', { name: 'New session' }),
+    ]
     for (const button of starters) fireEvent.click(button)
     expect(b.startSession).toHaveBeenCalledTimes(2)
     expect(b.trackEntryClick.mock.calls).toEqual([
@@ -719,7 +710,7 @@ it('moves focus to the rail toggle when the drawer opener unmounts', () => {
     opener.remove()
     h.rerender({ drawer: false, collapsed: true, width: 56 })
     act(() => { vi.advanceTimersByTime(150) })
-    expect(screen.getAllByRole('button', { name: 'New session' })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: 'New session' })).toBeNull()
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open sidebar' }))
   } finally {
     opener.remove()
@@ -787,13 +778,13 @@ it.each(['menu', 'outside', 'dialog'] as const)('closes an obscured sidebar menu
     </>
   }
   render(<><button data-sidebar-opener>Open navigation</button><button>Outside control</button></>)
-  const h = mountShell({ collapsed: true, width: 56, content: <Content /> })
+  const h = mountShell({ width: 300, content: <Content /> })
   let target: HTMLElement = screen.getByRole('menuitem')
   if (destination === 'outside') target = screen.getByRole('button', { name: 'Outside control' })
   if (destination === 'dialog') target = screen.getByRole('button', { name: 'Settings control' })
   target.focus()
   screen.getByTestId('region').setAttribute('inert', '')
-  h.rerender({ drawer: true })
+  h.rerender({ drawer: true, collapsed: true, width: 280 })
   await waitFor(() => { expect(screen.queryByRole('menuitem')).toBeNull() })
   expect(document.activeElement).toBe(destination === 'menu'
     ? screen.getByRole('button', { name: 'Open navigation' }) : target)
@@ -825,21 +816,6 @@ it.each([false, true])('moves hidden sidebar focus only to an available opener (
   const expected = hasOpener ? screen.getByRole('button', { name: 'Open navigation' }) : previous
   expect(document.activeElement).toBe(expected)
   if (hasOpener) expect(expected.hasAttribute('data-dsh-automatic-focus')).toBe(true)
-})
-
-it('places the mobile drawer close button in its own header row separate from the panel navigation bar', () => {
-  mountShell({
-    drawer: true,
-    width: 280,
-    panels: [
-      { id: 'plugins' as SidebarPanelMetadata['id'], order: 1, label: 'Plugins' },
-      { id: 'schedules' as SidebarPanelMetadata['id'], order: 2, label: 'Schedules' },
-    ],
-  })
-  const close = screen.getByRole('button', { name: 'Collapse sidebar' })
-  const nav = screen.getByRole('navigation', { name: 'Global panels' })
-  expect(close.parentElement).not.toBe(nav.parentElement)
-  expect(nav.contains(close)).toBe(false)
 })
 
 it('restores focus to the frame opener when collapsing the macOS desktop sidebar', () => {

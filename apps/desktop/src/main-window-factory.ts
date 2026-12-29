@@ -54,6 +54,7 @@ export function createDesktopWindow(
   currentDesktopLocale: () => DesktopLocale,
 ): BrowserWindow {
   const window = new BrowserWindow({
+    title: currentDesktopLocale().messages.welcomeTitle,
     width: 1280,
     height: 820,
     minWidth: 520,

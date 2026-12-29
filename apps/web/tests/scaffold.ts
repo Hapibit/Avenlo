@@ -88,7 +88,7 @@ import type {} from '@deepseek-ai/dsh-web-app'
 import type {} from '@deepseek-ai/dsh-agent'
 import { provideCmdline } from '@deepseek-ai/dsh-cmdline'
 import { startPrefixProxy, type PrefixProxy } from './prefix-proxy.ts'
-import { expandProgramCalls, REPO_ROOT, requireBuilt, requireDist } from './support.ts'
+import { REPO_ROOT, requireBuilt, requireDist } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 type AppBoot = typeof import('@deepseek-ai/dsh-app-boot')
@@ -1697,7 +1697,7 @@ const ARIA_AGE =
 function normalizeAria(snapshot: string, workspaceCwd: string, age: boolean): string {
   // The session heading renders the workspace's basename, not the full
   // path, so both spellings must collapse to the token.
-  const base = workspaceCwd.split('/').pop()!
+  const base = workspaceCwd.split(/[\\/]/).pop()!
   return (age ? snapshot.replace(ARIA_AGE, '{{age}}') : snapshot)
     .split(workspaceCwd).join('{{cwd}}')
     .split(base).join('{{workspace}}')
@@ -1755,7 +1755,19 @@ export async function captureStableAria(
     expect(await page.evaluate(() => Date.now()), `${selector}: set page.clock.setFixedTime(fixedTime) before rendering`)
       .toBe(options.fixedTime)
   }
-  const region = page.locator(selector).first()
+  // A selector may match a hidden carrier (for example the always-mounted,
+  // hidden pet action picker with role="dialog") before the visible surface
+  // under test; capture the first visible match.
+  const candidates = page.locator(selector)
+  const candidateCount = await candidates.count()
+  let region = candidates.first()
+  for (let index = 0; index < candidateCount; index += 1) {
+    const candidate = candidates.nth(index)
+    if (await candidate.isVisible()) {
+      region = candidate
+      break
+    }
+  }
   const age = options.normalizeAge === true
   const normalize = (snapshot: string): string => {
     for (const [value, token] of options.replacements ?? []) {
@@ -1822,7 +1834,6 @@ export async function captureExpandedTurnProcessAria(
     await control.click()
     opened.push(index)
   }
-  await expandProgramCalls(page)
   try {
     if (options.scrollToBottom === true) await settleConversationTail(page)
     return await captureStableAria(page, selector, workspaceCwd)

@@ -97,8 +97,8 @@ describe('teamActivities', () => {
       statusText: zh['status.pending'],
       description: ['负责人：lead', baseTask.description],
     })
-    expect(rows[4]!.text).toBe('任务记录无效：revision is not contiguous')
-    expect(rows[4]!.details).toEqual({ title: '任务记录无效：revision is not contiguous' })
+    expect(rows[4]!.text).toBe('团队持久记录无效：revision is not contiguous')
+    expect(rows[4]!.details).toEqual({ title: '团队持久记录无效：revision is not contiguous' })
   })
 })
 

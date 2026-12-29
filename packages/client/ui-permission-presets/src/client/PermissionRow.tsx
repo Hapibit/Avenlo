@@ -29,7 +29,7 @@ export interface PermissionRowInjected {
 
 /** Full component props. */
 export type PermissionRowProps =
-  PropsRuntime<'settings.general.group.display.item'>
+  PropsRuntime<'settings.general.item'>
   & PropsLocale<'settings.permission'>
   & InjectFace<PermissionRowInjected>
 

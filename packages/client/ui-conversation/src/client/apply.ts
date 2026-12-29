@@ -229,10 +229,10 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
 
   ctx.effect(() => () => { submissionPolicy.dispose() })
 
-  ctx.slots.inject('settings.general.group.interaction.item', () => ctx.slots.register({
-    name: 'settings.general.group.interaction.item',
+  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+    name: 'settings.general.item',
     id: 'composer-enter',
-    order: 0,
+    order: 20,
     locale: NS,
     inject: (): EnterBehaviorRowInjected => ({
       hooks: { busyEnter: submissionPolicy.busyEnter },
@@ -587,8 +587,6 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             lexicon: ABSENT_LEXICON,
             menuLauncher: ABSENT_MENU_LAUNCHER,
             voiceActive: INACTIVE_VOICE,
-            voiceAvailable: INACTIVE_VOICE,
-            voiceHasError: INACTIVE_VOICE,
           },
         }
       }
@@ -678,14 +676,6 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           menuLauncher: inputTriggers?.launcher ?? ABSENT_MENU_LAUNCHER,
           voiceActive: {
             getSnapshot: () => voiceControls?.isActive(sessionId) ?? false,
-            subscribe: listener => voiceRevision.subscribe(listener),
-          },
-          voiceAvailable: {
-            getSnapshot: () => voiceControls !== undefined,
-            subscribe: listener => voiceRevision.subscribe(listener),
-          },
-          voiceHasError: {
-            getSnapshot: () => voiceControls?.hasError?.(sessionId) ?? false,
             subscribe: listener => voiceRevision.subscribe(listener),
           },
         },

@@ -16,7 +16,6 @@ window.__ModuleLoader__.load({
     function Pair(props) { return h(React.Fragment, null, h(Row, { ...props, labelKey: "pairA" }), h(Row, { ...props, labelKey: "pairB", internal: true })) }
     function Bordered(props) { return h(Row, { ...props, labelKey: "bordered", bordered: true }) }
     function Empty() { return null }
-    function Group({ renderSlot }) { return renderSlot("settings.general.group.repro.item", {}) }
     return {
       inject: ["slots", "locale"],
       apply(ctx) {
@@ -24,12 +23,11 @@ window.__ModuleLoader__.load({
           zh = { single: "分组槽位：插件单行（不自带线）", pairA: "同一注册返回两行：A", pairB: "同一注册返回两行：B", bordered: "插件自带底线（末尾）", detail: "仅用于分割线复现，勾选不会写入产品设置", group: "插件分割线实验" },
           en = { single: "Plugin row without a divider", pairA: "Fragment row A", pairB: "Fragment row B", bordered: "Trailing row with its own divider", detail: "Separator fixture only; local state does not save preferences", group: "Plugin divider experiment" }
         ctx.effect(() => ctx.locale.register(ns, { zh, en }))
-        ctx.slots.inject("settings.general.group.notifications.item", function* () {
-          yield ctx.slots.register({ name: "settings.general.group.notifications.item", id: "repro-grouped-0", order: 100, locale: ns }, Single)
-          yield ctx.slots.register({ name: "settings.general.group.notifications.item", id: "repro-grouped-1", order: 110, locale: ns }, Empty)
-          yield ctx.slots.register({ name: "settings.general.group.notifications.item", id: "repro-grouped-2", order: 120, locale: ns }, Pair)
-          yield ctx.slots.register({ name: "settings.general.group.notifications.item", id: "repro-grouped-3", order: 130, locale: ns }, Bordered)
-          yield ctx.slots.register({ name: "settings.general.group.notifications.item", id: "repro-grouped-4", order: 140, locale: ns }, Empty)
+        ctx.slots.inject("settings.general.item", function* () {
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-grouped-0", order: 200, locale: ns }, Empty)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-grouped-1", order: 210, locale: ns }, Single)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-grouped-2", order: 220, locale: ns }, Pair)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-grouped-3", order: 230, locale: ns }, Bordered)
         })
       },
     }

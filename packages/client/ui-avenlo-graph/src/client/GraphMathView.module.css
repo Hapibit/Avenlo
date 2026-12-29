@@ -5,30 +5,21 @@
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
   background: var(--tdag-surface);
-  --math-grid: light-dark(
-    color-mix(in srgb, var(--tdag-ink) 9%, transparent),
-    color-mix(in srgb, var(--tdag-ink) 12%, transparent)
-  );
-  --math-axis: light-dark(
-    color-mix(in srgb, var(--tdag-ink) 42%, transparent),
-    color-mix(in srgb, var(--tdag-ink) 48%, transparent)
-  );
-  --math-ghost: light-dark(
-    color-mix(in srgb, var(--tdag-ink) 18%, transparent),
-    color-mix(in srgb, var(--tdag-ink) 22%, transparent)
-  );
+  --math-grid: color-mix(in srgb, var(--tdag-ink) 9%, transparent);
+  --math-axis: color-mix(in srgb, var(--tdag-ink) 42%, transparent);
+  --math-ghost: color-mix(in srgb, var(--tdag-ink) 18%, transparent);
   --math-curve-a: var(--dsw-alias-state-business-primary);
   --math-curve-b: var(--avenlo-hue-coral);
   --math-curve-c: var(--avenlo-hue-jade);
   --math-curve-d: var(--avenlo-hue-amber);
-  --math-area: light-dark(
-    color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent),
-    color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent)
-  );
-  --math-surface-wire: light-dark(
-    color-mix(in srgb, var(--tdag-card) 60%, transparent),
-    color-mix(in srgb, var(--tdag-ink) 24%, transparent)
-  );
+  --math-area: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+}
+
+:global(body[data-ds-dark-theme]) .root {
+  --math-grid: color-mix(in srgb, var(--tdag-ink) 12%, transparent);
+  --math-axis: color-mix(in srgb, var(--tdag-ink) 48%, transparent);
+  --math-ghost: color-mix(in srgb, var(--tdag-ink) 22%, transparent);
+  --math-area: color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent);
 }
 
 .svgWrap,
@@ -49,7 +40,6 @@
 .canvas3d {
   height: 186px;
   cursor: grab;
-  color: var(--math-surface-wire);
   background: color-mix(in srgb, var(--tdag-card) 82%, transparent);
 }
 
@@ -90,3 +80,4 @@
 .sliderLabel { flex: none; min-width: 48px; color: var(--tdag-ink); font-weight: 500; }
 .sliderInput { flex: 1 1 auto; min-width: 0; accent-color: var(--tdag-accent); cursor: pointer; }
 .sliderVal { flex: none; min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

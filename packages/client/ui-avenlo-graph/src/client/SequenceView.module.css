@@ -36,3 +36,4 @@
 .messageCapsule { fill: var(--tdag-card); }
 .messageLabel { font-size: 13px; }
 .messageNumber { fill: var(--tdag-ink-muted); font-variant-numeric: tabular-nums; }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

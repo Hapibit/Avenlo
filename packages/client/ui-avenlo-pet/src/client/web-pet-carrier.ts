@@ -742,7 +742,13 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       openChatBar: (draft) => { panelCtrl.openChatBar(draft) },
       openDock: () => { panelCtrl.openDock() },
       scheduleCloseDock: (delayMs) => { panelCtrl.scheduleCloseDock(delayMs) },
-      playClipAndReturnToBase: (clipName) => { playClip(state, clipName, false, () => { playBaseLoop(state) }) },
+      playClipAndReturnToBase: (clipName) => {
+        playClip(state, clipName, false, () => {
+          playBaseLoop(state)
+          // 反应片段结束后必须恢复自主待机调度，否则一次气泡/碎碎念打断就会永久丢失 idle 定时链。
+          motion.armIdleLoop(state)
+        })
+      },
       getLeftSidebarWidth: () => layout.getLeftSidebarAvoidanceWidth(),
       getRightbarWidth: () => layout.getRightbarAvoidanceWidth(),
       isSplitPaneActive: () => layout.isSplitPaneActive(),

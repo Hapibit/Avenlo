@@ -17,7 +17,14 @@ import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.t
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
+import {
+  CompanionStudioButton,
+  companionBadgeTitle,
+  type CompanionPendingCounts,
+} from './companion-capsule-parts.tsx'
 import css from './CompanionCapsule.module.css'
+
+export type { CompanionPendingCounts } from './companion-capsule-parts.tsx'
 
 /** Browser event synchronized bidirectionally across hero, capsule deck, and explanation cards when teaching style changes. */
 export const COMPANION_TEACHING_STYLE_CHANGED_EVENT = 'avenlo-companion:teaching-style-changed'
@@ -181,6 +188,8 @@ export interface CompanionCapsuleTriggerProps {
   readonly silent?: boolean | undefined
   readonly moodValue?: string | undefined
   readonly badgeCount?: number | undefined
+  /** Split counts for a badge assembled from cues and drafts; names both in the badge tooltip. */
+  readonly badgeBreakdown?: CompanionPendingCounts | undefined
   readonly runtime?: CompanionCapsuleRuntime | undefined
   readonly onToggle: () => void
 }
@@ -380,6 +389,7 @@ export function CompanionCapsuleTrigger({
   silent,
   moodValue,
   badgeCount = 0,
+  badgeBreakdown,
   runtime,
   onToggle,
 }: CompanionCapsuleTriggerProps): React.JSX.Element {
@@ -401,6 +411,7 @@ export function CompanionCapsuleTrigger({
       : t('capsuleMoodFallback')
   const tooltip = busy ? t('busy') : t('capsuleStatusHeadline', { name: resolvedName, mood: fullMood })
   const totalBadge = badgeCount > 0 ? badgeCount : (liveExpr.pendingCount ?? 0)
+  const badgeTitle = companionBadgeTitle(t, totalBadge, badgeBreakdown)
   const activeLens = liveExpr.sessionLens ?? 'full'
 
   return (
@@ -424,7 +435,7 @@ export function CompanionCapsuleTrigger({
         </span>
       )}
       {totalBadge > 0 && (
-        <span className={css.countBadge} title={t('capsuleBadgeAria', { count: totalBadge })}>
+        <span className={css.countBadge} title={badgeTitle}>
           {totalBadge > 99 ? '99+' : String(totalBadge)}
         </span>
       )}
@@ -466,6 +477,7 @@ export function CompanionCapsuleDeck({
   hidePendingInDigest = false,
   runtime,
   onDataMutated,
+  onOpenStudioFallback,
   onClosePopover,
   onModalOpenChange,
 }: CompanionCapsuleDeckProps): React.JSX.Element {
@@ -787,6 +799,12 @@ export function CompanionCapsuleDeck({
             {t('capsuleStatusHeadline', { name: resolvedName, mood: resolvedMood })}
           </span>
         </div>
+        <CompanionStudioButton
+          t={t}
+          runtime={runtime}
+          onClosePopover={onClosePopover}
+          onOpenStudioFallback={onOpenStudioFallback}
+        />
       </div>
 
       <CompanionSegmentedFieldset

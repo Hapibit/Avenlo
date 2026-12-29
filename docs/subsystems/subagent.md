@@ -627,6 +627,19 @@ listDescendants(rootSessionId: SessionId, signal?: AbortSignal): Promise<Subagen
 @Remote({ name: 'selectModelByUser', resources: { session: request => request.childSessionId } }) async selectModelByUser(request: SubagentSelectModelRequest, signal: AbortSignal): Promise<SubagentSelectModelReceipt>
 
 /**
+ * Report whether one child Session currently has a live subagent tree root,
+ * authorized on the target Session by the Gateway. The read never restores or
+ * activates an Agent: a resident child answers from its Activation, and a cold
+ * child resolves its verified creation ancestry from persisted Sessions.
+ * @param childSessionId - durable child Session id.
+ * @param signal - caller cancellation.
+ * @returns live-root availability and the durable tree-root id when resolved.
+ * @throws {RemoteError} `gateway/bad-request` for an empty id,
+ *   `gateway/cancelled` on caller cancellation, or `gateway/internal`.
+ */
+@Remote({ name: 'continuationAvailability', resources: { session: childSessionId => childSessionId } }) async continuationAvailability( childSessionId: SessionId, signal: AbortSignal, ): Promise<SubagentContinuationAvailability>
+
+/**
  * Register a provider under its name. Registration is effect-scoped and HMR
  * safe; removing a provider blocks new starts but does not revoke runs that
  * were already returned to their holders. A provider that neither declares

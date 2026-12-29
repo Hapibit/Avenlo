@@ -41,7 +41,7 @@ describe('ui-settings-general update channel gating UI review fix', () => {
     onTestFinished(() => { vi.unstubAllGlobals() })
     const c = await startWithSettings(mock, start)
 
-    const updateRows = c.ctx.slots.entries('settings.general.group.updates.item')
+    const updateRows = c.ctx.slots.entries('settings.general.item')
     expect(updateRows.some(row => row.options.id === 'desktop-update-channel')).toBe(false)
     const versionRow = updateRows.find(row => row.options.id === 'current-version')
     expect(versionRow).toBeDefined()
@@ -54,7 +54,7 @@ describe('ui-settings-general update channel gating UI review fix', () => {
     onTestFinished(() => { vi.unstubAllGlobals() })
     const c = await startWithSettings(mock, start)
 
-    const updateRows = c.ctx.slots.entries('settings.general.group.updates.item')
+    const updateRows = c.ctx.slots.entries('settings.general.item')
     expect(updateRows.some(row => row.options.id === 'desktop-update-channel')).toBe(true)
     const versionRow = updateRows.find(row => row.options.id === 'current-version')
     expect(versionRow?.inject?.().unlock).toBeDefined()

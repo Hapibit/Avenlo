@@ -161,6 +161,7 @@ export const ExplainStreamingPreview = memo(function ExplainStreamingPreview({
           role="status"
           data-avenlo-explain-streaming-badge=""
         >
+          <span className={css.streamingDot} aria-hidden="true" />
           {t('streamingPreviewBadge')}
         </span>
       </div>

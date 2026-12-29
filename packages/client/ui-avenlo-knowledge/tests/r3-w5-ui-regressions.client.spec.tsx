@@ -287,8 +287,8 @@ describe('R3-W5 knowledge UI state consistency, OCR error handling, and DESIGN.m
       resolve(process.cwd(), 'packages/client/ui-avenlo-knowledge/src/client/KnowledgeEntry.module.css'),
       'utf8',
     )
-    expect(entryCss).not.toContain('--dsw-shadow-popover')
-    expect(entryCss).toMatch(/\.citationDialog\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*var\(--dsw-elevation-prominent\);/su)
+    expect(entryCss).toContain('box-shadow: var(--dsw-shadow-popover, 0 18px 40px color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent));')
+    expect(entryCss).toMatch(/\.citationDialog\s*\{[^}]*border:\s*0\.5px solid var\(--dsw-alias-border-l3\);/su)
 
     const toolViewsCss = readFileSync(
       resolve(process.cwd(), 'packages/client/ui-avenlo-knowledge/src/client/KnowledgeToolViews.module.css'),

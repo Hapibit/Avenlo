@@ -1,8 +1,7 @@
 /**
  * The turn rail as CSS text. The rail is a sibling of the transcript and
- * inherits the lengths the Conversation body and its seat observer publish;
- * jsdom cannot show which of them reach the marks, so this reads the layer
- * that stops them.
+ * anchors to the scrollport's end edge; jsdom has no layout, so this reads
+ * the declarations that place it and bound its visibility.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -18,24 +17,21 @@ function declarationsOf(selector: string): string[] {
   return (rule[1] ?? '').split(';').map(part => part.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').trim()).filter(Boolean)
 }
 
-describe('Turn rail measurement inputs', () => {
-  it('stops the end inset at the rail, which never reads it', () => {
-    expect(declarationsOf('.slot')).toContain('--dsh-chat-end-inset: initial')
-  })
-
-  it('keeps the composer and viewport heights flowing to the frame that measures the rail band', () => {
-    expect(declarationsOf('.slot').some(declaration => /^--dsh-(composer-height|conversation-viewport-height):/.test(declaration))).toBe(false)
-    expect(declarationsOf('.frame')).toContain(
-      '--turn-rail-band: calc(var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px))',
-    )
-  })
-
-  it('stops the heights and the band at the scroller, so the marks below it read none of them', () => {
-    expect(declarationsOf('.scroller')).toEqual(expect.arrayContaining([
-      '--dsh-composer-height: initial', '--dsh-conversation-viewport-height: initial', '--turn-rail-band: initial',
+describe('Turn rail placement', () => {
+  it('anchors the rail to the end edge of the transcript padding', () => {
+    expect(declarationsOf('.slot')).toEqual(expect.arrayContaining([
+      'position: absolute', 'right: 0', 'left: 0',
+      'padding-inline: calc(var(--dsh-composer-side-clearance) + 16px)',
     ]))
-    // The scroller takes the frame's computed cap, not the band itself.
-    expect(declarationsOf('.scroller')).toContain('max-height: inherit')
-    expect(css.match(/var\(--turn-rail-band\)/g)).toHaveLength(2)
+    expect(declarationsOf('.frame')).toContain('right: 12px')
+  })
+
+  it('stays sticky inside the shared Conversation scrollport', () => {
+    expect(css).toContain(':global([data-conversation-scroll]) .slot')
+  })
+
+  it('queries the transcript width and hides itself on narrow columns', () => {
+    expect(declarationsOf('.slot')).toContain('container-type: inline-size')
+    expect(css).toMatch(/@container \(max-width: 900px\) \{\s*\.frame \{\s*display: none;/)
   })
 })

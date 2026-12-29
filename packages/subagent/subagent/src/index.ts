@@ -23,6 +23,7 @@ import {
   rejectModelSelection, rejectPrompt, validateControlRequest,
 } from './control.ts'
 import type {
+  SubagentContinuationAvailability,
   SubagentInterruptReceipt,
   SubagentPromptReceipt,
   SubagentPromptRequest,
@@ -547,6 +548,35 @@ export class SubagentRuntime extends TypertRemoteService {
       return { selected }
     } catch (error: unknown) {
       return rejectModelSelection(error, request.childSessionId, signal)
+    }
+  }
+
+  /**
+   * Report whether one child Session currently has a live subagent tree root,
+   * authorized on the target Session by the Gateway. The read never restores or
+   * activates an Agent: a resident child answers from its Activation, and a cold
+   * child resolves its verified creation ancestry from persisted Sessions.
+   * @param childSessionId - durable child Session id.
+   * @param signal - caller cancellation.
+   * @returns live-root availability and the durable tree-root id when resolved.
+   * @throws {RemoteError} `gateway/bad-request` for an empty id,
+   *   `gateway/cancelled` on caller cancellation, or `gateway/internal`.
+   */
+  @Remote({ name: 'continuationAvailability', resources: { session: childSessionId => childSessionId } })
+  async continuationAvailability(
+    childSessionId: SessionId,
+    signal: AbortSignal,
+  ): Promise<SubagentContinuationAvailability> {
+    validateControlRequest('subagent.continuationAvailability', { childSessionId })
+    const manager = this.manager
+    if (manager === undefined) return { treeRootAvailable: false }
+    try {
+      return await manager.continuationAvailability(childSessionId, signal)
+    } catch (error: unknown) {
+      if (signal.aborted || (error instanceof SubagentError && error.code === 'CANCELLED')) {
+        throw new RemoteError('gateway/cancelled', 'subagent continuation availability was cancelled', {}, { cause: error })
+      }
+      throw new RemoteError('gateway/internal', 'subagent continuation availability failed', {}, { cause: error })
     }
   }
 

@@ -15,7 +15,7 @@ export interface CurrentVersionRowInjected {
 
 /** Props for CurrentVersionRow in Web (inactive channel store, no unlock) and Desktop (live channel store + unlock). */
 export type CurrentVersionRowProps =
-  PropsRuntime<'settings.general.group.updates.item'> &
+  PropsRuntime<'settings.general.item'> &
   PropsLocale<'settings'> &
   InjectFace<CurrentVersionRowInjected>
 

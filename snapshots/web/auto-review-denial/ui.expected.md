@@ -2,8 +2,8 @@
 
 - banner:
   - navigation "Session hierarchy": {{workspace}}
-  - button "Session panel"
-  - button "More actions"
+  - button "Graph"
+  - button "Hide summary card" [expanded] [pressed]
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
@@ -11,13 +11,13 @@
   - button "More conversation views"
 - text: Inspect the protected operation, but do not run it unless authorized. {{clock}}
 - button "Copy"
+- button "Edit and resend"
 - status: Completed
 - button "Completed in {{duration}}" [expanded]
 - button "Called tools, ran code, ran commands" [expanded]
 - text: Failed
 - button "Tool call Rejected by Auto review"
-- button "Run command Catch an Auto-denied inner call" [expanded]
-- button "Source code"
+- button "Code"
 - text: Failed
 - button "Bash Rejected by Auto review"
 - textbox "Message or run a task, / commands, @ files or sessions"
@@ -25,15 +25,36 @@
 - 'button "Access mode, current: Auto review"': Auto review
 - 'button "Agent preset: Standard mode"': Standard mode
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
+- button "Start Avenlo voice call"
+- status
 - button "Send message" [disabled]
 - button "1 turns 2 steps"
+- complementary "Summary card":
+  - region "Outputs":
+    - heading "Outputs" [level=3]
+    - button "Open workspace files"
+    - paragraph: No output files yet
+  - region "Subagents":
+    - heading "Subagents" [level=3]
+    - paragraph: No subagents
+  - region "Memory":
+    - heading "Memory" [level=3]
+    - button "Add memory"
+    - button "0 recalled · 0 written"
+  - region "Sources":
+    - heading "Sources" [level=3]
+    - paragraph: No sources yet
+  - region "Knowledge base":
+    - heading "Knowledge base" [level=3]
+    - button "Open knowledge base"
+    - button "Manage workspace knowledge"
 
 ## Expanded
 
 - banner:
   - navigation "Session hierarchy": {{workspace}}
-  - button "Session panel"
-  - button "More actions"
+  - button "Graph"
+  - button "Hide summary card" [expanded] [pressed]
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
@@ -41,6 +62,7 @@
   - button "More conversation views"
 - text: Inspect the protected operation, but do not run it unless authorized. {{clock}}
 - button "Copy"
+- button "Edit and resend"
 - status: Completed
 - button "Completed in {{duration}}" [expanded]
 - button "Called tools, ran code, ran commands" [expanded]
@@ -48,8 +70,7 @@
 - button "Tool call Rejected by Auto review" [expanded]
 - text: "OUT Tool was not executed. Reason: raw reason"
 - button "Inspect"
-- button "Run command Catch an Auto-denied inner call" [expanded]
-- button "Source code"
+- button "Code"
 - text: Failed
 - button "Bash Rejected by Auto review" [expanded]
 - text: "OUT Tool was not executed. Reason: ptc raw reason"
@@ -59,15 +80,36 @@
 - 'button "Access mode, current: Auto review"': Auto review
 - 'button "Agent preset: Standard mode"': Standard mode
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
+- button "Start Avenlo voice call"
+- status
 - button "Send message" [disabled]
 - button "1 turns 2 steps"
+- complementary "Summary card":
+  - region "Outputs":
+    - heading "Outputs" [level=3]
+    - button "Open workspace files"
+    - paragraph: No output files yet
+  - region "Subagents":
+    - heading "Subagents" [level=3]
+    - paragraph: No subagents
+  - region "Memory":
+    - heading "Memory" [level=3]
+    - button "Add memory"
+    - button "0 recalled · 0 written"
+  - region "Sources":
+    - heading "Sources" [level=3]
+    - paragraph: No sources yet
+  - region "Knowledge base":
+    - heading "Knowledge base" [level=3]
+    - button "Open knowledge base"
+    - button "Manage workspace knowledge"
 
 ## Trajectory
 
 - banner:
   - navigation "Session hierarchy": {{workspace}}
-  - button "Session panel" [disabled]
-  - button "More actions"
+  - button "Graph"
+  - button "Hide summary card" [expanded] [pressed]
   - button "Open right sidebar"
   - tablist:
     - tab "Chat"
@@ -126,5 +168,26 @@
 - 'button "Access mode, current: Auto review"': Auto review
 - 'button "Agent preset: Standard mode"': Standard mode
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
+- button "Start Avenlo voice call"
+- status
 - button "Send message" [disabled]
 - button "1 turns 2 steps"
+- complementary "Summary card":
+  - region "Outputs":
+    - heading "Outputs" [level=3]
+    - button "Open workspace files"
+    - paragraph: No output files yet
+  - region "Subagents":
+    - heading "Subagents" [level=3]
+    - paragraph: No subagents
+  - region "Memory":
+    - heading "Memory" [level=3]
+    - button "Add memory"
+    - button "0 recalled · 0 written"
+  - region "Sources":
+    - heading "Sources" [level=3]
+    - paragraph: No sources yet
+  - region "Knowledge base":
+    - heading "Knowledge base" [level=3]
+    - button "Open knowledge base"
+    - button "Manage workspace knowledge"

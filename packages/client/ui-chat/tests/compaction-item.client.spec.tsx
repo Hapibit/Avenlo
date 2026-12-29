@@ -20,7 +20,10 @@ afterEach(() => { cleanup() })
 const t: ChatNodeViewProps['t'] = makeTranslate(zh, commonZh)
 
 function marker(seq: number): CompactionSummaryNode {
-  return { kind: 'compaction', seq, summaryEventSeq: seq - 1, time: 1_000, shadowedItemCount: 2, shadowedTokenCount: 30 }
+  return {
+    kind: 'compaction', seq, summary: null, summaryEventSeq: seq - 1, time: 1_000,
+    shadowedItemCount: 2, shadowedTokenCount: 30,
+  }
 }
 
 /** An opener whose every call stays pending until the test settles it. */
@@ -39,6 +42,26 @@ function button(view: ReturnType<typeof render>): HTMLButtonElement {
 }
 
 describe('CompactionItem open requests', () => {
+  it('expands the loaded summary inline and offers the Sidebar preview separately', () => {
+    const opener = deferredOpener()
+    const view = render(
+      <CompactionItem t={t} node={{ ...marker(5), summary: '保留上下文' }} openCompaction={opener.open} />,
+    )
+    const row = view.getByRole('button', { name: /上下文已压缩/ })
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+    expect(row.querySelector('[data-compaction-disclosure="collapsed"]')).not.toBeNull()
+    fireEvent.click(row)
+    expect(row.getAttribute('aria-expanded')).toBe('true')
+    expect(row.querySelector('[data-compaction-disclosure="expanded"]')).not.toBeNull()
+    expect(view.getByText('保留上下文')).toBeTruthy()
+    expect(opener.open).not.toHaveBeenCalled()
+    fireEvent.click(view.getByRole('button', { name: '在侧栏查看压缩摘要' }))
+    expect(opener.open).toHaveBeenCalledExactlyOnceWith(4, expect.any(AbortSignal))
+    fireEvent.click(row)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+    expect(view.queryByText('保留上下文')).toBeNull()
+  })
+
   it('disables a marker until the summary event enters the loaded history', () => {
     const opener = deferredOpener()
     const view = render(<CompactionItem t={t} node={{ ...marker(5), summaryEventSeq: null }} openCompaction={opener.open} />)

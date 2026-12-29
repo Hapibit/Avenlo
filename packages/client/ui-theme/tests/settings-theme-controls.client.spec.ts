@@ -2,10 +2,10 @@
  * Stylesheet contracts for Avenlo settings theme tokens and controls:
  * - Light and dark palettes define `--dsw-alias-settings-canvas-fill`,
  *   `--dsw-alias-settings-well-fill`, and `--avenlo-meter-track`.
- * - `AppearanceRow` keeps a 3-column segmented control in narrow containers and
- *   elevates `.selected` on `--dsw-alias-bg-layer-3`.
- * - `FontSizeRow` renders `.stepper` as a crisp `0.5px`-bordered `- 14px +` pill with a separate `.expander`
- *   disclosure button and uplifts touch targets under `@media (max-width: 688px), (pointer: coarse)`.
+ * - `AppearanceRow` keeps three wrapping cubes with a selected blue-rim tint.
+ * - `FontSizeRow` renders `.control` as a 36px hairline capsule with `.stepBtn`
+ *   steppers and an integrated `.expander`, uplifting touch targets under
+ *   `@media (max-width: 688px)`.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -26,14 +26,40 @@ function tokenValue(css: string, selector: string, token: string): string | unde
     .findLast(([property]) => property === token)?.[1]
 }
 
+/** Drop every top-level `@media` block so base declarations can be read alone. */
+function withoutMedia(css: string): string {
+  let out = css
+  for (;;) {
+    const opening = out.indexOf('@media')
+    if (opening === -1) return out
+    const brace = out.indexOf('{', opening)
+    let depth = 0
+    let end = -1
+    for (let index = brace; index < out.length; index += 1) {
+      if (out[index] === '{') depth += 1
+      else if (out[index] === '}') {
+        depth -= 1
+        if (depth === 0) { end = index; break }
+      }
+    }
+    out = out.slice(0, opening) + out.slice(end + 1)
+  }
+}
+
 describe('settings theme tokens and controls', () => {
   it('defines settings canvas, recessed well, and meter track tokens for both light and dark palettes', () => {
+    expect(tokenValue(platformCss, 'body', '--dsw-alias-settings-nav-fill'))
+      .toBe('var(--dsw-specific-sidebar-fill)')
     expect(tokenValue(platformCss, 'body', '--dsw-alias-settings-canvas-fill'))
       .toBe('var(--dsw-alias-bg-document-preview)')
     expect(tokenValue(platformCss, 'body', '--dsw-alias-settings-well-fill'))
-      .toBe('rgb(240, 242, 245)')
+      .toBe('var(--dsw-alias-bg-layer-2)')
+    expect(tokenValue(platformCss, 'body', '--dsw-alias-settings-segment-active'))
+      .toBe('var(--dsw-alias-bg-layer-3)')
     expect(tokenValue(platformCss, 'body', '--avenlo-meter-track'))
-      .toBe('rgb(232, 235, 240)')
+      .toBe('rgb(240, 242, 245)')
+    expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--dsw-alias-settings-nav-fill'))
+      .toBe('var(--dsw-specific-sidebar-fill)')
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--dsw-alias-settings-canvas-fill'))
       .toBe('var(--dsw-alias-bg-document-preview)')
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--dsw-alias-settings-well-fill'))
@@ -42,107 +68,103 @@ describe('settings theme tokens and controls', () => {
       .toBe('rgb(62, 63, 67)')
   })
 
-  it('keeps light and dark canvas, hero, and sidebar backgrounds pure without radial or rainbow gradients', () => {
+  it('keeps the pre-upgrade canvas, hero, sidebar, and mesh-stage backgrounds', () => {
     expect(tokenValue(platformCss, 'body', '--dsw-alias-bg-base')).toBe('rgb(255, 255, 255)')
     expect(tokenValue(platformCss, 'body', '--avenlo-bg-canvas-gradient')).toBe('var(--dsw-alias-bg-base)')
-    expect(tokenValue(platformCss, 'body', '--avenlo-bg-hero-aurora')).toBe('var(--dsw-alias-bg-base)')
+    expect(tokenValue(platformCss, 'body', '--avenlo-bg-hero-aurora'))
+      .toBe('linear-gradient(180deg, #fafafa 0%, #ffffff 34%, #ffffff 100%)')
     expect(tokenValue(platformCss, 'body', '--dsw-specific-sidebar-bg')).toBe('rgb(248, 249, 251)')
     expect(tokenValue(platformCss, 'body', '--avenlo-bg-sidebar-gradient')).toBe('var(--dsw-specific-sidebar-fill)')
 
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--dsw-alias-bg-base')).toBe('rgb(37, 38, 41)')
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--avenlo-bg-canvas-gradient')).toBe('var(--dsw-alias-bg-base)')
-    expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--avenlo-bg-hero-aurora')).toBe('var(--dsw-alias-bg-base)')
+    expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--avenlo-bg-hero-aurora'))
+      .toBe('linear-gradient(180deg, #28292d 0%, var(--dsw-alias-bg-base) 38%)')
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--dsw-specific-sidebar-bg')).toBe('rgb(28, 29, 32)')
     expect(tokenValue(platformCss, 'body[data-ds-dark-theme]', '--avenlo-bg-sidebar-gradient')).toBe('var(--dsw-specific-sidebar-fill)')
 
-    expect(platformCss).not.toContain('--avenlo-mesh-stage')
-    expect(platformCss).not.toContain('radial-gradient(')
+    expect(platformCss).toContain('--avenlo-mesh-stage')
+    expect(platformCss).toContain('radial-gradient(')
   })
 
-  it('keeps AppearanceRow compact 3-column on narrow containers and elevates selected pill on bg-layer-3', () => {
-    const rules = parseRules(appearanceCss)
-    const themeCube = new Map(rules
+  it('keeps AppearanceRow three wrapping cubes with a blue-rim selected tint', () => {
+    const rules = parseRules(withoutMedia(appearanceCss))
+    const cubeRow = new Map(rules
+      .filter(rule => rule.selectors.includes('.cubeRow'))
+      .flatMap(rule => rule.declarations))
+    expect(cubeRow.get('display')).toBe('flex')
+    expect(cubeRow.get('flex-wrap')).toBe('wrap')
+
+    const cube = new Map(rules
       .filter(rule => rule.selectors.includes('.themeCube'))
       .flatMap(rule => rule.declarations))
-    expect(themeCube.get('min-width')).toBe('0')
-    expect(themeCube.get('overflow')).toBe('hidden')
-    expect(themeCube.get('text-overflow')).toBe('ellipsis')
-    expect(themeCube.get('white-space')).toBe('nowrap')
+    expect(cube.get('flex')).toBe('1 1 180px')
+    expect(cube.get('padding')).toBe('20px 32px')
+    expect(cube.get('border-radius')).toBe('var(--dsw-radius-xl)')
 
     const selected = new Map(rules
       .filter(rule => rule.selectors.includes('.selected'))
       .flatMap(rule => rule.declarations))
-    expect(selected.get('background')).toBe('var(--dsw-alias-bg-layer-3)')
-    expect(selected.get('border-color')).toBe('var(--dsw-alias-border-l2)')
+    expect(selected.get('background')).toBe('var(--avenlo-gradient-primary-soft, var(--dsw-alias-state-business-tertiary))')
+    expect(selected.get('border-color')).toBe('var(--dsw-alias-state-business-primary)')
+    expect(selected.get('color')).toBe('var(--dsw-alias-link)')
+    expect(selected.get('font-weight')).toBe('600')
 
-    const narrow = atRuleBlock(appearanceCss, '@container appearance (max-width: 359px)')
+    const narrow = atRuleBlock(appearanceCss, '@media (max-width: 688px)')
     expect(narrow).toBeDefined()
-    if (narrow === undefined) {
-      throw new Error('Expected @container appearance (max-width: 359px) block')
-    }
-    const narrowRules = parseRules(appearanceCss.slice(narrow.start + 1, narrow.end))
-    const narrowRow = new Map(narrowRules
-      .filter(rule => rule.selectors.includes('.cubeRow'))
-      .flatMap(rule => rule.declarations))
-    const narrowCube = new Map(narrowRules
+    if (narrow === undefined) throw new Error('Expected @media (max-width: 688px) block')
+    const narrowCube = new Map(parseRules(appearanceCss.slice(narrow.start + 1, narrow.end))
       .filter(rule => rule.selectors.includes('.themeCube'))
       .flatMap(rule => rule.declarations))
-    expect(narrowRow.get('grid-template-columns')).toBe('repeat(3, minmax(0, 1fr))')
-    expect(narrowCube.get('padding')).toBe('10px 6px')
+    expect(narrowCube.get('flex')).toBe('1 1 0')
+    expect(narrowCube.get('padding')).toBe('10px 8px')
   })
 
-  it('styles FontSizeRow .stepper as a horizontal bordered pill separate from .expander with mobile touch targets', () => {
-    const touchPrelude = '@media (max-width: 688px), (pointer: coarse)'
-    const touch = atRuleBlock(fontSizeCss, touchPrelude)
-    expect(touch).toBeDefined()
-    if (touch === undefined) {
-      throw new Error(`Expected ${touchPrelude} block`)
-    }
-
-    const baseCss = `${fontSizeCss.slice(0, fontSizeCss.indexOf(touchPrelude))}${fontSizeCss.slice(touch.end + 1)}`
-    const baseRules = parseRules(baseCss)
+  it('styles FontSizeRow as a 36px hairline capsule with integrated expander and mobile touch targets', () => {
+    const baseRules = parseRules(withoutMedia(fontSizeCss))
     const control = new Map(baseRules
       .filter(rule => rule.selectors.includes('.control'))
       .flatMap(rule => rule.declarations))
     const stepper = new Map(baseRules
       .filter(rule => rule.selectors.includes('.stepper'))
       .flatMap(rule => rule.declarations))
+    const stepBtn = new Map(baseRules
+      .filter(rule => rule.selectors.includes('.stepBtn'))
+      .flatMap(rule => rule.declarations))
     const expander = new Map(baseRules
       .filter(rule => rule.selectors.includes('.expander'))
       .flatMap(rule => rule.declarations))
-    expect(control.get('gap')).toBe('8px')
-    expect(stepper.get('border')).toBe('0.5px solid var(--dsw-alias-settings-input-stroke)')
-    expect(stepper.get('background')).toBe('var(--dsw-alias-settings-input-fill)')
-    expect(stepper.get('min-height')).toBe('34px')
-    expect(stepper.get('border-radius')).toBe('var(--dsw-radius-sm)')
-    expect(expander.get('border')).toBe('0.5px solid var(--dsw-alias-settings-input-stroke)')
+    expect(control.get('height')).toBe('36px')
+    expect(control.get('border')).toBe('0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3))')
+    expect(control.get('border-radius')).toBe('var(--dsw-radius-md)')
+    expect(control.get('overflow')).toBe('hidden')
+    expect(stepper.get('min-width')).toBe('112px')
+    expect(stepper.get('height')).toBe('100%')
+    expect(stepBtn.get('width')).toBe('28px')
+    expect(stepBtn.get('height')).toBe('28px')
+    expect(expander.get('width')).toBe('32px')
+    expect(expander.get('border-left')).toBe('0.5px solid var(--dsw-alias-border-l2)')
 
-    const touchRules = parseRules(fontSizeCss.slice(touch.start + 1, touch.end))
-    const touchStepper = new Map(touchRules
-      .filter(rule => rule.selectors.includes('.stepper'))
+    const narrow = atRuleBlock(fontSizeCss, '@media (max-width: 688px)')
+    expect(narrow).toBeDefined()
+    if (narrow === undefined) throw new Error('Expected @media (max-width: 688px) block')
+    const narrowRules = parseRules(fontSizeCss.slice(narrow.start + 1, narrow.end))
+    const narrowRow = new Map(narrowRules
+      .filter(rule => rule.selectors.includes('.row'))
       .flatMap(rule => rule.declarations))
-    const touchStepButton = new Map(touchRules
-      .filter(rule => rule.selectors.includes('.stepButton'))
+    const narrowControl = new Map(narrowRules
+      .filter(rule => rule.selectors.includes('.control'))
       .flatMap(rule => rule.declarations))
-    const touchExpander = new Map(touchRules
+    const narrowStep = new Map(narrowRules
+      .filter(rule => rule.selectors.includes('.stepBtn'))
+      .flatMap(rule => rule.declarations))
+    const narrowExpander = new Map(narrowRules
       .filter(rule => rule.selectors.includes('.expander'))
       .flatMap(rule => rule.declarations))
-    expect(touchStepper.get('min-height')).toBe('40px')
-    expect(touchStepButton.get('min-width')).toBe('34px')
-    expect(touchStepButton.get('min-height')).toBe('36px')
-    expect(touchExpander.get('min-width')).toBe('40px')
-    expect(touchExpander.get('min-height')).toBe('40px')
-
-    const narrow = atRuleBlock(fontSizeCss, '@media (max-width: 767px)')
-    expect(narrow).toBeDefined()
-    if (narrow === undefined) {
-      throw new Error('Expected @media (max-width: 767px) block')
-    }
-    const narrowCss = fontSizeCss.slice(narrow.start + 1, narrow.end)
-    expect(narrowCss).not.toContain('data-windows-titlebar')
-    const narrowRowText = new Map(parseRules(narrowCss)
-      .filter(rule => rule.selectors.includes('.rowText'))
-      .flatMap(rule => rule.declarations))
-    expect(narrowRowText.get('padding-right')).toBe('0')
+    expect(narrowRow.get('flex-direction')).toBe('column')
+    expect(narrowControl.get('height')).toBe('40px')
+    expect(narrowStep.get('width')).toBe('38px')
+    expect(narrowStep.get('height')).toBe('38px')
+    expect(narrowExpander.get('width')).toBe('38px')
   })
 })

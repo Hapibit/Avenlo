@@ -57,7 +57,7 @@
 }
 
 .divider::before {
-  background: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-border-l2);
 }
 
 .splitRow > .divider {
@@ -182,7 +182,7 @@
 }
 
 .tabCell[data-dockkit-host='dock'][data-dockkit-column='0'] > .tabHost {
-  border-left: 0.5px solid var(--dsw-alias-border-l4);
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
 .tabHostHeader {
@@ -348,14 +348,16 @@
   min-width: 0;
 }
 
-/* Embedder controls continue the strip's 4px control spacing. */
+/* Embedder controls at the strip's end, spaced from the kit's own split
+   control as they are from each other: the strip's 4px gap plus this 4px
+   margin equals the 8px between the controls. */
 .stripChrome {
   display: flex;
   flex: none;
-  gap: 4px;
+  gap: 8px;
   align-items: center;
   height: 28px;
-  margin-left: 0;
+  margin-left: 4px;
 }
 
 /* macOS desktop: an embedder may pin this surface at the window's top edge.
@@ -532,10 +534,17 @@
   }
 }
 
-/* The active chip is the filled tab, in the tag fill; the rest are bare text. */
+/* Avenlo: crisp luminous pill-tab active surface (coss ui elevated light tab, neutral dark fill). */
 .tabActive {
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-markdown-tag);
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.045), 0 0 0 0.5px var(--dsw-alias-border-l2);
+  font-weight: 500;
+}
+
+:global(body[data-ds-dark-theme]) .tabActive {
+  background: var(--dsw-specific-selector);
+  box-shadow: none;
 }
 
 /* A pane's lone unclosable chip is a label, not a choice: no tab, no

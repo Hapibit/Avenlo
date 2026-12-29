@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest'
 const page = readFileSync(fileURLToPath(new URL('../src/client/PluginManagerPage.module.css', import.meta.url)), 'utf8')
 const mine = readFileSync(fileURLToPath(new URL('../src/client/MyPluginsWorkspace.module.css', import.meta.url)), 'utf8')
 const detail = readFileSync(fileURLToPath(new URL('../src/client/UnifiedPluginDetail.module.css', import.meta.url)), 'utf8')
-const sessionSearch = readFileSync(fileURLToPath(new URL('../../ui-workspace/src/client/rows/WorkspaceBrowser.module.css', import.meta.url)), 'utf8')
 
 function hoverStatesOutsideMedia(source: string): string[] {
   const rules = source.replace(/\/\*[\s\S]*?\*\//g, text => ' '.repeat(text.length))
@@ -89,7 +88,6 @@ describe('My Plugins workspace styles', () => {
     expect(list).toContain('margin-inline-end: calc(2px - var(--mine-start-inset));')
     expect(list).toContain('calc(var(--mine-start-inset) - var(--dsh-scrollbar-width) - 2px)')
     expect(list).toContain('scrollbar-gutter: stable;')
-    expect(sessionSearch).toContain('calc(var(--dsh-sidebar-inline-padding) - var(--dsh-scrollbar-width) - 2px)')
     expect(search).toContain('width: calc(100% - 2 * var(--mine-search-edge-inset));')
     expect(group).toContain('width: 100%;')
     expect(mine).not.toContain('--mine-end-inset')
@@ -254,7 +252,7 @@ describe('My Plugins workspace styles', () => {
     expect(mine).toContain('overflow-y: auto')
   })
 
-  it('shares session-sidebar search borders, typography, and clear control geometry with 16px touch floor', () => {
+  it('keeps search borders, typography, and clear control geometry with 16px touch floor', () => {
     for (const declaration of [
       'height: 32px;',
       'border: 0.5px solid var(--dsw-alias-border-l4);',
@@ -267,7 +265,6 @@ describe('My Plugins workspace styles', () => {
       'height: 24px;',
     ]) {
       expect(mine).toContain(declaration)
-      expect(sessionSearch).toContain(declaration.replace(/;$/, ''))
     }
     expect(mine).toContain('@media (pointer: coarse)')
     expect(mine).toContain('font-size: 16px;')

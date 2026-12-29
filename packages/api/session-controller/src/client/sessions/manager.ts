@@ -433,6 +433,16 @@ export class SessionManager {
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
           }
+          // A list pull is a complete summary baseline: keep continuable children's
+          // Host-resolved tree roots aligned with their root's live-Agent state.
+          const summaryById = new Map(this.summaries.map(item => [item.sessionId, item]))
+          for (const session of this.sessions.values()) {
+            const rootId = session.subagentTreeRootId
+            const root = rootId === undefined ? undefined : summaryById.get(rootId)
+            if (rootId !== undefined && root !== undefined) {
+              session.handleSubagentRootAvailability(rootId, root.agentAvailable)
+            }
+          }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
           // partial — only the keys its source holds — so an absent key never
@@ -655,6 +665,7 @@ export class SessionManager {
     session?.handleRemoved(false)
     session?.handleBlank(this.effectiveBlank(summary))
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
+    this.observeAgentAvailability(summary.sessionId, summary.agentAvailable)
   }
 
   /**
@@ -698,6 +709,7 @@ export class SessionManager {
     this.projectionInflight.get(sessionId)?.controller.abort()
     this.projectionInflight.delete(sessionId)
     this.projectionLoads.delete(sessionId)
+    this.observeAgentAvailability(sessionId, false)
   }
 
   /**
@@ -722,7 +734,15 @@ export class SessionManager {
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
     if (!this.disposed && running) this.engagedSessions.add(sessionId)
     this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
+    this.observeAgentAvailability(sessionId, true)
     this.sessions.get(sessionId)?.handleRunning(running)
+  }
+
+  /** Relay one Session's live-Agent availability to resident children whose tree root it is. */
+  private observeAgentAvailability(sessionId: SessionId, available: boolean): void {
+    for (const session of this.sessions.values()) {
+      session.handleSubagentRootAvailability(sessionId, available)
+    }
   }
 
   /**
@@ -754,6 +774,7 @@ export class SessionManager {
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()
+    for (const session of this.sessions.values()) void session.refreshSubagentAvailability()
     const parents = new Set(this.projectionLoads.keys())
     for (const id of this.sessions.keys()) {
       const address = this.addresses.get(id)

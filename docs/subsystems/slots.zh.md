@@ -18,7 +18,7 @@ root 作用域的 list `sidebar.panellist.actions`、`conversation.session.heade
 
 [ui-session-panel](../../packages/client/ui-session-panel/README.zh.md#contribute-a-section) 记录会话面板的活动图标、分栏、标题控件与行扩展位置。
 
-通用设置声明 root 作用域的列表 `settings.general.group`；每个分组条目拥有其设置行子列表的声明。设置底座声明六个内置分组设置行 key，并以 `SettingsGeneralGroupItemSlot` 导出它们的联合类型；自定义分组通过声明合并把确切的 `settings.general.group.<id>.item` key 加入 `SlotMap`。默认「常规」分组拥有兼容的 `settings.general.item` 名称。[ui-settings-general](../../packages/client/ui-settings-general/README.zh.md#the-general-section) 记录分组标题、排序、共享卡片及注册示例。
+通用设置渲染单个扁平的 `settings.general.item` 列表。注册项携带唯一的 `id`、本地化的设置行和 `order`，且不接收 owner 数据；[ui-settings-general](../../packages/client/ui-settings-general/README.zh.md#the-general-section) 记录内置设置行及设置行注册约定。
 
 ## 声明与生命周期
 

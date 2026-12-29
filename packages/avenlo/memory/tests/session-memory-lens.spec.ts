@@ -122,4 +122,63 @@ describe('MemoryStore ephemeral session memory lens and per-item mute', () => {
       store.close()
     }
   })
+
+  it('persists the session memory lens in core SQLite across reopen and runtime-only session disposal', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-memory-lens-persist-'))
+    tempDirs.push(dir)
+    let store = await MemoryStore.open(dir)
+    try {
+      const sessionId = SessionId('sess-lens-persist-1')
+      const otherSessionId = SessionId('sess-lens-persist-2')
+      const workspaceId = WorkspaceId('ws-lens-persist')
+      const baseView: MemoryView = { sessionId, workspaceId }
+      const saved = await store.remember({
+        category: 'user_fact',
+        text: '持久化透镜验证：全局偏好写文档要简洁',
+        scope: { kind: 'global' },
+        source: { sessionId, seqs: [1], detail: 'persist', nature: 'reported' },
+      }, baseView)
+      expect(saved.record).toBeDefined()
+      if (saved.record === undefined) return
+      const recordId = saved.record.id
+
+      store.setSessionLens(sessionId, 'workspace')
+      store.setSessionLens(otherSessionId, 'incognito')
+      store.muteRecordForSession(sessionId, recordId)
+      expect(store.getSessionPolicy(sessionId)).toEqual({ lens: 'workspace', mutedIds: [recordId] })
+
+      // Simulates session/disposed: only runtime state is released; the persisted lens remains.
+      store.clearSessionPolicy(sessionId, { keepPersistedLens: true })
+      expect(store.getSessionPolicy(sessionId)).toEqual({ lens: 'workspace', mutedIds: [] })
+      expect(store.applySessionPolicyToView(baseView).lens).toBe('workspace')
+      expect(store.listApproved(store.applySessionPolicyToView(baseView))).toEqual([])
+      store.close()
+
+      store = await MemoryStore.open(dir)
+      expect(store.getSessionPolicy(sessionId)).toEqual({ lens: 'workspace', mutedIds: [] })
+      expect(store.getSessionPolicy(otherSessionId)).toEqual({ lens: 'incognito', mutedIds: [] })
+      expect(store.applySessionPolicyToView(baseView).lens).toBe('workspace')
+      expect(store.applySessionPolicyToView({ sessionId: otherSessionId }).lens).toBe('incognito')
+      expect(store.listApproved(store.applySessionPolicyToView(baseView))).toEqual([])
+      // Explicit caller overrides still win over the persisted lens.
+      expect(store.applySessionPolicyToView({ ...baseView, lens: 'full' }).lens).toBe('full')
+
+      // Switching back to full clears the persisted entry so later opens stay full.
+      store.setSessionLens(sessionId, 'full')
+      store.close()
+      store = await MemoryStore.open(dir)
+      expect(store.getSessionPolicy(sessionId)).toEqual({ lens: 'full', mutedIds: [] })
+      expect(store.applySessionPolicyToView(baseView).lens).toBeUndefined()
+      expect(store.listApproved(store.applySessionPolicyToView(baseView)).map(r => r.id)).toContain(recordId)
+
+      // The explicit reset path also removes a persisted lens (used by owner/cleanup flows).
+      store.setSessionLens(otherSessionId, 'workspace')
+      store.clearSessionPolicy(otherSessionId)
+      store.close()
+      store = await MemoryStore.open(dir)
+      expect(store.getSessionPolicy(otherSessionId)).toEqual({ lens: 'full', mutedIds: [] })
+    } finally {
+      store.close()
+    }
+  })
 })

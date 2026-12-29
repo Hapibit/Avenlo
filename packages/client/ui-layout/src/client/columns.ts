@@ -17,12 +17,17 @@ export const SIDEBAR_MAX = 420
 export const SIDEBAR_DEFAULT = 280
 /** Closed-sidebar rail: a 24px icon column between 16px horizontal paddings. */
 export const SIDEBAR_COLLAPSED = 56
-/** Frame width below which the sidebar overlays the main content without a rail. */
-export const SIDEBAR_DRAWER_BREAKPOINT = 768
 /** Viewport width below which the sidebar auto-collapses to the rail (deepsuite
- * LG breakpoint); a manual toggle below it re-expands over the squeezed center
- * (stores.ts narrowExpanded). */
+ * LG breakpoint); a manual toggle below it opens the sidebar as an overlay
+ * drawer without squeezing the center column (stores.ts narrowExpanded). */
 export const SIDEBAR_AUTO_COLLAPSE = 1024
+/** Viewport width at or below which the collapsed 56px rail hides completely
+ * in favor of the top-left `shell.leading` drawer toggle so mobile gets 100%
+ * horizontal width. Matches `SettingsRoot` narrow-screen breakpoint. */
+export const SIDEBAR_MOBILE_DRAWER = 688
+/** Frame width below which the right panel auto-expands to fullscreen (kept for
+ * ui-sidebar-right; the narrow sidebar overlay keeps its historical 1024px/688px thresholds). */
+export const SIDEBAR_DRAWER_BREAKPOINT = 768
 /** Right column drag clamp floor. */
 export const RIGHTBAR_MIN = 300
 /** Maximum normal right panel width as a fraction of the frame. */

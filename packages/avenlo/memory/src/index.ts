@@ -162,7 +162,7 @@ const remoteEmbeddingSchema = z.object({
   dimensions: z.number().step(1).min(1).max(8192),
   ...embeddingScopeFields,
 }).extra('default', undefined).volatile()
-const recallStrategySchema = z.union([...MEMORY_RECALL_STRATEGIES]).volatile()
+const recallStrategySchema = z.union([...MEMORY_RECALL_STRATEGIES]).default('model-first').volatile()
 
 /** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
@@ -174,7 +174,7 @@ export interface Config extends MemoryLimits {
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
   /** 通用 OpenAI 兼容远端嵌入配置及三域显式授权范围。 */
   readonly remoteEmbedding?: ReturnType<typeof remoteEmbeddingSchema> | Partial<MemoryRemoteEmbeddingSettings>
-  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'lexical'` 保持离线单测零外网）。 */
+  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'model-first'`，与设置页及 web-app bundle 一致）。 */
   readonly recallStrategy?: ReturnType<typeof recallStrategySchema> | MemoryRecallStrategy
 }
 /** Avenlo 记忆插件配置 Schema。 */
@@ -202,7 +202,7 @@ function isVolatileValueGetter(value: unknown): value is VolatileValueGetter {
 function resolveRecallStrategy(config: Config): MemoryRecallStrategy {
   const raw: unknown = config.recallStrategy
   const value: unknown = isVolatileValueGetter(raw) ? raw.get() : raw
-  return value === 'model-first' || value === 'embedding-only' || value === 'lexical' ? value : 'lexical'
+  return value === 'model-first' || value === 'embedding-only' || value === 'lexical' ? value : 'model-first'
 }
 
 /**

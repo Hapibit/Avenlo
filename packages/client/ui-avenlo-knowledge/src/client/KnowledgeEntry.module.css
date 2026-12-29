@@ -39,13 +39,12 @@
   position: fixed;
   z-index: 1100;
   box-sizing: border-box;
-  width: 300px;
-  max-width: min(300px, calc(100vw - 24px));
-  max-height: min(460px, calc(100dvh - 96px));
+  width: 360px;
+  max-width: min(360px, calc(100vw - 24px));
+  max-height: calc(100vh - 96px);
   overflow-x: hidden;
   overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 12px 14px;
+  padding: 14px 16px;
   border: 0;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
@@ -56,22 +55,6 @@
   color: var(--dsw-alias-label-primary);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.popoverExpanded {
-  width: min(360px, calc(100vw - 24px));
-  max-width: min(360px, calc(100vw - 24px));
-}
-
-.searchSection {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.searchToggleBtn {
-  align-self: flex-start;
 }
 
 .headerRow {
@@ -99,6 +82,8 @@
 }
 
 .syncBtn,
+.uploadBtn,
+.quickNavBtn,
 .copyCitationBtn {
   display: inline-flex;
   align-items: center;
@@ -110,31 +95,20 @@
   white-space: nowrap;
 }
 
-.syncBtn {
+.syncBtn,
+.uploadBtn {
   height: 26px;
-  padding: 0 8px;
-  border-color: transparent;
+  padding: 0 10px;
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-primary);
   font-size: 12px;
   line-height: 18px;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 100ms ease-out;
 }
 
-.syncBtn:disabled { opacity: 0.55; cursor: default; }
-
-.primaryActions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.primaryActionBtn {
-  flex: 1 1 0;
-  min-width: 0;
-}
+.syncBtn:disabled,
+.uploadBtn:disabled { opacity: 0.55; cursor: default; }
 
 .closeBtn {
   display: inline-flex;
@@ -155,6 +129,7 @@
 
 .quickUploadStatus { margin-bottom: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }
 
+.quickNavRow,
 .readinessRow,
 .recentQueriesRow {
   display: flex;
@@ -163,7 +138,37 @@
   gap: 6px;
 }
 
-.readinessRow { margin-bottom: 8px; gap: 5px; }
+.quickNavRow,
+.readinessRow { margin-bottom: 8px; }
+.readinessRow { gap: 5px; }
+
+.quickNavBtn {
+  height: 24px;
+  padding: 0 9px;
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.quickCreateForm { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+
+.quickCreateInput {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+}
 
 .readinessPill {
   display: inline-flex;
@@ -240,9 +245,6 @@
 .ocrList { margin: 4px 0 0; padding-left: 16px; color: var(--dsw-alias-label-secondary); }
 .ocrItem { margin-bottom: 3px; overflow-wrap: anywhere; }
 .ocrItem code { font-family: var(--dsw-font-markdown-code-font-family); font-size: 12px; color: var(--dsw-alias-label-primary); }
-.virtualScroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; margin-top: 4px; }
-.virtualList { position: relative; margin: 0; padding-left: 0; list-style-position: inside; }
-.virtualItem { position: absolute; top: 0; left: 0; width: 100%; box-sizing: border-box; }
 .notice { margin-top: 6px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
 .error { margin: 0; color: var(--dsw-alias-state-error-primary); }
 
@@ -437,13 +439,12 @@
   overflow-wrap: anywhere;
 }
 
-.excerptProse { overflow-y: auto; overscroll-behavior: contain; font-size: 12px; line-height: 1.6; }
+.excerptProse { overflow-y: auto; font-size: 12px; line-height: 1.6; }
 
 .excerptCode {
   margin: 0;
   padding: 6px 8px;
   overflow: auto;
-  overscroll-behavior: contain;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-module-platform);
   font-family: var(--dsw-font-markdown-code-font-family);
@@ -471,6 +472,9 @@
 
 .capsule:focus-visible,
 .syncBtn:focus-visible,
+.uploadBtn:focus-visible,
+.quickNavBtn:focus-visible,
+.quickCreateInput:focus-visible,
 .closeBtn:focus-visible,
 .compactFiltersSummary:focus-visible,
 .recentQueryPill:focus-visible,
@@ -482,9 +486,10 @@
 @media (hover: hover) and (pointer: fine) {
   .capsule:hover { background: var(--dsw-alias-interactive-bg-hover); }
 
-  .syncBtn:hover:not(:disabled) {
+  .syncBtn:hover:not(:disabled),
+  .uploadBtn:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
     background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
   }
 
   .closeBtn:hover,
@@ -494,7 +499,8 @@
   }
 
   .recentQueryPill:hover,
-  .copyCitationBtn:hover {
+  .copyCitationBtn:hover,
+  .quickNavBtn:hover {
     border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
@@ -504,21 +510,20 @@
 .citationDialog {
   box-sizing: border-box;
   width: min(720px, calc(100vw - 32px));
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100vh - 48px);
   margin: auto;
   padding: 0;
-  border: 0;
+  border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-xl, var(--dsw-radius-lg));
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-elevation-prominent);
+  box-shadow: var(--dsw-shadow-popover, 0 18px 40px color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent));
   overflow: hidden;
   overscroll-behavior: contain;
 }
 
 .citationDialog::backdrop {
-  background: var(--dsw-alias-bg-mask-3);
-  overscroll-behavior: contain;
+  background: var(--dsw-alias-bg-mask);
 }
 
 .citationBody {
@@ -526,9 +531,8 @@
   flex-direction: column;
   gap: 12px;
   padding: 16px 18px 18px;
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100vh - 48px);
   overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .citationHeader {
@@ -580,7 +584,7 @@
   padding: 12px 14px;
   border-radius: var(--dsw-radius-lg);
   border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-base);
+  background: var(--dsw-alias-bg-layer-0);
   font-family: inherit;
   font-size: 13px;
   line-height: 1.65;
@@ -588,31 +592,52 @@
   overflow-wrap: anywhere;
   max-height: 360px;
   overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-@media (pointer: coarse) {
-  .capsule,
-  .syncBtn,
-  .searchInput,
-  .recentQueryPill,
-  .copyCitationBtn {
-    min-height: 44px;
-  }
-
-  .closeBtn {
-    width: 44px;
-    height: 44px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .capsule,
   .syncBtn,
+  .uploadBtn,
+  .quickNavBtn,
   .formatOption,
   .recentQueryPill,
   .copyCitationBtn { transition: none; }
 
   .capsule:active,
-  .syncBtn:active:not(:disabled) { transform: none; }
+  .syncBtn:active:not(:disabled),
+  .uploadBtn:active:not(:disabled) { transform: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
+.popoverExpanded {
+  width: min(360px, calc(100vw - 24px));
+  max-width: min(360px, calc(100vw - 24px));
+}
+
+.searchSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.searchToggleBtn {
+  align-self: flex-start;
+}
+
+.primaryActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.primaryActionBtn {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.virtualScroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; margin-top: 4px; }
+
+.virtualList { position: relative; margin: 0; padding-left: 0; list-style-position: inside; }
+
+.virtualItem { position: absolute; top: 0; left: 0; width: 100%; box-sizing: border-box; }

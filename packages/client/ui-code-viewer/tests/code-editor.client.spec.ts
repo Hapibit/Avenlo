@@ -2,7 +2,7 @@
 /** Read-only selection, forwarded key actions, copied text, language resolution, and scroll restoration use CodeMirror. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EditorSelection } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { LanguageDescription, highlightingFor } from '@codemirror/language'
@@ -134,24 +134,19 @@ describe('PreviewEditor', () => {
     expect(measure.mock.calls.filter(([request]) => request?.key === editor)).toHaveLength(1)
   })
 
-  it('clears a line mark after its fade, on a newer reveal, and when the document is replaced', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    onTestFinished(() => { vi.useRealTimers() })
+  it('keeps a line mark on its line until a newer reveal or document replacement', () => {
     const editor = mount('first\nsecond\nthird')
     const marked = () => [...editor.view.dom.querySelectorAll<HTMLElement>('[data-code-viewer-mark]')].map(line => line.dataset.codeViewerMark)
     editor.revealLine(2)
-    vi.advanceTimersByTime(1500)
+    expect(marked()).toEqual(['2'])
     editor.revealLine(3)
-    vi.advanceTimersByTime(1500)
     expect(marked()).toEqual(['3'])
-    vi.advanceTimersByTime(500)
-    expect(marked()).toEqual([])
     editor.revealLine(1)
+    expect(marked()).toEqual(['1'])
     editor.update({ text: 'replacement', wrap: false, phrases: {}, label: 'Code' })
     expect(marked()).toEqual([])
     editor.revealLine(1)
     editor.destroy()
-    vi.advanceTimersByTime(2000)
   })
 
   it('loads a filename grammar for an upper-case extension', () => {
@@ -301,11 +296,11 @@ describe('PreviewEditor', () => {
     darkTs.update({ text: 'const count = 1', wrap: false, dark: true, phrases: {}, label: 'Code' })
     expect(darkTs.view.state.facet(EditorView.darkTheme)).toBe(true)
 
-    // Switching back to light theme reconfigures the editor with the paired GitHub Light Default HighlightStyle.
+    // Switching back to light theme keeps the shared CSS-variable palette and reconfigures the native theme class.
     darkTs.update({ text: 'const count = 1', wrap: false, dark: false, phrases: {}, label: 'Code' })
     expect(darkTs.view.state.facet(EditorView.darkTheme)).toBe(false)
     const lightKeyword = tokenSelector(darkTs, tags.keyword)
-    expect(lightKeyword).not.toBe(darkKeyword)
+    expect(lightKeyword).toBe(darkKeyword)
     await waitFor(() => {
       expect(darkTs.view.dom.querySelector(lightKeyword)?.textContent).toBe('const')
     })
@@ -339,13 +334,14 @@ describe('PreviewEditor', () => {
     ].join('\n')
     const editor = mount(page1, { dark: true, path: 'bundle.patch' })
 
-    // Closed-panel find commands safely no-op, and EditorView.theme emits valid @media, @keyframes, and diff fills.
+    // Closed-panel find commands safely no-op, and EditorView.theme emits valid @media, line-mark, and diff fills.
     editor.run('findNext')
     editor.run('findPrevious')
     const styleRules = [...document.head.querySelectorAll('style')].map(node => node.textContent ?? '').join('\n')
     expect(styleRules).toContain('var(--dsw-alias-code-diff-added)')
     expect(styleRules).toContain('var(--dsw-alias-code-diff-deleted)')
-    expect(styleRules).toContain('@keyframes cm-code-viewer-reveal')
+    expect(styleRules).toContain('[data-code-viewer-mark]')
+    expect(styleRules).toContain('var(--dsw-alias-interactive-bg-hover)')
     expect(styleRules).toContain('@media (pointer: coarse)')
     expect(styleRules).toContain('@media (hover: hover)')
     expect(styleRules).not.toMatch(/@media\s*\([^)]+\)\./u)

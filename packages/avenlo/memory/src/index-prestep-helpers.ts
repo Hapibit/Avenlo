@@ -10,11 +10,13 @@ import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { needsSensitiveConfirmation } from './evolution.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
 import { CORE_UPDATE_HEADER, type CoreUpdateBudgetEntry } from './prestep-token-budget.ts'
+import { hasPersonalFactRecallEvidence } from './personal-fact-query.ts'
 import { formatProspectiveReminderBlock, type ProspectiveMatchContext } from './prospective-memory.ts'
 import {
   computeAdoptedMemoryIds, computeAdoptionBlameWeights, type CausalOutcomeTracker, type RetrievalFeedbackKind,
 } from './retrieval-harness.ts'
 import type { MemoryStore } from './store.ts'
+import { expandRecallQuery } from './store-recall-bm25.ts'
 import { isAgentInReadOnlyPlanMode, isLiveNonSubagentRoot } from './subagent-bridge.ts'
 export { isAgentInReadOnlyPlanMode }
 import { isSycophanticFiller } from './surprise-fade.ts'
@@ -131,7 +133,15 @@ export function schedulePreStepUsagePromotion(params: {
   )
 }
 
-/** 仅在已送达 `<core_memory>` 的小集合内做 BM25 匹配，避免 `pre-step` 在已跑过混合召回后重复全库 `store.search`。 */
+/**
+ * 仅在已送达 `<core_memory>` 的小集合内做扩展 BM25 与个人事实槽位关键词匹配，避免 `pre-step` 在已跑过混合召回后重复全库 `store.search`。
+ * @param store - 记忆存储。
+ * @param deliveredIds - 已送达核心记忆 ID 集合。
+ * @param view - 当前记忆视图。
+ * @param query - 本轮用户查询。
+ * @param limit - 最多返回条数。
+ * @returns 命中的已送达核心记录列表。
+ */
 export function matchDeliveredCoreRecords(
   store: MemoryStore,
   deliveredIds: ReadonlySet<MemoryId>,
@@ -147,7 +157,15 @@ export function matchDeliveredCoreRecords(
   }
   if (delivered.length === 0) return []
   const bm25 = createBM25Index(delivered.map(record => ({ record, content: record.text })))
-  return bm25(query).slice(0, limit).map(entry => entry.record)
+  const matched = bm25(expandRecallQuery(query) ?? query).slice(0, limit).map(entry => entry.record)
+  const seen = new Set(matched.map(record => record.id))
+  for (const record of delivered) {
+    if (matched.length >= limit) break
+    if (seen.has(record.id) || !hasPersonalFactRecallEvidence(record.text, query)) continue
+    seen.add(record.id)
+    matched.push(record)
+  }
+  return matched
 }
 
 /**
@@ -196,6 +214,7 @@ export function settleTurnEndFeedbackAndPromotion(params: {
  * 任一通道达标即放行，两者均偏弱时强制保留未归一化低分以防 `baseFactor = 0.5` 归一化击穿 `LOW_EVIDENCE_ABSTAIN`；
  * 二者均缺失时安全回退至 `topScore`（`0.05`）。
  * @param recalledOutcome - 本轮预召回结果（含命中 ID、可选 `topScore`、`topRawLexicalScore` 与 `topSemanticScore`）。
+ * @param options - 可选证据判定覆盖；`personalFactEvidence` 为 `true` 时已命中个人事实槽位关键词，不再因小语料原始 BM25 分偏低而弃权。
  * @returns 传入 `buildPreStepEnrichment` 的 `topHitScore` 与 `minHitScore`；无命中时返回空对象。
  */
 export function resolvePreStepAbstainScore(recalledOutcome: {
@@ -203,8 +222,11 @@ export function resolvePreStepAbstainScore(recalledOutcome: {
   readonly topScore?: number | undefined
   readonly topRawLexicalScore?: number | undefined
   readonly topSemanticScore?: number | undefined
-}): { readonly topHitScore?: number; readonly minHitScore?: number } {
+}, options?: { readonly personalFactEvidence?: boolean | undefined }): { readonly topHitScore?: number; readonly minHitScore?: number } {
   if (recalledOutcome.ids.length === 0) return {}
+  if (options?.personalFactEvidence === true) {
+    return { topHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD, minHitScore: LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD }
+  }
   const lex = recalledOutcome.topRawLexicalScore
   const sem = recalledOutcome.topSemanticScore
   const hasLex = typeof lex === 'number' && Number.isFinite(lex)
@@ -242,6 +264,7 @@ export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
   readonly view: MemoryView
   readonly turnId?: string | undefined
   readonly workspaceName?: string | undefined
+  readonly personalFactEvidence?: boolean | undefined
   readonly recalledOutcome: {
     readonly ids: readonly MemoryId[]
     readonly topScore?: number | undefined
@@ -249,8 +272,10 @@ export async function runPreStepV3EnrichmentWithDeferredProspective(params: {
     readonly topSemanticScore?: number | undefined
   }
 }): Promise<PreStepV3Enrichment> {
-  const { store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName, recalledOutcome } = params
-  const abstain = resolvePreStepAbstainScore(recalledOutcome)
+  const {
+    store, userText, hits, contradictions, readOnly, sessionId, view, turnId, workspaceName, personalFactEvidence, recalledOutcome,
+  } = params
+  const abstain = resolvePreStepAbstainScore(recalledOutcome, { personalFactEvidence })
   const scope = view.workspaceId !== undefined
     ? { kind: 'workspace' as const, workspaceId: view.workspaceId }
     : { kind: 'session' as const, sessionId }

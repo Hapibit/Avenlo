@@ -776,7 +776,7 @@ export class StorePersistenceEngine {
     readonly category?: MemoryCategory
     readonly limit: number
     readonly signal?: AbortSignal
-    readonly options?: { readOnly?: boolean; skipSyncProbe?: boolean; domain?: MemoryDomain; topic?: string }
+    readonly options?: { readOnly?: boolean; skipUsage?: boolean; skipSyncProbe?: boolean; domain?: MemoryDomain; topic?: string }
   }): Promise<MemoryRecallOutcome> {
     const { query, view, resolveView, getLiveRecord, category, limit, signal, options } = params
     const domain = options?.domain, topic = normalizeTopicFilter(options?.topic)
@@ -785,6 +785,7 @@ export class StorePersistenceEngine {
     const resolvedView = resolveView(view)
     if (query.trim() === '') return { mode: 'keyword', reason: 'empty-query', records: [], embedded: 0, missing: 0, complete: true }
     const readOnly = options?.readOnly === true
+    const trackUsage = !readOnly && options?.skipUsage !== true
     if (options?.skipSyncProbe !== true) {
       try { await this.syncIfStaleOnDisk({ readOnly }) }
       catch (syncError) { reportMemoryUnexpectedFallback('executeRecallDetailed syncIfStaleOnDisk fallback', syncError) }
@@ -812,7 +813,7 @@ export class StorePersistenceEngine {
         updateUsageInPlace: false, usageTracker: this.usageTracker, byId: this.recordById,
         ...pickDefined({ category, domain, topic, historicalIds: selection.historicalIds }),
       })
-      const activeMatched = readOnly ? [] : matched.filter(r => r.status === 'active')
+      const activeMatched = trackUsage ? matched.filter(r => r.status === 'active') : []
       if (activeMatched.length === 0) updated = matched
       else {
         const activeUpdated = await commitMatchedUsageWithPromotion({
@@ -828,7 +829,7 @@ export class StorePersistenceEngine {
         const settled = settleExpiredRecords(document)
         const matched = selectRecallRecordsFromDocument({
           document, selectedIds: selection.selectedIds, currentView: resolveView(view), limit,
-          updateUsageInPlace: true, usageTracker: this.usageTracker,
+          updateUsageInPlace: trackUsage, usageTracker: this.usageTracker,
           ...pickDefined({ category, domain, topic, historicalIds: selection.historicalIds }),
         })
         return { matched, settled }

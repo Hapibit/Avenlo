@@ -95,8 +95,6 @@ function createBar(options: {
     useBusyEnter: bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue')),
     useStopShortcut: bindSnapshotSelector(createSnapshotStore<readonly string[]>(['Esc', 'Esc'])),
     useVoiceActive: bindSnapshotSelector(createSnapshotStore(false)),
-    useVoiceAvailable: bindSnapshotSelector(createSnapshotStore(false)),
-    useVoiceHasError: bindSnapshotSelector(createSnapshotStore(false)),
     renderSlot: (() => null) as InputBarProps['renderSlot'],
     renderSlotChain: ((_key, _owner, opts) => opts?.fallback ?? null) as InputBarProps['renderSlotChain'],
     t: makeTranslate(zh),

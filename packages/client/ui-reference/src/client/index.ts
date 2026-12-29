@@ -1,7 +1,6 @@
 /**
  * Searches files and Sessions in parallel. Retain the Client Session until completion and await its
- * initial history before querying the Host. Render file chips only after a pick or a successful path
- * check.
+ * initial history before querying the Host. Render file chips immediately from their mention.
  * @see [Candidate flow](../../README.md#candidate-flow)
  * @module @deepseek-ai/dsh-client-ui-reference/client
  */
@@ -15,10 +14,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import { relativeTime } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import {
-  FileReference, FolderReference, type FileReferenceInjected, type PathPresenceInjected,
-} from './FileReference.tsx'
-import { createPathPresence, type MentionSessionId } from './path-presence.ts'
+import { FileReference, FolderReference, type FileReferenceInjected } from './FileReference.tsx'
 import { fileReferenceRule, folderReferenceRule, mentionPath } from './user-text-rules.ts'
 export type {} from './user-text-rules.ts'
 import type {
@@ -42,7 +38,7 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 /** Required services: the trigger registry, the Remote namespaces, and the copy. */
 export const inject = [
   'inputTriggers', 'locale', 'sessions', 'remote', 'remote:fileReferences',
-  'remote:sessionReferenceResolver', 'remote:workspaceFiles', 'sidebarRight', 'slots', 'uiConversation',
+  'remote:sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation',
 ]
 
 /**
@@ -55,28 +51,21 @@ export function apply(ctx: ClientContext): void {
   ctx.inject(['contextMenus', 'conversation'], (menuCtx) => { registerReferenceMenu(menuCtx, t) })
   ctx.inject(['conversation'], (dropCtx) => { registerSessionDrop(dropCtx, t) })
   const sessions = ctx.get('sessions') as ISessions
-  const localDirectory = (id: MentionSessionId) => listedWorkingDirectory(sessions.list.getSnapshot(), id)
-  const presence = createPathPresence((sessionId, path, signal) => ctx.remote.workspaceFiles.stat(sessionId, path, signal))
-  ctx.effect(() => () => { presence.dispose() }, 'ui-reference: mention path stats')
-  const presenceFor = (sessionId: MentionSessionId): PathPresenceInjected => ({
-    keyedHooks: { pathPresence: path => presence.source(sessionId, path) },
-  })
+  const localDirectory = (id: UserTextNodeProps<'file'>['sessionId']) =>
+    listedWorkingDirectory(sessions.list.getSnapshot(), id)
   ctx.uiConversation.userText.register(fileReferenceRule)
   ctx.uiConversation.userText.register(folderReferenceRule)
   ctx.slots.inject('conversation.user.text.node', function* () {
     yield ctx.slots.register({
       name: 'conversation.user.text.node', key: 'file', priority: 100, locale: NS,
       inject: (sessionId: UserTextNodeProps<'file'>['sessionId']): FileReferenceInjected => ({
-        ...presenceFor(sessionId),
         resolveFilePath: path => resolveWorkspacePath(localDirectory(sessionId), path),
         openFile: (path) => {
           ctx.sidebarRight.openResource(fileAddressFor(sessionId, localDirectory(sessionId), path))
         },
       }),
     }, FileReference)
-    yield ctx.slots.register({
-      name: 'conversation.user.text.node', key: 'folder', priority: 100, inject: presenceFor,
-    }, FolderReference)
+    yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'folder', priority: 100 }, FolderReference)
   })
   const source: InputTriggerSource = {
     trigger: '@',
@@ -149,8 +138,6 @@ export function apply(ctx: ClientContext): void {
         const directory = sessions.binding(session.sessionId)?.session.executionWorkingDirectory()
           ?? localDirectory(session.sessionId)
         const mention = absoluteMention(value.mention, directory)
-        // The Host has just listed this path, so its sent echo renders as a chip without a stat.
-        presence.confirm(session.sessionId, mentionPath(mention))
         return {
           insert: {
             source: 'reference',

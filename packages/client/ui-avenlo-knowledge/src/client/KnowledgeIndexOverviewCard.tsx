@@ -1,4 +1,5 @@
 /** Status overview and manual sync trigger card for one workspace or library knowledge scope. */
+import type { ReactNode } from 'react'
 import type {
   KnowledgeStatus,
   KnowledgeSyncSummary,
@@ -50,6 +51,8 @@ export interface KnowledgeIndexOverviewCardProps {
   readonly onRetryStatus: () => void
   readonly onDismissStatusError: () => void
   readonly onDismissSyncError: () => void
+  /** Optional search disclosure rendered inside the card under the overview header. */
+  readonly search?: ReactNode
   readonly t: Translator
 }
 
@@ -68,6 +71,7 @@ export function KnowledgeIndexOverviewCard(props: KnowledgeIndexOverviewCardProp
     onRetryStatus,
     onDismissStatusError,
     onDismissSyncError,
+    search,
     t,
   } = props
   const remote = isLibrary ? undefined : status?.ragflow
@@ -134,6 +138,7 @@ export function KnowledgeIndexOverviewCard(props: KnowledgeIndexOverviewCardProp
           {t(syncing ? 'syncingButton' : 'syncButton')}
         </Button>
       </div>
+      {search}
       {status === null && statusError === null && <p role="status" className={css.hint}>{t('loadingIndex')}</p>}
       {statusError !== null && (
         <div className={css.feedback}>

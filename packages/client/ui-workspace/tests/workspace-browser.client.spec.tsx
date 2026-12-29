@@ -150,7 +150,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     searchSessions: vi.fn(async () => ({ items: [], hasMore: false })),
     searchResultLimit: 20,
     useSectionScroller: () => SECTION_SCROLLER,
-    notifyArchivedNotOpenable: vi.fn(),
+    renameWorkspace: vi.fn(async () => {}),
     deleteWorkspace: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
     insertWorkspaceBefore: vi.fn(async () => {}),
@@ -176,25 +176,24 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
-  it.each(['workspace', 'flat', 'ungrouped'] as const)('passes the standard menu factory through the %s list', (mode) => {
+  it.each(['workspace', 'flat', 'ungrouped'] as const)('renders the Session row menu slot in the %s list', (mode) => {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupBy(mode === 'flat' ? 'flat' : 'workspace')
     preferences.actions.setGroupExpanded(mode === 'ungrouped' ? UNGROUPED_KEY : 'alpha', true)
-    const renderFactorySlot = vi.fn(renderMenuButton)
+    const renderSlot = vi.fn((_name: string, _owner?: object) => null)
     mount({
       useSessions: hook(sessionState([summary('session-one', 10)])),
       useWorkspaces: hook(workspaceState(mode === 'ungrouped' ? [] : [workspace('alpha', ['session-one'])])),
-      renderFactorySlot,
+      renderSlot: renderSlot as unknown as WorkspaceBrowserProps['renderSlot'],
     })
-    expect(renderFactorySlot).toHaveBeenCalledWith('contextMenu.button', {
-      target: { kind: 'session', value: { sessionId: sid('session-one'), displayTitle: 'session-one' } },
-      label: '会话“session-one”的操作', size: 'row', opener: expect.any(String) as string,
-    })
+    fireEvent.click(screen.getByRole('button', { name: '会话“session-one”的操作' }))
+    expect(renderSlot).toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', {
+      sessionId: sid('session-one'), displayTitle: 'session-one',
+    }, { hookContext: expect.any(Array) as unknown[] })
     if (mode === 'workspace') {
-      expect(renderFactorySlot).toHaveBeenCalledWith('contextMenu.button', {
-        target: { kind: 'workspace', value: { workspaceId: wid('alpha'), path: '/projects/alpha', displayTitle: 'alpha' } },
-        label: '工作区“alpha”的操作', size: 'row', opener: expect.any(String) as string,
-      })
+      fireEvent.click(screen.getByRole('button', { name: '工作区“alpha”的操作' }))
+      expect(screen.getByRole('menuitem', { name: '重命名' })).toBeTruthy()
+      expect(screen.getByRole('menuitem', { name: '删除工作区' })).toBeTruthy()
     }
   })
 
@@ -813,7 +812,7 @@ describe('WorkspaceBrowser', () => {
     expect(requestSessionRename).toHaveBeenCalledTimes(2)
   })
 
-  it('renders row actions inline while Session menus belong to the global overlay', () => {
+  it('renders row actions inline and opens the Session menu on demand', () => {
     const rendered = vi.fn()
     const renderSlot: WorkspaceBrowserProps['renderSlot'] = (name: string, owner: object) => {
       rendered(name, owner)
@@ -827,11 +826,13 @@ describe('WorkspaceBrowser', () => {
     expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', expect.anything())
     fireEvent.click(screen.getByText('alpha'))
     const owner = { sessionId: sid('alpha-s'), displayTitle: 'alpha-s' }
-    expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
+    fireEvent.click(screen.getByRole('button', { name: '会话“alpha-s”的操作' }))
+    expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
     expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.row.action', owner)
     rendered.mockClear()
     act(() => { b.store.actions.setGroupBy('flat') })
-    expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
+    fireEvent.click(screen.getByRole('button', { name: '会话“alpha-s”的操作' }))
+    expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
     expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.row.action', owner)
   })
 
@@ -1298,32 +1299,27 @@ describe('WorkspaceBrowser', () => {
       .toEqual(['c', 'a', 'b'])
   })
 
-  it.each(['show', 'only'] as const)('does not open an archived row in the %s filter; it raises the not-openable notice instead', (filter) => {
+  it.each(['show', 'only'] as const)('opens an archived row in the %s filter for read-only inspection', (filter) => {
     const open = vi.fn()
-    const notifyArchivedNotOpenable = vi.fn()
     const b = mount({
       useSessions: hook(sessionState([summary('gone', 1)])),
       useWorkspaces: hook(workspaceState([workspace('alpha', ['gone'])], [sid('gone')])),
       open,
-      notifyArchivedNotOpenable,
     })
     act(() => { b.store.actions.setArchivedFilter(filter) })
     fireEvent.click(screen.getByText('alpha'))
     fireEvent.click(screen.getByText('gone'))
-    expect(open).not.toHaveBeenCalled()
-    expect(notifyArchivedNotOpenable).toHaveBeenCalledOnce()
+    expect(open).toHaveBeenCalledWith(sid('gone'))
     expect(screen.getByText('gone').closest('[role="treeitem"]')?.getAttribute('aria-description'))
-      .toBe('已归档对话暂时无法查看，请取消归档后查看')
+      .toBe('已归档会话，点击进入只读查阅')
   })
 
-  it('does not open an archived search result or clear its query; it raises the not-openable notice instead', async () => {
+  it('opens an archived search result for read-only inspection and clears the query', async () => {
     const open = vi.fn()
-    const notifyArchivedNotOpenable = vi.fn()
     const b = mount({
       useSessions: hook(sessionState([summary('gone', 1)])),
       useWorkspaces: hook(workspaceState([workspace('alpha', ['gone'])], [sid('gone')])),
       open,
-      notifyArchivedNotOpenable,
     })
     act(() => { b.store.actions.setArchivedFilter('show') })
     fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
@@ -1332,10 +1328,9 @@ describe('WorkspaceBrowser', () => {
     await act(async () => { await Promise.resolve() })
     const row = within(screen.getByRole('tree', { name: '搜索结果' })).getByRole('treeitem')
     fireEvent.click(row)
-    expect(open).not.toHaveBeenCalled()
-    expect(notifyArchivedNotOpenable).toHaveBeenCalledOnce()
-    expect(row.getAttribute('aria-description')).toBe('已归档对话暂时无法查看，请取消归档后查看')
-    expect((input as HTMLInputElement).value).toBe('gone')
+    expect(open).toHaveBeenCalledWith(sid('gone'))
+    expect(row.getAttribute('aria-description')).toBe('已归档会话，点击进入只读查阅')
+    expect((input as HTMLInputElement).value).toBe('')
   })
 
   it('offers unarchive on archived search results only', async () => {
@@ -1931,7 +1926,7 @@ describe('WorkspaceBrowser', () => {
     }
   })
 
-  it.each(['clear', 'escape', 'outside'] as const)('animates %s search dismissal without carrying spacing motion through the rail', (dismissal) => {
+  it.each(['clear', 'escape', 'outside'] as const)('dismisses %s search without a spacing-motion class', (dismissal) => {
     vi.useFakeTimers()
     try {
       const b = mount()
@@ -1941,7 +1936,7 @@ describe('WorkspaceBrowser', () => {
       const motionEnabled = () => header.className.includes('searchSpacingMotion')
       expect(motionEnabled()).toBe(false)
       fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-      expect(motionEnabled()).toBe(true)
+      expect(motionEnabled()).toBe(false)
       rerender(b, { wide: false })
       expect(motionEnabled()).toBe(false)
       rerender(b, { wide: true })
@@ -1954,7 +1949,7 @@ describe('WorkspaceBrowser', () => {
         fireEvent.change(input, { target: { value: 'query' } })
         fireEvent.keyDown(input, { key: 'Escape' })
       } else fireEvent.click(document.body)
-      expect(motionEnabled()).toBe(true)
+      expect(motionEnabled()).toBe(false)
       expect(input.value).toBe('')
       expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('false')
       expect(screen.getByRole('button', { name: '添加工作区' })).toBe(add)

@@ -128,15 +128,6 @@
 }
 
 /* Flush hairline watched-video list (zero nested card cages). */
-.surfScroll,
-.peerScroll {
-  max-height: 480px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-  min-width: 0;
-}
-
 .surfList {
   list-style: none;
   margin: 0;
@@ -145,39 +136,6 @@
   flex-direction: column;
   border-top: 0.5px solid var(--dsw-alias-border-l1);
   min-width: 0;
-}
-
-.surfVirtualList {
-  position: relative;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  min-width: 0;
-}
-
-.peerVirtualList {
-  position: relative;
-  min-width: 0;
-}
-
-.surfVirtualRow,
-.peerVirtualRow {
-  position: absolute;
-  top: 0;
-  inset-inline: 0;
-  box-sizing: border-box;
-  width: 100%;
-}
-
-.surfVirtualList > .surfVirtualRow,
-.peerVirtualList > .peerVirtualRow {
-  padding: 12px 0;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-.surfVirtualList > .surfVirtualRow[data-last="true"],
-.peerVirtualList > .peerVirtualRow[data-last="true"] {
-  border-bottom: 0;
 }
 
 .surfRow {
@@ -229,17 +187,15 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  padding: 3px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  padding: 2px 4px;
+  border-radius: var(--dsw-radius-xs);
+  color: var(--dsw-alias-link);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .surfExternalLink:focus-visible {
@@ -304,8 +260,8 @@
 
   .surfExternalLink:hover {
     background: var(--dsw-alias-interactive-bg-hover);
-    border-color: var(--dsw-alias-border-l3);
-    color: var(--dsw-alias-label-primary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 }
 
@@ -330,4 +286,46 @@
   .surfExternalLink {
     transition: none;
   }
+}
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
+.surfScroll,
+.peerScroll {
+  max-height: 480px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  min-width: 0;
+}
+
+.surfVirtualList {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.peerVirtualList {
+  position: relative;
+  min-width: 0;
+}
+
+.surfVirtualRow,
+.peerVirtualRow {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.surfVirtualList > .surfVirtualRow,
+.peerVirtualList > .peerVirtualRow {
+  padding: 12px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.surfVirtualList > .surfVirtualRow[data-last="true"],
+.peerVirtualList > .peerVirtualRow[data-last="true"] {
+  border-bottom: 0;
 }

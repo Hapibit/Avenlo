@@ -1,10 +1,39 @@
-/** Rename dialog shared by Session menus, shortcuts, and title double-clicks. */
+/**
+ * The rename action: a `sidebar.workspaces.session.menu.item` row that raises
+ * the rename request, and the `shell.overlay` dialog entry that answers it.
+ * The dialog lives outside the row menu because the row unmounts with the
+ * menu; the browser raises the same request from a title double-click.
+ */
 import { useCallback, useRef, useState } from 'react'
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconEditOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
-  SessionRenameDialogInjected, SessionRenameDialogProps, SessionRenameTarget,
+  RenameSessionInjected, SessionMenuItemProps, SessionRenameDialogInjected, SessionRenameDialogProps, SessionRenameTarget,
 } from '../contract/slots.ts'
-import css from '../rows/WorkspaceBrowser.module.css'
+import actionsCss from '../WorkspaceActions.module.css'
+
+/**
+ * Menu row (order 200): ask for the rename dialog, seeded with the row's current title.
+ * @param props - owner share, menu open state, and the rename share.
+ * @returns the row, or nothing while the caller may not rename this Session.
+ */
+export function RenameSessionMenuItem({
+  sessionId, displayTitle, useMenuOpenState, useSessionAccess, requestSessionRename, t,
+}: SessionMenuItemProps<RenameSessionInjected>) {
+  const [, setMenuOpen] = useMenuOpenState()
+  const select = useCallback((): void => {
+    setMenuOpen(false)
+    requestSessionRename(sessionId, displayTitle)
+  }, [displayTitle, requestSessionRename, sessionId, setMenuOpen])
+  if (!useSessionAccess(sessionId, 'session/rename')) return null
+  return (
+    <MenuItemButton
+      icon={<IconEditOutlineRegular />}
+      onSelect={select}
+    >
+      {t('rename')}
+    </MenuItemButton>
+  )
+}
 
 /**
  * The `shell.overlay` entry: nothing while no rename is requested, otherwise
@@ -73,7 +102,7 @@ function RenameForm({ request, renameSession, onSettle, t }: {
       )}
     >
       <input
-        className={css.renameInput}
+        className={actionsCss.renameInput}
         value={draft}
         aria-label={t('field.sessionName')}
         data-modal-autofocus
@@ -89,7 +118,7 @@ function RenameForm({ request, renameSession, onSettle, t }: {
           }
         }}
       />
-      {error !== null && <div className={css.renameError} role="alert">{error}</div>}
+      {error !== null && <div className={actionsCss.renameError} role="alert">{error}</div>}
     </Modal>
   )
 }

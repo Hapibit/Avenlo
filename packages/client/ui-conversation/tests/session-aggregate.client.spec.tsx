@@ -243,6 +243,8 @@ describe('SessionAggregateCard five sections & event dispatches', () => {
       for (const section of ['outputs', 'subagents', 'memory', 'sources', 'knowledge']) {
         expect(view.container.querySelector(`[data-aggregate-section="${section}"]`)).not.toBeNull()
       }
+      // Subagent status dots belong to the pre-0.4 summary row.
+      expect(view.container.querySelector('[data-subagent-dot="running"]')).not.toBeNull()
       expect(view.getByLabelText('已索引 4 份资料')).toBeTruthy()
 
       fireEvent.click(view.getByLabelText('已索引 4 份资料'))
@@ -355,8 +357,6 @@ describe('InputBar voice hang-up action', () => {
       useLexicon: bindSnapshotSelector(shell.lexicon),
       useMenuLauncher: bindSnapshotSelector(createSnapshotStore<string | null>(null)),
       useVoiceActive: select => select(true),
-      useVoiceAvailable: select => select(true),
-      useVoiceHasError: select => select(false),
       stop: vi.fn(),
       hangUpVoice,
       t: makeTranslate(en, commonZh),

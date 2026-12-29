@@ -18,6 +18,7 @@ import {
   joinNonCompanionText, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
+import { hasPersonalFactRecallEvidence, personalFactRecallKeywords } from './personal-fact-query.ts'
 import { CORE_UPDATE_HEADER } from './prestep-token-budget.ts'
 import {
   buildPitfallGuidanceDelta, extractRecentlyFailedToolsFromMessages, filterCoreUpdateEntriesForActiveKbTurn,
@@ -397,16 +398,21 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
       const directHits = rawRecalledIds
         .map(id => store.getVisibleRecordIncludingHistorical(id, view))
         .filter((rec): rec is MemoryRecord => rec !== undefined)
+      const coreMatches = directHits.length === 0 || personalFactRecallKeywords(latestUserText).length > 0
+        ? matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
+        : []
+      const directHitIds = new Set(directHits.map(record => record.id))
       const gateHits = directHits.length > 0
-        ? directHits
-        : matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
+        ? [...directHits, ...coreMatches.filter(record => !directHitIds.has(record.id))]
+        : coreMatches
+      const personalFactEvidence = gateHits.some(record => hasPersonalFactRecallEvidence(record.text, latestUserText))
       const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
       const workspaceName = resolvePreStepWorkspaceName(store, view)
       const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
       const v3Enrichment = await runPreStepV3EnrichmentWithDeferredProspective({
         store, userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
         readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: agent.session.id, view,
-        recalledOutcome, ...pickDefined({ turnId, workspaceName }),
+        recalledOutcome, personalFactEvidence, ...pickDefined({ turnId, workspaceName }),
       })
       v3Block = v3Enrichment.block
       if (v3Enrichment.epistemic.status === 'LOW_EVIDENCE_ABSTAIN' || v3Enrichment.epistemic.status === 'FORGOTTEN_TOMBSTONE') {

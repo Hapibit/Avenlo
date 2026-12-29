@@ -181,16 +181,16 @@ export function CodeViewer(props: CodeViewerProps): ReactNode {
   return (
     <div className={css.renderer} data-code-viewer>
       <div className={css.toolbar}>
-        <span className={css.language}>{path === undefined ? undefined : languageForPath(path)}</span>
+        <span className={css.language}>{path === undefined ? t('editor') : languageForPath(path) ?? t('editor')}</span>
         <div className={css.actions}>
-          <Tooltip label={t('search')} shortcutKeys={findShortcut?.keys} side="bottom" portal>
+          <Tooltip label={t('search')} shortcutKeys={findShortcut?.keys} side="top" portal>
             <button type="button" className={css.action} aria-label={t('search')} aria-keyshortcuts={findShortcut?.aria}
               data-active={searchOpen || undefined}
               onClick={() => { editor.current?.toggleSearch() }}>
               <IconSearchOutlineRegular size={14} />
             </button>
           </Tooltip>
-          <Tooltip label={t(copyStatus)} side="bottom" portal>
+          <Tooltip label={t(copyStatus)} side="top" portal>
             <button type="button" className={css.action} aria-label={t(copyStatus)} onClick={() => {
               const instance = editor.current
               void writeClipboard(code).then((ok) => {

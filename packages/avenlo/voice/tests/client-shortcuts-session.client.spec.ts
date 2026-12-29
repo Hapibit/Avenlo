@@ -387,16 +387,16 @@ describe('voice client shortcuts and session resolution', () => {
     expect(skyStop).not.toHaveBeenCalled()
   })
 
-  it('reports phase=error as inactive with hasError=true, notifies subscribers, and isolates skydive errors', async () => {
+  it('reports phase=error as active, notifies subscribers, and keeps idle errors inactive', async () => {
     mounted = mountClient()
     const controls = mounted.ctx.get('composerVoiceControls')
     if (controls === undefined) throw new Error('Composer voice controls missing')
 
     const session = mounted.control.sessionOf('err-s')
     const stopSpy = vi.spyOn(session, 'stop').mockResolvedValue()
-    const history: [boolean, boolean][] = []
+    const history: boolean[] = []
     const unsubscribe = controls.subscribe(() => {
-      history.push([controls.isActive('err-s'), controls.hasError?.('err-s') ?? false])
+      history.push(controls.isActive('err-s'))
     })
 
     // Drive real phase='error' transition through handlePhaseEvent so owner.subscribeActivity fires.
@@ -406,33 +406,23 @@ describe('voice client shortcuts and session resolution', () => {
       Reflect.apply(handlePhase, session, ['error'])
     }
     expect(session.snapshot.phase).toBe('error')
-    expect(controls.isActive('err-s')).toBe(false)
-    expect(controls.hasError?.('err-s')).toBe(true)
-    expect(history.at(-1)).toEqual([false, true])
+    expect(controls.isActive('err-s')).toBe(true)
+    expect(history.at(-1)).toBe(true)
 
     await controls.hangUp('err-s')
-    expect(stopSpy).not.toHaveBeenCalled()
+    expect(stopSpy).toHaveBeenCalledOnce()
 
     session.dismissError()
     expect(controls.isActive('err-s')).toBe(false)
-    expect(controls.hasError?.('err-s')).toBe(false)
-    expect(history.at(-1)).toEqual([false, false])
+    expect(history.at(-1)).toBe(false)
 
-    // Idle session carrying an error string (e.g. CALL_STOP_UNCONFIRMED) also exposes hasError=true without being active.
+    // An idle session carrying an error string (e.g. CALL_STOP_UNCONFIRMED) is not an active call.
     const patchFn: unknown = Reflect.get(session, 'patch')
     expect(typeof patchFn).toBe('function')
     if (typeof patchFn === 'function') {
       Reflect.apply(patchFn, session, [{ phase: 'idle', error: 'mic denied', errorKind: 'media' }])
     }
     expect(controls.isActive('err-s')).toBe(false)
-    expect(controls.hasError?.('err-s')).toBe(true)
-
-    // Skydive-owned error is excluded from conversation voice controls.
-    if (typeof patchFn === 'function') {
-      Reflect.apply(patchFn, session, [{ phase: 'error', error: 'skydive fault', errorKind: 'signaling', errorOwner: 'skydive' }])
-    }
-    expect(controls.isActive('err-s')).toBe(false)
-    expect(controls.hasError?.('err-s')).toBe(false)
 
     unsubscribe()
   })

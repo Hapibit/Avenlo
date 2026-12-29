@@ -13,6 +13,8 @@ When upgrading from v0.2.3-alpha.2, several built-in rows move from `settings.ge
 
 Additive `settings.general.item` contributions remain supported. Language, appearance, and font preferences stay in that slot. Setting keys and persisted preference values do not change.
 
+Current Avenlo releases restore one flat General Settings column: group slots are no longer declared, and every row registers only in `settings.general.item`. Apply the migration below only on releases that still declare `settings.general.group`.
+
 ## Migration
 
 1. In your client plugin’s `ctx.slots.inject` and `ctx.slots.register` calls, change the target slot for each moved built-in row. Keep the row ID and your intentional shadowing `priority`:

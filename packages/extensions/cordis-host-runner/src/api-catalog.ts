@@ -7756,6 +7756,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['{RemoteError} validation, authorization, availability, cancellation, or subagent/model-selection-unconfirmed when the durable outcome is unknown.'],
       },
       {
+        signature: '@Remote({ name: \'continuationAvailability\', resources: { session: childSessionId => childSessionId } }) async continuationAvailability( childSessionId: SessionId, signal: AbortSignal, ): Promise<SubagentContinuationAvailability>',
+        description: 'Report whether one child Session currently has a live subagent tree root, authorized on the target Session by the Gateway. The read never restores or activates an Agent: a resident child answers from its Activation, and a cold child resolves its verified creation ancestry from persisted Sessions.',
+        parameters: [{ name: 'childSessionId', description: 'durable child Session id.' }, { name: 'signal', description: 'caller cancellation.' }],
+        returns: 'live-root availability and the durable tree-root id when resolved.',
+        throws: ['{RemoteError} `gateway/bad-request` for an empty id, `gateway/cancelled` on caller cancellation, or `gateway/internal`.'],
+      },
+      {
         signature: 'registerProvider(provider: SubagentProvider): () => void',
         description: 'Register a provider under its name. Registration is effect-scoped and HMR safe; removing a provider blocks new starts but does not revoke runs that were already returned to their holders. A provider that neither declares `continuable` nor implements `start` is rejected with UNSUPPORTED_CAPABILITY before registration.',
         parameters: [{ name: 'provider', description: 'the trusted provider implementation.' }],
@@ -17381,6 +17388,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SubagentCatalogRow',
     declaration: 'export type SubagentCatalogRow = {\n    readonly id: SessionId;\n    readonly activity: \'running\' | \'inactive\';\n} & KnownSubagentCatalogFields;',
+  },
+  {
+    name: 'SubagentContinuationAvailability',
+    declaration: 'export interface SubagentContinuationAvailability {\n    readonly treeRootAvailable: boolean;\n    readonly rootSessionId?: SessionId;\n}',
   },
   {
     name: 'SubagentDelivery',

@@ -333,7 +333,9 @@ export class ProactiveEngine {
           ...pickDefined({ pendingNoticeExpiryAt: pendingExpiry }),
         })
       },
-      () => this.evaluateTick().then(() => undefined),
+      () => this.evaluateTick().then(() => undefined, (error: unknown) => {
+        console.warn('pet: proactive wakeup tick failed:', error instanceof Error ? error.message : String(error))
+      }),
     )
     if (options.initialFeedbackState !== undefined) {
       this.hydrateFeedbackState(options.initialFeedbackState)
@@ -988,6 +990,8 @@ export class ProactiveEngine {
           const livePulse = this.readDesktopPulse() ?? pulse
           if ((livePulse.enabled && livePulse.paused) || this.readCompanionSnapshot()?.userSleeping === true) return
           emitOrDeferLateNightGrind(Math.max(nowMs, this.now()), freshSettings, livePulse, prevLastAnyEmitAt)
+        }, (error: unknown) => {
+          console.warn('pet: proactive late-night tier-b failed:', error instanceof Error ? error.message : String(error))
         })
         return false
       }
@@ -1013,11 +1017,17 @@ export class ProactiveEngine {
       for (const trigger of pulseTriggers) {
         if (!trigger.ready || !this.canEmitTierB(trigger.moment, nowMs, settings)) continue
         if (trigger.moment === 'afk-welcome') { this.hadAfkGap = false; this.afkReturnedAt = undefined }
-        void this.triggerTierB(trigger.moment, rootAgent, nowMs, settings, digestSelection)
+        void this.triggerTierB(trigger.moment, rootAgent, nowMs, settings, digestSelection).catch((error: unknown) => {
+          console.warn('pet: proactive pulse tier-b failed:', error instanceof Error ? error.message : String(error))
+        })
         return false
       }
     }
-    if (crossedDay && this.digestSurfacedDay !== dayKey) void this.evaluateTick()
+    if (crossedDay && this.digestSurfacedDay !== dayKey) {
+      void this.evaluateTick().catch((error: unknown) => {
+        console.warn('pet: proactive day-rollover tick failed:', error instanceof Error ? error.message : String(error))
+      })
+    }
     return false
   }
 
@@ -1237,18 +1247,12 @@ export class ProactiveEngine {
     const isAborted = (): boolean => ctrl.signal.aborted
     this.inFlightTierB = ctrl
 
-    const permit = await checkPetBackgroundLlmPermit({
-      ctx: this.ctx, agent, arbiter: this.resolveAttentionGate(), kind: 'pet-proactive',
-      sessionId: agent?.session.id ?? null, estimatedTokens: TIER_B_MAX_TOKENS, signal: ctrl.signal, nowMs,
-    })
-    if (!permit.allowed) {
-      if (this.inFlightTierB === ctrl) this.inFlightTierB = undefined
-      return 'skipped'
-    }
+    let permit: Awaited<ReturnType<typeof checkPetBackgroundLlmPermit>> | undefined
     let llmAttempts = 0, abortedPromptAttempts = 0, permitSettled = false
     let promptByMoment = '', completedText: string | undefined
     const settleOrReleasePermit = (outputText = completedText): void => {
-      if (permitSettled) return
+      const granted = permit
+      if (granted === undefined || permitSettled) return
       permitSettled = true
       const arbiter = this.resolveAttentionGate()
       if (llmAttempts > 0 && outputText !== undefined) {
@@ -1256,17 +1260,24 @@ export class ProactiveEngine {
         this.tierBTokensToday = settings.dailyMaxTokens > 0
           ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent)
           : (this.tierBTokensToday + spent)
-        recordPetBackgroundLlmUsage({ ctx: this.ctx, arbiter, tokens: spent, nowMs: this.now(), reservationId: permit.reservationId })
+        recordPetBackgroundLlmUsage({ ctx: this.ctx, arbiter, tokens: spent, nowMs: this.now(), reservationId: granted.reservationId })
       } else {
         if (abortedPromptAttempts > 0 && promptByMoment.length > 0) {
           const spent = estimateTokens(promptByMoment) * abortedPromptAttempts
           this.tierBTokensToday = settings.dailyMaxTokens > 0
             ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent) : (this.tierBTokensToday + spent)
         }
-        releasePetBackgroundLlmPermit({ ctx: this.ctx, arbiter, reservationId: permit.reservationId, nowMs: this.now() })
+        releasePetBackgroundLlmPermit({ ctx: this.ctx, arbiter, reservationId: granted.reservationId, nowMs: this.now() })
       }
     }
     try {
+      // Per-moment permit acquisition belongs to the guarded lifecycle: an arbitration failure
+      // must release the Tier B latch and the permit instead of wedging the engine forever.
+      permit = await checkPetBackgroundLlmPermit({
+        ctx: this.ctx, agent, arbiter: this.resolveAttentionGate(), kind: 'pet-proactive',
+        sessionId: agent?.session.id ?? null, estimatedTokens: TIER_B_MAX_TOKENS, signal: ctrl.signal, nowMs,
+      })
+      if (!permit.allowed) return 'skipped'
       if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       const companion = this.readCompanionSnapshot()
       const personaContext = this.readPersonaContext(agent?.session.id, nowMs, sessionLens), ambient = this.readAmbientNow()

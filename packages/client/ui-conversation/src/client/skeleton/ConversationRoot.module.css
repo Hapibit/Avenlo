@@ -163,8 +163,10 @@
   line-height: 18px;
 }
 
-button.crumb:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  button.crumb:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .crumbCurrent {
@@ -181,7 +183,7 @@ button.crumb:hover {
 }
 
 /* Consolidate the noisy subagent count pill into the right-hand Aggregated Context Card. */
-.headerActions :has(> button[aria-haspopup='tree']) {
+.headerActions [data-subagent-catalog] {
   display: none;
 }
 
@@ -253,7 +255,7 @@ button.crumb:hover {
   corner-shape: round;
   background: transparent;
   box-shadow: none;
-  color: rgb(104, 104, 110);
+  color: var(--dsw-alias-control-quiet-ink);
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -274,46 +276,26 @@ button.crumb:hover {
   border: 0;
 }
 
-.aggregateToggle:hover {
-  background: rgb(240, 240, 242);
-  box-shadow: none;
-  color: rgb(13, 13, 13);
-}
-
-:global(body[data-ds-dark-theme]) .aggregateToggle {
-  background: transparent;
-  box-shadow: none;
-  color: rgba(224, 228, 238, 0.86);
-}
-
-:global(body[data-ds-dark-theme]) .aggregateToggle:hover {
-  background: rgba(255, 255, 255, 0.09);
-  box-shadow: none;
-  color: rgb(255, 255, 255);
+@media (hover: hover) {
+  .aggregateToggle:hover {
+    background: var(--dsw-alias-control-quiet-hover-fill);
+    box-shadow: none;
+    color: var(--dsw-alias-control-quiet-hover-ink);
+  }
 }
 
 .aggregateToggleActive {
-  color: rgb(24, 24, 27);
+  color: var(--dsw-alias-control-active-ink);
   background: transparent;
   box-shadow: none;
 }
 
-:global(body[data-ds-dark-theme]) .aggregateToggleActive {
-  color: rgb(255, 255, 255);
-  background: transparent;
-  box-shadow: none;
-}
-
-.aggregateToggleActive:hover {
-  background: rgb(240, 240, 242);
-  color: rgb(13, 13, 13);
-  box-shadow: none;
-}
-
-:global(body[data-ds-dark-theme]) .aggregateToggleActive:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: rgb(255, 255, 255);
-  box-shadow: none;
+@media (hover: hover) {
+  .aggregateToggleActive:hover {
+    background: var(--dsw-alias-control-active-hover-fill);
+    color: var(--dsw-alias-control-active-hover-ink);
+    box-shadow: none;
+  }
 }
 
 .aggregateToggle:focus-visible {
@@ -329,7 +311,7 @@ button.crumb:hover {
   height: 6px;
   border-radius: 50%;
   corner-shape: round;
-  background: #7da4f8;
+  background: var(--dsw-alias-status-live-dot);
   box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base);
 }
 
@@ -449,8 +431,10 @@ button.crumb:hover {
   color: var(--dsw-alias-label-secondary);
 }
 
-.viewsMore:hover {
-  color: var(--dsw-alias-label-primary);
+@media (hover: hover) {
+  .viewsMore:hover {
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .viewsMoreActive { color: var(--dsw-alias-state-business-primary); }
@@ -541,9 +525,14 @@ button.crumb:hover {
   left: 4px;
 }
 
-.widthHandle:hover::after,
 .widthHandle[data-dragging]::after {
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .widthHandle:hover::after {
+    opacity: 1;
+  }
 }
 
 /* A drag starts above the composer band. Pointer capture keeps it active when
@@ -646,10 +635,20 @@ button.crumb:hover {
 }
 
 /* Keep the scrollbar thumb transparent when not hovered so no vertical line floats at
-   the chat/context-rail boundary even while the composer holds focus; hover restores body's l1 pair. */
-.scrollBody:not(:hover) {
-  --dsh-scrollbar-thumb: transparent;
-  --dsh-scrollbar-thumb-hover: transparent;
+   the chat/context-rail boundary even while the composer holds focus; hover restores body's l1 pair.
+   Devices that cannot hover have no hover state to leave, so the quiet pair is always in force. */
+@media (hover: hover) {
+  .scrollBody:not(:hover) {
+    --dsh-scrollbar-thumb: transparent;
+    --dsh-scrollbar-thumb-hover: transparent;
+  }
+}
+
+@media (hover: none) {
+  .scrollBody {
+    --dsh-scrollbar-thumb: transparent;
+    --dsh-scrollbar-thumb-hover: transparent;
+  }
 }
 
 /* The bar also stops 2px short of the scroller's ends, matching its 2px edge

@@ -503,9 +503,9 @@ describe('standalone export & source copy helpers and ExplainWidgetCard overflow
       }))
     })
 
-    // Zero extra buttons cluttering the card header: only expand and overflow trigger (reset lives inside More menu)
+    // Zero extra buttons cluttering the card header: only expand, reset, and overflow trigger
     const headerButtons = Array.from(container.querySelectorAll('div[data-avenlo-explain-card="ready"] > div:first-child button'))
-    expect(headerButtons.length).toBe(2)
+    expect(headerButtons.length).toBe(3)
 
     const moreBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-more]')
     expect(moreBtn).not.toBeNull()

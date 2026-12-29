@@ -59,7 +59,7 @@ async function fixture(
   ctx.provide('locale', new LocaleRuntime(ctx))
   await ctx.plugin(SlotRegistry)
   ctx.slots.register({ name: 'root', children: {
-    'settings.general.group.data.item': { kind: 'list', scope: 'root' },
+    'settings.general.item': { kind: 'list', scope: 'root' },
     'shell.overlay': { kind: 'list', scope: 'root' },
   } } as never, () => null)
   return { ctx, unmount, refresh }
@@ -70,7 +70,7 @@ function importFace(value: Record<string, unknown>): asserts value is Record<str
 }
 
 function injected(ctx: Context): DeepseekChatImportInjected {
-  const entry = ctx.slots.entries('settings.general.group.data.item')[0]
+  const entry = ctx.slots.entries('settings.general.item')[0]
   assert(entry !== undefined && typeof entry.inject === 'function')
   const face = entry.inject()
   importFace(face)
@@ -84,9 +84,9 @@ const answer = (value: UploadAnswer) => { upload.answer = value }
 it('uploads within the limit, refreshes the Session list, and withdraws both contributions', async () => {
   const b = await fixture()
   const dispose = await mountImport(b.ctx, contribution)
-  expect(b.ctx.slots.spec('settings.general.group.data.item')).toEqual({ kind: 'list', scope: 'root' })
+  expect(b.ctx.slots.spec('settings.general.item')).toEqual({ kind: 'list', scope: 'root' })
   // Order 92 places the row after the Session-log upload row (90) of the Data management group.
-  expect(b.ctx.slots.entries('settings.general.group.data.item').map(entry => [entry.options.id, entry.options.order, entry.locale]))
+  expect(b.ctx.slots.entries('settings.general.item').map(entry => [entry.options.id, entry.options.order, entry.locale]))
     .toEqual([['deepseek-chat-import', 92, 'deepseekChatImport']])
   answer({ ok: true, value: RESULT })
   expect(await run(b.ctx)).toEqual({ ok: true, result: RESULT })
@@ -94,7 +94,7 @@ it('uploads within the limit, refreshes the Session list, and withdraws both con
   expect(b.refresh).toHaveBeenCalledOnce()
   expect(b.ctx.locale.bind('deepseekChatImport')('settings.title')).toBe('Import DeepSeek chats')
   await dispose()
-  expect(b.ctx.slots.entries('settings.general.group.data.item')).toEqual([])
+  expect(b.ctx.slots.entries('settings.general.item')).toEqual([])
   expect(b.unmount).toHaveBeenCalledOnce()
 })
 
@@ -159,9 +159,9 @@ it('loads the browser entry through its generated Remote contribution', async ()
   expect(browser.inject).toEqual(inject)
   const fiber = b.ctx.plugin({ inject: [...browser.inject], apply: browser.apply })
   await fiber
-  expect(b.ctx.slots.entries('settings.general.group.data.item')).toHaveLength(1)
+  expect(b.ctx.slots.entries('settings.general.item')).toHaveLength(1)
   await fiber.dispose()
-  expect(b.ctx.slots.entries('settings.general.group.data.item')).toEqual([])
+  expect(b.ctx.slots.entries('settings.general.item')).toEqual([])
   expect(b.unmount).toHaveBeenCalledOnce()
 })
 

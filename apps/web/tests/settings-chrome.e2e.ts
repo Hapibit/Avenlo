@@ -73,7 +73,7 @@ describe('web e2e: settings modal and General preferences', () => {
       if (await dialog.isVisible()) await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
     })
-    const trigger = page.getByRole('button', { name: '账号菜单', exact: true })
+    const trigger = page.getByRole('button', { name: '设置与帮助', exact: true })
     expect(await trigger.getAttribute('aria-haspopup')).toBe('menu')
     expect(await trigger.getAttribute('aria-expanded')).toBe('false')
     await trigger.click()
@@ -82,11 +82,25 @@ describe('web e2e: settings modal and General preferences', () => {
     const dialog = page.getByRole('dialog', { name: '设置' })
     await dialog.waitFor({ timeout: 10_000 })
     expect(await trigger.getAttribute('aria-expanded')).toBe('false')
-    const panelBox = await dialog.boundingBox()
-    const optionsBox = await dialog.locator('[class*="_options"]').boundingBox()
-    const firstSectionBox = await dialog.getByRole('navigation').getByRole('button').first().boundingBox()
-    expect(optionsBox!.y - panelBox!.y).toBe(54)
-    expect(firstSectionBox!.y - panelBox!.y).toBe(64)
+    // The restored old shell: 880x800 panel, 204px nav rail, 48px content header.
+    // Wait out the panel entrance scale before reading the resting geometry.
+    const geometry = async () => {
+      const panel = await dialog.boundingBox()
+      const nav = await dialog.getByRole('navigation').boundingBox()
+      const options = await dialog.locator('[class*="_options"]').boundingBox()
+      const first = await dialog.getByRole('navigation').getByRole('button').first().boundingBox()
+      if (panel === null || nav === null || options === null || first === null) return null
+      return {
+        panelWidth: panel.width,
+        panelHeight: panel.height,
+        navWidth: nav.width,
+        optionsTop: options.y - panel.y,
+        firstSectionTop: first.y - panel.y,
+      }
+    }
+    await expect.poll(geometry, { timeout: 5_000 }).toEqual({
+      panelWidth: 880, panelHeight: 800, navWidth: 204, optionsTop: 48, firstSectionTop: 56,
+    })
     const lastSection = dialog.getByRole('navigation').getByRole('button').last()
     await lastSection.focus()
     await page.keyboard.press('Tab')
@@ -253,8 +267,8 @@ describe('web e2e: settings modal and General preferences', () => {
     expect(Math.round(optionsBox!.width)).toBe(390)
     expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 
-    // Tapping a cell swaps the page, and a General row keeps its label and
-    // control on one line rather than stacking.
+    // Tapping a cell swaps the page; at phone width the restored pre-0.4 row
+    // CSS stacks a General control below its label instead of sharing one line.
     await cells.nth(1).click()
     await expect.poll(() => cells.nth(1).getAttribute('aria-current')).toBe('true')
     await expect.poll(() => dialog.getByText('会话默认权限', { exact: true }).count()).toBe(0)
@@ -265,12 +279,14 @@ describe('web e2e: settings modal and General preferences', () => {
     const controlBox = await dialog.getByRole('button', { name: '工作区内修改' }).boundingBox()
     expect(controlBox).not.toBeNull()
     expect(permissionBox).not.toBeNull()
-    expect(controlBox!.y).toBeLessThan(permissionBox!.y + permissionBox!.height)
+    expect(controlBox!.y).toBeGreaterThanOrEqual(permissionBox!.y + permissionBox!.height)
+    expect(Math.abs(controlBox!.x - permissionBox!.x)).toBeLessThan(1)
 
-    // Below the 360px container width the three Appearance cubes stack.
+    // The restored pre-0.4 phone rule keeps the three Appearance cubes on one
+    // row, flexing each to a third of the row width instead of stacking.
     const cubes = dialog.getByRole('button', { name: /浅色|深色|跟随系统/ })
     const cubeBoxes = await cubes.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top))
-    expect(new Set(cubeBoxes.map(top => Math.round(top))).size).toBe(3)
+    expect(new Set(cubeBoxes.map(top => Math.round(top))).size).toBe(1)
 
     await cells.first().focus()
     for (let index = 1; index < await cells.count(); index += 1) {
@@ -292,15 +308,17 @@ describe('web e2e: settings modal and General preferences', () => {
     expect(await active.evaluate(el => el === document.activeElement)).toBe(true)
 
     const close = dialog.getByRole('button', { name: '关闭', exact: true })
-    const closeBox = await close.boundingBox()
-    expect(closeBox!.width).toBe(28)
-    expect(closeBox!.x).toBeGreaterThanOrEqual(0)
-    expect(closeBox!.y).toBeGreaterThanOrEqual(0)
-    expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual(390)
-    expect(closeBox!.y + closeBox!.height).toBeLessThanOrEqual(844)
+    // The restored old mobile header places a 40px close control 8px from the
+    // phone viewport's top-right corner; wait out the panel entrance scale.
+    await expect.poll(async () => {
+      const box = await close.boundingBox()
+      return box === null ? null : {
+        x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height),
+      }
+    }, { timeout: 5_000 }).toEqual({ x: 342, y: 8, width: 40, height: 40 })
     await close.click()
     await dialog.waitFor({ state: 'hidden' })
-    const trigger = phone.getByRole('button', { name: '账号菜单', exact: true })
+    const trigger = phone.getByRole('button', { name: '设置与帮助', exact: true })
     await expect.poll(() => trigger.evaluate(el => el === document.activeElement)).toBe(true)
 
     expect(console.pageErrors).toEqual([])
@@ -420,7 +438,7 @@ describe('web e2e: settings modal and General preferences', () => {
       })
       expect(state).toEqual({
         attr: true,
-        background: 'rgb(21, 21, 23)',
+        background: 'rgb(37, 38, 41)',
         colorScheme: 'dark',
       })
     } finally {
@@ -844,7 +862,7 @@ describe('web e2e: settings modal and General preferences', () => {
     await page.reload({ waitUntil: 'load' })
     await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
     acknowledgeReloadConnectionLoss(tripwire, warningStart)
-    const enTrigger = page.getByRole('button', { name: 'Account menu' })
+    const enTrigger = page.getByRole('button', { name: 'Settings & Help' })
     await enTrigger.waitFor({ timeout: 10_000 })
 
     // A Chinese browser on another port still receives the explicit English

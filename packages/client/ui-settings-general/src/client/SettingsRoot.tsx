@@ -63,12 +63,17 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
   const titleId = useId()
 
   const panel = useRef<HTMLDivElement>(null)
+  const optionsRef = useRef<HTMLDivElement>(null)
   const navButtons = useRef(new Map<string, HTMLButtonElement>())
   useModalLayer(panel, true, onClose)
 
   useEffect(() => {
     if (active === undefined) return
     scrollNavCellIntoView(navButtons.current.get(active))
+  }, [active])
+
+  useLayoutEffect(() => {
+    if (optionsRef.current !== null) optionsRef.current.scrollTop = 0
   }, [active])
 
   // Portalled beside #root like the Modal primitive: a covering surface mounted
@@ -78,12 +83,9 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
     <div className={css.overlay} role="presentation">
       <div className={css.mask} aria-hidden="true" onClick={onClose} />
       <div ref={panel} tabIndex={-1} data-shortcut-modal="settings" className={css.panel} role="dialog" aria-modal="true" aria-labelledby={titleId}>
-        {/* The four seats stay direct children of the panel and take their
-            places from its grid: title and header share the first row, the
-            navigation and the active section the second. */}
-        <div className={css.navTitle} id={titleId} tabIndex={-1}
-          data-modal-autofocus={active === undefined ? '' : undefined}>{renderSlot('settings.header', {})}</div>
         <nav className={css.nav}>
+          <div className={css.navTitle} id={titleId} tabIndex={-1}
+            data-modal-autofocus={active === undefined ? '' : undefined}>{renderSlot('settings.header', {})}</div>
           <div className={css.navList}>
             {rows.map(row => (
               <button
@@ -109,19 +111,17 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
             ))}
           </div>
         </nav>
-        <div className={css.header}>
-          <div className={css.actions}>{renderSlot('settings.action', {})}</div>
-          <button type="button" className={css.close} onClick={onClose}>
-            <IconCloseOutlineRegular size={14} />
-            <span className={css.hiddenLabel}>{renderSlot('settings.close', {})}</span>
-          </button>
-        </div>
-        <div className={css.options}>
-          {active !== undefined && (
-            <div key={active} className={css.sectionStage}>
-              {renderFactorySlot('settings.section.view', { id: active, close: onClose })}
-            </div>
-          )}
+        <div className={css.content}>
+          <div className={css.header}>
+            <div className={css.actions}>{renderSlot('settings.action', {})}</div>
+            <button type="button" className={css.close} onClick={onClose}>
+              <IconCloseOutlineRegular size={14} />
+              <span className={css.hiddenLabel}>{renderSlot('settings.close', {})}</span>
+            </button>
+          </div>
+          <div ref={optionsRef} className={css.options}>
+            {active !== undefined && renderFactorySlot('settings.section.view', { id: active, close: onClose })}
+          </div>
         </div>
       </div>
     </div>

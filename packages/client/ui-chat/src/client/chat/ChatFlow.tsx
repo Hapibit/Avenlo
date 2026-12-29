@@ -1,5 +1,5 @@
 /** Ordered Chat rows, local echoes, and running status share the flow slot's parent. */
-import { memo, type ReactElement } from 'react'
+import { memo, useMemo, type ReactElement } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
@@ -27,7 +27,7 @@ export const ChatFlow = memo(function ChatFlow({
   entries, pendingInputs, lastInputTurn, deferCollapse,
   useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
   useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
-  cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
+  cwd, openFile, inspectCall, inspectRequest, forkAt, resendPrompt, editPrompt, loadImage,
 }: ChatFlowSlotProps) {
   const nodeStore = useChat(snapshot => snapshot.nodes)
   const running = useSession(snapshot => snapshot.running)
@@ -44,12 +44,16 @@ export const ChatFlow = memo(function ChatFlow({
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
   const holding = !running && latestTurnOpen
-  const seatProps = {
+  const seatProps = useMemo(() => ({
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
-    cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
-  }
-  const rows = entries.map((entry) => {
+    cwd, openFile, inspectCall, inspectRequest, forkAt, resendPrompt, editPrompt, loadImage,
+  }), [
+    nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
+    useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
+    cwd, openFile, inspectCall, inspectRequest, forkAt, resendPrompt, editPrompt, loadImage,
+  ])
+  const rows = useMemo(() => entries.map((entry) => {
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
@@ -60,7 +64,7 @@ export const ChatFlow = memo(function ChatFlow({
       default:
         return assertNever(entry)
     }
-  })
+  }), [entries, seatProps, useChatGroup, useGroupHeaderAction])
   // Transcript echoes open the running Turn and precede the status; steering
   // and Inbox echoes follow it, so the status stays on the running Turn's tail.
   // The first transcript echo opens the next Turn, whose first claim takes the
@@ -84,15 +88,17 @@ export const ChatFlow = memo(function ChatFlow({
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   // An empty opening control follows the echoes that lead its Turn.
   // All rows share this keyed list so inserting the control keeps the echoes mounted.
+  let orderedRows = rows
   if (node?.kind === 'turn-process' && node.location.kind === 'turn'
     && node.location.turn.status === 'open' && node.location.turn.turn !== lastInputTurn) {
-    rows.splice(rows.length - 1, 0, ...leadingRows.splice(0))
+    orderedRows = rows.slice()
+    orderedRows.splice(orderedRows.length - 1, 0, ...leadingRows.splice(0))
   }
   // Rows enter before the keyed status and echoes after it, so React never moves its DOM node. The
   // running bit and the Turn's end arrive separately: after the bit clears, an open latest Turn keeps
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
-    ...rows, ...leadingRows, ...openingRows,
+    ...orderedRows, ...leadingRows, ...openingRows,
     ...running || holding ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
       holding={holding} t={t} />] : [],
     ...pendingRows,

@@ -8,7 +8,7 @@ import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-c
  */
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { allowAllAccess } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SidebarRootComponentProps, SidebarSectionOwnerProps } from '../src/client/contract/slots.ts'
 import { SidebarRoot } from '../src/client/SidebarRoot.tsx'
@@ -31,6 +31,7 @@ const useSessionStatus: SidebarRootComponentProps['useSessionStatus'] = selector
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
 })
 
 /**
@@ -96,21 +97,34 @@ function movePointerOver(target: Element, x: number, y: number): void {
 }
 
 describe('SidebarRoot pointer-revealed scrollbars', () => {
-  it('draws them only while the pointer is inside', () => {
+  it('draws them only while the pointer is inside, and lingers on the way out', () => {
+    vi.useFakeTimers()
     const { column, quiet } = mountColumn()
     // At rest — the pointer has never been over the column — the bars are off.
     expect(quiet()).toBe(true)
     movePointer(column, 'in')
     expect(quiet()).toBe(false)
-    // The quiet state applies on the leave itself; its stylesheet owns the
-    // delay and fade (scrollbar-quiet-styles.client.spec.ts).
     movePointer(column, 'out')
+    // The linger: still drawn just before the window closes, gone just after.
+    act(() => { vi.advanceTimersByTime(1999) })
+    expect(quiet()).toBe(false)
+    act(() => { vi.advanceTimersByTime(1) })
     expect(quiet()).toBe(true)
+  })
+
+  it('cancels a pending hide when the pointer comes back', () => {
+    vi.useFakeTimers()
+    const { column, quiet } = mountColumn()
     movePointer(column, 'in')
+    movePointer(column, 'out')
+    act(() => { vi.advanceTimersByTime(1000) })
+    movePointer(column, 'in')
+    act(() => { vi.advanceTimersByTime(5000) })
     expect(quiet()).toBe(false)
   })
 
   it('follows the column box while the pointer is over a descendant overlay', () => {
+    vi.useFakeTimers()
     // ui-settings renders its full-viewport panel as a fixed-position
     // DESCENDANT of the column, so DOM containment reports the pointer as
     // still inside while it is visually somewhere else entirely.
@@ -119,10 +133,15 @@ describe('SidebarRoot pointer-revealed scrollbars', () => {
     if (overlay === null) throw new Error('region not rendered')
     movePointer(column, 'in')
     movePointerOver(overlay, COLUMN_WIDTH + 400, 300)
+    act(() => { vi.advanceTimersByTime(2000) })
     expect(quiet()).toBe(true)
+    movePointer(column, 'in')
     movePointerOver(overlay, COLUMN_WIDTH - 10, COLUMN_HEIGHT - 10)
+    act(() => { vi.advanceTimersByTime(5000) })
     expect(quiet()).toBe(false)
+    movePointer(column, 'out')
     movePointerOver(overlay, 10, COLUMN_HEIGHT + 10)
+    act(() => { vi.advanceTimersByTime(2000) })
     expect(quiet()).toBe(true)
   })
 })

@@ -55,41 +55,41 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
       const { props } = pageFixture({ setProactiveSettings })
       render(<PetPage {...props} />)
 
-      const desktopWatchSwitch = screen.getByRole('switch', { name: zh.desktopWatchEnabled }) as HTMLButtonElement
+      const desktopWatchBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.desktopWatchEnabled })
       const warehouseInput = screen.getByPlaceholderText('默认：文档\\Avenlo大肥鱼仓库') as HTMLInputElement
-      const edgePeekSwitch = screen.getByRole('switch', { name: zh.edgePeekEnabled }) as HTMLButtonElement
-      const supervisorSwitch = screen.getByRole('switch', { name: zh.windowSupervisorEnabled }) as HTMLButtonElement
+      const edgePeekBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.edgePeekEnabled })
+      const supervisorBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.windowSupervisorEnabled })
 
-      expect(desktopWatchSwitch.getAttribute('aria-checked')).toBe('false')
+      expect(desktopWatchBox.checked).toBe(false)
       expect(warehouseInput.value).toBe('')
-      expect(edgePeekSwitch.getAttribute('aria-checked')).toBe('false')
-      expect(supervisorSwitch.getAttribute('aria-checked')).toBe('false')
+      expect(edgePeekBox.checked).toBe(false)
+      expect(supervisorBox.checked).toBe(false)
 
-      await act(async () => { fireEvent.click(desktopWatchSwitch) })
+      await act(async () => { fireEvent.click(desktopWatchBox) })
       await waitFor(() => {
         expect(setProactiveSettings).toHaveBeenCalledWith(
           { petId: 'avenlo-pet', desktopWatchEnabled: true },
           expect.any(AbortSignal),
         )
-        expect(desktopWatchSwitch.getAttribute('aria-checked')).toBe('true')
+        expect(desktopWatchBox.checked).toBe(true)
       })
 
-      await act(async () => { fireEvent.click(edgePeekSwitch) })
+      await act(async () => { fireEvent.click(edgePeekBox) })
       await waitFor(() => {
         expect(setProactiveSettings).toHaveBeenCalledWith(
           { petId: 'avenlo-pet', edgePeekEnabled: true },
           expect.any(AbortSignal),
         )
-        expect(edgePeekSwitch.getAttribute('aria-checked')).toBe('true')
+        expect(edgePeekBox.checked).toBe(true)
       })
 
-      await act(async () => { fireEvent.click(supervisorSwitch) })
+      await act(async () => { fireEvent.click(supervisorBox) })
       await waitFor(() => {
         expect(setProactiveSettings).toHaveBeenCalledWith(
           { petId: 'avenlo-pet', windowSupervisorEnabled: true },
           expect.any(AbortSignal),
         )
-        expect(supervisorSwitch.getAttribute('aria-checked')).toBe('true')
+        expect(supervisorBox.checked).toBe(true)
       })
 
       await act(async () => {
@@ -113,7 +113,7 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     }
   })
 
-  it('disables desktop-only controls including ambientSightEnabled and voiceHotkey in web carrier mode', async () => {
+  it('exposes the opt-in ambientSightEnabled toggle and labels desktop-only areas in web carrier mode', async () => {
     const setProactiveSettings = vi.fn<NonNullable<PetPageProps['setProactiveSettings']>>(async req => ({
       ok: true,
       enabled: true,
@@ -135,20 +135,26 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     props.isWebCarrier = true
     render(<PetPage {...props} />)
 
-    // Web carrier summarizes desktop-only capabilities in a single flat section without <details>
-    const desktopOnlyNodes = [...document.querySelectorAll<HTMLElement>('[data-pet-desktop-only="true"]')]
-    expect(desktopOnlyNodes).toHaveLength(1)
-    expect(desktopOnlyNodes[0]?.tagName).toBe('SECTION')
-    expect(screen.getAllByText(zh.webDesktopOnlyBadge)).toHaveLength(1)
-    expect(screen.getByText(zh.webDesktopOnlySummaryTitle)).toBeTruthy()
-    expect(screen.getByText(zh.webDesktopOnlySummaryBody)).toBeTruthy()
-    expect(screen.queryByRole('button', { name: zh.voiceHotkeyLabel })).toBeNull()
-    expect(screen.queryByRole('switch', { name: zh.ambientSightEnabled })).toBeNull()
-    expect(screen.queryByRole('switch', { name: zh.desktopWatchEnabled })).toBeNull()
-    expect(screen.queryByPlaceholderText('默认：文档\\Avenlo大肥鱼仓库')).toBeNull()
-    expect(screen.queryByRole('switch', { name: zh.edgePeekEnabled })).toBeNull()
-    expect(screen.queryByRole('switch', { name: zh.windowSupervisorEnabled })).toBeNull()
-    expect(setProactiveSettings).not.toHaveBeenCalled()
+    // Desktop-only sections start collapsed in Web carrier mode for denoising and carry desktop-only badges
+    const desktopOnlyNodes = [...document.querySelectorAll<HTMLDetailsElement>('details[data-pet-desktop-only="true"]')]
+    expect(desktopOnlyNodes.length).toBeGreaterThanOrEqual(2)
+    expect(desktopOnlyNodes.every(el => ! el.open)).toBe(true)
+    expect(screen.getAllByText(zh.webDesktopOnlyBadge).length).toBeGreaterThanOrEqual(2)
+
+    // Expanding the desktop interaction disclosure reveals the lightweight desktop sensing toggle
+    const desktopInteractionSummary = screen.getByText(zh.desktopInteractionTitle).closest('summary')!
+    fireEvent.click(desktopInteractionSummary)
+    const ambientBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.ambientSightEnabled })
+    expect(ambientBox.checked).toBe(false)
+
+    await act(async () => { fireEvent.click(ambientBox) })
+    await waitFor(() => {
+      expect(setProactiveSettings).toHaveBeenCalledWith(
+        { petId: 'avenlo-pet', ambientSightEnabled: true },
+        expect.any(AbortSignal),
+      )
+      expect(ambientBox.checked).toBe(true)
+    })
 
     // Fallback prefillComposerFromExplainDraft MUST NOT clobber a Lexical composer input's raw DOM textContent
     const card = document.createElement('div')
@@ -186,17 +192,17 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
     expect(screen.getByRole('button', { name: zh.save })).toBeTruthy()
   })
 
-  it('keeps clickSound editable while collapsing desktop-only settings into one summary in web carrier mode', () => {
+  it('keeps clickSound editable while labeling desktop-only settings in web carrier mode', () => {
     const { props } = pageFixture({ desktopAvailable: true, isWebCarrier: true })
     render(<PetPage {...props} />)
 
-    const clickSound = screen.getByRole('switch', { name: zh.clickSound }) as HTMLButtonElement
+    const clickSound = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.clickSound })
     expect(clickSound.disabled).toBe(false)
-    expect(clickSound.closest('[data-pet-desktop-only="true"]')).toBeNull()
 
-    expect(screen.queryByRole('switch', { name: zh.systemNotify })).toBeNull()
-    expect(screen.queryByRole('switch', { name: zh.lockScreen })).toBeNull()
-    expect(document.querySelectorAll('[data-pet-desktop-only="true"]')).toHaveLength(1)
-    expect(document.querySelector('[data-pet-desktop-only="true"]')?.querySelectorAll('details')).toHaveLength(0)
+    expect(screen.getByRole('checkbox', { name: zh.systemNotify })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toBeTruthy()
+    const desktopOnlyDetails = [...document.querySelectorAll<HTMLDetailsElement>('details[data-pet-desktop-only="true"]')]
+    expect(desktopOnlyDetails).toHaveLength(4)
+    expect(desktopOnlyDetails.every(el => ! el.open)).toBe(true)
   })
 })

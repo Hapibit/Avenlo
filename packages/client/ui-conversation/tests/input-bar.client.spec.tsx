@@ -56,6 +56,7 @@ const SCTX = {} as Context
 const SID = 's1' as SessionId
 const CONTINUABLE_CHILD = {
   address: { parentSessionId: 'parent' as SessionId, childSessionId: SID, mode: 'continuable' as const },
+  treeRootAvailable: true,
 }
 
 function snapshotOf(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
@@ -120,8 +121,6 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   voiceActive?: boolean
-  voiceAvailable?: boolean
-  voiceHasError?: boolean
   hangUpVoice?: () => Promise<void>
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
   /** The page's `useMobile` answer (absent = a desktop device). */
@@ -181,6 +180,7 @@ function bench(over?: BenchOptions) {
   const menuLauncher = createSnapshotStore<string | null>(over?.commandMenuOpen === true ? 'command' : null)
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
+  const voiceActive = createSnapshotStore(over?.voiceActive ?? false)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
     slotCalls.push({ key, owner })
@@ -242,9 +242,7 @@ function bench(over?: BenchOptions) {
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
-    useVoiceActive: bindSnapshotSelector(createSnapshotStore(over?.voiceActive ?? false)),
-    useVoiceAvailable: bindSnapshotSelector(createSnapshotStore(over?.voiceAvailable ?? false)),
-    useVoiceHasError: bindSnapshotSelector(createSnapshotStore(over?.voiceHasError ?? false)),
+    useVoiceActive: bindSnapshotSelector(voiceActive),
     stop,
     hangUpVoice: over?.hangUpVoice,
     // Mirrors the real lookup chain (conversation namespace, then common).
@@ -263,10 +261,10 @@ function bench(over?: BenchOptions) {
   const view = render(<InputBar {...props} />)
   const textarea = view.container.querySelector<HTMLDivElement>('[data-composer-input]')!
   const sendableDraft = (over?.draft?.trim() ?? '') !== '' || (over?.attachments?.length ?? 0) > 0
-  // Ordinary Sessions and continuable children share one primary seat: Stop
-  // on an empty or blocked running draft, Send on actionable input.
+  // A running ordinary Session uses the primary seat for Stop on an empty or
+  // blocked draft; a continuable child keeps Send beside an independent Stop.
   const steeringAvailable = over?.subagent === undefined || over.subagent.address.mode === 'continuable'
-  const primaryStops = over?.running === true && steeringAvailable
+  const primaryStops = over?.running === true && over.subagent === undefined
     && (!sendableDraft || over.blocked !== undefined)
   // A running steer-capable composer (ordinary session or continuable child)
   // labels Send by the delivery mode it performs over a plain message draft;
@@ -274,7 +272,8 @@ function bench(over?: BenchOptions) {
   // upload, and `/` command lines keep plain Send. The mirror models
   // plain-phase drafts only: cases that claim a command or freeze the machine
   // query the DOM directly.
-  const composerLocked = over?.disabled === true || over?.inert === true || over?.blocked !== undefined
+  const parentOffline = over?.subagent?.address.mode === 'continuable' && over.subagent.treeRootAvailable !== true
+  const composerLocked = over?.disabled === true || over?.inert === true || over?.blocked !== undefined || parentOffline
   const uploadsPending = (over?.attachments ?? []).some(attachment => attachment.kind === 'file'
     ? over?.fileUploads?.[attachment.id]?.status !== 'ready'
     : over?.fileUploads?.[attachment.id] !== undefined && over.fileUploads[attachment.id]?.status !== 'ready')
@@ -293,7 +292,7 @@ function bench(over?: BenchOptions) {
   const button = view.container.querySelector<HTMLButtonElement>(`button[aria-label="${primaryLabel}"]`)!
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
-    view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
+    view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls, voiceActive,
     menuLauncher, busyEnter, stopShortcut, retry, resumeQueue,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
@@ -314,6 +313,13 @@ it('offers the play action only for an empty, idle composer with an eligible fai
   await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
   expect(b.sink.mock.calls[0]?.[0]).toBe('A new instruction')
   expect(b.retry).toHaveBeenCalledOnce()
+})
+
+it('keeps the pre-0.4 thin up-arrow artwork on the Send button', () => {
+  const { button } = bench()
+  const svg = button.querySelector('svg')
+  expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24')
+  expect(svg?.querySelector('path')?.getAttribute('d')).toBe('M12 19V5.5M6.5 11 12 5.5 17.5 11')
 })
 
 it.each([
@@ -978,14 +984,15 @@ describe('Enter semantics', () => {
       queue: [row('q-1')],
       subagent: {
         address: { parentSessionId: 'parent' as SessionId, childSessionId: SID, mode: 'continuable' },
+        treeRootAvailable: true,
       },
     }).placeholder).toBe('Cmd/Ctrl+Enter 插话发送全部排队消息')
   })
 
   it('keeps the owning placeholder or ordinary guidance when whole-queue steering is unavailable', () => {
-    expect(bench({ running: true }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
-    expect(bench({ queue: [row('q-1')] }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
-    expect(bench({ running: true, queue: [row('q-1')], draft: '消息' }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    expect(bench({ running: true }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    expect(bench({ queue: [row('q-1')] }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
+    expect(bench({ running: true, queue: [row('q-1')], draft: '消息' }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
     expect(bench({
       running: true,
       queue: [row('q-1')],
@@ -997,7 +1004,7 @@ describe('Enter semantics', () => {
       running: true,
       queue: [row('q-1')],
       commandMenuOpen: true,
-    }).placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    }).placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
     // The steer hint intentionally outranks the plan placeholder: while it
     // shows, the whole-queue gesture is genuinely available in plan mode.
     expect(bench({
@@ -1096,6 +1103,7 @@ describe('Enter semantics', () => {
         childSessionId: SID,
         mode: 'continuable' as const,
       },
+      treeRootAvailable: true,
     }
     const childSteerQueue = vi.fn()
     const child = bench({ running: true, subagent, queue: [row('q-1')], steerQueue: childSteerQueue })
@@ -1235,7 +1243,10 @@ describe('running and lock semantics', () => {
     try {
       const { view, stopShortcut } = bench({
         running: true,
-        subagent: { address: { parentSessionId: 'parent' as SessionId, childSessionId: SID, mode: 'continuable' } },
+        subagent: {
+          address: { parentSessionId: 'parent' as SessionId, childSessionId: SID, mode: 'continuable' },
+          treeRootAvailable: true,
+        },
         t: makeTranslate(messages, {}),
       })
       const stop = view.getByRole('button', { name: label })
@@ -1545,27 +1556,49 @@ describe('running and lock semantics', () => {
     expect(ctrl.sink).toHaveBeenCalledWith('also queue', [], 'queue', expect.any(AbortSignal), expect.any(Function))
   })
 
-  it('running continuable subagent uses the ordinary Stop/Send primary seat', async () => {
+  it.each(['queue', 'steer'] as const)('keeps Stop alongside %s without submitting or clearing a draft', (busyEnter) => {
+    const { view, shell, stop, sink, session } = bench({ running: true, busyEnter })
+    writeDraft(shell, '保留我的草稿')
+    const send = view.getByRole('button', { name: busyEnter === 'steer' ? '插话发送' : '排队发送' })
+    const halt = view.getByRole('button', { name: '停止生成' })
+    expect(send.compareDocumentPosition(halt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    halt.focus()
+    expect(document.activeElement).toBe(halt)
+    fireEvent.click(halt)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(sink).not.toHaveBeenCalled()
+    act(() => { session.set(snapshotOf({ running: false })) })
+    expect(shell.snapshot.draft).toBe('保留我的草稿')
+    expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
+    expect(view.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(false)
+  })
+
+  it('running continuable subagent keeps Send beside an independent Stop', () => {
     const subagent = {
       address: {
         parentSessionId: 'parent' as SessionId,
         childSessionId: SID,
         mode: 'continuable' as const,
       },
+      treeRootAvailable: true,
     }
     const { button, textarea, sink, stop, view, shell } = bench({ running: true, subagent })
     expect(textarea.getAttribute('aria-disabled')).not.toBe('true')
-    expect(button.getAttribute('aria-label')).toBe('停止生成')
-    expect(view.queryByRole('button', { name: '发送消息' })).toBeNull()
-    fireEvent.click(button)
+    // Empty child: Send stays disabled and the independent Stop remains usable.
+    expect(button.getAttribute('aria-label')).toBe('发送消息')
+    expect(button.disabled).toBe(true)
+    const halt = view.getByRole('button', { name: '停止生成' }) as HTMLButtonElement
+    expect(halt).not.toBe(button)
+    fireEvent.click(halt)
     expect(stop).toHaveBeenCalledTimes(1)
 
     writeDraft(shell, '后续消息')
     expect(button.getAttribute('aria-label')).toBe('排队发送')
-    expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
-    fireEvent.click(button)
+    const send = view.getByRole('button', { name: '排队发送' })
+    const nextHalt = view.getByRole('button', { name: '停止生成' })
+    expect(send.compareDocumentPosition(nextHalt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(send)
     expect(sink).toHaveBeenCalledWith('后续消息', [], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
   })
 
   it('running continuable subagent Send follows the Steer preference like an ordinary session', () => {
@@ -1575,17 +1608,21 @@ describe('running and lock semantics', () => {
         childSessionId: SID,
         mode: 'continuable' as const,
       },
+      treeRootAvailable: true,
     }
     const { button, sink } = bench({ running: true, busyEnter: 'steer', draft: '子代理插话', subagent })
     expect(button.getAttribute('aria-label')).toBe('插话发送')
     fireEvent.click(button)
     expect(sink).toHaveBeenCalledWith('子代理插话', [], 'steer', expect.any(AbortSignal), expect.any(Function))
 
-    // Empty: the shared primary seat becomes the enabled Stop action.
+    // Empty: Send stays disabled and the independent Stop remains usable.
     const empty = bench({ running: true, busyEnter: 'steer', subagent })
-    expect(empty.button.getAttribute('aria-label')).toBe('停止生成')
-    expect(empty.button.disabled).toBe(false)
-    expect(empty.view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    expect(empty.button.getAttribute('aria-label')).toBe('发送消息')
+    expect(empty.button.disabled).toBe(true)
+    const halt = within(empty.view.container).getByRole('button', { name: '停止生成' }) as HTMLButtonElement
+    expect(halt.disabled).toBe(false)
+    fireEvent.click(halt)
+    expect(empty.stop).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -1643,20 +1680,32 @@ describe('running and lock semantics', () => {
     expect(shell.pickFiles()).toBe(false)
   })
 
-  it('keeps input available for a continuable child without parent availability', () => {
-    const drafted = bench({ running: true, draft: 'continue', subagent: CONTINUABLE_CHILD })
-    expect(drafted.textarea.getAttribute('aria-disabled')).not.toBe('true')
-    expect(drafted.button.getAttribute('aria-label')).toBe('排队发送')
-    expect(drafted.button.disabled).toBe(false)
-    expect(drafted.view.queryByRole('button', { name: '停止生成' })).toBeNull()
-    fireEvent.click(drafted.button)
-    expect(drafted.sink).toHaveBeenCalledWith('continue', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+  it('parent-offline continuable child turns read-only with its placeholder while Stop stays available', () => {
+    const offline = { ...CONTINUABLE_CHILD, treeRootAvailable: false }
+    const drafted = bench({ running: true, draft: 'continue', subagent: offline })
+    expect(drafted.textarea.getAttribute('aria-disabled')).toBe('true')
+    expect(drafted.placeholder).toBe('父会话已离线，无法继续发送；仍可停止当前运行')
+    expect(drafted.button.getAttribute('aria-label')).toBe('发送消息')
+    expect(drafted.button.disabled).toBe(true)
+    const halt = drafted.view.getByRole('button', { name: '停止生成' }) as HTMLButtonElement
+    expect(halt.disabled).toBe(false)
+    fireEvent.click(halt)
+    expect(drafted.stop).toHaveBeenCalledTimes(1)
+    expect(drafted.sink).not.toHaveBeenCalled()
 
-    const empty = bench({ running: true, subagent: CONTINUABLE_CHILD })
-    expect(empty.button.getAttribute('aria-label')).toBe('停止生成')
-    expect(empty.button.disabled).toBe(false)
-    fireEvent.click(empty.button)
-    expect(empty.stop).toHaveBeenCalledTimes(1)
+    // An unresolved answer keeps the same guarded state until the Host settles it.
+    const pending = bench({ running: true, subagent: { address: CONTINUABLE_CHILD.address } })
+    expect(pending.textarea.getAttribute('aria-disabled')).toBe('true')
+    expect(pending.placeholder).toBe('父会话已离线，无法继续发送；仍可停止当前运行')
+    fireEvent.click(within(pending.view.container).getByRole('button', { name: '停止生成' }))
+    expect(pending.stop).toHaveBeenCalledTimes(1)
+
+    const available = bench({ running: true, draft: 'continue', subagent: CONTINUABLE_CHILD })
+    expect(available.textarea.getAttribute('aria-disabled')).not.toBe('true')
+    expect(available.button.getAttribute('aria-label')).toBe('排队发送')
+    expect(available.button.disabled).toBe(false)
+    fireEvent.click(available.button)
+    expect(available.sink).toHaveBeenCalledWith('continue', [], 'queue', expect.any(AbortSignal), expect.any(Function))
   })
 
   it('running one-shot subagent never exposes Stop', () => {
@@ -1683,6 +1732,7 @@ describe('running and lock semantics', () => {
         childSessionId: SID,
         mode: 'continuable' as const,
       },
+      treeRootAvailable: true,
     }
     const plain = bench({ running: true, busyEnter: 'steer', draft: 'plain', subagent })
     fireEvent.keyDown(plain.textarea, { key: 'Enter' })
@@ -1893,7 +1943,7 @@ describe('running and lock semantics', () => {
   it('disabled state shows the unavailable placeholder; custom placeholder wins', () => {
     expect(bench({ disabled: true }).placeholder).toBe('会话不可用')
     const live = bench()
-    expect(live.placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    expect(live.placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
     const custom = bench({ placeholder: 'Custom placeholder' })
     expect(custom.placeholder).toBe('Custom placeholder')
   })
@@ -1940,7 +1990,7 @@ describe('running and lock semantics', () => {
     expect(entering.placeholder).toBe('描述你的任务以生成计划')
     // Pending exit: target is default again.
     const leaving = bench({ plan: { active: true, pending: true } })
-    expect(leaving.placeholder).toBe('发消息，或输入 / 指令、@ 引用')
+    expect(leaving.placeholder).toBe('发消息或创建任务, / 调用指令, @ 文件或对话')
     // Owner placeholder outranks the plan swap.
     const custom = bench({ plan: { active: true, pending: false }, placeholder: 'Custom placeholder' })
     expect(custom.placeholder).toBe('Custom placeholder')
@@ -2215,6 +2265,19 @@ describe('strips and variants', () => {
     expect(send.view.getByRole('alert').textContent).toBe(dictionary['error.sessionInUse'])
   })
 
+  it.each([zh, en])('shows localized guidance when a subagent delivery is unavailable', (dictionary) => {
+    const send = bench({
+      promptError: {
+        op: 'send',
+        error: new RemoteError('subagent/delivery-unavailable', 'subagent follow-up is temporarily unavailable', {
+          childSessionId: SID,
+        }),
+      },
+      t: makeTranslate(dictionary, commonZh),
+    })
+    expect(send.view.getByRole('alert').textContent).toBe(dictionary['error.subagentDeliveryUnavailable'])
+  })
+
   it('announces promptError as a fading toast (ordinary failure — no transaction UI, no Retry)', () => {
     vi.useFakeTimers()
     try {
@@ -2284,7 +2347,7 @@ describe('command launcher chrome and control seats', () => {
     expect([...new Set(slotCalls.map(c => c.key))]).toEqual([
       'conversation.input.overlay', 'conversation.input.attachments',
       'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
-      'conversation.input.model', 'conversation.input.activity', 'conversation.input.right',
+      'conversation.input.model', 'conversation.input.right', 'conversation.input.activity',
       'conversation.composer.dock',
     ])
     expect(view.queryByLabelText('Plan mode')).toBeNull()
@@ -2402,9 +2465,8 @@ it('places context usage below the composer and hides it until the activity clos
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
 })
 
-describe('voice seat state machine', () => {
-  const voiceBench = (over?: Omit<BenchOptions, 'voiceAvailable' | 'hangUpVoice'> & { hangUpVoice?: () => Promise<void> }) => bench({
-    voiceAvailable: true,
+describe('composer voice controls', () => {
+  const voiceBench = (over?: Omit<BenchOptions, 'hangUpVoice'> & { hangUpVoice?: () => Promise<void> }) => bench({
     hangUpVoice: over?.hangUpVoice ?? vi.fn(() => Promise.resolve()),
     modelEntry: <button type="button">model</button>,
     rightItems: (
@@ -2415,45 +2477,98 @@ describe('voice seat state machine', () => {
     ...over,
   })
 
-  it('orders model before right slot and replaces disabled send when idle and empty', () => {
+  it('orders model before the voice chip and keeps Send at the trailing edge', () => {
     const { view } = voiceBench()
     const model = view.getByRole('button', { name: 'model' })
     const voice = view.getByRole('button', { name: '开始语音通话' })
+    const send = view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement
     expect(model.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    expect(voice.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(send.disabled).toBe(true)
   })
 
-  it('hides idle voice button when draft is non-empty, continuing, or sending', () => {
+  it('keeps the voice chip visible while drafting, running, and sending', () => {
     const drafted = voiceBench({ draft: 'hello' })
-    expect(drafted.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(drafted.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
     expect((drafted.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
     cleanup()
 
-    const continuing = voiceBench({ retryableFailure: 3 as SessionSeq })
-    expect(continuing.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
-    expect(continuing.view.getByRole('button', { name: '继续生成' })).toBeTruthy()
+    const running = voiceBench({ running: true })
+    expect(running.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(running.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
+    cleanup()
+
+    const runningDraft = voiceBench({ running: true, draft: 'follow up' })
+    expect(runningDraft.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(runningDraft.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
+    expect(runningDraft.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
     cleanup()
 
     const sending = voiceBench({ draft: 'hi' })
     act(() => {
       sending.shell.submit('queue')
     })
-    expect(sending.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+    expect(sending.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
     expect(sending.view.getByRole('button', { name: '正在发送消息' })).toBeTruthy()
   })
 
-  it('hides voice button while a task is running without an active call', () => {
-    const idleDraftRunning = voiceBench({ running: true })
-    expect(idleDraftRunning.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
-    expect(idleDraftRunning.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
-    cleanup()
+  it('hangs up the active call from the primary button while keeping the task Stop action available', () => {
+    const hangUp = vi.fn(() => Promise.resolve())
+    const { view, textarea, stop, sink } = voiceBench({ running: true, voiceActive: true, hangUpVoice: hangUp })
+    const callButton = view.getByRole('button', { name: '挂断语音通话' })
+    const stopButton = view.getByRole('button', { name: '停止生成' })
+    expect(callButton.className).not.toBe(stopButton.className)
+    expect(callButton.className).toMatch(/hangUp/)
 
-    const draftedRunning = voiceBench({ running: true, draft: 'follow up' })
-    expect(draftedRunning.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
-    expect(draftedRunning.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(hangUp).not.toHaveBeenCalled()
+    expect(sink).not.toHaveBeenCalled()
+    fireEvent.click(callButton)
+    expect(hangUp).toHaveBeenCalledOnce()
+    expect(stop).not.toHaveBeenCalled()
+    fireEvent.click(stopButton)
+    expect(stop).toHaveBeenCalledOnce()
   })
 
-  it('keeps voice controls visible during an active call alongside hang-up, stop, and send', () => {
+  it('uses Send throughout native IME composition and keeps a draft after the call ends', async () => {
+    const hangUp = vi.fn(() => Promise.resolve())
+    const { view, textarea, voiceActive, shell, sink } = voiceBench({ voiceActive: true, hangUpVoice: hangUp })
+    expect(view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+
+    fireEvent.compositionStart(textarea)
+    const send = view.getByRole('button', { name: '发送消息' })
+    expect(send.hasAttribute('disabled')).toBe(true)
+    expect(view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    fireEvent.compositionEnd(textarea, { data: '' })
+    await act(async () => {})
+    expect(view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
+
+    fireEvent.compositionStart(textarea)
+    fireEvent.compositionEnd(textarea, { data: '你好' })
+    writeDraft(shell, '你好')
+    await act(async () => {})
+    expect(view.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(false)
+    act(() => { voiceActive.set(false) })
+    expect(shell.snapshot.draft).toBe('你好')
+    fireEvent.click(view.getByRole('button', { name: '发送消息' }))
+    expect(sink).toHaveBeenCalledWith('你好', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    expect(hangUp).not.toHaveBeenCalled()
+  })
+
+  it('shows disabled Send for an attachment still uploading during a call', () => {
+    const hangUp = vi.fn(() => Promise.resolve())
+    const id = 'pending-attachment' as DraftAttachmentId
+    const file = new File(['payload'], 'notes.txt', { type: 'text/plain' })
+    const { view } = voiceBench({ voiceActive: true, hangUpVoice: hangUp, attachments: [{ id, kind: 'file', file }] })
+
+    expect(view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
+    const send = view.getByRole('button', { name: '发送消息' })
+    expect(send.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(send)
+    expect(hangUp).not.toHaveBeenCalled()
+  })
+
+  it('keeps the voice chip during an active call with hang-up, stop, and send', () => {
     const idleCall = voiceBench({ voiceActive: true })
     expect(idleCall.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
     expect(idleCall.view.getByRole('button', { name: '挂断语音通话' })).toBeTruthy()
@@ -2469,16 +2584,17 @@ describe('voice seat state machine', () => {
     expect(runningDraftCall.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
     expect(runningDraftCall.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
     expect(runningDraftCall.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
+    expect(runningDraftCall.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
   })
 
-  it('hides voice seat when disabled, blocked, denied, or dictation activity expands', () => {
+  it('keeps the voice chip while disabled, blocked, or denied, and hides the toolbar during dictation activity', () => {
     for (const opts of [
       { disabled: true },
       { blocked: { reason: 'select model' } },
       { deniedEndpoints: ['session/prompt'] },
     ]) {
       const { view } = voiceBench(opts)
-      expect(view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
+      expect(view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
       cleanup()
     }
 
@@ -2492,40 +2608,4 @@ describe('voice seat state machine', () => {
     expect(withActivity.view.getByRole('button', { name: '发送消息' })).toBeTruthy()
   })
 
-  it('keeps voice error popover visible without showing hang-up while idle, drafting, or running', () => {
-    const errorRightItems = (
-      <div data-live-voice-chip="">
-        <button type="button" aria-label="开始语音通话">voice</button>
-        <div data-live-voice-error-popover="" role="alert">语音连接失败</div>
-      </div>
-    )
-    const idleError = voiceBench({ voiceActive: false, voiceHasError: true, rightItems: errorRightItems })
-    expect(idleError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
-    expect(idleError.view.getByRole('alert').textContent).toBe('语音连接失败')
-    expect(idleError.view.getByRole('alert').closest('[hidden]')).toBeNull()
-    cleanup()
-
-    const draftedError = voiceBench({ voiceActive: false, voiceHasError: true, draft: 'hello', rightItems: errorRightItems })
-    expect(draftedError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
-    expect((draftedError.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
-    expect(draftedError.view.getByRole('alert').closest('[hidden]')).toBeNull()
-    cleanup()
-
-    const runningError = voiceBench({ voiceActive: false, voiceHasError: true, running: true, rightItems: errorRightItems })
-    expect(runningError.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
-    expect(runningError.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
-    expect(runningError.view.getByRole('alert').closest('[hidden]')).toBeNull()
-  })
-
-  it('keeps legacy voice slot and disabled send button together when voiceAvailable is false', () => {
-    const { view } = bench({
-      voiceAvailable: false,
-      modelEntry: <button type="button">model</button>,
-      rightItems: <button type="button" aria-label="开始语音通话">voice</button>,
-    })
-    const model = view.getByRole('button', { name: 'model' })
-    const voice = view.getByRole('button', { name: '开始语音通话' })
-    expect(model.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
-  })
 })

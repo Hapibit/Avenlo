@@ -144,6 +144,12 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.actionBtnConfirm {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
 .companionPill {
   display: inline-flex;
   align-items: center;
@@ -218,7 +224,7 @@
   align-items: flex-end;
   justify-content: center;
   padding-bottom: 8px;
-  background: linear-gradient(to bottom, transparent, var(--dsw-alias-bg-layer-1) 72%);
+  background: var(--dsw-alias-bg-layer-1);
   pointer-events: none;
 }
 
@@ -254,14 +260,13 @@
   align-items: center;
   justify-content: center;
   width: 100vw;
-  height: 100dvh;
+  height: 100vh;
   max-width: none;
   max-height: none;
   margin: 0;
   padding: 20px;
   border: 0;
   background: var(--dsw-alias-bg-mask-3);
-  overscroll-behavior: contain;
 }
 
 .labStageExpanded:modal { overscroll-behavior: contain; }
@@ -278,7 +283,7 @@
   display: flex;
   flex-direction: column;
   width: min(1160px, 92vw);
-  height: 86dvh;
+  height: 86vh;
   border-radius: var(--dsw-radius-lg);
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
@@ -549,7 +554,6 @@
   line-height: 1.55;
   max-height: 260px;
   overflow: auto;
-  overscroll-behavior: contain;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -565,12 +569,23 @@
 .streamingBadge {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   flex-shrink: 0;
   font-size: 12px;
   line-height: 18px;
   font-weight: 500;
   color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
+}
+
+.streamingDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-business-primary);
+  flex-shrink: 0;
+  animation: avenloExplainPulse 1.4s var(--dsw-ease-out, ease-in-out) infinite;
 }
 
 .streamingScrollHint {
@@ -582,19 +597,12 @@
   line-height: 18px;
 }
 
+@keyframes avenloExplainPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.82); }
+}
+
 @media (max-width: 440px) {
-  .labStageExpanded {
-    padding: 0;
-    overscroll-behavior: contain;
-  }
-
-  .labDialogExpanded {
-    width: 100vw;
-    height: 100dvh;
-    border-radius: 0;
-    overscroll-behavior: contain;
-  }
-
   .streamingHeader {
     flex-direction: column;
     align-items: flex-start;
@@ -673,28 +681,6 @@
   }
 }
 
-@media (pointer: coarse) {
-  .actionBtn,
-  .companionPill,
-  .overflowExpandBtn,
-  .sleepResumeBtn,
-  .exploreChip,
-  .ahaNextBtn,
-  .teachingStyleBtn,
-  .styleReplayBtn,
-  .styleReplayDismissBtn,
-  .quickBreakChip,
-  .confirmBtn,
-  .inlineAskInput {
-    min-height: 44px;
-  }
-
-  .iconActionBtn {
-    width: 44px;
-    height: 44px;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .stageSlot,
   .labDialogExpanded,
@@ -710,6 +696,8 @@
   .styleReplayBtn,
   .styleReplayDismissBtn { transition: none; }
 
+  .streamingDot { animation: none; }
+
   .labDialogExpanded {
     @starting-style {
       opacity: 1;
@@ -724,3 +712,4 @@
   .sleepResumeBtn:active:not(:disabled),
   .styleReplayBtn:active:not(:disabled) { transform: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

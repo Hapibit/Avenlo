@@ -1,4 +1,4 @@
-/* Avenlo Graph Co-Authoring Workbench: unified neutral DSH Light/Dark semantic tokens. */
+﻿/* Avenlo Graph Co-Authoring Workbench: unified neutral DSH Light/Dark semantic tokens. */
 .root,
 .topBanners,
 .graphMenuList,
@@ -16,7 +16,9 @@
 .sourceBody,
 .sourceCardTrigger,
 .sourceDetailPanel,
-.proposalText {
+.proposalText,
+.guide,
+.guide ol {
   display: flex;
   flex-direction: column;
 }
@@ -26,14 +28,13 @@
   width: 100%;
   height: 100%;
   min-height: 0;
-  container-type: inline-size;
   color: var(--dsw-alias-label-primary);
   background: var(--tdag-canvas);
   --tdag-surface: var(--dsw-alias-bg-layer-1);
   --tdag-canvas: var(--dsw-alias-bg-document-preview);
   --tdag-card: var(--dsw-alias-bg-layer-1);
   --tdag-wash: var(--dsw-alias-interactive-bg-hover);
-  --tdag-line: light-dark(var(--dsw-alias-border-l2), var(--dsw-alias-border-l3));
+  --tdag-line: var(--dsw-alias-border-l2);
   --tdag-line-strong: var(--dsw-alias-border-l4);
   --tdag-field-line: var(--dsw-alias-settings-input-stroke);
   --tdag-ink: var(--dsw-alias-label-primary);
@@ -46,6 +47,8 @@
   --tdag-shadow: var(--avenlo-card-shadow);
   --tdag-shadow-hover: 0 2px 6px color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
 }
+
+:global(body[data-ds-dark-theme]) .root { --tdag-line: var(--dsw-alias-border-l3); }
 
 /* Shared surface cards with elevation stroke */
 .toolbar,
@@ -80,7 +83,6 @@
   height: 40px;
   box-sizing: border-box;
   padding: 4px 6px 4px 12px;
-  overflow: clip;
 }
 
 .topBanners {
@@ -175,51 +177,12 @@
   font: inherit;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 120ms ease, transform 100ms ease-out;
+  transition: background-color 120ms ease;
 }
 
-.graphSwitcherBtn:active:not(:disabled) { transform: scale(0.94); }
 .graphSwitcherBtn[data-open] { background: var(--dsw-alias-interactive-bg-hover); }
 .graphSwitcherTitle { min-width: 0; }
 .graphSwitcherChevron { flex: none; color: var(--dsw-alias-label-tertiary); }
-
-@keyframes graphMenuIn {
-  from {
-    opacity: 0;
-    transform: scale(0.96) translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes graphFloatIn {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes graphGuideFloatIn {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 6px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
-@keyframes graphFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
 
 /* Portal menus (MenuSurface owns material & backdrop) */
 .graphMenu,
@@ -229,7 +192,6 @@
   box-sizing: border-box;
   max-width: calc(100vw - 16px);
   overflow-y: auto;
-  overscroll-behavior: contain;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-panel);
@@ -238,11 +200,9 @@
   outline: none;
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
-  transform-origin: top left;
-  animation: graphMenuIn 150ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
-.graphMenu { width: 288px; max-height: min(360px, calc(100dvh - 16px)); padding: 5px; line-height: 18px; }
+.graphMenu { width: 288px; max-height: min(360px, calc(100vh - 16px)); padding: 5px; line-height: 18px; }
 .graphMenuList { gap: 2px; }
 .graphMenuRow { display: flex; align-items: center; gap: 4px; border-radius: var(--dsw-radius-md); transition: background-color 120ms ease; }
 .graphMenuRow[data-active='true'] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); }
@@ -376,7 +336,6 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  touch-action: pan-x;
 }
 
 .actions[data-overflow-left]:not([data-overflow-right]) { mask-image: linear-gradient(to right, transparent, var(--dsw-alias-label-primary) 16px); }
@@ -401,21 +360,17 @@
   color: var(--dsw-alias-label-secondary);
   font: inherit;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease-out;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .actions button[data-open],
 .pinnedActions button[data-open] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 
 .actions button:active:not(:disabled),
-.pinnedActions button:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); transform: scale(0.94); }
+.pinnedActions button:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
 
 .actions button:disabled,
-.pinnedActions button:disabled {
-  color: var(--dsw-alias-label-tertiary);
-  opacity: 0.76;
-  cursor: default;
-}
+.pinnedActions button:disabled { opacity: 0.35; cursor: default; }
 
 .layoutSplitGroup { display: inline-flex; flex: none; align-items: center; border-radius: var(--dsw-radius-sm); }
 
@@ -427,23 +382,14 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
-@container (max-width: 560px) {
-  .actions button.secondaryAction { display: none; }
-}
-
-@container (max-width: 480px) {
-  .toolbar { padding-inline: 6px; gap: 4px; }
-  .toolbarDivider { display: none; }
-  .actions { flex: 1 1 auto; min-width: 0; }
-}
-
 @container (max-width: 420px) {
+  .toolbar { padding-inline: 6px; }
   .fileName { display: none; }
-  .fileName:has(.graphSwitcherBtn) { display: inline-flex; flex: 0 1 clamp(9ch, 32%, 15ch); min-width: 56px; }
-  .actions { min-width: 0; flex: 1 1 auto; }
+  .fileName:has(.graphSwitcherBtn) { display: inline-flex; flex: 0 1 clamp(12ch, 38%, 18ch); min-width: 72px; }
+  .actions { min-width: 0; flex: 1 1 auto; margin-inline: auto; }
 }
 
-.moreMenu { width: 208px; max-height: calc(100dvh - 16px); padding: 4px; line-height: 20px; }
+.moreMenu { width: 208px; max-height: calc(100vh - 16px); padding: 4px; line-height: 20px; }
 .exportMenu { width: max-content; min-width: 224px; }
 .layoutMenu { width: max-content; min-width: 204px; }
 
@@ -496,18 +442,14 @@
   line-height: 20px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
 }
-
-.moreItem:active:not(:disabled) { transform: scale(0.98); }
 
 .moreItem:focus-visible:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -1px;
 }
-.moreItem:disabled { color: var(--dsw-alias-label-tertiary); opacity: 0.76; cursor: default; }
-.moreItem:disabled .moreItemIcon { color: var(--dsw-alias-label-tertiary); }
+.moreItem:disabled { opacity: 0.38; cursor: default; }
 .moreItemIcon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 15px; height: 15px; color: var(--dsw-alias-menu-icon); }
 .moreItemLabel { flex: 1 1 auto; min-width: 0; }
 .moreItemDanger,
@@ -546,7 +488,8 @@
 .canvas :global(.react-flow__edge-textbg) { fill: var(--tdag-card); }
 .canvas :global(.react-flow__edgelabel-renderer) { z-index: 6; }
 
-.canvas :global(.react-flow__controls) {
+.canvas :global(.react-flow__controls),
+.canvas.canvas :global(.react-flow__minimap) {
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
@@ -555,18 +498,7 @@
 }
 
 .canvas :global(.react-flow__controls-button) { background: var(--tdag-card); border-bottom: 0.5px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
-
-.canvas.canvas :global(.react-flow__minimap) {
-  bottom: 60px;
-  left: 16px;
-  margin: 0;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  overflow: hidden;
-  background: var(--tdag-card);
-  box-shadow: var(--avenlo-card-shadow);
-  animation: graphFloatIn 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
+.canvas.canvas :global(.react-flow__minimap) { bottom: 52px; left: 12px; margin: 0; background: var(--tdag-card); }
 .canvas :global(.react-flow__attribution) { display: none; }
 
 .canvas :global(.react-flow__node.selectable:focus-visible) {
@@ -577,12 +509,8 @@
 .canvas :global(.react-flow__minimap-node) { fill: color-mix(in srgb, var(--dsw-alias-state-business-primary) 32%, var(--dsw-alias-border-l3)); }
 .canvas :global(.react-flow__minimap-mask) { fill: color-mix(in srgb, var(--dsw-alias-bg-base) 64%, transparent); }
 .canvas :global(.react-flow__node.avenlo-graph-dim) { opacity: 0.22; transition: opacity 0.16s ease; }
-
-.canvas :global(.avenlo-graph-flow-dim),
-.canvas :global([data-flow-highlight='dim']) { opacity: 0.36; transition: opacity 0.18s ease; }
-
-.canvas :global(.avenlo-graph-flow-lit),
-.canvas :global([data-flow-highlight='lit']) { opacity: 1; transition: opacity 0.18s ease, filter 0.18s ease; }
+.canvas :global(.react-flow__node.avenlo-graph-flow-dim) { opacity: 0.36; transition: opacity 0.18s ease; }
+.canvas :global(.react-flow__node.avenlo-graph-flow-lit) { opacity: 1; transition: opacity 0.18s ease, filter 0.18s ease; }
 
 .canvas :global(.react-flow__node.avenlo-graph-match),
 .canvas :global(.react-flow__node.avenlo-graph-hit) { outline-offset: 2px; border-radius: var(--dsw-radius-md); }
@@ -869,17 +797,16 @@
 
 .sourcesBlock { width: 100%; gap: 6px; min-width: 0; }
 .sourcesHeading { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; }
-.sourcesList { gap: 0; margin: 0; padding: 0; list-style: none; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.sourcesList { gap: 6px; margin: 0; padding: 0; list-style: none; }
 
 .sourceItem {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 7px 2px;
-  border: 0;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 0;
-  background: transparent;
+  padding: 6px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
   font-size: 12px;
 }
 
@@ -897,7 +824,7 @@
 
 .sourceBody { flex: 1 1 auto; gap: 2px; min-width: 0; }
 .sourceTitle { color: var(--dsw-alias-label-primary); font-weight: 600; overflow-wrap: anywhere; }
-.sourceLink { color: var(--dsw-alias-state-business-primary); font-size: 12px; font-variant-numeric: tabular-nums; text-decoration: none; overflow-wrap: anywhere; }
+.sourceLink { color: var(--dsw-alias-state-business-primary); font-size: 12px; font-variant-numeric: tabular-nums; text-decoration: underline; overflow-wrap: anywhere; }
 
 .sourceCardTrigger {
   align-items: flex-start;
@@ -924,8 +851,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 26px;
-  padding: 2px 8px;
+  height: 22px;
+  padding: 0 7px;
   border-radius: var(--dsw-radius-xs);
   border: 0.5px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-module-platform);
@@ -949,31 +876,21 @@
 
 .footer {
   position: absolute;
-  right: 16px;
-  bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  right: 12px;
+  bottom: 12px;
   z-index: 20;
   box-sizing: border-box;
   display: inline-flex;
   flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
-  max-width: calc(100% - 196px);
-  height: 36px;
-  padding: 0 12px;
+  max-width: calc(100% - 176px);
+  height: 32px;
+  padding: 0 11px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
-}
-
-@container (max-width: 560px) {
-  .footer[data-idle] { display: none; }
-  .footer [data-static-hint] { display: none; }
-  .footer {
-    right: 8px;
-    bottom: max(8px, env(safe-area-inset-bottom, 0px));
-    max-width: calc(100% - 168px);
-  }
 }
 
 .footer > span:first-child { flex: 1 1 auto; min-width: 0; }
@@ -991,10 +908,7 @@
   font-weight: 500;
   line-height: 16px;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease-out;
 }
-
-.footerUndoBtn:active:not(:disabled) { transform: scale(0.94); }
 
 .zoom { flex: none; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
 .statusError,
@@ -1046,65 +960,68 @@
 
 .upload { display: none; }
 
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.trigger:active { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); }
+
 @media (max-width: 520px) {
   .canvas { min-height: 220px; }
 }
 
-/* First-run guide: restrained single-line dismissible tip bar at the bottom of the canvas. */
+/* First-run guide: dismissible elevated card below the toolbar. */
 .guide {
   position: absolute;
-  bottom: 62px;
+  top: calc(var(--avenlo-inspector-top, 54px) + 8px);
   left: 50%;
-  z-index: 24;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
+  z-index: 28;
+  gap: 8px;
   box-sizing: border-box;
-  max-width: min(640px, calc(100% - 32px));
-  padding: 6px 10px 6px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 999px;
-  corner-shape: round;
+  width: min(360px, calc(100% - 24px));
+  padding: 14px 16px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
   background: var(--tdag-card);
-  box-shadow: var(--avenlo-card-shadow);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12.5px;
-  line-height: 1.5;
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
   transform: translateX(-50%);
-  animation: graphGuideFloatIn 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
-.guideText {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  line-height: 1.5;
-}
+.guide strong { font-size: 14px; }
+.guide ol { gap: 4px; margin: 0; padding-inline-start: 18px; color: var(--dsw-alias-label-secondary); line-height: 1.5; }
 
 .guide button {
-  flex: none;
-  height: 24px;
-  padding: 0 10px;
+  align-self: flex-start;
+  padding: 5px 12px;
   border: 0;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
-  line-height: 1.5;
+  font-weight: 600;
   cursor: pointer;
-  transition: background-color 120ms ease, transform 100ms ease-out;
+  transition: opacity 120ms ease;
 }
-
-.guide button:active:not(:disabled) { transform: scale(0.94); }
 
 /* Consolidated focus-visible outlines */
 .distillBannerBtn:focus-visible,
 .graphSwitcherBtn:focus-visible,
-.graphMenuRenameBtn:focus-visible,
 .breadcrumbUpBtn:focus-visible,
 .breadcrumbItem:focus-visible,
 .actions button:focus-visible,
@@ -1116,7 +1033,8 @@
 .inspectorToggle:focus-visible,
 .certaintyOption:focus-visible,
 .footerUndoBtn:focus-visible,
-.proposalActions button:focus-visible {
+.proposalActions button:focus-visible,
+.trigger:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
@@ -1147,90 +1065,88 @@
   .inspectorEditBtn:hover,
   .inspectorSecondaryBtn:hover,
   .breadcrumbItem:hover,
-  .inspectorToggle:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+  .inspectorToggle:hover,
+  .trigger:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
   .inspectorPrimaryBtn:hover { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent); border-color: var(--dsw-alias-state-business-primary); }
   .breadcrumbUpBtn:hover { background: color-mix(in srgb, var(--tdag-accent) 18%, transparent); border-color: var(--tdag-accent); }
   .certaintyOption:hover:not(.certaintyOptionActive) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
   .proposalActions button:hover { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l4); }
-  .guide button:hover { background: var(--dsw-alias-interactive-bg-active); }
+  .guide button:hover { opacity: 0.9; }
   .emptyTemplateBtn:hover { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3)); background: var(--dsw-alias-interactive-bg-hover); }
   .sourceCardTrigger:hover,
   .sourceActionBtn:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 
-@media (pointer: coarse) {
-  .toolbar { height: auto; min-height: 48px; }
-  .actions button,
-  .pinnedActions button { min-width: 44px; min-height: 44px; }
-  .distillBannerBtn,
-  .graphSwitcherBtn,
-  .graphMenuSelectBtn,
-  .graphMenuRenameBtn,
-  .breadcrumbUpBtn,
-  .breadcrumbItem,
-  .moreItem,
-  .emptyTemplateBtn,
-  .inspectorEditBtn,
-  .inspectorPrimaryBtn,
-  .inspectorSecondaryBtn,
-  .certaintyOption,
-  .sourceActionBtn,
-  .footerUndoBtn,
-  .proposalActions button,
-  .guide button { min-height: 44px; }
-  .inspectorToggle { width: 44px; height: 44px; }
-}
-
-@media (pointer: coarse) and (max-width: 560px) {
-  .footer {
-    right: 8px;
-    bottom: max(64px, calc(56px + env(safe-area-inset-bottom, 0px)));
-    max-width: calc(100% - 16px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .graphMenu,
-  .moreMenu,
-  .canvas.canvas :global(.react-flow__minimap),
-  .guide {
-    animation: graphFadeIn 120ms ease-out backwards;
-  }
-
   .actions button,
   .pinnedActions button,
   .graphSwitcherBtn,
   .graphMenuRow,
-  .moreItem,
   .breadcrumbUpBtn,
   .breadcrumbItem,
   .canvas :global(.react-flow__node.avenlo-graph-dim),
-  .canvas :global(.avenlo-graph-flow-dim),
-  .canvas :global(.avenlo-graph-flow-lit),
   .inspectorEditBtn,
   .inspectorPrimaryBtn,
   .inspectorSecondaryBtn,
   .inspectorToggle,
+  .inspectorChevron,
   .inspectorBody > label > input,
   .inspectorBody > label > textarea,
   .certaintyOption,
-  .footerUndoBtn,
   .proposalActions button,
+  .trigger,
   .guide button,
   .emptyTemplateBtn,
   .sourceCardTrigger,
-  .sourceActionBtn {
-    transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
+  .sourceActionBtn { transition: none; }
+}
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
+@keyframes graphMenuIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
   }
-
-  .inspectorChevron { transition: none; }
-
-  .actions button:active:not(:disabled),
-  .pinnedActions button:active:not(:disabled),
-  .graphSwitcherBtn:active:not(:disabled),
-  .moreItem:active:not(:disabled),
-  .footerUndoBtn:active:not(:disabled),
-  .guide button:active:not(:disabled) {
+  to {
+    opacity: 1;
     transform: none;
   }
+}
+
+@keyframes graphFloatIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes graphGuideFloatIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes graphFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@container (max-width: 560px) {
+  .actions button.secondaryAction { display: none; }
+}
+
+.guideText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.5;
 }

@@ -150,6 +150,7 @@ export const sessionWorld: RemoteTable = {
     'session/projections': ok({ kind: 'sequenced', asOfSeq: -1, values: { subagentCatalog: [] } }),
     'subagents/prompt': ok({ messageId: 'fake-message' }),
     'subagents/interruptByUser': ok({ accepted: true }),
+    'subagents/continuationAvailability': ok({ treeRootAvailable: true }),
   },
   stream: {
     'session/follow': followScript(ok({ cursor: -1, records: [], hasMore: false })),

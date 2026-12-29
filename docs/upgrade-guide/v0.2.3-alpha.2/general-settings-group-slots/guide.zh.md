@@ -13,6 +13,8 @@ description: "第三方替换通用设置内置行时，必须改为注册到该
 
 通过 `settings.general.item` 添加的贡献仍受支持。语言、外观和字体偏好保留在该 slot 中。设置键与已持久化的偏好值不变。
 
+当前 Avenlo 版本恢复了单个扁平的通用设置列：分组 slot 不再声明，所有设置行都只注册到 `settings.general.item`。仅在仍声明 `settings.general.group` 的版本上执行下面的迁移步骤。
+
 ## 迁移
 
 1. 在客户端插件的 `ctx.slots.inject` 和 `ctx.slots.register` 调用中，为每个已移动的内置行修改目标 slot。保留设置行 ID 和用于有意遮蔽的 `priority`：

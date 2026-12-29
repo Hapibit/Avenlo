@@ -75,12 +75,11 @@
   border-bottom: 0.5px solid var(--dsw-alias-border-l3);
 }
 
-/* Match the trailing icon box above, retaining its internal glyph whitespace. */
+/* The contributions that hand the file to the Host sit after the preview
+   controls; the wrapper hides an empty slot in every preview state. */
 .externalActions {
   display: none;
   flex: none;
-  margin-inline-start: 6px;
-  margin-inline-end: 6px;
 }
 
 .externalActions:has(
@@ -124,7 +123,7 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
   color: var(--dsw-alias-label-primary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
-  font-family: var(--dsw-font-mono, ui-monospace, monospace);
+  font-family: var(--ds-font-family-code);
   line-height: 1.6;
   white-space: pre;
 }
@@ -171,30 +170,12 @@
   padding: 0 10px;
 }
 
-/* A navigated line's mark: a band in the scrollport over the line, so renderer
-   re-renders such as syntax highlighting do not drop it. It holds briefly, then
-   fades out and removes itself. Reduced motion keeps the fade: it is an
-   opacity change, not movement, and its end removes the band. */
-.lineMark {
-  position: absolute;
-  left: 0;
-  background: var(--dsw-alias-interactive-bg-hover-accent);
-  pointer-events: none;
-  animation: line-mark-fade 2s ease-in forwards;
+.lineTarget {
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
-@keyframes line-mark-fade {
-  0%,
-  30% {
-    opacity: 1;
-  }
-
-  100% {
-    opacity: 0;
-  }
-}
-
-/* The failure with nothing read yet: the whole body, centred in both axes.
+/* The failure with nothing read yet: the whole body, centred a little above
+   the middle (the spacer below).
    Fills the body's content box exactly (a percentage height resolves against
    it), so the body does not scroll. The body's monospace `pre` setting is
    undone here. */
@@ -213,6 +194,14 @@
   line-height: 1.6;
   text-align: center;
   white-space: normal;
+}
+
+/* The lift, as a share of the pane's height (a column flex basis resolves
+   against it): the centred column rises 6% of the pane, and a short pane
+   gives it up before the content clips. */
+.empty::after {
+  content: '';
+  flex: 0 1 12%;
 }
 
 /* The type's sheet keeps its shape but gives up its colour. */

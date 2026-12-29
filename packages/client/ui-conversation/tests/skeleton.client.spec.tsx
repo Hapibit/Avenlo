@@ -339,8 +339,6 @@ function mount(
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
           useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
           useVoiceActive={select => select(false)}
-          useVoiceAvailable={select => select(false)}
-          useVoiceHasError={select => select(false)}
           stop={stop}
           hangUpVoice={undefined}
           t={t}
@@ -459,8 +457,11 @@ describe('Hero chrome', () => {
     expect(view.queryByText('Preview')).toBeNull()
     expect(renderSlot).toHaveBeenCalledOnce()
     expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.brand.mark')
-    // The occupant receives only the requested edge; it styles its own mark.
-    expect(renderSlot.mock.calls[0]?.[1]).toEqual({ size: 34 })
+    // The occupant receives the requested edge plus the host's mark geometry class.
+    const owner = renderSlot.mock.calls[0]?.[1] as { size: number; className?: string }
+    expect(owner.size).toBe(34)
+    expect(typeof owner.className).toBe('string')
+    expect(owner.className).not.toBe('')
     expect(renderSlot.mock.calls[0]?.[2]?.fallback).toBeTruthy()
   })
 
@@ -705,6 +706,28 @@ describe('ConversationRoot resident composer', () => {
     )
     const root = b.view.container.querySelector('[data-phase]')
     expect(root?.getAttribute('data-phase')).toBe('settling')
+  })
+
+  it('settling phase: a continuable subagent waits for Host tree-root availability', () => {
+    const address = { parentSessionId: sid('parent'), childSessionId: SID, mode: 'continuable' as const }
+    const b = mount(sessionSnapshotOf({ blank: false, subagent: { address } }))
+    expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('settling')
+    expect(b.view.queryByTestId('hero-headline')).toBeNull()
+
+    // Once the Host answers offline, the composer appears in its read-only
+    // parent-offline take-over instead of staying hidden.
+    act(() => { b.session.set(sessionSnapshotOf({ blank: false, subagent: { address, treeRootAvailable: false } })) })
+    b.rerender()
+    expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('active')
+    const box = b.view.getByRole('textbox')
+    expect(box.getAttribute('data-placeholder')).toBe(zh['placeholder.parentOffline'])
+    expect(box.getAttribute('aria-disabled')).toBe('true')
+
+    // A live tree root restores the ordinary editable composer.
+    act(() => { b.session.set(sessionSnapshotOf({ blank: false, subagent: { address, treeRootAvailable: true } })) })
+    b.rerender()
+    expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('active')
+    expect(b.view.getByRole('textbox').getAttribute('aria-disabled')).not.toBe('true')
   })
 
   it('startup auto-selection: a summary-proven blank session opens straight into the hero', () => {

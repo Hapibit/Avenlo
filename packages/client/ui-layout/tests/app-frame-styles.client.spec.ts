@@ -1,13 +1,10 @@
-/** macOS sidebar column material in windowed and fullscreen states, and the open drawer's transform. */
+/** Avenlo frame material, narrow overlay drawer, and mobile rail contracts. */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 const css = readFileSync(fileURLToPath(new URL('../src/client/AppFrame.module.css', import.meta.url)), 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
-const column = ":global([data-platform='darwin']) .frame:not([data-sidebar-drawer]) .sidebarCol"
-const fullscreen = ":global([data-platform='darwin'][data-fullscreen]) .frame:not([data-sidebar-drawer]) .sidebarCol"
-const fillLayer = 'linear-gradient(var(--dsh-sidebar-fullscreen-fill), var(--dsh-sidebar-fullscreen-fill))'
 
 /**
  * Read the first rule for an exact selector, independently of CSS-module names.
@@ -31,42 +28,52 @@ function atRule(prelude: string): string {
 }
 
 describe('AppFrame.module.css', () => {
-  it('paints a transparent fill layer over the glass outside fullscreen and the Web sidebar fill inside it', () => {
-    const material = rule(column, 'background:')
-    expect(material).toContain('--dsh-sidebar-fullscreen-fill: transparent;')
-    expect(material).toContain(`background: ${fillLayer}, linear-gradient(`)
-    expect(material).toContain('var(--dsw-specific-sidebar-tint);')
-    expect(rule(fullscreen)).toBe('--dsh-sidebar-fullscreen-fill: var(--dsw-specific-sidebar-fill);')
-    expect(rule('.sidebarCol')).toContain('background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));')
-    expect(rule('.frame')).toContain('background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));')
+  it('keeps the opaque base frame, sidebar fill, and centre seam', () => {
+    expect(rule('.frame')).toContain('background: var(--dsw-alias-bg-base);')
+    expect(rule('.sidebarCol')).toContain('background: var(--dsw-specific-sidebar-fill);')
+    expect(rule('.centerCol')).toContain('background: var(--dsw-alias-bg-base);')
+    expect(rule('.centerCol')).toContain('border-left: 0.5px solid var(--dsw-alias-border-l3);')
   })
 
-  it('transitions the registered fill color without positioning the column', () => {
-    expect(rule('@property --dsh-sidebar-fullscreen-fill')).toBe("syntax: '<color>'; inherits: false; initial-value: transparent;")
-    const material = rule(column, 'background:')
-    expect(material).toContain('transition: --dsh-sidebar-fullscreen-fill var(--ds-transition-duration) var(--ds-ease-in-out);')
-    expect(material).not.toMatch(/position|isolation|z-index/u)
-    expect(css).not.toContain('.sidebarCol::before')
-  })
-
-  it('keeps the fill layer over the reduced-transparency backing', () => {
+  it('keeps the macOS translucent sidebar washes and reduced-transparency backing', () => {
+    const material = rule(":global([data-platform='darwin']) .sidebarCol", 'background:')
+    expect(material).toContain('linear-gradient(')
+    expect(material).toContain('var(--dsw-specific-sidebar-wash-top)')
+    expect(material).toContain('var(--dsw-specific-sidebar-wash-bottom)')
+    expect(material).toContain('var(--dsw-specific-sidebar-tint)')
+    expect(material).toContain('border-right: none;')
     const reduced = atRule('@media (prefers-reduced-transparency: reduce)')
-    expect(reduced).toContain(column)
-    expect(reduced.replace(/\s+/g, ' ')).toContain(`background: ${fillLayer}, color-mix(in srgb, var(--dsw-specific-sidebar-fill) 90%, transparent);`)
+    expect(reduced.replace(/\s+/g, ' ')).toContain('color-mix(in srgb, var(--dsw-specific-sidebar-fill) 90%, transparent)')
   })
 
-  it('switches the fill immediately when reduced motion is requested', () => {
-    expect(atRule('@media (prefers-reduced-motion: reduce)').replace(/\s+/g, ' ')).toContain(`${column} { transition: none; }`)
+  it('fades the overlay drawer backdrop and slides the sidebar drawer in', () => {
+    expect(rule('.sidebarBackdrop')).toContain('background: var(--dsw-alias-bg-mask-1);')
+    expect(rule('.sidebarBackdrop')).toContain('animation: sidebarBackdropIn 180ms ease-out;')
+    expect(rule('.sidebarColOverlay')).toContain('box-shadow: var(--dsw-elevation-prominent);')
+    expect(rule('.sidebarColOverlay')).toContain('animation: sidebarDrawerIn 220ms cubic-bezier(0.22, 1, 0.36, 1);')
+    expect(css).toMatch(/@keyframes sidebarBackdropIn\s*\{\s*from\s*\{\s*opacity: 0;\s*\}\s*to\s*\{\s*opacity: 1;\s*\}\s*}/)
+    expect(css).toMatch(
+      /@keyframes sidebarDrawerIn\s*\{\s*from\s*\{\s*transform: translateX\(-100%\);\s*\}\s*to\s*\{\s*transform: translateX\(0\);\s*\}\s*}/,
+    )
+    expect(atRule('@media (prefers-reduced-motion: reduce)').replace(/\s+/g, ' '))
+      .toContain('animation: sidebarBackdropIn 120ms ease-out;')
   })
 
-  it('leaves the open drawer untransformed so fixed descendants escape its clip', () => {
-    expect(rule('.frame[data-sidebar-drawer] .sidebarCol', 'transform:')).toContain('transform: none;')
+  it('hides the mobile rail column and positions the leading seat flush at the top-left', () => {
+    expect(rule('.frame[data-mobile-rail-hidden][data-sidebar-collapsed] .sidebarCol')).toContain('display: none;')
+    expect(rule('.frame[data-mobile-rail-hidden] .centerCol')).toContain('border-left: none;')
+    expect(rule('.frame[data-mobile-rail-hidden][data-sidebar-collapsed]'))
+      .toContain('--dsh-frame-leading-clearance: 108px;')
+    expect(rule('.frame[data-mobile-rail-hidden] .leadingSeat')).toContain('top: 8px;')
+    expect(rule('.frame[data-mobile-rail-hidden] .leadingSeat')).toContain('left: 12px;')
+    expect(rule('.leadingSeat')).toContain('top: 11px;')
+    expect(rule('.leadingSeat')).toContain('left: 88px;')
   })
 
-  it('uses the high-contrast drawer mask, prominent open drawer elevation, and safe-area insets for narrow viewports', () => {
-    expect(rule('.drawerMask')).toContain('background: var(--dsw-alias-bg-mask-3);')
-    expect(rule('.frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .sidebarCol')).toContain('box-shadow: var(--dsw-elevation-prominent);')
-    expect(rule('.frame[data-sidebar-drawer] .leadingSeat')).toContain('top: max(10px, env(safe-area-inset-top));')
-    expect(rule('.frame')).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);')
+  it('eases tracks only while animating and pauses them during a drag', () => {
+    expect(rule('.frame[data-animating]')).toContain('transition: grid-template-columns var(--ds-transition-duration-slow) var(--ds-ease-in-out);')
+    expect(rule('.frame[data-dragging]')).toContain('transition: none;')
+    expect(rule('.frame[data-animating] .handle')).toContain('transition: left var(--ds-transition-duration-slow) var(--ds-ease-in-out);')
+    expect(rule('.frame[data-rightbar-fullscreen]')).toContain('transition: none;')
   })
 })

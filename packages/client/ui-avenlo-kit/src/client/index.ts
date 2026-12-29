@@ -4,8 +4,13 @@
  * `--dsw-*` and `--avenlo-*` theme tokens.
  */
 
+import type { Context } from '@deepseek-ai/cordis'
+import { MermaidFenceLayer } from './MermaidFenceLayer.tsx'
+
 export { MermaidBlock } from './MermaidBlock.tsx'
 export type { MermaidBlockProps, MermaidLabels } from './MermaidBlock.tsx'
+export { MermaidFenceLayer } from './MermaidFenceLayer.tsx'
+export type { MermaidFenceLayerProps } from './MermaidFenceLayer.tsx'
 export { SelectMenu } from './SelectMenu.tsx'
 export type { SelectMenuOption, SelectMenuProps, SelectMenuSize } from './SelectMenu.tsx'
 export { ActionMenu } from './ActionMenu.tsx'
@@ -95,5 +100,35 @@ export type {
   StatusPillTone,
 } from './kit-primitives.tsx'
 
-/** Browser plugin body of the `immediately` row, which registers nothing; consumer bundles require its exports. */
-export function apply(): void {}
+/** Client services required before the Mermaid Markdown fence layer can register. */
+export const inject = ['slots']
+
+/** Minimal surface of the renderer-owned SlotRegistry used for the Mermaid fence layer. */
+interface FenceSlotsService {
+  inject(name: string, callback: () => () => void): void
+  register(options: { name: string; key: string; id: string; locale: string }, component: unknown): () => void
+}
+
+/** Runtime guard for the renderer-owned slot registry surface used below. */
+function isFenceSlotsService(value: unknown): value is FenceSlotsService {
+  return typeof value === 'object' && value !== null
+    && typeof Reflect.get(value, 'inject') === 'function'
+    && typeof Reflect.get(value, 'register') === 'function'
+}
+
+/**
+ * Browser plugin body of the `immediately` row: register the Mermaid fence layer
+ * into Chat's language-keyed fence slot once the slot exists. Consumer bundles
+ * still require the kit's exported values.
+ * @param ctx - plugin context providing the renderer-owned slot registry.
+ */
+export function apply(ctx: Context): void {
+  const slots: unknown = Reflect.get(ctx, 'slots')
+  if (!isFenceSlotsService(slots)) throw new Error('ui-avenlo-kit: the slots service is unavailable')
+  slots.inject('conversation.chat.markdown.fence', () => slots.register({
+    name: 'conversation.chat.markdown.fence',
+    key: 'mermaid',
+    id: '@deepseek-ai/dsh-client-ui-avenlo-kit/fence/mermaid',
+    locale: 'chat',
+  }, MermaidFenceLayer))
+}

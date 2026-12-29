@@ -25,7 +25,6 @@ const t: ComponentProps<typeof ModelSelect>['t'] = (key, params) => {
     : template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match)
 }
 
-const resolveText: ComponentProps<typeof ModelSelect>['resolveText'] = text => typeof text === 'string' ? text : text.zh ?? text.en
 const renderFallback: ComponentProps<typeof ModelSelect>['renderSlot'] = (_name, _owner, options) => options?.fallback ?? null
 
 const reasoning = {
@@ -74,23 +73,31 @@ function mockSliderRect(element: HTMLElement) {
   onTestFinished(() => { spy.mockRestore() })
 }
 
+async function flushFrame() {
+  if (typeof requestAnimationFrame === 'function') {
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => { resolve() }) }) })
+  } else {
+    await act(async () => {})
+  }
+}
+
 describe('ModelSelect two-layer card and effort slider', () => {
-  it('renders a clean capsule trigger with model · effort, omitting raw catalog badges and resting chevron', () => {
+  it('renders a clean capsule trigger with model + effort, omitting raw catalog badges and resting chevron', () => {
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={createSnapshotStore(makeState())} load={vi.fn()} resolveText={resolveText}
+      directory={createSnapshotStore(makeState())} load={vi.fn()}
       select={vi.fn()} t={t} />)
     const trigger = screen.getByRole('button', { name: '选择模型，当前 DeepSeek-V4-Flash，推理等级 Medium' })
-    expect(trigger.textContent).toBe('DeepSeek-V4-Flash · Medium')
+    expect(trigger.textContent).toBe('DeepSeek-V4-FlashMedium')
     expect(screen.queryByText('1214')).toBeNull()
     expect(trigger.querySelector('[data-icon="dsw-icon-chevron-down-outline-regular"]')).toBeNull()
   })
 
   it('opens the compact effort card first, drills into clean single-line grouped rows, and returns cleanly', () => {
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={createSnapshotStore(makeState())} load={vi.fn()} resolveText={resolveText}
+      directory={createSnapshotStore(makeState())} load={vi.fn()}
       select={vi.fn()} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
-    const card = screen.getByRole('group', { name: '模型与推理等级' })
+    const card = screen.getByRole('menu', { name: '模型与推理等级' })
     expect(screen.getByRole('slider', { name: '推理等级' })).toBeTruthy()
     expect(document.activeElement).toBe(screen.getByRole('slider', { name: '推理等级' }))
     expect(screen.queryByRole('menuitemradio')).toBeNull()
@@ -122,14 +129,14 @@ describe('ModelSelect two-layer card and effort slider', () => {
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /DeepSeek-V4-Flash.*DeepSeek/ }))
   })
 
-  it('tracks drag linearly 1:1 with zero snapping class and commits on release', async () => {
+  it('attracts pointer travel magnetically near stops and commits on release', async () => {
     const directory = createSnapshotStore(makeState())
     const select = vi.fn(async (selection: ModelSelection) => {
       directory.update((draft) => { draft.current = selection })
       return { ok: true as const, value: undefined }
     })
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={select} t={t} />)
+      directory={directory} load={vi.fn()} select={select} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
     mockSliderRect(slider)
@@ -140,12 +147,19 @@ describe('ModelSelect two-layer card and effort slider', () => {
     expect(slider.getAttribute('aria-valuetext')).toBe('Medium')
 
     fireEvent.pointerDown(slider, { clientX: 82, pointerId: 1 })
-    expect(slider.className).not.toMatch(/effortSliderSnapping/)
+    expect(slider.className).toMatch(/effortSliderSnapping/)
     // Midpoint between SLIDER_PAD (15) and width-SLIDER_PAD (215) is 115 -> exact raw ratio 0.5000.
     fireEvent.pointerMove(slider, { clientX: 115, pointerId: 1 })
+    await flushFrame()
     expect(slider.style.getPropertyValue('--r')).toBe('0.5000')
     expect(slider.className).not.toMatch(/effortSliderSnapping/)
+    expect(slider.getAttribute('aria-valuetext')).toBe('High')
+    // Near a stop the magnetic detent pulls the fill slightly toward it.
+    fireEvent.pointerMove(slider, { clientX: 165, pointerId: 1 })
+    await flushFrame()
+    expect(slider.style.getPropertyValue('--r')).toBe('0.7350')
     fireEvent.pointerMove(slider, { clientX: 215, pointerId: 1 })
+    await flushFrame()
     expect(slider.style.getPropertyValue('--r')).toBe('1.0000')
     expect(slider.getAttribute('aria-valuetext')).toBe('Max')
     expect(slider.hasAttribute('data-max-effort')).toBe(true)
@@ -174,7 +188,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
       resolveSelect = resolve
     }))
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={select as never} t={t} />)
+      directory={directory} load={vi.fn()} select={select as never} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
     mockSliderRect(slider)
@@ -213,7 +227,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
   it('aborts a drag without writing back on pointercancel', () => {
     const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={createSnapshotStore(makeState())} load={vi.fn()} resolveText={resolveText}
+      directory={createSnapshotStore(makeState())} load={vi.fn()}
       select={select} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
@@ -233,7 +247,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
       return { ok: true as const, value: undefined }
     })
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={select} t={t} />)
+      directory={directory} load={vi.fn()} select={select} t={t} />)
     const trigger = screen.getByRole('button', { name: /^选择模型/ })
     fireEvent.click(trigger)
     const slider = screen.getByRole('slider', { name: '推理等级' })
@@ -253,6 +267,31 @@ describe('ModelSelect two-layer card and effort slider', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
+  it('selects a stop from its tick label and returns focus to the slider', async () => {
+    const directory = createSnapshotStore(makeState())
+    const select = vi.fn(async (selection: ModelSelection) => {
+      directory.update((draft) => { draft.current = selection })
+      return { ok: true as const, value: undefined }
+    })
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
+      directory={directory} load={vi.fn()} select={select} t={t} />)
+    fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
+    const slider = screen.getByRole('slider', { name: '推理等级' })
+    const tickLabels = document.querySelectorAll<HTMLButtonElement>('[aria-hidden="true"] button')
+    expect([...tickLabels].map(button => button.textContent)).toEqual(['Low', 'Medium', 'High', 'Max'])
+    tickLabels[3]!.focus()
+    fireEvent.click(tickLabels[3]!)
+    await waitFor(() => {
+      expect(select).toHaveBeenCalledExactlyOnceWith({
+        provider: 'deepseek-official',
+        model: 'deepseek-v4-flash',
+        reasoningEffort: 'max',
+      })
+    })
+    expect(slider.getAttribute('aria-valuetext')).toBe('Max')
+    expect(document.activeElement).toBe(slider)
+  })
+
   it.each([
     ['missing reasoning metadata', undefined],
     ['empty efforts array', { efforts: [] }],
@@ -266,7 +305,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
       }],
     }))
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+      directory={directory} load={vi.fn()} select={vi.fn()} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     expect(screen.queryByRole('slider')).toBeNull()
     expect(screen.getByRole('menuitemradio', { name: 'Plain Model' })).toBeTruthy()
@@ -283,7 +322,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
       current: { provider: 'deepseek-official', model: 'single' },
     }))
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+      directory={directory} load={vi.fn()} select={vi.fn()} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
     expect(slider.getAttribute('aria-valuemin')).toBe('0')
@@ -314,7 +353,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
       return { ok: true as const, value: undefined }
     })
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={directory} load={vi.fn()} resolveText={resolveText} select={select} t={t} />)
+      directory={directory} load={vi.fn()} select={select} t={t} />)
     fireEvent.click(screen.getByRole('button', { name: /^选择模型/ }))
     const slider = screen.getByRole('slider', { name: '推理等级' })
     mockSliderRect(slider)
@@ -323,17 +362,20 @@ describe('ModelSelect two-layer card and effort slider', () => {
     expect(slider.getAttribute('aria-valuemax')).toBe('4')
     expect(slider.getAttribute('aria-valuenow')).toBe('2')
     expect(slider.getAttribute('aria-valuetext')).toBe('High')
-    // Duplicate text labels below the slider are omitted since the headline shows live effort.
+    const tickLabels = document.querySelectorAll<HTMLButtonElement>('[aria-hidden="true"] button')
+    expect([...tickLabels].map(button => button.textContent)).toEqual(['Off', 'Low', 'High', 'Extra High', 'Max'])
     expect(screen.queryByRole('button', { name: /^(Off|Low|High|Extra High|Max)$/ })).toBeNull()
 
     // Drag linearly through 0.75 (Extra High, clientX=165) to 1.00 (Max, clientX=215).
     fireEvent.pointerDown(slider, { clientX: 115, pointerId: 1 })
     fireEvent.pointerMove(slider, { clientX: 165, pointerId: 1 })
+    await flushFrame()
     expect(slider.style.getPropertyValue('--r')).toBe('0.7500')
     expect(slider.getAttribute('aria-valuetext')).toBe('Extra High')
-    expect(within(screen.getByRole('group', { name: '模型与推理等级' })).getByText('Extra High')).toBeTruthy()
+    expect(within(screen.getByRole('menu', { name: '模型与推理等级' })).getAllByText('Extra High').length).toBe(2)
     expect(slider.hasAttribute('data-max-effort')).toBe(false)
     fireEvent.pointerMove(slider, { clientX: 215, pointerId: 1 })
+    await flushFrame()
     expect(slider.style.getPropertyValue('--r')).toBe('1.0000')
     expect(slider.getAttribute('aria-valuetext')).toBe('Max')
     expect(slider.hasAttribute('data-max-effort')).toBe(true)
@@ -351,7 +393,7 @@ describe('ModelSelect two-layer card and effort slider', () => {
   it('never locks the card open on right-click, lostpointercapture, or window blur mid-drag', () => {
     const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
     render(<ModelSelect {...responsiveHooks()} renderSlot={renderFallback} locked={false} available
-      directory={createSnapshotStore(makeState())} load={vi.fn()} resolveText={resolveText}
+      directory={createSnapshotStore(makeState())} load={vi.fn()}
       select={select} t={t} />)
     const trigger = screen.getByRole('button', { name: /^选择模型/ })
     fireEvent.click(trigger)
@@ -388,15 +430,18 @@ describe('ModelSelect two-layer card and effort slider', () => {
     expect(screen.queryByRole('slider')).toBeNull()
   })
 
-  it('keeps Max sweep subtle at 18%, aligns teamIcon as inline-flex, and keeps the thumb inset inside the track', () => {
+  it('restores the Avenlo capsule slider geometry, glass card, and Max burst styling', () => {
     const css = readFileSync(resolve(import.meta.dirname, '../src/client/ModelSelect.module.css'), 'utf8')
-    expect(css).toMatch(/\.effortFillMax::after\s*\{[^}]*var\(--dsw-alias-label-on-color\) 18%, transparent/)
+    expect(css).toMatch(/\.effortSlider\s*\{[^}]*height:\s*30px;/)
+    expect(css).toMatch(/\.effortTrack\s*\{[^}]*top:\s*2px;[^}]*bottom:\s*2px;/)
+    expect(css).toMatch(/\.effortThumb\s*\{[^}]*width:\s*30px;[^}]*height:\s*30px;/)
+    expect(css).toMatch(/\.effortThumb\s*\{[^}]*translate3d\(calc\(\(100cqw - 30px\) \* var\(--r\)\), 0, 0\)/)
+    expect(css).toMatch(/\.menuSlider\s*\{[^}]*width:\s*min\(268px, calc\(100vw - 24px\)\);[^}]*padding:\s*12px 16px 14px;/)
+    expect(css).toMatch(/\.menuSlider::before,\s*\.menuModels::before,\s*\.menuDetail::before/)
+    expect(css).toMatch(/\.effortTickLabels\s*\{[^}]*height:\s*18px;[^}]*margin-top:\s*6px;/)
+    expect(css).toMatch(/\.effortFillMax::after\s*\{[^}]*var\(--dsw-alias-effort-sweep\) 50%/)
     expect(css).toMatch(
       /\.teamIcon\s*\{[^}]*display:\s*var\(--dsh-composer-model-text-display,\s*inline-flex\);[^}]*align-items:\s*center;/,
     )
-    expect(css).toMatch(/\.effortTrack\s*\{[^}]*height:\s*28px;/)
-    expect(css).toMatch(/\.effortThumb\s*\{[^}]*left:\s*3px;[^}]*width:\s*24px;[^}]*height:\s*24px;/)
-    expect(css).toMatch(/\.effortThumb\s*\{[^}]*translate3d\(calc\(\(100cqw - 30px\) \* var\(--r\)\), 0, 0\)/)
-    expect(css).not.toMatch(/light-dark\(\s*[^)]*color-mix\(/)
   })
 })

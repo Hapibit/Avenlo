@@ -229,7 +229,8 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
   ctx.on('session/disposed', (session) => {
     if (lifetimeSignal.aborted) return
     for (const c of sessionCollections) c.delete(session.id)
-    store.clearSessionPolicy(session.id)
+    // 会话销毁只释放内存态；已持久化的会话记忆透镜留给重开后的同一会话恢复。
+    store.clearSessionPolicy(session.id, { keepPersistedLens: true })
     const recoveryCtrl = autonomousRecoveryAbortBySession.get(session.id)
     if (recoveryCtrl !== undefined) {
       recoveryCtrl.abort(new Error('session disposed'))

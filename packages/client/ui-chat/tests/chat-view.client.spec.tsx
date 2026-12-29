@@ -228,7 +228,7 @@ const command = (over: Partial<CommandNode> = {}): CommandNode => ({
   ...over,
 })
 const compaction = (over: Partial<CompactionSummaryNode> = {}): CompactionSummaryNode => ({
-  kind: 'compaction', seq: 8, summaryEventSeq: 7, time: 8_000,
+  kind: 'compaction', seq: 8, summary: '保留上下文', summaryEventSeq: 7, time: 8_000,
   shadowedItemCount: 16,
   shadowedTokenCount: 11_309,
   ...over,
@@ -2201,7 +2201,7 @@ describe('ChatView', () => {
     expect(writeText).toHaveBeenCalledWith('interrupt now')
     expect(within(pendingBubble as HTMLElement).queryByRole('button', { name: '在新对话中分支' })).toBeNull()
     expect(turnProcessControl(view.container)).toBeNull()
-    expect(runningContent(view.container)?.textContent).toMatch(/^思考中，用时 \d+秒 ···$/)
+    expect(runningContent(view.container)?.textContent).toMatch(/^思考处理中，用时 \d+秒 ···$/)
     // The status stays on the running Turn's tail; the steering waiting for the next Step follows it.
     expect(view.getByRole('status').compareDocumentPosition(view.getByText('interrupt now'))
       & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
@@ -2758,7 +2758,7 @@ describe('ChatView', () => {
     } as const satisfies ConversationNode
     const h = makeHarness({ nodes: [user(1, 'try'), retryNode] }, { running: true })
     const view = render(<h.ChatView {...h.props} />)
-    const disclosure = view.container.querySelector('[data-retry-row]') as HTMLElement
+    const disclosure = view.container.querySelector('details') as HTMLElement
     expect(disclosure.dataset.active).toBe('true')
     expect(within(disclosure).getByRole('status').textContent).toBe('正在重试模型请求（1/2） · 1s')
 
@@ -2766,7 +2766,7 @@ describe('ChatView', () => {
       h.setChat({ nodes: [user(1, 'try'), nextRetry] })
     })
     expect(within(disclosure).getAllByRole('status')).toHaveLength(1)
-    expect(view.container.querySelector('[data-retry-row]')).toBe(disclosure)
+    expect(view.container.querySelector('details')).toBe(disclosure)
     expect(within(disclosure).getByRole('status').textContent).toBe('正在重试模型请求（2/2） · 1s')
 
     act(() => {
@@ -2787,7 +2787,7 @@ describe('ChatView', () => {
       h.setChat({ nodes: [user(1, 'try'), { ...retry(6), retryState: 'cancelled' }] })
       h.setSession({ running: true })
     })
-    const cancelledDisclosure = view.container.querySelector('[data-retry-row]') as HTMLElement
+    const cancelledDisclosure = view.container.querySelector('details') as HTMLElement
     expect(cancelledDisclosure.dataset.active).toBeUndefined()
     expect(within(cancelledDisclosure).getByRole('status').textContent).toContain('重试已取消')
   })
@@ -2804,7 +2804,7 @@ describe('ChatView', () => {
       '本轮运行失败plugin exploded',
       '本轮运行失败当前请求的额度已用尽QUOTA',
       '本轮运行失败当前请求的额度已用尽ACCOUNT_QUOTA',
-      '任务已停止后台服务在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。',
+      '任务已停止Avenlo 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。',
     ])
     // The transient notice is the frame-wide host's job; the failure row keeps
     // neither a recharge affordance nor a toast of its own.
@@ -2834,7 +2834,7 @@ describe('ChatView', () => {
   it('opens a retried request in the trajectory from the expanded retry row', () => {
     const h = makeHarness({ nodes: [user(1, 'try'), { ...retry(2), retryState: 'started' }] })
     const view = render(<h.ChatView {...h.props} />)
-    const row = view.container.querySelector('[data-retry-row] [data-disclosure-row]') as HTMLElement
+    const row = view.container.querySelector('summary') as HTMLElement
     fireEvent.click(row)
     expect(view.getByRole('button', { name: '查看' }).closest('[data-inspect-scope]')).not.toBeNull()
     fireEvent.click(view.getByRole('button', { name: '查看' }))
@@ -2845,7 +2845,7 @@ describe('ChatView', () => {
   it('omits the retry row inspect action without an inspection target', () => {
     const h = makeHarness({ nodes: [user(1, 'try'), { ...retry(2), retryState: 'started' }] })
     const view = render(<h.ChatView {...h.props} inspectRequest={undefined} />)
-    fireEvent.click(view.container.querySelector('[data-retry-row] [data-disclosure-row]') as HTMLElement)
+    fireEvent.click(view.container.querySelector('summary') as HTMLElement)
     expect(view.queryByRole('button', { name: '查看' })).toBeNull()
   })
 
@@ -3048,7 +3048,7 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     expect(renderedFlowKinds(view.container)).toEqual(['user', 'turn-process', 'context'])
     expect(turnProcessControl(view.container)).toBeNull()
-    expect(runningContent(view.container)?.textContent).toMatch(/^思考中，用时 \d+秒 ···$/)
+    expect(runningContent(view.container)?.textContent).toMatch(/^思考处理中，用时 \d+秒 ···$/)
     expect(view.container.querySelector('[data-chat-flow-kind="system-prompt"]')).toBeNull()
 
     act(() => {
@@ -3195,7 +3195,7 @@ describe('ChatView', () => {
     })
     const view = render(<h.ChatView {...h.props} />)
     expect(turnProcessControl(view.container)).toBeNull()
-    expect(runningContent(view.container)?.textContent).toMatch(/^思考中，用时 \d+秒 ···$/)
+    expect(runningContent(view.container)?.textContent).toMatch(/^思考处理中，用时 \d+秒 ···$/)
     const processRow = view.getByText('inspect').closest('[data-chat-flow-kind="assistant-step"]') as HTMLElement
     expect(processRow.getAttribute('hidden')).toBeNull()
 
@@ -4093,9 +4093,9 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     expect(view.getByTestId('tool-seat-r1')).toBeTruthy()
     expect(h.toolOwners[0]?.block).toMatchObject({ callId: 'r1', argsRaw: '{"command":"cmd-r1"}' })
-    expect(view.getByRole('status').textContent).toBe('思考中')
+    expect(view.getByRole('status').textContent).toBe('思考处理中')
     expect(turnProcessControl(view.container)).toBeNull()
-    expect(runningContent(view.container)?.textContent).toMatch(/^思考中，用时 \d+秒 ···$/)
+    expect(runningContent(view.container)?.textContent).toMatch(/^思考处理中，用时 \d+秒 ···$/)
   }))
 
   it('keeps the Tool renderer mounted when a running call settles into log order', () => {
@@ -4155,9 +4155,9 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     const status = view.getByRole('status')
     const content = runningContent(view.container)!
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
     expect(turnProcessControl(view.container)).toBeNull()
-    expect(status.textContent).toBe('思考中')
+    expect(status.textContent).toBe('思考处理中')
     expect(status.getAttribute('aria-live')).toBe('polite')
     expect(status.getAttribute('aria-atomic')).toBe('true')
     expect(content.closest('[aria-live]')).toBeNull()
@@ -4170,23 +4170,23 @@ describe('ChatView', () => {
         role: 'user', source: { kind: 'user' },
       }] } })
     })
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
     const beforeTick = content.textContent
     act(() => { vi.advanceTimersByTime(2_000) })
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
     expect(content.textContent).not.toBe(beforeTick)
     expect(view.getByRole('status')).toBe(status)
-    expect(status.textContent).toBe('思考中')
+    expect(status.textContent).toBe('思考处理中')
     act(() => {
       h.setSession({ testInbox: { 'next-turn': [], 'next-step': [] } })
       h.setChat({ nodes: [trigger, { ...steering(2, 'also', 1), time: 128_000 }] })
     })
     expect(runningContent(view.container)).toBe(content)
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
     expect(view.getByText('also').closest('[data-pending-steering]')).toBeNull()
     act(() => { vi.advanceTimersByTime(1_000) })
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
-    expect(status.textContent).toBe('思考中')
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
+    expect(status.textContent).toBe('思考处理中')
     view.unmount()
     expect(vi.getTimerCount()).toBe(0)
   }))
@@ -4198,15 +4198,15 @@ describe('ChatView', () => {
     )
     const view = render(<h.ChatView {...h.props} />)
     const content = runningContent(view.container)!
-    expect(content.textContent).toBe('思考中，用时 9秒 ···')
+    expect(content.textContent).toBe('思考处理中，用时 9秒 ···')
     act(() => { h.setConnection('connecting') })
     act(() => { vi.advanceTimersByTime(5_000) })
-    expect(content.textContent).toBe('思考中，用时 9秒 ···')
+    expect(content.textContent).toBe('思考处理中，用时 9秒 ···')
     act(() => { h.setConnection('disconnected') })
     act(() => { vi.advanceTimersByTime(5_000) })
-    expect(content.textContent).toBe('思考中，用时 9秒 ···')
+    expect(content.textContent).toBe('思考处理中，用时 9秒 ···')
     act(() => { h.setConnection('connected') })
-    expect(content.textContent).toBe('思考中，用时 19秒 ···')
+    expect(content.textContent).toBe('思考处理中，用时 19秒 ···')
   }))
 
   it('the running clock reads hours once the turn passes an hour', withClock(3_600_000, () => {
@@ -4218,14 +4218,14 @@ describe('ChatView', () => {
     )
     const view = render(<h.ChatView {...h.props} />)
     const content = runningContent(view.container)!
-    expect(content.textContent).toMatch(/^思考中，用时 \d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+分\d+秒 ···$/)
     act(() => { vi.advanceTimersByTime(1_000) })
-    expect(content.textContent).toMatch(/^思考中，用时 \d+小时\d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+小时\d+分\d+秒 ···$/)
     const hourlyText = content.textContent
     act(() => { vi.advanceTimersByTime(303_000) })
-    expect(content.textContent).toMatch(/^思考中，用时 \d+小时\d+分\d+秒 ···$/)
+    expect(content.textContent).toMatch(/^思考处理中，用时 \d+小时\d+分\d+秒 ···$/)
     expect(content.textContent).not.toBe(hourlyText)
-    expect(view.getByRole('status').textContent).toBe('思考中')
+    expect(view.getByRole('status').textContent).toBe('思考处理中')
     view.unmount()
     expect(vi.getTimerCount()).toBe(0)
   }))
@@ -5027,7 +5027,7 @@ describe('ChatView', () => {
     expect(ov.getByText('已完成')).toBeTruthy()
   })
 
-  it('renders /compact as one row from running through a completed checkpoint that opens in the Sidebar', () => {
+  it('renders /compact as one row from running through a completed checkpoint with inline and Sidebar summaries', () => {
     const running = command({
       commandId: 'cmd-compact' as CommandNode['commandId'],
       name: 'compact',
@@ -5054,28 +5054,32 @@ describe('ChatView', () => {
     expect(view.queryByText('正在压缩…')).toBeNull()
     expect(view.queryByText('上下文已压缩')).toBeNull()
     expect(view.getByText('已压缩 16 条历史记录（约 11309 tokens）')).toBeTruthy()
-    const row = view.getByRole('button', { name: /压缩上下文.*在侧栏查看压缩摘要/ })
-    expect(row.getAttribute('aria-expanded')).toBeNull()
+    const row = view.getByRole('button', { name: /压缩上下文.*已压缩 16 条历史记录/ })
+    expect(row.getAttribute('aria-expanded')).toBe('false')
     expect(row.getAttribute('data-compaction-seq')).toBe('8')
     expect(row.querySelector('[data-compaction-icon="context"]')).not.toBeNull()
-    expect(row.querySelector('[data-compaction-icon="open"]')).not.toBeNull()
+    expect(row.querySelector('[data-compaction-disclosure="collapsed"]')).not.toBeNull()
     fireEvent.click(row)
+    expect(row.getAttribute('aria-expanded')).toBe('true')
+    expect(view.getByText('保留上下文')).toBeTruthy()
+    expect(h.openCompaction).not.toHaveBeenCalled()
+    fireEvent.click(view.getByRole('button', { name: '在侧栏查看压缩摘要' }))
     expect(h.openCompaction).toHaveBeenCalledExactlyOnceWith(7, expect.any(AbortSignal))
-    expect(view.container.querySelector('[class*="compactionBody"]')).toBeNull()
   })
 
-  it('disables compaction rows while no Sidebar tab type opens checkpoints and enables them live', () => {
+  it('keeps inline compaction independent from the Sidebar preview service', () => {
     const h = makeHarness({ nodes: [compaction({ seq: 12, summaryEventSeq: 11 })] })
     h.setCompactionPreview(false)
     const view = render(<h.ChatView {...h.props} />)
     const row = view.getByRole('button', { name: /上下文已压缩/ })
-    expect(row).toHaveProperty('disabled', true)
-    expect(row.textContent).not.toContain('在侧栏查看压缩摘要')
+    expect(row).toHaveProperty('disabled', false)
+    expect(view.queryByRole('button', { name: '在侧栏查看压缩摘要' })).toBeNull()
     fireEvent.click(row)
+    expect(row.getAttribute('aria-expanded')).toBe('true')
+    expect(view.getByText('保留上下文')).toBeTruthy()
     expect(h.openCompaction).not.toHaveBeenCalled()
     act(() => { h.setCompactionPreview(true) })
-    expect(row).toHaveProperty('disabled', false)
-    fireEvent.click(row)
+    fireEvent.click(view.getByRole('button', { name: '在侧栏查看压缩摘要' }))
     expect(h.openCompaction).toHaveBeenCalledExactlyOnceWith(11, expect.any(AbortSignal))
   })
 
@@ -5108,8 +5112,8 @@ describe('ChatView', () => {
     const column = view.container.querySelector('[data-chat-flow]')!
     const status = column.querySelector('[data-chat-running]')
     expect([...column.children].filter(child => !child.hasAttribute('data-text-interaction-surface')).at(-1)).toBe(status)
-    expect(within(status as HTMLElement).getByRole('status').textContent).toBe('思考中')
-    expect(status?.lastElementChild?.textContent).toBe('思考中')
+    expect(within(status as HTMLElement).getByRole('status').textContent).toBe('思考处理中')
+    expect(status?.lastElementChild?.textContent).toBe('思考处理中')
     const icon = status?.querySelector('svg')?.parentElement
     expect(icon?.getAttribute('aria-hidden')).toBe('true')
     expect(icon?.firstElementChild?.tagName).toBe('SPAN')

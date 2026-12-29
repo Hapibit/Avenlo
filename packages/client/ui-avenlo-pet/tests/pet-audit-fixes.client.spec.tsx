@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { createElement } from 'react'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -143,24 +141,22 @@ describe('Audit-3 P0: Web pet dock flips above near viewport bottom and stays cl
   })
 })
 
-describe('Audit-3 P0: split-pane Graph workbench suppresses passive bubbles and recovers on single-pane', () => {
-  it('detects split-pane avoidance when right workbench narrows conversation area', () => {
+describe('Audit-3 P0: right split-pane suppresses passive bubbles and recovers on single-pane', () => {
+  it('detects split-pane avoidance when the right panel narrows conversation area', () => {
     expect(isSplitPaneAvoidanceActive({
       rightbarWidth: 560,
       leftSidebarWidth: 240,
       viewportWidth: 1440,
-      hasOpenGraphWorkbench: true,
     })).toBe(true)
 
     expect(isSplitPaneAvoidanceActive({
       rightbarWidth: 0,
       leftSidebarWidth: 240,
       viewportWidth: 1440,
-      hasOpenGraphWorkbench: false,
     })).toBe(false)
   })
 
-  it('auto-suppresses non-interactive bubbles in Graph split-pane, preserves interactive bubbles, and restores on close', async () => {
+  it('auto-suppresses non-interactive bubbles in a right split-pane, preserves interactive bubbles, and restores on close', async () => {
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
     const prevW = window.innerWidth
     const prevH = window.innerHeight
@@ -184,10 +180,6 @@ describe('Audit-3 P0: split-pane Graph workbench suppresses passive bubbles and 
     panel.setAttribute('data-sidebar-right-panel', 'push')
     panel.setAttribute('data-sidebar-right-open', 'true')
     panel.getBoundingClientRect = () => (rightbarOpen ? mkRect(880, 0, 560, 900) : mkRect(1440, 0, 0, 900))
-    const graphWorkbench = document.createElement('div')
-    graphWorkbench.setAttribute('data-avenlo-execution-graph', '')
-    graphWorkbench.getBoundingClientRect = () => (rightbarOpen ? mkRect(880, 0, 560, 900) : mkRect(1440, 0, 0, 900))
-    panel.appendChild(graphWorkbench)
     rightbarCol.appendChild(panel)
     frame.append(leftSidebar, composer, rightbarCol)
     document.body.appendChild(frame)
@@ -245,7 +237,6 @@ describe('Audit-3 P0: split-pane Graph workbench suppresses passive bubbles and 
 
       rightbarOpen = false
       panel.setAttribute('data-sidebar-right-open', 'false')
-      graphWorkbench.setAttribute('hidden', '')
       window.dispatchEvent(new Event('resize'))
 
       expect(root.dataset.splitPane).toBeUndefined()
@@ -258,8 +249,8 @@ describe('Audit-3 P0: split-pane Graph workbench suppresses passive bubbles and 
   })
 })
 
-describe('Audit-5 P1: Pet nav icon matches 16x16 linear outline system', () => {
-  it('registers a 16x16 fill=none stroke=currentColor strokeWidth=1.5 linear SVG icon for settings.section.icon', async () => {
+describe('Audit-5 P1: Pet nav icon matches the paw-print outline system', () => {
+  it('registers a 24x24 paw-print fill=none stroke=currentColor strokeWidth=1.9 SVG icon for settings.section.icon', async () => {
     const ctx = new Context()
     class Remote extends Service {
       constructor() { super(ctx, 'remote') }
@@ -313,14 +304,14 @@ describe('Audit-5 P1: Pet nav icon matches 16x16 linear outline system', () => {
       const { container } = render(createElement(IconComp, { size: 16 }))
       const svg = container.querySelector('svg')
       expect(svg).not.toBeNull()
-      expect(svg?.getAttribute('viewBox')).toBe('0 0 16 16')
+      expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24')
       expect(svg?.getAttribute('width')).toBe('16')
       expect(svg?.getAttribute('height')).toBe('16')
       expect(svg?.getAttribute('fill')).toBe('none')
       expect(svg?.getAttribute('stroke')).toBe('currentColor')
-      expect(svg?.getAttribute('stroke-width')).toBe('1.5')
-      expect(svg?.querySelectorAll('circle')).toHaveLength(0)
-      expect(svg?.querySelectorAll('path').length).toBeGreaterThanOrEqual(1)
+      expect(svg?.getAttribute('stroke-width')).toBe('1.9')
+      expect(svg?.querySelectorAll('circle')).toHaveLength(4)
+      expect(svg?.querySelectorAll('path')).toHaveLength(1)
     } finally {
       await fiber.dispose()
       await ctx.fiber.dispose()
@@ -328,37 +319,30 @@ describe('Audit-5 P1: Pet nav icon matches 16x16 linear outline system', () => {
   })
 })
 
-describe('Audit-5 P1: Pet settings page flattens nested borders and collapses size/margin parameters', () => {
-  it('removes intermediate box border/fill on .settingItem > .subPanel and folds 462px + 3 margins into compact disclosure', () => {
-    const cssSource = readFileSync(
-      resolve(import.meta.dirname, '../src/client/PetPage.module.css'),
-      'utf8',
-    )
-    const subPanelRule = cssSource.match(/\.settingItem\s*>\s*\.subPanel\s*\{([\s\S]*?)\}/u)?.[1] ?? ''
-    expect(subPanelRule).toContain('border: 0')
-    expect(subPanelRule).toContain('background: transparent')
-
+describe('Audit-5 P1: Pet settings page keeps the size/margin disclosure layout', () => {
+  it('keeps pet size in the profile header and folds the screen limit and margins into the size disclosure', () => {
     const view = petFixture()
     view.profile.sizePx = 462
     const props = createTestPetPageProps(view, { t: translate })
     const rendered = render(<PetPage {...props} />)
 
-    const details = rendered.container.querySelector<HTMLDetailsElement>('[data-pet-size-margins-details]')
+    const details = screen.getByText(zh.sizeAndMargins).closest('summary')?.closest('details') ?? null
     expect(details).not.toBeNull()
     expect(details?.open).toBe(false)
-    expect(details?.querySelector('summary')?.textContent).toContain('462')
-    expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.petSize }).closest('details')).toBe(details)
+    expect(details?.querySelector('summary')?.textContent).toContain(zh.sizeAndMargins)
+    expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.petSize }).closest('details')).toBeNull()
     expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.screenLimit }).closest('details')).toBe(details)
     expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.offsetX }).closest('details')).toBe(details)
     expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.offsetY }).closest('details')).toBe(details)
 
-    // Auto-opens when sizePx is invalid so validation errors stay visible
+    // Invalid size marks the profile field invalid without forcing the disclosure open
     rendered.unmount()
     const invalidView = petFixture()
     invalidView.profile.sizePx = 3000
     const invalidRender = render(<PetPage {...createTestPetPageProps(invalidView, { t: translate })} />)
-    const invalidDetails = invalidRender.container.querySelector<HTMLDetailsElement>('[data-pet-size-margins-details]')
-    expect(invalidDetails?.open).toBe(true)
+    const invalidDetails = screen.getByText(zh.sizeAndMargins).closest('summary')?.closest('details') ?? null
+    expect(invalidRender.container.contains(invalidDetails)).toBe(true)
+    expect(invalidDetails?.open).toBe(false)
     expect(screen.getByText(zh.invalidPetSize)).toBeTruthy()
   })
 })

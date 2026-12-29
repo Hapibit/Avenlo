@@ -28,7 +28,7 @@ import { binaryDocumentPath, matchingDocumentPreviews } from './document/registr
 import type { DocumentPreviewDefinition } from './document/registry.ts'
 import { unviewableBinaryPath } from './document/unviewable.ts'
 import { PLAIN_BODY_ID } from './text/index.ts'
-import { clearLineMark, loadedPages, lastLineLoaded, markLine, scrollToLine } from './text/lines.ts'
+import { loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
 import css from './TextPreview.module.css'
 
 export { linesOf, loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
@@ -162,9 +162,9 @@ export function TextPreview({
 
   // Answer a navigation once: a line the pages do not reach yet loads the next
   // page (again, until the pages cover it or the file ends); a line they hold
-  // is scrolled to and marked with a fading band. A renderer without source-line
-  // anchors answers it without moving. The store remembers the answer, so a
-  // remount restores the reader's place instead.
+  // is scrolled to and marked. A renderer without source-line anchors answers
+  // it without moving. The store remembers the answer, so a remount restores
+  // the reader's place instead.
   useEffect(() => {
     const body = scrollport
     if (current === undefined || body === null || current.revision === navigation.revision) return
@@ -183,7 +183,6 @@ export function TextPreview({
     } else {
       const row = scrollToLine(body, line)
       if (row === undefined && line <= loadedThrough) return
-      if (row !== undefined) markLine(body, row, line)
     }
     actions.navigated(tab.id, navigation.revision)
     // A DOM row has landed already, so the store holds it before any later
@@ -373,10 +372,6 @@ export function TextPreview({
                 data-textpreview-tool="wrap"
                 onClick={() => {
                   actions.toggledWrap(tab.id)
-                  // Wrapping reflows the lines under a line mark without resizing its scrollport.
-                  const body = scrollport
-                  /* v8 ignore next -- callback refs bind the scrollport during commit, before user input. */
-                  if (body !== null) clearLineMark(body)
                 }}
               >
                 {state.wrap ? <IconNowrapFillRegular /> : <IconWrapFillRegular />}

@@ -113,8 +113,10 @@ it('hides unavailable Bailian TTS presets without key, keeps Whale Girl selectab
   expect(within(ttsCard).queryByText('龙安欢 V3')).toBeNull()
   expect(puts).toHaveLength(0)
 
-  expect(realtimeCard.tagName).toBe('SECTION')
-  expect(realtimeCard.querySelector('details')).toBeNull()
+  expect(realtimeCard.tagName).toBe('DETAILS')
+  expect(realtimeCard.hasAttribute('open')).toBe(false)
+  fireEvent.click(within(realtimeCard).getByText(zh['settings.voice.cardTitle']))
+  expect(realtimeCard.hasAttribute('open')).toBe(true)
   expect(within(realtimeCard).queryByRole('radio')).toBeNull()
   expect(within(realtimeCard).getByText(zh['settings.tts.separateHint'])).toBeTruthy()
   fireEvent.click(within(realtimeCard).getByRole('tab', { name: zh['settings.tts.omni'] }))

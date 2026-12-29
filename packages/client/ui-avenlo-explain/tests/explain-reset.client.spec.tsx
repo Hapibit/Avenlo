@@ -229,35 +229,28 @@ describe('ExplainWidgetCard one-click Reset', () => {
     expect(container.querySelector('[data-avenlo-explain-live-state]')?.textContent).toContain('harmonics=9')
     expect(container.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
 
-    // Reset lives in the overflow More menu so the card header stays uncluttered
-    expect(container.querySelector('[data-avenlo-explain-reset]')).toBeNull()
-    const moreBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-more]')
-    expect(moreBtn).not.toBeNull()
-
-    const findMenuReset = (rootEl: ParentNode): HTMLButtonElement | undefined =>
-      Array.from(rootEl.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
-        .find(b => b.textContent === zh.resetWidget || b.textContent === zh.resetWidgetConfirm)
-
-    await act(async () => { moreBtn?.click() })
-    let resetItem = findMenuReset(document.body)
-    expect(resetItem).toBeDefined()
-    expect(resetItem?.textContent).toBe(zh.resetWidget)
+    // Two-step Reset confirmation in the card header prevents accidental loss of interactive state
+    const resetBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-reset]')
+    expect(resetBtn).not.toBeNull()
+    expect(resetBtn?.textContent).toBe(zh.resetWidget)
+    expect(resetBtn?.getAttribute('title')).toBe(zh.resetWidgetHint)
 
     onReaction.mockClear()
-    await act(async () => { resetItem?.click() })
-    resetItem = findMenuReset(document.body)
-    expect(resetItem?.textContent).toBe(zh.resetWidgetConfirm)
+    await act(async () => { resetBtn?.click() })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
+    expect(resetBtn?.getAttribute('data-confirming')).toBe('true')
+    expect(resetBtn?.getAttribute('title')).toBe(zh.resetWidgetConfirmHint)
     expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(initialIframe)
 
     // Auto-reverts confirmation if user does not confirm within 4s
     await act(async () => { vi.advanceTimersByTime(4100) })
-    resetItem = findMenuReset(document.body)
-    expect(resetItem?.textContent).toBe(zh.resetWidget)
+    expect(resetBtn?.textContent).toBe(zh.resetWidget)
+    expect(resetBtn?.getAttribute('data-confirming')).toBeNull()
     expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(initialIframe)
 
-    // Two clicks execute the actual reset and close the menu
-    await act(async () => { findMenuReset(document.body)?.click() })
-    await act(async () => { findMenuReset(document.body)?.click() })
+    // Two clicks execute the actual reset
+    await act(async () => { resetBtn?.click() })
+    await act(async () => { resetBtn?.click() })
 
     const remountedIframe = container.querySelector<HTMLIFrameElement>('iframe')
     expect(remountedIframe).not.toBeNull()
@@ -300,15 +293,14 @@ describe('ExplainWidgetCard one-click Reset', () => {
     await act(async () => { vi.advanceTimersByTime(3600) })
     expect(container.querySelector('[data-avenlo-explain-receipt]')).toBeNull()
 
-    // Repeated two-step reset via overflow menu increments nonce again (:1 -> :2)
-    await act(async () => { moreBtn?.click() })
-    await act(async () => { findMenuReset(document.body)?.click() })
-    expect(findMenuReset(document.body)?.textContent).toBe(zh.resetWidgetConfirm)
-    await act(async () => { findMenuReset(document.body)?.click() })
+    // Repeated two-step reset increments nonce again (:1 -> :2)
+    await act(async () => { resetBtn?.click() })
+    expect(resetBtn?.textContent).toBe(zh.resetWidgetConfirm)
+    await act(async () => { resetBtn?.click() })
     expect(container.querySelector<HTMLIFrameElement>('iframe')?.getAttribute('srcdoc')).toContain('call-reset-main:2')
   })
 
-  it('supports one-click reset inside the expanded fullscreen lab toolbar overflow menu without exiting fullscreen', async () => {
+  it('supports one-click reset inside the expanded fullscreen lab toolbar without exiting fullscreen', async () => {
     root = createRoot(container)
     await act(async () => {
       root!.render(createElement(ExplainWidgetCard, makeResetCardProps({
@@ -335,22 +327,16 @@ describe('ExplainWidgetCard one-click Reset', () => {
     })
     expect(container.querySelector('[data-avenlo-explain-stage="expanded"] [data-avenlo-explain-fix]')).not.toBeNull()
 
-    const expandedStage = container.querySelector('[data-avenlo-explain-stage="expanded"]')!
-    expect(expandedStage.querySelector('[data-avenlo-explain-reset]')).toBeNull()
-    const fullscreenMoreBtn = expandedStage.querySelector<HTMLButtonElement>('[data-avenlo-explain-more]')
-    expect(fullscreenMoreBtn).not.toBeNull()
+    const fullscreenResetBtn = container.querySelector<HTMLButtonElement>(
+      '[data-avenlo-explain-stage="expanded"] [data-avenlo-explain-reset]',
+    )
+    expect(fullscreenResetBtn).not.toBeNull()
+    expect(fullscreenResetBtn?.textContent).toBe(zh.resetWidget)
 
-    const findFullscreenReset = (): HTMLButtonElement | undefined =>
-      Array.from(expandedStage.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
-        .find(b => b.textContent === zh.resetWidget || b.textContent === zh.resetWidgetConfirm)
-
-    await act(async () => { fullscreenMoreBtn?.click() })
-    expect(findFullscreenReset()?.textContent).toBe(zh.resetWidget)
-
-    await act(async () => { findFullscreenReset()?.click() })
-    expect(findFullscreenReset()?.textContent).toBe(zh.resetWidgetConfirm)
+    await act(async () => { fullscreenResetBtn?.click() })
+    expect(fullscreenResetBtn?.textContent).toBe(zh.resetWidgetConfirm)
     expect(container.querySelector<HTMLIFrameElement>('iframe')).toBe(iframeBefore)
-    await act(async () => { findFullscreenReset()?.click() })
+    await act(async () => { fullscreenResetBtn?.click() })
 
     // Remains expanded, remounts iframe with :1 token, clears error & resets companion pill tone to idle
     expect(container.querySelector('[data-avenlo-explain-stage="expanded"]')).not.toBeNull()

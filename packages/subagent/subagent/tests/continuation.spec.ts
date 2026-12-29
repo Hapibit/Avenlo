@@ -3860,6 +3860,110 @@ describe('continuable adjacent-Agent delivery', () => {
     releaseChild.resolve(undefined)
     await waitNoActivation(ctx, started.childId)
   })
+
+  it('reports the live tree root for resident and cold children without activating anything', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child answer'), gate: releaseChild.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    try {
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      await expect(ctx.subagents.continuationAvailability(started.childId, testSignal))
+        .resolves.toEqual({ treeRootAvailable: true, rootSessionId: parent.id })
+
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, started.childId)
+      await expect(ctx.subagents.continuationAvailability(started.childId, testSignal))
+        .resolves.toEqual({ treeRootAvailable: true, rootSessionId: parent.id })
+      expect(ctx.agents.get(started.childId)).toBeUndefined()
+      expect(adapter.requests).toHaveLength(1)
+    } finally {
+      releaseChild.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('reports the durable tree root while that root is offline', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child answer'), gate: releaseChild.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    releaseChild.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+
+    const get = ctx.agents.get.bind(ctx.agents)
+    const getSpy = vi.spyOn(ctx.agents, 'get').mockImplementation(id => (
+      id === parent.id ? undefined : get(id)
+    ))
+    try {
+      await expect(ctx.subagents.continuationAvailability(started.childId, testSignal))
+        .resolves.toEqual({ treeRootAvailable: false, rootSessionId: parent.id })
+      expect(ctx.agents.get(started.childId)).toBeUndefined()
+    } finally {
+      getSpy.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('resolves a descendant through an offline creator to its live tree root', async () => {
+    const releaseCreator = Promise.withResolvers<undefined>()
+    const releaseLeaf = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('creator answer'), gate: releaseCreator.promise },
+      { chunks: textResponse('leaf answer'), gate: releaseLeaf.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    try {
+      const creator = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      const creatorAgent = ctx.agents.get(creator.childId)!
+      const leaf = await ctx.subagents.startActivation({ ...startSpec(creatorAgent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+
+      // Finish the direct creator first; the leaf stays under the live root.
+      releaseCreator.resolve(undefined)
+      await waitNoActivation(ctx, creator.childId)
+      releaseLeaf.resolve(undefined)
+      await waitNoActivation(ctx, leaf.childId)
+      expect(ctx.agents.get(creator.childId)).toBeUndefined()
+      await expect(ctx.subagents.continuationAvailability(leaf.childId, testSignal))
+        .resolves.toEqual({ treeRootAvailable: true, rootSessionId: parent.id })
+      expect(ctx.agents.get(leaf.childId)).toBeUndefined()
+
+      const get = ctx.agents.get.bind(ctx.agents)
+      const getSpy = vi.spyOn(ctx.agents, 'get').mockImplementation(id => (
+        id === parent.id ? undefined : get(id)
+      ))
+      try {
+        await expect(ctx.subagents.continuationAvailability(leaf.childId, testSignal))
+          .resolves.toEqual({ treeRootAvailable: false, rootSessionId: parent.id })
+      } finally {
+        getSpy.mockRestore()
+      }
+    } finally {
+      releaseCreator.resolve(undefined)
+      releaseLeaf.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('reports an unknown child Session as unavailable', async () => {
+    const { ctx } = await setup([])
+    try {
+      await expect(ctx.subagents.continuationAvailability(brandString<SessionId>('missing-child'), testSignal))
+        .resolves.toEqual({ treeRootAvailable: false })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })
 
 describe('continuable settlement delivery', () => {

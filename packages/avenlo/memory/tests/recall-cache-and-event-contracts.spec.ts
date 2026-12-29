@@ -288,6 +288,7 @@ describe('Volatile embedding hot-switch, Bailian key resolution, and 3-scope zer
     const volatileBailian: Volatile<Partial<memory.MemoryBailianEmbeddingSettings> | undefined> = { get: () => liveBailian }
 
     await memory.apply(ctx, {
+      recallStrategy: 'lexical',
       embeddingMode: volatileMode as never,
       bailianEmbedding: volatileBailian as never,
     })
@@ -422,6 +423,7 @@ describe('Volatile embedding hot-switch, Bailian key resolution, and 3-scope zer
 
     let allowGlobal = true
     await memory.apply(ctx, {
+      recallStrategy: 'lexical',
       embeddingMode: { get: () => 'bailian' } as never,
       bailianEmbedding: {
         get: () => ({

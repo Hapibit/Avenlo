@@ -88,11 +88,7 @@
   .counts { display: none; }
 }
 
-@media (pointer: coarse) {
-  .chip { min-height: 44px; }
-  .clear { width: 44px; height: 44px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .clear { transition: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

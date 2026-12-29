@@ -5,6 +5,7 @@ import { registerAgentTeamUi } from './mount.ts'
 
 export { inject } from './mount.ts'
 export type { TeamKey } from './locales.ts'
+export type { TeamActionProps } from './TeamAction.tsx'
 
 /**
  * Register the task-board locale dictionaries, team-mode controls, and shared-tasks activity source on the Client Context.

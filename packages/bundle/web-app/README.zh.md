@@ -31,7 +31,7 @@ kind: "package-bundle"
 
 启动 GUI、打开浏览器，然后开始与 agent（智能体）对话。flag 用于微调本次调用。
 
-[Agent Teams UI](../../client/ui-agent-team/README.zh.md) 随本 bundle 加载。在模型与推理等级菜单中按 Session 开启；通过 Subagent 控件打开成员树，下方显示共享任务。
+本 bundle 的 Web 界面中 [`ui-agent-team`](../../client/ui-agent-team/README.zh.md) 浏览器 UI 保持停用；0.4 前的对话界面不显示模型菜单的团队开关、团队图标、头部动作及共享任务面板。agent-team Host 服务与工具仍可通过各自的配置行使用。
 
 ### 启动 Web GUI
 

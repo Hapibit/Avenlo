@@ -26,7 +26,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 }
 
 const GUEST: Principal = { kind: 'test-guest', guest: 'subagent-controls' }
-const METHODS = ['prompt', 'interruptByUser', 'selectModelByUser'] as const
+const METHODS = ['prompt', 'interruptByUser', 'selectModelByUser', 'continuationAvailability'] as const
 const ACTIONS = METHODS.map(method => `subagents/${method}` as const)
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -122,6 +122,8 @@ describe('subagent target Session access', () => {
       expect(accepted).toEqual({ accepted: true })
       expect(cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
       await child.whenIdle()
+    } else if (method === 'continuationAvailability') {
+      expect(accepted).toEqual({ treeRootAvailable: true, rootSessionId: parent.id })
     } else {
       const selection = { provider: 'mock', model: 'selected' }
       expect(accepted).toEqual({ selected: selection })
@@ -132,13 +134,15 @@ describe('subagent target Session access', () => {
   })
 
   it('allows the owner without target bindings', async () => {
-    const { child, call } = await harness()
+    const { parent, child, call } = await harness()
     const accepted = await call('prompt', { kind: 'owner' })
     expect(child.inbox.nextTurn).toHaveLength(1)
     expect(accepted).toEqual({ messageId: child.inbox.nextTurn[0]?.id })
     await expect(call('selectModelByUser', { kind: 'owner' }))
       .resolves.toEqual({ selected: { provider: 'mock', model: 'selected' } })
     await expect(call('interruptByUser', { kind: 'owner' })).resolves.toEqual({ accepted: true })
+    await expect(call('continuationAvailability', { kind: 'owner' }))
+      .resolves.toEqual({ treeRootAvailable: true, rootSessionId: parent.id })
     await child.whenIdle()
   })
 })

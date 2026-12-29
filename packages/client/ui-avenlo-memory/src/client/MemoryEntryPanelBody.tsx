@@ -1,10 +1,13 @@
 /** Presentational body for the MemoryEntry page and header popover, preserving lazy panel code-splitting. */
-import type React from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type * as React from 'react'
 import type { PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   Button,
   IconChevronLeftOutlineRegular,
   IconCloseOutlineRegular,
+  IconListPenOutlineRegular,
+  IconRefreshOutlineRegular,
   IconSearchOutlineRegular,
   IconSettingsOutlineRegular,
   IconSlidersTwoOutlineRegular,
@@ -37,7 +40,7 @@ import type {
   PersonalTodoActions,
 } from './types.ts'
 import type { MemoryKey, NS } from './locales.ts'
-import type { CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
+import type { CompanionCapsuleRuntime, CompanionPendingCounts } from './CompanionCapsule.tsx'
 import { SessionMemoryLensBar } from './CompanionCapsule.tsx'
 import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { HomeTabs } from './HomeCard.tsx'
@@ -185,6 +188,8 @@ export interface MemoryEntryPanelBodyProps {
   readonly todoActions: PersonalTodoActions | undefined
   readonly subscribeChanges: MemoryChangeSubscription | undefined
   readonly capsuleRuntime: CompanionCapsuleRuntime | undefined
+  /** Conversation-scoped cue and draft counts read for the header badge; omitted when unavailable. */
+  readonly conversationPending: CompanionPendingCounts | undefined
   readonly heroMilestones: readonly CompanionRelationshipMilestone[] | undefined
   readonly companionDrafts: CompanionEditDrafts
   readonly setCompanionDrafts: React.Dispatch<React.SetStateAction<CompanionEditDrafts>>
@@ -223,7 +228,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     hasCompanion, hasQq, settingsOpen, memoryOnlyPopover, heading, revision, resourceStatus,
     data, emptyLibrary, reviewSessionId, currentSessionId, actionSessionId,
     actionWorkspaceId, sessionOptions, companionActions, mergedHeroActions, todoActions,
-    subscribeChanges, capsuleRuntime, heroMilestones, companionDrafts, setCompanionDrafts,
+    subscribeChanges, capsuleRuntime, conversationPending, heroMilestones, companionDrafts, setCompanionDrafts,
     lifestyleRequest, companionSectionRequest, showPending, canRejectDraft,
     preferenceByFactId, evolutionRecordById, exportableRecords, confirmContextKey,
     actions, backup, filters, manual, pagination, capabilities,
@@ -231,6 +236,26 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     onOpenLifestyleTab, onOpenQqTab, onOpenCompanionGrowth, onNavigateWithScrollTop, onClosePopover,
     onCompactTabChange, onTogglePendingUpdates, onOpenMemoryTab, onOpenTodosTab,
   } = props
+
+  const [refreshSpin, setRefreshSpin] = useState(false)
+  const refreshTimer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
+  }, [])
+  const triggerRefresh = useCallback((): void => {
+    onBumpRevision()
+    setRefreshSpin(true)
+    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
+    refreshTimer.current = window.setTimeout(() => { setRefreshSpin(false); refreshTimer.current = null }, 540)
+  }, [onBumpRevision])
+  const refreshControl = (
+    <Tooltip label={t('refresh')} side="bottom" portal>
+      <Button size="sm" variant="ghost" aria-label={t('refresh')} className={css.refreshButton}
+        data-spinning={refreshSpin || resourceStatus === 'loading' ? 'true' : undefined} onClick={triggerRefresh}>
+        <IconRefreshOutlineRegular size={16} />
+      </Button>
+    </Tooltip>
+  )
 
   const recallBadge: { readonly label: string; readonly warning?: boolean } | null =
     data === undefined || (page && tab !== 'current' && tab !== 'history') ? null
@@ -247,6 +272,14 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     </span>
   )
   const subtitleFiltered = (tab === 'current' && filters.memoryFiltered) || (tab === 'history' && filters.historyFiltered)
+  const conversationPendingDrafts = !page && !owner && !filters.memoryFiltered
+    ? Math.max(0, Math.floor(conversationPending?.drafts ?? data?.pendingTotal ?? 0))
+    : 0
+  const conversationPendingCues = !page && !owner && !filters.memoryFiltered
+    ? Math.max(0, Math.floor(conversationPending?.cues ?? 0))
+    : 0
+  const showConversationPending = !page && !owner && (tab === 'current' || tab === 'history') && data !== undefined
+    && (conversationPendingCues > 0 || conversationPendingDrafts > 0)
   const pageSubtitle = data !== undefined && (tab === 'history' || tab === 'current')
     && (subtitleFiltered || data.historyTotal > 0 || data.evolutionTotal > 0)
     ? t(subtitleFiltered ? 'summaryLineFiltered' : 'summaryLine', { approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal })
@@ -276,7 +309,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             <div className={css.homeTitleBar}>
               <h1>{pageTitle}</h1>
               <div className={css.homeHeaderActions}>
-                {owner && hasCompanion && (
+                {owner && hasCompanion && tab === 'companion' && (
                   <Button
                     size="sm"
                     variant="outline"
@@ -290,6 +323,12 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     {!settingsOpen && companionDirty && <span className={css.unsavedMark} aria-hidden="true" />}
                   </Button>
                 )}
+                {owner && hasCompanion && (tab !== 'companion' || settingsOpen) && (
+                  <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} onClick={onOpenDiary}>
+                    {t('viewDiary')}
+                  </Button>
+                )}
+                {refreshControl}
               </div>
             </div>
             <HomeTabs
@@ -309,6 +348,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
               {recallBadge?.warning && recallStatus}
             </div>
             <div className={css.homeHeaderActions}>
+              {refreshControl}
               <Tooltip label={t('close')} side="bottom" portal>
                 <Button size="sm" variant="ghost" aria-label={t('close')} className={css.popoverCloseButton} onClick={onClosePopover}>
                   <IconCloseOutlineRegular size={17} />
@@ -332,6 +372,22 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
         </header>
       )}
       <div className={page ? css.homeContent : css.popoverContent}>
+        {showConversationPending && (
+          <div className={css.pendingSummary} data-avenlo-memory-pending-summary="">
+            <span className={css.pendingSummaryCounts}>
+              <span>{t('conversationSavedCount', { count: data.approvedTotal })}</span>
+              {conversationPendingDrafts > 0 && (
+                <span>{t('conversationPendingDrafts', { count: conversationPendingDrafts })}</span>
+              )}
+              {conversationPendingCues > 0 && (
+                <span>{t('capsuleCueBadge', { count: conversationPendingCues })}</span>
+              )}
+            </span>
+            {conversationPendingCues > 0 && (
+              <span className={css.pendingSummaryHint}>{t('conversationPendingCueHint')}</span>
+            )}
+          </div>
+        )}
         {page && (!owner || pageSubtitle !== null || recallBadge?.warning) && (
           <div className={css.pageMeta}>
             {!owner && <Tag tone="info">{t('global')}</Tag>}

@@ -35,7 +35,7 @@
   outline-offset: 2px;
   border-radius: var(--dsw-radius-xs, 4px);
 }
-
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
 .errorBody {
   margin: 4px 0 2px 22px;
   padding: 8px 10px;
@@ -47,12 +47,4 @@
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-@media (pointer: coarse) {
-  .inspectBtn {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-  }
 }

@@ -118,12 +118,6 @@ export interface ModelSelectInjected {
   /** Ensure the shared advisory catalog is loaded (errors land on the store). */
   load: () => void
   /**
-   * Choose a catalog badge's provider-authored text for the active locale.
-   * @param text - the badge's literal text or translations.
-   * @returns the text to display.
-   */
-  resolveText: (text: NonNullable<ModelCatalogModel['badge']>['text']) => string
-  /**
    * Select a complete provider/model/reasoning selection.
    * @param selection - model selection and optional adapter-owned effort.
    * @returns the Host outcome, or undefined when this Session cannot select a model.

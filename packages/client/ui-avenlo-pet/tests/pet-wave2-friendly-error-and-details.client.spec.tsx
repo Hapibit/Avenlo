@@ -96,22 +96,26 @@ describe('formatFriendlyPetError', () => {
   })
 })
 
-describe('PetProactiveSection whisper interval flat layout', () => {
-  it('renders whisper interval inputs directly without <details> and surfaces invalid range alert', () => {
+describe('PetProactiveSection whisper interval disclosure layout', () => {
+  it('folds whisper interval inputs into a disclosure, auto-opens it on an invalid range, and surfaces the alert', () => {
     const props = buildProactiveProps()
     const { rerender } = render(<PetProactiveSection {...props} />)
 
     const sectionTitle = screen.getByText(zh.whisperIntervalAdvanced)
-    expect(sectionTitle.closest('details')).toBeNull()
-    expect(document.querySelectorAll('details')).toHaveLength(0)
+    const details = sectionTitle.closest('details')
+    expect(details).not.toBeNull()
+    expect(details?.open).toBe(false)
 
     const minInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.whisperMinimum })
     const maxInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.whisperMaximum })
+    expect(minInput.closest('details')).toBe(details)
+    expect(maxInput.closest('details')).toBe(details)
     expect(minInput.value).toBe('60')
     expect(maxInput.value).toBe('180')
     expect(screen.queryByRole('alert')).toBeNull()
 
     rerender(<PetProactiveSection {...buildProactiveProps({ validAutomaticInterval: false })} />)
+    expect(screen.getByText(zh.whisperIntervalAdvanced).closest('details')?.open).toBe(true)
     expect(screen.getByRole('alert').textContent).toContain(zh.whisperIntervalInvalid)
 
     rerender(<PetProactiveSection {...buildProactiveProps({

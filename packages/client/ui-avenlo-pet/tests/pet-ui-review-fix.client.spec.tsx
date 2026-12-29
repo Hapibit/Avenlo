@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PetDesktopApi, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
@@ -181,8 +179,8 @@ describe('V-02: pet bubble avoids open right sidebar', () => {
   })
 })
 
-describe('V-07: disabled delete pet button avoids double dimming in dark theme', () => {
-  it('renders disabled delete button with dedicated class and single-layer opacity/light-dark styles', () => {
+describe('V-07: disabled delete pet button stays disabled with a single pet', () => {
+  it('renders the delete button disabled when only one pet remains', () => {
     const view = petFixture()
     const darkThemeSnapshot = { active: { colorScheme: 'dark' as const } }
     function useDarkTheme<T>(selector: (snapshot: never) => T): T {
@@ -202,19 +200,6 @@ describe('V-07: disabled delete pet button avoids double dimming in dark theme',
 
     const deleteBtn = screen.getByRole('button', { name: `${zh.deletePet} ${view.profile.name}` }) as HTMLButtonElement
     expect(deleteBtn.disabled).toBe(true)
-    expect(deleteBtn.className).toContain('deletePetButton')
-
-    const cssSource = readFileSync(
-      resolve(import.meta.dirname, '../src/client/PetPage.module.css'),
-      'utf8',
-    )
-    expect(cssSource).not.toContain('data-ds-dark-theme')
-    expect(cssSource).not.toContain('.host[data-pet-theme="dark"] .cardActions button:disabled')
-    const disabledRuleMatch = cssSource.match(/\.cardActions\s+\.deletePetButton:disabled[\s\S]*?\{([\s\S]*?)\}/u)
-    expect(disabledRuleMatch).not.toBeNull()
-    const disabledRuleBody = disabledRuleMatch?.[1] ?? ''
-    expect(disabledRuleBody).toContain('opacity: 1')
-    expect(disabledRuleBody).toContain('light-dark(')
   })
 })
 

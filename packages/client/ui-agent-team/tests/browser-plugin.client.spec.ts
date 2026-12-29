@@ -9,6 +9,7 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { SessionPanelActivities } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { TeamTaskContent } from '../src/client/TeamBoard.tsx'
 import { TeamCommandRow } from '../src/client/TeamCommandRow.tsx'
+import { TeamAction } from '../src/client/TeamAction.tsx'
 import { TeamDisableConfirmation, type TeamDisableConfirmationInjected } from '../src/client/TeamDisableConfirmation.tsx'
 import { TeamModelIcon } from '../src/client/TeamModelIcon.tsx'
 import { apply, inject } from '../src/client/index.ts'
@@ -23,6 +24,7 @@ async function bench() {
   const collapseHeader = ctx.slots.register({
     name: 'root',
     children: {
+      'conversation.session.header.actions': { kind: 'list', scope: 'session' },
       'conversation.session.panel.activity.item.content': { kind: 'keyed', scope: 'session' },
       'conversation.input.model': { kind: 'single', scope: 'session' },
       'shell.overlay': { kind: 'list', scope: 'root' },
@@ -36,6 +38,15 @@ async function bench() {
 }
 
 describe('task-board browser plugin', () => {
+  it('registers the shared-task board in the conversation header actions and withdraws it with the fiber', async () => {
+    const b = await bench()
+    const entry = () => b.ctx.slots.entries('conversation.session.header.actions')
+      .find(candidate => candidate.component === TeamAction)
+    expect(entry()).toMatchObject({ options: { id: 'agent-team', order: -20 }, locale: 'agent-team' })
+    await b.fiber.dispose()
+    expect(entry()).toBeUndefined()
+  })
+
   it('registers disposable expanded content slot and shared-tasks activity source when sessions + sessionPanelActivities arrive', async () => {
     const b = await bench()
     expect(inject).toEqual(['slots', 'locale'])

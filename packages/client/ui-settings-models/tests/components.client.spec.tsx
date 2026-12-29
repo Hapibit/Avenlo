@@ -1302,11 +1302,13 @@ describe('ModelsSection', () => {
     expect(configured.getAttribute('title')).toBe(en.credentialConfigured)
     expect(configured.className).toContain('credentialDotConfigured')
     expect(configured.closest('li')?.textContent).toContain('openai')
-    // A missing key is worded inline without a redundant decorative dot.
-    const missing = screen.getByText(en.credentialMissing)
+    expect(configured.closest('li')?.textContent).toContain(en.credentialConfiguredShort)
+    // The missing key pairs its dot with the short status copy.
+    const missing = screen.getByRole('img', { name: en.credentialMissing })
+    expect(missing.getAttribute('title')).toBe(en.credentialMissing)
+    expect(missing.className).toContain('credentialDotMissing')
     expect(missing.closest('li')?.textContent).toContain('DeepSeek')
-    expect(missing.querySelector('[aria-hidden="true"]')).toBeNull()
-    expect(screen.queryByRole('img', { name: en.credentialMissing })).toBeNull()
+    expect(missing.closest('li')?.textContent).toContain(en.credentialMissingShort)
     // The card is still one click away.
     fireEvent.click(screen.getByRole('button', { name: deepSeekCopy(en.editProvider) }))
     expect(screen.getByLabelText(en.keyInput)).toBeTruthy()
@@ -1328,13 +1330,15 @@ describe('ModelsSection', () => {
       renderSlot={() => null}
     />)
 
-    const missing = screen.getByText(en.credentialMissing)
-    expect(missing.querySelector('[aria-hidden="true"]')).toBeNull()
+    const missing = screen.getByRole('img', { name: en.credentialMissing })
+    expect(missing.getAttribute('title')).toBe(en.credentialMissing)
+    expect(missing.className).toContain('credentialDotMissing')
     expect(missing.closest('li')?.textContent).toContain('openai')
+    expect(missing.closest('li')?.textContent).toContain(en.credentialMissingShort)
     expect(screen.queryByRole('img', { name: en.credentialConfigured })).toBeNull()
     const unmarked = screen.getByText('zombie').closest('li')
     expect(unmarked?.querySelector('[role="img"]')).toBeNull()
-    expect(unmarked?.textContent).not.toContain(en.credentialMissing)
+    expect(unmarked?.textContent).not.toContain(en.credentialMissingShort)
   })
 
   it('turns the setup card into a row once the credential reports configured', async () => {
@@ -2858,7 +2862,7 @@ describe('ModelsSection', () => {
     expect(screen.getByLabelText(en.provider)).toBeTruthy()
     // …and DeepSeek collapsed to an ordinary row that words its missing key.
     expect(screen.getAllByLabelText(en.keyInput)).toHaveLength(1)
-    expect(screen.getAllByText(en.credentialMissing)
+    expect(screen.getAllByRole('img', { name: en.credentialMissing })
       .some(mark => mark.closest('li')?.textContent?.includes('DeepSeek') === true)).toBe(true)
     // Its card reopens through Edit, which closes the add card as any row does.
     fireEvent.click(screen.getByRole('button', { name: deepSeekCopy(en.editProvider) }))
@@ -2878,6 +2882,29 @@ describe('ModelsSection', () => {
       renderSlot={() => null}
     />)
     await screen.findByText('DeepSeek')
+  })
+
+  it('shows a loading status before the initial snapshot resolves and pairs credential dots with status text', async () => {
+    const pending = Promise.withResolvers<ReturnType<typeof remoteOk>>()
+    const { face } = scriptedFace()
+    face.settings.describe = vi.fn(() => pending.promise as ReturnType<typeof face.settings.describe>)
+    const mirror = new SettingsDescribeMirror(ctxWith(face))
+    const controller = new ModelsSettingsStore(ctxWith(face), settingsSchema, mirror)
+    render(<ModelsSection
+      controller={controller}
+      useSnapshot={bindSnapshotSelector(controller.store)}
+      operations={operationsWith(face)}
+      schema={settingsSchema}
+      t={t}
+      renderSlot={() => null}
+    />)
+    expect(screen.getByRole('status').textContent).toContain(en.loading)
+    expect(screen.getByRole('status').closest('[aria-busy="true"]')).not.toBeNull()
+    cleanup()
+
+    await mountSection()
+    expect(screen.getAllByRole('img', { name: en.credentialConfigured }).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(en.credentialConfiguredShort).length).toBeGreaterThan(0)
   })
 
   it('removes by unsetting the profile path, never by rebuilding the section', async () => {

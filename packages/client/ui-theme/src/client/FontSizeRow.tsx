@@ -1,12 +1,11 @@
 /**
- * Font-size preference row: title + role description + horizontal `- 14 px +`
- * stepper pill, with an optional standalone disclosure button for per-role font
- * settings. The displayed value follows the persisted setting, never the click
- * echo.
+ * Font-size preference row: title + role description + stepper pill (centered value; hover
+ * reveals the up/down arrow column anchored to the pill's right edge) + a px
+ * unit label after the pill. The text row is registered into the General
+ * section item slot; the code and terminal rows render inside the font
+ * settings group. The displayed value follows the persisted setting, never the
+ * click echo.
  */
-import {
-  IconChevronDownOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { FONT_SIZE_SPECS, type FontRole } from '../theme-settings.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -57,13 +56,14 @@ export function FontSizeRow({ t, role, setFontSize, useStore, expander }: FontSi
         <div className={css.stepper}>
           <button
             type="button"
-            className={css.stepButton}
+            className={css.stepBtn}
             aria-label={t(`fontSize.${role}.decrease`)}
+            title={t(`fontSize.${role}.decrease`)}
             disabled={fontSize <= min}
             onClick={() => { setFontSize(fontSize - 1) }}
           >
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.5 6H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
             </svg>
           </button>
           <span className={css.readout}>
@@ -72,13 +72,14 @@ export function FontSizeRow({ t, role, setFontSize, useStore, expander }: FontSi
           </span>
           <button
             type="button"
-            className={css.stepButton}
+            className={css.stepBtn}
             aria-label={t(`fontSize.${role}.increase`)}
+            title={t(`fontSize.${role}.increase`)}
             disabled={fontSize >= max}
             onClick={() => { setFontSize(fontSize + 1) }}
           >
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M6 2.5V9.5M2.5 6H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M6 2.5v7M2.5 6h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
             </svg>
           </button>
         </div>
@@ -92,7 +93,9 @@ export function FontSizeRow({ t, role, setFontSize, useStore, expander }: FontSi
             aria-controls={expander.controls}
             onClick={expander.onToggle}
           >
-            <IconChevronDownOutlineRegular size={13} />
+            <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
           </button>
         )}
       </div>

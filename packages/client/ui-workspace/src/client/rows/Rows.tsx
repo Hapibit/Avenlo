@@ -1,23 +1,30 @@
 /**
- * Renders Session and workspace rows (Figma 14:3080). Use the same captured actions for menu buttons and
- * right-click. Suppress hover cards while the corresponding menu is open.
+ * Renders Session and workspace rows (Figma 14:3080): pure presentational —
+ * all data and callbacks arrive via props. A Session row's "..." menu and its
+ * hover buttons are the `sidebar.workspaces.session.menu.item` and
+ * `sidebar.workspaces.session.row.action` lists, rendered through the browser's
+ * `renderSlot` with the menu's open state as the occurrence's hook context.
+ * Right-clicking a row opens the shared context menu; hover cards stay
+ * suppressed while a menu of either kind is open.
  * @see [Hover cards](../../../README.md#hover-cards)
  */
-import { useCallback, useEffect, useId, useRef, type MouseEvent } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react'
 import clsx from 'clsx'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
-  HoverCard, IconArchiveOutlineRegular, MarqueeText,
-  IconFolderCloseRegular, IconFolderOpenRegular,
-  IconNewChatOutlineRegular, IconPinFillRegular,
-  IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, relativeTime, StateDot, Tooltip, useHoverMarquee, useRowDragPreview,
+  HoverCard, IconArchiveOutlineRegular, IconEditOutlineRegular,
+  IconEllipsisOutlineRegular, IconFolderCloseRegular, IconFolderOpenRegular,
+  IconNewChatOutlineRegular, IconPinFillRegular, IconTrashOutlineRegular,
+  IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, MarqueeText, Menu, relativeTime, StateDot, Tooltip,
+  useHoverMarquee, useRowDragPreview,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { abbreviateHomePath } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import type { SessionDragType, WorkspaceBrowserProps } from '../contract/slots.ts'
+import type { MenuOpenState, SessionDragType, WorkspaceBrowserProps } from '../contract/slots.ts'
 import type { GroupNode, SearchResultNode, SessionNode } from '../tree.ts'
+import actionsCss from '../WorkspaceActions.module.css'
 import css from './Rows.module.css'
 
 /** Sidebar-owned layout values needed by row copies mounted outside the sidebar. */
@@ -41,6 +48,7 @@ type RowTranslate = WorkspaceBrowserProps['t']
  * card is open.
  */
 type RowRenderSlots = PropsRenderSlots<
+  | 'sidebar.workspaces.session.menu.item'
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
@@ -86,7 +94,7 @@ function WorkspaceHoverContent({ label, cwd, createdAt, t }: {
   return (
     <div className={css.hoverContent}>
       <div className={css.hoverTitle}>{label}</div>
-      <div className={css.hoverPath}>{cwd}</div>
+      {cwd !== undefined && <div className={css.hoverPath}>{cwd}</div>}
       <div className={css.hoverTime}>{createdLabel(createdAt, t)}</div>
     </div>
   )
@@ -125,6 +133,12 @@ function rowHalf(e: { clientY: number; currentTarget: HTMLElement }): 'before' |
   return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
 }
 
+/** Real-Workspace context actions the browser owns for one group header. */
+export interface WorkspaceRowActions {
+  rename: () => void
+  delete: () => void
+}
+
 /** Owner props of one Workspace header row; the access Hooks are the browser root's own standard seats. */
 type ProjectRowItemProps = {
   group: GroupNode
@@ -132,31 +146,34 @@ type ProjectRowItemProps = {
   containsCurrentDescendant?: boolean
   onToggle: () => void
   onCreate: (workspaceId: WorkspaceId) => void
+  /** Rename/delete callbacks; absent for the ungrouped bucket (no menu shown). */
+  actions?: WorkspaceRowActions | undefined
   /** Present only for real Workspace rows in the grouped view. */
   drag?: WorkspaceRowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
   t: RowTranslate
-} & Pick<WorkspaceBrowserProps, 'useWorkspaceAccess' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'>
+} & Pick<WorkspaceBrowserProps, 'useWorkspaceAccess' | 'useContextMenuOpener' | 'useContextMenu'>
 
-/** The header actions one row offers; an absent create offers no New Session button. */
+/** The header actions one row offers; absent values hide their control. */
 interface ProjectRowActions {
   readonly create?: (() => void) | undefined
+  readonly rename?: (() => void) | undefined
+  readonly delete?: (() => void) | undefined
   readonly reorder: boolean
 }
 
 /**
  * Project (workspace) header row: folder + title;
- * hover reveals the chevron and, on a real Workspace, the create button;
- * dwelling on a real Workspace shows its hover card. The ungrouped bucket
- * has neither, because it has no backing Workspace to start a Session in.
+ * hover reveals the chevron and create button, and dwelling on a real
+ * Workspace shows its hover card (the ungrouped bucket has none).
  * `containsCurrent` arrives on the node (derivation fact, no renderer scan).
- * Create and drag follow the Workspace access snapshot. Menu providers own
- * their access checks; the ungrouped bucket has no Workspace menu.
+ * Create, drag, and the Rename/Delete menu follow the Workspace access snapshot.
  * @param props.group - derived group node.
  * @param props.containsCurrentDescendant - highlight an ancestor even when its subtree is collapsed.
  * @param props.onToggle - expand/collapse the group.
  * @param props.onCreate - start a frontend Session inside the given Workspace.
+ * @param props.actions - rename/delete callbacks for a real Workspace row.
  * @param props.drag - optional workspace-row drag wiring.
  * @param props.home - host account home for POSIX hover-path abbreviation.
  * @param props.t - the browser root's locale seat.
@@ -178,8 +195,12 @@ function UngroupedProjectRow(props: ProjectRowItemProps) {
 function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { workspaceId: WorkspaceId }) {
   const { useWorkspaceAccess } = props
   const create = useWorkspaceAccess(workspaceId, 'session/create')
+  const rename = useWorkspaceAccess(workspaceId, 'workspace/rename')
+  const remove = useWorkspaceAccess(workspaceId, 'workspace/delete')
   const actions: ProjectRowActions = {
     create: create ? () => { props.onCreate(workspaceId) } : undefined,
+    rename: rename ? props.actions?.rename : undefined,
+    delete: remove ? props.actions?.delete : undefined,
     reorder: useWorkspaceAccess(workspaceId, 'workspace/insertBefore'),
   }
   return <ProjectRow {...props} actions={actions} />
@@ -187,8 +208,8 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { 
 
 function ProjectRow({
   group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
-  renderFactorySlot, useContextMenuOpener, useContextMenu,
-}: Omit<ProjectRowItemProps, 'onCreate'> & { actions: ProjectRowActions }) {
+  useContextMenuOpener, useContextMenu,
+}: Omit<ProjectRowItemProps, 'onCreate' | 'actions'> & { actions: ProjectRowActions }) {
   const { getTriggerProps } = useContextMenu()
   const drag = actions.reorder ? offeredDrag : undefined
   const create = actions.create
@@ -199,13 +220,33 @@ function ProjectRow({
   // The row's gesture and its button share one opener id, so a menu for the
   // same Workspace opened elsewhere leaves this row unchanged.
   const menuOpener = useId()
-  const menuOpen = useContextMenuOpener(opener => opener === menuOpener)
+  const contextMenuOpen = useContextMenuOpener(opener => opener === menuOpener)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const rowMenuOpen = menuOpen || contextMenuOpen
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
   const workspaceMenuTarget = row.workspaceId !== undefined && row.cwd !== undefined
     ? { workspaceId: row.workspaceId, path: row.cwd } : undefined
+  const workspaceMenuItems = useMemo(() => [
+    ...(actions.rename === undefined
+      ? []
+      : [{ id: 'rename', label: t('rename'), icon: <IconEditOutlineRegular /> }]),
+    ...(actions.delete === undefined
+      ? []
+      : [{ id: 'delete', label: t('delete.workspace'), icon: <IconTrashOutlineRegular />, danger: true }]),
+  ], [actions.delete, actions.rename, t])
+  const closeWorkspaceMenu = useCallback((): void => { setMenuOpen(false) }, [])
+  const selectWorkspaceMenu = useCallback((id: string): void => {
+    setMenuOpen(false)
+    // Unknown ids leave before the dispatch: a future menu row must
+    // not inherit the destructive branch as an else fallback.
+    /* v8 ignore next -- Menu can emit only the rename and delete rows supplied above. */
+    if (id !== 'rename' && id !== 'delete') return
+    if (id === 'rename') actions.rename?.()
+    else actions.delete?.()
+  }, [actions.delete, actions.rename])
   const ownRow = (
     <div
-      className={clsx(css.projectRow, menuOpen && css.menuOpen)}
+      className={clsx(css.projectRow, rowMenuOpen && css.menuOpen)}
       data-row-key={`workspace:${group.key}`}
       role="treeitem"
       aria-expanded={row.expanded}
@@ -234,24 +275,36 @@ function ProjectRow({
         <span className={css.title}>{label}</span>
       </span>
       <span className={css.rowActions}>
-        {workspaceMenuTarget !== undefined && (
-          renderFactorySlot('contextMenu.button', {
-            target: { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } },
-            label: t('actions.workspace.aria', { name: label }),
-            size: 'row',
-            opener: menuOpener,
-          })
+        {workspaceMenuItems.length > 0 && (
+          <Menu
+            open={menuOpen}
+            onClose={closeWorkspaceMenu}
+            items={workspaceMenuItems}
+            onSelect={selectWorkspaceMenu}
+            portal
+            closeOnPointerLeave
+            anchor={(
+              <button
+                type="button"
+                className={actionsCss.iconButton}
+                aria-label={t('actions.workspace.aria', { name: label })}
+                onClick={(e) => { e.stopPropagation(); setMenuOpen(v => !v) }}
+              >
+                <IconEllipsisOutlineRegular />
+              </button>
+            )}
+          />
         )}
         {create !== undefined && (
           <Tooltip label={t('actions.newSession')} shortcutKeys={newShortcut?.keys} side="bottom" align="end" delayMs={500} portal>
             <button
               type="button"
-              className={css.iconButton}
+              className={actionsCss.iconButton}
               aria-keyshortcuts={newShortcut?.aria}
               aria-label={t('actions.newSession.aria', { name: label })}
               onClick={(e) => { e.stopPropagation(); create() }}
             >
-              <IconNewChatOutlineRegular size={14} />
+              <IconNewChatOutlineRegular />
             </button>
           </Tooltip>
         )}
@@ -271,7 +324,7 @@ function ProjectRow({
       />}
       openDelayMs={800}
       grouped
-      disabled={menuOpen}
+      disabled={rowMenuOpen}
       copyText={row.cwd}
       copyLabel={t('copy')}
       copiedLabel={t('hover.copied')}
@@ -337,17 +390,17 @@ function sessionStatuses(
     /* v8 ignore next -- closed PendingInteractionStatus union */
     default: return assertNever(node.pendingInteraction)
   }
-  const completion: SessionStatus = node.failed
-    ? { state: 'error', label: t('status.failed') }
-    : { state: 'done', label: t('status.unread') }
-  const unread: SessionStatus[] = node.completed ? [completion] : []
-  if (pending !== undefined) return subagents === undefined ? [pending, ...unread] : [pending, subagents, ...unread]
+  if (pending !== undefined) return subagents === undefined ? [pending] : [pending, subagents]
   if (node.running) {
     const primary: SessionStatus = { state: 'ongoing', label: t('status.running') }
-    return subagents === undefined ? [primary, ...unread] : [primary, subagents, ...unread]
+    return subagents === undefined ? [primary] : [primary, subagents]
   }
-  if (subagents !== undefined) return [subagents, ...unread]
-  if (node.completed) return [completion]
+  if (subagents !== undefined) return [subagents]
+  if (node.completed) {
+    return [node.failed
+      ? { state: 'error', label: t('status.failed') }
+      : { state: 'done', label: t('status.completed') }]
+  }
   return [{ state: 'idle', label: t('status.idle') }]
 }
 
@@ -386,9 +439,10 @@ function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
   renderSlot: RowRenderSlots
   t: RowTranslate
 }) {
-  // Archived rows show live activity but suppress idle and unread reminders.
-  const statuses = sessionStatuses(node.archived ? { ...node, completed: false } : node, t)
-    .filter(status => !(node.archived && status.state === 'idle'))
+  // On archived rows the archived line already says the session is inactive,
+  // so resting statuses (idle/completed) drop; live activity still shows.
+  const statuses = sessionStatuses(node, t)
+    .filter(status => !(node.archived && (status.state === 'done' || status.state === 'idle')))
   return (
     <div className={css.hoverContent}>
       <div className={css.hoverTitle}>{displayTitle(node, t)}</div>
@@ -445,7 +499,7 @@ export function SearchResultItem({
       className={clsx(css.searchResultRow, selected && css.selected, result.archived && css.archived)}
       role="treeitem"
       aria-selected={selected}
-      aria-description={result.archived ? t('toast.archivedNotOpenable') : undefined}
+      aria-description={result.archived ? t('row.archivedReadOnly') : undefined}
       onClick={() => { onOpen(result.id) }}
     >
       <span className={css.searchResultHeading}>
@@ -463,7 +517,7 @@ export function SearchResultItem({
             <Tooltip label={t('actions.unarchive')} side="bottom" align="end" delayMs={500} portal>
               <button
                 type="button"
-                className={css.iconButton}
+                className={actionsCss.iconButton}
                 aria-label={t('menu.unarchiveSession')}
                 onClick={(e) => { e.stopPropagation(); onUnarchive(result.id) }}
               >
@@ -484,12 +538,12 @@ export function SearchResultItem({
 }
 
 /**
- * One top-level 32px session row: leading 16px cell (status dot, or the
- * leading seat while the row's primary state is idle), title, relative time or
- * compact pending label, and the row actions menu. A row that owns a state dot
- * keeps that cell and renders no seat, so an ambient automation mark never
- * appears beside the row's own state dot. An archived row keeps the cell blank:
- * neither marker renders there, and its live status stays on the hover card.
+ * One top-level Session row: leading 16px cell (status dot, or the leading
+ * seat while the row's primary state is idle), title, relative time or compact
+ * pending label, and the row actions menu. A row that owns a state dot keeps
+ * that cell and renders no seat, so an ambient automation mark never appears
+ * beside the row's own state dot. An archived row keeps the cell blank: neither
+ * marker renders there, and its live status stays on the hover card.
  * The row accepts Tab focus and opens with unmodified Enter or Space; descendant controls
  * handle their own activation without opening the row.
  * @param props.node - derived session node.
@@ -501,6 +555,8 @@ export function SearchResultItem({
  * @param props.renderSlot - child-seat renderer for the row's action lists
  * (`sidebar.workspaces.session.menu.item` / `sidebar.workspaces.session.row.action`),
  * its leading and trailing decorations, and its hover-card section.
+ * @param props.useContextMenu - right-click trigger factory from the browser root.
+ * @param props.useContextMenuOpener - shared opener state, so a menu opened elsewhere updates the row.
  * @param props.onReveal - scroll the given row into view after search navigation, then acknowledge it.
  * @param props.drag - optional row-drag target wiring; blank rows, and rows whose access excludes
  * `workspace/insertSessionBefore`, cannot start a drag.
@@ -511,11 +567,10 @@ export function SearchResultItem({
  * @returns the session row.
  */
 export function SessionNodeItem({
-  node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
+  node, currentId, now, onOpen, onRenameRequest, renderSlot, useContextMenuOpener,
   useContextMenu, onReveal, drag, home, useSessionAccess, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
-  renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
   useContextMenuOpener: WorkspaceBrowserProps['useContextMenuOpener']
   node: SessionNode
   currentId: string | undefined
@@ -531,6 +586,7 @@ export function SessionNodeItem({
   home?: string | undefined
   t: RowTranslate
 } & Pick<WorkspaceBrowserProps, 'useSessionAccess'> & PropsRenderSlots<
+  | 'sidebar.workspaces.session.menu.item'
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
@@ -553,7 +609,11 @@ export function SessionNodeItem({
   // The row's gesture and its button share one opener id, so the conversation
   // title's menu for the same Session leaves this row unchanged.
   const menuOpener = useId()
-  const menuOpen = useContextMenuOpener(opener => opener === menuOpener)
+  const contextMenuOpen = useContextMenuOpener(opener => opener === menuOpener)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const rowMenuOpen = menuOpen || contextMenuOpen
+  // The menu's open state, bound into the row entries' `useMenuOpenState` hook.
+  const menuOpenState = useMemo((): MenuOpenState => [menuOpen, setMenuOpen], [menuOpen])
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
   const rowRef = useRef<HTMLDivElement>(null)
   const titleRef = useRef<HTMLSpanElement>(null)
@@ -562,7 +622,7 @@ export function SessionNodeItem({
   // detail-1 press on this title since the window last lost focus.
   const renameArmed = useRef(false)
   const disarmRename = useRef(() => { renameArmed.current = false }).current
-  const marquee = useHoverMarquee(titleRef, { hold: menuOpen })
+  const marquee = useHoverMarquee(titleRef, { hold: rowMenuOpen })
   useEffect(() => {
     if (onReveal === undefined) return
     rowRef.current?.scrollIntoView({ block: 'nearest' })
@@ -580,20 +640,20 @@ export function SessionNodeItem({
     renameArmed.current = false
     onRenameRequest(node.id, row.title)
   }, [node.id, onRenameRequest, row.title])
+  const closeSessionMenu = useCallback((): void => { setMenuOpen(false) }, [])
   const ownRow = (
     <div
       ref={rowRef}
       data-row-key={`session:${node.id}`}
       className={clsx(
-        css.sessionRow, selected && css.selected, menuOpen && css.menuOpen,
+        css.sessionRow, selected && css.selected, rowMenuOpen && css.menuOpen,
         row.archived && css.archived,
         drag?.marker === 'before' && css.dropBefore, drag?.marker === 'after' && css.dropAfter,
       )}
       role="treeitem"
       aria-selected={selected}
-      aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
+      aria-description={row.archived ? t('row.archivedReadOnly') : undefined}
       tabIndex={0}
-
       onClick={() => { onOpen(node.id) }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
@@ -633,8 +693,8 @@ export function SessionNodeItem({
         }}
     >
       {/* Pending interaction and own or descendant activity outrank the
-          unread reminder, which returns after activity stops
-          and clears after the visible content is acknowledged. Archived rows keep the slot
+          finished-but-unviewed reminder, which returns after activity stops
+          and is cleared by opening the session. Archived rows keep the slot
           blank — the grayed row carries the archived look — and their live
           status stays on the hover card only. */}
       <span className={css.slot}>
@@ -650,10 +710,12 @@ export function SessionNodeItem({
       >
         {title}
       </MarqueeText>
-      {/* Blank rows have no first prompt, so neither trailing details nor
-          actions for existing content are available. */}
+      {/* A blank New Session row is a provisional placeholder: nothing has
+          happened in it yet, so a "now" timestamp and the row verbs
+          (rename/fork/archive) would all act on content that does not
+          exist — both trailing cells stay off until the first prompt. */}
       {!row.blank && (
-        <span className={css.rowResting}>
+        <>
           <span
             className={clsx(css.time, primaryStatus.trailingLabel === undefined && css.timestamp)}
             aria-hidden={primaryStatus.trailingLabel === undefined ? undefined : true}
@@ -661,20 +723,38 @@ export function SessionNodeItem({
             {primaryStatus.trailingLabel ?? timeLabel(row.updatedAt, now, t)}
           </span>
           {renderSlot('sidebar.session.row.trailing', { sessionId: node.id })}
-          {row.pinned && !row.archived && <PinnedIndicator t={t} />}
-        </span>
+        </>
       )}
+      {/* Trails the time so the marker occupies the same right-edge cell as
+          the hover pin button that replaces it. */}
+      {row.pinned && !row.archived && <PinnedIndicator t={t} />}
       {/* The strip's clicks stay in the strip: the trigger and every
           row.action entry act without also opening the row, so an entry's
           button needs no propagation handling of its own. */}
       {!row.blank && (
         <span className={css.rowActions} onClick={(e) => { e.stopPropagation() }}>
-          {renderFactorySlot('contextMenu.button', {
-            target: { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } },
-            label: t('actions.session.aria', { name: title }),
-            size: 'row',
-            opener: menuOpener,
-          })}
+          <Menu
+            open={menuOpen}
+            onClose={closeSessionMenu}
+            portal
+            closeOnPointerLeave
+            anchor={(
+              <button
+                type="button"
+                className={actionsCss.iconButton}
+                aria-label={t('actions.session.aria', { name: title })}
+                onClick={() => { setMenuOpen(v => !v) }}
+              >
+                <IconEllipsisOutlineRegular />
+              </button>
+            )}
+          >
+            {renderSlot(
+              'sidebar.workspaces.session.menu.item',
+              { sessionId: node.id, displayTitle: row.title },
+              { hookContext: menuOpenState },
+            )}
+          </Menu>
           <span className={css.rowQuickActions}>
             {renderSlot('sidebar.workspaces.session.row.action', { sessionId: node.id, displayTitle: row.title })}
           </span>
@@ -694,7 +774,7 @@ export function SessionNodeItem({
       />}
       openDelayMs={800}
       grouped
-      disabled={menuOpen || drag?.active === true}
+      disabled={rowMenuOpen || drag?.active === true}
       copyText={row.blank || row.title === '' ? undefined : row.title}
       copyLabel={t('copy')}
       copiedLabel={t('hover.copied')}

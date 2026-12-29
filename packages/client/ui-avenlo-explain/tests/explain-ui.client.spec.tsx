@@ -1601,31 +1601,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       )
     })
 
-    // Fullscreen lab toolbar exposes the overflow export/source menu inside the expanded stage
-    const labMoreBtn = stageEl?.querySelector<HTMLButtonElement>('[data-avenlo-explain-more]')
-    expect(labMoreBtn).not.toBeNull()
-    expect(labMoreBtn?.getAttribute('aria-expanded')).toBe('false')
-    await act(async () => { labMoreBtn?.click() })
-    expect(labMoreBtn?.getAttribute('aria-expanded')).toBe('true')
-    const openMenus = document.body.querySelectorAll('[role="menu"]')
-    expect(openMenus.length).toBe(1)
-    expect(stageEl?.contains(openMenus[0] ?? null)).toBe(true)
-    const labExportItem = Array.from(openMenus[0]?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? [])
-      .find(item => item.textContent === zh.exportStandaloneHtml)
-    expect(labExportItem).toBeDefined()
-    expect(labExportItem?.disabled).toBe(false)
-    const labSourceItem = Array.from(openMenus[0]?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? [])
-      .find(item => item.textContent === zh.showSource)
-    expect(labSourceItem).toBeDefined()
-    await act(async () => { labSourceItem?.click() })
-    expect(container.querySelector(`section[aria-label="${zh.sourceRegionLabel}"]`)?.textContent).toContain('<div id="rbt">RBTree</div>')
-    await act(async () => { labMoreBtn?.click() })
-    const labHideSourceItem = Array.from(stageEl?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? [])
-      .find(item => item.textContent === zh.hideSource)
-    expect(labHideSourceItem).toBeDefined()
-    await act(async () => { labHideSourceItem?.click() })
-    expect(container.querySelector(`section[aria-label="${zh.sourceRegionLabel}"]`)).toBeNull()
-
     // Press Escape -> closes fullscreen, calls hidePopover(), preserves SAME iframe & frozen 320px inline height, restores focus!
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
@@ -2210,7 +2185,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
 
     const graphItem = footerAction(container, zh.actionDistillGraph)
     expect(expandedStage?.contains(graphItem)).toBe(true)
-    expect(expandedStage?.querySelector('[data-avenlo-explain-action="more"]')).toBeNull()
+    act(() => { graphItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    expect(expandedStage?.querySelector('[role="menu"]')).toBeNull()
+    expect(expandedStage?.querySelector('[data-avenlo-explain-action="more"]')).not.toBeNull()
     expect(expandedStage?.querySelector('[data-avenlo-explain-confirm]')).not.toBeNull()
 
     // Click "🤔 这步没看懂" inside fullscreen -> emits confused reaction with title+detail, updates companion pill, opens inline quick-ask bar!
@@ -2791,12 +2768,11 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
 
       const ahaNext = container.querySelector('[data-avenlo-explain-aha-next]')
       expect(ahaNext).not.toBeNull()
-      // No duplicate "沉淀到图" button inside receiptAha strip; single direct footer button replaces 1-item More menu
+      // No duplicate "沉淀到图" button inside receiptAha strip; the action is only in More
       expect(container.querySelector('[data-avenlo-explain-aha-action="distill"]')).toBeNull()
-      expect(container.querySelector('[data-avenlo-explain-action="more"]')).toBeNull()
       const allDistillButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
         .filter(btn => btn.textContent === zh.actionDistillGraph)
-      expect(allDistillButtons).toHaveLength(1)
+      expect(allDistillButtons).toHaveLength(0)
       const distillFooterBtn = footerAction(container, zh.actionDistillGraph)
       const boundaryQuickBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-aha-action="boundary"]')
       expect(distillFooterBtn?.textContent).toBe(zh.actionDistillGraph)

@@ -34,15 +34,19 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 18px 8px 22px;
+  padding: 9px 14px;
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--dsw-alias-label-primary);
   font: 11px/18px var(--dsw-font-family);
 }
 
 .language {
   min-width: 0;
   overflow-wrap: anywhere;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-primary);
   font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  line-height: 18px;
 }
 
 .actions {
@@ -60,7 +64,7 @@
   padding: 0;
   border: 0;
   border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-label-secondary);
+  color: inherit;
   background: transparent;
   cursor: pointer;
 }
@@ -73,12 +77,6 @@
 .action:focus-visible {
   outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -1px;
-}
-
-@media (hover: hover) {
-  .action:not([data-active]):hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
 }
 
 .notice {

@@ -337,8 +337,8 @@ describe('ui-avenlo-pet carrier speaking states, soft-sleep, and Stage-2 manifes
     })
     render(<PetPage {...props} />)
 
-    const followSwitch = screen.getByRole('switch', { name: zh.followCompanionName })
-    await act(async () => { fireEvent.click(followSwitch) })
+    const followBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.followCompanionName })
+    await act(async () => { fireEvent.click(followBox) })
     expect(screen.getByRole('textbox', { name: zh.petName })).toHaveProperty('value', '星野')
 
     const unsavedRegion = screen.getByRole('region', { name: zh.unsavedChangesTitle })

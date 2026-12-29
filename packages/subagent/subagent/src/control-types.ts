@@ -101,6 +101,21 @@ export interface SubagentInterruptReceipt {
   readonly accepted: true
 }
 
+/**
+ * Read-only continuation availability of one child Session.
+ * A browser prompt needs a live subagent tree root; this answer reflects only
+ * that prerequisite and never asserts the child's own descriptor or inbox state.
+ */
+export interface SubagentContinuationAvailability {
+  /** Whether the child's subagent tree root currently owns a live Agent. */
+  readonly treeRootAvailable: boolean
+  /**
+   * Durable Session id of the resolved tree root, present whenever the child's
+   * verified creation ancestry led to one — including while that root is offline.
+   */
+  readonly rootSessionId?: SessionId
+}
+
 /** Complete human-selected model choice for a continuable child. */
 export interface SubagentSelectModelRequest {
   readonly childSessionId: SessionId

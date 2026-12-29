@@ -1062,6 +1062,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SubagentSendMessageOptions: 'subagent.md',
   SubagentInterruptAuthority: 'subagent.md',
   SubagentInterruptReceipt: 'subagent.md',
+  SubagentContinuationAvailability: 'subagent.md',
   SubagentListEntry: 'subagent.md',
   SubagentMemberNames: 'subagent.md',
   SubagentPromptReceipt: 'subagent.md',

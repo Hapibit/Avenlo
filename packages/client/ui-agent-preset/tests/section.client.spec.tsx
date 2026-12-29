@@ -85,7 +85,7 @@ it('reads the roster once and sets a default from the card body', async () => {
   await waitFor(() =>{  expect(actions.load).toHaveBeenCalledOnce() })
   expect(screen.queryByRole('button', { name: /^Edit plugins/ })).toBeNull()
 })
-it('omits redundant built-in group tags and raw preset ids while keeping default and custom tags', () => {
+it('tags each preset by identity, preferring the default status over its group', () => {
   view({ rows: [
     { id: 'standard', isDefault: true },
     { id: 'cordis', isDefault: false },
@@ -97,10 +97,12 @@ it('omits redundant built-in group tags and raw preset ids while keeping default
   expect(within(standard).getByText(en.inUse)).toBeTruthy()
   expect(within(standard).queryByText(en.setDefault)).toBeNull()
   expect(standard.querySelector('code')).toBeNull()
-  expect(within(cordis).queryByText(en.builtInGroup)).toBeNull()
+  expect(within(cordis).getByText(en.builtInGroup)).toBeTruthy()
   expect(within(cordis).queryByText(en.inUse)).toBeNull()
   expect(cordis.querySelector('code')).toBeNull()
-  expect(within(rowFor('mine')).getByText(en.customGroup)).toBeTruthy()
+  const mine = rowFor('mine')
+  expect(within(mine).getByText(en.customGroup)).toBeTruthy()
+  expect(mine.querySelector('code')?.textContent).toBe('mine')
 })
 it('omits an empty group instead of leaving a heading behind', () => {
   view({ rows: [{ id: 'standard', isDefault: true }] })

@@ -5,7 +5,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ComposerChainProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { IconAgentsOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { SubagentHeaderLineage } from './SubagentHeaderLineage.tsx'
+import { SubagentCatalogAction, SubagentHeaderLineage } from './SubagentHeaderLineage.tsx'
 import { subagentActivities, type SubagentCatalogInjected } from './SubagentCatalog.tsx'
 import { SubagentRowActions, type SubagentRowActionsInjected } from './SubagentRowActions.tsx'
 import {
@@ -30,7 +30,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
 }
 
 export type { SubagentCatalogInjected } from './SubagentCatalog.tsx'
-export type { SubagentHeaderLineageProps } from './SubagentHeaderLineage.tsx'
+export type { SubagentCatalogActionProps, SubagentHeaderLineageProps } from './SubagentHeaderLineage.tsx'
 export type { SubagentRowActionsInjected, SubagentRowActionsProps } from './SubagentRowActions.tsx'
 export type {
   SubagentReadOnlyComposerProps, SubagentReadOnlyMatch,
@@ -227,6 +227,17 @@ export function apply(ctx: ClientContext): void {
       locale: NS,
       inject: catalogActions,
     }, SubagentHeaderLineage),
+  )
+  ctx.slots.inject(
+    'conversation.session.header.actions',
+    () => ctx.slots.register({
+      name: 'conversation.session.header.actions',
+      id: 'subagent-catalog',
+      // Between the preset label (-10) and background tasks (20), after Team navigation (-20).
+      order: 10,
+      locale: NS,
+      inject: catalogActions,
+    }, SubagentCatalogAction),
   )
   ctx.slots.inject(
     'conversation.composer',

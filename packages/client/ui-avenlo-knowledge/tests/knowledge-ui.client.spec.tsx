@@ -11,7 +11,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { EnvironmentId, WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { act, useSyncExternalStore, type ComponentProps } from 'react'
+import { act, useSyncExternalStore, type ComponentProps, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -207,6 +207,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       name: 'root',
       children: {
         'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+        'settings.section.icon': { kind: 'list', scope: 'root', inline: true },
         'settings.section': { kind: 'list', scope: 'root' },
         'conversation.chat.turnTail': { kind: 'list', scope: 'session' },
         'conversation.input.left': { kind: 'list', scope: 'session' },
@@ -243,6 +244,19 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       const kbHeaderEntry = headerEntries.find(entry => entry.component === KnowledgeEntry)
       expect(kbHeaderEntry).toBeDefined()
       expect(ctx.slots.entries('settings.section').map(entry => entry.options.id)).toEqual(['avenlo-knowledge'])
+      const iconEntries = ctx.slots.entries('settings.section.icon')
+      expect(iconEntries).toHaveLength(1)
+      expect(iconEntries[0]?.options.id).toBe('avenlo-knowledge')
+      const IconComponent = iconEntries[0]?.component as ComponentType<{ size?: number }>
+      assert(IconComponent)
+      const iconHost = document.createElement('div')
+      const iconRoot = createRoot(iconHost)
+      act(() => { iconRoot.render(<IconComponent size={16} />) })
+      const bookIcon = iconHost.querySelector('svg')
+      expect(bookIcon?.getAttribute('stroke-width')).toBe('1.9')
+      expect(bookIcon?.getAttribute('viewBox')).toBe('0 0 24 24')
+      expect(iconHost.querySelector('path[d="M12 6.5V21"]')).not.toBeNull()
+      act(() => { iconRoot.unmount() })
       expect(ctx.slots.entries('conversation.chat.turnTail').map(entry => entry.options.id)).toEqual(['avenlo-knowledge-citations'])
       const settings = ctx.slots.entries('settings.section')[0]
       assert(settings?.inject)
@@ -1020,7 +1034,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     }
     await act(async () => { render(oldPath) })
     await toggle()
-    expect(document.querySelector('[role="dialog"]')?.querySelector('input[type="search"]')).toBeNull()
+    expect(document.querySelector('[role="dialog"]')?.querySelector('input[type="search"]')).not.toBeNull()
     await openWithQuery('关键词')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('合成检索命中')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2–4')

@@ -62,6 +62,12 @@ export type { PetDocumentOptions } from './pet-document-types.ts'
 type TimeoutKey = 'lastChatAffectTimer' | 'lastExplainReactionTimer' | 'noticeThinkTimer'
   | 'cursorStillnessTimer' | 'chatAffectGraceTimer' | 'whisperTimer' | 'tailRushTimer'
 
+/**
+ * 环境动画调度被瞬态占用（聊天框/菜单/通话/工作/宿主动作/移动）打断后的重试间隔。
+ * 占用结束并不总有回调重新排期（例如关闭聊天框），必须保留轻量重试，否则调度链永久断掉。
+ */
+const AMBIENT_RETRY_MS = 1_500
+
 const WORK_STATE_LABELS: Readonly<Record<WorkState, string>> = {
   idle: '', thinking: '思考中', working: '处理中', result: '整理结果中',
   waiting: '等待处理', success: '本轮完成', error: '执行失败',
@@ -421,9 +427,14 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   )
 
   const scheduleNext = (shape: Shape): void => {
-    if (shape.disposed || shape !== state.current || shape.sleep !== 'awake' || shape.callSpeaking
-      || shape.work.state !== 'idle' || shape.commands.size > 0 || (shape.ambient !== undefined && !shape.ambientIdle)
-      || shape.motion !== undefined || dom.menu.open || !dom.composer.hidden) return
+    if (shape.disposed || shape !== state.current || shape.sleep !== 'awake') return
+    if (shape.callSpeaking || shape.work.state !== 'idle' || shape.commands.size > 0
+      || (shape.ambient !== undefined && !shape.ambientIdle)
+      || shape.motion !== undefined || dom.menu.open || !dom.composer.hidden) {
+      // 瞬态占用期间只顺延重试，不丢弃调度链；空闲视频加载中则由播放回执续期。
+      if (shape.ambientIdle !== 'loading') armNext(shape, AMBIENT_RETRY_MS)
+      return
+    }
     const frequency = shape.behavior.frequency
     const antiRepeatPool = buildAntiRepeatSchedulerPool(
       shape.appearance.catalog.actions, shape.failedLocals, choreography.recentNames(),
@@ -436,7 +447,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     const decision = chooseNext(antiRepeatPool, config, pickDefined({
       facing: shape.facing, fixed: shape.behavior.fixed, sleeping: false, lastAction: shape.lastAction,
     }), Math.random)
-    if (decision.kind === 'none') return
+    if (decision.kind === 'none') { armNext(shape, AMBIENT_RETRY_MS); return }
     if (decision.kind === 'idle') {
       if (!shape.ambientIdle) playLocal(shape, decision.action, decision.loop)
       armNext(shape); return
@@ -456,11 +467,13 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         motionRunner.startMove(shape, decision.movement, plan, shape.ambient)
       } else {
         setShapeFacing(shape, previousFacing)
+        armNext(shape, AMBIENT_RETRY_MS)
       }
       return
     }
-    shape.flipFacingOnEnd = decision.kind === 'turn'
-    playLocal(shape, decision.action, false)
+    const flipOnEnd = decision.kind === 'turn'
+    if (playLocal(shape, decision.action, false)) shape.flipFacingOnEnd = flipOnEnd
+    else armNext(shape, AMBIENT_RETRY_MS)
   }
 
   const syncFacingWithPrimarySide = (shape: Shape | undefined): void => {
@@ -541,10 +554,10 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     return false
   }
 
-  const armNext = (shape: Shape): void => {
+  const armNext = (shape: Shape, delayMs?: number): void => {
     clearSchedule(shape)
     if (shape.ambientIdle === 'loading') return
-    shape.timer = setTimeout(() => { shape.timer = undefined; scheduleNext(shape) }, computeDwellMs(shape))
+    shape.timer = setTimeout(() => { shape.timer = undefined; scheduleNext(shape) }, delayMs ?? computeDwellMs(shape))
   }
   const enterDwell = (shape: Shape): void => {
     if (shape.ambient === undefined && shape.commands.size === 0 && shape.motion === undefined) {

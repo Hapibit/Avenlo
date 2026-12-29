@@ -10,6 +10,7 @@ import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-
 import { canonicalFact } from './evolution.ts'
 import { extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
 import { escapeXmlAngles, isPlainRecord, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
+import { personalFactRecallKeywords } from './personal-fact-query.ts'
 import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
 
 /** 单条不可逆防复活墓碑摘要（零明文）。 */
@@ -217,7 +218,7 @@ function getTombstoneIndex(entries: readonly MemoryTombstoneEntry[]): TombstoneI
 export function detectPersonalFactQuery(query: string): boolean {
   const trimmed = query.trim()
   if (trimmed.length < 3) return false
-  return PERSONAL_FACT_QUERY_RE.test(trimmed)
+  return PERSONAL_FACT_QUERY_RE.test(trimmed) || personalFactRecallKeywords(trimmed).length > 0
 }
 
 /** 校验候选记忆文本是否命中任意有效墓碑（利用倒排索引实现 <1ms 检索，禁止自动抽取或做梦整理复活已遗忘内容）。 */

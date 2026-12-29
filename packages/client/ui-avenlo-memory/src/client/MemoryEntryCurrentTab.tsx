@@ -213,7 +213,11 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
         <div className={`${management.sectionHeading} ${css.emptySectionHeading}`}>
           <div className={css.ledgerTitle}>
             <h3 className={management.sectionTitle}>{t(emptyLibrary ? 'memoryFirstTitle' : 'memorySavedHeading')}</h3>
-            {!emptyLibrary && <span className={css.count}>{t(memoryFiltered ? 'filteredResultCount' : 'resultCount', { count: data.approvedTotal })}</span>}
+            {!emptyLibrary && (
+              <span className={css.count}>
+                {t(memoryFiltered ? 'filteredResultCount' : page ? 'resultCount' : 'savedCount', { count: data.approvedTotal })}
+              </span>
+            )}
           </div>
           {page && emptyLibrary && !manual.manualOpen && (
             <p className={`${css.muted} ${css.emptyLead}`}>{t('emptyApproved')}</p>

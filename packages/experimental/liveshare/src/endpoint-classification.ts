@@ -259,6 +259,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'subagents/interruptByUser': 'owner-only', // owner subagents
   'subagents/prompt': 'owner-only', // owner subagents
   'subagents/selectModelByUser': 'owner-only', // owner selects a subagent model
+  'subagents/continuationAvailability': 'owner-only', // owner reads continuable subagent tree availability
 
   // Owner share management stays on the owner's own page; a `share-viewer` Peer is refused first.
   'liveshareShares/audit': 'owner-only',

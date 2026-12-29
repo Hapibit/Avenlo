@@ -1,74 +1,94 @@
-/* Two-pane sidebar column: persistent 56px icon rail + collapsible workspace drawer.
-   Both expanded and collapsed states share the same 56px .iconRail so top & bottom
-   rail icons never shift on toggle. Collapse fades .sidebarBody in place over 150ms
-   and unmounts wide-only content on settle. */
+/* Sidebar column (figma 133:7629): vertical stack, padding 12/6, sidebar
+   fill + 1px right border painted by the layout column. Collapse is a
+   slide + crossfade, not a morph: the content holds its frozen expanded
+   layout (inline width set by the component) and fades in place (.fading)
+   while the sliding column (AppFrame grid tracks) clips it; the rail layout
+   (.collapsed) only applies after the fade settles, so nothing reflows
+   mid-slide. */
 
 .root {
-  --dsh-sidebar-inline-padding: 8px;
-  --dsh-sidebar-row-padding: 12px;
-  --dsh-sidebar-label-gap: 6px;
-  --dsh-sidebar-paint-inset: 3px;
+  --dsh-sidebar-inline-padding: 12px;
   display: flex;
   flex-direction: column;
   height: 100%;
   padding: 6px var(--dsh-sidebar-inline-padding);
   box-sizing: border-box;
-  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));
+  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-bg, var(--dsw-specific-sidebar-fill)));
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
+  font-size: 13px;
+  /* The sidebar is elevated above the conversation surface, so a revealed
+     scrollbar uses the l2 pair. .quietBars hides it without changing layout. */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 /* macOS desktop: the AppFrame column owns the translucent sidebar tint; an
-   opaque fill here would block the window vibrancy. */
+   opaque fill here would sit on top of it and block the window vibrancy. */
 :global([data-platform='darwin']) .root {
   background: transparent;
 }
 
+/* Avenlo: persistent 56px icon rail + collapsible workspace drawer.
+   Both expanded and collapsed share the exact same 56px .iconRail column so
+   top & bottom rail icons never shift a single pixel on collapse/expand. */
 .root.twoPane {
-  display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) auto;
+  flex-direction: row;
   padding: 0;
 }
 
 .root.twoPane.collapsed {
-  grid-template-columns: 56px;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
   padding: 0;
 }
 
+.iconRail {
+  flex: none;
+  width: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0 14px;
+  box-sizing: border-box;
+}
+
+.root.twoPane:not(.collapsed) .iconRail {
+  border-right: 0.5px solid var(--dsw-alias-border-l1);
+}
+
 .railTop {
-  grid-column: 1;
-  grid-row: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  width: 56px;
-  min-height: 0;
-  padding: 10px 0 6px;
-  box-sizing: border-box;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-width: none;
+  width: 100%;
 }
 
-.railTop::-webkit-scrollbar {
-  display: none;
+.railToggle {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-menu-icon);
 }
 
-:global(html[data-platform='darwin']:not([data-fullscreen])) .twoPane:not(.collapsed) .railTop {
-  padding-top: 52px;
+@media (hover: hover) {
+  .railToggle:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
-:global(html[data-platform='darwin'][data-fullscreen]) .twoPane:not(.collapsed) .railTop {
-  padding-top: 52px;
+.collapsed .railToggle {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-menu-icon);
+}
+
+.collapsed .railToggle .panelIcon {
+  display: inline;
 }
 
 .railHome {
-  flex: none;
   display: grid;
   place-items: center;
   width: 34px;
@@ -95,15 +115,11 @@
   corner-shape: round;
   background: transparent;
   color: var(--dsw-alias-menu-icon);
-  transition: background-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.railHome:active .railHomeCircle {
-  transform: scale(0.97);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
 @media (hover: hover) {
-  .railHome:not(.railHomeActive):hover .railHomeCircle {
+  .railHome:hover .railHomeCircle {
     background: var(--dsw-specific-sidebar-nav-item-hover);
     color: var(--dsw-alias-label-primary);
   }
@@ -114,50 +130,77 @@
   color: var(--dsw-alias-state-business-primary);
 }
 
+@media (hover: hover) {
+  .railHomeActive:hover .railHomeCircle {
+    background: var(--dsw-specific-sidebar-nav-item-active);
+    color: var(--dsw-alias-state-business-primary);
+  }
+}
+
 .railPanelList {
   align-items: center;
   gap: 6px;
   margin-bottom: 0;
 }
 
+.collapsed .railPanelList {
+  gap: 6px;
+  margin-bottom: 0;
+}
+
+.railBtn,
+.collapsed .railBtn {
+  position: relative;
+  width: 34px;
+  min-height: 34px;
+  height: 34px;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-menu-icon);
+}
+
+@media (hover: hover) {
+  .railBtn:hover,
+  .collapsed .railBtn:hover {
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.railExtras {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  animation: wide-in 160ms var(--ds-ease-in-out);
+}
+
 .railDivider {
-  flex: none;
   width: 22px;
   height: 0.5px;
   margin: 2px 0;
   background: var(--dsw-alias-border-l3);
 }
 
-.twoPane.collapsed .newSessionRow {
-  grid-column: 1;
-  grid-row: 2;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  margin: 0 0 6px;
-  padding: 0;
-  width: 56px;
-  box-sizing: border-box;
-}
-
-.twoPane.collapsed .scrollRegion {
-  grid-column: 1;
-  grid-row: 3;
-  width: 56px;
-  min-height: 0;
+.collapsed .railNewSession {
+  align-self: center;
+  width: 34px;
+  height: 34px;
   margin: 0;
   padding: 0;
-  box-sizing: border-box;
-  align-items: center;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-width: none;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-menu-icon);
 }
 
-.twoPane.collapsed .scrollRegion::-webkit-scrollbar {
-  display: none;
+@media (hover: hover) {
+  .collapsed .railNewSession:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .railRegion {
@@ -169,17 +212,8 @@
 }
 
 .railBottom {
-  grid-column: 1;
-  grid-row: 2;
   align-items: center;
   gap: 6px;
-  width: 56px;
-  padding: 6px 0 12px;
-  box-sizing: border-box;
-}
-
-.twoPane.collapsed .railBottom {
-  grid-row: 4;
 }
 
 .railBottom .footerActions {
@@ -196,39 +230,130 @@
 }
 
 .sidebarBody {
-  grid-column: 2;
-  grid-row: 1 / 3;
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  padding: 10px var(--dsh-sidebar-inline-padding) 8px 6px;
+  padding: 10px var(--dsh-sidebar-inline-padding) 8px 4px;
   box-sizing: border-box;
-  border-left: 0.5px solid var(--dsw-alias-border-l1);
   overflow: hidden;
 }
 
-.twoPane.collapsed .sidebarBody {
+/* Collapse phase 1: fade ONLY the workspace drawer; keep the 56px icon rail rock-solid. */
+.fading > .sidebarBody {
+  opacity: 0;
+  transition: opacity 150ms var(--ds-ease-in-out);
+}
+
+.twoPane.fading > .iconRail {
+  opacity: 1;
+}
+
+/* Keep the persistent icon rail static when collapsing (no 49px jump). */
+.twoPane.railIn .iconButton,
+.twoPane.railIn .newSession,
+.twoPane.railIn .panelList,
+.twoPane.railIn .regionArea,
+.twoPane.railIn .footArea {
+  animation: none;
+}
+
+.twoPane .logoRow {
+  height: 34px;
+  padding: 0 2px 0 8px;
+  margin-bottom: 6px;
+  justify-content: flex-start;
+}
+
+.twoPane .brandMark {
+  display: none;
+}
+
+.twoPane .newSession {
+  height: 30px;
+  padding: 0 8px;
+  margin: 0 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 400;
+  justify-content: flex-start;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+@media (hover: hover) {
+  .twoPane .newSession:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.twoPane .newSessionContent {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.twoPane .newSessionContent > svg {
+  color: var(--dsw-alias-menu-icon);
+}
+
+.newSessionRow {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.twoPane .newSessionRow {
+  margin: 0 0 2px;
+}
+
+.twoPane .newSessionRow .newSession {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+/* Windows collapsed caption keeps the fixed New Session control without a row box. */
+:global([data-windows-titlebar]) .root.collapsed .newSessionRow {
   display: contents;
 }
 
-:global([data-windows-titlebar]) .root:not(.twoPane) .sidebarBody {
-  display: contents;
+.companionEntry {
+  flex: none;
 }
 
+.companionEntry .companionRow {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.companionRow {
+  margin: 0 0 6px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.companionGlyph {
+  color: var(--dsw-alias-menu-icon);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .panelRow:hover .companionGlyph {
+    color: var(--dsw-alias-state-business-primary);
+  }
+}
+
+/* Rail geometry (figma rail spec): 36x36 control boxes centered in the 56px
+   rail (10px side padding), 12px vertical rhythm, 18px from the rail top to
+   the whale's box (24px to the 24-wide whale glyph itself). */
 .root.collapsed {
   padding: 18px 10px 6px;
 }
 
-/* Windows caption controls survive zero-width collapse. */
+/* The brand stays in the sidebar; fixed caption controls survive zero-width collapse. */
 :global([data-windows-titlebar]) .root .logoRow {
   height: 40px;
   margin: 0;
-  padding: 0;
-}
-
-:global([data-windows-titlebar]) .root.twoPane:not(.collapsed) .logoRow {
-  height: 34px;
-  margin: 0 0 6px;
   padding: 0;
 }
 
@@ -245,7 +370,7 @@
 }
 
 :global([data-windows-titlebar]) .root:not(.collapsed) .brand {
-  padding-left: var(--dsh-sidebar-row-padding);
+  padding-left: 4px;
 }
 
 :global([data-windows-titlebar]) .brandIdentity {
@@ -264,8 +389,9 @@
   padding: 0;
 }
 
-:global([data-windows-titlebar]) .root:not(.collapsed) .newSessionRow {
-  margin-top: 6px;
+:global([data-windows-titlebar]) .root:not(.collapsed) .newSession {
+  margin-top: 8px;
+  margin-left: 0;
 }
 
 :global([data-windows-titlebar]) .collapsed .panelList,
@@ -306,7 +432,14 @@
   display: inline;
 }
 
-/* Scrollbars follow pointer geometry inside the column box. */
+/* Scrollbars in the column are a pointer affordance: the shell adds this
+   class whenever the pointer is not inside (SidebarRoot.tsx owns the linger),
+   and rebinding ui-theme's indirection pair to `transparent` takes the thumb
+   out of every scroll region nested under it — the workspace browser's
+   session list. `transparent` rather than `display: none` on the bar:
+   the reservation (`scrollbar-gutter: stable` on the list) stays in force, so
+   revealing the thumb never reflows a row. Rebinding contract and the two
+   rendering paths it reaches: ui-theme's README. */
 .root.quietBars {
   --dsh-scrollbar-thumb: transparent;
   --dsh-scrollbar-thumb-hover: transparent;
@@ -319,53 +452,36 @@
   transition: width var(--dsw-duration-fast, 150ms) var(--ds-ease-in-out);
 }
 
-/* Collapse phase 1: fade only the workspace drawer; keep the 56px icon rail locked. */
+/* Collapse phase 1: the whole frozen-width content fades out in place over
+   150ms; at settle the children unmount/snap to the rail layout. */
 .fading > * {
   opacity: 0;
   transition: opacity 150ms var(--ds-ease-in-out);
 }
 
-.twoPane.fading > .railTop,
-.twoPane.fading > .railBottom {
-  opacity: 1;
-}
-
+/* Wide-only content fades back in on expand remount. */
 .wide {
-  animation: wide-in 150ms var(--ds-ease-in-out);
+  animation: wide-in 200ms var(--ds-ease-in-out);
 }
 
 @keyframes wide-in {
   from { opacity: 0; }
 }
 
+/* At the 150ms rail settle, the upper controls enter from the former
+   rail right edge over the remaining 150ms of the AppFrame track transition.
+   The bottom-pinned settings seat shares their opacity timeline but stays
+   horizontally fixed. Only a live collapse gets .railIn; a cold collapsed
+   render stays static. */
 .railIn .iconButton,
-.railIn .newSessionRow > :global([data-slot='sidebar.session.action']) > *,
-.railIn .newSessionRow [data-slot-children='sidebar.session.action']:where(:scope, *):not(:where(
-  [data-slot='sidebar.session.action'] :not([data-slot-children='sidebar.session.action']) *
-)) > *,
+.railIn .newSession,
 .railIn .panelList,
 .railIn .regionArea {
   animation: rail-in 150ms var(--ds-ease-in-out) backwards;
 }
 
-.railIn .newSessionRow [data-slot-children='sidebar.session.action']:where(:scope, *) {
-  animation: none;
-}
-
 .railIn .footArea {
   animation: rail-fade-in 150ms var(--ds-ease-in-out) backwards;
-}
-
-/* Keep the persistent two-pane icon rail static when collapsing. */
-.twoPane.railIn .railTop .iconButton,
-.twoPane.railIn .railTop .panelList,
-.twoPane.railIn .railBottom,
-.twoPane.railIn .newSessionRow > :global([data-slot='sidebar.session.action']) > *,
-.twoPane.railIn .newSessionRow [data-slot-children='sidebar.session.action']:where(:scope, *):not(:where(
-  [data-slot='sidebar.session.action'] :not([data-slot-children='sidebar.session.action']) *
-)) > *,
-.twoPane.railIn .regionArea {
-  animation: none;
 }
 
 @keyframes rail-in {
@@ -379,7 +495,11 @@
   from { opacity: 0; }
 }
 
-/* macOS hiddenInset titlebar top strip. */
+/* macOS hiddenInset titlebar: the strip spans the column's top edge (negative
+   margins cancel the root padding) so it clears the traffic lights at
+   (16, 18). The strip marks itself `data-window-drag` in markup (SidebarRoot), so
+   its own run is the column's draggable geometry and no frame band has to match
+   the strip's height; the toggle inside subtracts via the base.css rule. */
 .topStrip {
   flex: none;
   display: flex;
@@ -387,26 +507,37 @@
   justify-content: flex-end;
   height: 52px;
   box-sizing: border-box;
-  margin: -10px calc(-1 * var(--dsh-sidebar-inline-padding)) 0 -6px;
+  margin: -6px calc(-1 * var(--dsh-sidebar-inline-padding)) 0;
+  /* The 2px foot centres the 28px toggle at y 25, level with the collapsed
+     seat (ui-layout .leadingSeat, top 11) and the conversation title row, so
+     collapse/expand never shifts it vertically. */
   padding: 0 12px 2px;
 }
 
-:global(html[data-platform='darwin']:not([data-fullscreen])) .root:not(.collapsed) .topStrip > .toggle {
-  transform: translateX(4px);
-}
-
+/* Window fullscreen hides the traffic lights (html[data-fullscreen], desktop
+   preload): the toggle takes their spot at the strip's left edge. */
 :global([data-fullscreen]) .topStrip {
   justify-content: flex-start;
 }
 
+/* The strip's full 52px foot leaves the wordmark too low; the content column
+   tucks 12px back under it, still clear of the toggle (28px control centered
+   in the strip ends at y 40). */
 .topStrip + .logoRow {
   margin-top: -12px;
 }
 
-.twoPane .topStrip + .logoRow {
-  margin-top: 0;
-}
-
+/* Logo row (figma pad (4,8,4,8)): expanded keeps the panel toggle at the
+   right edge; the rail gives every control the same base left anchor before
+   the shared entry translation is applied. macOS hiddenInset titlebar: the row
+   is marked `data-window-drag` in markup (SidebarRoot), so ui-web base.css's
+   single darwin rule carries the drag over its own box — below the top strip
+   (40–100px: the strip's 52px foot with the row's -12px tuck). The brand rides
+   that box (SidebarRoot renders the wordmark as a plain span there, so the
+   global interactive no-drag rule never subtracts it); the dedicated New
+   Session button below keeps the pointer and keyboard paths. Safe as a drag
+   source: it precedes the sidebar's overlay slots in document order, so their
+   no-drag still wins. */
 .logoRow {
   flex: none;
   display: flex;
@@ -414,17 +545,10 @@
   justify-content: flex-end;
   gap: 8px;
   height: 60px;
-  padding: 8px 0 8px 8px;
-  margin-bottom: 0;
+  padding: 8px 0 8px 4px;
+  margin-bottom: 4px;
   box-sizing: border-box;
   overflow: hidden;
-}
-
-.twoPane .logoRow {
-  height: 34px;
-  padding: 0 2px 0 var(--dsh-sidebar-row-padding);
-  margin-bottom: 6px;
-  justify-content: flex-start;
 }
 
 .collapsed .logoRow {
@@ -432,9 +556,15 @@
   padding: 0;
   margin-bottom: 12px;
   justify-content: flex-start;
+  /* The settled rail's 36px toggle is wider than this 35px row; the base row's clip would cut
+     the control's right edge, so the rail stops clipping once the slide has settled. */
   overflow: visible;
 }
 
+/* Brand group (figma I133:7632): the full wordmark rides the text ink
+   (figma flows: the main-screen instance is black; blue is brand
+   emphasis only). A button only in behavior (New Session shortcut): the
+   pointer cursor is the sole affordance — no hover chrome on the mark. */
 .brand {
   flex: 1;
   min-width: 0;
@@ -443,25 +573,23 @@
   overflow: hidden;
   padding: 0;
   border: none;
-  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: inherit;
   cursor: pointer;
 }
 
-.brand:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -2px;
-}
-
+/* On macOS the brand is a window-drag surface, not a New Session button;
+   a pointer cursor would promise a click that drags the window instead. */
 :global([data-platform='darwin']) .brand {
   cursor: default;
 }
 
+/* Mark and name are independent slots; the shell owns their shared baseline,
+   spacing, and height so either occupant can vary in width. */
 .brandIdentity {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   height: 24px;
   min-width: 0;
 }
@@ -471,10 +599,6 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.twoPane .brandMark {
-  display: none;
 }
 
 .brandName {
@@ -506,12 +630,6 @@
   white-space: nowrap;
 }
 
-.copyVersion {
-  display: inline-flex;
-  cursor: pointer;
-  -webkit-app-region: no-drag;
-}
-
 .localBuildTitle {
   font-size: 12px;
   line-height: 13px;
@@ -532,19 +650,24 @@
   background: transparent;
   cursor: pointer;
   color: var(--dsw-alias-label-secondary);
-  transition: background-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.iconButton:active {
-  transform: scale(0.97);
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
 }
 
 @media (hover: hover) {
   .iconButton:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
+.iconButton:active {
+  transform: scale(0.94);
+}
+
+/* The toggle is flush with .logoRow, which clips its own overflow, so an outward ring loses
+   the pixels that leave the row. Draw this control's ring inside its own box instead. */
 .iconButton.toggle:focus-visible {
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
@@ -553,7 +676,30 @@
 .collapsed .iconButton {
   width: 36px;
   height: 36px;
+  /* Rail hovers share the panel rows' and New Session's 12px rounding. */
   border-radius: var(--dsw-radius-md);
+}
+
+/* Keep the sidebar toggle icon permanently visible in collapsed state so it never disappears on hover/unhover. */
+.collapsed .toggle .panelIcon {
+  display: inline;
+}
+
+@media (hover: hover) {
+  .collapsed .toggle:hover .railMark {
+    display: none;
+  }
+}
+
+.railMark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Rail icons ride the primary ink (figma rail spec); expanded keeps the
+   secondary icon-button ink. */
+.collapsed .iconButton {
   color: var(--dsw-alias-label-primary);
 }
 
@@ -573,118 +719,75 @@
   white-space: nowrap;
 }
 
-.newSessionRow {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 calc(var(--dsh-sidebar-paint-inset) + 1px) 6px;
-}
-
-.twoPane .newSessionRow {
-  margin: 0 0 2px;
-}
-
+/* New Session: 38px bar, 12px radius (figma 133:7634 geometry, squared-off
+   corners); collapsed it renders as the rail's plain icon control. */
 .newSession {
   container-type: inline-size;
   position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 0;
-  height: 38px;
-  padding: 8px 12px;
-  margin: 0;
+  height: 34px;
+  padding: 6px 12px;
+  margin: 0 2px 10px;
   box-sizing: border-box;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-md);
+  border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-button-elevated-fill);
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
-  line-height: 22px;
+  line-height: 20px;
   cursor: pointer;
   overflow: hidden;
-  transition: background-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.newSession:active {
-  transform: scale(0.97);
-}
-
-.newSession:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -2px;
-}
-
-.twoPane .newSession {
-  height: 32px;
-  padding: 0 var(--dsh-sidebar-row-padding);
-  border: none;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-weight: 400;
-  justify-content: flex-start;
-  transition: background-color 120ms ease, color 120ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (hover: hover) {
   .newSession:hover {
     background: var(--dsw-alias-button-floating-hover);
   }
-
-  .twoPane .newSession:hover {
-    background: var(--dsw-specific-sidebar-nav-item-hover);
-    color: var(--dsw-alias-label-primary);
-  }
 }
 
-:global([data-platform='darwin']) :where(.root:not([role='dialog'])) .newSession {
+/* macOS: the themed elevated fill reads as a foreign slab on the vibrancy
+   sidebar; a white wash sits in the glass like native macOS sidebar
+   controls. The glass tokens carry each palette's alpha. */
+:global([data-platform='darwin']) .newSession {
+  background: var(--dsw-specific-sidebar-glass-fill);
   transition: background-color var(--ds-transition-duration) var(--ds-ease-in-out);
 }
 
-:global([data-platform='darwin']:not([data-fullscreen])) :where(.root:not([role='dialog'])) .newSession {
-  background: var(--dsw-specific-sidebar-glass-fill);
-}
-
 @media (hover: hover) {
-  :global([data-platform='darwin']:not([data-fullscreen])) :where(.root:not([role='dialog'])) .newSession:hover {
+  :global([data-platform='darwin']) .newSession:hover {
     background: var(--dsw-specific-sidebar-glass-hover);
   }
 }
 
-.collapsed .newSessionRow {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  margin: 0 0 12px;
-}
-
-.collapsed :where(:scope, *) .newSession {
-  flex: none;
+.collapsed .newSession {
+  align-self: flex-start;
   width: 36px;
   height: 36px;
   padding: 0;
-  margin: 0;
+  margin: 0 0 12px;
   gap: 0;
   border-color: transparent;
   background: transparent;
 }
 
 @media (hover: hover) {
-  .collapsed :where(:scope, *) .newSession:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+  .collapsed .newSession:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
-:global([data-platform='darwin']:not([data-fullscreen])) :where(.root:not([role='dialog'])).collapsed .newSession {
+/* The collapsed rail keeps the dark glass wash but drops the light one. */
+:global([data-platform='darwin']) .collapsed .newSession {
   background: var(--dsw-specific-sidebar-glass-collapsed-fill);
 }
 
 @media (hover: hover) {
-  :global([data-platform='darwin']:not([data-fullscreen])) :where(.root:not([role='dialog'])).collapsed .newSession:hover {
+  :global([data-platform='darwin']) .collapsed .newSession:hover {
     background: var(--dsw-specific-sidebar-glass-collapsed-hover);
   }
 }
@@ -695,28 +798,19 @@
   white-space: nowrap;
 }
 
-.collapsed :where(:scope, *) .newSessionLabel {
+.collapsed .newSessionLabel {
   max-width: 0;
 }
 
 .newSessionLabelMask { flex: 1; min-width: 0; }
-
-.newSession:focus-visible .newSessionLabelMask:has(+ .newSessionShortcut) {
-  overflow: hidden;
-  mask-image: linear-gradient(to right, black calc(100% - 16px), transparent);
-}
+.newSession:focus-visible .newSessionLabelMask:has(+ .newSessionShortcut) { overflow: hidden; mask-image: linear-gradient(to right, black calc(100% - 16px), transparent); }
 
 @media (hover: hover) {
-  .newSession:hover .newSessionLabelMask:has(+ .newSessionShortcut) {
-    overflow: hidden;
-    mask-image: linear-gradient(to right, black calc(100% - 16px), transparent);
-  }
+  .newSession:hover .newSessionLabelMask:has(+ .newSessionShortcut) { overflow: hidden; mask-image: linear-gradient(to right, black calc(100% - 16px), transparent); }
 }
 
 .newSessionContent { display: flex; width: 100cqw; align-items: center; justify-content: center; gap: 6px; }
-.twoPane .newSessionContent { justify-content: flex-start; gap: 8px; }
 .newSessionContent > svg { flex: none; }
-.twoPane .newSessionContent > svg { color: var(--dsw-alias-menu-icon); }
 
 .newSessionShortcut {
   opacity: 0;
@@ -726,103 +820,51 @@
   font-weight: 400;
 }
 
-.newSession:focus-visible .newSessionShortcut {
-  opacity: 1;
-}
+.newSession:focus-visible .newSessionShortcut { opacity: 1; }
 
 @media (hover: hover) {
-  .newSession:hover .newSessionShortcut {
-    opacity: 1;
-  }
+  .newSession:hover .newSessionShortcut { opacity: 1; }
 }
 
-.scrollRegion {
-  margin-top: 4px;
-  position: relative;
-  flex: 1;
-  min-height: 0;
+.panelList {
+  flex: none;
   display: flex;
   flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
 }
 
-.root:not(.collapsed) .scrollRegion {
-  container-type: size;
-}
-
-.scrollArea {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 4px minmax(0, 1fr) calc(var(--dsh-sidebar-inline-padding) - 2px);
-  grid-template-rows: 8px max-content 2px max-content;
-  align-content: start;
-  margin-left: -4px;
-  margin-right: calc(2px - var(--dsh-sidebar-inline-padding));
-  overflow-x: hidden;
-  overflow-y: auto;
-}
-
-.root:not(.collapsed) .scrollArea {
-  container-type: scroll-state;
-  scrollbar-width: none;
-}
-
-.root:not(.collapsed) .scrollArea::-webkit-scrollbar {
-  display: none;
-}
-
-.scrollArea::before,
-.scrollArea::after {
-  content: '';
-  grid-column: 2;
-  pointer-events: none;
-}
-
-.scrollArea::before { grid-row: 1; }
-.scrollArea::after { grid-row: 3; }
-
-.scrollFade {
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  height: 24px;
-  background: linear-gradient(to bottom, transparent, var(--dsw-specific-sidebar-fill));
-  pointer-events: none;
-}
-
-:global([data-platform='darwin']) .scrollFade {
-  opacity: 1;
-  transition: opacity var(--ds-transition-duration) var(--ds-ease-in-out);
-}
-
-:global([data-platform='darwin']:not([data-fullscreen])) .scrollFade {
-  opacity: 0;
-}
-
-.collapsed .scrollFade,
-.collapsed .scrollArea::before,
-.collapsed .scrollArea::after {
-  display: none;
-}
-
-.collapsed .scrollRegion {
-  margin-top: 0;
-}
-
-.collapsed .scrollArea {
+/* Panel entries share the New Session bar's 12px radius and 2px inset, the
+   session rows' hover/selected surface, and the primary ink. */
+.panelRow {
   display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 0;
-  overflow: visible;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px;
+  min-height: 30px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
+}
+
+.panelRow:active {
+  transform: scale(0.985);
 }
 
 .panelEntry {
   position: relative;
   display: flex;
-  border-inline: var(--dsh-sidebar-paint-inset) solid transparent;
-  border-radius: var(--dsw-radius-md);
-  background-clip: padding-box;
 }
 
 .panelEntryWide > *:first-child {
@@ -838,48 +880,64 @@
   background: transparent;
 }
 
-.companionEntry {
-  flex: none;
-  margin: 2px 0 6px;
-  border-inline: 0;
-  background: transparent;
-}
-
 .panelEntryActive,
 .panelEntry:has(:focus-visible) {
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
-.companionEntry.panelEntryActive {
-  background-color: var(--dsw-specific-sidebar-nav-item-active);
+.panelEntry > .panelRow,
+.panelEntry .panelRow {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-.companionRow {
-  color: var(--dsw-alias-label-secondary);
-  font-weight: 400;
+.panelEntry[data-unpinnable='true'] .panelRow {
+  padding-right: 32px;
 }
 
-.companionEntry.panelEntryActive .companionRow {
+@media (hover: hover) {
+  .panelRow:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+  }
+}
+
+.panelRow.panelActive {
+  background: var(--dsw-specific-sidebar-nav-item-active);
   color: var(--dsw-alias-label-primary);
-  font-weight: 500;
+  font-weight: 600;
 }
 
-.companionEntry .companionRow {
-  padding-left: var(--dsh-sidebar-row-padding);
-}
-
-.companionGlyph {
-  color: var(--dsw-alias-menu-icon);
-}
-
-.companionEntry.panelEntryActive .companionGlyph {
+.panelRow.panelActive .panelGlyph {
   color: var(--dsw-alias-state-business-primary);
+}
+
+.panelRow:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+.panelTrailing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.collapsed .panelTrailing,
+.railBtn .panelTrailing {
+  position: absolute;
+  right: 4px;
+  top: 4px;
 }
 
 .panelUnpin {
   position: absolute;
-  right: 0;
-  top: 2px;
+  right: 2px;
+  top: 1px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -903,99 +961,23 @@
   outline-offset: -2px;
 }
 
-.panelTrailing {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  margin-left: auto;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  line-height: 18px;
-  font-variant-numeric: tabular-nums;
-}
-
-.collapsed .panelTrailing,
-.railBtn .panelTrailing {
-  position: absolute;
-  right: 5px;
-  top: 5px;
-}
-
 @media (hover: hover) {
   .panelUnpin { opacity: 0; }
-  .panelEntry:hover { background-color: var(--dsw-alias-interactive-bg-hover); }
-  .companionEntry:not(.panelEntryActive):hover { background-color: var(--dsw-specific-sidebar-nav-item-hover); }
-  .companionEntry:hover .companionRow { color: var(--dsw-alias-label-primary); }
-  .companionEntry:not(.panelEntryActive):hover .companionGlyph { color: var(--dsw-alias-label-primary); }
-  .panelEntry .panelRow:hover { background: transparent; }
   .panelUnpin:hover { color: var(--dsw-alias-label-primary); }
   .panelEntry:hover .panelUnpin,
   .panelEntry:has(:focus-visible) .panelUnpin { opacity: 1; }
-  .panelEntryWide .panelRow { padding-right: 7px; }
-  .panelEntryWide .panelTrailing {
-    justify-content: flex-end;
-    min-width: 31px;
-  }
   .panelEntry:has(.panelUnpin):hover .panelTrailing,
   .panelEntry:has(.panelUnpin):has(:focus-visible) .panelTrailing { opacity: 0; }
 }
 
-.panelList {
-  grid-column: 2;
-  grid-row: 2;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-bottom: 8px;
-}
-
-.panelRow {
-  display: flex;
-  align-items: center;
-  gap: var(--dsh-sidebar-label-gap);
-  margin: 0;
-  min-height: 32px;
-  padding: 5px calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset));
-  box-sizing: border-box;
-  border: none;
-  border-inline: var(--dsh-sidebar-paint-inset) solid transparent;
-  border-radius: var(--dsw-radius-md);
-  background: transparent;
-  background-clip: padding-box;
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  line-height: 22px;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
-}
-
-.panelRow:active {
-  transform: scale(0.97);
-}
-
-@media (hover: hover) {
-  .panelRow:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
-  }
-}
-
-.panelRow:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -2px;
-}
-
+/* The More launcher keeps the panel rows' geometry inside the menu's anchor wrapper. */
 .moreAnchor {
   display: flex;
   flex-direction: column;
 }
 
 .panelRow[aria-expanded='true'] {
-  background-color: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .moreMenu {
@@ -1022,56 +1004,95 @@
   margin-bottom: 12px;
 }
 
-.collapsed .panelEntry {
-  border-inline: 0;
-}
-
 .collapsed .panelRow {
+  position: relative;
   width: 36px;
   height: 36px;
   justify-content: center;
   margin: 0;
-  border-inline: 0;
-  background-clip: border-box;
   padding: 0;
   color: var(--dsw-alias-label-primary);
 }
 
-.regionArea {
-  grid-column: 2;
-  grid-row: 4;
+/* Expanded viewport: a size container one viewport tall whose scroll-state
+   container is the browser's own scroller, so a section can refuse native
+   scrolling until the viewport reaches its end (ui-workspace contract). */
+.scrollRegion {
+  position: relative;
+  flex: 1;
   min-height: 0;
-  min-width: 0;
   display: flex;
   flex-direction: column;
 }
 
-/* Keep sidebar session titles left-aligned with trailing ellipsis while hovered
-   or selected so leading characters are never translated off the left edge. */
-.root .regionArea [role='treeitem'] [data-marquee],
-.root .regionArea [role='treeitem']:hover [data-marquee],
-.root .regionArea [role='treeitem'][aria-selected='true'] [data-marquee] {
-  text-overflow: ellipsis;
-  mask-image: none;
-  animation: none;
+.root:not(.collapsed) .scrollRegion {
+  container-type: size;
 }
 
-.root .regionArea [role='treeitem'] [data-marquee] > span,
-.root .regionArea [role='treeitem']:hover [data-marquee] > span {
-  display: inline;
-  animation: none;
-  transform: none;
-}
-
-.root .regionArea [role='treeitem']:hover > span:has(> span),
-.root .regionArea [role='treeitem'][aria-selected='true'] > span:has(> span) {
-  text-overflow: ellipsis;
-}
-
-.collapsed .regionArea {
+.scrollArea {
   flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin-left: -4px;
+  margin-right: calc(-1 * var(--dsh-sidebar-inline-padding));
+  padding-left: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
+.root:not(.collapsed) .scrollArea {
+  container-type: scroll-state;
+  scrollbar-width: none;
+}
+
+/* Bottom fade pinned to the visible end of the section scroller; transparent ->
+   sidebar fill so it follows the theme. The macOS glass sidebar keeps it only
+   in the fullscreen window where the vibrancy backdrop is absent. */
+.scrollFade {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--dsw-specific-sidebar-fill));
+  pointer-events: none;
+}
+
+:global([data-platform='darwin']) .scrollFade {
+  opacity: 1;
+  transition: opacity var(--ds-transition-duration) var(--ds-ease-in-out);
+}
+
+:global([data-platform='darwin']:not([data-fullscreen])) .scrollFade {
+  opacity: 0;
+}
+
+.collapsed .scrollFade {
+  display: none;
+}
+
+.root:not(.collapsed) .scrollArea::-webkit-scrollbar {
+  display: none;
+}
+
+/* Region seat: the browser's own scrollbar sits at the sidebar edge and its
+   rows restore the wide shell inset inside the occupant. */
+.regionArea {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.copyVersion {
+  display: inline-flex;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+/* Footer seats: additive actions stack above Settings. Each occupant owns its
+   button geometry and hover chrome. */
 .footArea {
   flex: none;
   display: flex;
@@ -1093,60 +1114,81 @@
   align-items: center;
 }
 
-.collapsed .settingsArea,
-.collapsed .footerActions {
+.collapsed .settingsArea {
   display: flex;
   justify-content: center;
   width: auto;
 }
 
-/* Final-order overrides so persistent 56px rail controls keep uniform 34px
-   centered geometry and 6px vertical rhythm across expanded and collapsed states. */
-.twoPane .railTop .panelEntry {
-  border-inline: 0;
+.collapsed .footerActions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
 }
 
-.twoPane .railTop .railPanelList,
-.twoPane.collapsed .railTop .railPanelList {
+@media (prefers-reduced-motion: reduce) {
+  .wide,
+  .fading > *,
+  .railIn .iconButton,
+  .railIn .newSession,
+  .railIn .panelList,
+  .railIn .footArea,
+  .railIn .regionArea,
+  .root[data-sidebar-animating] {
+    transition: none;
+    animation: none;
+  }
+
+  /* The delay is not motion: keep it and drop only the fade. */
+  .root.quietBars {
+    transition-duration: 0s;
+  }
+}
+
+/* Avenlo: final-order overrides so persistent 56px rail icons keep uniform 34px
+   centered geometry and 6px vertical rhythm across both expanded and collapsed states. */
+.twoPane .iconRail .railPanelList,
+.twoPane.collapsed .iconRail .railPanelList {
   gap: 6px;
   margin-bottom: 0;
 }
 
-.twoPane .railTop .railBtn,
-.twoPane.collapsed .railTop .railBtn {
-  position: relative;
+.twoPane .iconRail .railBtn,
+.twoPane.collapsed .iconRail .railBtn {
   width: 34px;
   min-height: 34px;
   height: 34px;
-  justify-content: center;
   padding: 0;
   margin: 0;
-  border-inline: 0;
-  background-clip: border-box;
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-menu-icon);
 }
 
 @media (hover: hover) {
-  .twoPane .railTop .railBtn:hover,
-  .twoPane.collapsed .railTop .railBtn:hover {
-    background: var(--dsw-specific-sidebar-nav-item-hover);
+  .twoPane .iconRail .railBtn:hover,
+  .twoPane.collapsed .iconRail .railBtn:hover {
     color: var(--dsw-alias-label-primary);
   }
 }
 
-.twoPane .railTop .railBtn.panelActive,
-.twoPane.collapsed .railTop .railBtn.panelActive {
+.twoPane .iconRail .railBtn.panelActive,
+.twoPane.collapsed .iconRail .railBtn.panelActive {
   background: var(--dsw-specific-sidebar-nav-item-active);
   color: var(--dsw-alias-state-business-primary);
 }
 
-.twoPane .railTop .railBtn .companionGlyph {
-  color: inherit;
+@media (hover: hover) {
+  .twoPane .iconRail .railBtn.panelActive:hover,
+  .twoPane.collapsed .iconRail .railBtn.panelActive:hover {
+    background: var(--dsw-specific-sidebar-nav-item-active);
+    color: var(--dsw-alias-state-business-primary);
+  }
 }
 
-.twoPane .railTop .railToggle,
-.twoPane.collapsed .railTop .railToggle {
+.twoPane .iconRail .railToggle,
+.twoPane.collapsed .iconRail .railToggle {
   width: 34px;
   height: 34px;
   border-radius: var(--dsw-radius-sm);
@@ -1154,31 +1196,15 @@
 }
 
 @media (hover: hover) {
-  .twoPane .railTop .railToggle:hover,
-  .twoPane.collapsed .railTop .railToggle:hover {
+  .twoPane .iconRail .railToggle:hover,
+  .twoPane.collapsed .iconRail .railToggle:hover {
     background: var(--dsw-specific-sidebar-nav-item-hover);
     color: var(--dsw-alias-label-primary);
   }
 }
 
-.twoPane.collapsed .scrollArea {
-  width: 100%;
-  align-items: center;
-}
-
-.twoPane.collapsed .railRegion {
-  grid-column: auto;
-  grid-row: auto;
-  width: 100%;
-  align-items: center;
-  margin: 0;
-  padding: 0;
-}
-
-.twoPane.collapsed .railNewSession {
-  flex: none;
+.twoPane.collapsed .iconRail .railNewSession {
   align-self: center;
-  justify-content: center;
   width: 34px;
   height: 34px;
   margin: 0;
@@ -1189,159 +1215,26 @@
   color: var(--dsw-alias-menu-icon);
 }
 
-.twoPane.collapsed .railNewSession .newSessionLabelMask {
+.twoPane.collapsed .iconRail .railNewSession .newSessionLabelMask {
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.twoPane.collapsed .railNewSession .newSessionContent {
+.twoPane.collapsed .iconRail .railNewSession .newSessionContent {
   width: auto;
   justify-content: center;
   gap: 0;
 }
 
 @media (hover: hover) {
-  .twoPane.collapsed .railNewSession:hover {
+  .twoPane.collapsed .iconRail .railNewSession:hover {
     background: var(--dsw-specific-sidebar-nav-item-hover);
     color: var(--dsw-alias-label-primary);
   }
 }
 
-@media (pointer: coarse) {
-  .railHome,
-  .twoPane .railTop .railToggle,
-  .twoPane.collapsed .railTop .railToggle,
-  .twoPane .railTop .railBtn,
-  .twoPane.collapsed .railTop .railBtn,
-  .twoPane.collapsed .railNewSession {
-    width: 44px;
-    height: 44px;
-    min-height: 44px;
-  }
-
-  .twoPane .newSession,
-  .companionRow {
-    min-height: 44px;
-  }
-}
-
-/* Mobile / narrow drawer collapses the two-pane split into a clean single-column
-   sheet: top brand header with a dedicated 44px close toggle, full-width utility
-   nav bar below it (preventing overlap between close and More at 390px),
-   full-width workspace body, and horizontal footer bar. */
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
-  border-right: 0.5px solid var(--dsw-alias-border-l2);
-  text-decoration: none;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .drawerHeader {
-  grid-column: 1;
-  grid-row: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 6px 8px 6px var(--dsh-sidebar-row-padding);
-  box-sizing: border-box;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .drawerClose {
-  flex: none;
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-}
-
-@media (hover: hover) {
-  :global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .drawerClose:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railTop {
-  grid-column: 1;
-  grid-row: 2;
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 4px;
-  width: 100%;
-  padding: 6px 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railPanelList {
-  flex-direction: row;
-  align-items: center;
-  gap: 4px;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railHome,
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railTop .railBtn {
-  width: 40px;
-  height: 40px;
-  min-width: 40px;
-  min-height: 40px;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .sidebarBody {
-  grid-column: 1;
-  grid-row: 3;
-  padding: 8px 10px 8px;
-  border-left: none;
-  text-decoration: none;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .sidebarBody :is(a, button, span, div, [role='treeitem']) {
-  text-decoration: none;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .scrollArea {
-  grid-template-columns: 0 minmax(0, 1fr) 0;
-  margin-left: 0;
-  margin-right: 0;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .newSession,
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .companionRow {
-  min-height: 40px;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railBottom {
-  grid-column: 1;
-  grid-row: 4;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 6px 10px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railBottom .footerActions {
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-}
-
-:global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog'] .railBottom .settingsArea {
-  margin-left: auto;
-}
-
+/* Freeze row transitions during the single palette-switch frame. */
 :global(html[data-theme-switching]) .iconButton,
 :global(html[data-theme-switching]) .railHomeCircle,
 :global(html[data-theme-switching]) .newSession,
@@ -1351,45 +1244,4 @@
 :global(html[data-theme-switching]) .panelUnpin,
 :global(html[data-theme-switching]) .fading > * {
   transition: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .iconButton,
-  .railHomeCircle,
-  .newSession,
-  .twoPane .newSession,
-  .panelRow,
-  .panelUnpin {
-    transition: background-color 120ms ease, color 120ms ease;
-  }
-
-  :global([data-platform='darwin']) :where(.root:not([role='dialog'])) .newSession,
-  :global([data-platform='darwin']) .scrollFade,
-  .root[data-sidebar-animating],
-  .wide,
-  .fading > *,
-  .railIn .iconButton,
-  .railIn .newSessionRow > :global([data-slot='sidebar.session.action']) > *,
-  .railIn .newSessionRow [data-slot-children='sidebar.session.action']:where(:scope, *):not(:where(
-    [data-slot='sidebar.session.action'] :not([data-slot-children='sidebar.session.action']) *
-  )) > *,
-  .railIn .panelList,
-  .railIn .footArea,
-  .railIn .regionArea {
-    transition: none;
-    animation: none;
-  }
-
-  .iconButton:active,
-  .railHome:active .railHomeCircle,
-  .newSession:active,
-  .panelRow:active,
-  .panelUnpin:active {
-    transform: none;
-  }
-
-  /* The delay is not motion: keep it and drop only the fade. */
-  .root.quietBars {
-    transition-duration: 0s;
-  }
 }

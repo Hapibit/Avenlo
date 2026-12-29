@@ -4,7 +4,6 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { BodyAction, CompanionSnapshot, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
 import type { MemoryRecord, RecentNote } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
@@ -28,6 +27,7 @@ import {
   type CompanionHeroSnapshotWithDiary,
 } from './CompanionLatestDiaryCard.tsx'
 import { resolveDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { resolveMindDigest } from './companion-hero-helpers.ts'
 import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
 import { formatConsolidationSkippedReason, type MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import type { MemoryKey, NS } from './locales.ts'
@@ -47,9 +47,9 @@ import type {
 } from './types.ts'
 import { localDay, planMinute, vitalReservePercent } from './lifestyle-helpers.ts'
 import { Meter } from './LifestyleFields.tsx'
-import { filterUserFacingMoodReason, formatFriendlyMemoryError, isCalmMoodLabel, withOccurrenceKeys } from './ui-helpers.ts'
+import { filterUserFacingMoodReason, formatFriendlyMemoryError, withOccurrenceKeys } from './ui-helpers.ts'
+import { useCompanionVitalsPoll } from './useCompanionVitalsPoll.ts'
 import { CompanionPortrait } from './CompanionPortrait.tsx'
-import { HeroMilestonesSection } from './CompanionLifeHeroDetailCards.tsx'
 import css from './CompanionLifeHero.module.css'
 
 const DEFAULT_VOICE_HOTKEY = 'Alt+Space'
@@ -103,41 +103,6 @@ const clampPercent = (raw: number): number => (Number.isFinite(raw) ? Math.round
 const stripSimulatedPrefix = (raw: string): string => raw.trim().replace(/^\[(?:模拟|Simulated)\]\s*/iu, '')
 const STALE_FULFILLED_PROMISE_REASON_RE =
   /(?:(?:兑现|完成|达成).{0,8}(?:约定|承诺)|(?:约定|承诺).{0,8}(?:兑现|完成|达成)|一起兑现|守约|(?:kept|fulfilled).{0,16}promise)/iu
-
-function resolveMindDigest(
-  explicit: readonly CompanionPetDigestItem[] | null,
-  approved: readonly MemoryRecord[],
-  recent: readonly RecentNote[],
-  snapshot: CompanionHeroSnapshotWithDiary | null,
-): readonly CompanionPetDigestItem[] {
-  const out: CompanionPetDigestItem[] = []
-  const seen = new Set<string>()
-  const pushUnique = (item: CompanionPetDigestItem): void => {
-    const clean = (item.summary || item.text).trim()
-    if (clean.length === 0 || seen.has(clean) || out.length >= 3 || needsSensitiveConfirmation(clean)) return
-    seen.add(clean)
-    out.push({ ...item, summary: clean })
-  }
-  const hasExplicit = explicit !== null && explicit.length > 0
-  const explicitIds = hasExplicit ? new Set(explicit.map(item => item.id)) : null
-  const explicitTexts = hasExplicit ? new Set(explicit.map(item => (item.summary || item.text).trim())) : null
-  for (const p of snapshot?.ambientNow.duePromises ?? []) {
-    const clean = p.text.trim()
-    if (explicitIds?.has(p.id) || explicitIds?.has(`promise-${p.id}`) || explicitTexts?.has(clean)) continue
-    pushUnique({ id: `promise-${p.id}`, kind: 'promise', category: 'shared_experience', text: p.text, summary: clean, updatedAt: p.targetDate ?? '' })
-  }
-  if (hasExplicit) {
-    for (const item of explicit) pushUnique(item)
-    return out
-  }
-  for (const note of recent) pushUnique({ id: `recent-${note.id}`, kind: 'topic', category: 'cue', text: note.text, summary: note.text, updatedAt: note.at })
-  for (const record of approved) {
-    if (record.scope.kind === 'global' && record.status === 'active') {
-      pushUnique({ id: record.id, kind: record.category === 'shared_experience' ? 'topic' : 'habit', category: record.category, text: record.text, summary: record.text, updatedAt: record.lastUsedAt })
-    }
-  }
-  return out
-}
 
 /** Props accepted by the first-screen {@link CompanionLifeHero} dashboard. */
 export interface CompanionLifeHeroProps {
@@ -195,9 +160,7 @@ export function CompanionLifeHero({
   onOpenTodos,
   onOpenMemory,
 }: CompanionLifeHeroProps): React.JSX.Element {
-  const [detail, setDetail] = useState<'diary' | 'dayplan' | 'today' | 'updates' | 'preferences' | null>(() => (
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 640px)').matches ? 'today' : null
-  ))
+  const [detail, setDetail] = useState<'diary' | 'dayplan' | 'today' | 'updates' | 'preferences' | null>(null)
   const disclosure = (key: NonNullable<typeof detail>) => ({
     open: detail === key,
     onOpenChange: (next: boolean) => { setDetail(next ? key : null) },
@@ -707,6 +670,12 @@ export function CompanionLifeHero({
   const promisesKept = Math.max(0, Math.trunc(rel?.promisesKept ?? 0)) + pendingCompletedInMind
   const nextStageName = rel?.nextStageLabel?.trim()
   const milestones = rel?.milestones ?? []
+  const visibleMilestones = useMemo(() => {
+    if (milestones.length === 0) return []
+    const achieved = milestones.filter(item => item.achieved)
+    const pending = milestones.filter(item => !item.achieved)
+    return [...achieved, ...pending].slice(0, 4)
+  }, [milestones])
   const firstPromiseMilestone = milestones.find(
     item => item.id === 'first-promise-kept' || /兑现第一个(?:约定|承诺)|first\s+kept\s+promise/iu.test(item.title),
   )
@@ -742,7 +711,7 @@ export function CompanionLifeHero({
         const next = await readDay(signal, activeSessionId)
         if (signal.aborted) return
         setSnapshot(previous => previous?.ambientNow === ambientNow
-          ? { ...previous, ambientNow: next.ambientNow }
+          ? { ...previous, ambientNow: next.ambientNow, vitals: next.vitals, moodLabel: next.moodLabel }
           : previous)
       } catch (error) {
         if (signal.aborted) return
@@ -753,6 +722,7 @@ export function CompanionLifeHero({
     timer = window.setTimeout(refresh, Math.max(1, deadline - now.getTime()))
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [ambientNow, readDay, activeSessionId])
+  useCompanionVitalsPoll(actions?.getLifeHeroSnapshot, activeSessionId, setSnapshot)
   const ambientLine = stripSimulatedPrefix(ambientNow?.summary ?? '') || t('heroAmbientFallback')
   const [ambientHead, ...ambientTail] = ambientLine.split(/\s*·\s*/u)
 
@@ -811,7 +781,6 @@ export function CompanionLifeHero({
   const resolvedMoodReason = hasNoFulfilledPromises && STALE_FULFILLED_PROMISE_REASON_RE.test(rawMoodReason)
     ? ''
     : rawMoodReason
-  const isAlreadyCalm = !effectiveSilent && isCalmMoodLabel(moodVal)
   const openLifeTab = useMemo(() => (
     onOpenLifestyleTab !== undefined ? () => { onOpenLifestyleTab('life') } : onOpenLifestyle
   ), [onOpenLifestyle, onOpenLifestyleTab])
@@ -883,10 +852,11 @@ export function CompanionLifeHero({
           {actions?.actBody !== undefined && (
             <fieldset className={css.heroActionButtons} aria-label={t('lifeBodyActions')}>
               {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm']] as const).map(([action, labelKey]) => (
-                <Button key={action} variant={action === 'calm' && isAlreadyCalm ? 'outline' : 'ghost'} className={css.heroActionBtn}
-                  data-action={action} data-already-calm={action === 'calm' && isAlreadyCalm ? 'true' : undefined}
-                  aria-busy={activeBodyAction === action || undefined} disabled={busy} onClick={handleBodyActionClick}>
-                  {renderActionGlyph(action)}{t(labelKey)}
+                <Button key={action} variant="ghost" className={css.heroActionBtn} data-action={action}
+                  aria-busy={activeBodyAction === action || undefined}
+                  disabled={busy} onClick={handleBodyActionClick}>
+                  {renderActionGlyph(action)}
+                  {t(labelKey)}
                 </Button>
               ))}
             </fieldset>
@@ -1068,11 +1038,21 @@ export function CompanionLifeHero({
               </div>
             </div>
 
-            <HeroMilestonesSection
-              milestones={milestones}
-              t={t}
-              onOpenLife={openLifeTab}
-            />
+            {visibleMilestones.length > 0 && (
+              <ul className={css.milestoneStrip} aria-label={t('heroMilestonesAria')}>
+                {visibleMilestones.map(milestone => (
+                  <li
+                    key={milestone.id}
+                    className={css.milestoneChip}
+                    data-achieved={milestone.achieved ? 'true' : 'false'}
+                    title={milestone.detail}
+                  >
+                    {milestone.achieved && <span aria-hidden="true">✓</span>}
+                    <span>{milestone.title}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </AnimatedDisclosure>
         </div>
 

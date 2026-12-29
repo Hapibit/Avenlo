@@ -1,7 +1,6 @@
 /** Mount the workspace knowledge controls in the Session header and system settings. */
 import { createElement, type ComponentProps } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import { IconDatabaseOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
 import type {} from '@deepseek-ai/dsh-client-file-upload/client'
@@ -353,7 +352,23 @@ function registerKnowledgeUi(innerCtx: Context): void {
 }
 
 function KnowledgeSectionIcon({ size }: { size: number }) {
-  return createElement(IconDatabaseOutlineMedium, { size })
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.9,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    createElement('path', { d: 'M12 6.5c-1.8-1.4-4.5-2-7.5-2-.8 0-1.5.7-1.5 1.5v11.5c0 .8.7 1.5 1.5 1.5 3 0 5.7.6 7.5 2' }),
+    createElement('path', { d: 'M12 6.5c1.8-1.4 4.5-2 7.5-2 .8 0 1.5.7 1.5 1.5v11.5c0 .8-.7 1.5-1.5 1.5-3 0-5.7.6-7.5 2' }),
+    createElement('path', { d: 'M12 6.5V21' }),
+  )
 }
 
 function buildLibrariesActions(

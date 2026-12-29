@@ -21,91 +21,45 @@ import { grammarFor } from './grammar.ts'
 import type { CodeKeyAction } from './keys.ts'
 import { findPanel, findViewerNext, findViewerPrevious } from './search-panel.ts'
 
-/** Duration of the `cm-code-viewer-reveal` animation in {@link editorTheme}. */
-const MARK_FADE_MS = 2000
-
-interface GithubPalette {
-  readonly foreground: string
-  readonly keyword: string
-  readonly entity: string
-  readonly constant: string
-  readonly string: string
-  readonly variable: string
-  readonly tag: string
-  readonly comment: string
-  readonly invalid: string
-}
-
 /**
- * Paired GitHub Light Default / GitHub Dark Default syntax highlight rules (`primer/github-vscode-theme`, MIT),
- * sharing one Lezer tag table so light and dark modes stay structurally symmetric across all bundled grammars.
+ * The shared CSS-variable syntax palette of chat and tool-card code blocks (`--shiki-token-*`), mapped onto the
+ * Lezer tags CodeMirror emits. Colors follow the active theme sheet rather than a second hard-coded palette.
  */
-function defineGithubHighlightStyle(palette: GithubPalette): HighlightStyle {
-  return HighlightStyle.define([
-    { tag: [tags.keyword, tags.operator, tags.operatorKeyword, tags.modifier], color: palette.keyword },
-    {
-      tag: [
-        tags.function(tags.variableName), tags.function(tags.definition(tags.variableName)),
-        tags.function(tags.propertyName), tags.function(tags.definition(tags.propertyName)), tags.labelName,
-      ],
-      color: palette.entity,
-    },
-    {
-      tag: [
-        tags.number, tags.bool, tags.atom, tags.null, tags.self, tags.propertyName, tags.definition(tags.propertyName),
-        tags.color, tags.constant(tags.name), tags.constant(tags.definition(tags.variableName)),
-        tags.standard(tags.name), tags.special(tags.variableName),
-      ],
-      color: palette.constant,
-    },
-    { tag: tags.heading, fontWeight: 'bold', color: palette.constant },
-    { tag: [tags.string, tags.regexp, tags.special(tags.string), tags.processingInstruction, tags.url], color: palette.string },
-    { tag: tags.link, color: palette.string, textDecoration: 'underline' },
-    {
-      tag: [
-        tags.typeName, tags.className, tags.namespace, tags.macroName, tags.annotation,
-        tags.definition(tags.variableName), tags.definition(tags.typeName), tags.changed,
-      ],
-      color: palette.variable,
-    },
-    { tag: [tags.tagName, tags.escape, tags.quote, tags.inserted], color: palette.tag },
-    { tag: [tags.comment, tags.meta], color: palette.comment },
-    { tag: [tags.invalid, tags.deleted], color: palette.invalid },
-    { tag: [tags.variableName, tags.name, tags.character, tags.separator], color: palette.foreground },
-    { tag: tags.strong, fontWeight: 'bold' },
-    { tag: tags.emphasis, fontStyle: 'italic' },
-    { tag: tags.strikethrough, textDecoration: 'line-through' },
-  ])
-}
-
-const githubLightHighlightStyle = defineGithubHighlightStyle({
-  foreground: '#1f2328',
-  keyword: '#cf222e',
-  entity: '#8250df',
-  constant: '#0550ae',
-  string: '#0a3069',
-  variable: '#953800',
-  tag: '#116329',
-  comment: '#6e7781',
-  invalid: '#82071e',
-})
-
-const githubDarkHighlightStyle = defineGithubHighlightStyle({
-  foreground: '#e6edf3',
-  keyword: '#ff7b72',
-  entity: '#d2a8ff',
-  constant: '#79c0ff',
-  string: '#a5d6ff',
-  variable: '#ffa657',
-  tag: '#7ee787',
-  comment: '#8b949e',
-  invalid: '#ffa198',
-})
+const highlightStyle = HighlightStyle.define([
+  { tag: [tags.keyword, tags.operator, tags.operatorKeyword, tags.modifier], color: 'var(--shiki-token-keyword)' },
+  {
+    tag: [
+      tags.function(tags.variableName), tags.function(tags.definition(tags.variableName)),
+      tags.function(tags.propertyName), tags.function(tags.definition(tags.propertyName)), tags.labelName,
+      tags.typeName, tags.className, tags.namespace, tags.macroName, tags.annotation,
+      tags.definition(tags.variableName), tags.definition(tags.typeName),
+    ],
+    color: 'var(--shiki-token-function)',
+  },
+  {
+    tag: [
+      tags.number, tags.bool, tags.atom, tags.null, tags.self, tags.propertyName, tags.definition(tags.propertyName),
+      tags.color, tags.constant(tags.name), tags.constant(tags.definition(tags.variableName)),
+      tags.standard(tags.name), tags.special(tags.variableName),
+    ],
+    color: 'var(--shiki-token-constant)',
+  },
+  { tag: tags.heading, fontWeight: 'bold' },
+  { tag: [tags.string, tags.special(tags.string), tags.processingInstruction, tags.url], color: 'var(--shiki-token-string)' },
+  { tag: [tags.regexp, tags.tagName], color: 'var(--shiki-token-string-expression)' },
+  { tag: tags.link, color: 'var(--shiki-token-link)', textDecoration: 'underline' },
+  { tag: [tags.escape, tags.quote], color: 'var(--shiki-token-string)' },
+  { tag: [tags.comment, tags.meta], color: 'var(--shiki-token-comment)' },
+  { tag: [tags.variableName, tags.name, tags.character, tags.separator, tags.invalid, tags.deleted, tags.inserted, tags.changed], color: 'var(--shiki-foreground)' },
+  { tag: tags.strong, fontWeight: 'bold' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.strikethrough, textDecoration: 'line-through' },
+])
 
 function highlightTheme(dark: boolean): Extension {
   return [
     EditorView.darkTheme.of(dark),
-    syntaxHighlighting(dark ? githubDarkHighlightStyle : githubLightHighlightStyle),
+    syntaxHighlighting(highlightStyle),
   ]
 }
 
@@ -133,11 +87,14 @@ const editorTheme = EditorView.theme({
     overflow: 'auto',
     font: 'inherit',
   },
+  '&.cm-editor .cm-scroller::-webkit-scrollbar-track': {
+    margin: '2px',
+  },
   '&.cm-editor .cm-content': {
-    padding: '12px 0',
+    padding: '16px 0',
   },
   '&.cm-editor .cm-line': {
-    padding: '0 16px 0 8px',
+    padding: '0 16px 0 4px',
   },
   "&.cm-editor [data-diff-line='meta']": {
     color: 'var(--dsw-alias-label-tertiary)',
@@ -165,7 +122,7 @@ const editorTheme = EditorView.theme({
   },
   '&.cm-editor .cm-gutters': {
     border: '0',
-    background: 'var(--dsw-alias-bg-base)',
+    background: 'transparent',
     color: 'var(--dsw-alias-label-tertiary)',
   },
   '&.cm-editor .cm-lineNumbers .cm-gutterElement': {
@@ -272,11 +229,7 @@ const editorTheme = EditorView.theme({
     outlineOffset: '-1px',
   },
   '&.cm-editor [data-code-viewer-mark]': {
-    animation: 'cm-code-viewer-reveal 2s ease-in forwards',
-  },
-  '@keyframes cm-code-viewer-reveal': {
-    '0%, 30%': { background: 'var(--dsw-alias-interactive-bg-hover-accent)' },
-    to: { background: 'transparent' },
+    background: 'var(--dsw-alias-interactive-bg-hover)',
   },
   // Omit `&` inside `@media` blocks: `style-mod` substitutes the outer `@media` key for `&` and scopes bare selectors to the editor root.
   '@media (pointer: coarse)': {
@@ -385,7 +338,6 @@ export class PreviewEditor {
   private path: string
   private hint: string
   private languageGeneration = 0
-  private markTimer: ReturnType<typeof setTimeout> | undefined
   private cancelScrollRestore: (() => void) | undefined
   private readonly cancelOnInput = (): void => { this.cancelScrollRestore?.() }
   private readonly inputEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const
@@ -545,7 +497,8 @@ export class PreviewEditor {
   }
 
   /**
-   * Reveal and mark a loaded line without moving keyboard focus; the mark clears after its CSS fade.
+   * Reveal and mark a loaded line without moving keyboard focus; the mark stays until another line is revealed or
+   * the document changes.
    * @param line - 1-based loaded source line.
    */
   revealLine = (line: number): void => {
@@ -553,9 +506,6 @@ export class PreviewEditor {
     this.cancelScrollRestore?.()
     const { from } = this.view.state.doc.line(line)
     this.view.dispatch({ effects: [markLine.of(from), EditorView.scrollIntoView(from, { y: 'start' })] })
-    clearTimeout(this.markTimer)
-    // Virtualized lines can leave the DOM before their fade ends, so the editor clears the mark itself.
-    this.markTimer = setTimeout(() => { this.view.dispatch({ effects: markLine.of(-1) }) }, MARK_FADE_MS)
   }
 
   /**
@@ -589,7 +539,6 @@ export class PreviewEditor {
   destroy(): void {
     this.destroyed = true
     this.cancelScrollRestore?.()
-    clearTimeout(this.markTimer)
     for (const event of this.inputEvents) this.view.dom.removeEventListener(event, this.cancelOnInput, true)
     this.view.destroy()
   }

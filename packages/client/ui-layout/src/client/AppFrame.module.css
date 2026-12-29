@@ -3,13 +3,11 @@
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   height: 100%;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  box-sizing: border-box;
   overflow: hidden;
-  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
+  background: var(--dsw-alias-bg-base);
 }
 
-/* Only discrete collapse/expand and fold changes ease the tracks (the TSX holds
+/* Only a discrete collapse/expand toggle eases the tracks (the TSX holds
    data-animating across the toggle on the deepsuite sider curve). Steady-state
    tracks move only with the viewport, and those updates must land instantly:
    an eased track chases the live window edge and the centre column visibly
@@ -29,11 +27,11 @@
   --dsh-windows-content-radius: 16px;
   box-sizing: border-box;
   padding-top: var(--dsh-windows-titlebar-height);
-  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));
+  background: var(--dsw-specific-sidebar-fill);
 }
 
 :global([data-windows-titlebar]) .centerCol {
-  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
+  background: var(--dsw-alias-bg-base);
   border-radius: var(--dsh-windows-content-radius) 0 0 0;
   corner-shape: round;
 }
@@ -62,8 +60,7 @@
   grid-row: 1;
   min-width: 0;
   overflow: hidden;
-  background: var(--avenlo-bg-sidebar-gradient, var(--dsw-specific-sidebar-fill));
-  border-right: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-specific-sidebar-fill);
 }
 
 .centerCol {
@@ -73,14 +70,8 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.mainPanel {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
+  background: var(--dsw-alias-bg-base);
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
 /* macOS desktop: the frame goes transparent so window vibrancy reaches the
@@ -121,28 +112,12 @@
   --dsh-frame-chrome-top: 0px;
 }
 
-:global([data-platform='darwin']) .frame:not([data-sidebar-drawer]) .sidebarCol {
-  border-right: none;
-}
-
-/* The opaque fullscreen fill. Registered as a color so it transitions as the
-   top background layer, without a positioned overlay or a stacking context
-   that would trap sidebar content below the centre column. */
-@property --dsh-sidebar-fullscreen-fill {
-  syntax: '<color>';
-  inherits: false;
-  initial-value: transparent;
-}
-
-/* A blue wash over the top of the translucent tint, gone by a third of the
-   column, and a faint blue-grey-violet rising through the bottom third.
-   Every layer stays transparent so vibrancy shows; ui-theme sets each
-   palette's wash strength and tint. The top layer stays transparent outside
-   window fullscreen and fades to the opaque Web sidebar fill inside it. */
-:global([data-platform='darwin']) .frame:not([data-sidebar-drawer]) .sidebarCol {
-  --dsh-sidebar-fullscreen-fill: transparent;
+:global([data-platform='darwin']) .sidebarCol {
+  /* A blue wash over the top of the translucent tint, gone by a third of the
+     column; a faint blue-grey-violet rises through the bottom third; and a
+     faint blue cast is mixed into the tint itself. Every layer stays
+     transparent so vibrancy shows; ui-theme publishes each palette's washes. */
   background:
-    linear-gradient(var(--dsh-sidebar-fullscreen-fill), var(--dsh-sidebar-fullscreen-fill)),
     linear-gradient(
       to bottom,
       var(--dsw-specific-sidebar-wash-top),
@@ -151,32 +126,22 @@
       var(--dsw-specific-sidebar-wash-bottom)
     ),
     var(--dsw-specific-sidebar-tint);
-  transition: --dsh-sidebar-fullscreen-fill var(--ds-transition-duration) var(--ds-ease-in-out);
-}
-
-:global([data-platform='darwin'][data-fullscreen]) .frame:not([data-sidebar-drawer]) .sidebarCol {
-  --dsh-sidebar-fullscreen-fill: var(--dsw-specific-sidebar-fill);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :global([data-platform='darwin']) .frame:not([data-sidebar-drawer]) .sidebarCol {
-    transition: none;
-  }
+  border-right: none;
 }
 
 /* macOS Reduce Transparency: the OS flattens the window's vibrancy layer to a
    solid grey, so the thin tint and washes read washed-out over it. Replace
-   them with a 90%-opaque fill of the same token in both themes. */
+   them with a 90%-opaque fill of the same token in both themes (the dark
+   selector repeats so this outranks its thinner fill). */
 @media (prefers-reduced-transparency: reduce) {
-  :global([data-platform='darwin']) .frame:not([data-sidebar-drawer]) .sidebarCol {
-    background:
-      linear-gradient(var(--dsh-sidebar-fullscreen-fill), var(--dsh-sidebar-fullscreen-fill)),
-      color-mix(in srgb, var(--dsw-specific-sidebar-fill) 90%, transparent);
+  :global([data-platform='darwin']) .sidebarCol,
+  :global([data-platform='darwin']) :global([data-ds-dark-theme]) .sidebarCol {
+    background: color-mix(in srgb, var(--dsw-specific-sidebar-fill) 90%, transparent);
   }
 }
 
 :global([data-platform='darwin']) .centerCol {
-  background: var(--avenlo-bg-canvas-gradient, var(--dsw-alias-bg-base));
+  background: var(--dsw-alias-bg-base);
   border-left: 0.5px solid var(--dsw-alias-border-l3);
 }
 
@@ -191,8 +156,21 @@
 
 /* The darwin closed sidebar has no rail: the centre reaches the window edge,
    where a separator would draw a seam against nothing. */
-:global([data-platform='darwin']) [data-sidebar-collapsed] .centerCol {
+:global([data-platform='darwin']) [data-sidebar-collapsed] .centerCol,
+:global([data-platform='darwin']) [data-sidebar-overlay] .centerCol {
   border-left: none;
+}
+
+/* Narrow overlay drawer covers centerCol cleanly on macOS without translucent
+   bleed-through and keeps centerCol's drag header from overriding drawer clicks. */
+:global([data-platform='darwin']) .sidebarColOverlay,
+:global([data-platform='darwin']) :global([data-ds-dark-theme]) .sidebarColOverlay {
+  background: var(--dsw-specific-sidebar-fill);
+  border: 0;
+}
+
+:global([data-platform='darwin']) .frame[data-sidebar-overlay] .centerCol :global([data-window-drag]) {
+  -webkit-app-region: no-drag;
 }
 
 /* Published while the shell.leading seat is mounted (same condition as the
@@ -232,12 +210,32 @@
    window drag row beneath (Electron app-regions are geometry, not stacking). */
 .leadingSeat {
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
+  top: 11px;
   left: 88px;
   z-index: 15;
   display: flex;
   align-items: center;
   -webkit-app-region: no-drag;
+}
+
+/* Compact mobile (<= 688px): hide the 56px rail column and left seam so the
+   main workspace occupies 100% viewport width; shell.leading sits flush at
+   top-left (12px) with zero macOS traffic-light offset. */
+.frame[data-mobile-rail-hidden] .centerCol {
+  border-left: none;
+}
+
+.frame[data-mobile-rail-hidden][data-sidebar-collapsed] .sidebarCol {
+  display: none;
+}
+
+.frame[data-mobile-rail-hidden][data-sidebar-collapsed] {
+  --dsh-frame-leading-clearance: 108px;
+}
+
+.frame[data-mobile-rail-hidden] .leadingSeat {
+  top: 8px;
+  left: 12px;
 }
 
 /* Drag handles are frame children (columns clip overflow): an 8px hit strip
@@ -269,8 +267,7 @@
   transition: none;
 }
 
-/* Fullscreen covers the frame while its underlying columns enter or exit; the
-   instant marker installs destination columns without easing. */
+/* Fullscreen covers the frame while its underlying columns enter or exit. */
 .frame[data-rightbar-fullscreen],
 .frame[data-rightbar-fullscreen] .handle,
 .frame[data-rightbar-instant],
@@ -299,107 +296,62 @@
   overflow: visible;
 }
 
-.frame[data-sidebar-drawer] {
-  --dsh-frame-leading-clearance: 84px;
-  overflow: clip;
-}
-
-:global(html:not([data-platform])) .frame[data-sidebar-drawer] {
-  /* 12px seat offset + 28px opener + 8px gap; Desktop keeps room for two controls. */
-  --dsh-frame-leading-clearance: 48px;
-}
-
-.frame[data-sidebar-drawer] .mainPanel[data-global-panel] {
-  padding-top: max(0px, calc(48px - var(--dsh-frame-top-clearance, 0px)));
-}
-
-/* The open drawer keeps `transform: none`. Any other value, even an identity
-   translate, makes the column the containing block for fixed-position
-   descendants, and its overflow clip then cuts sidebar content that is fixed
-   to escape that clip, such as footer-action popovers, at the drawer edge.
-   `none` still interpolates with the collapsed translate, so only during the
-   slide do fixed descendants move and clip with the drawer. */
-.frame[data-sidebar-drawer] .sidebarCol {
-  position: absolute;
-  grid-area: auto;
-  inset: 0 auto 0 0;
-  z-index: 71;
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  box-sizing: border-box;
-  border-right: none;
-  transform: none;
-  visibility: visible;
-  transition: transform var(--ds-transition-duration-slow) var(--ds-ease-in-out);
-}
-
-.frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .sidebarCol {
-  box-shadow: var(--dsw-elevation-prominent);
-}
-
-.frame[data-sidebar-drawer][data-sidebar-collapsed] .sidebarCol {
-  transform: translateX(-100%);
-  visibility: hidden;
-  transition:
-    transform var(--ds-transition-duration-slow) var(--ds-ease-in-out),
-    visibility 0s linear var(--ds-transition-duration-slow);
-}
-
-.frame[data-sidebar-drawer][data-sidebar-instant] .sidebarCol {
-  transition: none;
-}
-
-.drawerMask {
-  position: absolute;
-  inset: var(--dsh-frame-chrome-top, 0px) 0 0;
-  z-index: 70;
-  background: var(--dsw-alias-bg-mask-3);
-  backdrop-filter: var(--dsw-mask-blur);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--ds-transition-duration-slow) var(--ds-ease-in-out);
-}
-
-.frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .drawerMask {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.frame[data-sidebar-drawer] .leadingSeat {
-  top: max(10px, env(safe-area-inset-top));
-  left: max(12px, env(safe-area-inset-left));
-}
-
-:global([data-platform='darwin']) .frame[data-sidebar-drawer] {
-  --dsh-frame-leading-clearance: 160px;
-}
-
-:global([data-platform='darwin']) .frame[data-sidebar-drawer] .leadingSeat {
-  left: 88px;
-}
-
-:global([data-platform='darwin'][data-fullscreen]) .frame[data-sidebar-drawer] {
-  --dsh-frame-leading-clearance: 84px;
-}
-
-:global([data-platform='darwin'][data-fullscreen]) .frame[data-sidebar-drawer] .leadingSeat {
-  left: 12px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .frame[data-sidebar-drawer] .sidebarCol,
-  .frame[data-sidebar-drawer][data-sidebar-collapsed] .sidebarCol,
-  .drawerMask {
-    transition: none;
-  }
-}
-
 .bottomRow {
   grid-column: 1 / -1;
+  grid-row: 2;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   background: var(--dsw-alias-bg-base);
+}
+
+.sidebarBackdrop {
+  position: absolute;
+  inset: var(--dsh-frame-chrome-top, 0px) 0 0;
+  z-index: 17;
+  background: var(--dsw-alias-bg-mask-1);
+  -webkit-app-region: no-drag;
+  animation: sidebarBackdropIn 180ms ease-out;
+}
+
+.sidebarColOverlay {
+  position: absolute;
+  top: var(--dsh-frame-chrome-top, 0px);
+  bottom: 0;
+  left: 0;
+  z-index: 18;
+  max-width: 100%;
+  border: 0;
+  box-shadow: var(--dsw-elevation-prominent);
+  animation: sidebarDrawerIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sidebarBackdropIn {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sidebarDrawerIn {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(0);
+  }
+}
+
+/* Strip drawer translation under reduced motion while preserving a short opacity fade. */
+@media (prefers-reduced-motion: reduce) {
+  .sidebarBackdrop,
+  .sidebarColOverlay {
+    animation: sidebarBackdropIn 120ms ease-out;
+  }
 }
 
 .overlayLayer {

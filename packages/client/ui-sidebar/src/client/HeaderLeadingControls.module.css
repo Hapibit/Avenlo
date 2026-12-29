@@ -22,40 +22,41 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .iconButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .iconButton:active {
-  transform: scale(0.97);
+  background: var(--dsw-alias-interactive-bg-active);
+  transform: scale(0.96);
 }
 
 .iconButton:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -2px;
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
-@media (hover: hover) {
-  .iconButton:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-}
-
-@media (pointer: coarse), (max-width: 767px) {
-  /* Offset the 44px touch box by half its 16px growth over the 28px desktop
-     control so the icon stays vertically centered on the 48px header row. */
+@media (max-width: 688px) {
   .controls {
-    margin-top: -8px;
+    gap: 4px;
   }
 
   .iconButton {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--dsw-radius-md);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .iconButton {
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
   }
 
   .iconButton:active {

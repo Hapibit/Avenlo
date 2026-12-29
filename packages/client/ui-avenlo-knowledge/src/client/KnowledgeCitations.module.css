@@ -100,7 +100,6 @@
   min-height: 72px;
   padding: 12px;
   overflow: auto;
-  overscroll-behavior: contain;
   background: var(--dsw-alias-bg-document-preview);
 }
 
@@ -135,13 +134,6 @@
   }
 }
 
-@media (pointer: coarse) {
-  .citation,
-  .studyChip {
-    min-block-size: 44px;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .citation,
   .studyChip { transition: opacity 120ms ease; }
@@ -149,3 +141,4 @@
   .citation:active:not(:disabled),
   .studyChip:active:not(:disabled) { transform: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

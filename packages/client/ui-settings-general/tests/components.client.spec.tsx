@@ -8,9 +8,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { allowAllAccess, bindSnapshotSelector, RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import type { GeneralSectionComponentProps } from '../src/client/GeneralSection.tsx'
 import { GeneralSection } from '../src/client/GeneralSection.tsx'
-import {
-  GeneralGroup, DisplayGroup, InteractionGroup, NotificationsGroup, DataGroup, UpdatesGroup,
-} from '../src/client/GeneralGroup.tsx'
 import { CloseLabel, HeaderContent, TriggerContent } from '../src/client/chrome.tsx'
 import type { TriggerContentProps } from '../src/client/chrome.tsx'
 import { SettingsDocumentAction } from '../src/client/SettingsDocumentAction.tsx'
@@ -131,83 +128,32 @@ describe('chrome content', () => {
   })
 })
 
-describe('General group bodies', () => {
-  it.each([
-    [GeneralGroup, 'settings.general.item'],
-    [DisplayGroup, 'settings.general.group.display.item'],
-    [InteractionGroup, 'settings.general.group.interaction.item'],
-    [NotificationsGroup, 'settings.general.group.notifications.item'],
-    [DataGroup, 'settings.general.group.data.item'],
-    [UpdatesGroup, 'settings.general.group.updates.item'],
-  ] as const)('renders the declared child slot for %s', (Group, slotName) => {
-    const renderSlot = vi.fn(() => 'Preference content')
-    const view = render(<Group {...kit} renderSlot={renderSlot} />)
-    expect(view.container.textContent).toBe('Preference content')
-    expect(renderSlot).toHaveBeenCalledExactlyOnceWith(slotName, {})
-  })
-})
-
 describe('GeneralSection', () => {
-  function mount(groups: readonly { id: string; label: string }[]) {
-    const source = createSnapshotStore(groups)
+  function mount() {
     const renderSlot = vi.fn(
-      ((key: string, _owner: object, options?: { only?: string }) => <div data-testid={`slot-${key}-${options?.only}`} />) as GeneralSectionComponentProps['renderSlot'],
+      ((key: string) => <div data-testid={`slot-${key}`} />) as GeneralSectionComponentProps['renderSlot'],
     )
-    const props: GeneralSectionComponentProps = {
-      ...kit, t, renderSlot, close: vi.fn(), useGroups: bindSnapshotSelector(source),
-    }
+    const props: GeneralSectionComponentProps = { ...kit, renderSlot, close: vi.fn() }
     const view = render(<GeneralSection {...props} />)
-    return { view, renderSlot, source }
+    return { view, renderSlot }
   }
 
-  it('renders supplied group labels and each group slot in ledger order', () => {
-    const { renderSlot } = mount([
-      { id: 'custom', label: 'Custom preferences' },
-      { id: 'display', label: 'Chat experience' },
-    ])
-    expect(screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent))
-      .toEqual(['Custom preferences', 'Chat experience'])
-    expect(renderSlot).toHaveBeenNthCalledWith(1, 'settings.general.group', {}, { only: 'custom' })
-    expect(renderSlot).toHaveBeenNthCalledWith(2, 'settings.general.group', {}, { only: 'display' })
-    expect(screen.getByTestId('slot-settings.general.group-custom')).toBeTruthy()
+  it('renders the item slot as the section body without page headings or cards', () => {
+    const { renderSlot } = mount()
+    expect(renderSlot).toHaveBeenCalledWith('settings.general.item', {})
+    expect(screen.getByTestId('slot-settings.general.item')).toBeTruthy()
+    expect(screen.queryByRole('heading')).toBeNull()
   })
 
-  it('follows group additions, localized labels, and removal through its injected source', () => {
-    const { source } = mount([{ id: 'custom', label: 'Custom preferences' }])
-    act(() => {
-      source.set([
-        { id: 'display', label: '会话偏好' },
-        { id: 'custom', label: '扩展偏好' },
-      ])
-    })
-    expect(screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent))
-      .toEqual(['会话偏好', '扩展偏好'])
-    act(() => { source.set([{ id: 'display', label: '会话偏好' }]) })
-    expect(screen.queryByText('扩展偏好')).toBeNull()
-    expect(screen.getByTestId('slot-settings.general.group-display')).toBeTruthy()
-  })
-
-  it('keeps a group accessible when its registered id contains whitespace', () => {
-    const { renderSlot } = mount([{ id: 'plugin preferences', label: 'Plugin preferences' }])
-    expect(screen.getByRole('region', { name: 'Plugin preferences' })).toBeTruthy()
-    expect(renderSlot).toHaveBeenCalledWith('settings.general.group', {}, { only: 'plugin preferences' })
-  })
-
-  it('renders the page title without group headings when the ledger is empty', () => {
-    const { renderSlot } = mount([])
-    expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('General')
-    expect(screen.queryByRole('heading', { level: 3 })).toBeNull()
-    expect(renderSlot).not.toHaveBeenCalled()
-  })
-
-  it('declares registration dividers without styling internal roots', () => {
+  it('strips the trailing item divider without styling internal roots', () => {
     const css = readFileSync(
       resolve(import.meta.dirname, '../src/client/GeneralSection.module.css'), 'utf8',
     )
-    expect(css).toContain(".card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot] > [data-slot-item] > :last-child,")
-    expect(css).toContain('[data-slot-item]:where(:not(:has(~ [data-slot-error], ~ [data-slot-item] > *))) > :last-child,')
-    expect(css).not.toContain(".section > [data-slot='settings.general.item']")
-    expect(css).not.toContain(':global(')
+    expect(css).toContain(".section > :global([data-slot='settings.general.item']) > :last-child")
+    expect(css).toContain(".section > :global([data-slot='settings.general.item']) > :last-child > :last-child")
+    expect(css).toContain('border-bottom: none;')
+    expect(css).not.toContain('.card')
+    expect(css).not.toContain('.title')
   })
 })
 

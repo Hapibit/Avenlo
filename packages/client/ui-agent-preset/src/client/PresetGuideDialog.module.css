@@ -28,6 +28,7 @@
   animation: guideDialogIn 200ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
 }
 
+/* css-selector-gate: the protected ui-primitives Modal renders the backdrop before the dialog with no keyable hook; :has scopes this restored 0.4 backdrop fade to the guide dialog. */
 :global([role='presentation']):has(> .guideDialog) > [aria-hidden='true'] {
   animation: guideFadeIn 180ms ease-out backwards;
 }
@@ -180,6 +181,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* css-selector-gate: the protected ui-primitives Modal renders the backdrop before the dialog with no keyable hook; :has scopes the restored 0.4 reduced-motion backdrop fade to the guide dialog. */
   .guideDialog,
   :global([role='presentation']):has(> .guideDialog) > [aria-hidden='true'] {
     animation: guideFadeIn 120ms ease-out backwards;

@@ -1905,27 +1905,31 @@ describe('web e2e: plugin manager', () => {
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
 
-  it('provides Team mode per Session without an experimental plugin switch', async () => {
+  it('keeps Team mode off the pre-0.4 surface while the host team service stays available', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-plugin-manager-team'))
     onTestFinished(closeSettings)
     const panel = await openPluginsPanel()
     expect(await panel.getByRole('switch', { name: '启用 智能体团队', exact: true }).count()).toBe(0)
     expect(await panel.locator('[data-plugin-package="@deepseek-ai/dsh-experimental-agent-team-profile"]').count()).toBe(0)
-    expect([...scaffold.ctx.loader.entries()].filter(entry =>
-      ['agent-team', 'tool-agent-team', 'ui-agent-team'].includes(entry.options.id)
-        && entry.fiber?.state === FiberState.ACTIVE)).toHaveLength(3)
+    const active = (id: string) => [...scaffold.ctx.loader.entries()]
+      .some(entry => entry.options.id === id && entry.fiber?.state === FiberState.ACTIVE)
+    // The host service and tools stay available; only the 0.4 browser chrome is unmounted.
+    expect(active('agent-team')).toBe(true)
+    expect(active('tool-agent-team')).toBe(true)
+    expect(active('ui-agent-team')).toBe(false)
     const teamPage = await browser.newPage({ viewport: { width: 1680, height: 1000 }, locale: ZH_BROWSER_LOCALE })
     const teamTripwire = watchConsole(teamPage)
     try {
       await teamPage.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
       await connectFreshWorkspaceZh(teamPage, scaffold.workspaceCwd)
       await teamPage.getByRole('button', { name: /^选择模型/u }).click()
-      await teamPage.getByRole('menuitem', { name: '智能体团队协作 关闭', exact: true }).click()
-      const mode = teamPage.getByRole('switch', { name: '开启智能体团队协作', exact: true })
-      await mode.waitFor()
-      expect(await mode.getAttribute('aria-checked')).toBe('false')
-      await mode.click()
-      await expect.poll(() => mode.getAttribute('aria-checked')).toBe('true')
+      const menu = teamPage.locator('[data-model-menu]')
+      await menu.waitFor()
+      expect(await menu.getByRole('menuitem', { name: /智能体团队协作/u }).count()).toBe(0)
+      expect(await menu.getByRole('switch', { name: '开启智能体团队协作', exact: true }).count()).toBe(0)
+      expect(await teamPage.locator('[data-team-action]').count()).toBe(0)
+      expect(await teamPage.locator('[data-team-panel]').count()).toBe(0)
+      expect(await teamPage.locator('[data-session-panel-section="shared-tasks"]').count()).toBe(0)
       expect(teamTripwire.pageErrors).toEqual([])
       expect(teamTripwire.warnings).toEqual([])
     } finally {

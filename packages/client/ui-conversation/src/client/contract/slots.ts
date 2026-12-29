@@ -711,10 +711,6 @@ export interface ComposerBarInjected {
     menuLauncher: ObservableSnapshot<string | null>
     /** True while the addressed Session has an active voice call that can be ended from the composer. */
     voiceActive: ObservableSnapshot<boolean>
-    /** True while a voice control service (`composerVoiceControls`) is mounted for the composer. */
-    voiceAvailable: ObservableSnapshot<boolean>
-    /** True while the addressed Session's inline voice control displays an error popover. */
-    voiceHasError: ObservableSnapshot<boolean>
   }
 }
 
@@ -782,6 +778,8 @@ export interface HeroFrameOwnerProps {
 export interface HeroBrandMarkOwnerProps {
   /** Requested square edge in pixels. */
   size: number
+  /** Host class preserving the surrounding mark geometry. */
+  className?: string | undefined
 }
 
 /** Full props of the resident optional-Session Conversation shell. */

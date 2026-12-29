@@ -8,6 +8,7 @@ import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding 
 import { recordVisible } from './evolution.ts'
 import { matchesDomainAndTopic, normalizeTopicFilter, pickDefined } from './internal-helpers.ts'
 import { MEMRL_MAX_MULTIPLIER, MEMRL_MIN_MULTIPLIER, rerankCandidatesWithMemrl } from './memrl-rerank.ts'
+import { personalFactRecallKeywords } from './personal-fact-query.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
 import type { SemanticCandidate } from './semantic.ts'
 import { newerIsoTimestamp, semanticRevision } from './store-lifecycle.ts'
@@ -164,6 +165,30 @@ export function expandBilingualRecallQuery(query: string): string | undefined {
     }
   }
   return added.length === 0 ? undefined : `${norm} ${added.join(' ')}`
+}
+
+/**
+ * 组合中英文技术同义扩展与个人事实问句槽位扩展（最多追加 24 个未出现过的检索词）。
+ * @param query - 原始查询文本。
+ * @returns 扩展后的查询文本；未命中任何扩展规则时返回 `undefined`。
+ */
+export function expandRecallQuery(query: string): string | undefined {
+  const norm = (FULLWIDTH_OR_COMPAT_RECALL_RE.test(query) ? query.normalize('NFKC') : query).trim()
+  if (norm.length === 0) return undefined
+  const bilingual = expandBilingualRecallQuery(norm)
+  const base = bilingual ?? norm
+  const added: string[] = []
+  const seen = new Set<string>()
+  for (const keyword of personalFactRecallKeywords(norm)) {
+    const lowerKeyword = keyword.toLocaleLowerCase()
+    // 单字关键词（如“叫”）在原句中可能只是长 Han 串的一个低权重单字；作为独立词追加后才能以完整查询权重参与 BM25。
+    if (seen.has(lowerKeyword)) continue
+    seen.add(lowerKeyword)
+    added.push(keyword)
+    if (added.length >= 24) break
+  }
+  if (added.length === 0) return bilingual
+  return `${base} ${added.join(' ')}`
 }
 
 /** Stage-1 精确标识符词法重排加分上限，确保精确符号仅打破近似并列而不碾压高置信语义首项。 */

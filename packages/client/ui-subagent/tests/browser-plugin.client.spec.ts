@@ -12,7 +12,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ComposerChainProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionPanelActivities } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { apply as applyLocale, inject as localeInject } from '@deepseek-ai/dsh-client-locale/client'
-import { SubagentHeaderLineage } from '../src/client/SubagentHeaderLineage.tsx'
+import { SubagentCatalogAction, SubagentHeaderLineage } from '../src/client/SubagentHeaderLineage.tsx'
 import type { SubagentCatalogInjected } from '../src/client/SubagentCatalog.tsx'
 import { SubagentRowActions, type SubagentRowActionsInjected } from '../src/client/SubagentRowActions.tsx'
 import { en } from '../src/client/locales.ts'
@@ -77,6 +77,7 @@ async function provideSlotFaces(ctx: Context): Promise<void> {
     name: 'root',
     children: {
       'conversation.session.header.lineage': { kind: 'single', scope: 'session' },
+      'conversation.session.header.actions': { kind: 'list', scope: 'session' },
       'conversation.session.panel.activity.icon': { kind: 'keyed', scope: 'session', inline: true },
       'conversation.session.panel.activity.item.actions': { kind: 'keyed', scope: 'session', inline: true },
       'conversation.session.panel.section': { kind: 'list', scope: 'session' },
@@ -289,6 +290,14 @@ describe('apply', () => {
       { method: 'refreshProjections', args: [sid('parent')] },
     ])
 
+    // The root-session catalog seat registers in the actions band with the
+    // same business face, between the preset label (-10) and background
+    // tasks (20).
+    const actionEntry = ctx.slots.entries('conversation.session.header.actions')
+      .find(entry => entry.options.id === 'subagent-catalog')!
+    expect(actionEntry.component).toBe(SubagentCatalogAction)
+    expect(actionEntry.options.order).toBe(10)
+    expect(actionEntry.inject).toBe(catalogEntry.inject)
     expect(ctx.slots.entries('conversation.session.panel.section')).toHaveLength(0)
     expect(ctx.slots.entries('conversation.session.panel.section.actions')).toHaveLength(0)
 

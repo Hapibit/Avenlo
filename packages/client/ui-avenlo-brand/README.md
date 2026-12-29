@@ -1,5 +1,5 @@
 ---
-description: "Avenlo geometric star-mark and wordmark brand plugin for the sidebar and blank conversation hero."
+description: "Avenlo geometric star-mark and wordmark brand plugin with the pre-0.4 sidebar mark and wordmark."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This package supplies the self-drawn Avenlo geometric star-mark and wordmark SVGs for the Web and Desktop clients. It registers occupants for `sidebar.brand.mark`, `sidebar.brand.name`, and `conversation.hero.brand.mark` without importing artwork from `ui-primitives` or injecting `ui-theme`. It contributes browser presentation only and adds no model context or network requests.
+This package supplies the self-drawn Avenlo geometric star-mark and wordmark SVGs for the Web and Desktop clients. In the browser it registers the pre-0.4 fish-silhouette mark and `Avenlo` text wordmark for `sidebar.brand.mark` and `sidebar.brand.name` without importing artwork from `ui-primitives` or injecting `ui-theme`, and it leaves the conversation hero on the `ui-conversation` fish mark and tagline fallback. It contributes browser presentation only and adds no model context or network requests.
 
 ## Table of Contents
 
@@ -23,9 +23,9 @@ This package supplies the self-drawn Avenlo geometric star-mark and wordmark SVG
 <a id="use-this-package"></a>
 ## Use this package
 
-The Avenlo web-app overlay disables `@deepseek-ai/dsh-client-ui-brand-official` and mounts this package instead so the Avenlo star-mark and wordmark own the sidebar header and blank conversation hero without `kind: 'single'` slot collisions.
+The Avenlo web-app overlay disables `@deepseek-ai/dsh-client-ui-brand-official` and mounts this package instead so the pre-0.4 Avenlo mark and wordmark own the sidebar header without `kind: 'single'` slot collisions, while the blank conversation hero keeps its fish mark and tagline fallback.
 
-`apply(ctx)` waits on the sidebar and conversation slot declarations through `ctx.slots.inject()` and registers `AvenloBrandMark` for `sidebar.brand.mark` and `conversation.hero.brand.mark`, plus `AvenloBrandName` for `sidebar.brand.name`. All SVGs paint via `currentColor` and inherit light and dark palette tokens automatically.
+`apply(ctx)` waits on the sidebar slot declarations through `ctx.slots.inject()` and registers `LegacySidebarBrandMark` for `sidebar.brand.mark` plus `LegacySidebarBrandName` for `sidebar.brand.name`. All SVGs paint via `currentColor` and inherit light and dark palette tokens automatically; `AvenloBrandMark` and `AvenloBrandName` remain exported for desktop artwork.
 
 -----
 

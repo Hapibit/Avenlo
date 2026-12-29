@@ -44,7 +44,7 @@ import type {
   SubagentActivationSpec, SubagentActivation, SubagentMemberNames, SubagentStartRequest, SubagentRun,
   SubagentSendMessageOptions, SubagentResult, SubagentRunInfo, ResolvedSubagentStartRequest,
 } from './types.ts'
-import type { SubagentDelivery } from './control-types.ts'
+import type { SubagentContinuationAvailability, SubagentDelivery } from './control-types.ts'
 import { ActivationPool, ChildLock, activationAgent, captureLocalResult, foldLocalResult, observeLocalFailure, requireLocalActivation } from './activation.ts'
 import { AssistantOutputFold } from './assistant-output.ts'
 import type { Activation, ActivationResource, LocalActivation } from './activation.ts'
@@ -123,6 +123,18 @@ interface Materialization {
   readonly root: Agent
   readonly settled: Promise<void>
   readonly controller: AbortController
+}
+
+/** Verified creation lineage from the observed Session to its topmost resolved ancestor. */
+interface CreationLineage {
+  /** Topmost resolved header: the non-subagent ancestor, or the observed Session when no parent edge resolves. */
+  readonly top: SessionObservation['header']
+  /** Verified creation ancestors, from the topmost ancestor to the observed Session's direct creator. */
+  readonly ancestors: readonly SessionId[]
+  /** Catalog names of {@link ancestors} in the same order; undefined when a link is unnamed. */
+  readonly names: readonly (string | undefined)[]
+  /** Whether the walk stopped on the caller-supplied live root. */
+  readonly stoppedAtRoot: boolean
 }
 
 /** Residency state observed by the natural-settlement watcher. */
@@ -604,15 +616,20 @@ export class SubagentManager {
     })
   }
 
-  /** Resolve the live owner through verified creation edges without activating ancestors. */
-  private async resolveCreationAncestry(
+  /**
+   * Walk verified creation edges from the observed Session upward without activating any Agent.
+   * @param source - observed child Session (or a descendant being restored).
+   * @param signal - cancellation forwarded to every ancestry read.
+   * @param root - exact live root to stop at; omitted walks to the topmost resolved ancestor.
+   * @returns the topmost resolved header, verified ancestors, and their catalog names.
+   */
+  private async observeCreationLineage(
     source: SessionObservation, signal: AbortSignal, root?: Agent,
-  ): Promise<Pick<MaterializeBase, 'root' | 'ancestors' | 'path'>> {
+  ): Promise<CreationLineage> {
     const ancestors: SessionId[] = []
     const names: (string | undefined)[] = []
     const seen = new Set<SessionId>([source.header.id])
     let { header, projections, inheritedEventCount } = source
-    const pathFromRoot = (): string | undefined => names.reduce<string | undefined>(joinAgentPath, '')
     while (true) {
       signal.throwIfAborted()
       const parentId = header.parentSession
@@ -627,17 +644,75 @@ export class SubagentManager {
       }
       ancestors.unshift(parentId)
       names.unshift('name' in entry ? entry.name : undefined)
-      if (parentId === root?.id) return { root, ancestors, path: pathFromRoot() }
+      if (parentId === root?.id) return { top: parent.header, ancestors, names, stoppedAtRoot: true }
       ;({ header, projections, inheritedEventCount } = parent)
     }
-    if (root === undefined && ancestors.length > 0 && header.origin !== 'subagent') {
-      const owner = this.ctx.agents.get(header.id)
+    return { top: header, ancestors, names, stoppedAtRoot: false }
+  }
+
+  /** Resolve the live owner through verified creation edges without activating ancestors. */
+  private async resolveCreationAncestry(
+    source: SessionObservation, signal: AbortSignal, root?: Agent,
+  ): Promise<Pick<MaterializeBase, 'root' | 'ancestors' | 'path'>> {
+    const lineage = await this.observeCreationLineage(source, signal, root)
+    const path = lineage.names.reduce<string | undefined>(joinAgentPath, '')
+    if (root !== undefined) {
+      if (lineage.stoppedAtRoot) return { root, ancestors: lineage.ancestors, path }
+      throw new SubagentError(`agent "${source.header.id}" is not a member of this subagent tree`, 'UNAUTHORIZED')
+    }
+    if (lineage.ancestors.length > 0 && lineage.top.origin !== 'subagent') {
+      const owner = this.ctx.agents.get(lineage.top.id)
       if (owner === undefined || this.rootOf(owner) !== owner) {
         throw new SubagentError('subagent tree root is not live', 'CONTINUATION_UNAVAILABLE')
       }
-      return { root: owner, ancestors, path: pathFromRoot() }
+      return { root: owner, ancestors: lineage.ancestors, path }
     }
     throw new SubagentError(`agent "${source.header.id}" is not a member of this subagent tree`, 'UNAUTHORIZED')
+  }
+
+  /**
+   * Report whether one child Session's subagent tree root is live without
+   * restoring, activating, or reserving anything. A resident child answers from
+   * its Activation; a cold child resolves its verified creation ancestry.
+   * @param childId - durable child Session id.
+   * @param signal - read cancellation.
+   * @returns live-root availability and the durable tree-root id when resolved.
+   */
+  async continuationAvailability(childId: SessionId, signal: AbortSignal): Promise<SubagentContinuationAvailability> {
+    signal.throwIfAborted()
+    const resident = this.resident.get(childId)
+    if (resident !== undefined) {
+      return {
+        treeRootAvailable: this.isLiveTreeRoot(resident.root),
+        rootSessionId: resident.root.id,
+      }
+    }
+    try {
+      using source = await this.observeContinuation(childId, signal)
+      const lineage = await this.observeCreationLineage(source, signal)
+      if (lineage.ancestors.length === 0 || lineage.top.origin === 'subagent') {
+        return { treeRootAvailable: false }
+      }
+      const owner = this.ctx.agents.get(lineage.top.id)
+      return {
+        treeRootAvailable: owner !== undefined && this.isLiveTreeRoot(owner),
+        rootSessionId: lineage.top.id,
+      }
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      if (error instanceof SubagentError) return { treeRootAvailable: false }
+      throw error
+    }
+  }
+
+  /** Whether one Agent is the exact live, un-delegated root of its subagent tree. */
+  private isLiveTreeRoot(agent: Agent): boolean {
+    if (this.ctx.agents.get(agent.id) !== agent) return false
+    try {
+      return this.rootOf(agent) === agent
+    } catch {
+      return false
+    }
   }
 
   /**

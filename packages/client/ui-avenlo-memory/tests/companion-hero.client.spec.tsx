@@ -1061,6 +1061,36 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     }
   })
 
+  it('refreshes companion vitals while the hero stays open', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 25, 12, 0, 0))
+      const initial = buildHeroSnapshot({
+        vitals: { hunger: 0.45, thirst: 0.28, sleepiness: 0.74, label: '太困了' },
+      })
+      const refreshed = buildHeroSnapshot({
+        vitals: { hunger: 0.2, thirst: 0.1, sleepiness: 0.5, label: '精神不错' },
+      })
+      let calls = 0
+      const getLifeHeroSnapshot = vi.fn(async () => (++calls === 1 ? initial : refreshed))
+      const view = render(<CompanionLifeHero t={t} actions={{ getLifeHeroSnapshot }} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const growthDetails = view.container.querySelector<HTMLElement>('[data-avenlo-growth-details]')!
+      fireEvent.click(within(growthDetails).getByRole('button', { name: new RegExp(zh.heroGrowthProgressSummary) }))
+      expect(screen.getByRole('meter', { name: zh.heroVitalSatiety }).getAttribute('aria-valuenow')).toBe('55')
+      expect(screen.getByRole('meter', { name: zh.heroVitalHydration }).getAttribute('aria-valuenow')).toBe('72')
+      expect(screen.getByRole('meter', { name: zh.heroVitalEnergy }).getAttribute('aria-valuenow')).toBe('26')
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+      expect(screen.getByRole('meter', { name: zh.heroVitalSatiety }).getAttribute('aria-valuenow')).toBe('80')
+      expect(screen.getByRole('meter', { name: zh.heroVitalHydration }).getAttribute('aria-valuenow')).toBe('90')
+      expect(screen.getByRole('meter', { name: zh.heroVitalEnergy }).getAttribute('aria-valuenow')).toBe('50')
+      view.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('triggers quick diary and dayplan silent generation and opens lifestyle view from the companion hero', async () => {
     const generateSilently = vi.fn(async () => {})
     const onOpenLifestyle = vi.fn()
@@ -2161,4 +2191,19 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(deckView.container).getByRole('switch', { name: zh.capsuleVoiceToggle }).getAttribute('aria-checked')).toBe('true')
     expect(readCapsuleStatus).toHaveBeenCalledTimes(1)
   })
+})
+
+it('names cue and draft counts separately in the trigger badge tooltip when a breakdown is supplied', () => {
+  render(
+    <CompanionCapsuleTrigger
+      t={t}
+      open={false}
+      badgeCount={3}
+      badgeBreakdown={{ cues: 2, drafts: 1 }}
+      onToggle={() => {}}
+    />,
+  )
+  const trigger = screen.getByRole('button', { name: zh.trigger })
+  expect(trigger.textContent).toContain('3')
+  expect(within(trigger).getByTitle(t('capsuleBadgeBreakdownAria', { cues: 2, drafts: 1 }))).toBeTruthy()
 })

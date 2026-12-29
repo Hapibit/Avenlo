@@ -12,11 +12,13 @@
   padding: 12px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-layer-2);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 2%, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 1.55;
 }
+
+:global(body[data-ds-dark-theme]) .card { background: var(--dsw-alias-bg-layer-2); border-color: var(--dsw-alias-border-l2); }
 .inlineListHost { gap: 8px; }
 
 .header,
@@ -71,8 +73,10 @@
   padding: 10px 12px;
   border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
-  background: light-dark(var(--dsw-alias-bg-layer-1), var(--dsw-alias-bg-layer-3));
+  background: var(--dsw-alias-bg-layer-1);
 }
+
+:global(body[data-ds-dark-theme]) .itemRow { background: var(--dsw-alias-bg-layer-3); border-color: var(--dsw-alias-border-l2); }
 .itemTop { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .checkLabel { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 auto; min-width: 0; cursor: pointer; }
 
@@ -198,3 +202,4 @@
   .undoBtn:active:not(:disabled),
   .dismissBtn:active:not(:disabled) { transform: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

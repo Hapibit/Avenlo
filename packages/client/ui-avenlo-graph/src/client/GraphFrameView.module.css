@@ -181,6 +181,7 @@
   .subgraphBadge { transition: none; }
 }
 
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: reduce) {
+@media (hover: hover) and (prefers-reduced-motion: reduce) {
   .dot:hover { transform: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

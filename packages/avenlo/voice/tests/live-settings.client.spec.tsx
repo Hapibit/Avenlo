@@ -65,29 +65,21 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   expect(writes[1]).toEqual({ customVoices: [] })
 })
 
-it('keeps API key on first screen and folds workspace, region, and service address under Advanced connection options', async () => {
+it('keeps workspace and key visible while folding the endpoint settings', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ...settings, hasKey: false }))))
-  const { container } = render(<LiveVoiceSettings {...stubSettingsProps} />)
-  await screen.findByLabelText(zh['settings.provider.apiKey'])
-  expect(container.querySelectorAll('details')).toHaveLength(0)
-  expect(container.querySelectorAll('a[href]')).toHaveLength(0)
-  // First screen hides raw ws-xxxxxxxx placeholder and dashscope URL behind collapsed toggle.
-  expect(screen.queryByLabelText(zh['settings.connection.workspace'])).toBeNull()
-  expect(screen.queryByLabelText(zh['settings.tts.apiUrl'])).toBeNull()
-  expect(document.getElementById('live-connection-region')).toBeNull()
-  expect(container.textContent).not.toContain('dashscope')
-  expect(container.textContent).not.toContain('ws-xxxxxxxx')
-
-  const advancedBtn = screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] })
-  expect(advancedBtn.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(advancedBtn)
-  expect(advancedBtn.getAttribute('aria-expanded')).toBe('true')
-
-  const url = screen.getByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const summary = await screen.findByText(zh['settings.provider.advanced'])
+  const advanced = summary.closest('details')!
+  expect(advanced.open).toBe(false)
   expect(screen.getByLabelText(zh['settings.connection.workspace']).closest('details')).toBeNull()
   expect(screen.getByLabelText(zh['settings.provider.apiKey']).closest('details')).toBeNull()
-  expect(document.getElementById('live-connection-region')).toBeTruthy()
+  fireEvent.click(summary)
+  expect(advanced.open).toBe(true)
+  const url = within(advanced).getByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
+  expect(advanced.querySelector('#live-connection-region')).toBeTruthy()
   fireEvent.change(url, { target: { value: 'https://dashscope-intl.aliyuncs.com' } })
+  fireEvent.click(summary)
+  fireEvent.click(summary)
   expect(url.value).toBe('https://dashscope-intl.aliyuncs.com')
 })
 
@@ -104,8 +96,7 @@ it('distinguishes a mode change from saving a workspace and retains unconfirmed 
     return new Response(JSON.stringify(current))
   }))
   render(<LiveVoiceSettings {...stubSettingsProps} />)
-  fireEvent.click(await screen.findByRole('button', { name: zh['settings.connection.advancedToggle'] }))
-  const input = screen.getByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
+  const input = await screen.findByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
   const save = () => fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   fireEvent.change(input, { target: { value: 'ws-confirmed' } })
   fireEvent.click(screen.getByRole('tab', { name: zh['settings.tts.omni'] }))
@@ -135,7 +126,6 @@ it('shows the active connection prerequisite in the settings header', async () =
   expect(prerequisite.closest('header')).toBeTruthy()
   expect(zh['connection.error.WORKSPACE_ID_REQUIRED']).not.toMatch(/qwen3\.8-omni-flash|Omni|独立流式识别/u)
   expect(en['connection.error.WORKSPACE_ID_REQUIRED']).not.toMatch(/qwen3\.8-omni-flash|Omni|Streaming ASR/u)
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
   expect(screen.getByText(zh['settings.connection.workspaceHint'])).toBeTruthy()
   expect(zh['settings.connection.workspaceHint']).toBe('控屏与实时语音必填')
   expect(en['settings.connection.workspaceHint']).toBe('Required for desktop control and realtime voice')
@@ -146,7 +136,7 @@ it('shows the active connection prerequisite in the settings header', async () =
   expect(screen.queryByText(zh['connection.error.API_KEY_REQUIRED'])).toBeNull()
 })
 
-it('avoids repeating a configured status badge in the page header and keeps the connection card flat when configured', async () => {
+it('keeps the pre-0.4 configured connection card layout and header readiness', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
     ...settings, hasKey: true, ready: true, workspaceId: 'ws-ready',
   }))))
@@ -154,12 +144,10 @@ it('avoids repeating a configured status badge in the page header and keeps the 
   const connectionCard = document.querySelector<HTMLElement>('[data-voice-card="connection"]')!
   const cardBadge = await within(connectionCard).findByText(zh['settings.provider.keyConfigured'])
   expect(cardBadge.textContent).toBe('API Key 已配置')
-  expect(connectionCard.querySelector('details')).toBeNull()
-  expect(connectionCard.querySelector('a[href]')).toBeNull()
-  expect(within(connectionCard).queryByLabelText(zh['settings.connection.workspace'])).toBeNull()
-  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
+  expect(connectionCard.querySelector('details')).not.toBeNull()
+  expect(connectionCard.querySelector('a[href]')).not.toBeNull()
   expect(within(connectionCard).getByLabelText(zh['settings.connection.workspace'])).toBeTruthy()
-  expect(screen.queryByText(zh['settings.connection.ready'])).toBeNull()
+  expect(screen.getByText(zh['settings.connection.ready'])).toBeTruthy()
 })
 
 it('shows the Classic narration fallback in a saved Singapore setup without V3 voices or card previews', async () => {
@@ -182,9 +170,8 @@ it('uses reusable labels for cloning and narration voice design', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(omniSettings))))
   const { container } = render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText(zh['settings.provider.keyConfigured'])
-  expect(screen.getByRole('button', { name: zh['settings.tts.studioSummary'] })).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.voice.cloneSummary'] }))
   expect(screen.getAllByText('复刻声音').length).toBeGreaterThan(0)
+  expect(screen.getByText('定制播报音色')).toBeTruthy()
   expect(container.textContent).not.toContain('复刻我的声音')
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
@@ -248,8 +235,7 @@ it('edits address and key, never displays a returned key, and preserves a blank 
   vi.stubGlobal('fetch', fakeFetch)
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   const key = await screen.findByLabelText<HTMLInputElement>('API Key')
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
-  const address = screen.getByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
+  const address = await screen.findByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
   expect(key.type).toBe('password')
   expect(key.value).toBe('')
   fireEvent.change(address, { target: { value: 'https://test-work.cn-beijing.maas.aliyuncs.com' } })
@@ -408,15 +394,13 @@ it('shows TTS save feedback outside the collapsed drawer and renames/deletes cus
 
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')!
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')!
-  expect(ttsCard.querySelector('details')).toBeNull()
-  const studioToggle = within(ttsCard).getByRole('button', { name: zh['settings.tts.studioSummary'] })
-  expect(studioToggle.getAttribute('aria-expanded')).toBe('false')
+  const ttsDrawer = ttsCard.querySelector('details')!
+  expect(ttsDrawer.open).toBe(false)
 
-  // Selecting a preset TTS voice shows feedback directly in the card without opening custom voice studio
+  // Selecting a preset TTS voice shows feedback outside the collapsed <details> drawer.
   fireEvent.click(within(ttsCard).getByRole('radio', { name: /龙安洋/u }))
   const outsideNotice = await within(ttsCard).findByText(zh['settings.tts.savedImmediate'])
-  expect(outsideNotice).toBeTruthy()
-  expect(studioToggle.getAttribute('aria-expanded')).toBe('false')
+  expect(ttsDrawer.contains(outsideNotice)).toBe(false)
   expect(within(ttsCard).getByRole('radio', { name: /龙安洋/u }).getAttribute('aria-checked')).toBe('true')
   expect(within(ttsCard).queryByRole('button', { name: zh['settings.preview.play'] })).toBeNull()
   expect(within(realtimeCard).queryByRole('button', { name: zh['settings.preview.play'] })).toBeNull()
@@ -455,10 +439,6 @@ it('omits radio dots and card preview buttons while enforcing CJK/a11y CSS basel
   const cssSource = await readFile(resolve(import.meta.dirname, '../src/client/LiveSettings.module.css'), 'utf8')
   expect(cssSource).not.toMatch(/font-style:\s*italic/iu)
   expect(cssSource).not.toMatch(/#[0-9a-f]{3,8}\b/iu)
-  expect(cssSource).not.toMatch(/light-dark\(\s*color-mix\(/iu)
-  const voiceCardBlock = cssSource.match(/\.voiceCard\s*\{([^}]*)\}/u)?.[1]
-  expect(voiceCardBlock).toMatch(/border:\s*0\.5px\s+solid\s+transparent;/u)
-  expect(voiceCardBlock).toMatch(/background:\s*var\(--dsw-alias-bg-module-platform\);/u)
   for (const [, rawPx] of cssSource.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/gu)) {
     expect(Number(rawPx)).toBeGreaterThanOrEqual(12)
   }
@@ -470,12 +450,6 @@ it('omits radio dots and card preview buttons while enforcing CJK/a11y CSS basel
   expect(cssSource).toContain('@media (hover: hover) and (pointer: fine)')
   expect(cssSource).not.toMatch(/@media\s*\(\s*hover:\s*hover\s*\)\s*\{/u)
   expect(cssSource).toContain('@media (prefers-reduced-motion: reduce)')
-  const disabledSubmitBlock = cssSource.match(/\.submitBtn:disabled:not\(\[data-saving='true'\]\)\s*\{([^}]*)\}/u)?.[1]
-  expect(disabledSubmitBlock).toMatch(/background:\s*var\(--dsw-alias-settings-well-fill\);/u)
-  expect(disabledSubmitBlock).toMatch(/color:\s*var\(--dsw-alias-label-dimmed\);/u)
-  expect(disabledSubmitBlock).toMatch(/box-shadow:\s*inset 0 0 0 0\.5px var\(--dsw-alias-border-l2\);/u)
-  expect(disabledSubmitBlock).toMatch(/cursor:\s*not-allowed;/u)
-
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByLabelText('API Key')
 
@@ -527,9 +501,7 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   expect(screen.queryByText(zh['settings.page.blurb'])).toBeNull()
   expect(screen.getByText(zh['settings.tts.omniHint'])).toBeTruthy()
   expect(screen.queryByText(zh['settings.tts.separateHint'])).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.voice.cloneSummary'] }))
   expect(screen.getAllByText(zh['settings.voice.reqSummary']).length).toBeGreaterThan(0)
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.voice.cloneSummary'] }))
 
   // Blur rename immediately followed by clicking delete must serialize both PUTs without swallowing delete.
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')
@@ -596,7 +568,6 @@ it('aborts in-flight fetch and pauses designAudioRef on unmount', async () => {
   fireEvent.click(within(ttsCard).getByRole('button', { name: '生成音色' }))
   await waitFor(() => { expect(ttsCard.querySelector('audio[controls]')).not.toBeNull() })
 
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
   fireEvent.change(screen.getByLabelText(zh['settings.connection.workspace']), { target: { value: 'ws-abort' } })
   fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   await waitFor(() => { expect(capturedSignal).toBeDefined() })
@@ -828,7 +799,6 @@ it('serializes onSaveProvider and onRecoverVoiceId with customVoices edits and p
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: zh['settings.voice.deleteVoice'] }))
   await waitFor(() => { expect(releaseDeletePut).toBeDefined() })
 
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
   const workspaceInput = screen.getByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
   fireEvent.change(workspaceInput, { target: { value: 'ws-queued' } })
   fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
@@ -885,8 +855,7 @@ it('locks writes with stable placeholder while initial GET is pending, supports 
   expect(screen.queryAllByRole('radio')).toHaveLength(0)
 
   resolveFirstGet(new Response(JSON.stringify(currentSettings)))
-  fireEvent.click(await screen.findByRole('button', { name: zh['settings.connection.advancedToggle'] }))
-  const workspaceInput = screen.getByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
+  const workspaceInput = await screen.findByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
   expect(workspaceInput.value).toBe('ws-persisted')
   expect(document.querySelector('[data-voice-loading]')).toBeNull()
   expect(puts).toHaveLength(0)
@@ -911,8 +880,7 @@ it('locks writes with stable placeholder while initial GET is pending, supports 
   expect(await screen.findByRole('alert')).toBeTruthy()
   const reloadBtn = screen.getByRole('button', { name: zh['settings.connection.reload'] })
   fireEvent.click(reloadBtn)
-  fireEvent.click(await screen.findByRole('button', { name: zh['settings.connection.advancedToggle'] }))
-  expect(screen.getByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])).toHaveProperty('value', 'ws-persisted')
+  expect(await screen.findByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])).toHaveProperty('value', 'ws-persisted')
 })
 
 it('preserves dirty connection fields and voiceName across submitVoiceEnrollment and guards onDesignVoice/onRecoverTtsVoice/onRefreshTtsVoice synchronously', async () => {
@@ -952,7 +920,6 @@ it('preserves dirty connection fields and voiceName across submitVoiceEnrollment
 
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   const apiKeyInput = await screen.findByLabelText<HTMLInputElement>(zh['settings.provider.apiKey'])
-  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
   const workspaceInput = screen.getByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
   const urlInput = screen.getByLabelText<HTMLInputElement>(zh['settings.tts.apiUrl'])
   const regionTrigger = document.getElementById('live-connection-region')!
@@ -1138,7 +1105,6 @@ it('switches to OpenAI-compatible / local provider, renders its fields, submits 
 
   // Aliyun API key and Bailian voice sections are visible initially; advanced options expand cleanly before switching.
   expect(within(connectionCard).getByLabelText(zh['settings.provider.apiKey'])).toBeTruthy()
-  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.connection.advancedToggle'] }))
   expect(within(connectionCard).getByLabelText(zh['settings.tts.apiUrl'])).toBeTruthy()
   expect(document.querySelector('[data-voice-card="tts"]')).not.toBeNull()
   expect(document.querySelector('[data-voice-card="realtime"]')).not.toBeNull()
@@ -1271,10 +1237,14 @@ it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, sh
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    within(card).getByText(zh['settings.openai.advanced'])
     return card
   })
-  expect(connectionCard.querySelector('details')).toBeNull()
+  const advanced = within(connectionCard).getByText(zh['settings.openai.advanced'])
+  expect(advanced.closest('details')?.open).toBe(false)
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreview']).closest('details')).toBe(advanced.closest('details'))
+  fireEvent.click(advanced)
+  expect(advanced.closest('details')?.open).toBe(true)
 
   // Edit draft fields (without saving) and click Test & Preview -> sends draft payload and plays WAV.
   fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.baseUrl']), {
@@ -1406,10 +1376,14 @@ it('does not kill the second preview playback when an earlier stale audio.play()
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    within(card).getByText(zh['settings.openai.advanced'])
     return card
   })
-  expect(connectionCard.querySelector('details')).toBeNull()
+  const advanced = within(connectionCard).getByText(zh['settings.openai.advanced'])
+  expect(advanced.closest('details')?.open).toBe(false)
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreview']).closest('details')).toBe(advanced.closest('details'))
+  fireEvent.click(advanced)
+  expect(advanced.closest('details')?.open).toBe(true)
 
   // 1. Trigger preview #1 whose audio.play() remains pending.
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
@@ -1471,7 +1445,7 @@ it('does not kill the second preview playback when an earlier stale audio.play()
   expect(revokedUrls).toContain('blob:rapid-preview-4')
 })
 
-it('scans local loopback speech servers directly without nested disclosures, fills Base URL / ASR / TTS models in 1 click, and omits standalone mic self-test', async () => {
+it('scans local loopback speech servers inside collapsed disclosure, fills Base URL / ASR / TTS models in 1 click, and omits standalone mic self-test', async () => {
   const puts: Array<Record<string, unknown>> = []
   let discoveryMode: 'found' | 'empty' | 'error' = 'found'
   const discoveryUrls: string[] = []
@@ -1539,19 +1513,19 @@ it('scans local loopback speech servers directly without nested disclosures, fil
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.scanLocal'] })
+    within(card).getByText(zh['settings.openai.scanSummary'])
     return card
   })
 
   // Redundant standalone microphone self-test card is intentionally omitted from Voice Settings.
   expect(document.querySelector('[data-voice-card="microphone-tester"]')).toBeNull()
 
-  // Local speech discovery renders flat without nested <details> disclosures or external links.
-  const discoveryBox = connectionCard.querySelector<HTMLElement>('[data-voice-local-discovery]')
-  expect(discoveryBox).not.toBeNull()
-  expect(discoveryBox?.tagName).toBe('DIV')
-  expect(connectionCard.querySelector('details')).toBeNull()
-  expect(connectionCard.querySelector('a[href]')).toBeNull()
+  // Local speech discovery stays cleanly folded until expanded on demand.
+  const discoveryDetails = connectionCard.querySelector<HTMLDetailsElement>('[data-voice-local-discovery]')
+  expect(discoveryDetails).not.toBeNull()
+  expect(discoveryDetails?.open).toBe(false)
+  fireEvent.click(within(connectionCard).getByText(zh['settings.openai.scanSummary']))
+  expect(discoveryDetails?.open).toBe(true)
 
   // Click "扫描本机语音服务" -> calls document-relative route and renders clickable candidate pills.
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
@@ -1564,9 +1538,9 @@ it('scans local loopback speech servers directly without nested disclosures, fil
   expect(within(connectionCard).getAllByText(zh['settings.openai.scanCapabilityAsr']).length).toBeGreaterThanOrEqual(1)
   expect(within(connectionCard).getAllByText(zh['settings.openai.scanCapabilityTts']).length).toBeGreaterThanOrEqual(1)
 
-  // Offline voice preset toggle renders directly in plain language and appends includeOnnx=1.
+  // Offline voice preset toggle lives inside the disclosure and appends includeOnnx=1.
   const onnxToggle = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.scanOnnxPresets'])
-  expect(onnxToggle.closest('details')).toBeNull()
+  expect(onnxToggle.closest('details')).not.toBeNull()
   expect(zh['settings.openai.scanHint']).not.toMatch(/环回端口|ONNX/u)
   expect(zh['settings.openai.scanOnnxPresets']).not.toMatch(/ONNX|Kokoro|Sherpa|SenseVoice/u)
   expect(zh['settings.provider.openaiCompatible']).not.toContain('OpenAI')
@@ -1697,12 +1671,9 @@ it('sanitizes raw voice transport/auth/quota/5xx/URL/runtime errors and removes 
   const liveSettingsCss = await readFile(resolve(import.meta.dirname, '../src/client/LiveSettings.module.css'), 'utf8')
   expect(liveSettingsCss).not.toMatch(/outline:\s*none/iu)
   expect(liveSettingsCss).toContain('@media (pointer: coarse), (max-width: 688px)')
-  expect(liveSettingsCss).toMatch(/\.studioDrawerBody\s*\{[^}]*padding:\s*12px 0 0;/u)
-  expect(liveSettingsCss).toMatch(/@media\s*\(pointer:\s*coarse\)[^{]*\{[\s\S]*?\.voiceIconBtn\s*\{[^}]*min-height:\s*40px;/u)
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')!
   const clearCacheBtn = within(ttsCard).getByRole('button', { name: zh['settings.tts.clearCache'] })
-  expect(clearCacheBtn.closest('[data-voice-maintenance]')).not.toBeNull()
-  expect(clearCacheBtn.closest('div')?.textContent).toContain(zh['settings.tts.cacheHint'])
+  expect(clearCacheBtn).toBeTruthy()
   const livePanelCss = await readFile(resolve(import.meta.dirname, '../src/client/LivePanel.module.css'), 'utf8')
   expect(livePanelCss).not.toMatch(/#1677ff/iu)
 })

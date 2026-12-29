@@ -46,6 +46,7 @@ it('reports a failed completion as an error reminder until it is read', async ({
 })
 
 it('preserves unlisted child status through metadata updates and main view acknowledgement', async ({ mock, start }) => {
+  mock.remote.subagents.continuationAvailability.mockResolvedValue(ok({ treeRootAvailable: true }))
   mock.remote.session.list.mockResolvedValue(ok({ items: [{
     sessionId: parentId, updatedAt: 1, running: false, blank: false, agentAvailable: true,
   }] }))

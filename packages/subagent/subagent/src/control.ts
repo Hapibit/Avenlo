@@ -26,6 +26,9 @@ const CONTROL_ID_SCHEMAS = {
     model: z.string().min(1),
     reasoningEffort: z.string().min(1).optional(),
   }),
+  'subagent.continuationAvailability': z.object({
+    childSessionId: SESSION_ID_SCHEMA,
+  }),
 } as const
 
 /**

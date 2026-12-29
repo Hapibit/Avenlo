@@ -122,9 +122,7 @@ export const LiveSettingsView = memo(function LiveSettingsView(props: LiveSettin
     />
   ), [getUnmountSignal, onSubmitEnrollment, selectedCustom, t])
   const isConnectionReady = providerSettings !== undefined && (providerSettings.ready ?? providerSettings.hasKey)
-  const hasConnectionStatusText = props.connectionStatusText !== undefined && props.connectionStatusText.length > 0
-  const showHeaderReadiness = providerSettings === undefined
-    || (!props.needsApiKey && (!isConnectionReady || hasConnectionStatusText))
+  const showHeaderReadiness = !props.needsApiKey
   return (
     <>
       <header className={css.pageHeader}>

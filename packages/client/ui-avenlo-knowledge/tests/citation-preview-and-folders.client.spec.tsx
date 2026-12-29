@@ -293,8 +293,10 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
 
     const toggle = container?.querySelector<HTMLButtonElement>('[data-avenlo-knowledge-entry] button')
     await act(async () => { toggle?.click() })
-    // Normal popover open stays uncluttered without debug search; external query navigation opens search.
-    expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).toBeNull()
+    // The pre-0.4 popover keeps the search field visible as soon as it opens.
+    await vi.waitFor(() => {
+      expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).not.toBeNull()
+    })
     await act(async () => {
       window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
         detail: { sessionId: sid, open: true, query: 'Grounded quote' },
@@ -324,7 +326,7 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     expect(mark?.textContent).toBe('Grounded quote highlight target')
   })
 
-  it('lets users expand and use search directly from the header popover without externalSearchQuery and resets on close', async () => {
+  it('lets users search directly from the header popover and clears the query on close', async () => {
     const sid = SessionId('sess-direct-search')
     const workspacesStore = createSnapshotStore<WorkspaceState>(workspacesFor(sid, '/tmp/ws-direct', 'ws-direct'))
     const useWorkspaces: EntryProps['useWorkspaces'] = selector => selector(workspacesStore.getSnapshot())
@@ -371,18 +373,11 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     const capsule = container?.querySelector<HTMLButtonElement>('[data-avenlo-knowledge-entry] button')
     await act(async () => { capsule?.click() })
     const dialog = document.body.querySelector<HTMLDivElement>('[role="dialog"]')
-    expect(dialog?.getAttribute('data-search-expanded')).toBeNull()
-    expect(dialog?.querySelector('input[type="search"]')).toBeNull()
-
-    const searchToggle = dialog?.querySelector<HTMLButtonElement>('[data-avenlo-kb-search-toggle]')
-    expect(searchToggle).not.toBeNull()
-    await act(async () => { searchToggle?.click() })
 
     await vi.waitFor(async () => {
       await act(async () => { await Promise.resolve() })
       expect(document.body.querySelector<HTMLInputElement>('input[type="search"]')).not.toBeNull()
     })
-    expect(dialog?.getAttribute('data-search-expanded')).toBe('true')
 
     const searchInput = document.body.querySelector<HTMLInputElement>('input[type="search"]')!
     await act(async () => { setInputValue(searchInput, 'Direct header') })
@@ -398,8 +393,7 @@ describe('LinkedFoldersSection and CitationPreviewModal UI', () => {
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     await act(async () => { capsule?.click() })
     const reopened = document.body.querySelector<HTMLDivElement>('[role="dialog"]')
-    expect(reopened?.getAttribute('data-search-expanded')).toBeNull()
-    expect(reopened?.querySelector('input[type="search"]')).toBeNull()
+    expect(reopened?.querySelector<HTMLInputElement>('input[type="search"]')?.value ?? '').toBe('')
   })
 
   it('wires LinkedFoldersSection and CitationPreviewModal inside KnowledgeSettings for libraries', async () => {

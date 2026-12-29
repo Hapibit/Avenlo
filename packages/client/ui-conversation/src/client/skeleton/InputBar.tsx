@@ -64,7 +64,7 @@ export const InputBar = memo(function InputBar({
   retryFileUpload, registerFileIntake,
   toggleCommandMenu, stop, hangUpVoice, retry, resumeQueue, hasAvailableModel, openModelSettings, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
-  useVoiceActive, useVoiceAvailable, useVoiceHasError,
+  useVoiceActive,
   useAccess, useMobile, useDocumentPortal,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
@@ -75,8 +75,6 @@ export const InputBar = memo(function InputBar({
   const busyEnter = useBusyEnter(s => s)
   const stopKeys = useStopShortcut(keys => keys)
   const voiceActive = useVoiceActive(active => active)
-  const voiceAvailable = useVoiceAvailable(available => available)
-  const voiceHasError = useVoiceHasError(hasError => hasError)
   const activeSession = useRef(sessionId)
   activeSession.current = sessionId
   const mobile = useMobile()
@@ -184,6 +182,10 @@ export const InputBar = memo(function InputBar({
       showToast(t('error.sessionInUse'))
       return
     }
+    if (error.code === 'subagent/delivery-unavailable') {
+      showToast(t('error.subagentDeliveryUnavailable'))
+      return
+    }
     if (isNoAdapterPromptError(error)) {
       showNoModelToast()
       return
@@ -219,7 +221,11 @@ export const InputBar = memo(function InputBar({
   }, [editor])
 
   const continuable = subagent?.address.mode === 'continuable'
-  const disabled = removed || inert || !live || blocked !== undefined
+  // A continuable child's browser prompts require a live subagent tree root;
+  // until the Host reports one, input stays read-only. Its independent Stop
+  // below remains available while it runs.
+  const parentOffline = continuable && subagent.treeRootAvailable !== true
+  const disabled = removed || inert || !live || blocked !== undefined || parentOffline
   const locked = disabled
   // The model seat is the ONE control a block leaves live: every block this
   // contract has is cleared by choosing a model, so locking it too would leave
@@ -432,7 +438,9 @@ export const InputBar = memo(function InputBar({
     }
   }, [onRequestWorkspace, workspaceTrigger])
 
-  // While running, show Stop for empty or blocked drafts unless a live voice call takes the primary seat.
+  // Stop stays at the trailing edge. A running ordinary chat with no draft
+  // or blocked input uses the primary button for it unless a call is active;
+  // a running continuable child keeps Send beside an independent Stop.
   const callActive = voiceActive && hangUpVoice !== undefined && !removed && !inert
   const editorComposing = composing || (editor?.isComposing() ?? false)
   const primaryRetries = !running && subagent === null && empty && retryableFailure !== undefined
@@ -442,13 +450,13 @@ export const InputBar = memo(function InputBar({
     && input.phase === 'plain' && input.queue.length > 0 && resumeQueue !== undefined && !resumeQueueDenied
   const primaryContinues = primaryRetries || primaryResumesQueue
   const primaryHangsUp = callActive && empty && input?.attachmentIds.length === 0 && !editorComposing && !primaryContinues
-  const primaryStops = running && steeringAvailable && !sending && (empty || blocked !== undefined) && !callActive
+  const primaryStops = running && subagent === null && !sending && (empty || blocked !== undefined) && !callActive
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
   const primaryDisabled = primaryHangsUp ? false
     : primaryStops ? stopAction === undefined
       : (!primaryContinues && empty) || disabled || machineBusy || uploadsPending
         || (primaryResumesQueue && resumingQueue) || (callActive && editorComposing)
-  const interruptible = running && steeringAvailable && (sending || (callActive && !primaryStops))
+  const interruptible = running && steeringAvailable && !primaryStops
   const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const labelWithoutResume = primaryHangsUp
     ? t('input.hangUpVoice')
@@ -458,16 +466,13 @@ export const InputBar = memo(function InputBar({
         ? t('input.sending')
         : primaryRetries
           ? t('input.continue')
-          : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
+          : running && steeringAvailable && !disabled && !uploadsPending && !(callActive && editorComposing) && plainMessageDraft
             ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
             : t('input.send')
   const primaryLabel = primaryResumesQueue ? t('queue.resume') : labelWithoutResume
   // Resuming a queue needs session/resumeQueue, which primaryResumesQueue already requires.
   const sendDenied = promptDenied && !primaryResumesQueue
-  const showVoiceSeat = voiceAvailable && !activity && !running && !callActive
-    && empty && !primaryContinues && !sending && !disabled && !sendDenied
-  const showRightSlot = !voiceAvailable || callActive || showVoiceSeat || voiceHasError
-  const hidePrimary = showVoiceSeat
+  const hidePrimary = !primaryHangsUp && (primaryStops ? cancelDenied : sendDenied)
   const onPrimary = (): void => {
     if (primaryHangsUp) {
       void hangUpVoice().catch(() => {
@@ -522,14 +527,16 @@ export const InputBar = memo(function InputBar({
     return translated !== hintKey ? translated : rawHint
   })()
 
-  const placeholderText = placeholder ?? (disabled
-    ? t('placeholder.unavailable')
-  // The steer hint deliberately outranks the plan placeholder:
-  // while it shows, the whole-queue gesture is genuinely available
-  // (the gate never consults plan mode), so the actionable hint wins.
-    : canSteerQueue
-      ? t('placeholder.steerQueue')
-      : planActive ? t('placeholder.plan') : t('placeholder.default'))
+  const placeholderText = placeholder ?? (parentOffline
+    ? t('placeholder.parentOffline')
+    : disabled
+      ? t('placeholder.unavailable')
+      // The steer hint deliberately outranks the plan placeholder:
+      // while it shows, the whole-queue gesture is genuinely available
+      // (the gate never consults plan mode), so the actionable hint wins.
+      : canSteerQueue
+        ? t('placeholder.steerQueue')
+        : planActive ? t('placeholder.plan') : t('placeholder.default'))
 
   return (
     <div className={clsx(css.root, variant === 'hero' && css.hero)}>
@@ -636,34 +643,16 @@ export const InputBar = memo(function InputBar({
               : renderSlot('conversation.input.left', {})}
           </div>
           <div className={clsx(css.trailing, activity && css.trailingActive)}>
-            <div className={css.standardControls} data-composer-model-slot="" hidden={activity}>
+            <div className={css.standardControls} hidden={activity}>
               {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
+              {input === undefined || sessionId === undefined
+                ? null
+                : renderSlot('conversation.input.right', {})}
             </div>
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
             </div>}
-            {input === undefined || sessionId === undefined ? null : (
-              <div className={css.rightControls} hidden={activity || !showRightSlot}>
-                {renderSlot('conversation.input.right', {})}
-              </div>
-            )}
-            {interruptible && !cancelDenied && (
-              <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
-                <button
-                  type="button"
-                  className={clsx(css.primary, css.stop)}
-                  aria-label={t('input.stop')}
-                  disabled={stopAction === undefined}
-                  onMouseDown={keepFocus}
-                  onClick={stopAction}
-                >
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
-                  </svg>
-                </button>
-              </Tooltip>
-            )}
-            {hidePrimary || (primaryHangsUp ? false : primaryStops ? cancelDenied : sendDenied) ? null : (
+            {hidePrimary ? null : (
               <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled} portal>
                 <button
                   type="button"
@@ -689,10 +678,26 @@ export const InputBar = memo(function InputBar({
                   ) : primaryContinues ? (
                     <IconTriangleRightFillRegular size={16} className={css.continueIcon} />
                   ) : (
-                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                      <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden>
+                      <path d="M12 19V5.5M6.5 11 12 5.5 17.5 11" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
                   )}
+                </button>
+              </Tooltip>
+            )}
+            {interruptible && !cancelDenied && (
+              <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
+                <button
+                  type="button"
+                  className={clsx(css.primary, css.stop)}
+                  aria-label={t('input.stop')}
+                  disabled={stopAction === undefined}
+                  onMouseDown={keepFocus}
+                  onClick={stopAction}
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
+                  </svg>
                 </button>
               </Tooltip>
             )}

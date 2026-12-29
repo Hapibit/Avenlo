@@ -171,10 +171,10 @@ export function apply(ctx: Context): void {
       getSnapshot: () => tabs.get('browser') !== undefined,
       subscribe: listener => tabs.subscribe(listener),
     }
-    scope.slots.inject('settings.general.group.interaction.item', () => scope.slots.register({
-      name: 'settings.general.group.interaction.item',
+    scope.slots.inject('settings.general.item', () => scope.slots.register({
+      name: 'settings.general.item',
       id: 'link-opening',
-      order: 10,
+      order: 17,
       locale: NS,
       inject: (): LinkOpeningRowInjected => ({
         hooks: { linkOpening, browserAvailable },
@@ -198,8 +198,8 @@ export function apply(ctx: Context): void {
     children: { 'conversation.chat.user.images': { kind: 'single', scope: 'session' } },
   }, UserContent)
 
-  ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
-    name: 'settings.general.group.display.item',
+  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+    name: 'settings.general.item',
     id: 'performance-usage',
     order: 30,
     locale: NS,
@@ -209,8 +209,8 @@ export function apply(ctx: Context): void {
     }),
   }, PerformanceUsageRow))
 
-  ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
-    name: 'settings.general.group.display.item',
+  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+    name: 'settings.general.item',
     id: 'transcript-view',
     order: 12,
     locale: NS,
@@ -318,6 +318,21 @@ export function apply(ctx: Context): void {
               .catch(() => {
                 // Fork or child-title failure leaves the source view unchanged.
               })
+          },
+          resendPrompt: async (text) => {
+            const trimmed = text.trim()
+            if (trimmed.length === 0) return false
+            if (ctx.get('workspaces')?.list.getSnapshot().archivedSessionIds.includes(sessionId) === true) return false
+            const result = await session.prompt([{ type: 'text', text: trimmed }], 'queue')
+            return result.ok
+          },
+          editPrompt: (text) => {
+            if (ctx.get('workspaces')?.list.getSnapshot().archivedSessionIds.includes(sessionId) === true) return false
+            const input = ctx.get('conversation')?.input.for(binding.ctx)
+            if (input === undefined) return false
+            input.setDraft(text)
+            input.focus()
+            return true
           },
         }
       },

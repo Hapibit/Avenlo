@@ -284,20 +284,21 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       await vi.waitFor(() => {
         expect(container.textContent).toContain(zh.fileVectorized)
       })
-      // Single restrained Advanced options <details> wraps search verification, workspace scope, and engine settings.
-      expect(container.querySelectorAll('details')).toHaveLength(1)
+      // Workspace scope stays in the main flow; the engine settings keep their own folded disclosure.
       const search = container.querySelector<HTMLInputElement>('input[type="search"]')
       const filesSection = container.querySelector<HTMLElement>(`section[aria-label="${zh.fileDetails}"]`)
-      const advancedSummary = [...container.querySelectorAll('summary')].find(el => el.textContent?.includes(zh.engineSectionHeading))
-      assert(search && filesSection && advancedSummary)
+      const engines = [...container.querySelectorAll('summary')].find(el => el.textContent === zh.engineSectionHeading)
+      assert(search && filesSection && engines)
       const upload = container.querySelector('input[type="file"]')
-      const advancedDisclosure = advancedSummary.closest('details')
-      assert(upload && advancedDisclosure)
-      expect(upload.compareDocumentPosition(filesSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-      expect(filesSection.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-      expect(advancedDisclosure.open).toBe(false)
-      await act(async () => { advancedSummary.click() })
-      expect(advancedDisclosure.open).toBe(true)
+      const diagnostics = search.closest('details')
+      const diagnosticsSummary = diagnostics?.querySelector('summary')
+      assert(upload && diagnostics && diagnosticsSummary)
+      expect(upload.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(diagnostics.open).toBe(false)
+      await act(async () => { diagnosticsSummary.click() })
+      expect(diagnostics.open).toBe(true)
+      expect(search.compareDocumentPosition(filesSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(engines.closest('details')?.open).toBe(false)
       await setInputValue(search, 'needle')
       await act(async () => { search.form?.requestSubmit() })
       expect(vi.mocked(libraries.searchLibrary).mock.calls[0]?.slice(0, 2)).toEqual([lib1Id, 'needle'])
@@ -311,7 +312,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       expect(container.textContent).toContain(zh.workspaceScopeSectionHint)
       expect(container.textContent?.split(zh.workspaceScopeSectionHint).length).toBe(2)
 
-      // Toggle second library checkbox ON inside the unified Advanced options disclosure.
+      // Toggle second library checkbox ON inside the workspace scope disclosure.
       const checkboxes = [...container.querySelectorAll<HTMLInputElement>('section[aria-label="' + zh.libraryAttachedTitle + '"] input[type="checkbox"]')]
       expect(checkboxes.length).toBeGreaterThanOrEqual(2)
       const secondBox = checkboxes[1]
@@ -2061,32 +2062,21 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     assert(capsuleBtn)
     await act(async () => { capsuleBtn.click() })
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-avenlo-kb-errors-overflow]')).not.toBeNull()
+      expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
     })
 
     const dialog = document.body.querySelector('[role="dialog"]')!
-    const overflow = dialog.querySelector('[data-avenlo-kb-errors-overflow]')!
-    expect(overflow.textContent).toContain('还有 3 个错误文件未显示')
     expect(dialog.querySelectorAll('ul li code')).toHaveLength(10)
+    expect(dialog.querySelector('[data-avenlo-kb-errors-overflow]')).toBeNull()
 
-    const overflowManageBtn = [...overflow.querySelectorAll('button')]
-      .find(btn => btn.textContent === zh.indexErrorsManageInSettings)
-    assert(overflowManageBtn)
-    await act(async () => { overflowManageBtn.click() })
-    expect(openSettings).toHaveBeenCalledTimes(1)
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
-
-    await act(async () => { capsuleBtn.click() })
-    await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-avenlo-kb-open-settings]')).not.toBeNull()
-    })
+    expect(document.body.querySelector('[data-avenlo-kb-open-settings]')).not.toBeNull()
     expect(document.body.querySelector('[data-avenlo-kb-global-manage]')).toBeNull()
-    expect(document.body.querySelector('[role="dialog"]')?.textContent).not.toContain(zh.ocrEmpty)
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(zh.ocrEmpty)
     const openSettingsBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-open-settings]')
     assert(openSettingsBtn)
     expect(openSettingsBtn.textContent).toBe(zh.quickManageSettings)
     await act(async () => { openSettingsBtn.click() })
-    expect(openSettings).toHaveBeenCalledTimes(2)
+    expect(openSettings).toHaveBeenCalledTimes(1)
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
 
     await act(async () => {
@@ -2104,10 +2094,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     })
     await act(async () => { capsuleBtn.click() })
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-avenlo-kb-errors-overflow]')).not.toBeNull()
+      expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
     })
     const readonlyDialog = document.body.querySelector('[role="dialog"]')!
-    expect(readonlyDialog.textContent).toContain('还有 3 个错误文件未显示')
     expect(readonlyDialog.querySelector('[data-avenlo-kb-errors-overflow] button')).toBeNull()
     expect(readonlyDialog.querySelector('[data-avenlo-kb-open-settings]')).toBeNull()
     expect(readonlyDialog.querySelector('[data-avenlo-kb-global-manage]')).toBeNull()

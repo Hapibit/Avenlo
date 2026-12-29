@@ -1,4 +1,4 @@
-import { memo, useCallback, useState, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, type ChangeEvent, type ComponentProps, type ReactNode, type RefObject } from 'react'
 import {
   Button,
   Input,
@@ -32,7 +32,7 @@ import {
   type LocalVoiceDiscoveryCapabilityTag,
 } from './LiveLocalDiscoveryBox.js'
 import css from './LiveSettings.module.css'
-import { LiveAdvancedConnectionDrawer, LiveSettingsConnectionShell } from './LiveSettingsConnectionShell.tsx'
+import { LiveSettingsConnectionShell } from './LiveSettingsConnectionShell.tsx'
 
 /** 本地化文案翻译函数类型。 */
 export type VoiceTranslateFn = PropsLocale<'liveVoice'>['t']
@@ -467,7 +467,7 @@ export function VoiceTextField(props: {
   readonly value: string
   readonly onValueChange: (next: string) => void
 } & Omit<ComponentProps<typeof Input>, 'id' | 'aria-label' | 'value' | 'onChange' | 'ref'>) {
-  const { id, label, hint, error, inputRef, value, onValueChange, className, ...inputProps } = props
+  const { id, label, hint, error, inputRef, value, onValueChange, ...inputProps } = props
   const handleChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     onValueChange(event.target.value)
   }, [onValueChange])
@@ -478,7 +478,6 @@ export function VoiceTextField(props: {
         ref={inputRef}
         id={id}
         aria-label={label}
-        className={className === undefined ? css.fieldInput : `${css.fieldInput} ${className}`}
         value={value}
         onChange={handleChange}
         {...inputProps}
@@ -627,10 +626,6 @@ export interface LiveSettingsConnectionSectionProps {
  */
 export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectionSection(props: LiveSettingsConnectionSectionProps) {
   const { t } = props
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const handleToggleAdvanced = useCallback(() => {
-    setAdvancedOpen(current => !current)
-  }, [])
   const formatLocalDiscovery = useCallback(
     (key: Parameters<VoiceTranslateFn>[0], params?: Record<string, string | number>) => formatMessage(t, key, params),
     [t],
@@ -673,7 +668,6 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
           value={props.region}
           options={regionOptions}
           disabled={locked}
-          triggerClassName={css.regionSelectTrigger}
           onChange={props.onRegionChange}
         />
       </div>
@@ -734,49 +728,51 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
             />
           </div>
 
-          <div className={css.formGridThree}>
-            <VoiceTextField
-              id="live-openai-asr-model"
-              label={props.t('settings.openai.asrModel')}
-              placeholder={props.t('settings.openai.asrModelPlaceholder')}
-              spellCheck={false}
-              disabled={locked}
-              value={props.openaiAsrModel}
-              onValueChange={props.onOpenaiAsrModelChange}
-            />
-            <VoiceTextField
-              id="live-openai-tts-model"
-              label={props.t('settings.openai.ttsModel')}
-              placeholder={props.t('settings.openai.ttsModelPlaceholder')}
-              spellCheck={false}
-              disabled={locked}
-              value={props.openaiTtsModel}
-              onValueChange={props.onOpenaiTtsModelChange}
-            />
-            <VoiceTextField
-              id="live-openai-tts-voice"
-              label={props.t('settings.openai.ttsVoice')}
-              placeholder={props.t('settings.openai.ttsVoicePlaceholder')}
-              spellCheck={false}
-              disabled={locked}
-              value={props.openaiTtsVoice}
-              onValueChange={props.onOpenaiTtsVoiceChange}
-            />
-          </div>
-
-          <div className={css.actionRow}>
-            <p className={css.fieldHint}>{props.t('settings.openai.ttsVoiceHint')}</p>
-            {props.onTestOpenaiPreview !== undefined && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
-                onClick={props.onTestOpenaiPreview}
-              >
-                {props.t(props.testingOpenaiPreview === true ? 'settings.openai.testingPreview' : 'settings.openai.testPreview')}
-              </Button>
-            )}
-          </div>
+          <details className={css.studioDrawer}>
+            <summary>{props.t('settings.openai.advanced')}</summary>
+            <div className={css.formGridThree}>
+              <VoiceTextField
+                id="live-openai-asr-model"
+                label={props.t('settings.openai.asrModel')}
+                placeholder={props.t('settings.openai.asrModelPlaceholder')}
+                spellCheck={false}
+                disabled={locked}
+                value={props.openaiAsrModel}
+                onValueChange={props.onOpenaiAsrModelChange}
+              />
+              <VoiceTextField
+                id="live-openai-tts-model"
+                label={props.t('settings.openai.ttsModel')}
+                placeholder={props.t('settings.openai.ttsModelPlaceholder')}
+                spellCheck={false}
+                disabled={locked}
+                value={props.openaiTtsModel}
+                onValueChange={props.onOpenaiTtsModelChange}
+              />
+              <VoiceTextField
+                id="live-openai-tts-voice"
+                label={props.t('settings.openai.ttsVoice')}
+                placeholder={props.t('settings.openai.ttsVoicePlaceholder')}
+                spellCheck={false}
+                disabled={locked}
+                value={props.openaiTtsVoice}
+                onValueChange={props.onOpenaiTtsVoiceChange}
+              />
+            </div>
+            <div className={css.actionRow}>
+              <p className={css.fieldHint}>{props.t('settings.openai.ttsVoiceHint')}</p>
+              {props.onTestOpenaiPreview !== undefined && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
+                  onClick={props.onTestOpenaiPreview}
+                >
+                  {props.t(props.testingOpenaiPreview === true ? 'settings.openai.testingPreview' : 'settings.openai.testPreview')}
+                </Button>
+              )}
+            </div>
+          </details>
 
           {props.onScanLocalVoice !== undefined && (
             <LiveLocalDiscoveryBox
@@ -799,24 +795,7 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
         </>
       ) : (
         <>
-          <VoiceTextField
-            inputRef={props.apiKeyInputRef}
-            id="live-connection-key"
-            label={props.t('settings.provider.apiKey')}
-            autoComplete="new-password"
-            placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
-            type="password"
-            disabled={locked}
-            value={props.apiKey}
-            onValueChange={props.onApiKeyChange}
-          />
-          <LiveAdvancedConnectionDrawer
-            open={advancedOpen}
-            locked={locked}
-            toggleLabel={props.t('settings.connection.advancedToggle')}
-            hint={props.t('settings.connection.advancedHint')}
-            onToggle={handleToggleAdvanced}
-          >
+          <div className={css.formGrid}>
             <VoiceTextField
               id="live-connection-workspace"
               label={props.t('settings.connection.workspace')}
@@ -827,8 +806,22 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
               value={props.workspaceId}
               onValueChange={props.onWorkspaceIdChange}
             />
+            <VoiceTextField
+              inputRef={props.apiKeyInputRef}
+              id="live-connection-key"
+              label={props.t('settings.provider.apiKey')}
+              autoComplete="new-password"
+              placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
+              type="password"
+              disabled={locked}
+              value={props.apiKey}
+              onValueChange={props.onApiKeyChange}
+            />
+          </div>
+          <details className={css.studioDrawer}>
+            <summary>{props.t('settings.provider.advanced')}</summary>
             {regionAndAddressFields}
-          </LiveAdvancedConnectionDrawer>
+          </details>
         </>
       )}
 
@@ -861,6 +854,14 @@ export const LiveSettingsConnectionSection = memo(function LiveSettingsConnectio
           </span>
         )}
         {props.providerNotice.length > 0 && <span className={css.statusText} role="status">{props.providerNotice}</span>}
+        {!isOpenAi && (
+          <a
+            className={css.inlineLink}
+            href="https://bailian.console.aliyun.com"
+            target="_blank"
+            rel="noreferrer"
+          >{props.t('settings.connection.openConsole')}</a>
+        )}
       </div>
     </>
   )

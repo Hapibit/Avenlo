@@ -43,7 +43,7 @@ A composer offers a target when it is visible, shows its draft for editing, and 
 
 ### Sent file and folder mentions
 
-In sent messages, queued rows, and local echoes, an `@path` or `@"path"` token renders as a file or folder reference only after the Session's filesystem confirms the path exists. Until then, and for a path that does not exist, such as a hand-typed `@notes`, the original text stays verbatim; email addresses never match. A candidate picked and sent in the same Session during one page load counts as confirmed, so its echo shows the reference immediately.
+In sent messages, queued rows, and local echoes, an `@path` or `@"path"` token renders immediately as a file or folder reference chip; email addresses never match. Interactive file chips open the file in the Sidebar, and a navigation failure keeps the reference visible with a local retry/close dialog. Folder chips remain labels.
 
 ### Failure behavior
 
@@ -77,7 +77,7 @@ Each composer registers its card through a `conversation.input.overlay` entry, a
 
 File picks preserve the natural text defined by the shared `@path` grammar, with the absolute path, as the hidden serialized and clipboard form. Session picks use the canonical `@[label](dsh-session:…)` mention; serialization never reconstructs identity from the visible title.
 
-The plugin also registers file and folder matchers with [UserText](../ui-conversation/README.md#sent-user-text) and owns their `conversation.user.text.node` renderers. Each query returns the next complete candidate reference at an original-text offset without file discovery; the shared evaluator resolves overlaps by source position. Both node renderers subscribe to a Session-bound `pathPresence` keyed Hook backed by `workspaceFiles/stat`: a stat result or a `workspace-file/not-regular-file` failure (a directory, a symbolic link whatever it points to, or another non-regular entry) confirms the path, `workspace-file/not-found` rejects it, and any other failure leaves it unconfirmed for the next subscriber to retry. The plugin owns these answers, keeps one per Session and path, and aborts outstanding stats on disposal; a settling pick records its path as confirmed. Presence does not read the [`file` resource](../../api/workspace-files/README.md) through `useResource`: that provider keeps one Host change subscription open per Session and path while a reader is mounted, and a mention needs a single answer. Interactive file nodes also receive a Session-bound `openFile` injection; navigation failures keep the reference visible and offer a local retry/close dialog. Folder nodes remain labels.
+The plugin also registers file and folder matchers with [UserText](../ui-conversation/README.md#sent-user-text) and owns their `conversation.user.text.node` renderers. Each query returns the next complete candidate reference at an original-text offset without file discovery; the shared evaluator resolves overlaps by source position. File nodes render a `ReferenceChip` immediately and receive a Session-bound `openFile` injection; navigation failures keep the reference visible and offer a local retry/close dialog. Folder nodes render labels. File chips also open the shared file context menu, resolving the mention against the Session's local working directory.
 
 </details>
 
@@ -113,11 +113,10 @@ These limits define when the reference source cannot help; they are current pack
 
 - **Candidate failure is intentionally quiet** — one unavailable or failed Remote discovery call yields no rows for that domain. A session-reference preparation failure occurs after prompt acceptance and terminates that agent turn.
 - **No browser-side file scan** — Web completion requires a mounted Host `ctx.fileReferences` provider; the browser cannot fall back to its own filesystem.
-- **Sent references do not follow file changes** — a path's confirmed or missing answer lasts for the page load; creating or removing the path later changes how its mentions render only after reload.
 - **Hand-typed relative mentions follow the Session's directory** — an `@relative/path` typed by hand, or sent before picks carried absolute paths, is read from the Session's current working directory; after that directory changes it names another file or none.
 - **A Session drop needs a visible composer** — while a narrow window shows the Session list as a drawer over the conversation, its mask covers the composers and they offer no target. Targets keep the rectangles measured when the drag starts.
 - **Session search remains metadata-only** — discovery filters session id, cwd, and the latest log-backed title through `ctx.sessionReferenceResolver`; message bodies and full transcripts are not searched.
-- **Remote execution-host file access and preview** — settled `@` picks resolve against the Session's selected execution host (`session.executionWorkingDirectory()`), while `pathPresence` (`workspaceFiles/stat`), sidebar preview opening, and the **Add to chat** file context menu currently follow the Session's local working directory and the `workspaceFiles` backend.
+- **Remote execution-host file access and preview** — settled `@` picks resolve against the Session's selected execution host (`session.executionWorkingDirectory()`), while sidebar preview opening and the **Add to chat** file context menu currently follow the Session's local working directory and the `workspaceFiles` backend.
 
 <a id="dev-note"></a>
 ### Dev Note

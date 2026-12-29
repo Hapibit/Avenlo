@@ -5,10 +5,9 @@
   box-sizing: border-box;
   width: 200px;
   max-width: calc(100vw - 16px);
-  max-height: calc(100dvh - 16px);
+  max-height: calc(100vh - 16px);
   padding: 4px;
   overflow-y: auto;
-  overscroll-behavior: contain;
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
@@ -45,11 +44,7 @@
   cursor: pointer;
 }
 
-.item:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -1px;
-}
+.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
 
 .itemIcon {
   display: inline-flex;
@@ -88,8 +83,4 @@
 @media (hover: hover) and (pointer: fine) {
   .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
-
-@media (pointer: coarse) {
-  .item,
-  .labelInput { min-height: 44px; }
-}
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

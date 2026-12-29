@@ -8,3 +8,4 @@
 
 .word { display: inline-block; will-change: transform, opacity; }
 .ghost { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

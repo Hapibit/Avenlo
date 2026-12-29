@@ -23,7 +23,6 @@ import {
 } from './web-pet-carrier-bubble-dom.ts'
 import {
   getRightbarAvoidanceWidthFromDom,
-  hasOpenGraphWorkbenchFromDom,
   isSplitPaneAvoidanceActive,
 } from './web-pet-carrier-geometry.ts'
 import { getComposerAvoidanceRect, resolveBubblePlacement } from './web-pet-carrier-layout.ts'
@@ -163,7 +162,6 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
         leftSidebarWidth,
         viewportWidth,
         splitCompact: parent.dataset.splitCompact === 'true',
-        hasOpenGraphWorkbench: hasOpenGraphWorkbenchFromDom(),
       })
     if (splitPaneActive && isNonInteractiveBubble()) {
       bubble.dataset.splitSuppressed = 'true'

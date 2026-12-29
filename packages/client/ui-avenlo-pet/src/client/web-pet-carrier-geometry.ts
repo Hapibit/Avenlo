@@ -51,27 +51,6 @@ function readDomElementWidth(element: HTMLElement | null): number {
   return parsePxValue(element.style.width)
 }
 
-/** Whether a visible Execution Graph workbench pane is mounted in the DOM. */
-export function hasOpenGraphWorkbenchFromDom(): boolean {
-  if (typeof document === 'undefined' || isCompactMobileViewport()) return false
-  const graphs = document.querySelectorAll<HTMLElement>('[data-avenlo-execution-graph]')
-  for (const graph of graphs) {
-    if (graph.hasAttribute('hidden') || graph.closest('[hidden]') !== null) continue
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const computed = window.getComputedStyle(graph)
-      if (computed.display === 'none' || computed.visibility === 'hidden') continue
-    }
-    const rightPanel = graph.closest<HTMLElement>('[data-sidebar-right-panel]')
-    if (rightPanel !== null) {
-      if (rightPanel.getAttribute('data-sidebar-right-panel') === 'fullscreen') continue
-      if (!isTruthyDomAttr(rightPanel, 'data-sidebar-right-open')) continue
-      return true
-    }
-    if (readDomElementWidth(graph) > 0) return true
-  }
-  return false
-}
-
 /** Measure the currently visible non-fullscreen right sidebar width from the DOM. */
 export function getRightbarAvoidanceWidthFromDom(): number {
   if (typeof document === 'undefined' || isCompactMobileViewport()) return 0
@@ -96,30 +75,23 @@ export function getRightbarAvoidanceWidthFromDom(): number {
   const colWidth = readDomElementWidth(col)
   if (colWidth > 0) return Math.round(colWidth)
   if (activePanel !== null) return Math.round(readDomElementWidth(activePanel))
-  const graph = document.querySelector<HTMLElement>('[data-avenlo-execution-graph]')
-  if (graph !== null && graph.closest('[hidden]') === null) {
-    const graphWidth = readDomElementWidth(graph)
-    const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
-    if (graphWidth > 0 && graphWidth < vw * 0.85) return Math.round(graphWidth)
-  }
   return 0
 }
 
 /**
  * Whether split-pane avoidance should suppress passive bubbles and keep the pet tucked to a safe edge.
- * Triggers when a right split-pane/drawer narrows the main conversation column or hosts the graph workbench.
+ * Triggers when a right split-pane/drawer narrows the main conversation column.
  */
 export function isSplitPaneAvoidanceActive(params: {
   readonly rightbarWidth: number
   readonly leftSidebarWidth: number
   readonly viewportWidth: number
   readonly splitCompact?: boolean | undefined
-  readonly hasOpenGraphWorkbench?: boolean | undefined
 }): boolean {
   if (isCompactMobileViewport()) return false
   const rightW = Number.isFinite(params.rightbarWidth) ? Math.max(0, params.rightbarWidth) : 0
   if (rightW <= 0) return false
-  if (params.splitCompact === true || params.hasOpenGraphWorkbench === true) return true
+  if (params.splitCompact === true) return true
   const leftW = Number.isFinite(params.leftSidebarWidth) ? Math.max(0, params.leftSidebarWidth) : 0
   const vw = Number.isFinite(params.viewportWidth) && params.viewportWidth > 0 ? params.viewportWidth : 1280
   return vw - leftW - rightW < SPLIT_PANE_MAIN_WIDTH_THRESHOLD

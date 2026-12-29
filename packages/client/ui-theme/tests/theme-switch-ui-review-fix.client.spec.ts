@@ -103,12 +103,12 @@ describe('V-03 theme switching transition guard', () => {
     expect(baseCss).toMatch(pattern)
   })
 
-  it('removes color/background transitions from AppearanceRow .themeCube and respects reduced motion', () => {
+  it('restores the AppearanceRow .themeCube transitions while theme switching and reduced motion freeze them', () => {
     const themeCubeBody = /\.themeCube\s*\{([^}]*)\}/.exec(appearanceCss)?.[1] ?? ''
     const cubeTransition = /transition:\s*([^;]+);/.exec(themeCubeBody)?.[1]?.trim()
-    expect(cubeTransition).toBe('transform 110ms cubic-bezier(0.22, 1, 0.36, 1)')
-    expect(cubeTransition).not.toContain('background-color')
-    expect(cubeTransition).not.toContain('color')
+    expect(cubeTransition).toBe(
+      'background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out',
+    )
 
     expect(appearanceCss).toMatch(
       /:global\(html\[data-theme-switching\]\)\s+\.themeCube\s*\{\s*transition:\s*none;\s*\}/,

@@ -1,8 +1,8 @@
 - banner:
   - navigation "Session hierarchy": Use cua_run_code to select test.fixture,
   - text: Standard mode
-  - button "Session panel"
-  - button "More actions"
+  - button "Graph"
+  - button "Hide summary card" [expanded] [pressed]
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
@@ -10,14 +10,14 @@
   - button "More conversation views"
 - text: Use cua_run_code to select test.fixture, retain its application and window objects, click Increment, and capture the window. In a second call reuse those objects and a retained counter, increment again, and report the observed count and available program tools. {{clock}}
 - button "Copy"
+- button "Edit and resend"
 - status: Completed
 - button "Completed in {{duration}}" [expanded]
 - button "Called tools and ran code" [expanded]
 - button "Context injection runtime-context"
 - button "Context injection skill-catalog"
 - button "Context injection time-context"
-- button "Computer use ×6 Select and capture the fixture window" [expanded]
-- button "Source code" [expanded]
+- button "Code" [expanded]
 - text: typescript
 - button "Wrap lines" [pressed]
 - button "Copy"
@@ -34,8 +34,7 @@
   - img "Image"
 - button "Inspect"
 - button "Context injection cua-held-inputs CUA inputs remain held"
-- button "Computer use ×7 Reuse the retained application and window" [expanded]
-- button "Source code"
+- button "Code"
 - button "Release key W"
 - button "Read window changes"
 - button "Click"
@@ -46,13 +45,33 @@
 - button "Context injection cua-held-inputs CUA inputs remain held"
 - paragraph: "The retained application and window report Count: 2. The counter persisted across calls, and the program exposes only tools.cua. The screenshot was attached after the first call."
 - button "Copy"
-- button "Good response"
-- button "Bad response"
+- button "Regenerate"
 - button "Branch into a new conversation"
 - text: {{clock}}
 - textbox "Message or run a task, / commands, @ files or sessions"
 - button "Add files or run commands"
 - 'button "Access mode, current: Workspace Write"': Workspace Write
 - button "Select model, current DeepSeek-V4-Flash-Vision-Exp, reasoning effort high": DeepSeek-V4-Flash-Vision-Exp high
+- button "Start Avenlo voice call"
+- status
 - button "Send message" [disabled]
 - button "1 turns 3 steps"
+- complementary "Summary card":
+  - region "Outputs":
+    - heading "Outputs" [level=3]
+    - button "Open workspace files"
+    - paragraph: No output files yet
+  - region "Subagents":
+    - heading "Subagents" [level=3]
+    - paragraph: No subagents
+  - region "Memory":
+    - heading "Memory" [level=3]
+    - button "Add memory"
+    - button "0 recalled · 0 written"
+  - region "Sources":
+    - heading "Sources" [level=3]
+    - paragraph: No sources yet
+  - region "Knowledge base":
+    - heading "Knowledge base" [level=3]
+    - button "Open knowledge base"
+    - button "Manage workspace knowledge"

@@ -747,22 +747,22 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
   }), [])
 
   return <>
-    <section className={css.flatSection} aria-label={t('growth')}>
-      <div className={css.cardHead}>
-        <div className={css.cardTitleGroup}>
-          <h3 className={css.sectionTitle}>{t('growth')}</h3>
-          <span className={css.hint}>{t('growthHint')}</span>
+    <details className={css.detailsCard}>
+      <summary>{t('growth')}</summary>
+      <section className={css.detailsBody} aria-label={t('growth')}>
+        <div className={css.cardHead}>
+          <div className={css.cardTitleGroup}>
+            <span className={css.hint}>{t('growthHint')}</span>
+          </div>
+          <div className={css.cardActions}>
+            <Switch
+              label={t('growthEnabled')}
+              checked={data.growth.enabled}
+              disabled={!ready}
+              onChange={handlers.onGrowthEnabledChange}
+            />
+          </div>
         </div>
-        <div className={css.cardActions}>
-          <Switch
-            label={t('growthEnabled')}
-            checked={data.growth.enabled}
-            disabled={!ready}
-            onChange={handlers.onGrowthEnabledChange}
-          />
-        </div>
-      </div>
-      <div className={css.sectionBody}>
         {feedbackScope === 'growth' && feedback !== null && <p role={failed ? 'alert' : 'status'} className={css.feedback}>
           {t(feedback)}{failureDetail !== null && formatPetFailureDetail(failureDetail, t(feedback)) !== null && <span data-pet-failure-detail=""> {formatPetFailureDetail(failureDetail, t(feedback))}</span>}
         </p>}
@@ -840,14 +840,12 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
             )}
           </div>
         </form>
-      </div>
-    </section>
+      </section>
+    </details>
 
-    <section className={css.flatSection} aria-label={t('importTitle')}>
-      <div className={css.sectionHeader}>
-        <h3 className={css.sectionTitle}>{t('importTitle')}</h3>
-      </div>
-      <div className={css.sectionBody}>
+    <details className={css.detailsCard}>
+      <summary>{t('importTitle')}</summary>
+      <div className={css.detailsBody}>
         <div className={css.form}>
           <div className={css.fileField}>
             <label>
@@ -972,15 +970,14 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
           >
             {t('applyAppearance')}
           </Button>
+          {listCustomAppearances !== undefined && removeCustomAppearance !== undefined
+            && (customAppearances !== null || libraryFailed) && (
+            <Button size="sm" variant="outline" disabled={!ready} onClick={handlers.onRefreshCustomAppearances}>
+              {t(customAppearances === null ? 'retry' : 'refreshCustomAppearances')}
+            </Button>
+          )}
         </div>
         {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && <>
-          {(customAppearances !== null || libraryFailed) && (
-            <div className={css.toolbar}>
-              <Button size="sm" variant="outline" disabled={!ready} onClick={handlers.onRefreshCustomAppearances}>
-                {t(customAppearances === null ? 'retry' : 'refreshCustomAppearances')}
-              </Button>
-            </div>
-          )}
           {customAppearances !== null && (customAppearances.length === 0 ? <p className={css.hint}>{t('noCustomAppearances')}</p>
             : <ul className={css.stages}>
               {customAppearances.map(entry => (
@@ -999,6 +996,6 @@ export const PetAppearanceSection = memo(function PetAppearanceSection({
             </ul>)}
         </>}
       </div>
-    </section>
+    </details>
   </>
 })

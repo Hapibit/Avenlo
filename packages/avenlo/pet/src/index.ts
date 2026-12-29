@@ -676,12 +676,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       void ctx.inject(['avenloMemoryDigest'], (digestCtx) => {
         const digestObj = readMemoryDigestService(digestCtx)
         if (digestObj === undefined) return
+        const runTick = (origin: string): void => {
+          void proactiveEngine.evaluateTick().catch((error: unknown) => {
+            console.warn(`pet: proactive ${origin} tick failed:`, error instanceof Error ? error.message : String(error))
+          })
+        }
         if (!lifetime.signal.aborted) {
-          scheduleDeferredPostBoot(() => { void proactiveEngine.evaluateTick() })
+          scheduleDeferredPostBoot(() => { runTick('post-boot') })
         }
         if (typeof digestObj.subscribe === 'function') {
           const unsubscribe = digestObj.subscribe(() => {
-            if (!lifetime.signal.aborted) void proactiveEngine.evaluateTick()
+            if (!lifetime.signal.aborted) runTick('digest')
           })
           if (typeof unsubscribe === 'function') {
             digestCtx.effect(() => () => { unsubscribe() })

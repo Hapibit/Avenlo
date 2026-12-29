@@ -1,7 +1,7 @@
 /** Proactive chat, companion vibe presets, voice broadcast, automatic whisper, and hotkey controls. */
-import { memo, useEffect, useMemo, useRef, type ChangeEvent, type KeyboardEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react'
 import { isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PetOrganizeUserRules, PetProfile, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
@@ -239,7 +239,16 @@ export const PetProactiveSection = memo(function PetProactiveSection({
   const [minDraft, setMinDraft] = usePetDraft<string | null>(petId, null)
   const [maxDraft, setMaxDraft] = usePetDraft<string | null>(petId, null)
   const [warehouseDraft, setWarehouseDraft] = usePetDraft<string | null>(petId, null)
+  const shouldForceIntervalOpen = currentIntervalEdit !== null || !validAutomaticInterval
+  const prevForceIntervalOpenRef = useRef(shouldForceIntervalOpen)
+  const [intervalOpen, setIntervalOpen] = useState(shouldForceIntervalOpen)
   const warehouseComposingRef = useRef(false)
+  useEffect(() => {
+    if (shouldForceIntervalOpen && !prevForceIntervalOpenRef.current) {
+      setIntervalOpen(true)
+    }
+    prevForceIntervalOpenRef.current = shouldForceIntervalOpen
+  }, [shouldForceIntervalOpen])
   useEffect(() => {
     if (currentIntervalEdit === null) {
       if (minDraft !== null) setMinDraft(null)
@@ -519,28 +528,26 @@ export const PetProactiveSection = memo(function PetProactiveSection({
     },
   }), [])
 
-  const desktopOnlyDisabled = !ready || isWebCarrier === true
-
   return <>
     <div className={css.settingItem}>
-      <div className={css.switchRow}>
+      <div className={css.settingRow}>
         <div className={css.settingMeta}>
-          <span className={css.switchTitle}>{t('proactiveChatFeature')}</span>
+          <Checkbox
+            label={t('proactiveChatFeature')}
+            checked={activePreset === 'focus-silent' ? false : (currentProactive?.enabled ?? true)}
+            disabled={!ready || activePreset === 'focus-silent'}
+            onChange={handlers.onProactiveChatChange}
+          />
           <small className={css.hint}>{t('proactiveChatHint')}</small>
         </div>
-        <Switch
-          label={t('proactiveChatFeature')}
-          checked={activePreset === 'focus-silent' ? false : (currentProactive?.enabled ?? true)}
-          disabled={!ready || activePreset === 'focus-silent'}
-          onChange={handlers.onProactiveChatChange}
-        />
       </div>
       <div className={css.subPanel}>
         <div className={css.settingMeta}>
           <span className={css.fieldLabel}>{t('vibePresetLabel')}</span>
           <fieldset
-            className={css.vibeSegmentWell}
+            className={css.petTabs}
             aria-label={t('vibePresetLabel')}
+            style={{ margin: 0, padding: 0, border: 0, minInlineSize: 0 }}
           >
             {VIBE_PRESET_ITEMS.map(({ preset, labelKey }) => {
               const activeVibe = activePreset === preset
@@ -548,7 +555,7 @@ export const PetProactiveSection = memo(function PetProactiveSection({
                 <button
                   key={preset}
                   type="button"
-                  className={css.vibeSegmentOption}
+                  className={activeVibe ? css.petTabActive : css.petTab}
                   aria-pressed={activeVibe}
                   disabled={!ready}
                   onClick={() => {
@@ -571,17 +578,14 @@ export const PetProactiveSection = memo(function PetProactiveSection({
             {t(VIBE_PRESET_ITEMS.find(item => item.preset === activePreset)?.descKey ?? 'vibeDescNormalBuddy')}
           </small>
         </div>
-        <div className={css.switchRow}>
-          <div className={css.settingMeta}>
-            <span className={css.switchTitle}>{t('proactiveVoiceEnabled')}</span>
-            <small className={css.hint}>{t(openSection === undefined ? 'voiceBroadcastHint' : 'pausedSpeechHint')}</small>
-          </div>
-          <Switch
+        <div className={css.settingMeta}>
+          <Checkbox
             label={t('proactiveVoiceEnabled')}
             checked={voiceEnabled}
             disabled={!ready || activePreset === 'focus-silent'}
             onChange={handlers.onProactiveVoiceChange}
           />
+          <small className={css.hint}>{t(openSection === undefined ? 'voiceBroadcastHint' : 'pausedSpeechHint')}</small>
         </div>
         {feedbackScope === 'proactive' && feedback !== null && (
           <p role={failed ? 'alert' : 'status'} className={css.feedback} data-tone={failed ? 'error' : undefined}>
@@ -592,33 +596,29 @@ export const PetProactiveSection = memo(function PetProactiveSection({
     </div>
 
     <div className={css.settingItem}>
-      <div className={css.switchRow}>
+      <div className={css.settingRow}>
         <div className={css.settingMeta}>
-          <span className={css.switchTitle}>{t('whisperFeature')}</span>
+          <Checkbox
+            label={t('whisperFeature')}
+            checked={savedAutomatic?.enabled ?? false}
+            disabled={!ready || (!validAutomaticInterval && savedAutomatic?.enabled !== true)}
+            onChange={handlers.onWhisperEnabledChange}
+          />
         </div>
-        <Switch
-          label={t('whisperFeature')}
-          checked={savedAutomatic?.enabled ?? false}
-          disabled={!ready || (!validAutomaticInterval && savedAutomatic?.enabled !== true)}
-          onChange={handlers.onWhisperEnabledChange}
-        />
       </div>
       <div className={css.subPanel}>
-        <div className={css.switchRow}>
-          <div className={css.broadcastLabelGroup}>
-            <span className={css.switchTitle}>{t('voiceBroadcast')}</span>
-            {openSection !== undefined && (
-              <button type="button" className={css.subtleActionBtn} onClick={() => { openSection(VOICE_SETTINGS_SECTION) }}>
-                {t('voiceBroadcastSettings')}
-              </button>
-            )}
-          </div>
-          <Switch
+        <div className={css.broadcastRow}>
+          <Checkbox
             label={t('voiceBroadcast')}
             checked={data.profile.voiceBroadcast ?? false}
             disabled={!ready}
             onChange={handlers.onVoiceBroadcastChange}
           />
+          {openSection !== undefined && (
+            <button type="button" className={css.inlineLinkBtn} onClick={() => { openSection(VOICE_SETTINGS_SECTION) }}>
+              {t('voiceBroadcastSettings')}
+            </button>
+          )}
         </div>
         {!validAutomaticInterval && <small role="alert" className={css.hint}>{t('whisperIntervalInvalid')}</small>}
         {feedbackScope === 'whisper' && feedback !== null && (
@@ -626,188 +626,178 @@ export const PetProactiveSection = memo(function PetProactiveSection({
             {t(feedback)}{visibleFailureDetail !== null && <span data-pet-failure-detail=""> {visibleFailureDetail}</span>}
           </p>
         )}
-        <div className={css.flatSubSection} data-invalid={!validAutomaticInterval || undefined}>
-          <span className={css.fieldLabel}>{t('whisperIntervalAdvanced')}</span>
-          <small className={css.hint}>{t('whisperScheduleHint')}</small>
-          <small className={css.hint}>{t('whisperManualHint')}</small>
-          <div className={css.fieldGrid}>
-            {([
-              {
-                id: `${fieldId}-whisper-min`,
-                labelKey: 'whisperMinimum',
-                min: 2,
-                max: 35790,
-                value: minDraft ?? String(automatic.minMinutes),
-                onChange: handlers.onWhisperMinChange,
-                onBlur: handlers.onWhisperMinBlur,
-              },
-              {
-                id: `${fieldId}-whisper-max`,
-                labelKey: 'whisperMaximum',
-                min: 3,
-                max: 35791,
-                value: maxDraft ?? String(automatic.maxMinutes),
-                onChange: handlers.onWhisperMaxChange,
-                onBlur: handlers.onWhisperMaxBlur,
-              },
-            ] as const).map(item => (
-              <label key={item.id} htmlFor={item.id} className={css.field}>
-                <span className={css.fieldLabel}>{t(item.labelKey)}</span>
-                <Input
-                  id={item.id}
-                  type="number"
-                  min={item.min}
-                  max={item.max}
-                  value={item.value}
-                  disabled={!ready}
-                  onChange={item.onChange}
-                  onBlur={item.onBlur}
-                />
-              </label>
-            ))}
+        <details
+          className={css.detailsCard}
+          open={intervalOpen}
+          onToggle={(event) => { setIntervalOpen(event.currentTarget.open) }}
+        >
+          <summary>{t('whisperIntervalAdvanced')}</summary>
+          <div className={css.detailsBody}>
+            <small className={css.hint}>{t('whisperScheduleHint')}</small>
+            <small className={css.hint}>{t('whisperManualHint')}</small>
+            <div className={css.fieldGrid}>
+              {([
+                {
+                  id: `${fieldId}-whisper-min`,
+                  labelKey: 'whisperMinimum',
+                  min: 2,
+                  max: 35790,
+                  value: minDraft ?? String(automatic.minMinutes),
+                  onChange: handlers.onWhisperMinChange,
+                  onBlur: handlers.onWhisperMinBlur,
+                },
+                {
+                  id: `${fieldId}-whisper-max`,
+                  labelKey: 'whisperMaximum',
+                  min: 3,
+                  max: 35791,
+                  value: maxDraft ?? String(automatic.maxMinutes),
+                  onChange: handlers.onWhisperMaxChange,
+                  onBlur: handlers.onWhisperMaxBlur,
+                },
+              ] as const).map(item => (
+                <label key={item.id} htmlFor={item.id} className={css.field}>
+                  <span className={css.fieldLabel}>{t(item.labelKey)}</span>
+                  <Input
+                    id={item.id}
+                    type="number"
+                    min={item.min}
+                    max={item.max}
+                    value={item.value}
+                    disabled={!ready}
+                    onChange={item.onChange}
+                    onBlur={item.onBlur}
+                  />
+                </label>
+              ))}
+            </div>
           </div>
-        </div>
+        </details>
       </div>
     </div>
 
-    {isWebCarrier !== true && <>
-      <section className={css.flatSection}>
-        <div className={css.sectionHeader}>
-          <h3 className={css.sectionTitle}>{t('voiceHotkeyLabel')}</h3>
-        </div>
-        <div className={css.sectionBody}>
-          <PetSelectMenu
-            label={t('voiceHotkeyLabel')}
-            value={activeHotkey}
-            options={hotkeyOptions}
-            disabled={desktopOnlyDisabled}
-            onChange={handlers.onVoiceHotkeyChange}
-          />
-          <small className={css.hint}>{t('voiceHotkeyHint')}</small>
-        </div>
-      </section>
+    <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier ? 'true' : undefined}>
+      <summary>
+        <span>{t('voiceHotkeyLabel')}</span>
+        {isWebCarrier && <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>}
+      </summary>
+      <div className={css.detailsBody}>
+        <PetSelectMenu
+          label={t('voiceHotkeyLabel')}
+          value={activeHotkey}
+          options={hotkeyOptions}
+          disabled={!ready}
+          onChange={handlers.onVoiceHotkeyChange}
+        />
+        <small className={css.hint}>{t('voiceHotkeyHint')}</small>
+      </div>
+    </details>
 
-      <section className={css.flatSection}>
-        <div className={css.sectionHeader}>
-          <h3 className={css.sectionTitle}>{t('desktopInteractionTitle')}</h3>
+    <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier ? 'true' : undefined}>
+      <summary>
+        <span>{t('desktopInteractionTitle')}</span>
+        {isWebCarrier && <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>}
+      </summary>
+      <div className={css.detailsBody}>
+        <div className={css.settingMeta}>
+          <Checkbox
+            label={t('ambientSightEnabled')}
+            checked={ambientSightEnabled}
+            disabled={!ready}
+            onChange={handlers.onAmbientSightChange}
+          />
+          <small className={css.hint}>{t('ambientSightHint')}</small>
+          <Checkbox
+            label={t('desktopWatchEnabled')}
+            checked={desktopWatchEnabled}
+            disabled={!ready}
+            onChange={handlers.onDesktopWatchChange}
+          />
+          <small className={css.hint}>{t('desktopWatchHint')}</small>
         </div>
-        <div className={css.sectionBody}>
+        <div className={css.subPanel}>
+          <label htmlFor={`${fieldId}-warehouse-dir`} className={css.field}>
+            <span className={css.fieldLabel}>{t('warehouseDirLabel')}</span>
+            <div className={css.toolbar}>
+              <Input
+                id={`${fieldId}-warehouse-dir`}
+                type="text"
+                value={warehouseDraft ?? savedWarehouseDir}
+                placeholder={t('warehouseDirPlaceholder')}
+                disabled={!ready}
+                onCompositionStart={handlers.onWarehouseCompositionStart}
+                onCompositionEnd={handlers.onWarehouseCompositionEnd}
+                onChange={handlers.onWarehouseChange}
+                onBlur={handlers.onCommitWarehouse}
+                onKeyDown={handlers.onWarehouseKeyDown}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!ready || warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir}
+                title={
+                  warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir
+                    ? t('disabledHintModifyPathToSave')
+                    : undefined
+                }
+                onClick={handlers.onCommitWarehouse}
+              >
+                {t('warehouseDirSave')}
+              </Button>
+            </div>
+            <small className={css.hint}>{t('warehouseDirHint')}</small>
+          </label>
+          <PetOrganizerRulesSection
+            petId={petId}
+            fieldId={fieldId}
+            ready={ready}
+            savedRules={currentDesktop?.organizeRules}
+            warehouseDir={warehouseDraft ?? savedWarehouseDir}
+            t={t}
+            failureDetail={feedbackScope === 'proactive' && failed && visibleFailureDetail !== null ? visibleFailureDetail : null}
+            onSaveRules={handlers.onSaveOrganizeRules}
+            {...pickDefined({ previewOrganizeFiles, previewOrganizePlan, organizeFiles, undoOrganizedEntry })}
+          />
+          <PetOrganizerLedgerSection
+            petId={petId}
+            fieldId={fieldId}
+            ready={ready}
+            warehouseDir={warehouseDraft ?? savedWarehouseDir}
+            t={t}
+            {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
+            {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
+            {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
+            {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
+            {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
+          />
           {([
             {
-              key: 'ambientSightEnabled',
-              labelKey: 'ambientSightEnabled',
-              hintKey: 'ambientSightHint',
-              checked: ambientSightEnabled,
-              onChange: handlers.onAmbientSightChange,
+              key: 'edgePeekEnabled',
+              labelKey: 'edgePeekEnabled',
+              hintKey: 'edgePeekHint',
+              checked: edgePeekEnabled,
+              onChange: handlers.onEdgePeekChange,
             },
             {
-              key: 'desktopWatchEnabled',
-              labelKey: 'desktopWatchEnabled',
-              hintKey: 'desktopWatchHint',
-              checked: desktopWatchEnabled,
-              onChange: handlers.onDesktopWatchChange,
+              key: 'windowSupervisorEnabled',
+              labelKey: 'windowSupervisorEnabled',
+              hintKey: 'windowSupervisorHint',
+              checked: windowSupervisorEnabled,
+              onChange: handlers.onWindowSupervisorChange,
             },
           ] as const).map(item => (
-            <div key={item.key} className={css.switchRow}>
-              <div className={css.settingMeta}>
-                <span className={css.switchTitle}>{t(item.labelKey)}</span>
-                <small className={css.hint}>{t(item.hintKey)}</small>
-              </div>
-              <Switch
+            <div key={item.key} className={css.settingMeta}>
+              <Checkbox
                 label={t(item.labelKey)}
                 checked={item.checked}
-                disabled={desktopOnlyDisabled}
+                disabled={!ready}
                 onChange={item.onChange}
               />
+              <small className={css.hint}>{t(item.hintKey)}</small>
             </div>
           ))}
-          <div className={css.subPanel}>
-            <label htmlFor={`${fieldId}-warehouse-dir`} className={css.field}>
-              <span className={css.fieldLabel}>{t('warehouseDirLabel')}</span>
-              <div className={css.toolbar}>
-                <Input
-                  id={`${fieldId}-warehouse-dir`}
-                  type="text"
-                  value={warehouseDraft ?? savedWarehouseDir}
-                  placeholder={t('warehouseDirPlaceholder')}
-                  disabled={desktopOnlyDisabled}
-                  onCompositionStart={handlers.onWarehouseCompositionStart}
-                  onCompositionEnd={handlers.onWarehouseCompositionEnd}
-                  onChange={handlers.onWarehouseChange}
-                  onBlur={handlers.onCommitWarehouse}
-                  onKeyDown={handlers.onWarehouseKeyDown}
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={desktopOnlyDisabled || warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir}
-                  title={
-                    warehouseDraft === null || warehouseDraft.trim() === savedWarehouseDir
-                      ? t('disabledHintModifyPathToSave')
-                      : undefined
-                  }
-                  onClick={handlers.onCommitWarehouse}
-                >
-                  {t('warehouseDirSave')}
-                </Button>
-              </div>
-              <small className={css.hint}>{t('warehouseDirHint')}</small>
-            </label>
-            <PetOrganizerRulesSection
-              petId={petId}
-              fieldId={fieldId}
-              ready={!desktopOnlyDisabled}
-              savedRules={currentDesktop?.organizeRules}
-              warehouseDir={warehouseDraft ?? savedWarehouseDir}
-              t={t}
-              failureDetail={feedbackScope === 'proactive' && failed && visibleFailureDetail !== null ? visibleFailureDetail : null}
-              onSaveRules={handlers.onSaveOrganizeRules}
-              {...pickDefined({ previewOrganizeFiles, previewOrganizePlan, organizeFiles, undoOrganizedEntry })}
-            />
-            <PetOrganizerLedgerSection
-              petId={petId}
-              fieldId={fieldId}
-              ready={!desktopOnlyDisabled}
-              warehouseDir={warehouseDraft ?? savedWarehouseDir}
-              t={t}
-              {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
-              {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
-              {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
-              {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
-              {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
-            />
-            {([
-              {
-                key: 'edgePeekEnabled',
-                labelKey: 'edgePeekEnabled',
-                hintKey: 'edgePeekHint',
-                checked: edgePeekEnabled,
-                onChange: handlers.onEdgePeekChange,
-              },
-              {
-                key: 'windowSupervisorEnabled',
-                labelKey: 'windowSupervisorEnabled',
-                hintKey: 'windowSupervisorHint',
-                checked: windowSupervisorEnabled,
-                onChange: handlers.onWindowSupervisorChange,
-              },
-            ] as const).map(item => (
-              <div key={item.key} className={css.switchRow}>
-                <div className={css.settingMeta}>
-                  <span className={css.switchTitle}>{t(item.labelKey)}</span>
-                  <small className={css.hint}>{t(item.hintKey)}</small>
-                </div>
-                <Switch
-                  label={t(item.labelKey)}
-                  checked={item.checked}
-                  disabled={desktopOnlyDisabled}
-                  onChange={item.onChange}
-                />
-              </div>
-            ))}
-          </div>
         </div>
-      </section>
-    </>}
+      </div>
+    </details>
   </>
 })

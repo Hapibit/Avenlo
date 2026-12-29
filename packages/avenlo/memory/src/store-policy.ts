@@ -16,6 +16,9 @@ import {
   type CanonicalTechSlot,
 } from './slot-firewall.ts'
 import { boundedText } from './store-evolution.ts'
+import {
+  loadPersistedSessionLenses, persistSessionLensSafely, resolveSessionPolicy, type SessionLensPersistence,
+} from './session-lens-persistence.ts'
 import type {
   MemoryDomain,
   MemoryDraft,
@@ -216,12 +219,20 @@ export function resolveScopedView(
   }
 }
 
-/** 管理每会话纯内存临时记忆滤镜与单条忽略列表（有界 LRU，绝不落盘）。 */
+/** 管理每会话记忆透镜（持久化到核心库）与临时忽略列表（有界 LRU，仅驻留内存）。 */
 export class SessionPolicyRegistry {
   private readonly sessionPolicies = new Map<SessionId, { lens: SessionMemoryLens; mutedIds: Set<MemoryId> }>()
+  private readonly persistedLenses: Map<SessionId, SessionMemoryLens>
   private policyEpoch = 0
 
-  constructor(private readonly onPolicyChange?: () => void) {}
+  constructor(
+    private readonly onPolicyChange?: () => void,
+    private readonly lensPersistence?: SessionLensPersistence,
+  ) {
+    this.persistedLenses = lensPersistence === undefined
+      ? new Map<SessionId, SessionMemoryLens>()
+      : loadPersistedSessionLenses(lensPersistence.coreDb)
+  }
 
   /** 读取纯内存会话策略变更累计代次（每次切换滤镜或忽略均单调递增）。 */
   get currentPolicyEpoch(): number {
@@ -237,6 +248,13 @@ export class SessionPolicyRegistry {
     evictMapHead(this.sessionPolicies, MAX_SESSION_POLICIES)
   }
 
+  private recordLens(sessionId: SessionId, lens: SessionMemoryLens): void {
+    if (lens === 'full') this.persistedLenses.delete(sessionId)
+    else this.persistedLenses.set(sessionId, lens)
+    const persistence = this.lensPersistence
+    if (persistence !== undefined) persistSessionLensSafely(persistence.coreDb, sessionId, lens, persistence.onError)
+  }
+
   /**
    * 读取指定会话当前的纯内存临时记忆策略。
    * @param sessionId - 会话标识。
@@ -244,8 +262,10 @@ export class SessionPolicyRegistry {
    */
   getPolicy(sessionId: SessionId): SessionMemoryPolicy {
     const entry = this.sessionPolicies.get(sessionId)
-    if (entry === undefined) return { lens: 'full', mutedIds: [] }
-    return { lens: entry.lens, mutedIds: [...entry.mutedIds] }
+    const policy: SessionMemoryPolicy = entry === undefined
+      ? { lens: 'full', mutedIds: [] }
+      : { lens: entry.lens, mutedIds: [...entry.mutedIds] }
+    return resolveSessionPolicy(policy, this.persistedLenses.get(sessionId))
   }
 
   /**
@@ -263,6 +283,7 @@ export class SessionPolicyRegistry {
     this.bumpEpoch()
     if (lens === 'full' && (existing === undefined || existing.mutedIds.size === 0)) {
       this.sessionPolicies.delete(sessionId)
+      this.recordLens(sessionId, lens)
       return { lens: 'full', mutedIds: [] }
     }
     const next = existing ?? { lens: 'full', mutedIds: new Set<MemoryId>() }
@@ -270,6 +291,7 @@ export class SessionPolicyRegistry {
     this.sessionPolicies.delete(sessionId)
     this.sessionPolicies.set(sessionId, next)
     this.evictOldestIfNeeded()
+    this.recordLens(sessionId, lens)
     return { lens: next.lens, mutedIds: [...next.mutedIds] }
   }
 
@@ -290,7 +312,7 @@ export class SessionPolicyRegistry {
     this.sessionPolicies.set(sessionId, existing)
     this.evictOldestIfNeeded()
     this.bumpEpoch()
-    return { lens: existing.lens, mutedIds: [...existing.mutedIds] }
+    return resolveSessionPolicy({ lens: existing.lens, mutedIds: [...existing.mutedIds] }, this.persistedLenses.get(sessionId))
   }
 
   /**
@@ -301,22 +323,23 @@ export class SessionPolicyRegistry {
    */
   unmuteRecord(sessionId: SessionId, id: MemoryId): SessionMemoryPolicy {
     const existing = this.sessionPolicies.get(sessionId)
-    if (existing === undefined) return { lens: 'full', mutedIds: [] }
+    if (existing === undefined) return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
     const removed = existing.mutedIds.delete(id)
     if (removed) this.bumpEpoch()
     if (existing.lens === 'full' && existing.mutedIds.size === 0) {
       this.sessionPolicies.delete(sessionId)
-      return { lens: 'full', mutedIds: [] }
+      return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
     }
-    return { lens: existing.lens, mutedIds: [...existing.mutedIds] }
+    return resolveSessionPolicy({ lens: existing.lens, mutedIds: [...existing.mutedIds] }, this.persistedLenses.get(sessionId))
   }
 
   /**
    * 清理指定会话的内存临时记忆策略。
    * @param sessionId - 已销毁或重置的会话标识。
    */
-  clear(sessionId: SessionId): void {
+  clear(sessionId: SessionId, options?: { readonly keepPersistedLens?: boolean }): void {
     this.sessionPolicies.delete(sessionId)
+    if (options?.keepPersistedLens !== true) this.recordLens(sessionId, 'full')
   }
 
   /**
@@ -326,17 +349,12 @@ export class SessionPolicyRegistry {
    */
   applyToView(view: MemoryView): MemoryView {
     const entry = this.sessionPolicies.get(view.sessionId)
-    if (entry === undefined) return view
-    const hasLens = entry.lens !== 'full'
-    const hasMuted = entry.mutedIds.size > 0
-    if (!hasLens && !hasMuted) return view
-    return {
-      ...view,
-      ...pickDefined({
-        lens: hasLens ? entry.lens : undefined,
-        mutedIds: hasMuted ? new Set(entry.mutedIds) : undefined,
-      }),
-    }
+    const persistedLens = this.persistedLenses.get(view.sessionId)
+    const entryLens = entry !== undefined && entry.lens !== 'full' ? entry.lens : undefined
+    const lens = entryLens ?? (persistedLens !== undefined && persistedLens !== 'full' ? persistedLens : undefined)
+    const mutedIds = entry !== undefined && entry.mutedIds.size > 0 ? new Set(entry.mutedIds) : undefined
+    if (lens === undefined && mutedIds === undefined) return view
+    return { ...view, ...pickDefined({ lens, mutedIds }) }
   }
 }
 

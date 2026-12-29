@@ -35,7 +35,7 @@ The Web bundle mounts this companion. Its switch edits the Host plugin's `enable
 <details>
 <summary>Implementation details — click to expand</summary>
 
-The companion contributes a `settings.general.group.data.item` row while `session-log-deepseek` is served and a `shell.overlay` toast for mutation outcomes. The shared form owns persistence and reconnect synchronization; the companion owns only pending-write state and localized notices.
+The companion contributes a `settings.general.item` row while `session-log-deepseek` is served and a `shell.overlay` toast for mutation outcomes. The shared form owns persistence and reconnect synchronization; the companion owns only pending-write state and localized notices.
 
 </details>
 

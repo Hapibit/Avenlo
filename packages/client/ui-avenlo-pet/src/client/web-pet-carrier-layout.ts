@@ -12,7 +12,6 @@ import {
   DOCK_FOOTPRINT_WIDTH,
   getComposerAvoidanceRect,
   getHeroHeadlineRect,
-  hasOpenGraphWorkbenchFromDom,
   isCompactMobileViewport,
   isNarrowViewport,
   isSplitPaneAvoidanceActive,
@@ -32,7 +31,6 @@ export {
   DOCK_FOOTPRINT_WIDTH,
   getComposerAvoidanceRect,
   getHeroHeadlineRect,
-  hasOpenGraphWorkbenchFromDom,
   isCompactMobileViewport,
   isNarrowViewport,
   isSplitPaneAvoidanceActive,
@@ -206,12 +204,6 @@ export function createWebPetLayoutController(
     const colWidth = readElementWidth(col)
     if (colWidth > 0) return colWidth
     if (activePanel !== null) return readElementWidth(activePanel)
-    const graph = document.querySelector<HTMLElement>('[data-avenlo-execution-graph]')
-    if (graph !== null && graph.closest('[hidden]') === null) {
-      const graphWidth = readElementWidth(graph)
-      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
-      if (graphWidth > 0 && graphWidth < vw * 0.85) return Math.round(graphWidth)
-    }
     return 0
   }
 
@@ -222,7 +214,6 @@ export function createWebPetLayoutController(
       leftSidebarWidth: getLeftSidebarAvoidanceWidth(),
       viewportWidth: vw,
       splitCompact: splitCompactHint,
-      hasOpenGraphWorkbench: hasOpenGraphWorkbenchFromDom(),
     })
   }
 
@@ -382,7 +373,6 @@ export function createWebPetLayoutController(
   const applyAnchorPosition = (slot: WebPetLayoutTarget, size: number = slot.bounds.width): void => {
     const leftSidebarWidth = getLeftSidebarAvoidanceWidth()
     const rightbarWidth = getRightbarAvoidanceWidth()
-    const hasGraphWorkbench = hasOpenGraphWorkbenchFromDom()
     const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
     const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800
     slot.bounds = computeAnchorBounds(size, slot.home, rightbarWidth, leftSidebarWidth)
@@ -403,7 +393,6 @@ export function createWebPetLayoutController(
       rightbarWidth,
       leftSidebarWidth,
       viewportWidth: vw,
-      hasOpenGraphWorkbench: hasGraphWorkbench,
     })
     if (!isLeft && !isTop && rightbarWidth > 0 && !isNarrowViewport() && typeof document !== 'undefined' && composerRect !== undefined) {
       const footprintW = isCompactMobileViewport() ? size : Math.max(size, DOCK_FOOTPRINT_WIDTH)
@@ -411,7 +400,7 @@ export function createWebPetLayoutController(
       const petRight = petLeft + footprintW
       const overlapsComposer = petLeft < composerRect.right + COMPOSER_AVOID_MARGIN && petRight > composerRect.left - COMPOSER_AVOID_MARGIN
       const canRelocateLeftCleanly = leftSidebarWidth <= 0 || effectiveLeft + footprintW <= composerRect.left - COMPOSER_AVOID_MARGIN
-      if (overlapsComposer && canRelocateLeftCleanly && !hasGraphWorkbench) {
+      if (overlapsComposer && canRelocateLeftCleanly) {
         squeezedByRightbar = true
       } else if (overlapsComposer || baseSplitPane) {
         splitCompact = true

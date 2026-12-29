@@ -89,7 +89,7 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 
 #### Token 影响
 
-近窗按字节限长。检索默认5、最多20条现状。空白返回空结果，草稿、到期、失效和越范围的条目不进入召回。`Config` 支持热切换的 `embeddingMode`、本机环回 `localEmbedding`、`bailianEmbedding`、通用 OpenAI 兼容 `remoteEmbedding`（支持 `authorizeGlobal`、`authorizeSession`、`workspaceIds` 三域显式授权）与 `recallStrategy`（`'model-first' | 'embedding-only' | 'lexical'`，默认 `'lexical'`）；配置嵌入后支持混合召回，未配置或不可用时报告实际词法模式。`runtime-db.ts` 将移植的 Mneme SQLite 向量索引（按记录修订和模型指纹跨重启复用、可删除重建，不存正文与授权）与内存有界 2-hop 二分图 Personalized PageRank（`runBipartitePPR`，默认 `alpha = 0.55`，抑制邻接超过 48 的超级实体噪声）结合。`retrieval-harness.ts` 在可重建 SQLite `meta.memo_harness_state` 中持久化 MemoHarness 反馈自校准状态，按全局及 `project`、`study`、`daily` 三域独立调优有界阈值（`lexicalNoiseRatio`、`pprMinScore`、`recommendedLimit`、`listwiseTriggerCount`，单域累计满 3 次观测后经 `inferRecallQueryDomain` 与 `resolveHarnessKnobsForDomain` 独立生效），结合拉普拉斯平滑贝叶斯可靠度乘子（`[0.72, 1.38]`）与回合后采纳归因（`computeAdoptedMemoryIds`，核对回复文本与工具参数中的词法、中文二元组、主题和标签重叠）。计划模式不写索引、校准反馈或使用量。检索和变更工具提供结构化回执，沿用原渲染文字。
+近窗按字节限长。检索默认5、最多20条现状。空白返回空结果，草稿、到期、失效和越范围的条目不进入召回。`Config` 支持热切换的 `embeddingMode`、本机环回 `localEmbedding`、`bailianEmbedding`、通用 OpenAI 兼容 `remoteEmbedding`（支持 `authorizeGlobal`、`authorizeSession`、`workspaceIds` 三域显式授权）与 `recallStrategy`（`'model-first' | 'embedding-only' | 'lexical'`，默认 `'model-first'`，与设置页及 web-app bundle 一致）；配置嵌入后支持混合召回，未配置或不可用时报告实际词法模式。`runtime-db.ts` 将移植的 Mneme SQLite 向量索引（按记录修订和模型指纹跨重启复用、可删除重建，不存正文与授权）与内存有界 2-hop 二分图 Personalized PageRank（`runBipartitePPR`，默认 `alpha = 0.55`，抑制邻接超过 48 的超级实体噪声）结合。`retrieval-harness.ts` 在可重建 SQLite `meta.memo_harness_state` 中持久化 MemoHarness 反馈自校准状态，按全局及 `project`、`study`、`daily` 三域独立调优有界阈值（`lexicalNoiseRatio`、`pprMinScore`、`recommendedLimit`、`listwiseTriggerCount`，单域累计满 3 次观测后经 `inferRecallQueryDomain` 与 `resolveHarnessKnobsForDomain` 独立生效），结合拉普拉斯平滑贝叶斯可靠度乘子（`[0.72, 1.38]`）与回合后采纳归因（`computeAdoptedMemoryIds`，核对回复文本与工具参数中的词法、中文二元组、主题和标签重叠）。计划模式不写索引、校准反馈或使用量。检索和变更工具提供结构化回执，沿用原渲染文字。
 
 #### KV Cache 影响
 
@@ -100,7 +100,7 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 <a id="known-limitations-and-deferred-work"></a>
 
 - 有限规则无法理解任意改写；含糊或不支持的指令拒绝或询问。Host 与问答提供方是可信代码，不防恶意插件。
-- SQLite WAL 配合 `BEGIN IMMEDIATE` 事务串行化并发写入，并在 `avenlo-core.sqlite` 内原子提交长期失效、近期清理、墓碑记录与人格洞察级联触发器。单向只读 Markdown 卡片导出在核心事务外执行，导出失败会被隔离，不影响已提交的数据库状态。不保证跨进程热更新。
+- SQLite WAL 配合 `BEGIN IMMEDIATE` 事务串行化并发写入，并在 `avenlo-core.sqlite` 内原子提交长期失效、近期清理、墓碑记录与人格洞察级联触发器。单向只读 Markdown 卡片导出在核心事务外执行，导出失败会被隔离，不影响已提交的数据库状态。不保证跨进程热更新。会话记忆透镜（`full` / `workspace` / `incognito`）持久化到 `memory_meta`，同一会话重开后恢复；单项会话忽略列表仅驻留本次运行。
 - 取消在原子提交前有效；提交后保留真实事实和审计，即使官方工具响应随后变为取消。停止不等于回滚。
 - 逻辑忘记排除未来检索和近期投影，不清除审计历史、原 Session 或已发送的远端上下文。
 - 真实模型、浏览器/设备交互和安装包另行验收。

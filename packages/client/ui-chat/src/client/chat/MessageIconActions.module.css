@@ -4,15 +4,18 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  height: calc(28px + var(--dsh-content-font-delta, 0px));
+  min-width: 0;
+  min-height: calc(28px + var(--dsh-content-font-delta, 0px));
 }
 
 /* The user clock keeps the secondary tier. */
 .timeStart {
   padding-right: 12px;
   font-size: var(--dsh-content-font-size-secondary, 13px);
+  font-variant-numeric: tabular-nums;
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   color: var(--dsw-alias-label-tertiary);
   white-space: nowrap;
@@ -22,8 +25,10 @@
    the action icons' resting color. */
 .timeEnd {
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: inherit;
+  color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
 }
 
@@ -79,26 +84,18 @@
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
-  transition:
-    background-color 120ms ease,
-    color 120ms ease,
-    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.action:active:not([data-unavailable]) {
-  transform: scale(0.96);
-}
-
-/* Action glyphs follow the content font-size delta. */
+/* Action glyphs follow the same px delta as the text they serve; the
+   assistant completion row gives them two extra pixels. */
 .action svg {
   width: calc(15px + var(--dsh-content-font-delta, 0px));
   height: calc(15px + var(--dsh-content-font-delta, 0px));
 }
 
 .actions[data-clock='end'] .action svg {
-  flex: none;
-  width: calc(16px + var(--dsh-content-font-delta, 0px));
-  height: calc(16px + var(--dsh-content-font-delta, 0px));
+  width: calc(17px + var(--dsh-content-font-delta, 0px));
+  height: calc(17px + var(--dsh-content-font-delta, 0px));
 }
 
 @media (hover: hover) {
@@ -128,14 +125,4 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .action {
-    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
-  }
-
-  .action:active:not([data-unavailable]) {
-    transform: none;
-  }
 }

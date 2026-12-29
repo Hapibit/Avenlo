@@ -17,6 +17,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { hasAssistantReplyContent } from '../src/client/contract/assistant-content.ts'
+import { assistantText } from '../src/client/chat/turn-assistant.ts'
 import { assistantDefinition } from '../src/client/conversation-nodes/assistant.ts'
 import { chatViewDefinition } from '../src/client/conversation-nodes/chat-snapshot-builder.ts'
 import { commandDefinition } from '../src/client/conversation-nodes/command.ts'
@@ -329,6 +330,70 @@ describe('built-in conversation node Definitions', () => {
     expect(current.order).toHaveLength(1)
     expect(current.nodes.get(current.order[0] ?? '')?.kind).toBe('command')
     expect(chatViewDefinition.isActive?.(current)).toBe(false)
+  })
+
+  it('presents a split voice envelope as prose in Chat and copy without changing the durable answer', () => {
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'user/message', textMessage('voice-question', '<spoken>user text</spoken>'), { surfaceOp: 'append' }),
+      at(3, 'step/start', { turn: 1, step: 1 }),
+    ])
+    const delta = (seq: number, text: string) => {
+      value.append(at(seq, 'assistant/live-chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text } }))
+      value.flush()
+    }
+    delta(4, '<spo')
+    const partial = node(snapshot(value), 'assistant-step')?.data as
+      { blocks?: Array<{ kind: string; text?: string }> } | undefined
+    expect(partial?.blocks?.map(block => block.kind === 'text' ? block.text : '').join('') ?? '').toBe('')
+    delta(5, 'ken>刚认识。</spo')
+    expect(snapshot(value).navigation.items()[0]?.response).toBe('刚认识。')
+    delta(6, 'ken>\n\n**详情**')
+    const message = assistantMessage('voice-result', '<spoken>刚认识。</spoken>\n\n**详情**')
+    value.append(at(7, 'assistant/message', { turn: 1, step: 1, message }, { surfaceOp: 'append' }))
+    value.append(at(8, 'step/end', { turn: 1, step: 1 }))
+    value.append(at(9, 'turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    value.flush()
+    const tail = node(snapshot(value), 'turn-tail')?.data as TurnTailChatData
+    expect(assistantText(tail.closing?.blocks ?? [])).toBe('刚认识。\n\n**详情**')
+    expect(tail.closing?.finalNode.blocks).toEqual(tail.closing?.blocks)
+    expect(message.content[0]?.text).toBe('<spoken>刚认识。</spoken>\n\n**详情**')
+    expect(node(snapshot(value), 'user')?.data).toMatchObject({ content: [{ text: '<spoken>user text</spoken>' }] })
+  })
+
+  it.each(['`<spoken>example</spoken>`', '    <spoken>code</spoken>', 'Use <spoken>text</spoken> here.'])(
+    'preserves literal Markdown examples in historical assistant replies: %s', (text) => {
+      const value = assembler([
+        at(1, 'turn/start', { turn: 1 }),
+        at(2, 'step/start', { turn: 1, step: 1 }),
+        at(3, 'assistant/message', { turn: 1, step: 1, message: assistantMessage('literal', text) }, { surfaceOp: 'append' }),
+      ])
+      expect(node(snapshot(value), 'assistant-step')?.data).toMatchObject({ blocks: [{ kind: 'text', text }] })
+    },
+  )
+
+  it('strips <spoken> tags after tool-call blocks, with attributes, or when unclosed on settled replies', () => {
+    const afterToolMsg = {
+      ...assistantMessage('after-tool', ''),
+      content: [
+        { type: 'tool-call' as const, id: 'tc-1' as never, name: 'avenlo_voice_hangup', arguments: '{}' },
+        { type: 'text' as const, text: '\n<spoken lang="zh">好的，马上挂断。</spoken>\n\n详情保留。' },
+      ],
+    }
+    const afterTool = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', { turn: 1, step: 1, message: afterToolMsg }, { surfaceOp: 'append' }),
+    ])
+    const afterToolBlocks = (node(snapshot(afterTool), 'assistant-step')?.data as { blocks: Array<{ kind: string; text?: string }> }).blocks
+    expect(afterToolBlocks.find(block => block.kind === 'text')?.text).toBe('好的，马上挂断。\n\n详情保留。')
+
+    const unclosed = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', { turn: 1, step: 1, message: assistantMessage('unclosed', '<spoken>这轮确实没开。') }, { surfaceOp: 'append' }),
+    ])
+    expect(node(snapshot(unclosed), 'assistant-step')?.data).toMatchObject({ blocks: [{ kind: 'text', text: '这轮确实没开。' }] })
   })
 
   it('keeps the Turn rail projection current when a chunk updates one node in place', () => {
@@ -2844,11 +2909,13 @@ describe('built-in conversation node Definitions', () => {
 
     const manual = node(snapshot(compactions), 'manual-compaction')
     expect((manual?.data as ManualCompactionChatData).compaction).toEqual({
-      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13, summaryEventSeq: 12, shadowedItemCount: 2, shadowedTokenCount: 100,
+      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13, summary: 'manual summary',
+      summaryEventSeq: 12, shadowedItemCount: 2, shadowedTokenCount: 100,
     })
     const automatic = node(snapshot(compactions), 'compaction')
     expect(automatic?.data).toEqual({
-      kind: 'compaction', seq: 22, time: 1_700_000_000_000 + 22, summaryEventSeq: 21, shadowedItemCount: 2, shadowedTokenCount: 200,
+      kind: 'compaction', seq: 22, time: 1_700_000_000_000 + 22, summary: 'automatic summary',
+      summaryEventSeq: 21, shadowedItemCount: 2, shadowedTokenCount: 200,
     })
     expect(snapshot(compactions).nodes.values().filter(candidate => candidate.kind === 'compaction')).toHaveLength(1)
   })
@@ -2874,7 +2941,9 @@ describe('built-in conversation node Definitions', () => {
     value.flush()
     const completed = node(snapshot(value), 'compaction')
     expect(completed?.key).toBe(running?.key)
-    expect(completed?.data).toMatchObject({ kind: 'compaction', summaryEventSeq: 3, shadowedTokenCount: 42 })
+    expect(completed?.data).toMatchObject({
+      kind: 'compaction', summary: 'retained context', summaryEventSeq: 3, shadowedTokenCount: 42,
+    })
     expect(snapshot(value).nodes.values().filter(candidate => candidate.kind === 'compaction')).toHaveLength(1)
   })
 
@@ -2956,7 +3025,8 @@ describe('built-in conversation node Definitions', () => {
     ], true)
     const before = node(snapshot(value), 'compaction')
     expect(before?.data).toEqual({
-      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13, summaryEventSeq: null, shadowedItemCount: null, shadowedTokenCount: null,
+      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13, summary: null,
+      summaryEventSeq: null, shadowedItemCount: null, shadowedTokenCount: null,
     })
 
     value.prepend([
@@ -2977,7 +3047,7 @@ describe('built-in conversation node Definitions', () => {
     const after = node(snapshot(value), 'compaction')
     expect(after?.key).toBe(before?.key)
     expect(after?.data).toEqual({
-      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13,
+      kind: 'compaction', seq: 13, time: 1_700_000_000_000 + 13, summary: 'older summary',
       summaryEventSeq: 10, shadowedItemCount: 3,
       shadowedTokenCount: 42,
     })
@@ -2998,7 +3068,7 @@ describe('built-in conversation node Definitions', () => {
     ], true)
 
     expect(node(snapshot(value), 'compaction')?.data).toEqual({
-      kind: 'compaction', seq: 11, time: 1_700_000_000_000 + 11,
+      kind: 'compaction', seq: 11, time: 1_700_000_000_000 + 11, summary: 'loaded summary',
       summaryEventSeq: 10, shadowedItemCount: 3,
       shadowedTokenCount: 42,
     })
@@ -3323,7 +3393,7 @@ describe('built-in conversation node Definitions', () => {
     const manual = node(snapshot(value), 'manual-compaction')
     expect((manual?.data as ManualCompactionChatData)).toMatchObject({
       command: { commandId: 'command-1', name: 'compact', outcome: { kind: 'success' } },
-      compaction: { seq: 21, summaryEventSeq: 20, shadowedItemCount: 2, shadowedTokenCount: 100 },
+      compaction: { seq: 21, summary: 'manual summary', summaryEventSeq: 20, shadowedItemCount: 2, shadowedTokenCount: 100 },
     })
   })
 })

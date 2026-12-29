@@ -10,9 +10,8 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
 import {
-  FileReference, FolderReference, type FileReferenceInjected, type PathPresenceInjected,
+  FileReference, FolderReference, type FileReferenceInjected,
 } from '../src/client/FileReference.tsx'
-import type { PathStat } from '../src/client/path-presence.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
@@ -108,7 +107,6 @@ async function bench(
     projectionValues?: { title?: string | null }
   }> = {},
   opening: Pick<SessionFixture, 'initialOpen' | 'snapshot'> = {},
-  stat: PathStat = vi.fn<PathStat>(() => new Promise(() => {})),
 ) {
   const ctx = new Context()
   ctx.provide('sidebarRight', { openResource: vi.fn() })
@@ -129,7 +127,6 @@ async function bench(
   new RemoteService(ctx)
   ctx.provide('remote:fileReferences', { list: files })
   ctx.provide('remote:sessionReferenceResolver', { candidates: sessions })
-  ctx.provide('remote:workspaceFiles', { stat })
   ctx.provide('locale', new LocaleRuntime(ctx))
   const sessionStore = new TestSessions(async (action) => { await action() }, ctx)
   onTestFinished(async () => {
@@ -150,17 +147,11 @@ async function bench(
   return { ctx, fiber, source, sessions: sessionStore, owner }
 }
 
-/** The Session-bound presence face a file or folder text node entry injects. */
-function injectedPresence(ctx: Context, key: 'file' | 'folder'): (id: SessionId) => PathPresenceInjected {
-  const entry = ctx.slots.entries('conversation.user.text.node').find(candidate => candidate.options.key === key)!
-  return entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => PathPresenceInjected)
-}
-
 describe('apply', () => {
   it('declares its services and releases the @ reference registration on disposal', async () => {
     expect(inject).toEqual([
       'inputTriggers', 'locale', 'sessions', 'remote', 'remote:fileReferences',
-      'remote:sessionReferenceResolver', 'remote:workspaceFiles', 'sidebarRight', 'slots', 'uiConversation',
+      'remote:sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation',
     ])
     const { fiber } = await bench()
     let registered: InputTriggerSource | undefined
@@ -183,7 +174,6 @@ describe('apply', () => {
     new RemoteService(ctx)
     ctx.provide('remote:fileReferences', { list: () => Promise.resolve({ ok: true, value: [] }) })
     ctx.provide('remote:sessionReferenceResolver', { candidates: () => Promise.resolve({ ok: true, value: [] }) })
-    ctx.provide('remote:workspaceFiles', { stat: vi.fn() })
     ctx.provide('locale', new LocaleRuntime(ctx))
     const sessions = new TestSessions(async (action) => { await action() }, ctx)
     onTestFinished(() => sessions.disposeScopes())
@@ -708,26 +698,8 @@ describe('pick and codec', () => {
     await expect(source.codec?.serialize(mention, new AbortController().signal)).resolves.toBe(mention)
   })
 
-  it('confirms settled file and folder picks for the picking Session; a drill confirms nothing', async () => {
-    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
-    const { ctx, source } = await bench(undefined, undefined, {}, {}, stat)
-    const [directory, file] = await source.candidates(session, request(''))
-    const folderFace = injectedPresence(ctx, 'folder')
-    const fileFace = injectedPresence(ctx, 'file')
-    drill(source, directory!)
-    expect(folderFace(session.sessionId).keyedHooks.pathPresence('src/').getSnapshot()).toBeUndefined()
-    pick(source, directory!)
-    pick(source, file!)
-    expect(folderFace(session.sessionId).keyedHooks.pathPresence('src/').getSnapshot()).toBe('present')
-    expect(fileFace(session.sessionId).keyedHooks.pathPresence('docs/a b.md').getSnapshot()).toBe('present')
-    expect(folderFace(sid('other')).keyedHooks.pathPresence('src/').getSnapshot()).toBeUndefined()
-    folderFace(session.sessionId).keyedHooks.pathPresence('src/').subscribe(vi.fn())
-    expect(stat).not.toHaveBeenCalled()
-  })
-
   it('writes settled picks by absolute path once the Session directory is known; a drill keeps the listed text', async () => {
-    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
-    const { ctx, source, sessions } = await bench(undefined, undefined, {}, {}, stat)
+    const { source, sessions } = await bench()
     await sessions.updateSummary(session.sessionId, { cwd: '/workspace' })
     await sessions.setProjection(session.sessionId, 'workingDirectory', '/workspace/.agents/worktrees/w')
     const [directory, file] = await source.candidates(session, request(''))
@@ -753,17 +725,10 @@ describe('pick and codec', () => {
     // A settled quoted folder closes the quote that its listed spelling leaves open for a descent.
     const [quotedDirectory] = await source.candidates(session, request('', { quoted: true }))
     expect(pick(source, quotedDirectory!)).toMatchObject({ insert: { ref: '@"/workspace/.agents/worktrees/w/src/"' } })
-    // The sent echo carries the absolute path, so that path is the one confirmed.
-    expect(injectedPresence(ctx, 'folder')(session.sessionId).keyedHooks
-      .pathPresence('/workspace/.agents/worktrees/w/src/').getSnapshot()).toBe('present')
-    expect(injectedPresence(ctx, 'file')(session.sessionId).keyedHooks
-      .pathPresence('/workspace/.agents/worktrees/w/docs/a b.md').getSnapshot()).toBe('present')
-    expect(stat).not.toHaveBeenCalled()
   })
 
   it('writes settled picks against the selected execution host cwd while keeping drill text relative', async () => {
-    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
-    const { ctx, source, sessions } = await bench(undefined, undefined, {}, {}, stat)
+    const { source, sessions } = await bench()
     await sessions.updateSummary(session.sessionId, { cwd: '/local' })
     await sessions.setProjection(session.sessionId, 'workingDirectory', '/local')
     await sessions.setProjection(session.sessionId, 'workingDirectoryHost', { id: 'build', cwd: '/srv/remote' })
@@ -787,11 +752,6 @@ describe('pick and codec', () => {
       },
     })
     expect(drill(source, directory!)).toEqual({ text: '@src/', continue: true })
-    expect(injectedPresence(ctx, 'folder')(session.sessionId).keyedHooks
-      .pathPresence('/srv/remote/src/').getSnapshot()).toBe('present')
-    expect(injectedPresence(ctx, 'file')(session.sessionId).keyedHooks
-      .pathPresence('/srv/remote/docs/a b.md').getSnapshot()).toBe('present')
-    expect(stat).not.toHaveBeenCalled()
   })
 
   it('keeps the listed spelling when the absolute path cannot be written as a mention', async () => {
@@ -808,17 +768,6 @@ describe('pick and codec', () => {
 })
 
 describe('reference preview', () => {
-  it('stats each mention through its rendering Session and aborts outstanding stats on disposal', async () => {
-    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
-    const { ctx, fiber } = await bench(undefined, undefined, {}, {}, stat)
-    injectedPresence(ctx, 'file')(session.sessionId).keyedHooks.pathPresence('LICENSE').subscribe(vi.fn())
-    injectedPresence(ctx, 'folder')(sid('other')).keyedHooks.pathPresence('docs/').subscribe(vi.fn())
-    expect(stat.mock.calls.map(([id, path]) => [id, path])).toEqual([['target', 'LICENSE'], ['other', 'docs/']])
-    expect(stat.mock.calls.some(([, , signal]) => signal.aborted)).toBe(false)
-    await fiber.dispose()
-    expect(stat.mock.calls.every(([, , signal]) => signal.aborted)).toBe(true)
-  })
-
   it('binds each inline file action to its originating Session', async () => {
     const { ctx, sessions } = await bench()
     const entry = ctx.slots.entries('conversation.user.text.node').find(candidate => candidate.options.key === 'file')!

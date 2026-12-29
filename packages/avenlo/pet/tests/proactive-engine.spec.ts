@@ -1460,6 +1460,49 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
     engine.dispose()
   })
 
+  it('clears the Tier B in-flight latch when background LLM permit acquisition throws', async () => {
+    let now = new Date('2026-12-01T08:00:00+08:00').getTime()
+    let permitThrows = true
+    const gate: AmbientAttentionGate = {
+      canEmitAmbient: () => true,
+      recordAmbientEmitted: () => {},
+      acquireBackgroundLlmPermit: () => {
+        if (permitThrows) throw new Error('arbiter offline')
+        return { allowed: true, focusLevel: 'L1_ACTIVE_CHAT' as const, remainingCalls: 5, remainingTokens: 10_000, reservationId: 'res-tier-b' }
+      },
+      releaseBackgroundLlmPermit: () => true,
+      recordBackgroundLlmUsage: () => {},
+    }
+    const pushNotice = vi.fn<PushNoticeMockFn>(() => true)
+    const agent = createMockPetAgent({
+      sessionId: SessionId('root-permit-throw'),
+      handler: async () => ({ kind: 'text' as const, text: '早上好呀，今天也一起加油！' }),
+    })
+    const engine = new ProactiveEngine({
+      now: () => now,
+      rng: () => 0.5,
+      pollIntervalMs: 0,
+      attentionGate: () => gate,
+      readProfile: () => baseProfile({ proactiveChat: { enabled: true, vibePreset: 'normal-buddy' } }),
+      allRootsIdle: () => true,
+      resolveRootAgent: () => agent,
+      isSilent: () => false,
+      pushNotice,
+      clearNotices: vi.fn(),
+    })
+
+    // A throwing permit must surface as a skipped tick rather than an unhandled rejection, and the
+    // in-flight Tier B latch must be released so later ticks keep working.
+    await expect(engine.evaluateTick()).resolves.toBe(false)
+    expect(pushNotice).not.toHaveBeenCalled()
+
+    permitThrows = false
+    now += 25 * 60 * 60_000
+    await expect(engine.evaluateTick()).resolves.toBe(true)
+    expect(pushNotice).toHaveBeenCalledTimes(1)
+    engine.dispose()
+  })
+
   it('enforces policy.healthyDailyCap in standalone mode without AttentionGate, excludes [SKIP] turns, resets next day, and supports dynamic ProactiveNoticeBudget caps', async () => {
     let now = new Date('2026-12-01T08:00:00+08:00').getTime()
     let callIdx = 0

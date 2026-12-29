@@ -1,4 +1,4 @@
-/** Real external settings plugins retain internal lines and share only registration-end dividers. */
+/** Real external settings plugins contribute flat General rows that own their separators across themes. */
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { chromium, type Locator, type Page } from 'playwright'
@@ -8,30 +8,18 @@ import { openSettings, saveFailureShot } from './support.ts'
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/plugins/', import.meta.url))
 const CASES = [
-  { fixture: 'legacy', slot: 'settings.general.item' },
-  { fixture: 'grouped', slot: 'settings.general.group.notifications.item' },
-  { fixture: 'custom', slot: 'settings.general.group.repro.item' },
+  // Direct flat rows with a trailing null registration: the generated row keeps its own trailing line.
+  { fixture: 'legacy', outlet: 'settings.general.item', registrations: 5, emptyRegistrations: 2, trailingEmpty: true, ownGroup: false },
+  // Direct flat rows without a trailing null: the General section strips the last row's own trailing line.
+  { fixture: 'grouped', outlet: 'settings.general.item', registrations: 4, emptyRegistrations: 1, trailingEmpty: false, ownGroup: false },
+  // One flat item that declares and renders its own child list; the section never reaches inside it.
+  { fixture: 'custom', outlet: 'settings.general.repro.items', registrations: 5, emptyRegistrations: 2, trailingEmpty: true, ownGroup: true },
 ] as const
 
 async function setTheme(page: Page, colorScheme: 'dark' | 'light') {
   await page.emulateMedia({ colorScheme })
   await expect.poll(() => page.locator('body').evaluate(element => element.hasAttribute('data-ds-dark-theme')))
     .toBe(colorScheme === 'dark')
-}
-
-async function assertBuiltInCardEdges(settings: Locator, hairline: string) {
-  // The default composition registers two Data management rows, Session-log upload and the DeepSeek chat import,
-  // and one Updates row.
-  for (const [group, registrations] of [['data', 2], ['updates', 1]] as const) {
-    const outlet = settings.locator(`[data-slot="settings.general.group.${group}.item"]`)
-    const roots = outlet.locator(':scope > [data-slot-item] > *')
-    await roots.last().waitFor()
-    expect(await roots.count()).toBe(registrations)
-    for (let index = 0; index < registrations - 1; index += 1) expect((await borders(roots.nth(index))).bottom).toBe(hairline)
-    expect((await borders(roots.last())).bottom).toBe('0px')
-    expect(await outlet.evaluate(element => getComputedStyle(element.parentElement!.parentElement!.parentElement!).borderBottomWidth))
-      .toBe(hairline)
-  }
 }
 
 async function borders(row: Locator) {
@@ -41,8 +29,16 @@ async function borders(row: Locator) {
   })
 }
 
-for (const { fixture, slot } of CASES) {
-  it(`keeps registration-end dividers in ${slot} across themes, null output and Loader removal`, async () => {
+function lastPluginItems(outlet: Locator, count: number): Locator {
+  return outlet.locator(`:scope > [data-slot-item]:nth-last-child(-n+${count})`)
+}
+
+function emptyWrapperCount(items: Locator): Promise<number> {
+  return items.evaluateAll(nodes => nodes.filter(node => node.childElementCount === 0).length)
+}
+
+for (const { fixture, outlet: outletKey, registrations, emptyRegistrations, trailingEmpty, ownGroup } of CASES) {
+  it(`keeps flat General rows from ${fixture} across themes, null output, and Loader removal`, async () => {
     const scaffold = await launchWebScaffold({
       extraInstallAnchors: [join(FIXTURES, `fixture-settings-slots-${fixture}`, 'package.json')],
     })
@@ -57,11 +53,27 @@ for (const { fixture, slot } of CASES) {
     await openSettings(page, 'en')
     const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
     await settings.getByRole('button', { name: 'General', exact: true }).click()
-    const outlet = settings.locator(`[data-slot="${slot}"]`)
+    // General is one flat column of settings.general.item contributions: no built-in group
+    // headings or cards, and only a plugin-owned group renders a heading of its own.
+    const flat = settings.locator('[data-slot="settings.general.item"]')
+    await flat.waitFor()
+    expect(await flat.count()).toBe(1)
+    expect(await flat.locator('h2, h3').count()).toBe(ownGroup ? 1 : 0)
+    const outlet = ownGroup ? flat.locator(`[data-slot="${outletKey}"]`) : flat
+    if (ownGroup) {
+      await outlet.waitFor()
+      expect(await outlet.count()).toBe(1)
+      await settings.getByRole('heading', { name: 'Plugin divider experiment', exact: true }).waitFor()
+    }
     const row = (id: string) => outlet.locator(`[data-slot-repro-row="${id}"]`)
     await row('bordered').waitFor()
-    expect(await outlet.locator(':scope > [data-slot-item]').count()).toBeGreaterThanOrEqual(5)
-    expect(await outlet.locator(':scope > [data-slot-item]:empty').count()).toBe(2)
+    const flatBefore = await flat.locator(':scope > [data-slot-item]').count()
+    // The plugin's registrations are the tail of the flat list (the nested list contains only them).
+    const pluginItems = ownGroup
+      ? outlet.locator(':scope > [data-slot-item]')
+      : lastPluginItems(outlet, registrations)
+    expect(await pluginItems.count()).toBe(registrations)
+    expect(await emptyWrapperCount(pluginItems)).toBe(emptyRegistrations)
     expect(await outlet.locator('[data-slot-repro-row]').evaluateAll(elements => elements.map(element => element.getAttribute('data-slot-repro-row'))))
       .toEqual(['single', 'pairA', 'pairB', 'bordered'])
     expect(await row('pairA').locator('..').evaluate(element => [...element.children].map(child => child.getAttribute('data-slot-repro-row'))))
@@ -69,36 +81,38 @@ for (const { fixture, slot } of CASES) {
 
     for (const theme of ['light', 'dark'] as const) {
       await setTheme(page, theme)
-      // Chromium can quantize the fixture's declared 0.5px internal line to one CSS pixel.
+      // Chromium can quantize the fixture's declared 0.5px line to one CSS pixel.
       const hairline = (await borders(row('pairB'))).top
       expect(['0.5px', '1px']).toContain(hairline)
-      expect(await borders(row('single'))).toEqual({ top: '0px', bottom: hairline })
+      expect(await borders(row('single'))).toEqual({ top: '0px', bottom: '0px' })
       expect(await borders(row('pairA'))).toEqual({ top: '0px', bottom: '0px' })
-      expect(await borders(row('pairB'))).toEqual({ top: hairline, bottom: hairline })
-      expect(await borders(row('bordered'))).toEqual({ top: '0px', bottom: '0px' })
-      await assertBuiltInCardEdges(settings, hairline)
+      expect(await borders(row('pairB'))).toEqual({ top: hairline, bottom: '0px' })
+      // The row owns its trailing line unless the General section's last-child rule reaches it.
+      expect(await borders(row('bordered'))).toEqual({ top: '0px', bottom: trailingEmpty ? hairline : '0px' })
     }
 
     await row('bordered').getByRole('checkbox').click()
     await row('bordered').waitFor({ state: 'detached' })
-    await expect.poll(() => outlet.locator(':scope > [data-slot-item]:empty').count()).toBe(3)
+    expect(await emptyWrapperCount(pluginItems)).toBe(emptyRegistrations + 1)
     for (const theme of ['light', 'dark'] as const) {
       await setTheme(page, theme)
       const hairline = (await borders(row('pairB'))).top
       expect(['0.5px', '1px']).toContain(hairline)
-      expect(await borders(row('single'))).toEqual({ top: '0px', bottom: hairline })
+      expect(await borders(row('single'))).toEqual({ top: '0px', bottom: '0px' })
       expect(await borders(row('pairA'))).toEqual({ top: '0px', bottom: '0px' })
       expect(await borders(row('pairB'))).toEqual({ top: hairline, bottom: '0px' })
     }
 
     scaffold.ctx.loader.remove(entryId)
     await expect.poll(() => settings.locator('[data-slot-repro-row]').count()).toBe(0)
-    if (fixture === 'custom') {
+    if (ownGroup) {
       await expect.poll(() => settings.getByRole('heading', { name: 'Plugin divider experiment', exact: true }).count()).toBe(0)
       await expect.poll(() => outlet.count()).toBe(0)
+      expect(await flat.count()).toBe(1)
+      expect(await flat.locator(':scope > [data-slot-item]').count()).toBe(flatBefore - 1)
     } else {
-      expect(await outlet.count()).toBe(1)
-      expect(await outlet.locator(':scope > [data-slot-item]:empty').count()).toBe(0)
+      expect(await flat.count()).toBe(1)
+      expect(await flat.locator(':scope > [data-slot-item]').count()).toBe(flatBefore - registrations)
     }
     expect(tripwire.pageErrors).toEqual([])
   })

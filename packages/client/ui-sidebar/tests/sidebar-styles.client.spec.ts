@@ -1,8 +1,6 @@
 /** Sidebar shell style contracts shared with its slot-owned controls. */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { JSDOM } from 'jsdom'
-import { transform } from 'lightningcss'
 import { describe, expect, it } from 'vitest'
 
 const css = readFileSync(fileURLToPath(new URL('../src/client/SidebarRoot.module.css', import.meta.url)), 'utf8')
@@ -37,7 +35,8 @@ function selectorsOf(list: string): string[] {
 function declarations(selector: string): Map<string, string> | undefined {
   const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, ' ')
   for (const [, selectorList = '', body = ''] of withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!selectorsOf(selectorList).includes(selector)) continue
+    const normalized = selectorsOf(selectorList).map(part => part.slice(part.lastIndexOf('{') + 1).trim())
+    if (!normalized.includes(selector)) continue
     const found = new Map<string, string>()
     for (const part of body.split(';')) {
       const colon = part.indexOf(':')
@@ -60,51 +59,38 @@ describe('SidebarRoot.module.css', () => {
     expect(declarations('.collapsed .panelList')?.get('gap')).toBe('12px')
   })
 
-  it('fits expanded navigation into 32px rows while retaining 36px rail controls', () => {
+  it('fits expanded navigation into 30px rows with 8px horizontal padding and 36px collapsed controls', () => {
     const row = declarations('.panelRow')
-    expect(row?.get('min-height')).toBe('32px')
-    expect(row?.get('padding')).toBe('5px calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset))')
-    expect(row?.get('line-height')).toBe('22px')
+    expect(row?.get('min-height')).toBe('30px')
+    expect(row?.get('padding')).toBe('0 8px')
+    expect(row?.get('line-height')).toBe('20px')
     expect(row?.get('box-sizing')).toBe('border-box')
     expect(row?.get('border')).toBe('none')
+    expect(row?.get('border-radius')).toBe('var(--dsw-radius-sm)')
     expect(declarations('.collapsed .panelRow')?.get('width')).toBe('36px')
     expect(declarations('.collapsed .panelRow')?.get('height')).toBe('36px')
     expect(declarations('.collapsed .panelRow')?.get('padding')).toBe('0')
   })
 
-  it('owns a shared scrollport whose gaps scroll away', () => {
+  it('owns a shared scrollport with the old 12px shell inset and container-query hooks for the section', () => {
     const root = declarations('.root')
     const scrollport = declarations('.scrollArea')
-    expect(root?.get('--dsh-sidebar-inline-padding')).toBe('8px')
-    expect(root?.get('--dsh-sidebar-row-padding')).toBe('12px')
-    expect(root?.get('--dsh-sidebar-label-gap')).toBe('6px')
-    expect(root?.get('--dsh-sidebar-paint-inset')).toBe('3px')
+    expect(root?.get('--dsh-sidebar-inline-padding')).toBe('12px')
     expect(root?.get('padding')).toBe('6px var(--dsh-sidebar-inline-padding)')
+    expect(declarations('.scrollRegion')?.get('flex')).toBe('1')
     expect(declarations('.scrollRegion')?.get('min-height')).toBe('0')
     expect(declarations('.root:not(.collapsed) .scrollRegion')?.get('container-type')).toBe('size')
     expect(declarations('.scrollRegion')?.get('container-type')).toBeUndefined()
-    expect(scrollport?.get('display')).toBe('grid')
+    expect(scrollport?.get('display')).toBe('flex')
+    expect(scrollport?.get('flex-direction')).toBe('column')
     expect(scrollport?.get('overflow-y')).toBe('auto')
     expect(scrollport?.get('overflow-x')).toBe('hidden')
-    expect(scrollport?.get('grid-template-columns')).toBe('4px minmax(0, 1fr) calc(var(--dsh-sidebar-inline-padding) - 2px)')
-    expect(scrollport?.get('grid-template-rows')).toBe('8px max-content 2px max-content')
-    expect(declarations('.scrollRegion')?.get('margin-top')).toBe('4px')
-    expect(declarations('.collapsed .scrollRegion')?.get('margin-top')).toBe('0')
     expect(scrollport?.get('margin-left')).toBe('-4px')
-    expect(scrollport?.get('margin-right')).toBe('calc(2px - var(--dsh-sidebar-inline-padding))')
-    expect(scrollport?.get('scroll-padding-block')).toBeUndefined()
-    expect(declarations('.panelList')?.get('grid-row')).toBe('2')
-    expect(declarations('.regionArea')?.get('grid-row')).toBe('4')
-    expect(declarations('.regionArea')?.get('overflow')).toBeUndefined()
-    expect(declarations('.regionArea')?.get('margin-right')).toBeUndefined()
-    expect(declarations('.regionArea')?.get('flex')).toBeUndefined()
-    expect(declarations('.collapsed .regionArea')?.get('flex')).toBe('1')
-    expect(declarations('.collapsed .regionArea')?.get('margin-left')).toBeUndefined()
-    expect(declarations('.collapsed .regionArea')?.get('margin-right')).toBeUndefined()
-    expect(declarations('.collapsed .regionArea')?.get('padding-left')).toBeUndefined()
-    expect(declarations('.scrollFade')?.get('height')).toBe('24px')
-    expect(declarations('.collapsed .scrollArea')?.get('overflow')).toBe('visible')
-    expect(declarations('.collapsed .scrollArea')?.get('margin')).toBe('0')
+    expect(scrollport?.get('margin-right')).toBe('calc(-1 * var(--dsh-sidebar-inline-padding))')
+    expect(scrollport?.get('padding-left')).toBe('4px')
+    expect(declarations('.regionArea')?.get('flex')).toBe('1')
+    expect(declarations('.regionArea')?.get('min-height')).toBe('0')
+    expect(declarations('.regionArea')?.get('overflow')).toBe('hidden')
   })
 
   it('hides the expanded viewport scrollbar and publishes its scroll state to the section', () => {
@@ -114,44 +100,38 @@ describe('SidebarRoot.module.css', () => {
     expect(declarations('.root:not(.collapsed) .scrollArea::-webkit-scrollbar')?.get('display')).toBe('none')
   })
 
-  it('keeps the reviewed expanded spacing separate from rail and caption controls', () => {
-    expect(declarations('.logoRow')?.get('padding')).toBe('8px 0 8px 8px')
-    expect(declarations('.logoRow')?.get('margin-bottom')).toBe('0')
-    expect(declarations('.newSessionRow')?.get('margin')).toBe('0 calc(var(--dsh-sidebar-paint-inset) + 1px) 6px')
-    expect(declarations('.newSession')?.get('margin')).toBe('0')
+  it('keeps the old expanded spacing separate from rail and caption controls', () => {
+    expect(declarations('.logoRow')?.get('padding')).toBe('8px 0 8px 4px')
+    expect(declarations('.logoRow')?.get('margin-bottom')).toBe('4px')
+    expect(declarations('.twoPane .logoRow')?.get('height')).toBe('34px')
+    expect(declarations('.twoPane .logoRow')?.get('padding')).toBe('0 2px 0 8px')
+    expect(declarations('.twoPane .logoRow')?.get('margin-bottom')).toBe('6px')
+    expect(declarations('.newSession')?.get('height')).toBe('34px')
+    expect(declarations('.newSession')?.get('padding')).toBe('6px 12px')
+    expect(declarations('.newSession')?.get('margin')).toBe('0 2px 10px')
+    expect(declarations('.twoPane .newSession')?.get('height')).toBe('30px')
+    expect(declarations('.twoPane .newSession')?.get('padding')).toBe('0 8px')
     expect(declarations('.newSessionContent')?.get('justify-content')).toBe('center')
-    expect(declarations(":global(html[data-platform='darwin']:not([data-fullscreen])) .root:not(.collapsed) .topStrip > .toggle")?.get('transform')).toBe('translateX(4px)')
-    expect(css).not.toContain(':not(.fading)')
-    expect(declarations(':global([data-windows-titlebar]) .root:not(.collapsed) .newSessionRow')?.get('margin-top')).toBe('6px')
-    expect(declarations(':global([data-windows-titlebar]) .root:not(.collapsed) .newSessionRow')?.has('margin-left')).toBe(false)
+    expect(declarations('.twoPane .newSessionContent')?.get('justify-content')).toBe('flex-start')
+    expect(declarations('.twoPane .newSessionContent')?.get('gap')).toBe('8px')
     expect(declarations('.topStrip')?.get('height')).toBe('52px')
     expect(declarations('.root.collapsed')?.get('padding')).toBe('18px 10px 6px')
+    expect(css).not.toContain(':not(.fading)')
   })
 
-  it('fades macOS control colors and the scroll fade between windowed and fullscreen materials', () => {
+  it('uses the darwin glass tokens for New Session colors and fades between palettes', () => {
     const darwin = ":global([data-platform='darwin'])"
-    const windowed = ":global([data-platform='darwin']:not([data-fullscreen]))"
-    const root = ":where(.root:not([role='dialog']))"
-    expect(declarations(`${windowed} ${root} .newSession`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-fill)')
-    expect(declarations(`${windowed} ${root}.collapsed .newSession`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-collapsed-fill)')
-    expect(declarations(`${darwin} ${root} .newSession`)?.get('transition')).toBe(
-      'background-color var(--ds-transition-duration) var(--ds-ease-in-out)',
-    )
-    expect(declarations(`${darwin} .scrollFade`)?.get('transition')).toBe(
-      'opacity var(--ds-transition-duration) var(--ds-ease-in-out)',
-    )
-    expect(declarations(`${darwin} .scrollFade`)?.get('opacity')).toBe('1')
-    expect(declarations(`${windowed} .scrollFade`)?.get('opacity')).toBe('0')
-    expect(declarations(`${windowed} .scrollFade`)?.has('display')).toBe(false)
-    expect(declarations('.collapsed .scrollFade')?.get('display')).toBe('none')
-    expect(reducedMotion()).toContain(`${darwin} ${root} .newSession`)
-    expect(reducedMotion()).toContain(`${darwin} .scrollFade`)
-    expect(reducedMotion()).toContain('transition: none;')
+    expect(declarations(`${darwin} .newSession`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-fill)')
+    expect(declarations(`${darwin} .newSession`)?.get('transition')).toBe('background-color var(--ds-transition-duration) var(--ds-ease-in-out)')
+    expect(declarations(`${darwin} .newSession:hover`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-hover)')
+    expect(declarations(`${darwin} .collapsed .newSession`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-collapsed-fill)')
+    expect(declarations(`${darwin} .collapsed .newSession:hover`)?.get('background')).toBe('var(--dsw-specific-sidebar-glass-collapsed-hover)')
+    expect(css).not.toContain('data-ds-dark-theme')
   })
 
   it('moves the upper controls while the settings seat only fades', () => {
     const animation = 'rail-in 150ms var(--ds-ease-in-out) backwards'
-    for (const selector of ['.railIn .iconButton', '.railIn .regionArea']) {
+    for (const selector of ['.railIn .iconButton', '.railIn .newSession', '.railIn .regionArea']) {
       expect(declarations(selector)?.get('animation')).toBe(animation)
     }
     expect(declarations('.railIn .footArea')?.get('animation')).toBe(
@@ -163,43 +143,14 @@ describe('SidebarRoot.module.css', () => {
     expect(css).toMatch(/@keyframes rail-fade-in\s*\{\s*from\s*\{\s*opacity: 0;\s*}\s*}/)
   })
 
-  it('animates the session action outputs through HOC outlets but not their contents, except where motion is disabled', () => {
-    const sheet = transform({ filename: 'SidebarRoot.module.css', code: Buffer.from(css), cssModules: { pattern: '[local]' } }).code.toString()
-    const slot = 'sidebar.session.action'
-    const row = (content: string) => `<div class="newSessionRow"><div data-slot="${slot}" style="display:contents">${content}</div></div>`
-    const outlet = (content: string) => `<div data-slot-children="${slot}" style="display:contents">${content}</div>`
-    const owner = `<button class="newSession"><span class="newSessionLabelMask"><span class="newSessionContent"><svg></svg></span></span>
-      <span class="newSessionShortcut"></span></button>`
-    const trigger = '<button class="import"><svg></svg></button><span class="tooltip" role="tooltip">Import</span>'
-    const link = '<a class="link" href="/"><span>Action</span></a>'
-    const nested = outlet(outlet(owner) + trigger) + link
-    const wrapped = `<div class="customControl">${outlet(nested)}<label><input type="checkbox">Filter</label></div>`
-    const { document, getComputedStyle } = new JSDOM(`<style>${sheet}</style><div class="railIn" style="--ds-ease-in-out:ease-in-out">
-      ${row(owner)}${row(outlet(owner))}${row(outlet(owner) + trigger)}${row(nested)}${row(wrapped)}</div>`).window
-    const animated = () => [...document.querySelectorAll('.newSessionRow')].map(el => [el, ...el.querySelectorAll('*')]
-      .filter(child => getComputedStyle(child).animation.includes('rail-in')).map(child => child.getAttribute('class')))
-
-    expect(animated()).toEqual([
-      ['newSession'], ['newSession'], ['newSession', 'import', 'tooltip'], ['newSession', 'import', 'tooltip', 'link'], ['customControl'],
-    ])
-    document.documentElement.setAttribute('data-windows-titlebar', '')
-    const [plain, ...layered] = animated()
-    expect(layered).toEqual([plain, [...plain!, 'import', 'tooltip'], [...plain!, 'import', 'tooltip', 'link'], ['customControl']])
-    document.documentElement.removeAttribute('data-windows-titlebar')
-    // jsdom has no reduced-motion preference; enable that media block in the same stylesheet cascade.
-    document.querySelector('style')!.textContent = sheet.replace('@media (prefers-reduced-motion: reduce)', '@media all')
-    expect(animated()).toEqual([[], [], [], [], []])
-  })
-
   it('gives shell rail controls the same base anchor for their shared translation', () => {
     expect(declarations('.collapsed .logoRow')?.get('justify-content')).toBe('flex-start')
-    expect(declarations('.collapsed .newSessionRow')?.get('align-items')).toBe('flex-start')
-    // The button sits in the session-action slot's children outlet, so the rule names `:scope` to reach `.collapsed`.
-    expect(declarations('.collapsed :where(:scope, *) .newSession')?.get('width')).toBe('36px')
+    expect(declarations('.collapsed .newSession')?.get('align-self')).toBe('flex-start')
+    expect(declarations('.collapsed .newSession')?.get('width')).toBe('36px')
   })
 
-  it('keeps full-size brand artwork with a compact mark-to-name gap', () => {
-    expect(declarations('.brandIdentity')?.get('gap')).toBe('5px')
+  it('keeps full-size brand artwork', () => {
+    expect(declarations('.brandIdentity')?.get('gap')).toBe('8px')
     expect(declarations('.brandIdentity')?.get('height')).toBe('24px')
     expect(declarations('.brandName')?.get('height')).toBe('24px')
     expect(declarations('.brandName')?.get('line-height')).toBe('24px')
@@ -208,77 +159,62 @@ describe('SidebarRoot.module.css', () => {
     expect(declarations('.fallbackBrandName')?.get('white-space')).toBe('nowrap')
   })
 
-  it('lays panel trailing content out after the title like a Session row, reserving no room without content', () => {
+  it('lays panel trailing content after the title and reserves room for the unpin action', () => {
     const trailing = declarations('.panelTrailing')
     expect(trailing?.get('flex')).toBe('none')
     expect(trailing?.get('margin-left')).toBe('auto')
     expect(trailing?.has('position')).toBe(false)
-    expect(declarations('.panelEntryWide .panelRow')?.get('padding-right')).toBe('38px')
-    expect(css).not.toMatch(/\.panelTrailing:(?:not\()?:?empty/)
-    expect(css).not.toMatch(/\.panelRow\s*\{[^}]*padding-right:\s*72px/)
+    expect(declarations(".panelEntry[data-unpinnable='true'] .panelRow")?.get('padding-right')).toBe('32px')
+    expect(declarations('.panelUnpin')?.get('position')).toBe('absolute')
+    expect(declarations('.panelUnpin')?.get('opacity')).toBeUndefined()
   })
 
-  it('rests panel trailing content in the unpin action\'s place where the pointer hovers, and swaps the two on hover or keyboard focus', () => {
+  it('swaps panel trailing content for the unpin action on hover or keyboard focus', () => {
     const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, ' ')
-    // The block that also reveals the unpin action on hover.
-    const hover = /@media \(hover: hover\) \{((?:[^{}]*\{[^{}]*\})*[^{}]*\.panelUnpin \{ opacity: 0; \}(?:[^{}]*\{[^{}]*\})*)\s*\}/.exec(withoutComments)?.[1] ?? ''
-    const rule = (selector: string): string => new RegExp(`${selector.replace(/[.()[\]:]/g, '\\$&')}\\s*\\{([^{}]*)\\}`).exec(hover)?.[1]?.replace(/\s+/g, ' ').trim() ?? ''
-    // 7px to the unpin glyph's trailing edge and 31px of content box fill the 38px a row keeps for the action elsewhere.
-    expect(rule('.panelEntryWide .panelRow')).toBe('padding-right: 7px;')
-    expect(rule('.panelEntryWide .panelTrailing')).toBe('justify-content: flex-end; min-width: 31px;')
-    // Only a row that has the action hides its content, on hover and on keyboard focus alike.
-    expect(hover.replace(/\s+/g, ' ')).toContain(
+    expect(withoutComments.replace(/\s+/g, ' ')).toContain(
       '.panelEntry:has(.panelUnpin):hover .panelTrailing, .panelEntry:has(.panelUnpin):has(:focus-visible) .panelTrailing { opacity: 0; }',
     )
-    // Outside that block, where the action always shows, the content stays before the 38px.
-    expect(withoutComments.replace(hover, '')).not.toMatch(/\.panelTrailing[^{}]*\{[^{}]*(?:opacity|min-width)/)
+    expect(withoutComments).toContain('.panelEntry:hover .panelUnpin,')
+    expect(withoutComments).toContain('.panelEntry:has(:focus-visible) .panelUnpin { opacity: 1; }')
   })
 
-  it('pins panel trailing content over the collapsed rail icon\'s top trailing corner', () => {
+  it('pins panel trailing content over the collapsed rail icon top trailing corner', () => {
     const collapsed = declarations('.collapsed .panelTrailing')
     expect(collapsed?.get('position')).toBe('absolute')
-    expect(collapsed?.get('right')).toBe('5px')
-    expect(collapsed?.get('top')).toBe('5px')
+    expect(collapsed?.get('right')).toBe('4px')
+    expect(collapsed?.get('top')).toBe('4px')
   })
 
-  it('clears macOS traffic lights on the expanded rail and aligns two-pane baselines to 12px', () => {
-    expect(declarations(":global(html[data-platform='darwin']:not([data-fullscreen])) .twoPane:not(.collapsed) .railTop")?.get('padding-top')).toBe('52px')
-    expect(declarations('.twoPane .topStrip + .logoRow')?.get('margin-top')).toBe('0')
-    expect(declarations('.twoPane .logoRow')?.get('height')).toBe('34px')
-    expect(declarations('.twoPane .logoRow')?.get('padding')).toBe('0 2px 0 var(--dsh-sidebar-row-padding)')
-    expect(declarations('.twoPane .newSession')?.get('padding')).toBe('0 var(--dsh-sidebar-row-padding)')
-    expect(declarations('.companionEntry .companionRow')?.get('padding-left')).toBe('var(--dsh-sidebar-row-padding)')
-    expect(declarations('.railHome:not(.railHomeActive):hover .railHomeCircle')?.get('background')).toBe('var(--dsw-specific-sidebar-nav-item-hover)')
-    expect(declarations('.companionEntry:not(.panelEntryActive):hover .companionGlyph')?.get('color')).toBe('var(--dsw-alias-label-primary)')
+  it('keeps the persistent 56px rail geometry and macOS top strip', () => {
+    expect(declarations('.twoPane .iconRail .railBtn')?.get('width')).toBe('34px')
+    expect(declarations('.twoPane .iconRail .railBtn')?.get('height')).toBe('34px')
+    expect(declarations('.twoPane .iconRail .railBtn')?.get('border-radius')).toBe('var(--dsw-radius-sm)')
+    expect(declarations('.twoPane .iconRail .railToggle')?.get('width')).toBe('34px')
+    expect(declarations('.twoPane .iconRail .railPanelList')?.get('gap')).toBe('6px')
+    expect(declarations('.twoPane .iconRail .railPanelList')?.get('margin-bottom')).toBe('0')
+    expect(declarations('.topStrip + .logoRow')?.get('margin-top')).toBe('-12px')
+    expect(css).not.toContain('data-sidebar-drawer')
   })
 
-  it('centers collapsed two-pane middle rail controls inside the 56px track without horizontal slide offset', () => {
-    expect(declarations('.twoPane.collapsed .newSessionRow')?.get('width')).toBe('56px')
-    expect(declarations('.twoPane.collapsed .newSessionRow')?.get('align-items')).toBe('center')
-    expect(declarations('.twoPane.collapsed .railNewSession')?.get('justify-content')).toBe('center')
-    expect(declarations('.twoPane.collapsed .scrollRegion')?.get('width')).toBe('56px')
-    expect(declarations('.twoPane.collapsed .scrollArea')?.get('width')).toBe('100%')
-    expect(declarations('.twoPane.collapsed .scrollArea')?.get('align-items')).toBe('center')
-    expect(declarations('.twoPane.collapsed .railRegion')?.get('width')).toBe('100%')
-    expect(declarations('.twoPane.collapsed .railRegion')?.get('align-items')).toBe('center')
-    expect(declarations('.twoPane.railIn .regionArea')?.get('animation')).toBe('none')
+  it('keeps reduced-motion overrides for collapse animations and the scrollbar fade delay', () => {
+    const reduced = reducedMotion()
+    for (const selector of ['.wide', '.fading > *', '.railIn .iconButton', '.railIn .regionArea']) {
+      expect(reduced).toContain(selector)
+    }
+    expect(reduced).toContain('transition: none;')
+    expect(reduced).toContain('animation: none;')
+    expect(reduced).toMatch(/\.root\.quietBars\s*\{\s*transition-duration:\s*0s;\s*\}/)
   })
 
-  it('stacks the mobile drawer into a single column with a dedicated 44px close header above the nav bar', () => {
-    const prefix = ":global(html:not([data-platform='darwin'])) .root.twoPane[role='dialog']"
-    expect(declarations(prefix)?.get('grid-template-columns')).toBe('minmax(0, 1fr)')
-    expect(declarations(prefix)?.get('grid-template-rows')).toBe('auto auto minmax(0, 1fr) auto')
-    expect(declarations(prefix)?.get('border-right')).toBe('0.5px solid var(--dsw-alias-border-l2)')
-    expect(declarations(`${prefix} .drawerHeader`)?.get('grid-row')).toBe('1')
-    expect(declarations(`${prefix} .drawerHeader`)?.get('display')).toBe('flex')
-    expect(declarations(`${prefix} .drawerClose`)?.get('min-width')).toBe('44px')
-    expect(declarations(`${prefix} .drawerClose`)?.get('min-height')).toBe('44px')
-    expect(declarations(`${prefix} .drawerClose`)?.get('position')).toBeUndefined()
-    expect(declarations(`${prefix} .railTop`)?.get('grid-row')).toBe('2')
-    expect(declarations(`${prefix} .railTop`)?.get('flex-direction')).toBe('row')
-    expect(declarations(`${prefix} .sidebarBody`)?.get('grid-column')).toBe('1')
-    expect(declarations(`${prefix} .sidebarBody`)?.get('grid-row')).toBe('3')
-    expect(declarations(`${prefix} .sidebarBody`)?.get('border-left')).toBe('none')
-    expect(declarations(`${prefix} .railBottom`)?.get('grid-row')).toBe('4')
+  it('supports width easing while tracks animate', () => {
+    expect(declarations('.root[data-sidebar-animating]')?.get('transition'))
+      .toBe('width var(--dsw-duration-fast, 150ms) var(--ds-ease-in-out)')
+    expect(reducedMotion()).toContain('.root[data-sidebar-animating]')
+  })
+
+  it('fades column transitions during the single palette-switch frame', () => {
+    expect(css).toMatch(/:global\(html\[data-theme-switching\]\)\s+\.panelRow,/)
+    expect(css).toContain(':global(html[data-theme-switching]) .companionRow,')
+    expect(css).toMatch(/:global\(html\[data-theme-switching\]\)\s+\.fading\s*>\s*\*\s*\{\s*transition:\s*none;\s*\}/)
   })
 })

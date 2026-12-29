@@ -1,10 +1,10 @@
 /** Recorded Turn triggers and compact manual-continuation receipts. */
 import { useId, useState, type ComponentType } from 'react'
 import {
-  IconAgentsOutlineRegular, IconClockOutlineRegular, IconBranchOutlineRegular,
+  IconAgentPresetOutlineRegular, IconClockOutlineRegular, IconBranchOutlineRegular,
   IconChevronDownOutlineRegular, IconContextInjectionOutlineRegular, IconCordisPluginOutlineRegular,
   IconGoalOutlineRegular, IconGlobeOutlineRegular, IconPaperPlaneOutlineRegular, IconPlayOutlineRegular,
-  IconTerminalOutlineRegular, type IconProps,
+  IconQueueOutlineRegular, type IconProps,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatNodeViewProps } from '../contract/slots.ts'
 import { formatMessageClock } from './message-chrome.ts'
@@ -17,12 +17,12 @@ const TRIGGER_ICONS: Record<TurnTriggerIcon, ComponentType<IconProps>> = {
   request: IconContextInjectionOutlineRegular,
   goal: IconGoalOutlineRegular,
   agent: IconPaperPlaneOutlineRegular,
-  team: IconAgentsOutlineRegular,
-  subagent: IconAgentsOutlineRegular,
+  team: IconAgentPresetOutlineRegular,
+  subagent: IconAgentPresetOutlineRegular,
   github: IconBranchOutlineRegular,
   webhook: IconGlobeOutlineRegular,
   schedule: IconClockOutlineRegular,
-  job: IconTerminalOutlineRegular,
+  job: IconQueueOutlineRegular,
   plugin: IconCordisPluginOutlineRegular,
 }
 

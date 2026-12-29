@@ -13,7 +13,7 @@ describe('Turn tail slot spacing', () => {
   })
 
   it('combines the flow and footer offsets around turn-tail content', () => {
-    expect(read('ChatView.module.css')).toMatch(/margin-top:\s*var\(--dsh-chat-flow-gap, 4px\)/)
+    expect(read('ChatView.module.css')).toMatch(/margin-top:\s*var\(--dsh-chat-flow-gap, 6px\)/)
     const tail = read('TurnTailNodeView.module.css')
     expect(tail).toMatch(/\.root\s*\{[^}]*gap:\s*16px/s)
     expect(tail).toMatch(/\.actions\s*\{[^}]*margin-top:\s*4px/s)
@@ -21,16 +21,16 @@ describe('Turn tail slot spacing', () => {
 
   it('registers the flow gap without inheritance, since a row sets and reads it on itself', () => {
     const view = read('ChatView.module.css').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ').trim()
-    expect(view).toContain("@property --dsh-chat-flow-gap { syntax: '<length>'; inherits: false; initial-value: 4px; }")
+    expect(view).toContain("@property --dsh-chat-flow-gap { syntax: '<length>'; inherits: false; initial-value: 6px; }")
     // Every declaration and the one flow-row reader sit in this stylesheet on the row itself.
     expect(view.match(/--dsh-chat-flow-gap:/g)).toHaveLength(8)
   })
 
   it('keeps process rows inside and outside a group on the same gap', () => {
     const group = read('ChatGroupSeat.module.css')
-    // Group members never reached the row's registered property: they take the same 4px directly.
-    expect(group).not.toContain('--dsh-chat-flow-gap')
-    expect(group).toMatch(/\[data-chat-flow-key\]:not\(\[hidden\]\):not\(:empty\) \{\s*margin-top: 4px;/)
+    // Group members take the same 6px process-row gap as a flow row.
+    expect(group).toMatch(/--dsh-chat-flow-gap: 6px;/)
+    expect(group).toMatch(/margin-top: var\(--dsh-chat-flow-gap, 6px\)/)
   })
 
   it('keeps the tail slot above a marked steering batch start and out of neighbour gaps', () => {
@@ -80,7 +80,6 @@ describe('Running status entrance after admitted steering', () => {
 
   it('sizes the first output rows to one font-scaled row', () => {
     expect(read('ReasoningRow.module.css')).toMatch(new RegExp(String.raw`\.root:not\(\[data-expanded\]\) \{[^}]*height: ${row};`))
-    expect(read('ChatGroupSeat.module.css')).toMatch(new RegExp(String.raw`\.title \{[^}]*line-height: ${row};`))
     expect(read('AssistantMarkdown.module.css')).toMatch(new RegExp(String.raw`\.root \{[^}]*line-height: ${row};`))
   })
 })

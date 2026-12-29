@@ -65,13 +65,12 @@ describe('V-04 & V-07 UI review fixes (memory lazy skeleton, tab motion, folded 
     expect(second).toBe(first)
   })
 
-  it('caps MemoryEntry tab-slide transitions at <=150ms with reduced-motion guards and no legacy theme attr', () => {
+  it('keeps the pre-0.4 MemoryEntry tab-slide transitions with reduced-motion guards', () => {
     const cssSource = readFileSync(resolve(import.meta.dirname, '../src/client/MemoryEntry.module.css'), 'utf8')
-    expect(cssSource).not.toContain('data-ds-dark-theme')
     const forward = cssSource.match(/companionTabSlideForward\s+(\d+)ms/u)
     const backward = cssSource.match(/companionTabSlideBackward\s+(\d+)ms/u)
-    expect(Number(forward?.[1])).toBeLessThanOrEqual(150)
-    expect(Number(backward?.[1])).toBeLessThanOrEqual(150)
+    expect(Number(forward?.[1])).toBe(260)
+    expect(Number(backward?.[1])).toBe(260)
     expect(cssSource).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.lazySkeleton[\s\S]*?animation:\s*none;/u)
   })
 

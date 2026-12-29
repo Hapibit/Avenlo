@@ -17,7 +17,7 @@ import type { SemanticIndex } from './semantic.ts'
 import type { ActiveCoreCandidate, RecalledContextResult, StableContextParts } from './store-context.ts'
 import { computeMinExpiresAt, rankLexicalAndPprSearch } from './store-overview.ts'
 import {
-  cacheDocumentValidity, computeMinViewExpiry, expandBilingualRecallQuery, indexRecords,
+  cacheDocumentValidity, computeMinViewExpiry, expandRecallQuery, indexRecords,
   MAX_BM25_CACHE, rerankWithExactTopicAndMemrl, viewCacheKey,
   type BM25CacheEntry, type BM25CacheStats, type HybridRecallSelection, type LiveMemoryIndex,
 } from './store-recall-bm25.ts'
@@ -390,7 +390,7 @@ export class MemoryRecallEngine {
     const { records: effective, byId: effectiveById } = resolved
     const preferences = this.getPreferencesMap(preferencesDoc, prefsGeneration)
     const stage1PoolLimit = Math.min(200, Math.max(returnLimit * 2, 40))
-    const expandedQuery = expandBilingualRecallQuery(query)
+    const expandedQuery = expandRecallQuery(query)
     const bm25Args = {
       document, effective, preferences, preferencesDoc, liveMemories, livePreferences, contentGeneration, prefsGeneration, nowMs,
       ...pickDefined({ resolvedView, category, bypassViewCache: params.bypassViewCache === true || resolved.bypassViewCache }),

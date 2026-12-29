@@ -1,7 +1,7 @@
 .section {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 12px;
   max-width: 720px;
   color: var(--dsw-alias-label-primary);
 }
@@ -9,16 +9,13 @@
 .title {
   margin: 0;
   font-size: 18px;
-  font-weight: 500;
-  line-height: 28px;
+  font-weight: 600;
 }
 
 .intro {
   margin: 0;
-  font-size: 14px;
-  color: var(--dsw-alias-label-secondary);
-  line-height: 1.65;
-  text-wrap: pretty;
+  font-size: 13px;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 /* Cards, not rows: a preset is a thing you pick, and the description is the
@@ -29,16 +26,18 @@
   gap: 10px;
 }
 
-/* Separate the two rosters by 32px, including the section gap. */
+/* Group-to-group breathing room: the section's 12px gap plus 20px reads the
+   two rosters as separate blocks (32px total). */
 .group + .group {
-  margin-top: 8px;
+  margin-top: 20px;
 }
 
 .groupHead {
   margin: 0;
   font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
   color: var(--dsw-alias-label-tertiary);
 }
 
@@ -47,40 +46,9 @@
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
   /* Match neighboring cards within a row, without stretching shorter rows. */
   gap: 12px;
-}
-
-@keyframes presetCardIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes presetDialogIn {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes presetFadeIn {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
 }
 
 .card {
@@ -89,34 +57,21 @@
   display: flex;
   flex-direction: column;
   background: var(--dsw-alias-settings-card-fill);
-  animation: presetCardIn 180ms ease-out backwards;
-  transition: border-color 160ms ease-out, background-color 160ms ease-out, transform 140ms ease-out;
+  transition: border-color .16s, background .16s;
 }
+
 
 @media (hover: hover) {
-  .card:hover:not(.cardActive):not(.cardBroken) {
+  .card:hover:not(.cardActive) {
     background: var(--dsw-alias-interactive-bg-hover);
-    border-color: var(--dsw-alias-border-l3);
-  }
-
-  .cardActive:hover {
-    border-color: var(--dsw-alias-state-business-primary);
   }
 }
 
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  .card:hover:not(.cardBroken) {
-    transform: translateY(-1.5px);
-  }
-}
-
-.card:has(.cardMain:active:not(:disabled):not([aria-disabled='true'])) {
-  transform: scale(0.985);
-}
-
+/* The default preset reads as selected: platform fill + the selected-border
+   alias (bluish-400 in both themes). */
 .cardActive {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-settings-card-fill));
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 52%, transparent);
+  background: var(--dsw-alias-bg-module-platform);
+  border-color: var(--dsw-alias-border-selected);
 }
 
 /* Mode selection is off, not the preset itself: mute only the selectable
@@ -133,37 +88,16 @@
   }
 }
 
-.defaultTag {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  border-radius: 999px;
-  corner-shape: round;
-  padding: 1px 8px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
-  color: var(--dsw-alias-state-business-primary);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 18px;
-  white-space: nowrap;
-}
-
-.cardIdentity .customTag {
-  font-size: 12px;
-  line-height: 18px;
-}
-
 .brokenBadge {
-  border: 0.5px solid var(--dsw-alias-state-error-primary);
   border-radius: 999px;
   corner-shape: round;
   padding: 1px 8px;
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 11px;
+  line-height: 17px;
   white-space: nowrap;
   font-weight: 500;
-  background: var(--dsw-alias-interactive-bg-hover-danger);
-  color: var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-bg-layer-3);
 }
 
 /* The discovery-reported reason, verbatim: it names the rows and the fix.
@@ -182,7 +116,7 @@
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-label-primary);
   color: var(--dsw-alias-bg-layer-3);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 400;
   line-height: 1.5;
   text-align: left;
@@ -210,6 +144,11 @@
   cursor: default;
 }
 
+.cardMain:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
 /* The same reason, for a screen reader. A pointer reveals the badge's tooltip
    and a keyboard reveals it by focusing the card, but neither announces it;
    this node is what does. Keeping it out of the card face is what lets a
@@ -222,18 +161,6 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
-}
-
-@media (hover: none) {
-  .cardBrokenReason {
-    position: static;
-    display: block;
-    width: auto;
-    height: auto;
-    overflow: visible;
-    clip: auto;
-    white-space: normal;
-  }
 }
 
 /* The card body is the control that picks the preset. */
@@ -251,11 +178,6 @@
   gap: 12px;
   padding: 14px 16px 12px;
   border-radius: var(--dsw-radius-xl) var(--dsw-radius-xl) 0 0;
-  transition: background-color 120ms ease-out, transform 100ms ease-out;
-}
-
-.cardMain:active:not(:disabled):not([aria-disabled='true']) {
-  transform: scale(0.985);
 }
 
 .cardMain:disabled {
@@ -282,8 +204,9 @@
   flex: 1;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
 }
 
 .cardName {
@@ -291,21 +214,20 @@
   font-size: 15px;
   font-weight: 600;
   line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: break-word;
 }
 
 /* Bounded to four lines. A preset publishes its own description, so one long
    one would otherwise stretch every card in its grid row. Clamping is CSS
    alone: the whole text stays in the DOM for assistive
-   tech, and the card offers it on hover when it is actually cut off.
-   Descriptions start below their headings; spare height remains below them. */
+   tech, and the card offers it on hover when it is actually cut off. The
+   description does not grow to fill the card — `-webkit-line-clamp` on a
+   flex-stretched box leaves the clamp height and the box height disagreeing,
+   so auto margins center the text between the header and footer instead. */
 .cardDesc {
-  margin: 0;
+  margin-block: auto;
   font-size: 13px;
-  line-height: 1.65;
-  text-wrap: pretty;
+  line-height: 1.55;
   color: var(--dsw-alias-label-secondary);
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -315,10 +237,16 @@
   overflow-wrap: anywhere;
 }
 
-@media (pointer: coarse) {
-  .cardDesc {
-    -webkit-line-clamp: unset;
-  }
+.cardId {
+  flex-shrink: 0;
+  max-width: 35%;
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  line-height: 21px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cardFoot {
@@ -369,12 +297,6 @@
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
-}
-
-.iconButton:active:not(:disabled) {
-  transform: scale(0.96);
 }
 
 @media (hover: hover) {
@@ -393,17 +315,15 @@
   content: attr(data-tip);
   position: absolute;
   bottom: calc(100% + 6px);
-  right: 0;
-  max-width: min(220px, calc(100vw - 32px));
+  left: 50%;
+  transform: translateX(-50%);
   padding: 3px 8px;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-label-primary);
   color: var(--dsw-alias-bg-layer-3);
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 11px;
+  line-height: 17px;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   opacity: 0;
   pointer-events: none;
   transition: opacity .12s;
@@ -419,40 +339,21 @@
   }
 }
 
-@media (max-width: 560px), (pointer: coarse) {
-  .iconButton {
-    min-width: 40px;
-    min-height: 40px;
-    padding: 10px;
-  }
-
-  .helpButton {
-    min-height: 40px;
-    padding: 8px 10px;
-  }
-}
-
 .dialog {
   width: min(720px, 100%);
-  animation: presetDialogIn 200ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
-}
-
-:global([role='presentation']):has(> .dialog) > [aria-hidden='true'] {
-  animation: presetFadeIn 180ms ease-out backwards;
 }
 
 /* A declared composition can be long; the dialog scrolls it rather than grow. */
 .viewerCode {
   margin: 0;
   padding: 12px;
-  max-height: min(60dvh, 560px);
+  max-height: min(60vh, 560px);
   overflow: auto;
-  overscroll-behavior: contain;
   border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--ds-font-family-code);
   font-size: 12.5px;
   line-height: 1.5;
   white-space: pre;
@@ -464,7 +365,6 @@
 .error {
   margin: 0;
   font-size: 12px;
-  line-height: 1.65;
   color: var(--dsw-alias-state-error-primary);
 }
 
@@ -487,16 +387,6 @@
   background: transparent;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
-  transition: background-color 140ms ease-out, transform 100ms ease-out;
-}
-
-.creatorButton:active:not(:disabled) {
-  transform: scale(0.99);
-}
-
-.creatorButton:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
 }
 
 @media (hover: hover) {
@@ -508,32 +398,4 @@
 .creatorButton:disabled {
   opacity: 0.4;
   cursor: default;
-}
-
-.sectionHeader {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .card,
-  .dialog,
-  :global([role='presentation']):has(> .dialog) > [aria-hidden='true'] {
-    animation: presetFadeIn 120ms ease-out backwards;
-  }
-
-  .card,
-  .cardMain,
-  .iconButton,
-  .creatorButton {
-    transition: border-color 120ms ease-out, background-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
-  }
-
-  .card:has(.cardMain:active:not(:disabled):not([aria-disabled='true'])),
-  .cardMain:active:not(:disabled):not([aria-disabled='true']),
-  .iconButton:active:not(:disabled),
-  .creatorButton:active:not(:disabled) {
-    transform: none;
-  }
 }

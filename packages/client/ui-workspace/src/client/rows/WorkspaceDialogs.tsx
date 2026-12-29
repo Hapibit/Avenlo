@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { WorkspaceActionRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
-import css from './WorkspaceBrowser.module.css'
+import actionsCss from '../WorkspaceActions.module.css'
 
 type Props = Pick<WorkspaceBrowserProps, 'deleteWorkspace' | 'settleWorkspaceAction' | 't'> & {
   request: WorkspaceActionRequest
@@ -57,7 +57,7 @@ export function WorkspaceDialogs({ request, workspaces, deleteWorkspace, settleW
           <Button variant="outline" disabled={deleting} onClick={closeDelete}>{t('cancel')}</Button>
           <Button
             variant="outline"
-            className={css.deleteAction}
+            className={actionsCss.deleteAction}
             disabled={deleting}
             onClick={confirmDelete}
           >
@@ -66,8 +66,8 @@ export function WorkspaceDialogs({ request, workspaces, deleteWorkspace, settleW
         </>
       )}
     >
-      {deleting && <div className={css.deleteStatus} role="status">{t('delete.pending')}</div>}
-      {deleteError !== null && <div className={css.renameError} role="alert">{deleteError}</div>}
+      {deleting && <div className={actionsCss.deleteStatus} role="status">{t('delete.pending')}</div>}
+      {deleteError !== null && <div className={actionsCss.renameError} role="alert">{deleteError}</div>}
     </Modal>
   )
 }

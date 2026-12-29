@@ -75,6 +75,24 @@ function exactCount(value: number, t: Translate): string {
   return t('message.turnUsage.count', { count: formatExactTokens(value, t) })
 }
 
+/** Semantic visual tier for the KV-Cache progress bar and headline reading. */
+export type CacheHitTier = 'high' | 'warming' | 'cold'
+
+const HIGH_CACHE_HIT_THRESHOLD = 0.7
+
+/**
+ * Classify a cache-read ratio into a visual health tier.
+ * @param cacheReadTokens - prompt tokens served from cache.
+ * @param promptTokens - total billed prompt-side input tokens.
+ * @returns `'high'` (>= 70%), `'warming'` (> 0%), or `'cold'` (0%).
+ */
+export function resolveCacheHitTier(cacheReadTokens: number, promptTokens: number): CacheHitTier {
+  if (!Number.isFinite(cacheReadTokens) || !Number.isFinite(promptTokens) || promptTokens <= 0 || cacheReadTokens <= 0) {
+    return 'cold'
+  }
+  return cacheReadTokens / promptTokens >= HIGH_CACHE_HIT_THRESHOLD ? 'high' : 'warming'
+}
+
 /** One or two reading segments, visually joined by a separator glyph. */
 function reading(first: string, second: string | null): Pick<PillContent, 'label' | 'text'> {
   if (second === null) return { label: first, text: first }
@@ -82,8 +100,10 @@ function reading(first: string, second: string | null): Pick<PillContent, 'label
     label: (
       <>
         {first}
-        <span className={css.sep} aria-hidden>·</span>
-        {second}
+        <span className={css.secondary}>
+          <span className={css.sep} aria-hidden>·</span>
+          {second}
+        </span>
       </>
     ),
     text: `${first} · ${second}`,
@@ -222,14 +242,16 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
   // Gated on actual token activity: a session whose steps all settled without
   // billing (e.g. every request failed) shows no usage pill.
   if (usage === undefined || (billedInputTokens(usage) === 0 && usage.outputTokens === 0)) return null
+  const promptTokens = billedInputTokens(usage)
   const cacheHit = cacheHitPercent(usage)
   const cacheHitText = cacheHit !== null ? t('stats.cacheHit', { percent: cacheHit }) : null
+  const cacheTier = resolveCacheHitTier(usage.cacheReadTokens, promptTokens)
   const icon = <IconDatabaseOutlineRegular />
   if (mode === 'compact') {
     return cacheHitText === null ? null : <PlainPill stat="usage" icon={icon} {...reading(cacheHitText, null)} />
   }
   // Same aggregate as the Turn pill's totalTokens: every prompt-side billing bucket plus output.
-  const total = billedInputTokens(usage) + usage.outputTokens
+  const total = promptTokens + usage.outputTokens
   const totalText = t('message.turnUsage.count', { count: formatTokens(total, t) })
   return (
     <DialogPill
@@ -248,7 +270,16 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
         {cacheHit !== null && (
           <>
             <dt>{t('message.turnUsage.cacheHit')}</dt>
-            <dd>{`${cacheHit}%`}</dd>
+            <dd className={dialogCss.cacheMeterValue} data-cache-meter data-cache-tier={cacheTier}>
+              <span>{`${cacheHit}%`}</span>
+              <progress
+                className={dialogCss.cacheBar}
+                value={Math.max(0, Math.min(usage.cacheReadTokens, promptTokens))}
+                max={promptTokens}
+                aria-label={t('stats.dialog.cacheHitMeterLabel', { percent: cacheHit })}
+                data-cache-tier={cacheTier}
+              />
+            </dd>
           </>
         )}
         <dt>{t('message.turnUsage.input')}</dt>

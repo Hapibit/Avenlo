@@ -75,6 +75,13 @@ export interface SessionSnapshot {
   readonly running: boolean
   readonly subagent: {
     readonly address: SubagentAddress
+    /**
+     * Whether the Host reports a live subagent tree root for this continuable
+     * child. Absent while the read is pending; a `false` answer means browser
+     * prompts cannot be admitted until the tree root is live. One-shot,
+     * unknown-mode, and non-subagent Sessions never carry this field.
+     */
+    readonly treeRootAvailable?: boolean
   } | null
   /** Whether the Host Session list omits this Session: true after `api-session/removed`, false again once the Host adds or lists it. */
   readonly removed: boolean

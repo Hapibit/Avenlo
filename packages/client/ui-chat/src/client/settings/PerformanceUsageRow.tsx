@@ -15,7 +15,7 @@ export interface PerformanceUsageRowInjected extends PerformanceUsageInjected {
 
 /** Full Settings-row props. */
 export type PerformanceUsageRowProps =
-  PropsRuntime<'settings.general.group.display.item'>
+  PropsRuntime<'settings.general.item'>
   & PropsLocale<'chat'>
   & InjectFace<PerformanceUsageRowInjected>
 

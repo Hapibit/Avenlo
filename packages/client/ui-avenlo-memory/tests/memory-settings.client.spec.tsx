@@ -551,4 +551,48 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
       vi.useRealTimers()
     }
   })
+
+  it('restores optional vector dimensions fields for local and remote embedding and validates 1-8192', async () => {
+    const { form } = createFakeConfigForm()
+    const binding = createMemoryEmbeddingSettings(form)
+    disposers.push(() => { binding.dispose() })
+
+    renderSettingsWithWorkspaces(binding, [])
+    fireEvent.click(screen.getByRole('tab', { name: zh.memoryModeApiChoice }))
+    const localProvider = document.getElementById('avenlo-memory-api-provider') as HTMLButtonElement
+    fireEvent.click(localProvider)
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryModeLocalChoice }))
+    fireEvent.change(screen.getByLabelText(zh.memoryLocalEndpoint), { target: { value: 'http://127.0.0.1:11434/v1' } })
+    fireEvent.change(screen.getByLabelText(zh.memoryLocalModel), { target: { value: 'bge-m3' } })
+
+    const localDimensions = screen.getByLabelText(zh.memoryLocalDimensions)
+    fireEvent.change(localDimensions, { target: { value: '0' } })
+    expect(binding.store.getSnapshot().invalid).toBe(true)
+    expect(screen.getByRole('button', { name: zh.memorySettingsSave }).hasAttribute('disabled')).toBe(true)
+    fireEvent.change(localDimensions, { target: { value: '1024' } })
+    expect(binding.store.getSnapshot().invalid).toBe(false)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: zh.memorySettingsSave }))
+    })
+    expect(form.getSnapshot().value).toEqual({
+      embeddingMode: 'local',
+      localEmbedding: { endpoint: 'http://127.0.0.1:11434/v1', model: 'bge-m3', dimensions: 1024 },
+    })
+
+    // Remote OpenAI-compatible embedding exposes its own optional dimensions field.
+    const remoteProvider = document.getElementById('avenlo-memory-api-provider') as HTMLButtonElement
+    fireEvent.click(remoteProvider)
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryModeRemoteChoice }))
+    fireEvent.change(screen.getByLabelText(zh.memoryRemoteEndpoint), { target: { value: 'https://api.example.com/v1' } })
+    fireEvent.change(screen.getByLabelText(zh.memoryLocalModel), { target: { value: 'text-embedding-3-small' } })
+    fireEvent.change(screen.getByLabelText(zh.memoryRemoteApiKeyEnv), { target: { value: 'OPENAI_API_KEY' } })
+    fireEvent.click(screen.getByRole('checkbox', { name: zh.memoryAuthorizeGlobal }))
+    fireEvent.change(screen.getByLabelText(zh.memoryLocalDimensions), { target: { value: '1536' } })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: zh.memorySettingsSave }))
+    })
+    expect(form.getSnapshot().value?.remoteEmbedding?.dimensions).toBe(1536)
+  })
 })

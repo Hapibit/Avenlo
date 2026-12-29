@@ -64,20 +64,20 @@ async function main() {
                 primaryLabel: primary.color, boxShadow: card.boxShadow,
                 diagnostic: getComputedStyle(document.querySelector('pre, #address')).backgroundColor, body: getComputedStyle(document.body).backgroundColor,
                 mask: getComputedStyle(document.body, '::before').backgroundColor,
-                close: document.querySelector('.close') ? getComputedStyle(document.querySelector('.close'), '::before').backgroundColor : null });
+                close: document.querySelector('.close img') ? getComputedStyle(document.querySelector('.close img')).opacity : null });
             }
             observer.observe(document.body, { attributes: true }); check();
           })`)
           const { boxShadow, ...palette } = colors
-          if (dark) assert.match(boxShadow, /0px 0px 0px 1px inset$/)
-          else assert.equal(boxShadow, 'none')
-          assert.deepEqual(palette, { dark, surface: dark ? 'rgb(35, 35, 36)' : 'rgb(255, 255, 255)',
+          assert.notEqual(boxShadow, 'none')
+          assert.match(boxShadow, /rgba?\(0, 0, 0/)
+          assert.deepEqual(palette, { dark, surface: dark ? 'rgb(44, 44, 46)' : 'rgb(255, 255, 255)',
             label: dark ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
             primary: dark ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
-            primaryLabel: dark ? 'rgb(53, 54, 56)' : 'rgb(255, 255, 255)',
-            diagnostic: dark ? 'rgb(27, 27, 28)' : 'rgb(249, 250, 251)', body: 'rgba(0, 0, 0, 0)',
-            mask: dark ? 'rgba(0, 0, 0, 0.5)' : 'rgba(0, 0, 0, 0.24)',
-            close: document === 'update-dialog' ? dark ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)' : null })
+            primaryLabel: dark ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
+            diagnostic: dark ? 'rgb(53, 54, 56)' : 'rgb(245, 246, 247)', body: 'rgba(0, 0, 0, 0)',
+            mask: dark ? 'rgba(0, 0, 0, 0.48)' : 'rgba(0, 0, 0, 0.24)',
+            close: document === 'update-dialog' ? dark ? '0.88' : '1' : null })
           results.push({ document, initial, source, ...colors })
           if (source === initial) {
             await window.webContents.executeJavaScript('Promise.all(document.getAnimations().map(animation => animation.finished))')

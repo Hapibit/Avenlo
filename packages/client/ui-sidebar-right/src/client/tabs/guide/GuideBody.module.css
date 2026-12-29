@@ -4,8 +4,7 @@
 /* The capsules form one centred column at the column's own 14px gap, lifted
    above the body's middle by the spacer below. The guide fills the tab body,
    which clips, and scrolls itself; `safe` centring starts a guide taller than
-   the pane at its top so every capsule stays reachable. The block padding
-   keeps a scrolled-to-end capsule's focus ring off the pane's edge. */
+   the pane at its top so every capsule stays reachable. */
 .guide {
   --dsl-guide-entry-radius: var(--dsw-radius-xl);
   display: flex;
@@ -15,7 +14,7 @@
   align-items: center;
   justify-content: safe center;
   box-sizing: border-box;
-  padding: 14px 24px;
+  padding: 0 24px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }

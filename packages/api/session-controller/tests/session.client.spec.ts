@@ -878,7 +878,7 @@ describe('prompt and cancel errors', () => {
     expect(mock.log.requests('session/cancel')).toEqual([])
     // A successful interrupt leaves no stop error behind.
     expect(session.getSnapshot().promptError).toBeNull()
-    expect(session.getSnapshot().subagent).toEqual({ address: CHILD })
+    expect(session.getSnapshot().subagent).toEqual({ address: CHILD, treeRootAvailable: true })
   })
 
   it('sends an addressed child continuation under its echo request id and retires a refused echo', async ({ mock, start }) => {
@@ -964,6 +964,47 @@ describe('prompt and cancel errors', () => {
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
     expect(mock.log.requests('session/cancel')).toEqual([])
+  })
+
+  it.for([
+    ['available', ok({ treeRootAvailable: true, rootSessionId: PARENT })],
+    ['unavailable', ok({ treeRootAvailable: false, rootSessionId: PARENT })],
+  ] as const)('publishes Host tree-root availability when %s', async ([, answer], { mock, start }) => {
+    mock.remote.subagents.continuationAvailability.mockResolvedValueOnce(answer)
+    const session = await sessionBench(mock, start, SID, { address: CHILD })
+
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().subagent).toEqual({
+        address: CHILD,
+        treeRootAvailable: answer.value.treeRootAvailable,
+      })
+    })
+    expect(mock.log.requests('subagents/continuationAvailability')).toEqual([SID])
+    expect(session.subagentTreeRootId).toBe(PARENT)
+  })
+
+  it('keeps tree-root availability unknown until the Host read settles', async ({ mock, start }) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof mock.remote.subagents.continuationAvailability>>>()
+    mock.remote.subagents.continuationAvailability.mockReturnValueOnce(pending.promise)
+    const session = await sessionBench(mock, start, SID, { address: CHILD })
+
+    expect(session.getSnapshot().subagent).toEqual({ address: CHILD })
+    pending.resolve(ok({ treeRootAvailable: false, rootSessionId: PARENT }))
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().subagent).toEqual({ address: CHILD, treeRootAvailable: false })
+    })
+  })
+
+  it('lets prompt admission decide when the availability read is refused', async ({ mock, start }) => {
+    mock.remote.subagents.continuationAvailability.mockResolvedValueOnce(err(new RemoteError(
+      'remote-access/denied', 'denied', { action: 'subagents/continuationAvailability', reason: 'no-allow' },
+    )))
+    const session = await sessionBench(mock, start, SID, { address: CHILD })
+
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().subagent).toEqual({ address: CHILD, treeRootAvailable: true })
+    })
+    expect(session.subagentTreeRootId).toBeUndefined()
   })
 
   it('delivers an image continuation to the Host without narrowing its upload parts', async ({ mock, start }) => {

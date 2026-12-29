@@ -109,7 +109,8 @@ describe('Workspace header actions under the page access snapshot', () => {
       runtime.renderRoot()
       const header = await screen.findByRole('treeitem')
       expect(screen.queryByRole('button', { name: '在“Project”中新建会话' })).toBeNull()
-      expect(screen.getByRole('button', { name: '工作区“Project”的操作' })).toBeTruthy()
+      // The row menu is the Rename/Delete menu; without either grant there is no trigger.
+      expect(screen.queryByRole('button', { name: '工作区“Project”的操作' })).toBeNull()
       const target = { kind: 'workspace' as const, value: { workspaceId: WORKSPACE, path: '/projects/project', displayTitle: 'Project' } }
       const deniedMenu = runtime.ctx.contextMenus.resolve(target)
       await deniedMenu.ready

@@ -106,10 +106,6 @@ function target(container: HTMLElement): string | null {
   return container.querySelector('[data-textpreview-target]')?.getAttribute('data-textpreview-target') ?? null
 }
 
-function marks(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>('[data-textpreview-mark]'))
-}
-
 function click(container: HTMLElement, selector: string): void {
   const button = container.querySelector<HTMLButtonElement>(selector)
   if (button === null) throw new Error(`expected ${selector}`)
@@ -548,7 +544,6 @@ describe('TextPreview — navigation and view', () => {
       } else {
         expect(body(view.container).scrollTop).toBe(0)
       }
-      expect(marks(view.container)).toEqual([])
     },
   )
 
@@ -597,7 +592,7 @@ describe('TextPreview — navigation and view', () => {
     act(() => { failViewer?.() })
     await waitFor(() => { expect(h.instance.getSnapshot().byTab[TAB_ID]?.revision).toBe(1) })
     expect(body(view.container).scrollTop).toBe(4 * LINE_HEIGHT)
-    expect(marks(view.container)[0]?.dataset.textpreviewMark).toBe('5')
+    expect(target(view.container)).toBe('5')
   })
 
   it('loads until the navigated line is held, then jumps to it once and marks it', async () => {
@@ -610,12 +605,6 @@ describe('TextPreview — navigation and view', () => {
     expect(h.read).toHaveBeenLastCalledWith(SESSION, PATH, 4, h.controller.signal)
     expect(body(view.container).scrollTop).toBe(4 * LINE_HEIGHT)
     expect(target(view.container)).toBe('5')
-    const [mark] = marks(view.container)
-    expect(mark?.parentElement).toBe(body(view.container))
-    expect(mark?.dataset.textpreviewMark).toBe('5')
-    expect(mark?.style.top).toBe(`${4 * LINE_HEIGHT}px`)
-    fireEvent.animationEnd(mark!)
-    expect(marks(view.container)).toEqual([])
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.revision).toBe(1)
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.scrollTop).toBe(4 * LINE_HEIGHT)
   })
@@ -630,7 +619,6 @@ describe('TextPreview — navigation and view', () => {
     const second = render(<TextPreview {...h.props({ params: { line: 3 }, revision: 1 })} />)
     await settle()
     expect(body(second.container).scrollTop).toBe(300)
-    expect(marks(second.container)).toEqual([])
   })
 
   it('jumps again for a new navigation to the same tab', async () => {
@@ -641,24 +629,7 @@ describe('TextPreview — navigation and view', () => {
     view.rerender(<TextPreview {...h.props({ params: { line: 2 }, revision: 2 })} />)
     expect(body(view.container).scrollTop).toBe(1 * LINE_HEIGHT)
     expect(target(view.container)).toBe('2')
-    expect(marks(view.container).map(mark => mark.dataset.textpreviewMark)).toEqual(['2'])
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.revision).toBe(2)
-  })
-
-  it('drops the line mark when the scrollport resizes or wrapping reflows its lines', async () => {
-    const h = harness({ 1: page(1, ['a', 'b', 'c'], true) })
-    const view = render(<TextPreview {...h.props({ params: { line: 3 }, revision: 1 })} />)
-    await settle()
-    const observer = RecordingResizeObserver.instances.find(item => item.targets.includes(body(view.container)))
-    observer!.resize()
-    expect(marks(view.container).map(mark => mark.dataset.textpreviewMark)).toEqual(['3'])
-    observer!.resize()
-    expect(marks(view.container)).toEqual([])
-
-    view.rerender(<TextPreview {...h.props({ params: { line: 2 }, revision: 2 })} />)
-    expect(marks(view.container)).toHaveLength(1)
-    fireEvent.click(view.container.querySelector<HTMLButtonElement>('[data-textpreview-tool="wrap"]')!)
-    expect(marks(view.container)).toEqual([])
   })
 
   it('stops at the end of the file for a line past it, and answers a navigation without a line', async () => {
@@ -667,7 +638,6 @@ describe('TextPreview — navigation and view', () => {
     await settle()
     expect(h.read).toHaveBeenCalledTimes(1)
     expect(target(view.container)).toBeNull()
-    expect(marks(view.container)).toEqual([])
     expect(body(view.container).scrollTop).toBe(0)
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.revision).toBe(1)
     view.rerender(<TextPreview {...h.props({ params: {}, revision: 2 })} />)
@@ -1060,8 +1030,6 @@ describe('TextPreview — a renderer-owned virtual scrollport', () => {
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.scrollTop).toBe(300)
     await waitFor(() => { expect(view.container.querySelector('.cm-line span')).not.toBeNull() })
     expect(editorScrollport(view.container)).toBe(inner)
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    onTestFinished(() => { vi.useRealTimers() })
     inner.scrollTop = 120
     view.rerender(<TextPreview {...codeProps(h, { params: { line: 3 }, revision: 2 })} />)
     expect(viewerMarks().map(mark => mark.dataset.codeViewerMark)).toEqual(['3'])
@@ -1069,7 +1037,6 @@ describe('TextPreview — a renderer-owned virtual scrollport', () => {
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.scrollTop).toBe(300)
     fireEvent.scroll(inner, { target: { scrollTop: 500 } })
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.scrollTop).toBe(500)
-    act(() => { vi.advanceTimersByTime(2000) })
-    expect(marks(view.container)).toEqual([])
+    expect(viewerMarks().map(mark => mark.dataset.codeViewerMark)).toEqual(['3'])
   })
 })

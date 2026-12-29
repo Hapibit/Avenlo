@@ -323,27 +323,17 @@ describe('AppFrame', () => {
 
 describe('AppFrame normal width concessions', () => {
   it('centers the sidebar while folded in landscape and restores its width without remounting', () => {
-    frameWidth = 951
+    frameWidth = 1200
     const { frame, instance, sidebarOwner, getByTestId, unmount } = mountFrame()
-    act(() => { instance.actions.setSidebar(360); instance.actions.toggleSidebar() })
+    act(() => { instance.actions.setSidebar(360) })
     const sidebar = getByTestId('sidebar-content')
     expect(tracks(frame)[0]).toBe(360)
-    fireEvent.transitionEnd(frame, { propertyName: 'grid-template-columns' })
     act(() => { foldedLandscape.set(true) })
-    expect(tracks(frame)).toEqual([475.5, 0])
+    expect(tracks(frame)).toEqual([600, 0])
     expect(frame.dataset.animating).toBe('true')
-    expect(sidebarOwner()).toEqual({ collapsed: false, width: 475.5, drawer: false, animating: true })
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 600, drawer: false, animating: true })
     expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
     expect(getByTestId('sidebar-content')).toBe(sidebar)
-    act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(56)
-    resize(767)
-    expect(frame.dataset.animating).toBeUndefined()
-    act(() => { instance.actions.toggleSidebar() })
-    expect(sidebarOwner()).toEqual({ collapsed: false, width: 304, drawer: true, animating: true })
-    resize(951)
-    act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(475.5)
     fireEvent.transitionEnd(frame, { propertyName: 'grid-template-columns' })
     act(() => { foldedLandscape.set(false) })
     expect(tracks(frame)[0]).toBe(360)
@@ -388,9 +378,11 @@ describe('AppFrame normal width concessions', () => {
 
   it('uses the post-collapse left rail to permit a narrow first opening', () => {
     frameWidth = 800
-    const { frame, instance, rightOwner } = mountFrame()
+    const { frame, instance, rightOwner, sidebarOwner } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)).toEqual([280, 0])
+    // Narrow expansion renders as an overlay drawer so the grid track stays at the rail.
+    expect(tracks(frame)).toEqual([56, 0])
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 280, drawer: true })
     expect(rightOwner()).toEqual({ width: 344, viewportWidth: 800, canShow: true })
     act(() => { instance.actions.openRightbar(true, false) })
     expect(tracks(frame)).toEqual([56, 360])
@@ -398,7 +390,7 @@ describe('AppFrame normal width concessions', () => {
     expect(rightOwner().canShow).toBe(true)
   })
 
-  it.each([[768, 312, true], [767, 345, true], [700, 300, true], [699, 0, false]] as const)('reports eligibility at %ipx', (width, rightbar, canShow) => {
+  it.each([[756, 300, true], [755, 0, false]] as const)('reports eligibility at %ipx', (width, rightbar, canShow) => {
     frameWidth = width
     const { instance, rightOwner } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
@@ -413,16 +405,18 @@ describe('AppFrame normal width concessions', () => {
   })
 
   it('auto-collapses only below 1024px and preserves the wide sidebar preference', () => {
-    const { frame, instance } = mountFrame()
+    const { frame, instance, sidebarOwner } = mountFrame()
     act(() => { instance.actions.setSidebar(400) })
     resize(1024)
     expect(tracks(frame)[0]).toBe(400)
     resize(1023)
     expect(tracks(frame)[0]).toBe(56)
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(400)
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 400, drawer: true })
     resize(980)
-    expect(tracks(frame)[0]).toBe(400)
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 400, drawer: true })
     act(() => { instance.actions.toggleSidebar() })
     expect(tracks(frame)[0]).toBe(56)
     resize(1920)
@@ -430,11 +424,12 @@ describe('AppFrame normal width concessions', () => {
   })
 
   it('re-expands a wide-closed sidebar at the default width while narrow', () => {
-    const { frame, instance } = mountFrame()
+    const { frame, instance, sidebarOwner } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
     resize(980)
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)[0]).toBe(280)
+    expect(tracks(frame)[0]).toBe(56)
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 280, drawer: true })
     expect(instance.getSnapshot().layoutInfo.sidebar).toBe(0)
   })
 })
@@ -470,7 +465,7 @@ describe('AppFrame right panel presentation', () => {
     const { frame, instance } = mountFrame()
     resize(1000)
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)).toEqual([280, 0])
+    expect(tracks(frame)).toEqual([56, 0])
     act(() => { instance.actions.openRightbar(true, false, true) })
     expect(tracks(frame)).toEqual([56, 450])
     expect(frame.dataset.sidebarCollapsed).toBe('true')
@@ -543,30 +538,6 @@ describe('AppFrame right panel presentation', () => {
     expect(frame.dataset.animating).toBe('true')
   })
 
-  it('skips drawer entry motion from a collapsed rail while retaining explicit toggle motion', () => {
-    const { frame, instance } = mountFrame()
-    resize(768)
-    expect(frame.dataset.sidebarInstant).toBeUndefined()
-    resize(767)
-    expect(frame.dataset.sidebarInstant).toBe('true')
-    resize(766)
-    expect(frame.dataset.sidebarInstant).toBe('true')
-    act(() => { instance.actions.toggleSidebar() })
-    expect(frame.dataset.sidebarInstant).toBeUndefined()
-    act(() => { instance.actions.toggleSidebar() })
-    expect(frame.dataset.sidebarInstant).toBeUndefined()
-    resize(768)
-    resize(767)
-    expect(frame.dataset.sidebarInstant).toBe('true')
-  })
-
-  it('retains drawer entry motion when resizing an expanded sidebar', () => {
-    const { frame } = mountFrame()
-    resize(767)
-    expect(frame.dataset.sidebarCollapsed).toBe('true')
-    expect(frame.dataset.sidebarInstant).toBeUndefined()
-  })
-
   it('animates the rightbar track flip and settles by timeout without a transition end', () => {
     vi.useFakeTimers()
     try {
@@ -623,11 +594,11 @@ describe('AppFrame right panel presentation', () => {
   })
 
   it('retains fullscreen without a track when normal columns cannot fit', () => {
-    frameWidth = 699
+    frameWidth = 700
     const { frame, instance, rightOwner } = mountFrame()
     act(() => { instance.actions.openRightbar(false, true) })
-    expect(tracks(frame)).toEqual([0, 0])
-    expect(rightOwner()).toEqual({ width: 0, viewportWidth: 699, canShow: false })
+    expect(tracks(frame)).toEqual([56, 0])
+    expect(rightOwner()).toEqual({ width: 0, viewportWidth: 700, canShow: false })
     expect(instance.getSnapshot().layoutInfo.rightbarShown).toBe(true)
     expect(frame.querySelector('[data-side="rightbar"]')).toBeNull()
   })
@@ -826,67 +797,157 @@ describe('AppFrame frame measurement lifecycle', () => {
   })
 })
 
-describe('sidebar drawer', () => {
-  it('cancels an unfinished drawer toggle animation at the rail breakpoint', () => {
+describe('sidebar narrow overlay', () => {
+  it('hides the 56px rail at 390px, mounts shell.leading, and opens the sidebar as an overlay drawer without squeezing center', () => {
+    frameWidth = 390
+    const { frame, instance, sidebarOwner, queryByTestId } = mountFrame()
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: true, width: 0, drawer: false, animating: false })
+    expect(frame.dataset.mobileRailHidden).toBe('true')
+    expect(queryByTestId('shell.leading-content')).toBeTruthy()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+    expect(frame.dataset.sidebarOverlay).toBeUndefined()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 280, drawer: true })
+    expect(frame.dataset.sidebarOverlay).toBe('true')
+    expect(frame.dataset.sidebarCollapsed).toBeUndefined()
+    expect(queryByTestId('shell.leading-content')).toBeNull()
+    expect(frame.querySelector('[data-sidebar-drawer="true"]')).not.toBeNull()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+    expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
+
+    // Clamps saved desktop widths (e.g. 420px) to the 390px viewport so the drawer never overflows.
+    act(() => { instance.actions.setSidebar(420) })
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 390, drawer: true })
+    expect(frame.querySelector<HTMLElement>('[data-sidebar-drawer="true"]')?.style.width).toBe('390px')
+  })
+
+  it('closes the narrow overlay drawer on backdrop click or unmodified Escape', () => {
     frameWidth = 390
     const { frame, instance } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
-    expect(frame.hasAttribute('data-animating')).toBe(true)
-    resize(768)
-    expect(frame.hasAttribute('data-animating')).toBe(false)
+    const backdrop = frame.querySelector<HTMLElement>('[data-sidebar-backdrop]')
+    expect(backdrop).not.toBeNull()
+    act(() => { backdrop!.click() })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
   })
 
-  it('keeps the main content at full width while opening and closing the retained drawer', () => {
+  it.each([
+    { label: 'non-Escape key', init: { key: 'Enter' } },
+    { label: 'defaultPrevented Escape', init: { key: 'Escape', cancelable: true }, preventDefault: true },
+    { label: 'IME composing Escape', init: { key: 'Escape', isComposing: true } },
+    { label: 'repeated Escape', init: { key: 'Escape', repeat: true } },
+    { label: 'Shift+Escape', init: { key: 'Escape', shiftKey: true } },
+    { label: 'Ctrl+Escape', init: { key: 'Escape', ctrlKey: true } },
+    { label: 'Alt+Escape', init: { key: 'Escape', altKey: true } },
+    { label: 'Meta+Escape', init: { key: 'Escape', metaKey: true } },
+  ])('keeps the narrow overlay drawer open on $label', ({ init, preventDefault }) => {
     frameWidth = 390
-    const { frame, instance, sidebarOwner, getByTestId } = mountFrame()
-    const sidebar = getByTestId('sidebar-content')
-    const main = getByTestId('main-content')
-    const leading = getByTestId('shell.leading-content')
-    expect(tracks(frame)).toEqual([0, 0])
-    expect(sidebarOwner()).toEqual({ collapsed: true, width: 280, drawer: true, animating: false })
-    expect(sidebar.parentElement?.hasAttribute('inert')).toBe(true)
-    const mask = frame.querySelector('[data-sidebar-mask]')
-    expect(mask).not.toBeNull()
-    fireEvent.click(mask!)
-    expect(sidebarOwner().collapsed).toBe(true)
+    const { frame, instance } = mountFrame()
     act(() => { instance.actions.toggleSidebar() })
-    expect(tracks(frame)).toEqual([0, 0])
-    expect(sidebarOwner().collapsed).toBe(false)
-    expect(sidebar.parentElement?.hasAttribute('inert')).toBe(false)
-    expect(main.closest('[inert]')).not.toBeNull()
-    expect(leading.closest('[inert]')).not.toBeNull()
-    expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
-    fireEvent.click(frame.querySelector('[aria-hidden="true"]')!)
-    expect(sidebarOwner().collapsed).toBe(true)
-    expect(main.closest('[inert]')).toBeNull()
-    expect(getByTestId('sidebar-content')).toBe(sidebar)
-    expect(getByTestId('main-content')).toBe(main)
-    expect(getByTestId('shell.leading-content')).toBe(leading)
-    expect(frame.querySelector('[data-sidebar-mask]')).toBe(mask)
+    const event = new KeyboardEvent('keydown', { bubbles: true, ...init })
+    if (preventDefault) event.preventDefault()
+    act(() => { document.dispatchEvent(event) })
+    expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
   })
 
-  it('closes the drawer on navigation and restores the rail at 768px', () => {
-    frameWidth = 767
+  it('does not steal Escape from higher-layer modal dialogs or menus while narrow drawer is open', () => {
+    frameWidth = 390
+    const { frame, instance } = mountFrame()
+    act(() => { instance.actions.toggleSidebar() })
+
+    for (const attrs of [
+      { 'aria-modal': 'true' },
+      { role: 'dialog' },
+      { role: 'menu' },
+    ]) {
+      const layer = document.createElement('div')
+      for (const [k, v] of Object.entries(attrs)) layer.setAttribute(k, v)
+      document.body.append(layer)
+      try {
+        act(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+        expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+      } finally {
+        layer.remove()
+      }
+    }
+
+    // Hidden modals do not block Escape for the drawer.
+    const hiddenModal = document.createElement('div')
+    hiddenModal.setAttribute('aria-modal', 'true')
+    hiddenModal.hidden = true
+    document.body.append(hiddenModal)
+    try {
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(instance.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+    } finally {
+      hiddenModal.remove()
+    }
+  })
+
+  it('unmounts macOS shell.leading while the narrow drawer is open and preserves 0px grid tracks', () => {
+    document.documentElement.dataset.platform = 'darwin'
+    frameWidth = 390
+    const { frame, instance, sidebarOwner, queryByTestId } = mountFrame()
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(queryByTestId('shell.leading-content')).toBeTruthy()
+
+    act(() => { instance.actions.toggleSidebar() })
+    expect(tracks(frame)).toEqual([0, 0])
+    expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 280, drawer: true })
+    expect(queryByTestId('shell.leading-content')).toBeNull()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+
+    act(() => { frame.querySelector<HTMLElement>('[data-sidebar-backdrop]')!.click() })
+    expect(queryByTestId('shell.leading-content')).toBeTruthy()
+  })
+
+  it('keeps zero-width tracks for the narrow overlay drawer under Windows titlebar', () => {
+    document.documentElement.setAttribute('data-windows-titlebar', '')
+    frameWidth = 390
+    try {
+      const { frame, instance, sidebarOwner, queryByTestId } = mountFrame()
+      expect(tracks(frame)).toEqual([0, 0])
+      expect(sidebarOwner()).toMatchObject({ collapsed: true, width: 0, drawer: false })
+
+      act(() => { instance.actions.toggleSidebar() })
+      expect(tracks(frame)).toEqual([0, 0])
+      expect(sidebarOwner()).toMatchObject({ collapsed: false, width: 280, drawer: true })
+      expect(frame.dataset.sidebarOverlay).toBe('true')
+      expect(frame.querySelector('[data-sidebar-backdrop]')).not.toBeNull()
+      expect(frame.querySelector('[data-side="sidebar"]')).toBeNull()
+      expect(queryByTestId('shell.leading-content')).toBeNull()
+    } finally {
+      document.documentElement.removeAttribute('data-windows-titlebar')
+    }
+  })
+
+  it('keeps desktop >= 1024px sidebar track and resize handle completely unchanged', () => {
+    frameWidth = 1024
     const { frame, instance, sidebarOwner } = mountFrame()
-    act(() => { instance.actions.toggleSidebar() })
-    act(() => { instance.actions.selectPanel('plugins' as MainPanelId) })
-    expect(sidebarOwner().collapsed).toBe(true)
-    act(() => { instance.actions.toggleSidebar() })
-    resize(768)
-    expect(sidebarOwner()).toEqual({ collapsed: true, width: 56, drawer: false, animating: false })
-    expect(tracks(frame)).toEqual([56, 0])
-    resize(767)
-    expect(sidebarOwner().collapsed).toBe(true)
-    expect(tracks(frame)).toEqual([0, 0])
-  })
-
-  it('caps open drawer width at 304px and leaves at least 86px of mask at 390px viewport', () => {
-    frameWidth = 1440
-    const { instance, sidebarOwner } = mountFrame()
-    act(() => { instance.actions.setSidebar(400) })
-    resize(390)
-    act(() => { instance.actions.toggleSidebar() })
-    expect(sidebarOwner()).toMatchObject({ collapsed: false, drawer: true, width: 304 })
-    expect(390 - sidebarOwner().width).toBeGreaterThanOrEqual(86)
+    expect(tracks(frame)).toEqual([280, 0])
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 280, drawer: false, animating: false })
+    expect(frame.dataset.sidebarOverlay).toBeUndefined()
+    expect(frame.querySelector('[data-sidebar-backdrop]')).toBeNull()
+    drag(handleFor(frame, 'sidebar'), 280, 340)
+    expect(tracks(frame)).toEqual([340, 0])
+    expect(instance.getSnapshot().layoutInfo.sidebar).toBe(340)
   })
 })

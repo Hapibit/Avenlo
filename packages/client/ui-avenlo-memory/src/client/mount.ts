@@ -488,7 +488,7 @@ function MemoryNavIcon({ size }: { size: number }) {
       viewBox: '0 0 24 24',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.45,
+      strokeWidth: 1.9,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
       'aria-hidden': true,

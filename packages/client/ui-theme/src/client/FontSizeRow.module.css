@@ -19,22 +19,6 @@
   padding-right: 48px;
 }
 
-@media (max-width: 767px) {
-  /* The wide-row gutter squeezes labels beside steppers in narrow windows and panels. */
-  .rowText {
-    padding-right: 0;
-  }
-
-  .stacked {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .stacked .rowText {
-    flex: none;
-  }
-}
-
 .title {
   font-size: 14px;
   font-weight: 400;
@@ -49,26 +33,55 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Control cluster: crisp horizontal `- 14px +` stepper pill with an
- * independent disclosure button spaced clearly apart so stepper controls never
- * visually collide with the expand chevron. */
+:global(body[data-ds-dark-theme]) .desc {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Unified Apple input+unit+stepper control matching adjacent 36px General
+   Settings dropdowns: single hairline-framed capsule holding value, px unit,
+   compact stacked stepper arrows, and optional trailing disclosure trigger. */
 .control {
+  box-sizing: border-box;
   display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 8px;
+  align-items: stretch;
+  height: 36px;
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
+    0 1px 2px rgba(0, 0, 0, 0.045);
+  overflow: hidden;
+  transition:
+    border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
+}
+
+:global(body[data-ds-dark-theme]) .control {
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .control:hover:not(:focus-within) {
+    border-color: var(--dsw-alias-border-l4);
+  }
+}
+
+.control:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
 }
 
 .stepper {
-  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  min-height: 34px;
-  padding: 2px;
+  justify-content: space-between;
   gap: 2px;
-  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-settings-input-fill);
+  min-width: 112px;
+  height: 100%;
+  padding: 0 4px;
 }
 
 .readout {
@@ -77,10 +90,12 @@
   justify-content: center;
   gap: 2px;
   min-width: 44px;
-  padding: 0 4px;
+  padding: 0 2px;
 }
 
 .value {
+  min-width: 18px;
+  text-align: right;
   font-size: 14px;
   font-weight: 500;
   line-height: 22px;
@@ -90,12 +105,13 @@
 
 .unit {
   font-size: 12px;
+  font-weight: 500;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Minus/plus buttons: clear, high-contrast hit targets flanking the value. */
-.stepButton {
+/* Crisp minus/plus steppers flanking the value inside the 36px capsule (no chevron collision with expander). */
+.stepBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -107,59 +123,67 @@
   background: transparent;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
-@media (hover: hover) {
-  .stepButton:hover:not(:disabled) {
+@media (hover: hover) and (pointer: fine) {
+  .stepBtn:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
+    color: var(--dsw-alias-state-business-primary);
   }
 }
 
-.stepButton:active:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-active);
-  transform: scale(0.92);
-}
-
-.stepButton:focus-visible,
-.expander:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -2px;
-}
-
-.stepButton:disabled {
+.stepBtn:disabled {
   color: var(--dsw-alias-label-dimmed);
+  opacity: 0.42;
   cursor: default;
 }
 
-/* Standalone disclosure button for per-role font settings; rotates while open. */
+.stepBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+/* Integrated disclosure trigger for per-role font settings; separated by a hairline inside .control. */
 .expander {
-  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 100%;
   padding: 0;
-  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-settings-input-fill);
-  color: var(--dsw-alias-label-secondary);
+  border: none;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  opacity: 1;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    opacity var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
-.expander:active {
-  background: var(--dsw-alias-interactive-bg-active);
-  transform: scale(0.92);
-}
-
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .expander:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
+    opacity: 1;
   }
+}
+
+.expander[aria-expanded='true'] {
+  background: var(--avenlo-gradient-primary-soft, var(--dsw-alias-state-business-tertiary));
+  color: var(--dsw-alias-state-business-primary);
+  opacity: 1;
+}
+
+.expander:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
 }
 
 .expander svg {
@@ -170,33 +194,37 @@
   transform: rotate(180deg);
 }
 
-@media (max-width: 688px), (pointer: coarse) {
-  .stepper {
-    min-height: 40px;
+@media (max-width: 688px) {
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 0;
   }
 
-  .stepButton {
-    min-width: 34px;
-    min-height: 36px;
+  .rowText {
+    padding-right: 0;
+  }
+
+  .control {
+    align-self: flex-start;
+    height: 40px;
+  }
+
+  .stepBtn {
+    width: 38px;
+    height: 38px;
   }
 
   .expander {
-    min-width: 40px;
-    min-height: 40px;
+    width: 38px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .stepButton,
-  .expander {
-    transition: background-color 120ms ease, color 120ms ease;
-  }
-
-  .stepButton:active:not(:disabled),
-  .expander:active {
-    transform: none;
-  }
-
+  .control,
+  .stepBtn,
+  .expander,
   .expander svg {
     transition: none;
   }

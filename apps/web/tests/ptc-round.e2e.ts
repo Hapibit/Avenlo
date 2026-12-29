@@ -12,7 +12,7 @@ import {
   acknowledgeReloadConnectionLoss, captureExpandedTurnProcessAria, captureStableAria, compareOrRefreshGolden, fixtureUserPrompts,
   launchWebScaffold, recordFixture, selectedSessionFixture, watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { connectFreshWorkspace, expandOwningTurnProcess, expandProgramCalls, newEnglishPage, openSettings, saveFailureShot } from './support.ts'
+import { connectFreshWorkspace, expandOwningTurnProcess, newEnglishPage, openSettings, saveFailureShot } from './support.ts'
 
 const MODE = webSnapshotMode()
 
@@ -106,8 +106,8 @@ describe.each(VARIANTS)('web e2e: PTC mode round renders nested sub-calls ($exec
         await row.waitFor({ state: 'attached', timeout: 30_000 })
         await expandOwningTurnProcess(page, row)
         await row.waitFor({ state: 'visible' })
-        await row.getByText('Run bash echo and catch missing file read', { exact: true }).waitFor()
-        expect(await row.getAttribute('data-program-call')).toBe('run_code')
+        await row.getByText('Code', { exact: true }).waitFor()
+        expect(await row.getAttribute('data-tool')).toBe('run_code')
         expect(sessionEvents.some(event => event.type === 'tool/call')).toBe(false)
         expect(await row.getByRole('button').count()).toBe(0)
         expect(await row.locator('pre').count()).toBe(0)
@@ -184,20 +184,26 @@ describe.each(VARIANTS)('web e2e: PTC mode round renders nested sub-calls ($exec
     expect(bashContent.filter(block => block.type === 'text').map(block => block.text).join('')).toContain('CODE_ROUND_OK')
   })
 
-  it.skipIf(MODE === 'record')('renders the program header row over the source row and the sub-call rows', async () => {
+  it.skipIf(MODE === 'record')('renders the code row with always-visible nested sub-rows', async () => {
     onTestFailed(() => saveFailureShot(page, `web-e2e-ptc-rows-${executionMode}`))
     await expect.poll(() => page.getByText('DONE', { exact: true }).count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
-    // The header row carries the model-authored description (the presentCall contract) and the
-    // sub-call count, and mounts the source row and the sub-call rows only while open.
-    const program = page.locator('[data-program-call="run_code"]').first()
-    await expandOwningTurnProcess(page, program)
-    const nest = program.locator('[data-subcalls]')
-    expect(await nest.count()).toBe(0)
-    await program.getByRole('button', { name: 'Tool call ×2 Run bash echo and catch missing file read', exact: true }).click()
-    await program.locator('[data-variant="code"]').getByRole('button', { name: 'Source code', exact: true }).waitFor()
+    // The run_code call wears the code variant with the model-authored description carried in its
+    // source args, and its nested sub-call rows sit beside it whether or not the source row is open.
+    const codeRow = page.locator('[data-tool="run_code"][data-variant="code"]').first()
+    await expandOwningTurnProcess(page, codeRow)
+    await codeRow.waitFor({ timeout: 10_000 })
+    const disclosure = codeRow.locator('[data-disclosure-row]').first()
+    await expect.poll(() => disclosure.getAttribute('aria-expanded')).toBe('false')
+    expect(await codeRow.locator('pre').count()).toBe(0)
+    const nest = page.locator('[data-subcalls]').first()
     await nest.waitFor({ timeout: 10_000 })
     expect(await nest.locator('[data-sample="bash"]').count()).toBeGreaterThanOrEqual(1)
     expect(await nest.locator('[data-state="error"]').count()).toBeGreaterThanOrEqual(1)
+    await disclosure.click()
+    await expect.poll(() => disclosure.getAttribute('aria-expanded')).toBe('true')
+    const source = codeRow.locator('pre').first()
+    await source.waitFor({ timeout: 10_000 })
+    expect(await source.textContent()).toContain('echo CODE_ROUND_OK')
   }, 60_000)
 
   it.skipIf(MODE === 'record')('expands the nested bash terminal inline before and after reload', async () => {
@@ -214,8 +220,7 @@ describe.each(VARIANTS)('web e2e: PTC mode round renders nested sub-calls ($exec
       const nest = page.locator('[data-subcalls]').first()
       const frame = page.locator('[style*="grid-template-columns"]').first()
       expect(await frame.getAttribute('data-rightbar-collapsed')).toBe('true')
-      await expandOwningTurnProcess(page, page.locator('[data-program-call]').first())
-      await expandProgramCalls(page)
+      await expandOwningTurnProcess(page, nest.locator('[data-sample="bash"]').first())
       const call = nest.locator('[data-sample="bash"]').first()
       const row = call.locator('[data-disclosure-row]')
       await expect.poll(() => call.getAttribute('data-state')).toBe('ok')
@@ -236,9 +241,8 @@ describe.each(VARIANTS)('web e2e: PTC mode round renders nested sub-calls ($exec
 
   it.skipIf(MODE === 'record')('matches the expanded conversation aria golden with stable anchors', async () => {
     onTestFailed(() => saveFailureShot(page, `web-e2e-ptc-aria-${executionMode}`))
-    await expandOwningTurnProcess(page, page.locator('[data-program-call]').first())
-    await expandProgramCalls(page)
     const row = page.locator('[data-subcalls] [data-sample="bash"] [data-disclosure-row]').first()
+    await expandOwningTurnProcess(page, row)
     if (await row.getAttribute('aria-expanded') !== 'true') await row.click()
     const snapshot = await captureExpandedTurnProcessAria(
       page,
@@ -300,8 +304,7 @@ describe.each(VARIANTS)('web e2e: PTC mode round renders nested sub-calls ($exec
     await page.getByRole('tab', { name: 'チャット', exact: true }).click()
     await page.getByText('DONE', { exact: true }).waitFor()
     expect(await page.evaluate(() => document.documentElement.lang)).toBe('ja')
-    await expandOwningTurnProcess(page, page.locator('[data-program-call]').first())
-    await expandProgramCalls(page)
+    await expandOwningTurnProcess(page, page.locator('[data-subcalls] [data-sample="bash"]').first())
     const call = page.locator('[data-subcalls] [data-sample="bash"]').first()
     const row = call.locator('[data-disclosure-row]')
     if (await row.getAttribute('aria-expanded') !== 'true') await row.click()

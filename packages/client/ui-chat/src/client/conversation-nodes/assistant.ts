@@ -67,6 +67,66 @@ function hasVisibleContent(blocks: readonly AssistantBlock[]): boolean {
   return blocks.some(blockIsVisible)
 }
 
+function stripLeadingSpokenRun(
+  blocks: readonly AssistantBlock[],
+  start: number,
+  end: number,
+  incomplete: boolean,
+): readonly AssistantBlock[] | undefined {
+  const head = blocks[start]
+  // Fences, inline code, indented code and prose mentioning the tag are literal Markdown.
+  if (head?.kind !== 'text' || !/^(?:[ \t]*\r?\n)* {0,3}<(?=s|$)/iu.test(head.text)) return undefined
+  let text = head.text
+  for (let i = start + 1; i < end; i++) {
+    const next = blocks[i]
+    if (next?.kind !== 'text') break
+    text += next.text
+  }
+  const content = text.trimStart()
+  const open = /^<spoken(?:\s+[^>]*)?\s*>/iu.exec(content)
+  if (!open && !(incomplete && content.length <= 32 && /^<(?:s(?:p(?:o(?:k(?:e(?:n(?:\s+[^>]*)?)?)?)?)?)?)?$/iu.test(content.trimEnd()))) {
+    return undefined
+  }
+  const bodyStart = open ? text.length - content.length + open[0].length : text.length
+  const close = /<\/spoken\s*>/iu.exec(text.slice(bodyStart))
+  const closeIndex = close ? bodyStart + close.index : -1
+  // Hold an unfinished closing delimiter until its final delta arrives.
+  const tail = close ? -1 : text.lastIndexOf('<')
+  const partial = incomplete && tail >= bodyStart && text.length - tail <= 16
+    && '</spoken>'.startsWith(text.slice(tail).trimEnd().toLowerCase())
+  const bodyEnd = close ? closeIndex : (partial ? tail : text.length)
+  const after = close ? closeIndex + close[0].length : text.length
+  const result = blocks.slice()
+  let offset = 0
+  for (let i = start; i < end && offset < after; i++) {
+    const block = blocks[i]
+    if (block?.kind !== 'text') break
+    const body = block.text.slice(Math.max(0, bodyStart - offset), Math.max(0, bodyEnd - offset))
+    result[i] = { kind: 'text', text: body + block.text.slice(after - offset) }
+    offset += block.text.length
+  }
+  return result
+}
+
+/** Strip `<spoken>` envelopes across Chat text runs (including after tool calls); Session keeps original text. */
+function chatProse(blocks: readonly AssistantBlock[], incomplete: boolean): readonly AssistantBlock[] {
+  let current = blocks
+  let i = 0
+  while (i < current.length) {
+    const block = current[i]
+    if (block?.kind !== 'text' || block.text.trimStart().length === 0) {
+      i += 1
+      continue
+    }
+    let end = i + 1
+    while (end < current.length && current[end]?.kind === 'text') end += 1
+    const updated = stripLeadingSpokenRun(current, i, end, incomplete)
+    if (updated !== undefined) current = updated
+    i = end
+  }
+  return current
+}
+
 function hasInterruptionEvidence(blocks: readonly AssistantBlock[]): boolean {
   return blocks.some((block) => {
     if (block.kind === 'text' || block.kind === 'reasoning') return block.text.trim() !== ''
@@ -243,16 +303,18 @@ function projectAssistant(context: ConversationNodeContext<AssistantState>): Ass
   const state = context.state ?? fallbackState(context)
   if (state === undefined) return undefined
   const settled = finalNode(state, context)
+  const source = settled?.blocks ?? compactBlocks(state.blocks)
+  const blocks = chatProse(source, !settled || settled.interrupted === true)
   let status: AssistantChatData['status'] = 'running'
   if (settled !== undefined) status = settled.interrupted === true ? 'interrupted' : 'settled'
   return {
     status,
     turn: state.turn,
     step: state.step,
-    blocks: settled?.blocks ?? compactBlocks(state.blocks),
+    blocks,
     time: settled?.time ?? state.firstVisibleTime ?? context.matches[0]?.event.time ?? 0,
     ...state.usage === undefined ? {} : { usage: state.usage },
-    ...settled === undefined ? {} : { finalNode: settled },
+    ...settled === undefined ? {} : { finalNode: blocks === source ? settled : { ...settled, blocks } },
   }
 }
 

@@ -139,7 +139,7 @@ Office Remote 通过 Connection 的 multipart 二进制传输返回原生 `Uint8
 
 `ctx.sidebarRight.openResource(address, { params: { line } })` 指定从 1 起算的源码行号。在 `text-pages` 模式下，预览按顺序加载各页，直到读到目标行或 EOF。纯文本和代码渲染器都声明 `sourceLines`。纯文本等待目标行渲染完成。CodeMirror 根据文档位置滚动内部视口，也能定位到视口外的行。Markdown 和字节模式预览保持原位。切换查看器不会重放已完成的导航。打开同一文件时，如未指定 `revealIfOpened: false`，会聚焦已有标签页并送达新的导航 revision。
 
-目标行高亮停留 0.6 秒，再用 1.4 秒渐隐。切换自动换行会清除高亮。调整预览尺寸时，纯文本会清除高亮，CodeMirror 保留对应源码行的高亮。标签页重新挂载并恢复滚动位置时不显示高亮。
+目标行在本次导航有效期间保持悬停高亮；切换自动换行和调整预览尺寸不会清除它。标签页重新挂载并恢复滚动位置时不显示高亮。
 
 文档路径标签提供文件[右键菜单](../ui-context-menu/README.zh.md)，保留选中行号与当前窗格。
 

@@ -27,7 +27,7 @@ import { isSessionSource } from './store-evolution.ts'
 import { semanticRevision } from './store-lifecycle.ts'
 import { computeMinExpiresAt } from './store-overview.ts'
 import {
-  expandBilingualRecallQuery, MAX_BILINGUAL_MERGE_HITS, rerankWithExactTopicAndMemrl, resolveCachedDocumentValidity,
+  expandRecallQuery, MAX_BILINGUAL_MERGE_HITS, rerankWithExactTopicAndMemrl, resolveCachedDocumentValidity,
   resolveCandidateScopes, toSemanticCandidates, viewCacheKey,
   type BM25CacheEntry, type LiveMemoryIndex,
 } from './store-recall-bm25.ts'
@@ -315,7 +315,7 @@ export function executeRenderRelevantContextDetailed(params: {
   if (effective.length === 0) return empty
   const preferences = params.getPreferencesMap(preferencesDoc, prefsGeneration)
   const { scoredSearchFn } = params.getBM25Entry(effective, preferences, nowMs, resolved.bypassViewCache)
-  const primaryHits = scoredSearchFn(cleaned), expandedQuery = expandBilingualRecallQuery(cleaned)
+  const primaryHits = scoredSearchFn(cleaned), expandedQuery = expandRecallQuery(cleaned)
   let combinedScoredHits: readonly { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] = primaryHits
   if (expandedQuery !== undefined) {
     const mergedById = new Map<MemoryId, { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }>()

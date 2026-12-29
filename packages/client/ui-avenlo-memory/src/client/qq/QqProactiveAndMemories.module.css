@@ -1,44 +1,20 @@
 /* Proactive QQ reachout settings & QQ learned memories card (100% --dsw-* semantic tokens). */
 .proactiveHeader {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 14px;
   min-width: 0;
 }
 
-.proactiveTitleGroup {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  flex: 1 1 220px;
-  min-width: 0;
-}
-
-.sectionHeading {
+.proactiveHeader > .sectionHeading {
   margin: 0;
   font-size: 14px;
   font-weight: 500;
   line-height: 1.45;
   color: var(--dsw-alias-label-primary);
   letter-spacing: -0.01em;
-}
-
-.sectionSubtitle {
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12.5px;
-  line-height: 1.5;
-  text-wrap: balance;
-}
-
-[data-proactive-inactive="true"] .sectionHeading {
-  color: var(--dsw-alias-label-secondary);
-}
-
-[data-proactive-inactive="true"] .sectionSubtitle {
-  color: var(--dsw-alias-label-tertiary);
 }
 
 .proactiveHeaderMeta {
@@ -48,6 +24,28 @@
   gap: 8px 12px;
   font-variant-numeric: tabular-nums;
   min-width: 0;
+}
+
+.tensionNumbersGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.tensionLabel {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tensionNumbers {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* GPU-composited scaleX track layered with native <progress> for full assistive-tech semantics. */
@@ -79,7 +77,8 @@
 }
 
 .tensionTrack[data-disabled="true"] .tensionFill {
-  background: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-border-l3);
+  opacity: 0.45;
 }
 
 .tensionProgress {
@@ -382,7 +381,6 @@
 }
 
 .searchInput {
-  box-sizing: border-box;
   flex: 1 1 200px;
   min-width: 0;
   max-width: 100%;
@@ -570,4 +568,24 @@
   .nativeSelect {
     transition: none;
   }
+}
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
+.proactiveTitleGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.sectionSubtitle {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+
+[data-proactive-inactive="true"] .sectionSubtitle {
+  color: var(--dsw-alias-label-tertiary);
 }

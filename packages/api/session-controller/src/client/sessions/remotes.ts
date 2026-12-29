@@ -9,7 +9,7 @@ import type { ClientRemote } from '@deepseek-ai/dsh-api-gateway/client'
 import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
-  SubagentInterruptReceipt, SubagentPromptReceipt, SubagentPromptRequest,
+  SubagentContinuationAvailability, SubagentInterruptReceipt, SubagentPromptReceipt, SubagentPromptRequest,
 } from '@deepseek-ai/dsh-subagent/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemote } from '../transport.ts'
@@ -33,6 +33,10 @@ export interface SessionSubagentsRemote {
   interruptByUser(
     childSessionId: SessionId,
   ): Promise<RemoteResult<SubagentInterruptReceipt>>
+  continuationAvailability(
+    childSessionId: SessionId,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SubagentContinuationAvailability>>
 }
 
 /** Generated Remote namespaces consumed by the Client Session object layer. */

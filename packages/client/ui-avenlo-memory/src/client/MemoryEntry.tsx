@@ -39,7 +39,11 @@ import { pendingDraftReasonKey } from './ui-helpers.ts'
 import { DOMAIN_FILTER_LABELS, SCOPE_FILTER_LABELS } from './memory-entry-parts.tsx'
 import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { personaBaseOf, readCompanionDrafts, restoreCompanionDrafts, writeCompanionDrafts } from './companion-draft-storage.ts'
-import { CompanionCapsuleTrigger, type CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
+import {
+  CompanionCapsuleTrigger,
+  type CompanionCapsuleRuntime,
+  type CompanionPendingCounts,
+} from './CompanionCapsule.tsx'
 import { useMemoryEntryActions } from './useMemoryEntryActions.ts'
 import { useMemoryBackupActions } from './useMemoryBackupActions.ts'
 import { MemoryEntryPanelBody, MemoryEscalationStrip } from './MemoryEntryPanelBody.tsx'
@@ -398,15 +402,18 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     return () => { controller.abort() }
   }, [open, subscribeChanges, listEscalations, hasCapsuleStatusReader, setEscalationRevision])
 
-  const { data: liveCapsuleBadge } = useAbortableResource(
+  const { data: liveCapsulePending } = useAbortableResource<CompanionPendingCounts>(
     async (signal) => {
       const readStatus = capsuleRuntime?.readCapsuleStatus
-      if (readStatus === undefined) return 0
+      if (readStatus === undefined) return { cues: 0, drafts: 0 }
       const snapshot = await readStatus(reviewSessionId, signal)
-      return (snapshot.cueStatus?.count ?? 0) + (snapshot.pendingDraftsCount ?? 0)
+      return {
+        cues: Math.max(0, Math.floor(snapshot.cueStatus?.count ?? 0)),
+        drafts: Math.max(0, Math.floor(snapshot.pendingDraftsCount ?? 0)),
+      }
     },
     [capsuleRuntime, reviewSessionId, capsuleStatusRevision, revision],
-    { enabled: hasCapsuleStatusReader, initialData: 0, resetOnDisable: true },
+    { enabled: hasCapsuleStatusReader, resetOnDisable: true },
   )
   const loadHeroMilestones = mergedHeroActions.getLifeHeroSnapshot
   const { data: heroMilestones } = useAbortableResource<readonly CompanionRelationshipMilestone[] | undefined>(
@@ -565,6 +572,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       sessionOptions={props.sessionOptions} companionActions={companionActions}
       mergedHeroActions={mergedHeroActions} todoActions={props.todoActions}
       subscribeChanges={subscribeChanges} capsuleRuntime={capsuleRuntime}
+      conversationPending={hasCapsuleStatusReader ? liveCapsulePending : undefined}
       heroMilestones={heroMilestones} companionDrafts={companionDrafts}
       setCompanionDrafts={setCompanionDrafts} lifestyleRequest={lifestyleRequest}
       companionSectionRequest={companionSectionRequest} showPending={showPending}
@@ -649,7 +657,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
 
   if (page) return panel
 
-  const headerBadgeCount = hasCapsuleStatusReader ? liveCapsuleBadge : (data?.pendingTotal ?? 0)
+  const headerBadgeCount = hasCapsuleStatusReader
+    ? (liveCapsulePending === undefined ? 0 : liveCapsulePending.cues + liveCapsulePending.drafts)
+    : (data?.pendingTotal ?? 0)
 
   return (
     <div ref={rootRef} className={css.root}>
@@ -677,6 +687,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           silent={data?.current?.silent ?? data?.persona?.silent}
           moodValue={data?.current?.mood.label}
           badgeCount={headerBadgeCount}
+          badgeBreakdown={hasCapsuleStatusReader ? liveCapsulePending : undefined}
           runtime={capsuleRuntime}
           onToggle={handleToggleCapsulePopover}
         />

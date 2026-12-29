@@ -612,7 +612,7 @@ it('opens the main-page presentation directly and uses the official keyboard tab
   expect(screen.getByRole('tab', { name: '历史与演化' }).getAttribute('aria-selected')).toBe('true')
 })
 
-it('renders global state without selecting or fabricating a Session and refreshes via live subscription without a header refresh button', async () => {
+it('renders global state without selecting or fabricating a Session and refreshes via live subscription and the header refresh button', async () => {
   const f = fixture(data(false)), addresses: string[] = []
   let notifyChange: (() => void) | undefined
   const props = {
@@ -623,7 +623,7 @@ it('renders global state without selecting or fabricating a Session and refreshe
   render(<CompanionPage {...props} />)
   expect(screen.getByRole('heading', { name: '搭子', level: 1 })).toBeTruthy()
   expect(await screen.findByText(/轻松/)).toBeTruthy()
-  expect(screen.queryByRole('button', { name: '刷新' })).toBeNull()
+  expect(screen.getByRole('button', { name: '刷新' })).toBeTruthy()
   expect(addresses.some(address => address.startsWith('dsh-resource://avenlolifestyle/'))).toBe(false)
   expect(addresses.filter(address => address !== '').every(address => address.startsWith('dsh-resource://avenloowner/all/'))).toBe(true)
   await act(async () => {
@@ -1580,7 +1580,7 @@ it('removes presenceHero, keeps tabs/choices sliding indicators + keyboard nav, 
   expect(screen.queryByRole('region', { name: zh.recent })).toBeNull()
 })
 
-it('shows the owner diary shortcut only in companion settings and opens diary without requesting generation', () => {
+it('opens the owner diary from the memory workspace without requesting generation', () => {
   const f = ownerFixture(data(false))
   const life = lifestyleFixture()
   const generate = vi.fn(async () => {})
@@ -1589,17 +1589,8 @@ it('shows the owner diary shortcut only in companion settings and opens diary wi
     status: 'live', value: address.includes('avenlolifestyle') ? life : data(false),
   })) as CompanionPageProps['useResource']
   render(<CompanionPage {...f.props} />)
-  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
-  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
-  fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
-  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
-  fireEvent.click(screen.getByRole('tab', { name: zh.todoTab }))
-  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
-  fireEvent.click(screen.getByRole('tab', { name: zh.companionTab }))
-  fireEvent.click(screen.getByRole('button', { name: zh.openCompanionSettings }))
-  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
-  fireEvent.click(screen.getByRole('tab', { name: zh.lifeLifestyleTab }))
+  fireEvent.click(screen.getByRole('button', { name: zh.viewDiary }))
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByText(zh.lifeDiaryEmpty)).toBeTruthy()
   expect(generate).not.toHaveBeenCalled()
@@ -2012,8 +2003,13 @@ it('surfaces lightweight pending updates when drafts exist while keeping cautiou
     await Promise.resolve()
   })
   expect(trigger.textContent).toContain('3')
+  expect(within(trigger).getByTitle(popover.props.t('capsuleBadgeBreakdownAria', { cues: 2, drafts: 1 }))).toBeTruthy()
 
   fireEvent.click(trigger)
+  expect(screen.getByText('已保存 4 条记忆')).toBeTruthy()
+  expect(screen.getByText('1 条草稿待确认')).toBeTruthy()
+  expect(screen.getByText('2 条线索待整理')).toBeTruthy()
+  expect(screen.getByText(zh.conversationPendingCueHint)).toBeTruthy()
   const popoverPending = screen.getByRole('region', { name: zh.pendingUpdatesTitle })
   await act(async () => {
     fireEvent.click(within(popoverPending).getByRole('button', { name: zh.pendingRejectAction }))
@@ -2021,6 +2017,39 @@ it('surfaces lightweight pending updates when drafts exist while keeping cautiou
   expect(rejectDraft).toHaveBeenCalledWith(value.pending[0]!.id, expect.any(AbortSignal))
   expect(screen.queryByRole('region', { name: zh.pending })).toBeNull()
   expect(screen.queryByRole('checkbox', { name: zh.cautious })).toBeNull()
+})
+
+it('explains a cue-only badge against an empty saved-memory list in the conversation popover', async () => {
+  const value = data(false)
+  value.approved = []
+  value.approvedTotal = 0
+  value.pending = []
+  value.pendingTotal = 0
+  const f = fixture(value)
+  render(
+    <MemoryEntry
+      {...f.props}
+      capsuleRuntime={{
+        readCapsuleStatus: async () => ({
+          cueStatus: { count: 2, shouldPrompt: false },
+          pendingDraftsCount: 0,
+        }),
+      }}
+    />,
+  )
+  await act(async () => { await Promise.resolve() })
+  const trigger = screen.getByRole('button', { name: zh.trigger })
+  expect(trigger.textContent).toContain('2')
+  expect(within(trigger).getByTitle(f.props.t('capsuleBadgeBreakdownAria', { cues: 2, drafts: 0 }))).toBeTruthy()
+
+  fireEvent.click(trigger)
+  const dialog = screen.getByRole('dialog', { name: zh.title })
+  expect(within(dialog).getByText('已保存 0 条记忆')).toBeTruthy()
+  expect(within(dialog).getByText('2 条线索待整理')).toBeTruthy()
+  expect(within(dialog).getByText(zh.conversationPendingCueHint)).toBeTruthy()
+  expect(within(dialog).getByText('共 0 条')).toBeTruthy()
+  expect(within(dialog).queryByText(/草稿待确认/u)).toBeNull()
+  expect(within(dialog).queryByRole('region', { name: zh.pendingUpdatesTitle })).toBeNull()
 })
 
 it('toggles manual composer inline inside approved memories and collapses after saving in both page and popover views', async () => {

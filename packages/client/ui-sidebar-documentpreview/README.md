@@ -139,7 +139,7 @@ The page refresh shortcut reuses the selected preview’s reload operation, incl
 
 `ctx.sidebarRight.openResource(address, { params: { line } })` requests a 1-based source line. In `text-pages` mode, the owner loads sequential pages until it reaches that line or EOF. Plain text and Code declare `sourceLines`. Plain text waits for the target row to render. CodeMirror uses document positions to reveal even offscreen lines in its own scrollport. Markdown and byte-mode previews stay in place. Switching viewers does not replay a completed navigation. Opening the same file without `revealIfOpened: false` focuses its existing tab and delivers a new revision.
 
-The target line stays highlighted for 0.6 seconds and fades over 1.4 seconds. Toggling wrap clears the highlight. Resizing clears it in plain text and keeps it on the source line in CodeMirror. Restoring a remounted tab’s scroll position adds no highlight.
+The target line keeps the hover highlight while its navigation stands; toggling wrap and resizing do not clear it. Restoring a remounted tab’s scroll position adds no highlight.
 
 Document path labels expose a file [context menu](../ui-context-menu/README.md), retaining the selected line and current pane.
 

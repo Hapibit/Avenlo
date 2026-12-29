@@ -10,14 +10,14 @@
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
-  'provider.account': 'DeepSeek 账号',
+  'provider.account': '官方账号',
   'command.label': '模型',
   'command.description': '选择本会话使用的模型',
   'option.loadError': '目录加载失败：{message}',
   'trigger.fallback': '请选择模型',
   'trigger.loading': '正在加载模型…',
   'trigger.selectAria': '请选择模型',
-  'trigger.team': 'Team',
+  'trigger.team': '团队',
   'trigger.aria': '选择模型，当前 {model}',
   'trigger.ariaEffort': '选择模型，当前 {model}，推理等级 {effort}',
   'menu.aria': '模型与推理等级',
@@ -25,10 +25,10 @@ export const zh = {
   'menu.effort': '推理等级',
   'menu.switchModel': '切换模型与分组',
   'menu.backToEffort': '返回推理等级',
-  'effort.providerDefault': 'Default',
+  'effort.providerDefault': '默认',
   'status.loading': '正在刷新模型列表…',
   'error.action': '模型操作失败：{message}',
-  'error.sessionInUse': '当前会话已被占用，可能是其他正在运行的 DSH 导致的（如其他 dsh web、桌面端），请退出其他正在运行的 DSH 后重试。',
+  'error.sessionInUse': '当前会话已被占用，可能是其他正在运行的 Avenlo 实例导致的（如其他网页端或桌面端），请退出其他正在运行的 Avenlo 实例后重试。',
   'action.reload': '重新加载',
   'warning.groupLoad': '{name} 加载失败：{message}',
   'search.placeholder': '搜索模型…',
@@ -43,7 +43,7 @@ export type ModelKey = keyof typeof zh
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
-  'provider.account': 'DeepSeek Account',
+  'provider.account': 'Official Account',
   'command.label': 'Model',
   'command.description': 'Select the model for this conversation',
   'option.loadError': 'Catalog failed to load: {message}',
@@ -61,7 +61,7 @@ export const en = {
   'effort.providerDefault': 'Default',
   'status.loading': 'Refreshing model list…',
   'error.action': 'Model operation failed: {message}',
-  'error.sessionInUse': 'This session is already in use, possibly by another running DSH instance (such as dsh web or the desktop app). Quit other running DSH instances and try again.',
+  'error.sessionInUse': 'This session is already in use, possibly by another running Avenlo instance (such as another web session or the desktop app). Quit other running Avenlo instances and try again.',
   'action.reload': 'Reload',
   'warning.groupLoad': '{name} failed to load: {message}',
   'search.placeholder': 'Search models…',
@@ -73,14 +73,14 @@ export const en = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
-  'provider.account': 'DeepSeek アカウント',
+  'provider.account': '公式アカウント',
   'command.label': 'モデル',
   'command.description': 'この会話で使用するモデルを選択',
   'option.loadError': 'カタログの読み込みに失敗しました: {message}',
   'trigger.fallback': 'モデルを選択',
   'trigger.loading': 'モデルを読み込み中…',
   'trigger.selectAria': 'モデルを選択',
-  'trigger.team': 'Team',
+  'trigger.team': 'チーム',
   'trigger.aria': 'モデルを選択、現在 {model}',
   'trigger.ariaEffort': 'モデルを選択、現在 {model}、推論強度 {effort}',
   'menu.aria': 'モデルと推論強度',
@@ -91,7 +91,7 @@ export const ja = {
   'effort.providerDefault': 'デフォルト',
   'status.loading': 'モデル一覧を更新中…',
   'error.action': 'モデル操作に失敗しました: {message}',
-  'error.sessionInUse': 'このセッションは既に使用中です。別の DSH インスタンス（dsh web やデスクトップアプリなど）が実行中の可能性があります。他の DSH インスタンスを終了してから再試行してください。',
+  'error.sessionInUse': 'このセッションは既に使用中です。別の Avenlo インスタンス（別のウェブセッションやデスクトップアプリなど）が実行中の可能性があります。他の Avenlo インスタンスを終了してから再試行してください。',
   'action.reload': '再読み込み',
   'warning.groupLoad': '{name} の読み込みに失敗しました: {message}',
   'search.placeholder': 'モデルを検索…',
@@ -103,14 +103,14 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
-  'provider.account': 'Cuenta DeepSeek',
+  'provider.account': 'Cuenta oficial',
   'command.label': 'modelo',
   'command.description': 'Selecciona el modelo para esta conversación',
   'option.loadError': 'No se pudo cargar el catálogo: {message}',
   'trigger.fallback': 'Seleccionar modelo',
   'trigger.loading': 'Cargando modelos…',
   'trigger.selectAria': 'Seleccionar modelo',
-  'trigger.team': 'Team',
+  'trigger.team': 'Equipo',
   'trigger.aria': 'Seleccionar modelo, actual {model}',
   'trigger.ariaEffort': 'Seleccionar modelo, {model} actual, esfuerzo de razonamiento {effort}',
   'menu.aria': 'Esfuerzo de modelo y razonamiento.',
@@ -121,7 +121,7 @@ export const es = {
   'effort.providerDefault': 'Predeterminado',
   'status.loading': 'Lista de modelos refrescante...',
   'error.action': 'Error en la operación del modelo: {message}',
-  'error.sessionInUse': 'Esta sesión ya está en uso, posiblemente por otra instancia de DSH en ejecución (como la web dsh o la aplicación de escritorio). Salga de otras instancias de DSH en ejecución y vuelva a intentarlo.',
+  'error.sessionInUse': 'Esta sesión ya está en uso, posiblemente por otra instancia de Avenlo en ejecución (como otra sesión web o la aplicación de escritorio). Cierre otras instancias de Avenlo en ejecución y vuelva a intentarlo.',
   'action.reload': 'recargar',
   'warning.groupLoad': '{name} no pudo cargar: {message}',
   'search.placeholder': 'Buscar modelos…',
@@ -133,14 +133,14 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
-  'provider.account': 'Compte DeepSeek',
+  'provider.account': 'Compte officiel',
   'command.label': 'Modèle',
   'command.description': 'Sélectionnez le modèle pour cette conversation',
   'option.loadError': 'Échec du chargement du catalogue : {message}',
   'trigger.fallback': 'Sélectionnez le modèle',
   'trigger.loading': 'Chargement des modèles…',
   'trigger.selectAria': 'Sélectionnez le modèle',
-  'trigger.team': 'Team',
+  'trigger.team': 'Équipe',
   'trigger.aria': 'Sélectionnez le modèle, {model} actuel',
   'trigger.ariaEffort': 'Sélectionnez le modèle, {model} actuel, effort de raisonnement {effort}',
   'menu.aria': 'Effort de modélisation et de raisonnement',
@@ -151,7 +151,7 @@ export const fr = {
   'effort.providerDefault': 'Par défaut',
   'status.loading': 'Liste des modèles actualisée…',
   'error.action': "Échec de l'opération du modèle : {message}",
-  'error.sessionInUse': "Cette session est déjà utilisée, éventuellement par une autre instance DSH en cours d'exécution (telle que le Web dsh ou l'application de bureau). Quittez les autres instances DSH en cours d'exécution et réessayez.",
+  'error.sessionInUse': "Cette session est déjà utilisée, éventuellement par une autre instance Avenlo en cours d'exécution (telle qu'une autre session Web ou l'application de bureau). Quittez les autres instances Avenlo en cours d'exécution et réessayez.",
   'action.reload': 'Recharger',
   'warning.groupLoad': 'Échec du chargement de {name} : {message}',
   'search.placeholder': 'Rechercher des modèles…',
@@ -163,7 +163,7 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
-  'provider.account': 'DeepSeek-Konto',
+  'provider.account': 'Offizielles Konto',
   'command.label': 'Modell',
   'command.description': 'Wählen Sie das Modell für dieses Gespräch aus',
   'option.loadError': 'Katalog konnte nicht geladen werden: {message}',
@@ -181,7 +181,7 @@ export const de = {
   'effort.providerDefault': 'Standard',
   'status.loading': 'Erfrischende Modellliste…',
   'error.action': 'Modellvorgang fehlgeschlagen: {message}',
-  'error.sessionInUse': 'Diese Sitzung wird bereits verwendet, möglicherweise von einer anderen laufenden DSH-Instanz (z. B. dsh Web oder der Desktop-App). Beenden Sie andere laufende DSH-Instanzen und versuchen Sie es erneut.',
+  'error.sessionInUse': 'Diese Sitzung wird bereits verwendet, möglicherweise von einer anderen laufenden Avenlo-Instanz (z. B. einer anderen Web-Sitzung oder der Desktop-App). Beenden Sie andere laufende Avenlo-Instanzen und versuchen Sie es erneut.',
   'action.reload': 'Neu laden',
   'warning.groupLoad': '{name} konnte nicht geladen werden: {message}',
   'search.placeholder': 'Modelle suchen…',
@@ -193,14 +193,14 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
-  'provider.account': 'Аккаунт DeepSeek',
+  'provider.account': 'Официальный аккаунт',
   'command.label': 'Модель',
   'command.description': 'Выбрать модель для этого диалога',
   'option.loadError': 'Не удалось загрузить каталог: {message}',
   'trigger.fallback': 'Выберите модель',
   'trigger.loading': 'Загрузка моделей…',
   'trigger.selectAria': 'Выберите модель',
-  'trigger.team': 'Team',
+  'trigger.team': 'Команда',
   'trigger.aria': 'Выбрать модель, текущая: {model}',
   'trigger.ariaEffort': 'Выбрать модель, текущая: {model}, уровень рассуждений: {effort}',
   'menu.aria': 'Модель и уровень рассуждений',
@@ -211,7 +211,7 @@ export const ru = {
   'effort.providerDefault': 'По умолчанию',
   'status.loading': 'Обновление списка моделей…',
   'error.action': 'Не удалось выполнить операцию с моделью: {message}',
-  'error.sessionInUse': 'Эта сессия уже используется, возможно, другим работающим экземпляром DSH (например, dsh web или настольным приложением). Закройте другие работающие экземпляры DSH и повторите попытку.',
+  'error.sessionInUse': 'Этот сеанс уже используется, возможно, другим работающим экземпляром Avenlo (например, другой веб-сессией или настольным приложением). Завершите другие работающие экземпляры Avenlo и повторите попытку.',
   'action.reload': 'Обновить',
   'warning.groupLoad': '{name} не удалось загрузить: {message}',
   'search.placeholder': 'Поиск моделей…',
@@ -223,14 +223,14 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
-  'provider.account': 'DeepSeek Conta',
+  'provider.account': 'Conta oficial',
   'command.label': 'Modelo',
   'command.description': 'Selecione o modelo para esta conversa',
   'option.loadError': 'Falha ao carregar o catálogo: {message}',
   'trigger.fallback': 'Selecione o modelo',
   'trigger.loading': 'Carregando modelos…',
   'trigger.selectAria': 'Selecione o modelo',
-  'trigger.team': 'Team',
+  'trigger.team': 'Equipe',
   'trigger.aria': 'Selecione o modelo, atual {model}',
   'trigger.ariaEffort': 'Selecione modelo, atual {model}, esforço de raciocínio {effort}',
   'menu.aria': 'Modelo e esforço de raciocínio',
@@ -241,7 +241,7 @@ export const pt = {
   'effort.providerDefault': 'Padrão',
   'status.loading': 'Atualizando lista de modelos…',
   'error.action': 'Falha na operação do modelo: {message}',
-  'error.sessionInUse': 'Esta sessão já está em uso, possivelmente por outra instância DSH em execução (como dsh web ou aplicativo de desktop). Saia de outras instâncias DSH em execução e tente novamente.',
+  'error.sessionInUse': 'Esta sessão já está em uso, possivelmente por outra instância do Avenlo em execução (como outra sessão da web ou o aplicativo de desktop). Encerre outras instâncias do Avenlo em execução e tente novamente.',
   'action.reload': 'Recarregar',
   'warning.groupLoad': '{name} falhou ao carregar: {message}',
   'search.placeholder': 'Pesquisar modelos…',

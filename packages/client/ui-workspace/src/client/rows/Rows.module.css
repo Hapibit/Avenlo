@@ -2,29 +2,54 @@
 .sessionRow {
   display: flex;
   align-items: center;
-  gap: var(--dsh-sidebar-label-gap);
-  border-radius: var(--dsw-radius-md);
-  border-inline: var(--dsh-sidebar-paint-inset) solid transparent;
-  background-clip: padding-box;
-  box-sizing: border-box;
+  gap: 6px;
+  border-radius: var(--dsw-radius-sm);
   padding: 0 8px;
-  padding-inline-start: calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset) + var(--dsh-workspace-indent, 0px));
+  padding-inline-start: calc(8px + var(--dsh-workspace-indent, 0px));
   cursor: pointer;
-  -webkit-user-select: none;
   user-select: none;
-  color: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-label-secondary);
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease, transform 110ms ease;
 }
 
-@media (hover: hover) {
-  .projectRow:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  .projectRow:hover,
+  .sessionRow:hover {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
   }
 }
 
-.sessionRow.selected {
-  background-color: var(--dsw-alias-interactive-bg-hover);
+.projectRow:active,
+.sessionRow:active {
+  transform: scale(0.99);
 }
 
+.sessionRow.selected {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+@media (forced-colors: active) {
+  .sessionRow.selected {
+    outline: 1px solid Highlight;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .projectRow,
+  .sessionRow {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .projectRow:active,
+  .sessionRow:active {
+    transform: none;
+  }
+}
+
+/* Ghost image shown while a row is dragged outside the sidebar. */
 .dragPreview {
   background: var(--dsw-specific-sidebar-fill);
 }
@@ -38,10 +63,8 @@
   box-sizing: border-box;
   border: none;
   border-radius: var(--dsw-radius-lg);
-  padding: 4px calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset));
-  border-inline: var(--dsh-sidebar-paint-inset) solid transparent;
+  padding: 4px 8px;
   background: transparent;
-  background-clip: padding-box;
   cursor: pointer;
   text-align: left;
   color: var(--dsw-alias-label-primary);
@@ -49,12 +72,12 @@
 
 @media (hover: hover) {
   .searchResultRow:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
 .searchResultRow.selected {
-  background-color: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-specific-sidebar-nav-item-active);
 }
 
 .searchResultHeading {
@@ -66,7 +89,7 @@
 .searchResultTitle {
   flex: 0 1 auto;
   min-width: 0;
-  margin: 0 var(--dsh-sidebar-label-gap);
+  margin-left: 4px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -79,7 +102,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  margin-left: calc(16px + var(--dsh-sidebar-label-gap));
+  margin-left: 20px;
 }
 
 .searchResultWorkspace,
@@ -110,7 +133,7 @@
 
 /* Compact one-line Workspace row after removing the session-count subtitle. */
 .projectRow {
-  height: 32px;
+  height: 30px;
   align-items: center;
   box-sizing: border-box;
 }
@@ -119,14 +142,14 @@
   height: 20px;
 }
 
-/* Session titles share the workspace icon slot and compact label gap. */
+/* Session cell: compact 29px Codex row rhythm. */
 .sessionRow {
-  height: 32px;
+  height: 29px;
   gap: 0;
 }
 
 .sessionRow .title {
-  margin: 0 12px 0 var(--dsh-sidebar-label-gap);
+  margin: 0 6px 0 4px;
 }
 
 .slot {
@@ -148,17 +171,25 @@
   white-space: nowrap;
 }
 
+.folder {
+  color: var(--dsw-alias-menu-icon);
+}
+
 /* A retained session can still own a folder behind a non-conversation panel. */
 :global(:root[data-avenlo-active-panel="conversation"]) .folderActive {
   color: var(--dsw-alias-state-business-primary);
 }
 
+@media (hover: hover) {
+  .projectRow:hover .chevron {
+    color: var(--dsw-alias-state-business-primary);
+  }
+}
 
 /* Project leading slot: folder by default, expand arrow on row hover. */
 .projectRow .chevron { display: none; }
 @media (hover: hover) {
   .projectRow:hover .chevron { display: inline-flex; }
-
   .projectRow:hover .folder { display: none; }
 }
 
@@ -200,11 +231,6 @@
   outline: none;
 }
 
-.renameInput:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -1px;
-}
-
 /* Hovering a session row marquees a title wider than its cell: the shared
    hover marquee carries it at a constant speed to its far edge while the
    pointer rests on the row, holds it there, fades the edges that still hide
@@ -224,10 +250,15 @@
 
 .time {
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
+  font-weight: 500;
   line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-  margin-inline-end: -1px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.sessionRow.selected .time {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
 }
 
 .pinIndicator {
@@ -239,6 +270,19 @@
   justify-content: center;
   margin-left: 6px;
   color: var(--dsw-alias-label-caption);
+}
+
+/* Trailing extension icons sit after the time label, before the pin marker. */
+.trailingSlot {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.trailingSlot:empty {
+  display: none;
 }
 
 /* Archived rows stay in place but read as inactive: titles drop to
@@ -256,32 +300,29 @@
   flex: none;
 }
 
-/* The trailing strip keeps a shared gap between its fixed-size control boxes. */
+/* Trailing action buttons surface on hover with bare 16px glyphs. */
 .rowActions {
   flex: none;
   display: none;
   align-items: center;
-  gap: 12px;
+  gap: 15px;
 }
 
-/* Keep 14px between the Session title and the first glyph, including its slot inset. */
-.sessionRow .rowActions {
-  margin-left: 1px;
+.rowQuickActions {
+  display: contents;
 }
 
 @media (hover: hover) {
   .projectRow:hover .rowActions,
+  .sessionRow:hover .rowActions,
   .searchResultRow:hover .rowActions {
     display: inline-flex;
   }
 }
 
-.projectRow.menuOpen .rowActions {
+.projectRow.menuOpen .rowActions,
+.sessionRow.menuOpen .rowActions {
   display: inline-flex;
-}
-
-.rowQuickActions {
-  display: contents;
 }
 
 /* The search heading has no trailing time cell, so the unarchive action
@@ -290,45 +331,50 @@
   margin-left: auto;
 }
 
-.rowResting {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.rowResting .pinIndicator {
-  margin-left: 0;
-}
-
-/* The unclipped hover state drops the ellipsis, which would otherwise cover
-   the characters the marquee reached. Guarded because a touch tap
-   latches `:hover` on the row after the title has already returned: an
-   unguarded rule would strand that row without its ellipsis. */
 @media (hover: hover) {
-  .sessionRow:hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+  .sessionRow:hover .time,
+  .sessionRow:hover .trailingSlot {
+    display: none;
   }
+}
 
-  .sessionRow:hover .rowActions,
-  .sessionRow.menuOpen .rowActions,
+.sessionRow.menuOpen .time,
+.sessionRow.menuOpen .trailingSlot {
+  display: none;
+}
+
+/* Hover swaps the trailing cell to the action buttons, which already carry
+   the pin/archive glyphs — hide the static markers so they do not double. */
+@media (hover: hover) {
+  .sessionRow:hover .pinIndicator {
+    display: none;
+  }
+}
+
+.sessionRow.menuOpen .pinIndicator {
+  display: none;
+}
+
+/* Keyboard focus reveals the same trailing controls as hover. */
+@media (hover: hover) {
   :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .rowActions {
     display: inline-flex;
   }
 
-  .sessionRow:hover .rowResting,
-  .sessionRow.menuOpen .rowResting,
-  :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .rowResting {
+  :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .time,
+  :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .trailingSlot,
+  :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .pinIndicator {
     display: none;
   }
 
   .sessionRow:hover .title,
-  .sessionRow.menuOpen .title {
+  .sessionRow.menuOpen .title,
+  :global(html[data-input-modality='keyboard']) .sessionRow:focus-within .title {
     text-overflow: clip;
   }
 }
 
+/* Hoverless devices keep the row verbs reachable beside the More trigger. */
 @media (hover: none) {
   .projectRow .rowActions,
   .searchResultRow .rowActions,
@@ -361,7 +407,7 @@
    hover fill while its dropdown is up). */
 .projectRow.menuOpen,
 .sessionRow.menuOpen {
-  background-color: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 /* Session drag insert marker: a leading chevron and 2px rule between rows,
@@ -376,8 +422,8 @@
   content: '';
   position: absolute;
   z-index: 1;
-  left: calc(-1 * var(--dsh-sidebar-paint-inset));
-  right: calc(4px - var(--dsh-sidebar-paint-inset));
+  left: 0;
+  right: 4px;
   height: 12px;
   background:
     linear-gradient(
@@ -446,39 +492,6 @@
 .hoverArchived svg {
   flex-shrink: 0;
   margin: 0 -4px;
-}
-
-/* Compensated margins keep the 24px target on the compact icon's center. */
-.iconButton {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  margin: -4px;
-  border: none;
-  border-radius: var(--dsw-radius-xs);
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.iconButton > svg {
-  width: 14px;
-  height: 14px;
-}
-
-/* Keep the focus ring on its original compact outline. */
-.iconButton:focus-visible {
-  outline-offset: -2px;
-}
-
-@media (hover: hover) {
-  .iconButton:hover {
-    color: var(--dsw-alias-label-primary);
-  }
 }
 
 /* Chevrons ride the caption grey (#ADB2B8); the folder glyph stays one step

@@ -23,6 +23,7 @@ function rejecting(message: string): SessionRemotes {
   remote.session.cancel.mockImplementation(reject)
   remote.subagents.prompt.mockImplementation(reject)
   remote.subagents.interruptByUser.mockImplementation(reject)
+  remote.subagents.continuationAvailability.mockImplementation(reject)
   return {
     $stream: () => { throw new Error('unused') },
     commands: remote.commands,

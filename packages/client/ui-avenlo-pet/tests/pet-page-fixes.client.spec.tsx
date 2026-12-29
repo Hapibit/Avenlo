@@ -173,10 +173,10 @@ describe('PetPage & sections Track 4 fixes', () => {
     const rendered = render(<PetPage {...props} />)
 
     // 1. setProactiveSettings reconciles UI switch state immediately without waiting for watch push.
-    const proactiveSwitch = screen.getByRole('switch', { name: zh.proactiveChatFeature })
-    expect(proactiveSwitch.getAttribute('aria-checked')).toBe('false')
+    const proactiveCheckbox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.proactiveChatFeature })
+    expect(proactiveCheckbox.checked).toBe(false)
     await act(async () => {
-      fireEvent.click(proactiveSwitch)
+      fireEvent.click(proactiveCheckbox)
     })
     await waitFor(() => {
       expect(setProactiveSettings).toHaveBeenCalledWith(
@@ -184,10 +184,10 @@ describe('PetPage & sections Track 4 fixes', () => {
         expect.any(AbortSignal),
       )
     })
-    expect(proactiveSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(proactiveCheckbox.checked).toBe(true)
 
     // 2. Whisper save error surfaces failureDetail on the whisper feedback banner.
-    const whisperToggle = screen.getByRole('switch', { name: zh.whisperFeature })
+    const whisperToggle = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.whisperFeature })
     await act(async () => {
       fireEvent.click(whisperToggle)
     })
@@ -300,12 +300,12 @@ describe('PetPage & sections Track 4 fixes', () => {
     const view = render(<PetPage {...makeProps()} />)
 
     // 1. Typing into #pet-name unchecks followCompanion so companionName updates no longer overwrite user typing
-    const followSwitch = screen.getByRole<HTMLButtonElement>('switch', { name: zh.followCompanionName })
-    fireEvent.click(followSwitch)
-    expect(followSwitch.getAttribute('aria-checked')).toBe('true')
+    const followBox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.followCompanionName })
+    fireEvent.click(followBox)
+    expect(followBox.checked).toBe(true)
     const nameInput = screen.getByRole<HTMLInputElement>('textbox', { name: zh.petName })
     fireEvent.change(nameInput, { target: { value: '自定义桌宠' } })
-    expect(followSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(followBox.checked).toBe(false)
     expect(nameInput.value).toBe('自定义桌宠')
     companionName = '改名后的搭子'
     act(() => {
@@ -375,7 +375,7 @@ describe('PetPage & sections Track 4 fixes', () => {
 
     // 4. Custom appearances auto-load in the flat import section, stay isolated per petId, and guard stale async loads
     expect(screen.queryByRole('button', { name: zh.loadCustomAppearances })).toBeNull()
-    expect(screen.getByText(zh.importTitle).closest('details')).toBeNull()
+    expect(screen.getByText(zh.importTitle).closest('details')).not.toBeNull()
     await act(async () => {
       resolvePendingCustomList([{ id: 'pet-a-skin', version: '1', bytes: 2048, used: false }])
     })
@@ -412,8 +412,8 @@ describe('PetPage & sections Track 4 fixes', () => {
       usePetView: select => select(focusSilentView),
     })
     const firstRender = render(<PetPage {...silentFixture.props} />)
-    const proactiveSwitch = screen.getByRole<HTMLButtonElement>('switch', { name: zh.proactiveChatFeature })
-    expect(proactiveSwitch.disabled).toBe(true)
+    const proactiveCheckbox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.proactiveChatFeature })
+    expect(proactiveCheckbox.disabled).toBe(true)
     firstRender.unmount()
 
     const fallbackView = petFixture()
@@ -421,9 +421,9 @@ describe('PetPage & sections Track 4 fixes', () => {
       usePetView: select => select(fallbackView),
     })
     const secondRender = render(<PetPage {...fallbackFixture.props} />)
-    const voiceSwitch = screen.getByRole<HTMLButtonElement>('switch', { name: zh.proactiveVoiceEnabled })
+    const voiceCheckbox = screen.getByRole<HTMLInputElement>('checkbox', { name: zh.proactiveVoiceEnabled })
     await act(async () => {
-      fireEvent.click(voiceSwitch)
+      fireEvent.click(voiceCheckbox)
     })
     const [firstPatch, firstRevision] = fallbackFixture.configure.mock.calls.at(-1) ?? []
     expect(firstRevision).toBe(fallbackView.revision)
@@ -517,7 +517,7 @@ describe('PetPage & sections Track 4 fixes', () => {
 
     // 2. Immediate setProactiveSettings bumps server revision; watch updates viewState & baseRevision syncs cleanly
     await act(async () => {
-      fireEvent.click(screen.getByRole('switch', { name: zh.proactiveChatFeature }))
+      fireEvent.click(screen.getByRole('checkbox', { name: zh.proactiveChatFeature }))
     })
     rendered.rerender(<PetPage {...props} />)
     await act(async () => {

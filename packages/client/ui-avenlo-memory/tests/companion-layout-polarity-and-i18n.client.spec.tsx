@@ -596,7 +596,7 @@ describe('UI, polarity, layout and copy regressions', () => {
     view.unmount()
   })
 
-  it('auto-expands the growth/vitals overview panel on desktop viewports (>= 640px) while keeping mobile collapsed', () => {
+  it('keeps the growth/vitals overview panel collapsed by default on desktop and mobile viewports', () => {
     const originalMatchMedia = window.matchMedia
     try {
       Object.defineProperty(window, 'matchMedia', {
@@ -616,9 +616,8 @@ describe('UI, polarity, layout and copy regressions', () => {
 
       const desktopView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
       const growthBtn = screen.getByRole('button', { name: zh.heroGrowthProgressSummary })
-      expect(growthBtn.getAttribute('aria-expanded')).toBe('true')
-      expect(screen.getByRole('meter', { name: '饱腹度' })).toBeTruthy()
-      expect(desktopView.container.querySelector('[data-expanded="true"]')).not.toBeNull()
+      expect(growthBtn.getAttribute('aria-expanded')).toBe('false')
+      expect(desktopView.container.querySelector('[data-expanded="false"]')).not.toBeNull()
       desktopView.unmount()
 
       Object.defineProperty(window, 'matchMedia', {
@@ -694,7 +693,6 @@ describe('UI, polarity, layout and copy regressions', () => {
     const seg = activity.querySelector<HTMLElement>('span[class*="ambientSeg"]')
     expect(seg?.textContent).toBe('· 阳台绿植角')
     expect(view.container.querySelector('[data-avenlo-mood-reason]')).toBeNull()
-    expect(screen.getByRole('button', { name: '平静一下' }).getAttribute('data-already-calm')).toBe('true')
     view.unmount()
 
     const srcDir = resolve(__dirname, '../src/client')
@@ -702,20 +700,15 @@ describe('UI, polarity, layout and copy regressions', () => {
     const heroCss = readFileSync(resolve(srcDir, 'CompanionLifeHero.module.css'), 'utf8')
     const lifestyleCss = readFileSync(resolve(srcDir, 'LifestylePanels.module.css'), 'utf8')
 
-    expect(entryCss).toContain('.homeNavBar .homeHeaderActions > button { min-height: 40px; }')
-    expect(entryCss).not.toContain('.refreshButton')
-    expect(entryCss).toMatch(
-      /\.homeTabs\.studioTabs\s*\{[^}]*gap:\s*14px;[^}]*padding-inline-end:\s*20px;[^}]*mask-image:\s*linear-gradient/su,
-    )
+    expect(entryCss).toContain('.homeNavBar .homeHeaderActions > button { min-height: 34px; gap: 6px; font-size: 13px; font-weight: 500; white-space: nowrap; }')
+    expect(entryCss).toContain('.refreshButton[data-spinning="true"] svg')
+    expect(entryCss).toContain('border-radius: 999px;')
     expect(lifestyleCss).toContain(
-      '.meter[data-percent] { grid-template-columns: max(48px, 4.5em) minmax(0, 1fr) 4.5ch; gap: 10px; font-size: 13px; }',
+      '.meter[data-percent] { grid-template-columns: min(5em, 32%) minmax(0, 1fr) 4.9ch; gap: 8px; font-size: 13px; }',
     )
-    expect(heroCss).toContain('.details .growthSummary > svg { display: none; }')
-    expect(heroCss).toContain('.vitalsCompact { gap: 8px 36px; }')
-    expect(heroCss).toContain('.milestoneStrip { grid-template-columns: repeat(4, minmax(0, 1fr)); }')
-    expect(heroCss).toContain('border: 0;')
-    expect(heroCss).toContain('.milestoneChip[data-achieved="false"] { color: var(--dsw-alias-label-secondary); }')
+    expect(heroCss).toContain('.lifeHero .growthSummary > svg { order: 1; }')
+    expect(heroCss).toContain('.milestoneStrip { list-style: none; padding: 0; margin: 0; }')
     expect(heroCss).toContain('.ambientSeg { white-space: nowrap; }')
-    expect(heroCss).toMatch(/\.nameRow \.mood\s*\{[^}]*text-decoration:\s*none;[^}]*border-bottom:\s*0;[^}]*box-shadow:\s*none;/su)
+    expect(heroCss).toMatch(/\.nameRow \.mood\s*\{[^}]*font-size:\s*14px;[^}]*line-height:\s*1\.4;[^}]*font-weight:\s*500;/su)
   })
 })

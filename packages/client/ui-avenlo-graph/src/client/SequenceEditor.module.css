@@ -179,18 +179,10 @@
   }
 }
 
-@media (pointer: coarse) {
-  .chipRemove,
-  .remove { width: 44px; height: 44px; }
-  .chipInput,
-  .select,
-  .labelInput,
-  .addButton { min-height: 44px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .chipRemove,
   .checkbox,
   .remove,
   .addButton { transition: none; }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

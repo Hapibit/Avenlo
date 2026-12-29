@@ -45,5 +45,9 @@
     ".keyBadge: border-radius: 10px",
     ".unbound: border-radius: 10px",
     ".recorder: border-radius: 10px"
+  ],
+  "ui-agent-team/src/client/TeamAction.module.css": [
+    ".trigger: border-radius: 6px",
+    ".task: border-radius: 9px"
   ]
 }

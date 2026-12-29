@@ -4,6 +4,7 @@ import {
   Button,
   Checkbox,
   SegmentedControl,
+  SettingsForm,
   SettingsValueField,
   type SegmentedControlOption,
   type SettingsFieldState,
@@ -61,8 +62,10 @@ type EmbeddingTextFieldKey =
   | 'remoteEndpoint'
   | 'remoteModel'
   | 'remoteApiKeyEnv'
+  | 'remoteDimensions'
   | 'endpoint'
   | 'model'
+  | 'dimensions'
 
 type ScopeToggleFieldKey = 'remoteAuthorizeGlobal' | 'authorizeGlobal' | 'remoteAuthorizeSession' | 'authorizeSession'
 
@@ -173,6 +176,7 @@ export function MemorySettingsPage({
   useEmbeddingSettings,
   retryConfig,
   readStorageDir,
+  warmVectors,
   t,
 }: MemorySettingsPageProps): JSX.Element {
   const state = useEmbeddingSettings(snapshot => snapshot)
@@ -183,6 +187,7 @@ export function MemorySettingsPage({
   const remoteWorkspaceIdsRef = useRef<readonly string[]>(state.remoteWorkspaceIds)
   remoteWorkspaceIdsRef.current = state.remoteWorkspaceIds
   const [copiedPath, setCopiedPath] = useState(false)
+  const [warmStatusText, setWarmStatusText] = useState<string | null>(null)
   const lastApiProviderRef = useRef<ApiEmbeddingProvider>(
     state.mode !== 'lexical'
       ? state.mode
@@ -198,8 +203,6 @@ export function MemorySettingsPage({
     lastApiProviderRef.current = state.mode
   }
   const copyTimerRef = useRef<number | undefined>(undefined)
-  const discardRef = useRef(embedding.discard)
-  discardRef.current = embedding.discard
   const [formPendingTimedOut, setFormPendingTimedOut] = useState(false)
   const [storagePendingTimedOut, setStoragePendingTimedOut] = useState(false)
 
@@ -233,6 +236,21 @@ export function MemorySettingsPage({
   )
   const storageDir = typeof rawStorageDir === 'string' && rawStorageDir.trim() !== '' ? rawStorageDir : undefined
 
+  const { loading: warmingVectors, refresh: refreshWarmVectors } = useAbortableResource(
+    signal => (warmVectors === undefined ? Promise.resolve({ warmed: 0, skipped: true }) : warmVectors(signal)),
+    [warmVectors],
+    {
+      enabled: warmVectors !== undefined,
+      immediate: false,
+      onSuccess: (res) => {
+        setWarmStatusText(res.warmed > 0 ? t('memoryWarmVectorsDone', { count: res.warmed }) : t('memoryWarmVectorsUpToDate'))
+      },
+      onError: () => {
+        setWarmStatusText(t('memoryWarmVectorsFailed'))
+      },
+    },
+  )
+
   const formLoading = !state.available && state.formStatus === 'loading'
   useEffect(() => {
     if (!formLoading) {
@@ -254,8 +272,13 @@ export function MemorySettingsPage({
 
   useEffect(() => () => {
     if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current)
-    discardRef.current()
   }, [])
+
+  const runWarmVectors = useCallback((): void => {
+    if (warmVectors === undefined || warmingVectors) return
+    setWarmStatusText(null)
+    refreshWarmVectors()
+  }, [warmVectors, warmingVectors, refreshWarmVectors])
 
   const handleRetryUnavailable = useCallback((): void => {
     setFormPendingTimedOut(false)
@@ -532,6 +555,14 @@ export function MemorySettingsPage({
     },
   ]
 
+  const settingsFormLabels = {
+    unavailable: t('memorySettingsUnavailable'),
+    readOnly: t('memorySettingsReadOnly'),
+    saveFailed: t('memorySettingsSaveFailed'),
+    save: t('memorySettingsSave'),
+    saving: t('memorySettingsSaving'),
+  }
+
   return (
     <section className={css.page} aria-label={t('memorySettingsTitle')}>
       <header className={css.pageHeader}>
@@ -546,10 +577,12 @@ export function MemorySettingsPage({
       </header>
 
       {state.available ? (
-        <div className={css.formBody}>
-          {!state.writable && (
-            <p className={css.hint} role="status">{t('memorySettingsReadOnly')}</p>
-          )}
+        <SettingsForm
+          labels={settingsFormLabels}
+          state={state}
+          onSave={embedding.save}
+          onDiscard={embedding.discard}
+        >
           <section className={css.card} aria-labelledby="avenlo-memory-retrieval-heading">
             <div className={css.modeBlock}>
               <h3 id="avenlo-memory-retrieval-heading" className={css.modeLabel}>{t('memoryEmbeddingModeLabel')}</h3>
@@ -606,11 +639,13 @@ export function MemorySettingsPage({
                 { id: 'avenlo-memory-remote-endpoint', field: 'remoteEndpoint', labelKey: 'memoryRemoteEndpoint', hintKey: 'memoryRemoteEndpointHint', placeholderKey: 'memoryRemoteEndpointExample', invalidLabelKey: 'memoryRemoteInvalidEndpoint', valueState: state.remoteEndpoint },
                 { id: 'avenlo-memory-remote-model', field: 'remoteModel', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryRemoteIncomplete', valueState: state.remoteModel },
                 { id: 'avenlo-memory-remote-apikey-env', field: 'remoteApiKeyEnv', labelKey: 'memoryRemoteApiKeyEnv', hintKey: 'memoryRemoteApiKeyEnvHint', placeholderKey: 'memoryRemoteApiKeyEnvExample', invalidLabelKey: 'memoryRemoteApiKeyEnvInvalid', valueState: state.remoteApiKeyEnv },
+                { id: 'avenlo-memory-remote-dimensions', field: 'remoteDimensions', labelKey: 'memoryLocalDimensions', hintKey: 'memoryLocalDimensionsHint', invalidLabelKey: 'memoryLocalInvalidDimensions', valueState: state.remoteDimensions },
               ])}
 
               {state.showLocal && renderValueFields([
                 { id: 'avenlo-memory-local-endpoint', field: 'endpoint', labelKey: 'memoryLocalEndpoint', hintKey: 'memoryLocalEndpointHint', placeholderKey: 'memoryLocalEndpointExample', invalidLabelKey: 'memoryLocalInvalidEndpoint', valueState: state.endpoint },
                 { id: 'avenlo-memory-local-model', field: 'model', labelKey: 'memoryLocalModel', invalidLabelKey: 'memoryLocalIncomplete', valueState: state.model },
+                { id: 'avenlo-memory-local-dimensions', field: 'dimensions', labelKey: 'memoryLocalDimensions', hintKey: 'memoryLocalDimensionsHint', invalidLabelKey: 'memoryLocalInvalidDimensions', valueState: state.dimensions },
               ])}
             </div>
 
@@ -632,6 +667,14 @@ export function MemorySettingsPage({
               />
               <p className={css.hint} aria-live="polite">{t(recallStrategyDescKey)}</p>
             </div>
+            {warmVectors !== undefined && state.configured && state.savedMode !== 'lexical' && (
+              <div className={css.discardRow}>
+                <Button variant="outline" size="sm" disabled={warmingVectors || state.saving} onClick={runWarmVectors}>
+                  {warmingVectors ? t('memoryWarmVectorsBusy') : t('memoryWarmVectorsAction')}
+                </Button>
+                {warmStatusText !== null && <span role="status" className={css.hint}>{warmStatusText}</span>}
+              </div>
+            )}
             {state.incomplete && (
               <p
                 role="status"
@@ -704,25 +747,14 @@ export function MemorySettingsPage({
             </section>
           )}
           {storageCard}
-          <div className={css.saveBar} data-dirty={state.dirty ? 'true' : undefined}>
-            {state.failed && (
-              <p className={css.saveError} role="status">{t('memorySettingsSaveFailed')}</p>
-            )}
-            {state.failed && (
+          {state.failed && (
+            <div className={css.discardRow}>
               <Button variant="outline" size="sm" onClick={embedding.discard}>
                 {t('memorySettingsDiscard')}
               </Button>
-            )}
-            <Button
-              variant="primary"
-              className={css.saveBtn}
-              disabled={!state.dirty || state.invalid || state.saving}
-              onClick={embedding.save}
-            >
-              {state.saving ? t('memorySettingsSaving') : t('memorySettingsSave')}
-            </Button>
-          </div>
-        </div>
+            </div>
+          )}
+        </SettingsForm>
       ) : (
         <>
           <section

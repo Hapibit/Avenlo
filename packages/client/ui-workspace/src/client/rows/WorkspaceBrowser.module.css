@@ -1,31 +1,19 @@
 .root {
-  --workspace-toolbar-height: 36px;
-  --workspace-toolbar-gap: 0px;
-  position: relative;
+  --dsh-session-list-edge-inset: var(--dsh-sidebar-inline-padding);
+  --dsh-session-list-scrollbar-width: 5px;
+  --dsh-session-list-scrollbar-offset: 2px;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+  padding-right: var(--dsh-session-list-edge-inset);
 }
 
-/* The expanded section is at most one shell viewport tall: once the shell has
-   scrolled the navigation away, the toolbar sits at the top and the list below
-   it scrolls on its own. A section that fits leaves the shell nothing to scroll.
-   `flex: none` keeps the size; the parent column has no definite height, so a
-   percentage flex basis would size it to content. */
-.root:not(.rail) {
-  flex: none;
-  max-height: 100cqh;
+.root.rail {
+  padding-right: 0;
 }
 
-/* Search keeps the full viewport height, so few or no results do not shorten the
-   section and pull the navigation back under a toolbar already at the top. */
-.root:not(.rail):has(.searchExpanded) {
-  height: 100cqh;
-}
-
-/* An entry of the header's action list renders a plain button, which takes the form of the header's own. */
 .iconButton,
 .headerActionList button {
   flex: none;
@@ -45,9 +33,9 @@
 /* The action cluster animates its width and the search pill rounds its corners,
  * so both clip an outer ring; these controls keep theirs inside instead. */
 .iconButton:focus-visible,
-.headerActionList button:focus-visible,
 .searchButton:focus-visible,
-.clearButton:focus-visible {
+.clearButton:focus-visible,
+.headerActionList button:focus-visible {
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
 }
@@ -73,30 +61,22 @@
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  height: var(--workspace-toolbar-height);
-  padding-left: var(--dsh-sidebar-row-padding);
-  margin-bottom: var(--workspace-toolbar-gap);
+  height: 36px;
+  padding-left: 4px;
+  margin-bottom: 4px;
   box-sizing: border-box;
   border-radius: var(--dsw-radius-md);
   overflow: hidden;
   color: var(--dsw-alias-label-tertiary);
 }
 
-.root:not(.rail) .sectionHeader.searchSpacingMotion {
-  transition:
-    margin-right 180ms var(--ds-ease-in-out),
-    padding-inline 180ms var(--ds-ease-in-out),
-    gap 180ms var(--ds-ease-in-out);
-}
-
-.root:not(.rail) .sectionHeader:not(:has(.searchExpanded)) {
+.root:not(.rail) .sectionHeader {
+  margin-top: 10px;
+  margin-bottom: 2px;
   margin-right: -4px;
-  padding-right: 1px;
 }
 
 .sectionLabel {
-  position: relative;
-  left: -1px;
   flex: none;
   max-width: 45%;
   min-width: 0;
@@ -157,6 +137,15 @@
     visibility 0s linear;
 }
 
+.headerActionsHidden {
+  max-width: 0;
+  opacity: 0;
+  transform: translateX(4px);
+  visibility: hidden;
+  pointer-events: none;
+  transition-delay: 0s, 0s, 0s, 180ms;
+}
+
 /* The registered header actions: 28px buttons, 4px apart. While no entry renders content the list has no box, so
    it takes no gap of the header and the header's own controls stay where they are. */
 .headerActionList {
@@ -178,15 +167,6 @@
 
 .searchSlot:has(~ .headerActionList [data-slot-item]:not(:empty)) {
   min-width: 28px;
-}
-
-.headerActionsHidden {
-  max-width: 0;
-  opacity: 0;
-  transform: translateX(4px);
-  visibility: hidden;
-  pointer-events: none;
-  transition-delay: 0s, 0s, 0s, 180ms;
 }
 
 /* Inline search always fills the room between the title and trailing actions;
@@ -214,25 +194,15 @@
     background-color 180ms var(--ds-ease-in-out);
 }
 
-.root:not(.rail) .sectionHeader:has(.searchExpanded) {
-  margin-right: 0;
-  padding-inline: calc(var(--dsh-sidebar-paint-inset) + 1px);
-  gap: 0;
-}
-
-.sectionHeader .wide.sectionLabelHidden {
-  margin-right: 0;
-}
-
 .searchExpanded {
-  width: 100%;
-  height: 32px;
-  margin-inline: 0;
+  width: calc(100% + 4px);
+  height: 30px;
+  margin-inline: -2px;
   padding: 0 4px 0 0;
   border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-md);
   background: transparent;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-caption);
 }
 
 .searchExpanded:has(.searchInput:focus-visible) {
@@ -257,7 +227,7 @@
 
 .searchExpanded .searchButton {
   width: 28px;
-  height: 32px;
+  height: 30px;
 }
 
 @media (hover: hover) {
@@ -317,19 +287,13 @@
 }
 
 /* Rail variant (own .rail class from the wide owner prop — the region never
-   reads the shell's class names): the two icon controls stack as 34x34
-   buttons matching the shell's two-pane rail rhythm. Both use the rail's shared
-   base left anchor so the outer shell can translate the whole region uniformly. */
-.root.rail {
-  width: 100%;
-  align-items: center;
-}
-
+   reads the shell's class names): the two icon controls stack as 36x36
+   circles matching the shell's rail rhythm. Both use the rail's shared base
+   left anchor so the outer shell can translate the whole region uniformly. */
 .rail .sectionHeader {
-  height: 34px;
   gap: 0;
   padding-left: 0;
-  margin-bottom: 6px;
+  margin-bottom: 12px;
   justify-content: flex-start;
 }
 
@@ -338,37 +302,36 @@
 }
 
 .rail .iconButton {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-menu-icon);
+  width: 36px;
+  height: 36px;
+  /* Rail hovers share the shell rail's 12px rounding. */
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
 }
 
 .rail .search {
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   padding: 0;
-  margin: 0 0 6px;
+  margin: 0 0 12px;
   gap: 0;
   /* The collapsed search frame clips its button's hover, so it must carry the
-     rail's rounding itself. */
-  border-radius: var(--dsw-radius-sm);
+     rail's 12px rounding itself. */
+  border-radius: var(--dsw-radius-md);
   border-color: transparent;
   background: transparent;
 }
 
 .rail .searchButton {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-menu-icon);
+  width: 36px;
+  height: 36px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
 }
 
 @media (hover: hover) {
-  .rail .iconButton:hover,
   .rail .searchButton:hover {
-    background: var(--dsw-specific-sidebar-nav-item-hover);
-    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
@@ -378,40 +341,45 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  margin-left: -4px;
+  margin-right: calc(-1 * var(--dsh-session-list-edge-inset));
+  padding-left: 4px;
+  /* The list remains the scroll clip. This seat stays visible so the
+     absolutely positioned first-boundary marker can occupy the header gap. */
   overflow: visible;
 }
 
-/* Expanded, the seat is the section's own vertical scroller below the toolbar;
-   its rows keep their natural height. The left margin and padding keep 4px of
-   unclipped room for insertion markers. On the right, the seat reaches 2px from
-   the sidebar edge, where its scrollbar sits, and its padding returns rows to the
-   sidebar's inline padding. */
-.root:not(.rail) .listArea {
-  display: block;
-  margin-left: -4px;
-  margin-right: calc(2px - var(--dsh-sidebar-inline-padding));
-  padding-left: 4px;
-  padding-right: calc(var(--dsh-sidebar-inline-padding) - var(--dsh-scrollbar-width) - 2px);
-  overflow-x: hidden;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
+.rail .listArea {
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 0;
 }
 
-/* While the sidebar viewport can still scroll down, the seat does not take user
-   scrolling, so touch and native scrolling move the navigation away first. */
-@container scroll-state(scrollable: bottom) {
-  .root:not(.rail) .listArea {
-    overflow-y: hidden;
-  }
-}
-
-/* Positions the top insertion marker and the exit overlay of animated rows. */
+/* Relative for the bottom fade overlay. */
 .treeBody {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   position: relative;
+}
+
+/* Bottom fade: compact overlay pinned to the visible bottom,
+   transparent -> sidebar fill so it tracks the theme. */
+.fade {
+  position: absolute;
+  left: 0;
+  right: var(--dsh-session-list-edge-inset);
+  bottom: 0;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--dsw-specific-sidebar-fill));
+  pointer-events: none;
+}
+
+/* macOS desktop: the sidebar is translucent over window vibrancy, so the
+   opaque fill gradient would paint a solid smear instead of a fade. */
+:global([data-platform='darwin']) .fade {
+  display: none;
 }
 
 /* Wide-only content fades back in on expand remount (mirrors the shell). */
@@ -423,13 +391,26 @@
   from { opacity: 0; }
 }
 
-/* Rows keep their natural height inside the list seat's scroller. */
+/* List: the only scrolling region. Block children keep their design heights
+   under content overflow. The 2px edge offset, stable 5px themed scrollbar,
+   and remaining padding equal the shell's right inset, with or without
+   overflow, so moving the bar does not move the rows. */
 .list {
   flex: 1;
   min-height: 0;
-  overflow: visible;
-  /* Clears the shell's bottom fade at the end of the list. */
+  overflow-y: auto;
+  margin-left: -4px;
+  margin-right: var(--dsh-session-list-scrollbar-offset);
+  padding-left: 4px;
+  padding-right: calc(
+    var(--dsh-session-list-edge-inset)
+    - var(--dsh-session-list-scrollbar-width)
+    - var(--dsh-session-list-scrollbar-offset)
+  );
+  /* Clears the compact bottom fade overlay: at scroll end the last row sits
+     above the gradient instead of under it. */
   padding-bottom: 16px;
+  scrollbar-gutter: stable;
 }
 
 .flatList > * + *,
@@ -445,6 +426,43 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+.searchError {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.searchRetry {
+  height: 26px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .searchRetry:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l3);
+  }
+}
+
+.searchRetry:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
 /* Pending content search: skeleton rows on searchResultRow metrics — a round
    leading glyph beside a title bar and a wider snippet bar, breathing through
    opacity (same pulse as the input-trigger menu skeleton). */
@@ -453,10 +471,10 @@
   /* Top alignment lines the 16px dot up with the equally tall title bar;
      the paddings center the 35px content in the 48px row. */
   align-items: flex-start;
-  gap: var(--dsh-sidebar-label-gap);
+  gap: 8px;
   box-sizing: border-box;
   min-height: 48px;
-  padding: 6px var(--dsh-sidebar-row-padding) 7px;
+  padding: 6px 8px 7px;
 }
 
 .skeletonDot {
@@ -539,6 +557,8 @@
    Workspace boundary, but lives outside the scrolling clip. */
 .listTopDropIndicator {
   top: -8px;
+  left: 0;
+  right: var(--dsh-session-list-edge-inset);
 }
 
 .listTopDropActive > .workspaceDropBefore:first-child::before {
@@ -558,7 +578,7 @@
   height: 28px;
   border: none;
   border-radius: var(--dsw-radius-sm);
-  padding: 0 var(--dsh-sidebar-row-padding) 0 calc(var(--dsh-sidebar-row-padding) + 16px + var(--dsh-sidebar-label-gap) + var(--dsh-workspace-indent, 0px));
+  padding: 0 12px 0 calc(28px + var(--dsh-workspace-indent, 0px));
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -610,61 +630,6 @@
   color: var(--dsw-alias-link);
 }
 
-/* Rename dialog form (same figma dialog family as the create modals). */
-.renameInput {
-  box-sizing: border-box;
-  width: 100%;
-  height: 44px;
-  padding: 7px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-lg);
-  outline: none;
-  background: transparent;
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 22px;
-  color: var(--dsw-alias-label-primary);
-}
-
-.renameInput:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: -1px;
-}
-
-.renameInput:disabled {
-  color: var(--dsw-alias-label-dimmed);
-}
-
-.renameError {
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.deleteAction:not(:disabled) {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.deleteStatus {
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-secondary);
-}
-
-/* The stop-and-archive dialog's list of work that will be stopped. */
-.archiveActivity {
-  margin: 0 0 8px;
-  padding-left: 18px;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--dsw-alias-label-primary);
-}
-
-.archiveActivity li {
-  overflow-wrap: anywhere;
-}
-
 @media (pointer: coarse) {
   .rail .sectionHeader {
     min-height: 44px;
@@ -677,8 +642,7 @@
     min-height: 44px;
   }
 
-  .searchInput,
-  .renameInput {
+  .searchInput {
     font-size: 16px;
   }
 }
@@ -693,7 +657,6 @@
     animation: none;
   }
 
-  .root:not(.rail) .sectionHeader.searchSpacingMotion,
   .search,
   .sectionLabel,
   .searchSlot,

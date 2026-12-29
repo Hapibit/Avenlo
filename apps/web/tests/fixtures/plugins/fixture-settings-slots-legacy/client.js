@@ -16,7 +16,6 @@ window.__ModuleLoader__.load({
     function Pair(props) { return h(React.Fragment, null, h(Row, { ...props, labelKey: "pairA" }), h(Row, { ...props, labelKey: "pairB", internal: true })) }
     function Bordered(props) { return h(Row, { ...props, labelKey: "bordered", bordered: true }) }
     function Empty() { return null }
-    function Group({ renderSlot }) { return renderSlot("settings.general.group.repro.item", {}) }
     return {
       inject: ["slots", "locale"],
       apply(ctx) {
@@ -25,11 +24,11 @@ window.__ModuleLoader__.load({
           en = { single: "Plugin row without a divider", pairA: "Fragment row A", pairB: "Fragment row B", bordered: "Trailing row with its own divider", detail: "Separator fixture only; local state does not save preferences", group: "Plugin divider experiment" }
         ctx.effect(() => ctx.locale.register(ns, { zh, en }))
         ctx.slots.inject("settings.general.item", function* () {
-          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-0", order: 100, locale: ns }, Single)
-          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-1", order: 110, locale: ns }, Empty)
-          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-2", order: 120, locale: ns }, Pair)
-          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-3", order: 130, locale: ns }, Bordered)
-          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-4", order: 140, locale: ns }, Empty)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-0", order: 200, locale: ns }, Single)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-1", order: 210, locale: ns }, Empty)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-2", order: 220, locale: ns }, Pair)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-3", order: 230, locale: ns }, Bordered)
+          yield ctx.slots.register({ name: "settings.general.item", id: "repro-legacy-4", order: 240, locale: ns }, Empty)
         })
       },
     }

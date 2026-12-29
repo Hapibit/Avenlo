@@ -477,38 +477,6 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     expect(cloudNode?.label).toBe(zh.shapeCloud)
   })
 
-  it('opens TemplateMenu from the toolbar template trigger button', () => {
-    const sessionId = 'session-template-trigger'
-    act(() => {
-      root?.render(
-        <ReactFlowProvider>
-          <GraphCanvas
-            t={(key: GraphKey) => zh[key]}
-            sessionId={sessionId}
-            useSessions={selector => selector(emptySessionList)}
-            useWorkspaces={selector => selector(emptyWorkspaces)}
-          />
-        </ReactFlowProvider>,
-      )
-    })
-
-    const trigger = container.querySelector<HTMLButtonElement>('button[data-graph-template-trigger]')
-    expect(trigger).not.toBeNull()
-    expect(trigger?.getAttribute('aria-haspopup')).toBe('menu')
-    expect(trigger?.getAttribute('aria-expanded')).toBe('false')
-
-    act(() => { trigger?.click() })
-    expect(trigger?.getAttribute('aria-expanded')).toBe('true')
-    const menu = document.body.querySelector<HTMLDivElement>(`[role="menu"][aria-label="${zh.templateMenuTitle}"]`)
-    expect(menu).not.toBeNull()
-    const flowItem = Array.from(menu?.querySelectorAll('button') ?? []).find(btn => btn.textContent === zh.templateFlow)
-    expect(flowItem).toBeDefined()
-
-    act(() => { flowItem?.click() })
-    expect(trigger?.getAttribute('aria-expanded')).toBe('false')
-    expect(document.body.querySelector(`[role="menu"][aria-label="${zh.templateMenuTitle}"]`)).toBeNull()
-  })
-
   it('keeps GraphTab and GraphPanel synchronized in real time with a shared undo stack', () => {
     const sessionId = 'session-dual-surface' as SessionId
     const dualSessionState: SessionState = {

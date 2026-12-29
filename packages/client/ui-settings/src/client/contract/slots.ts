@@ -69,8 +69,6 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * position), `label` (registrant-localized display text, usually a thunk
      * that each projection re-reads on locale change). An entry renders
      * wherever a caller renders `settings.section.view` with its id.
-     * General Settings hosts the `settings.general.group` list; each group
-     * owns its content and any child preference slots.
      */
     'settings.section': { kind: 'list'; scope: 'root'; owner: SettingsSectionOwnerProps }
     /**
@@ -93,42 +91,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      */
     'settings.onboarding': { kind: 'list'; scope: 'root'; owner: SettingsOnboardingOwnerProps }
     /**
-     * One titled group in General Settings. Options carry its unique id,
-     * localized label, and order. The page owns the enclosing card; the
-     * registrant owns content and any child item-slot declarations.
-     */
-    'settings.general.group': { kind: 'list'; scope: 'root'; owner: SettingsGeneralGroupOwnerProps }
-    /** Session and work-step display preferences. */
-    'settings.general.group.display.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
-    /** Sending behavior, shortcuts, and link preferences. */
-    'settings.general.group.interaction.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
-    /** Notification preferences contributed by available providers. */
-    'settings.general.group.notifications.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
-    /** Data and Session-log preferences. */
-    'settings.general.group.data.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
-    /** Release and update information. */
-    'settings.general.group.updates.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
-    /**
-     * Legacy additive preferences in the default Preferences group. Options carry
-     * the unique row id and order; registrants own copy, state, and mutations.
-     * Register here when no explicit group is needed. The default group owns
-     * this declaration, preserving existing plugin registrations.
+     * One General Settings preference row. Options carry the unique row id and
+     * order; registrants own copy, state, and mutations. The section renders
+     * rows in registration order and receives no owner data.
      */
     'settings.general.item': { kind: 'list'; scope: 'root'; owner: SettingsGeneralItemOwnerProps }
   }
-}
-/** Built-in group item slots; custom groups declare their own SlotMap keys. */
-export type SettingsGeneralGroupItemSlot =
-  | 'settings.general.group.display.item'
-  | 'settings.general.group.interaction.item'
-  | 'settings.general.group.notifications.item'
-  | 'settings.general.group.data.item'
-  | 'settings.general.group.updates.item'
-
-/** A group receives no owner data; labels and ordering live on its registration. */
-export interface SettingsGeneralGroupOwnerProps {
-  /** Marker field: group owner props are intentionally empty. */
-  children?: never
 }
 
 /** Owner share of a General preference row (the section supplies nothing). */

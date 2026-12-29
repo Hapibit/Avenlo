@@ -24,10 +24,14 @@ import {
 } from '../src/client/contract/slots.ts'
 import { EditProjectDialog } from '../src/client/EditProjectDialog.tsx'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
-import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from '../src/client/session-actions/ArchiveSession.tsx'
-import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
-import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
+import {
+  ArchiveSessionMenuItem, ArchiveSessionRowButton, SessionArchiveConfirmDialog,
+} from '../src/client/session-actions/ArchiveSession.tsx'
+import { ForkSessionMenuItem } from '../src/client/session-actions/ForkSession.tsx'
+import { PinSessionMenuItem, PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
+import { RenameSessionMenuItem, SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
+import { SessionIdMenuItem } from '../src/client/session-actions/SessionId.tsx'
 import type { ArchiveToastInjected, ToastDisplayInjected } from '../src/client/contract/toast.ts'
 import { WorkspacePicker } from '../src/client/WorkspacePicker.tsx'
 import { FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
@@ -331,7 +335,7 @@ describe('ui-workspace apply', () => {
     await Promise.resolve()
     expect(after.slots.entries('conversation.hero.workspace')[0]!.component).toBe(WorkspacePicker)
     // The row actions follow the browser's own declaration, whenever it lands.
-    expect(after.slots.entries(MENU_ITEM)).toHaveLength(0)
+    expect(after.slots.entries(MENU_ITEM)).toHaveLength(5)
     expect(after.slots.entries(ROW_ACTION)).toHaveLength(2)
     expect(after.slots.entries('shell.overlay')).toHaveLength(4)
   })
@@ -351,7 +355,13 @@ describe('ui-workspace apply', () => {
 
     const rows = (key: RowListName) => b.slots.entries(key)
       .map(registration => [registration.options.id, registration.options.order, registration.component, registration.locale])
-    expect(rows(MENU_ITEM)).toEqual([])
+    expect(rows(MENU_ITEM)).toEqual([
+      ['pin', 100, PinSessionMenuItem, 'workspace'],
+      ['rename', 200, RenameSessionMenuItem, 'workspace'],
+      ['fork', 300, ForkSessionMenuItem, 'workspace'],
+      ['archive', 400, ArchiveSessionMenuItem, 'workspace'],
+      ['session-id', 450, SessionIdMenuItem, 'workspace'],
+    ])
     expect(rows(ROW_ACTION)).toEqual([
       ['archive', 100, ArchiveSessionRowButton, 'workspace'],
       ['pin', 200, PinSessionRowButton, 'workspace'],
@@ -386,6 +396,7 @@ describe('ui-workspace apply', () => {
     }
     // Each share raises its own notices inside its callbacks.
     for (const id of ['pin', 'archive']) {
+      expect(faceOf(entry(b.slots, MENU_ITEM, id))).not.toHaveProperty('notify')
       expect(faceOf(entry(b.slots, ROW_ACTION, id))).not.toHaveProperty('notify')
     }
   })
@@ -462,8 +473,6 @@ describe('ui-workspace apply', () => {
       resolution.run()
     }
 
-    browser.notifyArchivedNotOpenable()
-    expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'archivedNotOpenable' })
     b.fork.mockRejectedValueOnce(new SessionForkError(
       new RemoteError('session/fork-unavailable', 'no completed turn', { sessionId: sid('source') }), sid('source'),
     ))
@@ -486,8 +495,6 @@ describe('ui-workspace apply', () => {
     expect(b.slots.entries('sidebar.workspaces')).toEqual([])
     expect(entry(b.slots, 'shell.overlay', 'workspace.row-toast').component).toBe(RowActionToast)
     expect(toast.hooks.toast.getSnapshot()).toBe(failure)
-    browser.notifyArchivedNotOpenable()
-    expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'archivedNotOpenable' })
     toast.dismissToast()
     expect(toast.hooks.toast.getSnapshot()).toBeNull()
     expect(browser).not.toHaveProperty('dismissForkError')
@@ -663,20 +670,9 @@ describe('ui-workspace apply', () => {
     await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
     const unarchiveSession = vi.spyOn(b.ctx.uiWorkspace, 'unarchiveSession').mockResolvedValue(undefined)
     const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
-    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
     const view = viewInstance(b.slots)
 
-    // The browser raises the not-openable notice into the same entry, and the source notifies.
     expect(toast.hooks.toast.getSnapshot()).toBeNull()
-    const noticed = vi.fn()
-    const unsubscribe = toast.hooks.toast.subscribe(noticed)
-    browser.notifyArchivedNotOpenable()
-    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'archivedNotOpenable', seq: 1 })
-    expect(noticed).toHaveBeenCalledOnce()
-    toast.dismissToast()
-    expect(toast.hooks.toast.getSnapshot()).toBeNull()
-    unsubscribe()
-
     expect(view.getSnapshot().archivedFilter).toBe('default')
     const archived = b.slots.entries('workspace.toast').find(row => row.options.key === 'archived')!
     const archiveDisplay = faceOf(archived) as ArchiveToastInjected
@@ -696,7 +692,6 @@ describe('ui-workspace apply', () => {
       warn.mockRestore()
     }
   })
-
   it('routes fork and rename through their shares, the rename dialog, and the browser face', async () => {
     const b = await bench()
     declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
@@ -920,8 +915,8 @@ describe('ui-workspace apply', () => {
     })
     expect(b.search).toHaveBeenCalledWith('match', signal)
     expect(browser.searchResultLimit).toBe(20)
-    // Renaming belongs to the Edit workspace dialog; the browser only adopts directories.
-    expect(browser).not.toHaveProperty('renameWorkspace')
+    await browser.renameWorkspace('ws' as never, 'renamed')
+    expect(b.rename).toHaveBeenCalledWith('ws', 'renamed')
     await expect(browser.createWorkspace({ path: '/tmp/browser-project' })).resolves.toMatchObject({
       workspaceId: 'ws-new', path: '/tmp/browser-project',
     })
@@ -1037,7 +1032,7 @@ describe('ui-workspace apply', () => {
     declare(b.slots, 'sidebar.workspaces', 'conversation.hero.workspace', 'conversation.empty.workspace', 'shell.overlay')
     const fiber = b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 }))
     await fiber.await()
-    expect(b.slots.entries(MENU_ITEM)).toHaveLength(0)
+    expect(b.slots.entries(MENU_ITEM)).toHaveLength(5)
     expect(b.slots.entries(ROW_ACTION)).toHaveLength(2)
     expect(b.slots.entries('shell.overlay')).toHaveLength(4)
     await fiber.dispose()

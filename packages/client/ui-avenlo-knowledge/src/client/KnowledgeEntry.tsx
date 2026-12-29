@@ -11,11 +11,10 @@ import {
   useAbortableResource,
   useAnchoredPosition,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import { Button, IconCloseOutlineRegular, IconPlanOutlineRegular, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
-import { KnowledgeFileRows } from './KnowledgeFileRows.tsx'
 const LazyKnowledgeIndexSearch = lazy(() => import('./KnowledgeIndexSearch.tsx').then(m => ({ default: m.KnowledgeIndexSearch })))
 import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
@@ -100,7 +99,6 @@ export function KnowledgeEntry({
       t={t}
       targetId={useWorkspace ? workspace.workspaceId : sessionId}
       workspacePath={workspacePath}
-      workspaceTitle={workspace?.title ?? null}
       blank={blank}
     />
   )
@@ -111,7 +109,6 @@ type WorkspaceEntryProps = Omit<KnowledgeEntryProps, 'sessionId' | 'useSession' 
   readonly sessionId: string
   readonly citationWorkspaceId?: WorkspaceView['workspaceId']
   readonly workspacePath: string | null
-  readonly workspaceTitle: string | null
   readonly blank: boolean
 }
 
@@ -122,7 +119,7 @@ function formatSyncTime(iso: string): string {
 }
 
 function WorkspaceKnowledgeEntry({
-  targetId, sessionId, citationWorkspaceId, workspacePath, workspaceTitle, blank, t, status, watchStatus,
+  targetId, sessionId, citationWorkspaceId, workspacePath, blank, t, status, watchStatus,
   subscribeReset, searchIndex, sync, renderOriginal, readCitationPreview, prefillDraft, uploadWorkspaceFile, libraries,
   openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus,
 }: WorkspaceEntryProps): React.JSX.Element | null {
@@ -144,7 +141,6 @@ function WorkspaceKnowledgeEntry({
   const [quickUploadFailed, setQuickUploadFailed] = useState(false)
   const [bindingBusy, setBindingBusy] = useState(false)
   const [bindingMutationError, setBindingMutationError] = useState<string | null>(null)
-  const [searchExpanded, setSearchExpanded] = useState(false)
   const [externalSearchQuery, setExternalSearchQuery] = useState<{ readonly query: string; readonly seq: number } | null>(null)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadRequest = useRef<AbortController | undefined>(undefined)
@@ -161,7 +157,6 @@ function WorkspaceKnowledgeEntry({
   const resetTransientPopoverState = useCallback((): void => {
     setExternalStyle(null)
     setExternalSearchQuery(null)
-    setSearchExpanded(false)
   }, [])
 
   const handleOpenChange = useCallback((nextOpen: boolean): void => {
@@ -457,7 +452,6 @@ function WorkspaceKnowledgeEntry({
     }
   }, [sync, t, targetId, watchStatus])
   const handleSyncClick = useCallback(() => { void handleSync() }, [handleSync])
-  const handleQuickUploadClick = useCallback(() => { quickUploadPickerRef.current?.click() }, [])
   const handleClosePopoverClick = useCallback(() => {
     resetTransientPopoverState()
     setOpen(false)
@@ -468,15 +462,6 @@ function WorkspaceKnowledgeEntry({
     setOpen(false)
     openSettings?.()
   }, [openSettings, resetTransientPopoverState])
-  const handleToggleSearch = useCallback(() => {
-    if (externalSearchQuery !== null || searchExpanded) {
-      setExternalSearchQuery(null)
-      setSearchExpanded(false)
-    } else {
-      setSearchExpanded(true)
-    }
-  }, [externalSearchQuery, searchExpanded])
-
   const indexedCount = remote?.parsedDocumentCount ?? kbStatus?.indexedFileCount ?? 0
   const chunkCount = kbStatus?.totalChunks ?? 0
   const ocrFiles = kbStatus?.ocrRequiredFiles ?? []
@@ -512,14 +497,14 @@ function WorkspaceKnowledgeEntry({
       }
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const width = Math.min(hasQuery ? 360 : 300, Math.max(240, vw - 24))
+      const width = Math.min(360, Math.max(240, vw - 24))
       const rect = detail?.anchorRect
       const left = rect !== undefined && typeof rect.left === 'number'
         ? (rect.left - width - 12 >= 12 ? rect.left - width - 12 : Math.min(Math.max(12, rect.left - width + 24), vw - width - 12))
         : Math.max(12, vw - width - 312)
-      const preferredTop = rect !== undefined && typeof rect.top === 'number' ? Math.max(88, rect.top - 180) : 88
-      const top = Math.max(56, Math.min(preferredTop, Math.max(56, vh - 460)))
-      const maxHeight = Math.min(460, Math.max(240, vh - top - 20))
+      const preferredTop = rect !== undefined && typeof rect.top === 'number' ? Math.max(88, rect.top - 220) : 88
+      const top = Math.max(56, Math.min(preferredTop, Math.max(56, vh - 540)))
+      const maxHeight = Math.min(580, Math.max(260, vh - top - 20))
       setStatusErrorDismissed(false)
       setExternalStyle({ left, top, maxHeight, overflowY: 'auto' })
       setOpen(previous => (typeof detail?.open === 'boolean' ? detail.open : !previous))
@@ -548,22 +533,15 @@ function WorkspaceKnowledgeEntry({
   const canQuickUpload = canOperate && remote === undefined && uploadWorkspaceFile !== undefined
     && (citationWorkspaceId !== undefined || quickUploadLibraryId !== undefined)
   const hideRawWorkspacePath = isInternalAvenloPath(effectivePath)
-  const displayWorkspaceScope = workspaceTitle !== null && workspaceTitle.trim() !== ''
-    ? workspaceTitle.trim()
-    : summarizeWorkspacePath(effectivePath ?? '')
-
   const canShowSearch = kbStatus !== null
     && searchIndex !== undefined
     && statusError === null
     && (remote?.state === 'ready' || (!remote && (kbStatus.lastSyncedAt !== null || kbStatus.indexedFileCount > 0 || (kbStatus.libraries?.length ?? 0) > 0)))
-  const isSearchVisible = canShowSearch && (externalSearchQuery !== null || searchExpanded)
-
   const title = t('popoverTitle')
   const panel = (
     <div
       ref={popoverRef}
-      className={isSearchVisible ? `${css.popover} ${css.popoverExpanded}` : css.popover}
-      data-search-expanded={isSearchVisible ? 'true' : undefined}
+      className={css.popover}
       style={externalStyle ?? anchoredStyle ?? { visibility: 'hidden', left: 0, top: 0 }}
       role="dialog"
       aria-label={title}
@@ -571,39 +549,59 @@ function WorkspaceKnowledgeEntry({
       <div className={css.headerRow}>
         <h2 className={css.heading}>{title}</h2>
         <div className={css.headerActions}>
-          <Button size="sm" variant="ghost" className={css.syncBtn}
+          <button
+            type="button"
+            className={css.syncBtn}
             disabled={syncing || !canOperate || (remote !== undefined && remote.state !== 'ready')}
-            onClick={handleSyncClick}>{syncing ? t('syncingButton') : t('syncButton')}</Button>
-          <Button size="sm" variant="ghost" className={css.closeBtn} aria-label={t('closePopover')}
-            icon={<IconCloseOutlineRegular size={14} />} onClick={handleClosePopoverClick} />
-        </div>
-      </div>
-
-      {(canQuickUpload || openSettings !== undefined) && (
-        <div className={css.primaryActions} data-avenlo-kb-quick-nav="">
+            onClick={handleSyncClick}
+          >
+            {syncing ? t('syncingButton') : t('syncButton')}
+          </button>
           {canQuickUpload && (
             <>
-              <input ref={quickUploadPickerRef} hidden type="file" multiple aria-label={t('quickUploadButton')}
+              <input
+                ref={quickUploadPickerRef}
+                hidden
+                type="file"
+                multiple
+                aria-label={t('quickUploadButton')}
                 onChange={(event) => {
                   const files = Array.from(event.currentTarget.files ?? [])
                   event.currentTarget.value = ''
                   void handleQuickUpload(files)
-                }} />
-              <Button size="sm" variant="primary" className={css.primaryActionBtn}
-                disabled={quickUploading || syncing} onClick={handleQuickUploadClick}>{t('quickUploadButton')}</Button>
+                }}
+              />
+              <button
+                type="button"
+                className={css.uploadBtn}
+                disabled={quickUploading || syncing}
+                onClick={() => { quickUploadPickerRef.current?.click() }}
+              >
+                {t('quickUploadButton')}
+              </button>
             </>
           )}
-          {openSettings !== undefined && (
-            <Button
-              size="sm"
-              variant="outline"
-              className={css.primaryActionBtn}
-              data-avenlo-kb-open-settings=""
-              onClick={handleOpenSettings}
-            >
-              {t('quickManageSettings')}
-            </Button>
-          )}
+          <button
+            type="button"
+            className={css.closeBtn}
+            aria-label={t('closePopover')}
+            onClick={handleClosePopoverClick}
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      {openSettings !== undefined && (
+        <div className={css.quickNavRow} data-avenlo-kb-quick-nav="">
+          <button
+            type="button"
+            className={css.quickNavBtn}
+            data-avenlo-kb-open-settings=""
+            onClick={handleOpenSettings}
+          >
+            {t('quickManageSettings')}
+          </button>
         </div>
       )}
 
@@ -653,7 +651,7 @@ function WorkspaceKnowledgeEntry({
 
       {!canOperate ? <div className={css.notice}>{t('openWorkspaceHelp')}</div>
         : (hasGlobalScope || hideRawWorkspacePath) ? <div className={css.pathRow}>{t('globalScopeLine')}</div>
-          : <div className={css.pathRow}>{t('workspacePathLine', { path: displayWorkspaceScope })}</div>}
+          : <div className={css.pathRow} title={effectivePath ?? ''}>{t('workspacePathLine', { path: summarizeWorkspacePath(effectivePath ?? '') })}</div>}
 
       {(statusError !== null || streamDisconnected) && !statusErrorDismissed && (
         <div className={css.errorBanner}>
@@ -697,46 +695,34 @@ function WorkspaceKnowledgeEntry({
           )}
 
           {canShowSearch && (
-            <div className={css.searchSection}>
-              <Button
-                size="sm"
-                variant="outline"
-                className={css.searchToggleBtn}
-                aria-expanded={isSearchVisible}
-                data-avenlo-kb-search-toggle=""
-                onClick={handleToggleSearch}
-              >
-                {isSearchVisible ? t('quickSearchClose') : t('quickSearchOpen')}
-              </Button>
-              {isSearchVisible && (
-                <Suspense fallback={null}><LazyKnowledgeIndexSearch
-                  key={kbStatus.workspaceHash}
-                  targetId={targetId}
-                  search={searchIndex}
-                  t={t}
-                  compactFilters
-                  hidePathPrefix={remote !== undefined}
-                  {...(externalSearchQuery === null ? {} : { externalQuery: externalSearchQuery })}
-                  {...(prefillDraft === undefined ? {} : {
-                    prefillDraft,
-                    onAskCurrentPage: async (draft: string) => {
-                      await prefillDraft(sessionId, draft)
-                      resetTransientPopoverState()
-                      setOpen(false)
-                    },
-                  })}
-                  {...pickDefined({
-                    readCitationPreview,
-                    onResyncCitation: canOperate ? handleSync : undefined,
-                    renderOriginal: renderOriginal !== undefined && (citationWorkspaceId !== undefined || kbStatus.raglite === true)
-                      ? renderOriginal
-                      : undefined,
-                  })}
-                  citationWorkspaceId={citationWorkspaceId ?? ''}
-                  sessionId={sessionId}
-                /></Suspense>
-              )}
-            </div>
+            <Suspense fallback={null}>
+              <LazyKnowledgeIndexSearch
+                key={kbStatus.workspaceHash}
+                targetId={targetId}
+                search={searchIndex}
+                t={t}
+                compactFilters
+                hidePathPrefix={remote !== undefined}
+                {...(externalSearchQuery === null ? {} : { externalQuery: externalSearchQuery })}
+                {...(prefillDraft === undefined ? {} : {
+                  prefillDraft,
+                  onAskCurrentPage: async (draft: string) => {
+                    await prefillDraft(sessionId, draft)
+                    resetTransientPopoverState()
+                    setOpen(false)
+                  },
+                })}
+                {...pickDefined({
+                  readCitationPreview,
+                  onResyncCitation: canOperate ? handleSync : undefined,
+                  renderOriginal: renderOriginal !== undefined && (citationWorkspaceId !== undefined || kbStatus.raglite === true)
+                    ? renderOriginal
+                    : undefined,
+                })}
+                citationWorkspaceId={citationWorkspaceId ?? ''}
+                sessionId={sessionId}
+              />
+            </Suspense>
           )}
 
           {kbStatus.errorFiles.length > 0 && <div className={css.ocrSection}>
@@ -746,21 +732,21 @@ function WorkspaceKnowledgeEntry({
                 <code>{item.path}</code> — {item.diagnostic}
               </li>)}
             </ul>
-            {kbStatus.errorFiles.length > 10 && (
-              <div className={css.errorBanner} data-avenlo-kb-errors-overflow="">
-                <span className={css.notice}>{t('indexErrorsMore', { count: kbStatus.errorFiles.length - 10 })}</span>
-                {openSettings !== undefined && (
-                  <Button size="sm" variant="outline" className={css.syncBtn} onClick={handleOpenSettings}>
-                    {t('indexErrorsManageInSettings')}
-                  </Button>
-                )}
-              </div>
-            )}
           </div>}
 
-          {remote === undefined && ocrFiles.length > 0 && <div className={css.ocrSection}>
+          {remote === undefined && <div className={css.ocrSection}>
             <div>{t('ocrSectionTitle', { count: ocrFiles.length })}</div>
-            <KnowledgeFileRows kind="diagnostic" files={ocrFiles} listClassName={css.ocrList} itemClassName={css.ocrItem} />
+            {ocrFiles.length === 0 ? (
+              <div className={css.notice}>{t('ocrEmpty')}</div>
+            ) : (
+              <ul className={css.ocrList}>
+                {ocrFiles.map((item, index) => (
+                  <li key={`${index}:${item.path}`} className={css.ocrItem}>
+                    <code>{item.path}</code> — {item.diagnostic}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>}
 
           {hasWorkspaceScope && remote === undefined && libraries !== undefined && citationWorkspaceId !== undefined && (
@@ -835,21 +821,23 @@ function WorkspaceKnowledgeEntry({
 
   return (
     <div ref={wrapperRef} className={css.wrapper} data-avenlo-knowledge-entry="">
-      <Button
+      <button
         ref={buttonRef}
-        size="sm"
-        variant="ghost"
+        type="button"
         className={css.capsule}
         title={statusError === null ? (hasCount ? t('capsuleTitleIndexed', { count: indexedCount }) : t('capsuleTitle')) : capsuleLabel}
         aria-label={statusError === null ? (hasCount ? t('capsuleAriaIndexed', { count: indexedCount }) : t('capsuleLabel')) : capsuleLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
-        icon={<IconPlanOutlineRegular size={14} />}
         onClick={handleToggle}
       >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3 2.5h7.5L13 5v8.5H3V2.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+          <path d="M5.5 7h5M5.5 9.8h5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
         <span className={css.capsuleText}>{capsuleLabel}</span>
         {ocrFiles.length > 0 && <span data-ocr-indicator="" aria-hidden="true" />}
-      </Button>
+      </button>
 
       {open && typeof document !== 'undefined' && createPortal(panel, document.body)}
     </div>

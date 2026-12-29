@@ -108,9 +108,9 @@ export interface DeepseekChatImportInjected {
   ) => Promise<DeepseekChatImportOutcome>
 }
 
-/** Props composed by the `settings.general.group.data.item` slot. */
+/** Props composed by the `settings.general.item` slot. */
 export type ImportSessionsRowProps =
-  PropsRuntime<'settings.general.group.data.item'>
+  PropsRuntime<'settings.general.item'>
   & PropsRenderFactories
   & InjectFace<DeepseekChatImportInjected>
   & PropsLocale<'deepseekChatImport'>

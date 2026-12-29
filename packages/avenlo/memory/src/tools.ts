@@ -298,7 +298,7 @@ export function registerMemoryTools(
             result: JSON.stringify({ records: [], recallMode: store.recallMode(), note: '当前会话已开启无痕模式，本会话不召回历史记忆。' }),
           }
         }
-        const recallStrategy = recallOptions?.getRecallStrategy?.() ?? 'lexical'
+        const recallStrategy = recallOptions?.getRecallStrategy?.() ?? 'model-first'
         const topicFilter = typeof args.topic === 'string' && args.topic.trim().length > 0
           ? args.topic.trim().toLocaleLowerCase()
           : undefined
@@ -306,7 +306,7 @@ export function registerMemoryTools(
         const fetchLimit = needsRerankPool ? Math.min(20, Math.max(requestedLimit * 3, 12)) : requestedLimit
         const outcome = await store.recallDetailed(
           args.query, view, args.category, fetchLimit, signal,
-          { readOnly: readOnly || needsRerankPool, ...pickDefined({ domain: args.domain, topic: topicFilter }) },
+          { readOnly, skipUsage: needsRerankPool, ...pickDefined({ domain: args.domain, topic: topicFilter }) },
         )
         const filteredPool = outcome.records.filter((record) => {
           if (args.domain !== undefined && record.domain !== args.domain) return false

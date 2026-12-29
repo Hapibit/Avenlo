@@ -463,7 +463,7 @@
   font-size: inherit;
 }
 
-.detail:has(> .columns[data-compact='true']) > .hero {
+.detail > .hero:has(~ .columns[data-compact='true']) {
   grid-template-columns: minmax(0, 1fr);
   gap: 24px;
 }

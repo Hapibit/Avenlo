@@ -102,11 +102,11 @@ describe('control detail adapters', () => {
 
   it.each([
     [{ timedOut: false }, '等待已结束'],
-    [{ timedOut: true }, '等待已超时'],
+    [{ timedOut: true }, '等待超时'],
     [{ timedOut: false, noProgress: { message: 'No pending work' } }, '没有正在运行的子智能体'],
   ] as const)('renders inbox wait results and historical activity diagnostics (%j)', (value, summary) => {
     const translate = makeTranslate(zh, commonZh)
-    expect(translate('tool.title.waitAgent')).toBe('等待消息…')
+    expect(translate('tool.title.waitAgent')).toBe('等待子智能体')
     expect(detailsCardModel(output('wait_agent', JSON.stringify(value)), translate, 'zh-CN')?.summary).toBe(summary)
   })
 

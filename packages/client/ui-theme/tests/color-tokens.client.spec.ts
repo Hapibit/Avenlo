@@ -13,6 +13,7 @@ const EXEMPT_FILES: Record<string, string> = {
   'packages/client/ui-primitives/src/client/ansi.ts': 'ANSI SGR palette mapping',
   'packages/client/web/src/boot-page.module.css': 'boot page paints before ui-theme loads',
   'packages/client/web/src/base.css': 'shell fallbacks before ui-theme loads',
+  'packages/client/ui-avenlo-memory/src/client/LifestylePanels.module.css': 'relative oklch tint computed from the themed --meter-fill, not a literal palette color',
 }
 
 /** Alpha masks and box-shadow ink are geometry, not themed surface or label colors. */

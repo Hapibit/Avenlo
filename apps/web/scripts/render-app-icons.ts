@@ -2,15 +2,14 @@
  * Render the install icons of the Web application from the official
  * application tile.
  *
- * This script rasterizes the official application tile
+ * This script rasterizes the official Avenlo application tile
  * (`apps/desktop/resources/icon.svg`) into the committed PNGs under `public/`.
- * The bare favicon has no background, and its edge-to-edge fins can be cropped
- * by a launcher mask. The tile's drop shadow belongs to a desktop window, so
- * every install variant crops it. The generic 192px and 512px icons have
- * transparent rounded corners matching the macOS tile. Safari prefers the
- * linked Apple touch icon, which stays square for system masking. The maskable
- * variant scales the whale inside the platform's safe zone while retaining
- * the tile's own gradient to the edges, so no platform mask meets a seam.
+ * The bare favicon has no background, and its edge-to-edge mark can be cropped
+ * by a launcher mask. The generic 192px and 512px icons keep the tile's
+ * transparent rounded corners. Safari prefers the linked Apple touch icon,
+ * which is an opaque square for system masking. The maskable variant scales the
+ * Avenlo mark inside the platform's safe zone while retaining the tile's own
+ * gradient to the edges, so no platform mask meets a seam.
  *
  * The committed PNGs are the output; rerun
  * `pnpm --filter @deepseek-ai/dsh-web-frontend run render:app-icons` after the
@@ -23,20 +22,20 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 
-/** Vector source owned by the desktop application; 1104 units square with the tile inset. */
+/** Vector source owned by the desktop application; a 1024-unit canvas with the tile inset. */
 export const TILE_SOURCE = fileURLToPath(new URL('../../desktop/resources/icon.svg', import.meta.url))
 
 /** Directory the generated PNGs are committed to. */
 export const ICON_OUTPUT_DIRECTORY = fileURLToPath(new URL('../public/', import.meta.url))
 
 /** Tile edge in source units; every render density is expressed against it. */
-const TILE_EDGE = 1024
+const TILE_EDGE = 960
 
-/** Corner radius in source units, matching `apps/desktop/resources/icon-macos.svg`. */
-const TILE_CORNER_RADIUS = 230
+/** Corner radius in source units, matching the desktop macOS install tile (230/1024 of the edge). */
+const TILE_CORNER_RADIUS = 215.625
 
-/** Tile inset in the source canvas: the drop shadow occupies the surrounding band. */
-const TILE_INSET = { x: 40, y: 32 } as const
+/** Tile inset in the source canvas: the surrounding band carries the tile's margin. */
+const TILE_INSET = { x: 32, y: 32 } as const
 
 /** Tile centre in source units, the fixed point of the maskable scale. */
 const TILE_CENTER = { x: TILE_INSET.x + TILE_EDGE / 2, y: TILE_INSET.y + TILE_EDGE / 2 } as const
@@ -49,11 +48,11 @@ const RENDER_SCALE = 4
 
 /**
  * Fraction of a maskable icon the artwork keeps: the platform may crop the
- * border outside it. The tile's own ink reaches 0.461 of its edge from the
- * centre, so 0.868 is the largest scale a circular mask still shows whole;
+ * border outside it. The Avenlo mark reaches ~0.5 of its edge from the
+ * centre, so 0.78 keeps it inside the circular safe zone;
  * `pwa-manifest.e2e.ts` checks the committed artwork against that circle.
  */
-export const MASKABLE_ARTWORK_SCALE = 0.82
+export const MASKABLE_ARTWORK_SCALE = 0.78
 
 /** Radius a platform mask is guaranteed to show, as a fraction of the icon edge. */
 export const MASKABLE_SAFE_RADIUS_RATIO = 0.4
@@ -64,11 +63,14 @@ const SOURCE_ROOT = /^<svg[^>]*>/u
 /** Source definitions element, including attributes preserved during clip insertion. */
 const SOURCE_DEFINITIONS = /<defs(?:\s[^>]*)?>/u
 
-/** The tile group's drop shadow; stripped because a launcher icon has no window around it. */
-const TILE_SHADOW_GROUP = '<g filter="url(#filter0_d_1637_371)">'
+/** The tile's artwork group; the only element a maskable icon scales. */
+const TILE_ARTWORK_GROUP = '<g id="tray-glyph">'
 
-/** The whale group inside the tile; the only element a maskable icon scales. */
-const TILE_ARTWORK_GROUP = '<g filter="url(#filter1_ddi_1637_371)">'
+/** The rounded tile rect in the source document, matched by its gradient fill. */
+const TILE_RECT = /<rect\b[^>]*\bfill="url\(#tile\)"[^>]*\/>/u
+
+/** The opaque full-canvas background substituted for the rounded tile. */
+const OPAQUE_TILE_RECT = '<rect x="0" y="0" width="1024" height="1024" fill="url(#tile)" />'
 
 /** One committed install icon: the manifest or link member it serves and its edge in pixels. */
 export interface AppIconVariant {
@@ -106,23 +108,24 @@ function aboutCenter(scale: number): string {
 }
 
 /** Replace the source root so the icon canvas is exactly the tile. */
-function reparent(source: string, tileGroup = '<g>'): string {
+function reparent(source: string, opaque: boolean): string {
   const trimmed = source.trim()
   const root = SOURCE_ROOT.exec(trimmed)
   if (root === null) throw new Error('app icons: the tile source has no root element')
-  if (!trimmed.includes(TILE_SHADOW_GROUP)) throw new Error('app icons: the tile source has no shadowed tile group')
   if (!trimmed.includes(TILE_ARTWORK_GROUP)) throw new Error('app icons: the tile source has no artwork group')
   if (!SOURCE_DEFINITIONS.test(trimmed)) throw new Error('app icons: the tile source has no definitions element')
-  return `${croppedRoot()}${trimmed.slice(root[0].length).replace(TILE_SHADOW_GROUP, tileGroup)}`
+  if (!TILE_RECT.test(trimmed)) throw new Error('app icons: the tile source has no gradient tile rect')
+  const body = trimmed.slice(root[0].length)
+  return `${croppedRoot()}${opaque ? body.replace(TILE_RECT, OPAQUE_TILE_RECT) : body}`
 }
 
 /**
  * Rewrite the tile source so the icon canvas is exactly the tile.
  * @param source - complete `icon.svg` document.
- * @returns an SVG document whose 1024-unit square is the tile without its shadow.
+ * @returns an opaque SVG document whose square is the tile content.
  */
 export function tileDocument(source: string): string {
-  return reparent(source)
+  return reparent(source, true)
 }
 
 /**
@@ -131,22 +134,24 @@ export function tileDocument(source: string): string {
  * @returns an SVG document with transparent rounded corners and unscaled artwork.
  */
 export function roundedDocument(source: string): string {
-  return reparent(source, '<g clip-path="url(#install-tile-clip)">')
+  return reparent(source, false)
     .replace(SOURCE_DEFINITIONS, '$&<clipPath id="install-tile-clip"><rect'
       + ` x="${String(TILE_INSET.x)}" y="${String(TILE_INSET.y)}"`
       + ` width="${String(TILE_EDGE)}" height="${String(TILE_EDGE)}"`
       + ` rx="${String(TILE_CORNER_RADIUS)}"/></clipPath>`)
+    .replace('</defs>', '</defs><g clip-path="url(#install-tile-clip)">')
+    .replace(/<\/svg>\s*$/u, '</g></svg>')
 }
 
 /**
  * Rewrite the tile source into a maskable icon. The tile keeps its own gradient
  * and extent, so the icon's border is the real tile rather than an extension;
- * only the whale scales into the safe zone a platform mask may crop.
+ * only the Avenlo mark scales into the safe zone a platform mask may crop.
  * @param source - complete `icon.svg` document.
  * @returns an SVG document whose artwork survives a circular mask whole.
  */
 export function maskableDocument(source: string): string {
-  const relocated = reparent(source)
+  const relocated = reparent(source, true)
   return relocated.replace(
     TILE_ARTWORK_GROUP,
     `${TILE_ARTWORK_GROUP.slice(0, -1)} transform="${aboutCenter(MASKABLE_ARTWORK_SCALE)}">`,

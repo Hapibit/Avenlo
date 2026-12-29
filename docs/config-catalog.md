@@ -566,7 +566,7 @@ export interface Config extends MemoryLimits {
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
   /** 通用 OpenAI 兼容远端嵌入配置及三域显式授权范围。 */
   readonly remoteEmbedding?: ReturnType<typeof remoteEmbeddingSchema> | Partial<MemoryRemoteEmbeddingSettings>
-  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'lexical'` 保持离线单测零外网）。 */
+  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'model-first'`，与设置页及 web-app bundle 一致）。 */
   readonly recallStrategy?: ReturnType<typeof recallStrategySchema> | MemoryRecallStrategy
 }
 

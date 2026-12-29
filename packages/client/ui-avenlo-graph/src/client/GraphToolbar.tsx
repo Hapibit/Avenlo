@@ -96,9 +96,9 @@ export interface GraphToolbarProps {
 export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps): React.JSX.Element {
   const {
     t, selection, workspaceFilePath, displayTitle, dirty, graphMenuOpen, exportMenuOpen, moreMenuOpen,
-    shapeMenuOpen = false, templateMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
+    shapeMenuOpen = false, layoutMenuOpen = false, sendMenuOpen = false, searchOpen = false,
     graphButtonRef, exportButtonRef, moreButtonRef, layoutButtonRef, searchButtonRef, immediateParent, linkedGraph, linkedNodeId,
-    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu, onOpenTemplateMenu,
+    canCreateChildGraph, canExport, canUndo, canRedo, onToggleGraphMenu, onAddNode, onOpenShapeMenu,
     onOpenLinkedGraph, onCreateChildGraph, onUndo, onRedo, onAutoLayout, onToggleLayoutMenu, onOpenSearch, onSave,
     onToggleExportMenu, onOpenSendMenu, onToggleMoreMenu,
   } = props
@@ -193,20 +193,6 @@ export const GraphToolbar = memo(function GraphToolbar(props: GraphToolbarProps)
             onOpenShapeMenu(rect.left, rect.bottom + 6)
           }}
         ><ShapeIcon /></button>
-        <button
-          type="button"
-          className={css.secondaryAction}
-          title={t('templateMenuTitle')}
-          aria-label={t('templateMenuTitle')}
-          aria-haspopup="menu"
-          aria-expanded={templateMenuOpen}
-          data-open={templateMenuOpen ? '' : undefined}
-          data-graph-template-trigger=""
-          onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect()
-            onOpenTemplateMenu(rect.left, rect.bottom + 6)
-          }}
-        ><TemplateIcon /></button>
         <span className={css.toolbarDivider} aria-hidden="true" />
         {immediateParent !== undefined && (
           <button

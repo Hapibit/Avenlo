@@ -38,7 +38,7 @@ describe('SourceCodeRow', () => {
   it('titles the row without the description and opens the program and its output with image labels', () => {
     const view = render(<SourceCodeRow {...props(settled())} />)
     const row = view.container.querySelector('[data-variant="code"] [data-disclosure-row]')!
-    expect(row.textContent).toBe('Source code')
+    expect(row.textContent).toBe('Code')
     fireEvent.click(row)
     expect(view.container.textContent).toContain('inspect(await win.getScreenshot())')
     expect(view.container.textContent).toContain(`captured\nsha256:${'c'.repeat(64)} (1x1px, 90 bytes)`)
@@ -49,7 +49,7 @@ describe('SourceCodeRow', () => {
       isError: true, content: [{ type: 'text', text: 'Error: code run failed (exception): boom\nCaptured output:\nlog' }],
     }))} />)
     expect(view.container.querySelector('[data-variant="code"] [data-disclosure-row]')?.textContent)
-      .toBe('Source codeError: code run failed (exception): boom')
+      .toBe('CodeError: code run failed (exception): boom')
   })
 
   it('registers both program tools and removes them on disposal', async () => {

@@ -45,7 +45,7 @@ export { MAX_BM25_CACHE } from './store-recall.ts'
 export class MemoryStore {
   private readonly ownerPlanRegistry = new OwnerPlanRegistry()
   private readonly reviewRegistry = new MemoryReviewRegistry()
-  private readonly sessionPolicyRegistry = new SessionPolicyRegistry()
+  private readonly sessionPolicyRegistry: SessionPolicyRegistry
   private readonly consolidationRegistry = new ConsolidationFlightRegistry()
   private readonly liveness = new WorkspaceLivenessCoordinator()
   private readonly revisionHub = new RevisionObserverHub()
@@ -55,7 +55,7 @@ export class MemoryStore {
   private readonly budgetLedger: BudgetLedger
   private readonly idleScheduler: MemoryIdleScheduler
   private readonly overviewCache = new Map<string, MemoryOverview>()
-  private getRecallStrategyFn: () => MemoryRecallStrategy = () => 'lexical'
+  private getRecallStrategyFn: () => MemoryRecallStrategy = () => 'model-first'
   private debugLogger?: ((message: string, ...args: unknown[]) => void) | undefined
 
   private constructor(
@@ -67,6 +67,10 @@ export class MemoryStore {
     private readonly onMemoryUpdated?: (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => void,
     resolveEmbedding?: () => ResolvedMemoryEmbedding, private readonly cueBuffer?: CueBuffer, onCueChanged?: () => void,
   ) {
+    this.sessionPolicyRegistry = new SessionPolicyRegistry(undefined, {
+      coreDb,
+      onError: (error) => { this.debugLogger?.('avenlo-memory: persist session lens failed: %s', error instanceof Error ? error.message : error) },
+    })
     this.contextCoord = new StoreContextCoordinator(() => this.contextDeps())
     this.persistence = new StorePersistenceEngine({
       dbPath, cardsExportDir, coreDb, memories, recent, preferences, docRev, commitSeq, hasDiskOnlyColdRows, limits,
@@ -130,16 +134,18 @@ export class MemoryStore {
     }
   }
 
-  /** 读取当前根会话的纯内存临时记忆策略。 */
+  /** 读取当前根会话的记忆策略（含持久化记忆透镜与临时忽略项）。 */
   getSessionPolicy(sessionId: SessionId): SessionMemoryPolicy { return this.sessionPolicyRegistry.getPolicy(sessionId) }
-  /** 切换指定根会话的临时记忆滤镜模式（仅驻留内存不落盘）。 */
+  /** 切换指定根会话的记忆滤镜模式（持久化到核心库 `memory_meta`，重启后保留）。 */
   setSessionLens(sid: SessionId, lens: SessionMemoryLens): SessionMemoryPolicy { return this.sessionPolicyRegistry.setLens(sid, lens) }
   /** 在当前会话临时忽略指定记忆条目。 */
   muteRecordForSession(sid: SessionId, id: MemoryId): SessionMemoryPolicy { return this.sessionPolicyRegistry.muteRecord(sid, id) }
   /** 恢复当前会话中被临时忽略的记忆条目。 */
   unmuteRecordForSession(sid: SessionId, id: MemoryId): SessionMemoryPolicy { return this.sessionPolicyRegistry.unmuteRecord(sid, id) }
-  /** 会话销毁时清理其临时内存记忆策略。 */
-  clearSessionPolicy(sessionId: SessionId): void { this.sessionPolicyRegistry.clear(sessionId) }
+  /** 清理会话临时内存策略；默认同时删除已持久化透镜（`keepPersistedLens` 仅释放内存，供会话销毁后重开恢复）。 */
+  clearSessionPolicy(sessionId: SessionId, options?: { readonly keepPersistedLens?: boolean }): void {
+    this.sessionPolicyRegistry.clear(sessionId, options)
+  }
   /** 为 AI 召回、工具操作与上下文投影附加当前会话临时策略（保留调用方显式值，缺省时补齐会话策略）。 */
   applySessionPolicyToView(view: MemoryView): MemoryView {
     const applied = this.sessionPolicyRegistry.applyToView(view)
@@ -390,7 +396,8 @@ export class MemoryStore {
   /** 锁外完成词法与可选混合向量检索，并在非只读模式下更新使用统计。 */
   async recallDetailed(
     query: string, view: MemoryView, category?: MemoryCategory, limit = 5,
-    signal?: AbortSignal, options?: { readOnly?: boolean; skipSyncProbe?: boolean; domain?: MemoryDomain; topic?: string },
+    signal?: AbortSignal,
+    options?: { readOnly?: boolean; skipUsage?: boolean; skipSyncProbe?: boolean; domain?: MemoryDomain; topic?: string },
   ): Promise<MemoryRecallOutcome> {
     return this.persistence.executeRecallDetailed({
       query, view, resolveView: v => this.resolve(v), getLiveRecord: (id, targetView) => this.get(id, targetView),

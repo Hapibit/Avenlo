@@ -122,10 +122,10 @@ export function LiveChip({
   const retryingSessionRef = useRef<LiveChipSession | null>(null)
   const startingSessionRef = useRef<LiveChipSession | null>(null)
 
-  const active = state.phase !== 'idle' && state.phase !== 'error'
+  const active = state.phase !== 'idle'
   const isSkydiveSessionCall = active && !isConversationCallOwner(live.callOwner)
   const skydiveLocked = isSkydiveSessionCall || (!active && globalSkydiveActive)
-  const errorVisible = isConversationCallOwner(state.errorOwner ?? live.callOwner)
+  const errorVisible = state.errorOwner === undefined || isConversationCallOwner(state.errorOwner)
   const label = t(active ? 'chip.ariaActive' : 'chip.aria')
   const baseError = !isSkydiveSessionCall && errorVisible && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
   const error = retryStopError ?? baseError
@@ -240,6 +240,11 @@ export function LiveChip({
       {textOnlyNotice !== undefined && error === undefined && (
         <span className={css.replyNoticeMessage} aria-hidden="true">{textOnlyNotice}</span>
       )}
+      {error !== undefined && (
+        <Tooltip label={error} side="top" portal>
+          <span className={css.errorNoticeMessage} role="alert">{error}</span>
+        </Tooltip>
+      )}
       {active && (
         <Tooltip label={muteLabel} side="top" portal>
           <button
@@ -275,36 +280,25 @@ export function LiveChip({
           {t('action.resumeAudio')}
         </button>
       )}
-      {error !== undefined && (
-        <div className={css.errorPopover} data-live-voice-error-popover="">
-          <div className={css.errorPopoverBody}>
-            <span className={css.errorDot} aria-hidden="true" />
-            <span className={css.errorNoticeMessage} role="alert">{error}</span>
-          </div>
-          {!active && (
-            <div className={css.errorPopoverActions}>
-              <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
-                {t('action.retry')}
-              </button>
-              <button
-                type="button"
-                className={css.callAction}
-                onClick={() => {
-                  setRetryStopError(undefined)
-                  live.dismissError()
-                }}
-              >
-                {t('action.dismiss')}
-              </button>
-            </div>
-          )}
-          {state.microphoneBlocked && (
-            <details className={css.microphoneDetails}>
-              <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
-              <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
-            </details>
-          )}
-        </div>
+      {!active && error !== undefined && (
+        <>
+          <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
+            {t('action.retry')}
+          </button>
+          <button
+            type="button"
+            className={css.callAction}
+            onClick={() => { setRetryStopError(undefined); live.dismissError() }}
+          >
+            {t('action.dismiss')}
+          </button>
+        </>
+      )}
+      {error !== undefined && state.microphoneBlocked && (
+        <details className={css.microphoneDetails}>
+          <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
+          <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
+        </details>
       )}
     </div>
   )

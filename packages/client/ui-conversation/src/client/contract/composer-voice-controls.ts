@@ -7,12 +7,6 @@ export interface ComposerVoiceControls {
    */
   isActive(sessionId: string): boolean
   /**
-   * Check whether the addressed Session currently shows a conversation-owned voice error.
-   * @param sessionId - Target Session identifier.
-   * @returns `true` when the Session's inline voice control has a visible error popover.
-   */
-  hasError?(sessionId: string): boolean
-  /**
    * Subscribe to call state changes across Sessions.
    * @param listener - Callback invoked after call state changes.
    * @returns Unsubscribe callback that removes the listener.

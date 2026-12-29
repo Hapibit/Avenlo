@@ -156,7 +156,7 @@ export function HeroShell({ t, renderSlot, headline, standalone = false, childre
             }}
             onMouseLeave={() => { setHovering(false) }}
           >
-            {renderSlot('conversation.hero.brand.mark', { size: 34 }, {
+            {renderSlot('conversation.hero.brand.mark', { size: 34, className: css.fish }, {
               fallback: <HeroFish hovering={hovering} />,
             })}
           </span>

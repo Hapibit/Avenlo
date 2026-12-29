@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { InboxState, InboxTarget } from '@deepseek-ai/dsh-agent/types'
 import { base64ToBytes, randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
+import type { SubagentAddress, SubagentContinuationAvailability } from '@deepseek-ai/dsh-subagent/client'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 import { SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
@@ -122,6 +122,16 @@ export class Session implements SessionFace {
   private readonly assistantStream = new ClientAssistantStream()
   private running = false
   private address: SubagentAddress | undefined
+  /** Host-reported live tree-root availability of a continuable child; undefined while unknown. */
+  private treeRootAvailable: boolean | undefined
+  /** Durable root Session id resolved with the latest availability answer. */
+  private treeRootSessionId: SessionId | undefined
+  /** Effective address key the current availability state describes; undefined outside a continuable child. */
+  private availabilityKey: string | undefined
+  /** Fences availability reads across address changes and disposal. */
+  private availabilityGeneration = 0
+  /** Releases the subagent identity projection subscription. */
+  private readonly stopObservingSubagent: () => void
   /**
    * Sticky send marker, private input of the composerPhase derivation: set
    * when the Host accepts a prompt, never reset — the blank → engaging edge of
@@ -196,10 +206,15 @@ export class Session implements SessionFace {
     this.notifier = new Notifier(() => {
       this.snapshotCache = this.buildSnapshot()
     })
-    this.snapshotCache = this.buildSnapshot()
     this.stopObservingInbox = this.projections.faceOf('inbox').subscribe(() => {
       this.observeSubmissionInbox()
     })
+    this.stopObservingSubagent = this.projections.faceOf('subagent').subscribe(() => {
+      this.reconcileSubagentAvailability()
+      this.notifier.markDirty()
+    })
+    this.snapshotCache = this.buildSnapshot()
+    this.reconcileSubagentAvailability()
   }
 
   /**
@@ -659,8 +674,64 @@ export class Session implements SessionFace {
       && this.address?.childSessionId === address?.childSessionId
       && this.address?.mode === address?.mode
     this.address = address
+    this.reconcileSubagentAvailability()
     if (!same && this.openState !== 'cold') void this.resync()
     else this.notifier.markDirty()
+  }
+
+  /**
+   * Durable tree-root Session the Host resolved for this continuable child, once known.
+   * The Manager uses it to apply root Agent availability from Session summaries.
+   * @returns the root Session id, or undefined before an answer or outside a continuable child.
+   */
+  get subagentTreeRootId(): SessionId | undefined {
+    return this.treeRootSessionId
+  }
+
+  /**
+   * Apply the Manager's summary-reported Agent availability for this child's
+   * Host-resolved tree root. Updates only after an availability answer exists.
+   * @param sessionId - Session whose live-Agent state changed.
+   * @param available - whether that Session now owns a live Agent.
+   */
+  handleSubagentRootAvailability(sessionId: SessionId, available: boolean): void {
+    if (this.treeRootSessionId !== sessionId || this.treeRootAvailable === undefined) return
+    this.setTreeRootAvailable(available)
+  }
+
+  /**
+   * Read the Host's current tree-root availability for this continuable child.
+   * A superseded read (address change or disposal) is dropped; a failed read
+   * keeps a known answer and otherwise resolves the pending state to available,
+   * leaving prompt admission to the Host rather than locking the composer.
+   * @returns when the current read settles.
+   */
+  async refreshSubagentAvailability(): Promise<void> {
+    const key = this.availabilityKey
+    const address = this.address
+    if (key === undefined || address === undefined) return
+    const generation = ++this.availabilityGeneration
+    const answer = await this.readSubagentAvailability(address.childSessionId)
+    if (generation !== this.availabilityGeneration || this.availabilityKey !== key) return
+    if (answer === undefined) {
+      if (this.treeRootAvailable === undefined) this.setTreeRootAvailable(true)
+      return
+    }
+    this.treeRootSessionId = answer.rootSessionId
+    this.setTreeRootAvailable(answer.treeRootAvailable)
+  }
+
+  /** Read one Host availability answer, folding carrier and generated-client failures into undefined. */
+  private async readSubagentAvailability(childSessionId: SessionId): Promise<SubagentContinuationAvailability | undefined> {
+    let result: RemoteResult<SubagentContinuationAvailability>
+    try {
+      result = await this.remote.subagents.continuationAvailability(childSessionId)
+    } catch (error: unknown) {
+      // An assembly fault on the generated Remote face is a failed read, not a background throw.
+      void error
+      return undefined
+    }
+    return result.ok ? result.value : undefined
   }
 
   /**
@@ -747,6 +818,8 @@ export class Session implements SessionFace {
    */
   async dispose(): Promise<void> {
     this.stopObservingInbox()
+    this.stopObservingSubagent()
+    this.availabilityGeneration += 1
     // Unsettled echoes retire as failed so their owners can restore or
     // release browser resources; admitted echoes keep their observed outcome.
     for (const [requestId, settlement] of [...this.submissionSettlements]) {
@@ -1059,6 +1132,39 @@ export class Session implements SessionFace {
     this.notifier.markDirty()
   }
 
+  /** Effective subagent mode: an unknown browsing address resolves from the child identity projection. */
+  private effectiveSubagentMode(): SubagentAddress['mode'] | undefined {
+    const address = this.address
+    if (address === undefined) return undefined
+    if (address.mode !== 'unknown') return address.mode
+    return this.projections.values().subagent?.mode ?? 'unknown'
+  }
+
+  /**
+   * Align Host-reported tree-root availability with the current address and
+   * effective mode. A new continuable child starts unknown and reads; leaving
+   * continuable drops the answer.
+   */
+  private reconcileSubagentAvailability(): void {
+    const address = this.address
+    const key = address !== undefined && this.effectiveSubagentMode() === 'continuable'
+      ? `${address.parentSessionId}:${address.childSessionId}:continuable`
+      : undefined
+    if (key === this.availabilityKey) return
+    this.availabilityKey = key
+    this.availabilityGeneration += 1
+    this.treeRootSessionId = undefined
+    this.setTreeRootAvailable(undefined)
+    if (key !== undefined) void this.refreshSubagentAvailability()
+  }
+
+  /** Publish one availability answer, keeping snapshot identity when unchanged. */
+  private setTreeRootAvailable(available: boolean | undefined): void {
+    if (this.treeRootAvailable === available) return
+    this.treeRootAvailable = available
+    this.notifier.markDirty()
+  }
+
   private buildSnapshot(): SessionSnapshot {
     const identity = this.projections.values().subagent
     return {
@@ -1072,6 +1178,7 @@ export class Session implements SessionFace {
           address: this.address.mode === 'unknown' && identity != null
             ? { ...this.address, mode: identity.mode }
             : this.address,
+          ...(this.treeRootAvailable === undefined ? {} : { treeRootAvailable: this.treeRootAvailable }),
         },
       removed: this.removed,
       openState: this.openState,

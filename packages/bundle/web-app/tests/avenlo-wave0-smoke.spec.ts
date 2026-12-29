@@ -99,6 +99,8 @@ describe('avenlo wave 0 API-key-only & zero-telemetry smoke', () => {
       'ui-connector-account',
       'ui-cua',
       'cua-runtime',
+      'message-quotes',
+      'ui-agent-team',
       'ui-brand-official',
       'message-feedback',
       'ui-message-feedback',

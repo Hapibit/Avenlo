@@ -6,7 +6,6 @@
  * list and resets whenever that list changes.
  */
 import { useCallback, type FocusEvent, type KeyboardEvent } from 'react'
-import clsx from 'clsx'
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { normalizeFontFamily, type FontRole } from '../theme-settings.ts'
@@ -47,7 +46,7 @@ export function FontFamilyRow({ t, role, setFontFamily, useStore }: FontFamilyRo
     if (event.key === 'Enter') event.currentTarget.blur()
   }, [])
   return (
-    <div className={clsx(rowCss.row, rowCss.stacked)}>
+    <div className={rowCss.row}>
       <div className={rowCss.rowText}>
         <div className={rowCss.title}>{title}</div>
         <div className={rowCss.desc}>{t(`fontFamily.${role}.description`)}</div>

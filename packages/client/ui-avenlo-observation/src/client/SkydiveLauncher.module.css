@@ -33,11 +33,6 @@
   cursor: pointer;
 }
 
-.notice button:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
-}
-
 .launcher {
   position: relative;
   box-sizing: border-box;
@@ -65,7 +60,7 @@
 }
 
 .launcher[data-active] {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-skydive-accent) 16%, transparent);
 }
 
 .launcher[data-error] {
@@ -83,18 +78,7 @@
     color: var(--dsw-alias-label-primary);
   }
   .launcher[data-active]:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
-  }
-}
-
-@media (pointer: coarse) {
-  .launcher {
-    width: 44px;
-    height: 44px;
-  }
-
-  .notice button {
-    min-height: 44px;
+    background: color-mix(in srgb, var(--dsw-alias-skydive-accent) 24%, transparent);
   }
 }
 
@@ -106,3 +90,4 @@
     transform: none;
   }
 }
+/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
