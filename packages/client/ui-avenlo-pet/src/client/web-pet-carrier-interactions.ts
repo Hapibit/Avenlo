@@ -110,6 +110,7 @@ interface ActiveDragGesture {
   capturedEl: HTMLElement | null
   tiltDeg: number
   moved: boolean
+  sawPrimaryButton: boolean
   sling: boolean
   catchScoreFired: boolean
   anchorX: number
@@ -215,7 +216,22 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     window.removeEventListener('pointermove', onWindowDragPointerMove, true)
     window.removeEventListener('pointerup', onWindowDragPointerUp, true)
     window.removeEventListener('pointercancel', onWindowDragPointerCancel, true)
+    window.removeEventListener('blur', onWindowDragBlur)
+    document.removeEventListener('visibilitychange', onDocumentDragVisibilityChange)
   }
+
+  const abortActiveDrag = (): void => {
+    if (dragStart === null) return
+    const activeDrag = dragStart
+    dragStart = null
+    stopDragFollow(activeDrag)
+    releaseDragCapture(activeDrag)
+    detachWindowDragListeners()
+    dragSelectionLock.release()
+    slot.dragging = false
+    stageFx.setSlingshotLine(null)
+  }
+  slot.cancelActiveDrag = abortActiveDrag
 
   const activateHitbox = (clientX?: number, clientY?: number): void => {
     panelCtrl.openDock()
@@ -263,6 +279,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
           return true
         }
       }
+      if (onDone === undefined) finish()
       return false
     }
 
@@ -395,6 +412,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
           triggerRootShake(slot)
           if (!startedClip && slot.affectPhase === 'tail-slap') {
             host.setAffectPhase(slot, 'sulking')
+            playBaseLoop(slot)
           }
         }, impactDelayMs)
         return
@@ -567,6 +585,10 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     if (event === lastHandledPointerEvent) return
     lastHandledPointerEvent = event
     if (!dragStart || dragStart.pointerId !== event.pointerId || slot.fixed) return
+    if (dragStart.sawPrimaryButton && (event.buttons & 1) === 0) {
+      finishPointerGesture(event.clientX, event.clientY, false)
+      return
+    }
     const nowMove = typeof performance !== 'undefined' ? performance.now() : Date.now()
     const dx = event.clientX - dragStart.startX
     const dy = event.clientY - dragStart.startY
@@ -634,6 +656,22 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       finishPointerGesture(event.clientX, event.clientY, true)
     }
   }
+
+  function onWindowDragBlur(): void {
+    if (dragStart !== null) finishPointerGesture(dragStart.lastX, dragStart.lastY, true)
+  }
+
+  function onDocumentDragVisibilityChange(): void {
+    if (document.hidden && dragStart !== null) finishPointerGesture(dragStart.lastX, dragStart.lastY, true)
+  }
+
+  const onLostPointerCapture = (event: PointerEvent): void => {
+    if (dragStart === null || dragStart.pointerId !== event.pointerId || dragStart.capturedEl !== event.currentTarget) return
+    dragStart.capturedEl = null
+    finishPointerGesture(dragStart.lastX, dragStart.lastY, true)
+  }
+  stage.addEventListener('lostpointercapture', onLostPointerCapture)
+  hitbox.addEventListener('lostpointercapture', onLostPointerCapture)
 
   const onWindowMouseUpFallback = (event: MouseEvent): void => {
     if (dragStart === null || event.button !== 0 || event.buttons !== 0) return
@@ -715,6 +753,7 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       capturedEl,
       tiltDeg: 0,
       moved: false,
+      sawPrimaryButton: (event.buttons & 1) === 1,
       sling,
       catchScoreFired,
       anchorX: center.x,
@@ -724,6 +763,8 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
     window.addEventListener('pointermove', onWindowDragPointerMove, true)
     window.addEventListener('pointerup', onWindowDragPointerUp, true)
     window.addEventListener('pointercancel', onWindowDragPointerCancel, true)
+    window.addEventListener('blur', onWindowDragBlur)
+    document.addEventListener('visibilitychange', onDocumentDragVisibilityChange)
   })
 
   stage.addEventListener('pointermove', handlePointerMoveEvent)
@@ -829,11 +870,10 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
 
   return {
     dispose() {
-      stopDragFollow(dragStart)
-      releaseDragCapture(dragStart)
-      detachWindowDragListeners()
-      dragSelectionLock.release()
-      dragStart = null
+      if (slot.cancelActiveDrag === abortActiveDrag) slot.cancelActiveDrag = undefined
+      abortActiveDrag()
+      stage.removeEventListener('lostpointercapture', onLostPointerCapture)
+      hitbox.removeEventListener('lostpointercapture', onLostPointerCapture)
       window.removeEventListener('mouseup', onWindowMouseUpFallback, true)
     },
   }

@@ -13,6 +13,7 @@ import {
   type Rect,
   type ThrowSpace,
 } from './pet-motion/index.ts'
+import { bodyVerticalInset } from './pet-motion/work-area.ts'
 import {
   clamp,
   pickWorkArea,
@@ -75,9 +76,10 @@ export interface PetLayoutController {
 
 /** Upward pointer-capture bridge matching `.pet-dock.is-visible::before` in `pet.css`. */
 const DOCK_HOVER_BRIDGE_PX = 14
-/** 与主进程 `pet-window.ts` 保持一致的分数 DPI 容差与视口滞回安全边距。 */
+/** 与主进程 `pet-window.ts` 保持一致的分数 DPI 容差、视口滞回安全边距与同步超时兜底。 */
 const VIEWPORT_DPI_TOLERANCE = 3
 const VIEWPORT_HYSTERESIS_MAX_PAD = 48
+const VIEWPORT_SYNC_TIMEOUT_MS = 250
 
 const isMotionActive = (motion: Shape['motion']): boolean => (
   motion !== undefined && (motion.kind !== 'drag' || motion.dragging)
@@ -113,7 +115,14 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   let baseControlsTop: number | undefined
   let viewportMoveSeq = 0
   let pendingViewportToken: number | undefined
+  let pendingViewportTimer: ReturnType<typeof setTimeout> | undefined
   let pendingSizeLayout: PetDesktopLayout | undefined
+  const clearPendingViewportTimer = (): void => {
+    if (pendingViewportTimer !== undefined) {
+      clearTimeout(pendingViewportTimer)
+      pendingViewportTimer = undefined
+    }
+  }
   const getAnchorScreen = (): { x: number; y: number } => ({ x: anchorScreen.x, y: anchorScreen.y })
 
   const applyAnchorTransform = (dx: number, dy: number): void => {
@@ -136,21 +145,24 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     if (!(vp.width > 0 && vp.height > 0)) return false
     const w = Math.max(1, Math.round(size.width))
     const h = Math.max(1, Math.round(size.height))
-    if (targetX < vp.x || targetX + w > vp.x + vp.width || targetY < vp.y || targetY + h > vp.y + vp.height) {
+    const inset = bodyVerticalInset(w, h)
+    const bodyTop = targetY + inset
+    const bodyBottom = targetY + h - inset
+    if (targetX < vp.x || targetX + w > vp.x + vp.width || bodyTop < vp.y || bodyBottom > vp.y + vp.height) {
       return true
     }
     const area = pickWorkArea(workAreas(), targetX + w / 2, targetY + h / 2)
     if (area === undefined) return false
     const padX = Math.min(VIEWPORT_HYSTERESIS_MAX_PAD, Math.max(0, Math.floor((vp.width - w) / 4)))
-    const padY = Math.min(VIEWPORT_HYSTERESIS_MAX_PAD, Math.max(0, Math.floor((vp.height - h) / 4)))
+    const padY = Math.min(VIEWPORT_HYSTERESIS_MAX_PAD, Math.max(0, Math.floor((vp.height - Math.max(1, bodyBottom - bodyTop)) / 4)))
     const leftPad = vp.x > area.x + VIEWPORT_DPI_TOLERANCE ? padX : 0
     const rightPad = vp.x + vp.width < area.x + area.width - VIEWPORT_DPI_TOLERANCE ? padX : 0
     const topPad = vp.y > area.y + VIEWPORT_DPI_TOLERANCE ? padY : 0
     const bottomPad = vp.y + vp.height < area.y + area.height - VIEWPORT_DPI_TOLERANCE ? padY : 0
     return targetX < vp.x + leftPad
       || targetX + w > vp.x + vp.width - rightPad
-      || targetY < vp.y + topPad
-      || targetY + h > vp.y + vp.height - bottomPad
+      || bodyTop < vp.y + topPad
+      || bodyBottom > vp.y + vp.height - bottomPad
   }
 
   const positionAnchor = (screenX: number, screenY: number): void => {
@@ -159,6 +171,14 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     anchorScreen.x = targetX
     anchorScreen.y = targetY
     if (pendingViewportToken === undefined) syncAnchorTransform()
+  }
+
+  const confirmViewportSync = (token?: number): void => {
+    if (pendingViewportToken === undefined) return
+    if (token !== undefined && token < pendingViewportToken) return
+    clearPendingViewportTimer()
+    pendingViewportToken = undefined
+    syncAnchorTransform()
   }
 
   const prepareViewportMove = (
@@ -171,25 +191,25 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     anchorScreen.x = targetX
     anchorScreen.y = targetY
     // 主进程即将平移原生视口时先暂缓用旧 viewport + 新世界坐标绘出双倍偏移跳闪，
-    // 待 setBounds 返回新 viewport 或 IPC 结算后同步对齐 translate3d。
+    // 待 setBounds 返回新 viewport 或 IPC 结算后同步对齐 translate3d；超时自动释放防冻结。
     if (pendingViewportToken !== undefined || willShiftViewport(targetX, targetY, size)) {
       viewportMoveSeq += 1
-      pendingViewportToken = viewportMoveSeq
-      return viewportMoveSeq
+      const token = viewportMoveSeq
+      pendingViewportToken = token
+      clearPendingViewportTimer()
+      pendingViewportTimer = setTimeout(() => {
+        pendingViewportTimer = undefined
+        confirmViewportSync(token)
+      }, VIEWPORT_SYNC_TIMEOUT_MS)
+      return token
     }
     syncAnchorTransform()
     return undefined
   }
 
-  const confirmViewportSync = (token?: number): void => {
-    if (pendingViewportToken === undefined) return
-    if (token !== undefined && token < pendingViewportToken) return
-    pendingViewportToken = undefined
-    syncAnchorTransform()
-  }
-
   const syncViewport = (viewport: PetDesktopBounds): void => {
     geometry.viewport = { ...viewport }
+    clearPendingViewportTimer()
     pendingViewportToken = undefined
     syncAnchorTransform()
     if (state.todoPanel !== undefined) layoutTodoPanel(state.todoPanel.el)
@@ -470,6 +490,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       || layout.viewport.width !== geometry.viewport.width || layout.viewport.height !== geometry.viewport.height
     const currentShape = state.current
     const activeMotion = currentShape?.motion
+    clearPendingViewportTimer()
     pendingViewportToken = undefined
 
     // 运动中（拖拽/抛飞/行走）收到尺寸变更时绝不立刻 stopMotion 造成空中悬停卡死，
@@ -549,6 +570,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
 
   const clearPendingLayout = (): void => {
     pendingSizeLayout = undefined
+    clearPendingViewportTimer()
     pendingViewportToken = undefined
   }
 
@@ -670,7 +692,12 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       const changed = dom.stage.style.transform !== nextTransform
       dom.stage.style.transformOrigin = nextTransform ? '50% 50%' : ''
       dom.stage.style.transform = nextTransform
-      if (pose.state !== 'NORMAL' && pose.windowX !== undefined && shape.motion === undefined) {
+      if (pose.state === 'SUPPRESSED') {
+        state.edgePeekWindowX = undefined
+        if (pose.windowX !== undefined && shape.motion === undefined) {
+          host.moveWindow(shape, pose.windowX, normalScreen.y, normalWindow.width, normalWindow.height, true)
+        }
+      } else if (pose.state !== 'NORMAL' && pose.windowX !== undefined && shape.motion === undefined) {
         state.edgePeekWindowX = Math.round(pose.windowX)
         host.moveWindow(shape, pose.windowX, normalScreen.y, normalWindow.width, normalWindow.height, true)
       } else if (pose.state === 'NORMAL') {

@@ -33,6 +33,10 @@ export interface PetVideoTarget extends EventTarget {
   autoplay: boolean
   playsInline: boolean
   readonly paused: boolean
+  readonly ended?: boolean
+  readonly currentTime?: number
+  readonly duration?: number
+  readonly readyState?: number
   classList: Pick<DOMTokenList, 'add' | 'remove'>
   load(): void
   play(): Promise<void>
@@ -103,15 +107,46 @@ interface VideoRun {
   terminal: boolean
   started: boolean
   loaded: boolean
+  playResolved: boolean
   preparing: boolean
   preparationFailure?: string | undefined
   timer?: ReturnType<typeof setTimeout> | undefined
+  completionTimer?: ReturnType<typeof setTimeout> | undefined
+  stallTimer?: ReturnType<typeof setTimeout> | undefined
+  idleStableTimer?: ReturnType<typeof setTimeout> | undefined
+  committedAt?: number | undefined
+  stallEventSeen: boolean
+  stallStrikes: number
+  lastCheckedTime?: number | undefined
   frame?: number | undefined
   loadedListener: EventListener
   errorListener: EventListener
   endedListener: EventListener
+  pauseListener: EventListener
+  stallListener: EventListener
+  progressListener: EventListener
+  metadataListener: EventListener
   resolve?: (() => void) | undefined
   reject?: ((error: Error) => void) | undefined
+}
+
+const DEFAULT_NON_LOOP_WATCHDOG_MS = 25_000
+const MIN_NON_LOOP_WATCHDOG_MS = 4_000
+const MAX_NON_LOOP_WATCHDOG_MS = 60_000
+const STALL_CHECK_MS = 2_500
+const IDLE_STABLE_RESET_MS = 5_000
+
+function computeCompletionDeadlineMs(video: PetVideoTarget): number {
+  const dur = video.duration
+  if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+    return Math.max(MIN_NON_LOOP_WATCHDOG_MS, Math.min(MAX_NON_LOOP_WATCHDOG_MS, Math.ceil(dur * 1000) + 4_000))
+  }
+  return DEFAULT_NON_LOOP_WATCHDOG_MS
+}
+
+function readCurrentTime(video: PetVideoTarget): number | undefined {
+  const cur = video.currentTime
+  return typeof cur === 'number' && Number.isFinite(cur) ? cur : undefined
 }
 
 function isBoundaryRecord(value: unknown): value is Record<string, unknown> {
@@ -181,10 +216,33 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   const seen = new Set<string>()
   const owners = new Map<PetVideoTarget, VideoRun>()
   const ownsPending = (run: VideoRun): boolean => !disposed && run.valid && pending === run
+  const isLiveCurrent = (run: VideoRun): boolean => !disposed && run.valid && current === run && !run.terminal
 
   const clearTimer = (run: VideoRun): void => {
     if (run.timer !== undefined) clearTimeout(run.timer)
     run.timer = undefined
+  }
+
+  const clearPostCommitTimers = (run: VideoRun): void => {
+    if (run.completionTimer !== undefined) clearTimeout(run.completionTimer)
+    run.completionTimer = undefined
+    if (run.stallTimer !== undefined) clearTimeout(run.stallTimer)
+    run.stallTimer = undefined
+    if (run.idleStableTimer !== undefined) clearTimeout(run.idleStableTimer)
+    run.idleStableTimer = undefined
+  }
+
+  const detachRunListeners = (run: VideoRun): void => {
+    run.video.removeEventListener('loadeddata', run.loadedListener)
+    run.video.removeEventListener('error', run.errorListener)
+    run.video.removeEventListener('ended', run.endedListener)
+    run.video.removeEventListener('pause', run.pauseListener)
+    run.video.removeEventListener('stalled', run.stallListener)
+    run.video.removeEventListener('waiting', run.stallListener)
+    run.video.removeEventListener('playing', run.progressListener)
+    run.video.removeEventListener('timeupdate', run.progressListener)
+    run.video.removeEventListener('durationchange', run.metadataListener)
+    run.video.removeEventListener('loadedmetadata', run.metadataListener)
   }
 
   const stopVideo = (video: PetVideoTarget, stillOwned: () => boolean): boolean => {
@@ -203,9 +261,8 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   const retire = (run: VideoRun): boolean => {
     run.valid = false
     clearTimer(run)
-    run.video.removeEventListener('loadeddata', run.loadedListener)
-    run.video.removeEventListener('error', run.errorListener)
-    run.video.removeEventListener('ended', run.endedListener)
+    clearPostCommitTimers(run)
+    detachRunListeners(run)
     if (run.frame !== undefined) run.video.cancelVideoFrameCallback?.(run.frame)
     run.frame = undefined
     const stillOwned = (): boolean => owners.get(run.video) === run
@@ -221,6 +278,87 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     options.onReceipt({ ...run.command, status, ...(reason ? { reason } : {}) })
   }
 
+  const completeEnded = (run: VideoRun): void => {
+    if (!run.valid || current !== run || !run.started || !run.command || run.loop) return
+    finish(run, 'ended', 'video-ended')
+    if (run.kind === 'local') options.onLocalEnded?.(run.command)
+    else restoreIdle()
+  }
+
+  const armCompletionWatchdog = (run: VideoRun): void => {
+    if (disposed || !run.valid || current !== run || run.terminal || run.loop) return
+    if (run.completionTimer !== undefined) clearTimeout(run.completionTimer)
+    const elapsed = run.committedAt === undefined ? 0 : Math.max(0, Date.now() - run.committedAt)
+    const delayMs = Math.max(100, computeCompletionDeadlineMs(run.video) - elapsed)
+    run.completionTimer = setTimeout(() => {
+      run.completionTimer = undefined
+      if (disposed || !run.valid || current !== run || run.terminal || run.loop) return
+      const dur = run.video.duration
+      const cur = readCurrentTime(run.video)
+      const nearEnd = run.video.ended === true
+        || (typeof dur === 'number' && Number.isFinite(dur) && dur > 0 && cur !== undefined && cur >= dur - 0.35)
+      if (nearEnd && run.command !== undefined) {
+        completeEnded(run)
+      } else {
+        finish(run, 'failed', 'playback-stalled')
+      }
+    }, delayMs)
+  }
+
+  const nudgePlayback = (run: VideoRun): void => {
+    if (disposed || !run.valid || current !== run || run.terminal || run.video.ended === true) return
+    try {
+      void run.video.play().catch(() => {
+        if (!disposed && run.valid && current === run && !run.terminal && run.video.paused && run.video.ended !== true) {
+          scheduleStallCheck(run)
+        }
+      })
+    } catch (_error) {
+      scheduleStallCheck(run)
+    }
+  }
+
+  const scheduleStallCheck = (run: VideoRun): void => {
+    if (disposed || !run.valid || current !== run || run.terminal || run.stallTimer !== undefined) return
+    run.stallTimer = setTimeout(() => {
+      run.stallTimer = undefined
+      if (disposed || !run.valid || current !== run || run.terminal) return
+      if (run.video.ended === true) {
+        if (!run.loop && run.command !== undefined) completeEnded(run)
+        return
+      }
+      const curTime = readCurrentTime(run.video)
+      const progressed = curTime !== undefined && run.lastCheckedTime !== undefined
+        && (run.loop ? Math.abs(curTime - run.lastCheckedTime) > 0.01 : curTime > run.lastCheckedTime + 0.01)
+      const unexpectedPause = run.video.paused
+      if (!unexpectedPause && progressed) {
+        run.stallStrikes = 0
+        run.stallEventSeen = false
+        run.lastCheckedTime = curTime
+        return
+      }
+      const stalledWhileReady = !run.video.paused
+        && typeof run.video.readyState === 'number'
+        && run.video.readyState >= 2
+        && run.stallEventSeen
+        && curTime !== undefined
+        && run.lastCheckedTime !== undefined
+      if (unexpectedPause || stalledWhileReady) {
+        if (run.stallStrikes === 0) {
+          run.stallStrikes = 1
+          run.lastCheckedTime = curTime
+          nudgePlayback(run)
+          scheduleStallCheck(run)
+        } else {
+          finish(run, 'failed', 'playback-stalled')
+        }
+        return
+      }
+      run.stallStrikes = 0
+      run.stallEventSeen = false
+    }, STALL_CHECK_MS)
+  }
+
   const finish = (run: VideoRun, status: 'ended' | 'failed' | 'cancelled', reason: string): void => {
     if (!run.valid) return
     // A stopped, already presented frame remains visible until another frame commits.
@@ -231,9 +369,8 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
       if (!run.video.paused) stopped = false
       if (stopped) {
         clearTimer(run)
-        run.video.removeEventListener('loadeddata', run.loadedListener)
-        run.video.removeEventListener('error', run.errorListener)
-        run.video.removeEventListener('ended', run.endedListener)
+        clearPostCommitTimers(run)
+        detachRunListeners(run)
         if (run.frame !== undefined) run.video.cancelVideoFrameCallback?.(run.frame)
         run.frame = undefined
         report(run, status, reason)
@@ -248,7 +385,8 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     const canRetryStartedIdle = isIdleFailure && run.started && stopped && !run.preparing && !startedIdleRecoveryUsed
     if (isIdleFailure && !canRetryStartedIdle) {
       const allowed = ['asset-load', 'decode-error', 'play-rejected', 'play-not-running', 'load-timeout', 'stop-unconfirmed'] as const
-      const diagnosticReason = allowed.find(value => value === finalReason) ?? 'asset-load'
+      const diagnosticReason = allowed.find(value => value === finalReason)
+        ?? (finalReason === 'playback-stalled' ? 'decode-error' : 'asset-load')
       options.onDiagnostic?.({ stage: 'idle-recovery', reason: diagnosticReason })
     }
     if (run.preparing && run.command) {
@@ -269,9 +407,9 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     }
   }
 
-  const commit = (run: VideoRun): void => {
+  const commit = (run: VideoRun, endedBeforeFrame = false): void => {
     if (disposed || !run.valid || pending !== run) return
-    if (run.video.paused) { finish(run, 'failed', 'play-not-running'); return }
+    if (run.video.paused && !endedBeforeFrame) { finish(run, 'failed', 'play-not-running'); return }
     const outgoing = current
     if (outgoing) {
       current = undefined
@@ -283,12 +421,31 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     pending = undefined
     current = run
     run.started = true
+    run.committedAt = Date.now()
     clearTimer(run)
     if (run.kind === 'appearance') appearance = run.appearance
-    if (run.kind !== 'idle') startedIdleRecoveryUsed = false
+    if (run.kind !== 'idle') {
+      startedIdleRecoveryUsed = false
+    } else if (startedIdleRecoveryUsed) {
+      run.idleStableTimer = setTimeout(() => {
+        run.idleStableTimer = undefined
+        if (!disposed && run.valid && current === run) startedIdleRecoveryUsed = false
+      }, IDLE_STABLE_RESET_MS)
+    }
     run.video.classList.add('is-front')
     run.resolve?.()
     report(run, 'playing')
+    if (endedBeforeFrame || !isLiveCurrent(run)) return
+    run.video.addEventListener('pause', run.pauseListener)
+    run.video.addEventListener('stalled', run.stallListener)
+    run.video.addEventListener('waiting', run.stallListener)
+    run.video.addEventListener('playing', run.progressListener)
+    run.video.addEventListener('timeupdate', run.progressListener)
+    if (!run.loop) {
+      run.video.addEventListener('durationchange', run.metadataListener)
+      run.video.addEventListener('loadedmetadata', run.metadataListener)
+      armCompletionWatchdog(run)
+    }
   }
 
   const prepare = (
@@ -310,7 +467,8 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     }
     const run: VideoRun = {
       video, url, appearance: selected, kind, loop, command, resolve, reject,
-      valid: true, terminal: false, started: false, loaded: false, preparing: true,
+      valid: true, terminal: false, started: false, loaded: false, playResolved: false, preparing: true,
+      stallEventSeen: false, stallStrikes: 0,
       loadedListener: () => {
         if (!run.valid || pending !== run || run.loaded) return
         run.loaded = true
@@ -322,6 +480,12 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
             if (!owners.has(video)) stopVideo(video, () => !owners.has(video))
             return
           }
+          run.playResolved = true
+          if (video.ended === true && !run.loop && run.command !== undefined) {
+            commit(run, true)
+            completeEnded(run)
+            return
+          }
           if (video.paused) { finish(run, 'failed', 'play-not-running'); return }
           if (video.requestVideoFrameCallback) {
             run.frame = video.requestVideoFrameCallback(() => { run.frame = undefined; commit(run) })
@@ -330,10 +494,46 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
       },
       errorListener: () => { if (run.valid) finish(run, 'failed', 'decode-error') },
       endedListener: () => {
-        if (!run.valid || current !== run || !run.started || !run.command || run.loop) return
-        finish(run, 'ended', 'video-ended')
-        if (run.kind === 'local') options.onLocalEnded?.(run.command)
-        else restoreIdle()
+        if (!run.valid || run.loop) return
+        if (pending === run && !run.started && run.playResolved && run.command !== undefined) {
+          if (run.frame !== undefined) {
+            run.video.cancelVideoFrameCallback?.(run.frame)
+            run.frame = undefined
+          }
+          commit(run, true)
+          completeEnded(run)
+          return
+        }
+        completeEnded(run)
+      },
+      pauseListener: () => {
+        if (disposed || !run.valid || current !== run || run.terminal || !run.video.paused || run.video.ended === true) return
+        run.stallEventSeen = true
+        run.lastCheckedTime = readCurrentTime(run.video)
+        nudgePlayback(run)
+        scheduleStallCheck(run)
+      },
+      stallListener: () => {
+        if (disposed || !run.valid || current !== run || run.terminal || run.video.ended === true) return
+        run.stallEventSeen = true
+        run.lastCheckedTime = readCurrentTime(run.video)
+        scheduleStallCheck(run)
+      },
+      progressListener: () => {
+        if (disposed || !run.valid || current !== run || run.terminal || run.video.paused || run.video.ended === true) return
+        const curTime = readCurrentTime(run.video)
+        const advanced = curTime === undefined || run.lastCheckedTime === undefined
+          || Math.abs(curTime - run.lastCheckedTime) > 0.01
+        if (run.stallEventSeen && advanced) {
+          run.stallEventSeen = false
+          run.stallStrikes = 0
+          run.lastCheckedTime = curTime
+          if (run.stallTimer !== undefined) { clearTimeout(run.stallTimer); run.stallTimer = undefined }
+        }
+      },
+      metadataListener: () => {
+        if (disposed || !run.valid || current !== run || run.terminal || run.loop) return
+        armCompletionWatchdog(run)
       },
     }
     pending = run

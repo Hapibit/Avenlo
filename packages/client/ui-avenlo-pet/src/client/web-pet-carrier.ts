@@ -18,9 +18,11 @@ import { randomUUID } from './uuid.ts'
 import {
   applyVideoFacing,
   clearActiveCommand,
+  clearClipWatchdog,
   clearIdleLoop,
   clearImpactTimers,
   clearSavedDraggedPosition,
+  clearTerminalWorkState,
   clearVideoSource,
   COAX_FEED_LINES,
   createAssetBlobCache,
@@ -44,6 +46,7 @@ import {
   applyCarrierSlotNotice,
   discardCarrierAppearance,
   prepareCarrierAppearance,
+  previewCarrierAppearance,
 } from './web-pet-carrier-appearance.ts'
 import { createPetBubbleController } from './web-pet-carrier-bubble.ts'
 import { bindSlotStageInteractions } from './web-pet-carrier-interactions.ts'
@@ -173,6 +176,8 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
   }
 
   const cancelActiveHostCommand = (slot: PetSlotState): void => {
+    clearTerminalWorkState(slot)
+    clearClipWatchdog(slot)
     if (slot.activeCommandIdentity !== undefined) {
       const identity = slot.activeCommandIdentity
       const generation = slot.activeCommandGeneration ?? slot.generation
@@ -341,10 +346,10 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
 
     if (goingToSleep) {
       const useStartPhase = startClip !== undefined && loopClip !== undefined
-      const commitSleeping = (): void => {
+      const commitSleeping = (phase: 'starting' | 'sleeping'): void => {
         slot.sleeping = true
         slot.softSleeping = false
-        slot.sleepPhase = useStartPhase ? 'starting' : 'sleeping'
+        slot.sleepPhase = phase
         clearIdleLoop(slot)
         clearImpactTimers(slot)
         resetStageGaze(slot)
@@ -377,31 +382,17 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
             if (useStartPhase) {
               playClip(slot, loopClip, true, undefined, (loopOk) => {
                 if (disposed) return
-                if (!loopOk) { slot.bubbleCtrl.show(copy.webSleepFailed); playBaseLoop(slot); return }
-                slot.sleeping = true
-                slot.softSleeping = false
-                slot.sleepPhase = 'sleeping'
-                clearIdleLoop(slot)
-                clearImpactTimers(slot)
-                resetStageGaze(slot)
-                if (slot.affectPhase !== 'normal') setAffectPhase(slot, 'normal')
-                slot.stageFx.soothe()
-                const center = getStageCenter(slot)
-                slot.stageFx.spawnEmote(center.x + center.width * 0.2, center.y - center.height * 0.26, 'zzz')
-                slot.bubbleCtrl.showIfUnlocked(WEB_SLEEP_START_LINE, 3000, 'sleep')
-                slot.panelCtrl.updateSleepButton()
-                emitWithOwner(slot, {
-                  type: 'sleep-state', generation: slot.generation, sleeping: true,
-                  interactionId: ++slot.interactionId, interactionStartedAt,
-                })
+                if (!loopOk) { slot.bubbleCtrl.show(copy.webSleepFailed); playBaseLoop(slot); motion.armIdleLoop(slot); return }
+                commitSleeping('sleeping')
               })
               return
             }
             slot.bubbleCtrl.show(copy.webSleepFailed)
             playBaseLoop(slot)
+            motion.armIdleLoop(slot)
             return
           }
-          commitSleeping()
+          commitSleeping(useStartPhase ? 'starting' : 'sleeping')
         },
       )
       return
@@ -552,6 +543,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
   }
 
   const resetSlotLifecycleState = (slot: PetSlot): void => {
+    slot.previewAbort?.abort(); delete slot.previewAbort
     slot.preparing?.controller.abort(); delete slot.preparing
     stopActiveMotion(slot)
     clearImpactTimers(slot)
@@ -678,38 +670,17 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       lastHomeKey: undefined,
       workState: 'idle',
       workTask: null,
-      root,
-      stage,
-      video,
-      holdCanvas,
-      idleTimer: undefined,
-      impactTimer: undefined,
-      shakeTimer: undefined,
-      sulkingCooldownTimer: undefined,
-      affectPhase: 'normal',
-      lastTailSlapAt: Number.NEGATIVE_INFINITY,
-      sulkingReversed: false,
-      facing: 'left',
-      frequency: { idle: 68, turn: 5, move: 5, action: 22 },
-      companionState: undefined,
-      gestureId: 0,
-      lastPettingAt: Number.NEGATIVE_INFINITY,
-      pettingCursor: 0,
-      awakeClickTimes: [],
-      tickleClickTimes: [],
-      recentClickNames: [],
-      recentActionNames: [],
-      currentObjectUrl: undefined,
-      currentClipName: undefined,
-      videoPlayPending: false,
-      lastPlayErrorAt: 0,
-      activeCommandId: undefined,
-      activeCommandIdentity: undefined,
-      activeCommandGeneration: undefined,
-      assetCache: createAssetBlobCache(),
-      prepared: undefined,
-      active: undefined,
-      bounds: initialBounds,
+      root, stage, video, holdCanvas,
+      idleTimer: undefined, impactTimer: undefined, shakeTimer: undefined, sulkingCooldownTimer: undefined,
+      affectPhase: 'normal', lastTailSlapAt: Number.NEGATIVE_INFINITY, sulkingReversed: false, facing: 'left',
+      frequency: { idle: 68, turn: 5, move: 5, action: 22 }, companionState: undefined,
+      gestureId: 0, lastPettingAt: Number.NEGATIVE_INFINITY, pettingCursor: 0,
+      awakeClickTimes: [], tickleClickTimes: [], recentClickNames: [], recentActionNames: [],
+      currentObjectUrl: undefined, currentClipName: undefined, playGeneration: 0,
+      clipWatchdogTimer: undefined, clipWatchdogCleanup: undefined, onClipRecover: undefined, cancelActiveDrag: undefined,
+      videoPlayPending: false, lastPlayErrorAt: 0,
+      activeCommandId: undefined, activeCommandIdentity: undefined, activeCommandGeneration: undefined,
+      assetCache: createAssetBlobCache(), prepared: undefined, active: undefined, bounds: initialBounds,
     }
 
     const canPlayLocalSfx = (): boolean => (
@@ -788,6 +759,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
 
     const stageFx = createWebPetStageFx()
     const slot: PetSlot = Object.assign(state, { bubbleCtrl, panelCtrl, voicePack, reactions, stageFx })
+    slot.onClipRecover = () => { if (!disposed && slot.visible) { playBaseLoop(slot); motion.armIdleLoop(slot) } }
     panelCtrl.dock.addEventListener('pointerdown', () => {
       if (state.clickSound) {
         voicePack.unlock()
@@ -891,7 +863,10 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         slot.physics = { ...cmd.physics }
         slot.clickSound = cmd.switches.clickSound
         if (!slot.clickSound) slot.voicePack.stop()
-        if (slot.fixed && slot.motionKind !== 'idle') stopActiveMotion(slot, true)
+        if (slot.fixed) {
+          slot.cancelActiveDrag?.()
+          if (slot.motionKind !== 'idle') stopActiveMotion(slot, true)
+        }
         if (cmd.home) {
           updateSlotHome(slot, cmd.home)
           syncSlotLayoutOrDefer(slot)
@@ -945,6 +920,8 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         return
       }
       case 'stop': {
+        clearTerminalWorkState(slot)
+        clearClipWatchdog(slot)
         if (slot.activeCommandIdentity !== undefined && (!cmd.commandId || slot.activeCommandId === cmd.commandId)) {
           const identity = slot.activeCommandIdentity
           const generation = slot.activeCommandGeneration ?? cmd.generation
@@ -1000,6 +977,7 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
       case 'window-supervisor':
         return
       case 'play': {
+        clearTerminalWorkState(slot)
         if (slot.activeCommandIdentity !== undefined && slot.activeCommandId !== cmd.identity.commandId) {
           emitReceipt(petId, slot.activeCommandGeneration ?? cmd.generation, slot.activeCommandIdentity, 'cancelled', tokenField)
         }
@@ -1099,6 +1077,13 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
         })
       }
       return Promise.resolve()
+    },
+    async preview(appearance: PetDesktopAppearance) {
+      if (!isAuthorized(appearance.ownerToken)) return unauthorized()
+      const petId = appearance.petId ?? DEFAULT_PET_KEY
+      const existing = slots.get(petId)
+      if (existing !== undefined && appearance.generation < existing.generation) return staleGeneration()
+      await previewCarrierAppearance({ slot: ensureSlot(petId, appearance.generation), appearance, isDisposed: () => disposed })
     },
     async present(appearance: PetDesktopAppearance) {
       if (!isAuthorized(appearance.ownerToken)) return unauthorized()

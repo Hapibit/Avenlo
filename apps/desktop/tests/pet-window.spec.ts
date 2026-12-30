@@ -1014,9 +1014,9 @@ it('uses viewport hysteresis across 1920x1080 and slides only when approaching t
   }
 })
 
-it('fast-paths syncInput while dragging without polling cursor or Win32 external drag probes', async () => {
+it('fast-paths syncInput while dragging without polling cursor and only checks the 150ms drag-button watchdog', async () => {
   vi.useFakeTimers()
-  const externalProbe = vi.fn(() => false)
+  const externalProbe = vi.fn(() => true)
   setExternalDragButtonProbeForTest(externalProbe)
   const pet = createPetWindow(options())
   const win = windows[0]!
@@ -1028,7 +1028,7 @@ it('fast-paths syncInput while dragging without polling cursor or Win32 external
   expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
   vi.advanceTimersByTime(300)
   expect(electron.cursor).not.toHaveBeenCalled()
-  expect(externalProbe).not.toHaveBeenCalled()
+  expect(externalProbe).toHaveBeenCalledTimes(2)
   pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
   expect(electron.cursor).toHaveBeenCalled()
   pet.dispose()

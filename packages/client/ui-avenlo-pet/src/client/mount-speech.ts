@@ -10,6 +10,10 @@ import {
   playReminderPcmStream,
 } from './todo-reminder-client.ts'
 
+const PLAYBACK_START_TIMEOUT_MS = 10_000
+const MAX_PLAYBACK_DURATION_MS = 120_000
+const STREAM_CHUNK_STALL_MS = 15_000
+
 async function waitForSpeech<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let detach = () => {}
   const interrupted = new Promise<never>((_resolve, reject) => {
@@ -72,16 +76,26 @@ export function createPetSpeechController({
     const slot = new Promise<void>((resolve) => { release = resolve })
     playbackQueue = previous.then(() => slot)
     const deadline = new AbortController()
-    const timer = setTimeout(() => { deadline.abort(new Error('Pet audio playback did not start in time')) }, 10_000)
+    const startTimer = setTimeout(() => { deadline.abort(new Error('Pet audio playback did not start in time')) }, PLAYBACK_START_TIMEOUT_MS)
+    let playbackTimer: ReturnType<typeof setTimeout> | undefined
     const combined = AbortSignal.any([signal, deadline.signal])
     try {
       await waitForSpeech(previous, combined)
       combined.throwIfAborted()
       await play(combined, () => {
-        clearTimeout(timer)
+        clearTimeout(startTimer)
+        if (playbackTimer === undefined) {
+          playbackTimer = setTimeout(() => {
+            deadline.abort(new Error('Pet audio playback timed out'))
+          }, MAX_PLAYBACK_DURATION_MS)
+        }
         started?.()
       })
-    } finally { clearTimeout(timer); release() }
+    } finally {
+      clearTimeout(startTimer)
+      if (playbackTimer !== undefined) clearTimeout(playbackTimer)
+      release()
+    }
   }
 
   const playPcm = (pcm: string, signal: AbortSignal, started?: () => void, level?: (value: number) => void): Promise<void> =>
@@ -161,10 +175,19 @@ export function createPetSpeechController({
                 let step: IteratorResult<string> = firstStep
                 while (!step.done) {
                   yield step.value
-                  step = await waitForSpeech(iterator.next(), combined)
+                  const chunkDeadline = new AbortController()
+                  const chunkTimer = setTimeout(() => {
+                    chunkDeadline.abort(new Error('Pet speech stream stalled'))
+                  }, STREAM_CHUNK_STALL_MS)
+                  const chunkSignal = AbortSignal.any([combined, chunkDeadline.signal])
+                  try {
+                    step = await waitForSpeech(iterator.next(), chunkSignal)
+                  } finally {
+                    clearTimeout(chunkTimer)
+                  }
                 }
               } finally {
-                await iterator.return?.().catch(ignoreOptional('speech iterator return skipped'))
+                void iterator.return?.().catch(ignoreOptional('speech iterator return skipped'))
               }
             },
           }

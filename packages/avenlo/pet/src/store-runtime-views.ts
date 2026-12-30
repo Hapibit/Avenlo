@@ -75,7 +75,7 @@ import type {
 import {
   arbitrateWork,
   arbitrateWorkSessions,
-  WORK_TERMINAL_KEEP_MS,
+  workEntryKeepMs,
   type PetWorkEntry,
   type PetWorkState,
 } from './work.ts'
@@ -84,11 +84,13 @@ import {
 export interface Pending {
   requestId: string
   expected: number
+  previousGeneration: number
   next: PetState & { appearance: NonNullable<PetState['appearance']> }
   appearance: ValidatedAppearance
   origin: 'growth' | 'appearance'
   phase: 'prepared' | 'committing'
   revoked: boolean
+  timer?: ReturnType<typeof setTimeout> | undefined
   releaseAsset(): void
 }
 
@@ -129,6 +131,10 @@ export interface PreparedReconcileItem {
  */
 export function replacePending(runtime: PetRuntime, next?: Pending): void {
   const previous = runtime.pending
+  if (previous?.timer !== undefined) {
+    clearTimeout(previous.timer)
+    previous.timer = undefined
+  }
   runtime.pending = next
   previous?.releaseAsset()
 }
@@ -542,9 +548,10 @@ export class PetWorkTracker {
     }
     if (!this.host.isActive()) return
     let earliestExpiry: number | undefined
-    for (const entry of this.work.values()) {
-      if (entry.state !== 'success' && entry.state !== 'error') continue
-      const expiresAt = entry.updatedAt + WORK_TERMINAL_KEEP_MS + 1
+    for (const [sessionId, entry] of this.work) {
+      const keepMs = workEntryKeepMs(sessionId, entry)
+      if (keepMs === undefined) continue
+      const expiresAt = entry.updatedAt + keepMs + 1
       if (earliestExpiry === undefined || expiresAt < earliestExpiry) earliestExpiry = expiresAt
     }
     if (earliestExpiry === undefined) return
@@ -556,7 +563,8 @@ export class PetWorkTracker {
       const now = Date.now()
       let expired = false
       for (const [sessionId, entry] of this.work) {
-        if ((entry.state === 'success' || entry.state === 'error') && now - entry.updatedAt > WORK_TERMINAL_KEEP_MS) {
+        const keepMs = workEntryKeepMs(sessionId, entry)
+        if (keepMs !== undefined && now - entry.updatedAt > keepMs) {
           this.work.delete(sessionId)
           this.workHasTodoTask.delete(sessionId)
           expired = true
@@ -655,10 +663,14 @@ export function teardownRemovedRuntime(
   runtime: PetRuntime,
   clearWhisper: (runtime: PetRuntime, removal: 'now' | 'deferred' | 'none') => void,
 ): void {
-  if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
+  if (runtime.command) {
+    runtime.playback.invalidate(runtime.command, 'renderer-invalidated')
+    runtime.command = null
+  }
   if (runtime.pending) runtime.pending.revoked = true
   clearWhisper(runtime, 'deferred')
   replacePending(runtime)
+  runtime.userSleeping = false
   runtime.ready = false
   runtime.generation++
   runtime.playback.dispose()

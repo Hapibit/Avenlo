@@ -33,6 +33,7 @@ export type Motion =
     anchorX: number
     anchorY: number
     pointerId: number | undefined
+    pointerCaptured?: boolean
     width: number
     height: number
     pendingTransientCommit?: boolean
@@ -136,6 +137,8 @@ export interface PetMotionShape {
   facing: 'left' | 'right'
   sleep: 'awake' | 'starting' | 'sleeping' | 'waking'
   ambient: string | undefined
+  timer?: ReturnType<typeof setTimeout> | undefined
+  commands?: ReadonlyMap<string, unknown>
   motion: Motion | undefined
   motionFrame: number | undefined
   lastPressAt: number

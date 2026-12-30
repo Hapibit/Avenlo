@@ -5,7 +5,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { zh } from './locales.ts'
 import { inferChatAffectFromText } from './schedule.ts'
 import { buildClientStartupGreeting, randomUUID } from './uuid.ts'
-import { watchPetWithRetry } from './watch-retry.ts'
+import { watchPetWithRetry, watchPetWithSlowRecovery } from './watch-retry.ts'
 import {
   reportOptionalBridgeFailure,
   sanitizeNoticeText,
@@ -839,7 +839,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     if (openReplies === undefined || cancelled()) return
     void (async () => {
       try {
-        for await (const reply of watchPetWithRetry(openReplies, lifetimeSignal, 'Pet chat reply watch ended')) {
+        for await (const reply of watchPetWithSlowRecovery(openReplies, lifetimeSignal, 'Pet chat reply watch ended')) {
           if (cancelled()) return
           const now = Date.now()
           for (const [id, exp] of seenChatReplies) if (exp <= now) seenChatReplies.delete(id)

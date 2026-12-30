@@ -34,11 +34,13 @@ export const distToRectSq = (r: Rect, x: number, y: number): number => {
 
 /** 离点最近的屏下标；空列表返回 −1。用于宠物落在空洞或屏幕被拔掉后归位。 */
 export const nearestIndex = (rects: Rect[], x: number, y: number): number => {
-  let best = -1
+  if (rects.length === 0) return -1
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return 0
+  let best = 0
   let bestD = Infinity
   for (const [i, rect] of rects.entries()) {
     const d = distToRectSq(rect, x, y)
-    if (d < bestD) {
+    if (Number.isFinite(d) && d < bestD) {
       bestD = d
       best = i
     }

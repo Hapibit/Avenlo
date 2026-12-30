@@ -17,7 +17,6 @@ import { DesktopCommandManager } from './command-management.ts'
 import { pruneCrashReports } from './crash-report.ts'
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
 import { installDesktopFileDrag } from './file-drag.ts'
-import type { ObservationCoDriveBridge } from './ghost-spotlight.ts'
 import { DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import {
   assertDesktopSender,
@@ -47,7 +46,7 @@ import {
 import { registerMainIpcHandlers } from './main-ipc-handlers.ts'
 import { installMainMandatoryPolicy, type MainMandatoryPolicyHandles } from './main-mandatory-policy.ts'
 import { createMainShellChrome, type MainShellChrome } from './main-menu-and-tray.ts'
-import { installMainCompanionServices } from './main-pet-skydive.ts'
+import { installMainCompanionServices, type MainCompanionServices } from './main-pet-skydive.ts'
 import { createMainRecoveryController } from './main-recovery.ts'
 import { createMainUpdateOrchestrator } from './main-updates.ts'
 import {
@@ -288,7 +287,7 @@ async function main(): Promise<void> {
   const browserGuests = new DesktopBrowserGuests(() => hostUrl)
   let injections: readonly unknown[] = []
   let welcomeBackend: DesktopWelcomeBackend | undefined
-  const coDriveBridgeRef: { current: ObservationCoDriveBridge | undefined } = { current: undefined }
+  const companionRef: { current: MainCompanionServices | undefined } = { current: undefined }
   let reportedLaunch = false
   let analyticsEnabled = false
   const track = async <K extends keyof ProductEventMap>(eventName: K, attributes: ProductEventMap[K]): Promise<void> => {
@@ -314,6 +313,7 @@ async function main(): Promise<void> {
   app.on('child-process-gone', (_event, details) => {
     // A new GPU process can composite on another adapter.
     if (details.type === 'GPU') {
+      companionRef.current?.pet.handleGpuProcessGone()
       void textures.reset({ gpuProcessGone: true }).catch((error: unknown) => {
         console.error('Shared textures could not reset after GPU exit', error)
       })
@@ -373,7 +373,7 @@ async function main(): Promise<void> {
           return false
         })
         if (process.env.VITEST === undefined || process.env.DSH_TEST_ENABLE_CODRIVE_BRIDGE === '1') {
-          coDriveBridgeRef.current?.connect(ready.url, cookie)
+          companionRef.current?.coDriveBridge.connect(ready.url, cookie)
         }
         if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
         stopAccount?.()
@@ -398,7 +398,7 @@ async function main(): Promise<void> {
         }, (enabled) => { analyticsEnabled = enabled })
       },
       stop: async () => {
-        coDriveBridgeRef.current?.disconnect()
+        companionRef.current?.coDriveBridge.disconnect()
         hostUrl = undefined
         hostCookie = undefined
         analyticsEnabled = false
@@ -645,10 +645,10 @@ async function main(): Promise<void> {
     assertProductSender,
     isSkydiveBlocked: () => quitting || sessionEnding || isMandatory() || shellInstallerOwnsQuit,
     petLocale,
-    onSkydiveActiveChange: (active) => { mainWindowMemoryHygiene?.onBackgroundWorkStateChanged(active) },
+    onBackgroundWorkActiveChange: (active) => { mainWindowMemoryHygiene?.onBackgroundWorkStateChanged(active) },
     onPetVisibilityChange: () => { shellChromeRef.current?.relabelTray() },
   })
-  coDriveBridgeRef.current = companion.coDriveBridge
+  companionRef.current = companion
   dismissPetForRecovery = companion.dispose
 
   protocol.handle(SCHEME, request => resolveProtocolRequest(
@@ -733,17 +733,17 @@ async function main(): Promise<void> {
   }
   const onLockScreen = (): void => { onPowerPause('lock-screen') }
   const onSuspend = (): void => { onPowerPause('suspend') }
-  powerMonitor.on('resume', automaticCheck)
-  powerMonitor.on('lock-screen', onLockScreen)
-  powerMonitor.on('suspend', onSuspend)
+  const onUnlockScreen = (): void => { if (!quitting && !shuttingDown) companion.pet.reconcileAfterResume() }
+  const onResume = (): void => { automaticCheck(); onUnlockScreen() }
+  powerMonitor.on('resume', onResume); powerMonitor.on('unlock-screen', onUnlockScreen)
+  powerMonitor.on('lock-screen', onLockScreen); powerMonitor.on('suspend', onSuspend)
   app.on('will-quit', () => {
     companion.dispose()
     mainWindowMemoryHygiene?.dispose()
     mainWindowMemoryHygiene = undefined
     updateSchedule.dispose()
-    powerMonitor.off('resume', automaticCheck)
-    powerMonitor.off('lock-screen', onLockScreen)
-    powerMonitor.off('suspend', onSuspend)
+    powerMonitor.off('resume', onResume); powerMonitor.off('unlock-screen', onUnlockScreen)
+    powerMonitor.off('lock-screen', onLockScreen); powerMonitor.off('suspend', onSuspend)
     updates.dispose()
   })
 
@@ -774,7 +774,7 @@ async function main(): Promise<void> {
     mainWindowMemoryHygiene?.dispose()
     const window = createDesktopWindow(appPreload, false, true, currentDesktopLocale)
     mainWindow = window
-    const memoryHygiene = createMemoryHygieneForWindow(window, hibernateObservationWorkers, () => companion.skydive.isActive())
+    const memoryHygiene = createMemoryHygieneForWindow(window, hibernateObservationWorkers, companion.isBackgroundWorkActive)
     mainWindowMemoryHygiene = memoryHygiene
     const resetTextures = (context: string): void => {
       void textures.reset().catch((error: unknown) => { console.error(context, error) })

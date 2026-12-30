@@ -104,12 +104,18 @@ export interface PetSlotState {
   recentActionNames: string[]
   currentObjectUrl: string | undefined
   currentClipName: string | undefined
+  playGeneration: number
+  clipWatchdogTimer: ReturnType<typeof setTimeout> | undefined
+  clipWatchdogCleanup: (() => void) | undefined
+  onClipRecover: (() => void) | undefined
+  cancelActiveDrag: (() => void) | undefined
   videoPlayPending: boolean
   lastPlayErrorAt: number
   activeCommandId: string | undefined
   activeCommandIdentity: PlaybackIdentity | undefined
   activeCommandGeneration: number | undefined
   assetCache: AssetBlobCache
+  previewAbort?: AbortController | undefined
   preparing?: { requestId: string; controller: AbortController }
   prepared: PreparedCandidate | undefined
   active: PreparedCandidate | undefined
@@ -579,10 +585,36 @@ export function captureHoldFrame(slot: PetSlotState): void {
 }
 
 /**
+ * Cancel any armed non-looping clip completion watchdog and its metadata listener.
+ * @param slot Target pet slot state.
+ */
+export function clearClipWatchdog(slot: PetSlotState): void {
+  if (slot.clipWatchdogTimer !== undefined) {
+    clearTimeout(slot.clipWatchdogTimer)
+    slot.clipWatchdogTimer = undefined
+  }
+  slot.clipWatchdogCleanup?.()
+  slot.clipWatchdogCleanup = undefined
+}
+
+/**
+ * Reset terminal work status (`success` / `error`) back to `idle` when interrupted.
+ * @param slot Target pet slot state.
+ */
+export function clearTerminalWorkState(slot: PetSlotState): void {
+  if (slot.workState !== 'success' && slot.workState !== 'error') return
+  slot.workState = 'idle'
+  slot.workTask = null
+  slot.root.dataset.workState = 'idle'
+}
+
+/**
  * Stop playback and clear current video source and speaking indicators on a slot.
  * @param slot Target pet slot state.
  */
 export function clearVideoSource(slot: PetSlotState): void {
+  slot.playGeneration += 1
+  clearClipWatchdog(slot)
   clearHoldFrame(slot)
   slot.speaking = false
   slot.speakingLevel = 0
@@ -592,6 +624,7 @@ export function clearVideoSource(slot: PetSlotState): void {
   slot.video.style.removeProperty('--pet-output-level')
   slot.video.pause()
   slot.video.onended = null
+  slot.video.onerror = null
   slot.video.removeAttribute('src')
   slot.currentObjectUrl = undefined
   slot.currentClipName = undefined
@@ -648,6 +681,10 @@ export function updateSlotHome(slot: PetSlotState, home: PetDesktopHome): void {
   slot.lastHomeKey = nextHomeKey
 }
 
+const DEFAULT_CLIP_WATCHDOG_MS = 25_000
+const MIN_CLIP_WATCHDOG_MS = 4_000
+const MAX_CLIP_WATCHDOG_MS = 60_000
+
 /**
  * Load and play a named clip from the slot's active appearance pack on its `<video>` element.
  * @param slot Target pet slot state.
@@ -665,79 +702,124 @@ export function playClip(
   onStart?: (ok: boolean) => void,
   onFailed?: (reason: string) => void,
 ): void {
+  clearClipWatchdog(slot)
+  const playToken = ++slot.playGeneration
+  const isCurrent = (): boolean => slot.playGeneration === playToken
   const pack = slot.active
-  if (!pack || !clipName) { onStart?.(false); onFailed?.('Action clip unavailable'); return }
-  const asset = pack.assets.get(clipName)
-  if (!asset) { onStart?.(false); onFailed?.('Action clip unavailable'); return }
-  const objectUrl = slot.assetCache.getOrCreate(buildAssetId(pack, asset), asset)
-  if (objectUrl === undefined) { onStart?.(false); onFailed?.('Action clip blob failed'); return }
-  const reportStartError = (error: unknown, onFailOnce?: (reason: string) => void): void => {
-    if (onFailOnce !== undefined) { onFailOnce(sanitizeFailureReason(error)); return }
-    if (onFailed !== undefined) {
-      slot.currentClipName = undefined
-      slot.currentObjectUrl = undefined
-      onStart?.(false)
-      onFailed(sanitizeFailureReason(error))
-      return
-    }
-    if (onStart !== undefined) onStart(false)
-    else console.warn('pet: browser clip failed', error instanceof Error ? error.name : typeof error)
-  }
-  if (slot.currentClipName === clipName && slot.video.loop === loop && slot.currentObjectUrl === objectUrl) {
-    if (!slot.video.paused) { onStart?.(true); return }
-    if (slot.videoPlayPending || Date.now() - slot.lastPlayErrorAt < 400) {
-      onStart?.(true)
-      return
-    }
-    slot.videoPlayPending = true
-    void slot.video.play().then(
-      () => {
-        slot.videoPlayPending = false
-        onStart?.(true)
-      },
-      (error: unknown) => {
-        slot.videoPlayPending = false
-        slot.lastPlayErrorAt = Date.now()
-        reportStartError(error)
-      },
-    )
-    return
-  }
-  captureHoldFrame(slot)
-  slot.currentObjectUrl = objectUrl
-  slot.currentClipName = clipName
-  slot.video.loop = loop
-  slot.videoPlayPending = true
-  let settledFailure = false
-  const failOnce = (reason: string): void => {
-    if (settledFailure) return
-    settledFailure = true
-    slot.videoPlayPending = false
+  const isBaseIdle = pack !== undefined && clipName === pack.idleName && loop
+  const recoverOrFail = (reason: string): void => {
     delete slot.holdCanvas.dataset.holding
+    onStart?.(false)
+    if (onFailed !== undefined) {
+      onFailed(reason)
+      return
+    }
+    if (onStart === undefined) console.warn('pet: browser clip failed', reason)
+    if (!isBaseIdle) slot.onClipRecover?.()
+  }
+  if (!pack || !clipName) { recoverOrFail('Action clip unavailable'); return }
+  const asset = pack.assets.get(clipName)
+  if (!asset) { recoverOrFail('Action clip unavailable'); return }
+  const objectUrl = slot.assetCache.getOrCreate(buildAssetId(pack, asset), asset)
+  if (objectUrl === undefined) { recoverOrFail('Action clip blob failed'); return }
+
+  let settled = false
+  const finishEnded = (): void => {
+    if (settled || !isCurrent()) return
+    settled = true
+    clearClipWatchdog(slot)
+    slot.videoPlayPending = false
+    slot.video.onended = null
+    slot.video.onerror = null
+    onEnded?.()
+  }
+  const failOnce = (reason: string): void => {
+    if (settled || !isCurrent()) return
+    settled = true
+    clearClipWatchdog(slot)
+    slot.videoPlayPending = false
     slot.video.onended = null
     slot.video.onerror = null
     if (slot.currentClipName === clipName && slot.currentObjectUrl === objectUrl) {
       slot.currentClipName = undefined
       slot.currentObjectUrl = undefined
     }
-    onStart?.(false)
-    onFailed?.(reason)
+    recoverOrFail(reason)
   }
-  slot.video.onended = loop ? null : () => {
-    slot.video.onended = null
-    slot.video.onerror = null
-    onEnded?.()
+  const startedAt = Date.now()
+  const armCompletionWatchdog = (): void => {
+    if (loop || !isCurrent() || settled) return
+    clearClipWatchdog(slot)
+    const dur = slot.video.duration
+    const totalMs = Number.isFinite(dur) && dur > 0
+      ? Math.max(MIN_CLIP_WATCHDOG_MS, Math.min(MAX_CLIP_WATCHDOG_MS, Math.ceil(dur * 1000) + 4_000))
+      : DEFAULT_CLIP_WATCHDOG_MS
+    const remainingMs = Math.max(100, totalMs - Math.max(0, Date.now() - startedAt))
+    slot.clipWatchdogTimer = setTimeout(() => {
+      slot.clipWatchdogTimer = undefined
+      if (!isCurrent() || settled) return
+      const liveDur = slot.video.duration
+      const liveCur = slot.video.currentTime
+      const nearEnd = slot.video.ended
+        || (Number.isFinite(liveDur) && liveDur > 0 && Number.isFinite(liveCur) && liveCur >= liveDur - 0.35)
+      if (nearEnd) finishEnded()
+      else failOnce('playback-stalled')
+    }, remainingMs)
+    if (!Number.isFinite(dur) || dur <= 0) {
+      const onMetadata = (): void => {
+        if (!isCurrent() || settled) return
+        armCompletionWatchdog()
+      }
+      slot.video.addEventListener('loadedmetadata', onMetadata, { once: true })
+      slot.clipWatchdogCleanup = () => { slot.video.removeEventListener('loadedmetadata', onMetadata) }
+    }
   }
-  slot.video.onerror = onFailed === undefined ? null : () => { failOnce('decode-error') }
+  const bindVideoHandlers = (): void => {
+    slot.video.onended = loop ? null : () => { finishEnded() }
+    slot.video.onerror = () => { failOnce('decode-error') }
+  }
+  const invokePlay = (): void => {
+    slot.videoPlayPending = true
+    void slot.video.play().then(
+      () => {
+        if (!isCurrent()) return
+        slot.videoPlayPending = false
+        if (!settled) onStart?.(true)
+      },
+      (error: unknown) => {
+        if (!isCurrent()) return
+        slot.videoPlayPending = false
+        slot.lastPlayErrorAt = Date.now()
+        failOnce(sanitizeFailureReason(error))
+      },
+    )
+  }
+
+  if (slot.currentClipName === clipName && slot.video.loop === loop && slot.currentObjectUrl === objectUrl) {
+    bindVideoHandlers()
+    if (!loop) {
+      try { slot.video.currentTime = 0 } catch (error) {
+        console.debug('[ui-avenlo-pet] playClip currentTime reset skipped:', error)
+      }
+      armCompletionWatchdog()
+    }
+    if (!slot.video.paused && !slot.video.ended) {
+      slot.videoPlayPending = false
+      onStart?.(true)
+      return
+    }
+    invokePlay()
+    return
+  }
+
+  captureHoldFrame(slot)
+  slot.currentObjectUrl = objectUrl
+  slot.currentClipName = clipName
+  slot.video.loop = loop
+  bindVideoHandlers()
   slot.video.src = objectUrl
-  void slot.video.play().then(() => {
-    slot.videoPlayPending = false
-    if (!settledFailure) onStart?.(true)
-  }, (error: unknown) => {
-    slot.videoPlayPending = false
-    slot.lastPlayErrorAt = Date.now()
-    reportStartError(error, onFailed === undefined ? undefined : failOnce)
-  })
+  if (!loop) armCompletionWatchdog()
+  invokePlay()
 }
 
 /**

@@ -280,8 +280,12 @@ export class PetStore {
   }
   private invalidate(runtime: PetRuntime): void {
     this.viewNotifier.clearStaged(runtime)
-    if (runtime.command) runtime.playback.requestCancel(runtime.command, 'renderer-invalidated')
+    if (runtime.command) {
+      runtime.playback.invalidate(runtime.command, 'renderer-invalidated')
+      runtime.command = null
+    }
     this.whispers.clearWhisper(runtime, 'deferred')
+    runtime.userSleeping = false
     runtime.generation++
     runtime.ready = false
   }
@@ -341,7 +345,13 @@ export class PetStore {
     this.closing = true
     this.unsubscribeDomain()
     this.sync.abort(new Error('pet store closing'))
-    for (const runtime of this.runtimes.values()) this.whispers.clearWhisper(runtime, 'deferred')
+    for (const runtime of this.runtimes.values()) {
+      this.whispers.clearWhisper(runtime, 'deferred')
+      if (runtime.pending?.timer !== undefined) {
+        clearTimeout(runtime.pending.timer)
+        runtime.pending.timer = undefined
+      }
+    }
     this.closeTask = (async () => { await this.idle(); this.dispose() })()
     return this.closeTask
   }
@@ -606,7 +616,8 @@ export class PetStore {
   /** Retire the selected renderer generation and its receipts. */
   rendererDetachedFor(petId: PetId, generation: number): PetView {
     const runtime = this.runtime(petId)
-    if (generation === runtime.generation) {
+    const matchesPendingPrevious = runtime.pending !== undefined && runtime.pending.previousGeneration === generation
+    if (generation === runtime.generation || matchesPendingPrevious) {
       // writer已开始的事务仍拥有准入门；撤销公开候选也不能让旧形态在提交期间重新ready/play。
       if (runtime.pending?.phase === 'committing') runtime.pending.revoked = true
       else replacePending(runtime)

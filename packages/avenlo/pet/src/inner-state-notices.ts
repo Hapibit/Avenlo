@@ -351,17 +351,24 @@ export class InnerStateNoticeScheduler {
   }
 
   private computeNextWakeupAt(nowMs: number, intervalMs: number): number | null {
-    if (this.disposed || intervalMs <= 0 || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) {
+    if (this.disposed || intervalMs <= 0 || this.panicSilent || this.isPanicSilent() || this.isSilent()) {
       return null
     }
     const level = this.proactivity()
-    if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return null
+    if (this.hasActiveCall() || (level !== undefined && level < DEFAULT_MIN_PROACTIVITY)) {
+      return nowMs + Math.max(intervalMs, DEFAULT_POLL_INTERVAL_MS)
+    }
     return nowMs + intervalMs
   }
 
   /** 注册或刷新事件驱动合并唤醒任务（优先托管给 `AttentionArbiter`）。 */
   attachWakeupSchedule(): void {
     this.wakeup.sync()
+  }
+
+  /** 解除旧仲裁器的唤醒注册（用于 `avenloAttentionArbiter` 热重载时干净重建）。 */
+  detachWakeupSchedule(armStandaloneFallback = true): void {
+    this.wakeup.detachWakeupSchedule(armStandaloneFallback)
   }
 
   private isFocusBlocked(gate: AmbientAttentionGate | undefined, nowMs: number): boolean {

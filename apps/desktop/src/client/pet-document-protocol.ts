@@ -32,6 +32,7 @@ import type { createPetWorkRailController } from './pet-work-rail.ts'
 import { presentMuteButton, type PetAudioController, type PetHeartPulseManager } from './pet-document-dom.ts'
 import type { PetDocumentInteractionHooks } from './pet-document-interactions.ts'
 import type { PetLayoutController } from './pet-document-layout.ts'
+import { fetchArrayBufferWithTimeout } from './pet-motion/document-wiring.ts'
 import {
   applyPetGazeFocus,
   CHAT_AFFECT_GRACE_MS,
@@ -399,10 +400,7 @@ function handleAppearanceAssetMessage(
     const assetUrl = asset.assetUrl
     targetIncoming.pendingLoads.push((async () => {
       try {
-        const response = await view.fetch(assetUrl, { cache: 'no-store' })
-        if (!response.ok) throw new Error(`pet asset status ${String(response.status)}`)
-        const buffer = await response.arrayBuffer()
-        if (buffer.byteLength === 0) throw new Error('empty pet asset')
+        const buffer = await fetchArrayBufferWithTimeout(view.fetch.bind(view), assetUrl)
         if (state.disposed || state.incoming !== targetIncoming || !matchesIncomingBatch(state.incoming, message)) return
         recordIncomingAsset(host, targetIncoming, message, new Blob([buffer], { type: asset.mime }))
       } catch (error: unknown) {
@@ -492,7 +490,7 @@ async function prepareAppearance(
       facing: 'left', sleep: 'awake', flipFacingOnEnd: false, lastAction: undefined,
       ambient: undefined, ambientIdle: undefined, timer: undefined, motion: undefined, motionFrame: undefined,
       lastPressAt: 0, justDraggedUntil: 0, squashAnimation: undefined, callSpeaking: false, callAmbient: undefined,
-      failedLocals: new Set<string>(), sleepTransition: false,
+      failedLocals: new Set<string>(), failedLocalsAt: new Map<string, number>(), sleepTransition: false,
       ...(state.companionState === undefined ? {} : { companionState: state.companionState }),
       behavior: { ...state.behavior, switches: { ...state.behavior.switches } },
       work: { state: 'idle', task: null, local: undefined },
@@ -765,11 +763,11 @@ function handleVisibilityMessage(host: PetProtocolHost, visible: boolean): void 
     workRailCtrl.clear(); stageFx.clearNow(); host.clearTailRush(state.current)
     state.pendingFollowUpAction = undefined; host.clearLocalWhisper(); host.closeScorePopup()
     heartPulse.clear(); hooks.releaseInput(); host.clearIdlePreview()
-    host.destroy(state.candidate); state.candidate = undefined
+    state.incoming = undefined; host.destroy(state.candidate); state.candidate = undefined
     host.destroy(state.current); state.current = undefined
     menuCtrl.renderActions()
   } else {
-    host.syncEdgePeekSuppression(); host.evaluateEdgePeekAtRest()
+    host.syncEdgePeekSuppression(); host.evaluateEdgePeekAtRest(); hooks.requestInputSync()
   }
   host.syncLivingRigState()
 }

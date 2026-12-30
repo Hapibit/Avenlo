@@ -52,7 +52,9 @@ import {
   buildAntiRepeatSchedulerPool,
   computeAdaptiveDwellMs,
   createPetDocumentMotionHost,
+  createSpeakingWatchdog,
   createViewportMoveBridge,
+  pruneFailedLocals,
   resolveSulkingFacing,
   syncPetLivingRigState,
 } from './pet-motion/document-wiring.ts'
@@ -170,6 +172,11 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     }
   }
   const bubbleTimer = createPetBubbleTimerController(clearExpiredStatus, syncBubbleProgressTtl)
+  const speakingWatchdog = createSpeakingWatchdog({
+    state, statusEl: dom.status, bubbleTimer,
+    setCallSpeaking: (target, next) => { setCallSpeaking(target, next) },
+    resumeWork: (target) => { resumeWork(target) },
+  })
 
   const audioCtrl = createPetAudioController({
     view, document, container, state,
@@ -217,6 +224,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       hooks.syncBubbleHover()
     },
     onBubblePresented: ({ text, isRecallSwap, hasImage, hasDetail }) => {
+      if (state.current?.callSpeaking === true || bubbleTimer.isSpeakingHold()) speakingWatchdog.arm()
       if (isRecallSwap || hasImage || hasDetail) audioCtrl.stopBubbleSpeechSfx()
       else audioCtrl.playBubbleSpeechSfx(text)
     },
@@ -381,7 +389,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const destroy = (shape: Shape | undefined): void => {
     if (!shape || shape.disposed) return
     shape.disposed = true
-    if (shape === state.current) closeScorePopup()
+    if (shape === state.current) { closeScorePopup(); speakingWatchdog.clear() }
     clearShapeTimers(shape)
     shape.squashAnimation?.cancel(); shape.squashAnimation = undefined
     shape.player.dispose(); shape.commands.clear(); shape.element.remove()
@@ -408,16 +416,25 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
   const playLocal = (shape: Shape, action: PetActionMeta, loop: boolean): boolean => {
     if (shape.disposed || shape !== state.current) return false
-    clearSchedule(shape)
+    const previousTimer = shape.timer
+    const prevAmbient = shape.ambient
+    const prevAmbientIdle = shape.ambientIdle
     const command = createLocalCommand(shape, action)
     shape.ambient = command.commandId
     shape.ambientIdle = loop && action.pool === 'idle' ? 'loading' : undefined
-    container.dataset.petAction = action.name
     const result = shape.player.play(command, { local: true, loop })
-    if (result.accepted) choreography.recordPlayed(action.name)
-    else {
-      if (shape.ambient === command.commandId) { shape.ambient = undefined; shape.ambientIdle = undefined }
+    if (result.accepted) {
+      if (shape.timer === previousTimer && previousTimer !== undefined) clearSchedule(shape)
+      container.dataset.petAction = action.name
+      choreography.recordPlayed(action.name)
+    } else {
+      if (shape.ambient === command.commandId) { shape.ambient = prevAmbient; shape.ambientIdle = prevAmbientIdle }
       console.log(`[avenlo-pet] local rejected action=${action.name} reason=${result.reason}`)
+      if (shape.timer === undefined && shape.sleep === 'awake'
+        && (shape.ambient === undefined || shape.ambientIdle === 'playing')
+        && shape.commands.size === 0 && shape.motion === undefined) {
+        armNext(shape, AMBIENT_RETRY_MS)
+      }
     }
     return result.accepted && shape.ambient === command.commandId
   }
@@ -435,6 +452,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       if (shape.ambientIdle !== 'loading') armNext(shape, AMBIENT_RETRY_MS)
       return
     }
+    pruneFailedLocals(shape)
     const frequency = shape.behavior.frequency
     const antiRepeatPool = buildAntiRepeatSchedulerPool(
       shape.appearance.catalog.actions, shape.failedLocals, choreography.recentNames(),
@@ -569,7 +587,9 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
 
   const applyWork = (shape: Shape, workState: WorkState, task: string | null, sessions?: readonly PetWorkSessionItem[]): void => {
     const previousState = shape.work.state
-    if (shape.work.state !== workState || shape.work.task !== task) shape.failedLocals.clear()
+    if (shape.work.state !== workState || shape.work.task !== task) {
+      shape.failedLocals.clear(); shape.failedLocalsAt?.clear()
+    }
     shape.work.state = workState; shape.work.task = task
     const retainedSessions = workState === 'idle'
       ? sessions?.filter(item => item.state === 'success' || item.state === 'error') : sessions
@@ -601,13 +621,22 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         runPetClientBestEffort('work-notification', () => { new Notification('桌宠', { body: label }) })
       }
     }
-    if (!action) { stopAmbient(shape); armNext(shape); return }
-    playLocal(shape, action, !terminal)
+    if (!action) {
+      stopAmbient(shape)
+      if (terminal) { shape.work.state = 'idle'; syncLivingRigState(); resumeWork(shape) }
+      else armNext(shape)
+      return
+    }
+    if (!playLocal(shape, action, !terminal)) {
+      if (terminal) { shape.work.state = 'idle'; syncLivingRigState(); resumeWork(shape) }
+      return
+    }
     shape.work.local = shape.ambient
   }
 
   const resumeWork = (shape: Shape): void => {
     if (shape.commands.size > 0 || shape.motion !== undefined) return
+    pruneFailedLocals(shape)
     if (shape === state.current && shape.sleep === 'awake' && edgePeekCtrl.isEnabled()) evaluateEdgePeekAtRest()
     if (shape.callSpeaking && shape.sleep === 'awake') {
       if (shape.work.state !== 'idle' && shape.work.sessions !== undefined && shape.work.sessions.length > 1) {
@@ -640,7 +669,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       if (shape.motion?.kind === 'move' && shape.motion.clipCommandId === command.commandId) {
         motionRunner.stopMotion(shape)
       }
-      if (!isIdle) shape.failedLocals.add(command.name)
+      if (!isIdle) { shape.failedLocals.add(command.name); shape.failedLocalsAt?.set(command.name, Date.now()) }
       if (shape.sleep !== 'awake') setSleepPhase(shape, 'awake')
       setStatus('动作播放失败，正在尝试恢复。', 6000)
       if (isIdle) armNext(shape)
@@ -769,7 +798,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (!shape.softSleeping) return
     shape.softSleeping = false; delete shape.sleepInteractionStartedAt
     if (shape.sleep !== 'awake') setSleepPhase(shape, 'awake')
-    resumeWork(shape)
+    stopAmbient(shape); resumeWork(shape)
   }
 
   const motionRunner = createPetMotionRunner<Shape>(createPetDocumentMotionHost({
@@ -835,12 +864,15 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   ): void => {
     if (shape === undefined) {
       state.lastSpeechLevel = 0; dom.status.classList.remove('is-speaking')
-      livingRig.setSpeechLevel(0, false); stageFx.setVoicePulse(0, false); return
+      livingRig.setSpeechLevel(0, false); stageFx.setVoicePulse(0, false)
+      if (speaking) speakingWatchdog.arm(); else speakingWatchdog.clear()
+      return
     }
     if (source === 'command') shape.commandSpeaking = speaking
     else if (source === 'call') shape.noticeCallSpeaking = speaking
     else { shape.commandSpeaking = speaking; shape.noticeCallSpeaking = speaking }
     const effectiveSpeaking = Boolean(shape.commandSpeaking || shape.noticeCallSpeaking)
+    if (effectiveSpeaking) speakingWatchdog.arm(); else speakingWatchdog.clear()
     const activeSpeaking = effectiveSpeaking && shape.sleep === 'awake'
     dom.status.classList.toggle('is-speaking', activeSpeaking && dom.status.classList.contains('is-on'))
     if (activeSpeaking || bubbleTimer.isHovered() || bubbleTimer.isSpeakingHold()) dom.status.dataset.bubblePaused = 'true'
@@ -881,6 +913,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const stopActions = (shape: Shape): void => {
+    speakingWatchdog.clear()
     setSleepPhase(shape, 'awake'); shape.callSpeaking = false; shape.commandSpeaking = false; shape.noticeCallSpeaking = false; shape.callAmbient = undefined
     state.lastSpeechLevel = 0; livingRig.setSpeechLevel(0, false); stageFx.setVoicePulse(0, false)
     clearShapeSpeechVisuals(shape); syncSpeakingBadge(shape)
@@ -889,7 +922,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const resetRuntimeTransient = (): void => {
-    layoutCtrl.clearPendingLayout()
+    layoutCtrl.clearPendingLayout(); speakingWatchdog.clear()
     failReminder(); closeTodo(); closeHistory(); clearLocalWhisper(); clearChatInputs(); moveBridge.reset()
     state.voiceTranscriptPending = false
     state.lastGestureReportedAt.clear(); state.awakeClickTimes.length = 0
@@ -910,7 +943,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     edgePeekCtrl, layoutCtrl, audioCtrl, heartPulse, resolvePetName, report,
     clearLocalWhisper, failReminder, closeScorePopup, renderStagedFiles, renderFailedInputs,
     syncLivingRigState, syncEdgePeekSuppression, syncFacingWithPrimarySide,
-    applyAffectReaction, playLocal, cancelHostCommands, resumeWork,
+    applyAffectReaction, stopAmbient, playLocal, cancelHostCommands, resumeWork,
   }
 
   const bind = (boundGeneration: number): void => {
@@ -977,7 +1010,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
 
   const protocol = createPetProtocolHandler({
     ...sharedHost, workRailCtrl, initialize, factory, loadTimeoutMs: options.loadTimeoutMs, playerReceipt,
-    syncSpeakingBadge, destroy, clearIdlePreview, clearSchedule, stopAmbient,
+    syncSpeakingBadge, destroy, clearIdlePreview, clearSchedule,
     clearChatAffectGrace, clearAffectAndGazeTimers, clearTailRush, setWhisperStatus,
     evaluateEdgePeekAtRest, reportSulkingIfEntered, armNext, scheduleNext, applyWork,
     playLocalEvent, startSoftSleep, endSoftSleep, setCallSpeaking,

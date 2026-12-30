@@ -21,6 +21,45 @@ import {
   type PreparedCandidate,
 } from './web-pet-carrier-assets.ts'
 
+/** Decode and display an initial idle-only preview without emitting prepared/activated receipts. */
+export async function previewCarrierAppearance(input: {
+  readonly slot: PetSlot
+  readonly appearance: PetDesktopAppearance
+  readonly isDisposed: () => boolean
+}): Promise<void> {
+  const { slot, appearance, isDisposed } = input
+  const readActive = (): PreparedCandidate | undefined => slot.active
+  if (readActive() !== undefined) return
+  const idle = appearance.assets.find(asset => asset.role === 'idle') ?? appearance.assets[0]
+  if (idle === undefined) return
+  const previewPack: PreparedCandidate = {
+    requestId: appearance.requestId,
+    appearanceId: appearance.appearanceId,
+    appearanceVersion: appearance.appearanceVersion,
+    appearanceRevision: appearance.appearanceRevision,
+    assets: new Map([[idle.name, idle]]),
+    catalog: appearance.catalog,
+    idleName: idle.name,
+    speakingName: undefined,
+    actionNames: [],
+  }
+  const url = slot.assetCache.getOrCreate(buildAssetId(previewPack, idle), idle)
+  if (url === undefined) return
+  slot.previewAbort?.abort()
+  const controller = new AbortController()
+  slot.previewAbort = controller
+  let ok = false
+  try {
+    ok = await decodeFirstFrame(url, controller.signal)
+  } finally {
+    if (slot.previewAbort === controller) delete slot.previewAbort
+  }
+  if (!ok || controller.signal.aborted || isDisposed() || slot.generation !== appearance.generation || readActive() !== undefined) return
+  slot.active = previewPack
+  slot.root.dataset.hidden = slot.visible ? 'false' : 'true'
+  if (slot.visible) playBaseLoop(slot)
+}
+
 /** Decode and stage a candidate browser pet appearance pack, emitting `prepared` on completion. */
 export async function prepareCarrierAppearance(input: {
   readonly slot: PetSlot

@@ -48,6 +48,7 @@ export interface PetAppearanceLease {
   candidateDelivered: boolean
   candidatePrepared: boolean
   activationRequested: boolean
+  activationTimer?: ReturnType<typeof setTimeout> | undefined
 }
 
 export interface PetAppearanceDeps<L extends PetAppearanceLease> {
@@ -73,6 +74,16 @@ const APPEARANCE_KEYS = [
 ] as const
 
 const SHA256_HEX = /^[a-f0-9]{64}$/u
+
+/** Upper bound (ms) to wait for a pet renderer `activated` receipt before clearing stale activation state. */
+export const PET_ACTIVATION_TIMEOUT_MS = 15_000
+
+/** Clear any pending activation-receipt timeout on a pet appearance lease. */
+export function clearPetActivationTimer(lease: PetAppearanceLease): void {
+  if (lease.activationTimer === undefined) return
+  clearTimeout(lease.activationTimer)
+  lease.activationTimer = undefined
+}
 
 /** Register desktop pet appearance transfer, preview, present, activate, and discard IPC channels. */
 export function registerPetAppearanceIpc<L extends PetAppearanceLease>(deps: PetAppearanceDeps<L>): void {
@@ -235,7 +246,24 @@ export function registerPetAppearanceIpc<L extends PetAppearanceLease>(deps: Pet
       || input.appearanceRevision !== candidate.appearanceRevision) throw new Error('pet activation identity mismatch')
     if (lease.activationRequested) return
     lease.activationRequested = true
-    send(lease, { type: 'activate', generation: lease.generation, requestId: candidate.requestId, appearanceRevision: candidate.appearanceRevision })
+    clearPetActivationTimer(lease)
+    const timer = setTimeout(() => {
+      if (lease.activationTimer !== timer) return
+      lease.activationTimer = undefined
+      if (leases.get(lease.petId) !== lease || lease.candidate !== candidate || !lease.activationRequested) return
+      console.warn(`pet: activation receipt timed out after ${String(PET_ACTIVATION_TIMEOUT_MS)}ms; clearing stale candidate (${lease.petId})`)
+      lease.activationRequested = false
+      clearCandidateState(lease, 'pet activation timeout')
+    }, PET_ACTIVATION_TIMEOUT_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    lease.activationTimer = timer
+    try {
+      send(lease, { type: 'activate', generation: lease.generation, requestId: candidate.requestId, appearanceRevision: candidate.appearanceRevision })
+    } catch (error) {
+      clearPetActivationTimer(lease)
+      lease.activationRequested = false
+      throw error
+    }
   })
 
   register(PET_IPC.discard, (event, payload) => {

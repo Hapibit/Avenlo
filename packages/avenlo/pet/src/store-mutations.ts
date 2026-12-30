@@ -28,6 +28,8 @@ import type {
 import type { PetWorkEntry } from './work.ts'
 
 const TERMINAL_PLAYBACK = ['ended', 'failed', 'cancelled'] as const
+/** 候选形象等待渲染器解码确认的超时上限，避免丢失确认或崩溃导致永久未就绪。 */
+export const PENDING_APPEARANCE_TIMEOUT_MS = 30_000
 
 export interface PetStoreMutationHost {
   readonly coreDb: PetCoreDb
@@ -144,9 +146,21 @@ async function preparePetState(
     host.live()
   }
   const pending: Pending = {
-    requestId, expected: current.revision, next: { ...valid, appearance: selection },
+    requestId, expected: current.revision, previousGeneration: runtime.generation,
+    next: { ...valid, appearance: selection },
     appearance, origin, phase: 'prepared', revoked: false, releaseAsset,
   }
+  const timer = setTimeout(() => {
+    if (pending.timer !== timer) return
+    pending.timer = undefined
+    if (host.isClosed() || runtime.pending !== pending || pending.phase === 'committing') return
+    pending.revoked = true
+    replacePending(runtime)
+    host.invalidate(runtime)
+    host.changedPet(runtime)
+  }, PENDING_APPEARANCE_TIMEOUT_MS)
+  timer.unref()
+  pending.timer = timer
   replacePending(runtime, pending)
   host.invalidate(runtime)
   return host.changedPet(runtime)
@@ -379,6 +393,10 @@ export async function executeConfirmAppearanceFor(
       throw new Error('pet: revoked pending appearance lease')
     }
     // 同步租约复核至进入原子writer之间无await；writer开始后不回滚，断开仍保留新的代次/未就绪状态。
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer)
+      pending.timer = undefined
+    }
     pending.phase = 'committing'
     try { return await commitPetState(host, id, runtime, pending.next, checked, signal, collection, pending) }
     finally {

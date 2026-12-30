@@ -6,6 +6,7 @@
  * 坐标改为屏幕 DIP，身体高度按实际视频比例传入，其余公式保持不变。
  */
 import type { PetPhysics } from '@deepseek-ai/dsh-avenlo-pet/types'
+import { DEFAULT_PHYSICS } from './constants.ts'
 import { rectAtPoint } from './displays.ts'
 import type { PhysicsParams, Rect } from './types.ts'
 
@@ -20,13 +21,15 @@ export * from './spring.ts'
 export * from './throw.ts'
 export type { PhysicsParams, Rect } from './types.ts'
 
-/** PetProfile.physics → 抛掷参数；字段名不同但语义一一对应。 */
+const finiteOr = (value: number, fallback: number): number => (Number.isFinite(value) ? value : fallback)
+
+/** PetProfile.physics → 抛掷参数；字段名不同但语义一一对应，非有限值回退默认常量。 */
 export const toPhysicsParams = (physics: PetPhysics): PhysicsParams => ({
-  gravity: physics.gravity,
-  restitution: physics.elasticity,
-  groundFriction: physics.friction,
+  gravity: finiteOr(physics.gravity, DEFAULT_PHYSICS.gravity),
+  restitution: finiteOr(physics.elasticity, DEFAULT_PHYSICS.restitution),
+  groundFriction: finiteOr(physics.friction, DEFAULT_PHYSICS.groundFriction),
   ceilingBounce: physics.topBounce,
-  throwPower: physics.force,
+  throwPower: finiteOr(physics.force, DEFAULT_PHYSICS.throwPower),
 })
 
 /** 一次自主走位的落点；不可达时为 null。 */

@@ -2,6 +2,8 @@
 
 /** 连续恢复失败的尝试间隔，单位为毫秒。 */
 export const petRetryDelays = [250, 500, 1000] as const
+/** 快速重试耗尽后的有界慢速后台恢复退避序列，单位为毫秒。 */
+export const petSlowRecoveryDelays = [10_000, 15_000, 30_000] as const
 const stableWatchMs = 5000
 
 /** 等到下一次恢复机会。
@@ -56,5 +58,46 @@ export async function* watchPetWithRetry<T>(
     const delay = petRetryDelays[retries++]
     if (delay === undefined) throw failure
     if (!await waitForPetRetry(delay, signal)) return
+  }
+}
+
+/**
+ * 在快速重试窗口耗尽后继续执行有界慢速后台恢复（10s -> 15s -> 30s），
+ * 避免短时 Host/Gateway 断连超过 1.75s 后后台流永久静默。
+ * @param open 用尝试所属信号打开一个新订阅。
+ * @param signal 流消费的生命周期。
+ * @param endedMessage 流正常结束但生命周期尚未结束时的诊断。
+ * @param options 可选断开与快速重试耗尽回调。
+ * @returns 原始帧组成的流。慢速恢复预算耗尽时传播最后一次失败。
+ */
+export async function* watchPetWithSlowRecovery<T>(
+  open: (signal: AbortSignal) => AsyncIterable<T>,
+  signal: AbortSignal,
+  endedMessage: string,
+  options?: {
+    readonly onDisconnect?: (ended: boolean) => void
+    readonly onFastRetriesExhausted?: (error: unknown) => void
+  },
+): AsyncIterable<T> {
+  const cancelled = (): boolean => signal.aborted
+  let slowIndex = 0
+  while (!cancelled()) {
+    let firstFrameAt: number | undefined
+    try {
+      for await (const frame of watchPetWithRetry(open, signal, endedMessage, options?.onDisconnect)) {
+        if (cancelled()) return
+        firstFrameAt ??= performance.now()
+        if (performance.now() - firstFrameAt >= stableWatchMs) slowIndex = 0
+        yield frame
+      }
+      return
+    } catch (error) {
+      if (cancelled()) return
+      if (firstFrameAt !== undefined && performance.now() - firstFrameAt >= stableWatchMs) slowIndex = 0
+      if (slowIndex === 0) options?.onFastRetriesExhausted?.(error)
+      const delay = petSlowRecoveryDelays[slowIndex++]
+      if (delay === undefined) throw error
+      if (!await waitForPetRetry(delay, signal)) return
+    }
   }
 }

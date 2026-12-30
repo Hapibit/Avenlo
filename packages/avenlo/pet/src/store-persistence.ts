@@ -31,6 +31,8 @@ const MAX_LEGACY_PET_JSON_BYTES = 2 * 1024 * 1024
 const BUILTIN_APPEARANCE_ID = 'dsh-pet-original'
 const BUILTIN_APPEARANCE_VERSION = 'c253868-1'
 const REFRESH_RETRY_DELAYS_MS = [50, 150, 400] as const
+/** 瞬态刷新重试耗尽后的冷却时长，避免永久 fail-closed 锁死后续读操作。 */
+export const REFRESH_FAILURE_COOLDOWN_MS = 10_000
 
 /** Loaded initial or reconciled pet collection ready for {@link PetStore} construction. */
 export interface LoadedPetCollection {
@@ -427,6 +429,8 @@ export class PetRefreshController {
   private pendingAgain = false
   private failure: Error | undefined
   private failedPayload: string | undefined
+  private failureCooldownUntil = 0
+  private deterministicFailure = false
   private retryTimer: ReturnType<typeof setTimeout> | undefined
   private retryAttempts = 0
 
@@ -439,6 +443,8 @@ export class PetRefreshController {
   clearFailure(): void {
     this.failure = undefined
     this.failedPayload = undefined
+    this.failureCooldownUntil = 0
+    this.deterministicFailure = false
     this.retryAttempts = 0
     this.cancelRetryTimer()
   }
@@ -471,21 +477,37 @@ export class PetRefreshController {
 
   readCurrentPayload(): string {
     if (this.failure !== undefined) {
+      const cooldownElapsed = !this.deterministicFailure
+        && this.failureCooldownUntil > 0
+        && Date.now() >= this.failureCooldownUntil
       let livePayload: string | undefined
       try {
         livePayload = this.host.readPayload()
       } catch (_error) {
-        if (this.task === undefined && this.retryTimer === undefined) this.scheduleRetry()
+        if (cooldownElapsed && this.task === undefined && this.retryTimer === undefined) {
+          this.failureCooldownUntil = 0
+          this.requestRefresh()
+        } else if (this.task === undefined && this.retryTimer === undefined) {
+          this.scheduleRetry()
+        }
         throw this.failure
       }
       if (livePayload === this.host.persistedPayload()) {
         this.clearFailure()
         return livePayload
       }
-      if (livePayload !== undefined && livePayload !== this.failedPayload) {
-        if (this.task === undefined) this.requestRefresh()
+      if (livePayload !== undefined && (livePayload !== this.failedPayload || cooldownElapsed)) {
+        if (this.task === undefined) {
+          this.failureCooldownUntil = 0
+          this.requestRefresh()
+        }
       } else if (livePayload === undefined && this.task === undefined && this.retryTimer === undefined) {
-        this.scheduleRetry()
+        if (cooldownElapsed) {
+          this.failureCooldownUntil = 0
+          this.requestRefresh()
+        } else {
+          this.scheduleRetry()
+        }
       }
       throw this.failure
     }
@@ -509,7 +531,9 @@ export class PetRefreshController {
     const firstFailure = this.failure === undefined
     this.failure = new Error('pet: external synchronization failed', { cause: error })
     this.failedPayload = attemptedPayload
-    if (this.isDeterministicPayloadError(error, attemptedPayload)) {
+    this.deterministicFailure = this.isDeterministicPayloadError(error, attemptedPayload)
+    if (this.deterministicFailure) {
+      this.failureCooldownUntil = 0
       this.cancelRetryTimer()
     } else {
       this.scheduleRetry()
@@ -520,7 +544,10 @@ export class PetRefreshController {
   private scheduleRetry(): void {
     if (!this.host.isActive() || this.retryTimer !== undefined) return
     const delay = REFRESH_RETRY_DELAYS_MS[this.retryAttempts]
-    if (delay === undefined) return
+    if (delay === undefined) {
+      this.failureCooldownUntil = Date.now() + REFRESH_FAILURE_COOLDOWN_MS
+      return
+    }
     this.retryAttempts += 1
     const timer = setTimeout(() => {
       if (this.retryTimer !== timer) return

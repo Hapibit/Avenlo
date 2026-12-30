@@ -144,9 +144,13 @@ export class EventDrivenWakeupController {
         this.armStandalone(firedAt)
         return
       }
-      void this.handleDue(firedAt).finally(() => {
-        if (!this.disposed && this.wakeupUnregister === undefined) this.armStandalone()
-      })
+      void this.handleDue(firedAt)
+        .catch((error: unknown) => {
+          console.warn('pet: proactive wakeup tick failed:', error)
+        })
+        .finally(() => {
+          if (!this.disposed && this.wakeupUnregister === undefined) this.armStandalone()
+        })
     }, delayMs)
     timer.unref()
     this.standaloneTimer = timer
@@ -181,6 +185,13 @@ export class EventDrivenWakeupController {
     this.armStandalone(nowMs)
   }
 
+  /** 解除当前仲裁器合并唤醒租约（例如仲裁器重载卸载时），按需回退独立单次定时器保持活跃。 */
+  detachWakeupSchedule(armStandaloneFallback = true): void {
+    this.wakeupUnregister?.()
+    this.wakeupUnregister = undefined
+    if (armStandaloneFallback && !this.disposed && this.intervalMs > 0) this.armStandalone(this.now())
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -192,11 +203,36 @@ export class EventDrivenWakeupController {
   }
 }
 
+const WAKEUP_RECHECK_INTERVAL_MS = 60_000
+
+/** Race `promise` against `signal` aborting so hung auxiliary streams cannot stall callers forever. */
+export function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    const reason: unknown = signal.reason
+    return Promise.reject(reason instanceof Error ? reason : new Error('aborted', { cause: reason }))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      const reason: unknown = signal.reason
+      reject(reason instanceof Error ? reason : new Error('aborted', { cause: reason }))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error instanceof Error ? error : new Error(String(error), { cause: error }))
+      },
+    )
+  })
+}
+
 /** 计算主动开聊引擎下次有意义的事件驱动唤醒时刻（`null` 表示无需唤醒）。 */
 export function computeProactiveWakeupAt(params: {
   readonly nowMs: number
   readonly intervalMs: number
   readonly inactive: boolean
+  readonly temporarilySuspended?: boolean
   readonly enabled: boolean
   readonly lastUserInteractionAt: number
   readonly lastCheckinAt: number
@@ -206,6 +242,9 @@ export function computeProactiveWakeupAt(params: {
   readonly immediateCheckPending?: boolean
 }): number | null {
   if (params.inactive || params.intervalMs <= 0) return null
+  if (params.temporarilySuspended === true) {
+    return params.nowMs + Math.max(params.intervalMs, WAKEUP_RECHECK_INTERVAL_MS)
+  }
   const candidates: number[] = [params.lastUserInteractionAt + params.neglectedThresholdMs]
   if (params.pendingNoticeExpiryAt !== undefined) candidates.push(params.pendingNoticeExpiryAt)
   if (params.enabled) candidates.push(Math.max(params.lastCheckinAt + params.checkinGapMs, params.lastUserInteractionAt + 90_000))

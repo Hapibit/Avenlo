@@ -20,7 +20,7 @@ export interface MainCompanionServicesOptions {
   readonly assertProductSender: (event: IpcMainInvokeEvent) => BrowserWindow
   readonly isSkydiveBlocked: () => boolean
   readonly petLocale: () => DesktopPetLocaleId
-  readonly onSkydiveActiveChange: (active: boolean) => void
+  readonly onBackgroundWorkActiveChange: (active: boolean) => void
   readonly onPetVisibilityChange: () => void
 }
 
@@ -30,6 +30,7 @@ export interface MainCompanionServices {
   readonly voiceHotkey: ReturnType<typeof createVoiceHotkeyController>
   readonly pet: DesktopPetBroker
   readonly coDriveBridge: ObservationCoDriveBridge
+  readonly isBackgroundWorkActive: () => boolean
   readonly syncPetLocales: () => void
   readonly dispose: () => void
 }
@@ -41,6 +42,8 @@ export function installMainCompanionServices(options: MainCompanionServicesOptio
   let skydiveActive = false
   let lastControlState: 'off' | 'idle' | 'executing' | 'paused' | 'revoked' | undefined
 
+  const isBackgroundWorkActive = (): boolean => skydiveActive || (petRef.current?.isVisible() ?? false)
+  const syncBackgroundWorkActive = (): void => { options.onBackgroundWorkActiveChange(isBackgroundWorkActive()) }
   const syncPetLocales = (): void => {
     syncPetWindowsLocale(BrowserWindow.getAllWindows(), PET_IPC.message, options.petLocale())
   }
@@ -58,7 +61,7 @@ export function installMainCompanionServices(options: MainCompanionServicesOptio
     preload: fileURLToPath(new URL('./preload-skydive.cjs', import.meta.url)),
     onActiveChange: (active) => {
       skydiveActive = active
-      options.onSkydiveActiveChange(active)
+      syncBackgroundWorkActive()
       if (!active) lastControlState = undefined
       syncPetSkydiveState()
     },
@@ -76,7 +79,10 @@ export function installMainCompanionServices(options: MainCompanionServicesOptio
     maxAssetBytes: 32 * 1024 * 1024,
     maxTotalAssetBytes: 128 * 1024 * 1024,
     onSetVoiceHotkey: (hotkey) => { voiceHotkey.apply(hotkey) },
-    onVisibilityChange: options.onPetVisibilityChange,
+    onVisibilityChange: () => {
+      syncBackgroundWorkActive()
+      options.onPetVisibilityChange()
+    },
   })
   petRef.current = pet
   const coDriveBridge = createObservationCoDriveBridge({
@@ -100,5 +106,5 @@ export function installMainCompanionServices(options: MainCompanionServicesOptio
     pet.dispose()
   }
 
-  return { skydive, voiceHotkey, pet, coDriveBridge, syncPetLocales, dispose }
+  return { skydive, voiceHotkey, pet, coDriveBridge, isBackgroundWorkActive, syncPetLocales, dispose }
 }

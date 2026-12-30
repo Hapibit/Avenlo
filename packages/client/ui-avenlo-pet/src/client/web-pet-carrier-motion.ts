@@ -162,6 +162,7 @@ export function stopActiveMotion(slot: PetSlot, animateTiltSettle = false): void
   const prevKind = slot.motionKind
   cancelMotionRaf(slot)
   activeWalkCleanups.get(slot)?.()
+  slot.cancelActiveDrag?.()
   slot.dragging = false
   slot.flightVelocity = null
   if (prevKind === 'drag' || prevKind === 'flight') {
@@ -359,7 +360,7 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
     }
 
     if (clipName !== undefined) {
-      playClip(slot, clipName, false, finishWalk)
+      playClip(slot, clipName, false, finishWalk, undefined, finishWalk)
     }
 
     const stepWalk = (frameTime: number): void => {

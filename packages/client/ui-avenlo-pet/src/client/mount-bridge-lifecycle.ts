@@ -29,7 +29,7 @@ import type {
   SelectedPetView,
   StartupGreetingStatus,
 } from './types.ts'
-import { petRetryDelays, waitForPetRetry, watchPetWithRetry } from './watch-retry.ts'
+import { petRetryDelays, petSlowRecoveryDelays, waitForPetRetry, watchPetWithRetry } from './watch-retry.ts'
 
 export interface DesktopInteractionConfig {
   readonly edgePeekEnabled: boolean
@@ -378,11 +378,12 @@ export function registerPetBridgeLifecycle({
     recoverBridge = (petId: string, immediate = false): void => {
       if (runtimeState.stopped || !desired.has(petId) || bridges.has(petId) || retiring.has(petId) || recovering.has(petId)
         || !failedGeneration.has(petId)) return
-      const delay = immediate ? 0 : petRetryDelays[retryCount.get(petId) ?? 0]
+      const attempt = retryCount.get(petId) ?? 0
+      const delay = immediate ? 0 : (petRetryDelays[attempt] ?? petSlowRecoveryDelays[attempt - petRetryDelays.length])
       if (delay === undefined) return
       const controller = new AbortController(), generation = failedGeneration.get(petId)
       recovering.set(petId, controller)
-      retryCount.set(petId, (retryCount.get(petId) ?? 0) + 1)
+      retryCount.set(petId, attempt + 1)
       void (async () => {
         let restart = false
         let retry = false
@@ -446,8 +447,27 @@ export function registerPetBridgeLifecycle({
 
     let resumeConnection: () => void
     let pauseConnection: (() => void) | undefined
+    let collectionRecoveryTimer: ReturnType<typeof setTimeout> | undefined
+    const clearCollectionRecovery = (): void => {
+      if (collectionRecoveryTimer !== undefined) {
+        clearTimeout(collectionRecoveryTimer)
+        collectionRecoveryTimer = undefined
+      }
+    }
     if (supportsCollection) {
+      let collectionRecoveryAttempt = 0
+      const scheduleCollectionRecovery = (): void => {
+        if (runtimeState.stopped || collectionRecoveryTimer !== undefined) return
+        const delay = petSlowRecoveryDelays[collectionRecoveryAttempt++]
+        if (delay === undefined) return
+        collectionRecoveryTimer = setTimeout(() => {
+          collectionRecoveryTimer = undefined
+          if (runtimeState.stopped || collectionStatus.getSnapshot() !== 'failed') return
+          watchCollection()
+        }, delay)
+      }
       const suspendCollection = (): void => {
+        clearCollectionRecovery()
         collectionAbort?.abort()
         collectionAbort = undefined
         collectionStatus.set('failed')
@@ -529,6 +549,8 @@ export function registerPetBridgeLifecycle({
               for (const pet of frame.pets) desired.add(pet.petId)
               petCollection.set(frame)
               collectionStatus.set('ready')
+              collectionRecoveryAttempt = 0
+              clearCollectionRecovery()
               for (const petId of bridges.keys()) if (!desired.has(petId)) retireBridge(petId)
               for (const petId of recovering.keys()) if (!desired.has(petId)) retireBridge(petId)
               for (const petId of failedGeneration.keys()) if (!desired.has(petId)) retireBridge(petId)
@@ -554,6 +576,7 @@ export function registerPetBridgeLifecycle({
               console.warn(endedNormally() && stage === 'stream' ? '[avenlo-pet] collection stream ended' : `[avenlo-pet] collection ${stage} error`)
               collectionAbort = undefined
               suspendCollection()
+              scheduleCollectionRecovery()
             } else {
               ctx.logger.debug('pet collection watch ended on stop/supersede: %s', error)
             }
@@ -566,6 +589,8 @@ export function registerPetBridgeLifecycle({
       }
       pauseConnection = suspendCollection
       resumeConnection = () => {
+        collectionRecoveryAttempt = 0
+        clearCollectionRecovery()
         if (collectionStatus.getSnapshot() === 'ready' && failedRetirement.size > 0) suspendCollection()
         if (collectionStatus.getSnapshot() === 'failed') watchCollection()
         if (failures.has('selection') && runtimeState.selectedId !== undefined) {
@@ -704,6 +729,7 @@ export function registerPetBridgeLifecycle({
       companionStateListeners.delete(syncSoftSleep)
       desktopInteractionListeners.delete(onDesktopInteractionSync)
       clearInterval(idleSleepTimer)
+      clearCollectionRecovery()
       if (typeof window !== 'undefined') {
         window.removeEventListener('avenlo:panic-hide-pet', onPanicHide)
         window.removeEventListener('avenlo-explain:reaction', onExplainReaction)

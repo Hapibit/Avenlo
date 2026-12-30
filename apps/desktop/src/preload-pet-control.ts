@@ -45,12 +45,31 @@ export function createDesktopPetApi(): PetDesktopApi {
     cancel(): Promise<void>
   }>()
   const lastPresentations = new Map<string, PetAppearanceDecision>()
+  let listeningForOwnerRevocation = false
+  const ensureOwnerRevocationListener = (): void => {
+    if (listeningForOwnerRevocation) return
+    listeningForOwnerRevocation = true
+    ipcRenderer.on(PET_IPC.ownerRevoked, (_event: Electron.IpcRendererEvent, payload: unknown) => {
+      if (currentOwner === null) return
+      if (payload === null || typeof payload !== 'object') {
+        currentOwner = null
+        lastPresentations.clear()
+        return
+      }
+      const revoked: unknown = Reflect.get(payload, 'ownerToken')
+      if (revoked === undefined || revoked === currentOwner) {
+        currentOwner = null
+        lastPresentations.clear()
+      }
+    })
+  }
   const logCleanupFailure = (error: unknown): void => {
     console.warn('pet: appearance transfer cleanup failed', error instanceof Error ? error.name : typeof error)
   }
   return {
     currentOwner: () => currentOwner,
     async claimOwner(request) {
+      ensureOwnerRevocationListener()
       const result: unknown = await ipcRenderer.invoke(PET_IPC.claimOwner, request)
       if (result === null || typeof result !== 'object') throw new Error('pet owner claim returned invalid data')
       const token: unknown = Reflect.get(result, 'ownerToken')

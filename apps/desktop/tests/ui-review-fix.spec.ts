@@ -118,6 +118,8 @@ describe('desktop branding & update menu ui review fixes', () => {
         publishCoDrive: () => false,
         setSkydivePassive: vi.fn(),
         setCaptureExcluded: vi.fn(),
+        reconcileAfterResume: vi.fn(),
+        handleGpuProcessGone: vi.fn(),
       },
       isEnteredWorkspace: () => true,
       isMandatory: () => false,

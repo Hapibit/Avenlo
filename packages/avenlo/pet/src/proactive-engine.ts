@@ -23,7 +23,7 @@ import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './p
 import {
   computeProactiveWakeupAt, emptyCalibration, enqueueProactiveDeferredCandidate,
   estimateProactiveTokens as estimateTokens, EventDrivenWakeupController, FEEDBACK_OUTCOME_RULES,
-  hydrateLocalFeedbackMaps, inferProactiveKindFromNoticeId, pickProactiveMemeImage,
+  hydrateLocalFeedbackMaps, inferProactiveKindFromNoticeId, pickProactiveMemeImage, raceWithAbort,
   roundFeedbackMultiplier, runProactiveAmbientReplan, type StoredLocalCalibration,
 } from './proactive-replan-bridge.ts'
 import { addBoundedSet, localDayKey, lruSet, pickDefined } from './shared.ts'
@@ -46,9 +46,7 @@ import { proactiveChatSettings, pruneSurfacedDigestIds } from './state.ts'
 import { extractPetChatReplyText } from './store.ts'
 import type { PetNoticeActionHint, PetProfile, PetVibePreset } from './types.ts'
 
-const DEFAULT_NOTICE_TTL_MS = 14_000
-const TIER_B_MAX_TOKENS = 512
-const TIER_B_RETRY_TOKENS = 1536
+const DEFAULT_NOTICE_TTL_MS = 14_000, TIER_B_MAX_TOKENS = 512, TIER_B_RETRY_TOKENS = 1536, TIER_B_TIMEOUT_MS = 45_000
 
 /** Minimal duck-typed L0 desktop pulse snapshot read from `avenloDesktopPulse`. */
 export interface ProactivePulseView {
@@ -325,7 +323,8 @@ export class ProactiveEngine {
           ? this.activeNotice.expiresAt + FEEDBACK_IGNORE_GRACE_MS : undefined
         return computeProactiveWakeupAt({
           nowMs, intervalMs: wakeupIntervalMs, enabled: settings.enabled,
-          inactive: this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall() || settings.vibePreset === 'focus-silent',
+          inactive: this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || settings.vibePreset === 'focus-silent',
+          temporarilySuspended: this.hasActiveCall(),
           lastUserInteractionAt: this.lastUserInteractionAt, lastCheckinAt: this.lastCheckinAt,
           neglectedThresholdMs: NEGLECTED_THRESHOLD_MS,
           checkinGapMs: settings.enabled ? this.ensureAmbientJitterGap(settings.vibePreset, settings.policy) : 0,
@@ -351,6 +350,8 @@ export class ProactiveEngine {
 
   /** 注册或刷新事件驱动合并唤醒任务（优先托管给 `AttentionArbiter`）。 */
   attachWakeupSchedule(): void { this.wakeup.sync() }
+  /** 解除旧仲裁器唤醒注册，便于热重载时重新绑定。 */
+  detachWakeupSchedule(armStandaloneFallback = true): void { this.wakeup.detachWakeupSchedule(armStandaloneFallback) }
 
   private refreshDay(nowMs: number): { readonly crossedDay: boolean; readonly dayKey: string } {
     const key = localDayKey(nowMs)
@@ -536,11 +537,8 @@ export class ProactiveEngine {
 
   private emitFeedbackStateChanged(): void {
     if (this.onFeedbackStateChangedOption === undefined) return
-    try {
-      this.onFeedbackStateChangedOption(this.exportFeedbackState())
-    } catch (error: unknown) {
-      debugPetOptionalError(this.ctx, 'proactive-feedback-callback', error)
-    }
+    try { this.onFeedbackStateChangedOption(this.exportFeedbackState()) }
+    catch (error: unknown) { debugPetOptionalError(this.ctx, 'proactive-feedback-callback', error) }
   }
 
   private markNoticeResolved(noticeId: string | undefined): void {
@@ -722,13 +720,8 @@ export class ProactiveEngine {
   ): void {
     const settings = this.effectiveSettings()
     if (this.disposed || !settings.enabled || settings.vibePreset === 'focus-silent' || this.emittedNoticesToday >= settings.policy.healthyDailyCap) return
-    if (
-      this.isSilent()
-      || this.panicSilent
-      || this.isPanicSilent()
-      || this.hasActiveCall()
-      || this.readCompanionSnapshot()?.userSleeping === true
-    ) return
+    if (this.isSilent() || this.panicSilent || this.isPanicSilent()
+      || this.hasActiveCall() || this.readCompanionSnapshot()?.userSleeping === true) return
     enqueueProactiveDeferredCandidate({
       gate: this.resolveAttentionGate(), kind, sessionId, text, actions,
       actionHint: resolveProactiveActionHint(kind, this.readAmbientNow()?.activity),
@@ -1246,6 +1239,8 @@ export class ProactiveEngine {
     const ctrl = new AbortController()
     const isAborted = (): boolean => ctrl.signal.aborted
     this.inFlightTierB = ctrl
+    const tierBTimer = setTimeout(() => { ctrl.abort(new Error('proactive tier-b timeout')) }, TIER_B_TIMEOUT_MS)
+    tierBTimer.unref()
 
     let permit: Awaited<ReturnType<typeof checkPetBackgroundLlmPermit>> | undefined
     let llmAttempts = 0, abortedPromptAttempts = 0, permitSettled = false
@@ -1273,10 +1268,10 @@ export class ProactiveEngine {
     try {
       // Per-moment permit acquisition belongs to the guarded lifecycle: an arbitration failure
       // must release the Tier B latch and the permit instead of wedging the engine forever.
-      permit = await checkPetBackgroundLlmPermit({
+      permit = await raceWithAbort(checkPetBackgroundLlmPermit({
         ctx: this.ctx, agent, arbiter: this.resolveAttentionGate(), kind: 'pet-proactive',
         sessionId: agent?.session.id ?? null, estimatedTokens: TIER_B_MAX_TOKENS, signal: ctrl.signal, nowMs,
-      })
+      }), ctrl.signal)
       if (!permit.allowed) return 'skipped'
       if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       const companion = this.readCompanionSnapshot()
@@ -1302,7 +1297,7 @@ export class ProactiveEngine {
       const callCtx = this.ctx ?? agent?.ctx
       if (callCtx !== undefined && !ctrl.signal.aborted
         && (agent !== undefined ? agent.status === 'idle' : this.allRootsIdle())) {
-        const fallback = await this.generateFallbackTierB(callCtx, agent, promptByMoment, ctrl.signal)
+        const fallback = await raceWithAbort(this.generateFallbackTierB(callCtx, agent, promptByMoment, ctrl.signal), ctrl.signal)
         llmAttempts += fallback.attempts
         rawText = fallback.text
         if (rawText === undefined && isAborted()) abortedPromptAttempts += 1
@@ -1380,10 +1375,12 @@ export class ProactiveEngine {
       if (deliveredOnDesktop) this.onSyncPetAction?.()
       return 'emitted'
     } catch {
+      if (isAborted() && llmAttempts === 0 && promptByMoment.length > 0) abortedPromptAttempts += 1
       if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       this.markAttemptAt(moment, this.now())
       return 'skipped'
     } finally {
+      clearTimeout(tierBTimer)
       settleOrReleasePermit()
       if (this.inFlightTierB === ctrl) this.inFlightTierB = undefined
     }

@@ -16,7 +16,7 @@ import {
   bool, bounds, hasControlCharacter, numInRange, object, opt, pickDefined, positive,
   sanitizeWorkText, text, validateCursorGazeMessage, validateHome,
 } from './pet-ipc-validators.ts'
-import { createPetAssetServer, registerPetAppearanceIpc } from './pet-desktop-assets.ts'
+import { clearPetActivationTimer, createPetAssetServer, registerPetAppearanceIpc } from './pet-desktop-assets.ts'
 import {
   createPetCommandHandlers, createPetReportHandlers, handlePetNotice,
   handlePetRendererInput, handlePetRendererMove, type PetLease, type ReadyWaiter,
@@ -49,9 +49,14 @@ export interface DesktopPetBroker {
   setSkydivePassive(passive: boolean): void
   /** Exclude or restore live desktop pet windows from OS screen capture while Skydive is active. */
   setCaptureExcluded(excluded: boolean): void
+  /** Re-sync live desktop pet hit-testing, pointer polling, and topmost state after OS unlock/resume. */
+  reconcileAfterResume(): void
+  /** Recover live transparent desktop pet windows after a Chromium GPU process crash/restart. */
+  handleGpuProcessGone(): void
 }
 
 const UUID_V4 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u
+const PET_UNRESPONSIVE_GRACE_MS = 8_000
 
 function computeCoDriveGaze(
   lease: PetLease,
@@ -102,6 +107,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   let ownerClaimMode = false
   let ownerToken: string | undefined
   let ownerEpoch: string | undefined
+  let pendingRevokedOwnerToken: string | undefined
   let ownerNavigating = false
   let observedOwner: BrowserWindow | undefined
   let releaseOwnerWatch: (() => void) | undefined
@@ -205,6 +211,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.waiters.clear()
   }
   const clearCandidateState = (lease: PetLease, ackReason?: string): void => {
+    clearPetActivationTimer(lease)
     lease.candidateAssets.clear()
     lease.candidateAssetsGeneration = 0
     lease.candidate = undefined
@@ -225,6 +232,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.active = undefined
     lease.command = undefined
     lease.lastPrimarySide = undefined
+    lease.menuOpen = false
     lease.sleeping = false
     lease.softSleeping = false
     lease.companionSleeping = false
@@ -247,7 +255,14 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     syncVisibilityChange()
     try { notify(lease, { type: 'closed', generation: lease.generation }) } catch (error) { console.warn('pet: owner close notification failed', error instanceof Error ? error.name : typeof error) }
   }
-  const revokeOwner = (): void => {
+  const sendOwnerRevoked = (target: BrowserWindow | undefined, revokedToken: string | undefined): void => {
+    if (revokedToken === undefined || target === undefined || target.isDestroyed() || target.webContents.isDestroyed()) return
+    runDesktopTeardown('pet-owner-revoked-send', () => {
+      target.webContents.send(PET_IPC.ownerRevoked, { ownerToken: revokedToken })
+    })
+  }
+  const revokeOwner = (notifyPreload = false): void => {
+    const previousOwnerToken = ownerToken
     clearPrimarySideSyncTimer()
     nativeReminder?.cancel()
     nativeReminderSeen.clear()
@@ -255,6 +270,10 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     ownerEpoch = undefined
     for (const lease of [...leases.values()]) close(lease)
     latestGenerations.clear()
+    if (notifyPreload && previousOwnerToken !== undefined) {
+      pendingRevokedOwnerToken = previousOwnerToken
+      sendOwnerRevoked(observedOwner, previousOwnerToken)
+    }
   }
   const watchOwner = (owner: BrowserWindow): void => {
     if (observedOwner === owner) return
@@ -274,17 +293,25 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         if (current && destination && !destination.username && !destination.password
           && current.protocol === destination.protocol && current.host === destination.host) return
       }
-      ownerNavigating = true; revokeOwner()
+      ownerNavigating = true; revokeOwner(true)
     }
-    const loaded = (): void => { ownerNavigating = false }
+    const finishNavigation = (resendRevoked: boolean): void => {
+      ownerNavigating = false
+      if (resendRevoked && pendingRevokedOwnerToken !== undefined && ownerToken === undefined) {
+        sendOwnerRevoked(owner, pendingRevokedOwnerToken)
+      }
+      pendingRevokedOwnerToken = undefined
+    }
+    const loaded = (): void => { finishNavigation(false) }
+    const stoppedOrFailed = (): void => { finishNavigation(true) }
     const loadFailed = (_e: Electron.Event, _c: number, _d: string, _u: string, isMainFrame: boolean): void => {
-      if (isMainFrame) loaded()
+      if (isMainFrame) stoppedOrFailed()
     }
     const gone = (): void => { revokeOwner(); releaseOwnerWatch?.() }
     ownerContents.on('did-start-navigation', navigation)
     ownerContents.on('did-finish-load', loaded)
     ownerContents.on('did-fail-load', loadFailed)
-    ownerContents.on('did-stop-loading', loaded)
+    ownerContents.on('did-stop-loading', stoppedOrFailed)
     ownerContents.on('destroyed', gone)
     ownerContents.on('render-process-gone', gone)
     owner.on('moved', scheduleSyncAllPrimarySides)
@@ -296,7 +323,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         ownerContents.removeListener('did-start-navigation', navigation)
         ownerContents.removeListener('did-finish-load', loaded)
         ownerContents.removeListener('did-fail-load', loadFailed)
-        ownerContents.removeListener('did-stop-loading', loaded)
+        ownerContents.removeListener('did-stop-loading', stoppedOrFailed)
         ownerContents.removeListener('destroyed', gone)
         ownerContents.removeListener('render-process-gone', gone)
       })
@@ -413,7 +440,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (expected !== null && (typeof expected !== 'string' || expected.length === 0)) throw new TypeError('invalid pet owner claim')
       if ((ownerToken ?? null) !== expected) throw new Error('pet owner claim conflict')
       const next = randomUUID()
-      revokeOwner(); ownerClaimMode = true; ownerToken = next; ownerEpoch = randomUUID()
+      revokeOwner(); pendingRevokedOwnerToken = undefined; ownerClaimMode = true; ownerToken = next; ownerEpoch = randomUUID()
       return { ownerToken: next }
     })
 
@@ -515,7 +542,9 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         if (!sameGeneration) {
           resetLeaseChannel(current, 'pet generation replaced')
           current.generation = nextGeneration
+          current.menuOpen = false
           current.handle.setWindowSupervisor?.(false); current.handle.setPanicHidden?.(false)
+          current.handle.setFullscreenSuppressed(false); current.handle.setLockScreen(false)
           current.handle.setInputState({ interactive: false, dragging: false, menuOpen: false })
           send(current, { type: 'init', generation: nextGeneration, layout: current.handle.getLayout(), ...rendererIdentity(current) })
           pushDisplays()
@@ -565,6 +594,23 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         const ownerContents = owner.webContents
         const onClosed = (): void => { close(lease) }
         const onVisibility = (): void => { syncVisibilityChange() }
+        let unresponsiveTimer: ReturnType<typeof setTimeout> | undefined
+        const clearUnresponsiveTimer = (): void => {
+          if (unresponsiveTimer === undefined) return
+          clearTimeout(unresponsiveTimer)
+          unresponsiveTimer = undefined
+        }
+        const onUnresponsive = (): void => {
+          if (disposed || leases.get(petId) !== lease || unresponsiveTimer !== undefined) return
+          unresponsiveTimer = setTimeout(() => {
+            unresponsiveTimer = undefined
+            if (disposed || leases.get(petId) !== lease) return
+            console.warn(`pet: renderer unresponsive for ${String(PET_UNRESPONSIVE_GRACE_MS)}ms; closing pet window (${petId})`)
+            close(lease)
+          }, PET_UNRESPONSIVE_GRACE_MS)
+          ;(unresponsiveTimer as { unref?: () => void }).unref?.()
+        }
+        const onResponsive = (): void => { clearUnresponsiveTimer() }
         const appliedBounds = handle.getLayout().bounds
         const lease: PetLease = {
           petId, ownerToken, ownerEpoch, tagged: input.petId !== undefined, handle, petContents, owner,
@@ -576,14 +622,19 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
           normalBounds: { ...appliedBounds },
           ...pickDefined({ home, sizePercent }),
           unbind: () => {
+            clearUnresponsiveTimer()
             safeUnbind('pet-window-unbind', !handle.window.isDestroyed(), () => {
               handle.window.removeListener('closed', onClosed)
               handle.window.removeListener('show', onVisibility)
               handle.window.removeListener('hide', onVisibility)
+              handle.window.removeListener('unresponsive', onUnresponsive)
+              handle.window.removeListener('responsive', onResponsive)
             })
             safeUnbind('pet-contents-unbind', !handle.window.isDestroyed() && !petContents.isDestroyed(), () => {
               petContents.removeListener('render-process-gone', onClosed)
               petContents.removeListener('preload-error', onClosed)
+              petContents.removeListener('unresponsive', onUnresponsive)
+              petContents.removeListener('responsive', onResponsive)
             })
             safeUnbind('pet-owner-closed-unbind', !owner.isDestroyed(), () => { owner.removeListener('closed', onClosed) })
             safeUnbind('pet-owner-contents-unbind', !owner.isDestroyed() && !ownerContents.isDestroyed(), () => {
@@ -598,8 +649,12 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
         handle.window.once('closed', onClosed)
         handle.window.on('show', onVisibility)
         handle.window.on('hide', onVisibility)
+        handle.window.on('unresponsive', onUnresponsive)
+        handle.window.on('responsive', onResponsive)
         petContents.on('render-process-gone', onClosed)
         petContents.on('preload-error', onClosed)
+        petContents.on('unresponsive', onUnresponsive)
+        petContents.on('responsive', onResponsive)
         owner.once('closed', onClosed)
         ownerContents.once('destroyed', onClosed)
         ownerContents.once('render-process-gone', onClosed)
@@ -772,11 +827,36 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       captureExcluded = excluded
       for (const lease of liveLeases()) lease.handle.setCaptureExcluded?.(excluded)
     },
+    reconcileAfterResume(): void {
+      if (disposed) return
+      for (const lease of liveLeases()) {
+        runDesktopTeardown('pet-resume-reconcile', () => { lease.handle.reconcileAfterResume?.() })
+      }
+      syncVisibilityChange()
+    },
+    handleGpuProcessGone(): void {
+      if (disposed) return
+      for (const lease of [...leases.values()]) {
+        if (lease.handle.window.isDestroyed() || lease.petContents.isDestroyed()) {
+          close(lease)
+          continue
+        }
+        runDesktopTeardown('pet-gpu-recover', () => {
+          lease.handle.reconcileAfterResume?.()
+          const contents: Partial<Pick<Electron.WebContents, 'invalidate'>> = lease.petContents
+          if (typeof contents.invalidate === 'function') contents.invalidate()
+          if (lease.loaded && lease.rendererReady) {
+            send(lease, { type: 'layout', generation: lease.generation, layout: lease.handle.getLayout() })
+          }
+        })
+      }
+      syncVisibilityChange()
+    },
     dispose() {
       if (disposed) return
       disposed = true; skydivePassive = false; captureExcluded = false
       nativeReminder?.cancel(); nativeReminderSeen.clear(); cleanupCore()
-      ownerToken = undefined; ownerEpoch = undefined; latestGenerations.clear()
+      ownerToken = undefined; ownerEpoch = undefined; pendingRevokedOwnerToken = undefined; latestGenerations.clear()
     },
   }
 }

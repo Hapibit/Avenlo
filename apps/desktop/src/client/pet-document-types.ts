@@ -110,6 +110,7 @@ export interface Shape {
   noticeCallSpeaking?: boolean
   callAmbient: string | undefined
   failedLocals: Set<string>
+  failedLocalsAt?: Map<string, number>
   sleepTransition: boolean
   sleepInteractionStartedAt?: number
   softSleeping?: boolean
@@ -230,6 +231,7 @@ export interface PetDocumentState {
   tailRushTimer: ReturnType<typeof setTimeout> | undefined
   preSulkingFacing: 'left' | 'right' | undefined
   lastSpeechLevel: number
+  speakingWatchdogTimer: ReturnType<typeof setTimeout> | undefined
   lastChatAffectMood: PetChatAffectMood | undefined
   lastChatAffectTimer: ReturnType<typeof setTimeout> | undefined
   chatAffectGraceUntil: number
@@ -367,6 +369,7 @@ export function createInitialPetDocumentState(): PetDocumentState {
     tailRushTimer: undefined,
     preSulkingFacing: undefined,
     lastSpeechLevel: 0,
+    speakingWatchdogTimer: undefined,
     lastChatAffectMood: undefined,
     lastChatAffectTimer: undefined,
     chatAffectGraceUntil: 0,

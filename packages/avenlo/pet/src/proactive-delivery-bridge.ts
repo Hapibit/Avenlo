@@ -17,6 +17,7 @@ import { wrapAttentionGateService, type AmbientAttentionGate } from './ambient-r
 import {
   readAttentionArbiterPort,
   type ProactiveDeliveryRequest,
+  type ProactiveDeliveryRouteResult,
   type ProactiveDeliverySurface,
 } from './service-contracts.ts'
 import { localDayKey, pickDefined } from './shared.ts'
@@ -86,7 +87,11 @@ export interface PetProactiveDeliveryBridgeOptions {
   readonly now?: () => number
   /** Optional abort predicate preventing stale async deliveries after plugin shutdown. */
   readonly isAborted?: () => boolean
+  /** Bounded timeout in milliseconds for `dispatchProactiveDelivery` (default `30_000`). */
+  readonly dispatchTimeoutMs?: number
 }
+
+const DEFAULT_DELIVERY_DISPATCH_TIMEOUT_MS = 30_000
 
 const DAILY_EVENT_CATEGORIES = new Set([
   'diary',
@@ -127,6 +132,10 @@ export function createPetProactiveDeliveryBridge(
   options: PetProactiveDeliveryBridgeOptions,
 ): PetProactiveDeliveryBridge {
   const now = options.now ?? Date.now
+  const rawTimeout = options.dispatchTimeoutMs
+  const dispatchTimeoutMs = rawTimeout !== undefined && Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? rawTimeout
+    : DEFAULT_DELIVERY_DISPATCH_TIMEOUT_MS
   const inFlightKeys = new Set<string>()
   let attachedArbiter: AmbientAttentionGate | undefined
   let disposed = false
@@ -219,6 +228,7 @@ export function createPetProactiveDeliveryBridge(
         return { delivered: false, surface: 'suppressed', eventKey, viaArbiter: true, reason: 'delivery_in_flight' }
       }
       inFlightKeys.add(eventKey)
+      let dispatchTimer: ReturnType<typeof setTimeout> | undefined
       try {
         const afkMinutes = resolveAfkMinutes(arbiter, input.afkDurationMs, nowMs)
         const hasActiveVoiceCall = input.hasActiveVoiceCall ?? options.hasActiveVoiceCall?.()
@@ -229,9 +239,29 @@ export function createPetProactiveDeliveryBridge(
           nowMs,
           ...pickDefined({ afkMinutes, hasActiveVoiceCall }),
         }
-        const route = await arbiter.dispatchProactiveDelivery(request, () => {
-          if (isInactive() || input.awayOnly === true) return false
-          return options.pushDesktopBubble(input.sessionId, input.text, input.ttlMs, input.options)
+        let timedOut = false
+        const dispatchPromise = Promise.resolve().then(async () => {
+          if (arbiter.dispatchProactiveDelivery === undefined) {
+            throw new Error('proactive delivery arbiter detached')
+          }
+          return arbiter.dispatchProactiveDelivery(request, () => {
+            if (isInactive() || timedOut || input.awayOnly === true) return false
+            return options.pushDesktopBubble(input.sessionId, input.text, input.ttlMs, input.options)
+          })
+        })
+        const route = await new Promise<ProactiveDeliveryRouteResult>((resolve, reject) => {
+          dispatchTimer = setTimeout(() => {
+            timedOut = true
+            reject(new Error(`proactive delivery timed out after ${String(dispatchTimeoutMs)}ms`))
+          }, dispatchTimeoutMs)
+          dispatchTimer.unref()
+          void dispatchPromise.then(
+            (value) => { if (!timedOut) resolve(value) },
+            (error: unknown) => {
+              if (!timedOut) reject(error instanceof Error ? error : new Error(String(error), { cause: error }))
+              else options.ctx?.logger.warn('pet: late proactive delivery rejection after timeout for %s', eventKey)
+            },
+          )
         })
         return {
           delivered: route.delivered,
@@ -245,6 +275,7 @@ export function createPetProactiveDeliveryBridge(
         options.ctx?.logger.warn('pet: proactive delivery arbitration failed for %s (%s)', eventKey, detail)
         return { delivered: false, surface: 'suppressed', eventKey, viaArbiter: true, reason: 'arbiter_dispatch_error' }
       } finally {
+        if (dispatchTimer !== undefined) clearTimeout(dispatchTimer)
         inFlightKeys.delete(eventKey)
       }
     },

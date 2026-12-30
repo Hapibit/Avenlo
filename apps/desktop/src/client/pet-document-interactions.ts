@@ -18,10 +18,11 @@ import { mountPetBubbleHistoryOverlay } from './pet-bubble-history.ts'
 import type { createPetBubbleViewController } from './pet-bubble-view.ts'
 import type { createPetChatOverlayController } from './pet-chat-overlay.ts'
 import type { createPetContextMenuController } from './pet-context-menu.ts'
-import { createPetDropFilesController, extractPetFilesPayload, isGiftMediaFile } from './pet-drop-files.ts'
+import { extractPetFilesPayload, isGiftMediaFile } from './pet-drop-files.ts'
 import type { createPetEdgePeekController } from './pet-edge-peek.ts'
 import type { createPetLivingRig } from './pet-living-rig.ts'
 import type { createPetMotionRunner } from './pet-motion-runner.ts'
+import { createPetDocumentDropController, resumePetAfterDocumentVisible } from './pet-motion/document-wiring.ts'
 import { SCORE_MIN_SPEED, clickScore, mountScorePopup, spawnScoreBurst } from './pet-motion/index.ts'
 import type { mountPetStageFx } from './pet-stage-fx.ts'
 import type { createPetTactileReactionHelper } from './pet-tactile-reactions.ts'
@@ -96,6 +97,7 @@ export interface PetInteractionsHost {
   readonly applyAffectReaction: (
     shape: Shape, reaction: PetAffectReaction, originX?: number, originY?: number, options?: { readonly skipClip?: boolean },
   ) => boolean
+  readonly stopAmbient: (shape: Shape) => void
   readonly playLocal: (shape: Shape, action: PetActionMeta, loop: boolean) => boolean
   readonly cancelHostCommands: (shape: Shape) => void
   readonly resumeWork: (shape: Shape) => void
@@ -269,23 +271,32 @@ function bindHoverAndOverlayHandlers({ host, boundGeneration, session, actions }
     else toggleSleep(shape)
   })
 
-  on(view, 'mouseleave', () => {
+  on(view, 'mouseleave', (event) => {
     if (!valid()) return
     livingRig.setCursorTarget(0, 0); stageFx.setGazeHighlight(null)
+    if (state.current && dragMotion() !== undefined && (!(event instanceof view.MouseEvent) || (event.buttons & 1) === 0)) {
+      actions.finishDrag(state.current, false)
+    }
   })
   on(view, 'blur', () => {
     bubbleView.finishActivePtt(true); actions.endPttHold(true, true); cancelRelease(); hooks.releaseInput(true)
   })
+  let wasDocHidden = doc.hidden
   on(doc, 'visibilitychange', () => {
-    if (doc.hidden) {
+    const hidden = doc.hidden
+    if (hidden) {
       audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx()
       bubbleView.finishActivePtt(true); actions.endPttHold(true, true); stageFx.clearNow()
       host.failReminder()
       if (state.visibleReminder !== undefined) bubbleView.setStatus('')
       host.clearLocalWhisper(); cancelRelease(); hooks.releaseInput()
+    } else if (wasDocHidden && !container.hidden) {
+      resumePetAfterDocumentVisible(state.current, boundGeneration, host.resumeWork)
+      syncInput()
     }
+    wasDocHidden = hidden
     host.syncEdgePeekSuppression(); host.syncLivingRigState()
-    host.report({ type: 'visibility-state', generation: boundGeneration, visible: !doc.hidden && !container.hidden })
+    host.report({ type: 'visibility-state', generation: boundGeneration, visible: !hidden && !container.hidden })
   })
 }
 
@@ -369,10 +380,15 @@ function bindPointerDragAndTactileHandlers({ host, boundGeneration, session, act
     if (!valid() || !(event instanceof view.MouseEvent)) return
     const shape = state.current, motion = dragMotion()
     if (!shape || !motion) { if (event.buttons === 0) syncPointerGaze(event); return }
-    if (event.buttons === 0) { finishDrag(shape, false); return }
+    if ((event.buttons & 1) === 0) { finishDrag(shape, false); return }
     motionRunner.stepDragPointerMove(shape, motion, event)
   })
   on(view, 'pointerup', () => { if (valid() && state.current) finishDrag(state.current, false) })
+  on(view, 'mouseup', (event) => {
+    if (valid() && state.current && dragMotion() !== undefined && (!(event instanceof view.MouseEvent) || (event.buttons & 1) === 0)) {
+      finishDrag(state.current, false)
+    }
+  })
   on(view, 'pointercancel', cancelRelease)
   on(dom.body, 'lostpointercapture', cancelRelease)
 
@@ -912,13 +928,17 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   let syncInput: (focusComposer?: boolean) => void = () => {}
   const wakeAndEatFiles = (shape: Shape | undefined, playEat: boolean, withFeedingAffect: boolean): void => {
     if (!shape || shape.appearance.generation !== boundGeneration) return
-    if (shape.sleep !== 'awake') { shape.softSleeping = false; host.setSleepPhase(shape, 'awake') }
+    if (shape.sleep !== 'awake') { shape.softSleeping = false; host.setSleepPhase(shape, 'awake'); host.stopAmbient(shape) }
+    let playedEat = false
     if (playEat) {
       const eatClip = findPreferredClip(shape, ['吃饭·碗饭', '吃饭团', '吃白饭'])
         ?? selectPreferredFeedingActions(shape.appearance.catalog.actions)[0]
-      if (eatClip !== undefined) { host.cancelHostCommands(shape); motionRunner.stopMotion(shape); host.playLocal(shape, eatClip, false) }
+      if (eatClip !== undefined) {
+        host.cancelHostCommands(shape); motionRunner.stopMotion(shape); playedEat = host.playLocal(shape, eatClip, false)
+      }
       if (withFeedingAffect) { host.clearNegativeChatAffect(); affect.onFeeding('meal') }
     }
+    if (!playedEat && shape.sleep === 'awake') { host.stopAmbient(shape); host.resumeWork(shape) }
     if (withFeedingAffect) { host.syncFacingWithPrimarySide(shape); host.syncLivingRigState() }
   }
   const sendDropFiles = (
@@ -932,40 +952,15 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     })
   }
 
-  const dropCtrl = createPetDropFilesController({
-    document: doc, view, container, dropOverlay: dom.dropOverlay, dropBadge: dom.dropBadge,
-    dropAskPill: dom.dropAskPill, dropKbPill: dom.dropKbPill, dropOrganizePill: dom.dropOrganizePill,
-    valid, isDisposed: () => state.disposed, getGeneration: () => state.generation, getBoundGeneration: () => boundGeneration,
-    getPathForFile: api.getPathForFile, getPetName: host.resolvePetName,
-    onDragEnterPreview: (isMedia) => {
-      if (state.current?.sleep === 'awake') {
-        const previewClip = findPreferredClip(state.current, [isMedia ? '拆礼物' : '期待开饭'])
-        if (previewClip !== undefined) {
-          host.cancelHostCommands(state.current); motionRunner.stopMoveOnly(state.current); host.playLocal(state.current, previewClip, true)
-        }
-      }
-      if (!bubbleTimer.isInteractiveLock()) {
-        setStatus(isMedia ? '哇！是图片或视频小礼物吗？松手喂给我看~' : '嗅嗅~ 是文件！松手即问、存知识库或整理到仓库~', 6000)
-      }
-    },
-    onDragAbandoned: () => { if (state.current?.sleep === 'awake') host.resumeWork(state.current) },
-    onDropStarted: (files, mode) => {
-      wakeAndEatFiles(state.current, mode !== 'organize', true)
-      state.voiceTranscriptPending = false
-      if (mode === 'organize') { setStatus('正在帮你收纳整理文件…', 8000); return }
-      const hasGift = files.some(isGiftMediaFile)
-      chatOverlay.pushChatTurn('user', hasGift ? '拖入图片/视频' : '拖入文件', files.map((f, i) => f.name || `文件 ${String(i + 1)}`))
-      chatOverlay.setPending(true)
-      setStatus(hasGift ? '嗷呜~ 正在抽帧品尝你投喂的画面…' : '嗷呜~ 大口嚼嚼正在读取文件…', 8000)
-    },
-    onDropPayload: (payload) => {
-      sendDropFiles(pickDefined({
-        type: 'drop-files' as const, generation: payload.generation, paths: payload.paths,
-        inlineImages: payload.inlineImages, inlineText: payload.inlineText, mode: payload.mode,
-      }), true, '拖入文件发送失败，请检查文件是否可读后重试~')
-    },
-    onEmptyDrop: () => { chatOverlay.setPending(false); setStatus('没有读到可用的文件内容哦~', 5000) },
-    syncInput: () => { syncInput() },
+  const dropCtrl = createPetDocumentDropController({
+    document: doc, view, container, dom, state, boundGeneration, valid,
+    getPathForFile: api.getPathForFile, resolvePetName: host.resolvePetName,
+    isInteractiveLock: () => bubbleTimer.isInteractiveLock(), setStatus,
+    cancelHostCommands: host.cancelHostCommands, stopMoveOnly: motionRunner.stopMoveOnly,
+    stopAmbient: host.stopAmbient, playLocal: host.playLocal, resumeWork: host.resumeWork, wakeAndEatFiles,
+    pushUserChatTurn: (text, files) => { chatOverlay.pushChatTurn('user', text, files) },
+    setChatPending: (pending) => { chatOverlay.setPending(pending) },
+    sendDropFiles, syncInput: () => { syncInput() },
   })
 
   hooks.resetDock = () => {

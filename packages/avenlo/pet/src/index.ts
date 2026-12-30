@@ -63,7 +63,7 @@ import { PetUiRemote, readCompanionPosture } from './remote.ts'
 import { desktopInteractionSettings, proactiveChatSettings } from './state.ts'
 import { collapseWhitespace, finiteNumber, isRecord, nonEmptyTrimmed, pickDefined } from './shared.ts'
 import { registerPetTools } from './tools.ts'
-import { petWorkTransition, taskFromTodo, workTaskFromEvent } from './work.ts'
+import { DESKTOP_PULSE_WORK_SESSION_ID, petWorkTransition, taskFromTodo, workTaskFromEvent } from './work.ts'
 import {
   deriveDesktopPulseWorkPosture,
   isLiveRootAgent,
@@ -112,7 +112,8 @@ export const name = 'avenlo-pet'
 /** 本包只依赖官方状态、Agent和工具服务。 */
 export const inject = ['pluginState', 'agents', 'tools']
 
-const DESKTOP_PULSE_WORK_KEY = 'avenlo-desktop-pulse'
+const DESKTOP_PULSE_WORK_KEY = DESKTOP_PULSE_WORK_SESSION_ID
+const DESKTOP_PULSE_REFRESH_MS = 60_000
 
 function readCompanionProactivity(ctx: Context): number | undefined {
   const service = readCompanionService(ctx)
@@ -579,7 +580,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       () => { syncDesktopWatcher() },
     )
     ctx.effect(() => {
-      const unsubStore = store.subscribe((kind) => { if (kind === 'persisted') syncDesktopWatcher() })
+      const unsubStore = store.subscribe((kind) => {
+        if (kind === 'persisted') {
+          syncDesktopWatcher()
+          proactiveEngine.syncSettings()
+        }
+      })
       const claimed = ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => { store.observeWhisperClaim(agent, message, turn) }, { global: true })
       const discarded = ctx.on('agent/inbox/discarded', ({ agent, message }) => { store.observeWhisperDiscard(agent, message) }, { global: true })
       return () => { unsubStore(); claimed(); discarded() }
@@ -614,9 +620,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       })
       let lastDesktopPulseSnapshot: ProactivePulseView | undefined
       let appliedDesktopPulseKey: string | null = null
+      let appliedDesktopPulseAt = 0
       const clearDesktopPulsePosture = () => {
         if (appliedDesktopPulseKey === null) return
         appliedDesktopPulseKey = null
+        appliedDesktopPulseAt = 0
         store.clearWork(DESKTOP_PULSE_WORK_KEY)
       }
       const syncDesktopPulsePosture = (pulse: ProactivePulseView | undefined = lastDesktopPulseSnapshot) => {
@@ -631,8 +639,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           return
         }
         const nextKey = `${next.state}:${next.task}`
-        if (appliedDesktopPulseKey === nextKey) return
+        const now = Date.now()
+        if (appliedDesktopPulseKey === nextKey && now - appliedDesktopPulseAt < DESKTOP_PULSE_REFRESH_MS) return
         appliedDesktopPulseKey = nextKey
+        appliedDesktopPulseAt = now
         store.setWork(DESKTOP_PULSE_WORK_KEY, next.state, next.task)
       }
       const pushPulseToArbiter = (pulse: ProactivePulseView): void => {
@@ -696,13 +706,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       void ctx.inject(['avenloAttentionArbiter'], (arbiterCtx) => {
         if (lifetime.signal.aborted) return
         const gate = wrapAttentionGateService(readAttentionArbiterPort(arbiterCtx))
-        if (gate !== undefined) {
-          const detach = proactiveDelivery.attachArbiter(gate)
-          arbiterCtx.effect(() => detach)
-        }
+        const detachDelivery = gate === undefined ? undefined : proactiveDelivery.attachArbiter(gate)
         proactiveEngine.syncCalibrationToAttentionGate()
         innerStateNotices.attachWakeupSchedule()
         if (lastDesktopPulseSnapshot !== undefined) pushPulseToArbiter(lastDesktopPulseSnapshot)
+        arbiterCtx.effect(() => () => {
+          detachDelivery?.()
+          const keepAlive = !lifetime.signal.aborted
+          proactiveEngine.detachWakeupSchedule(keepAlive)
+          innerStateNotices.detachWakeupSchedule(keepAlive)
+        })
       })
       const relationshipGrowthBridge = createRelationshipGrowthBridge({ ctx, store, signal: lifetime.signal })
       void ctx.inject(['avenloCompanion'], (compCtx) => {

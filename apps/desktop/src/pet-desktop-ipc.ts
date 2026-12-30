@@ -9,7 +9,7 @@ import type {
   PetGestureKind, PetTodoResult, PetWhisperNotice,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { PetPlaybackReceipt, PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
-import type { PetAppearanceLease } from './pet-desktop-assets.ts'
+import { clearPetActivationTimer, type PetAppearanceLease } from './pet-desktop-assets.ts'
 import type { DesktopPetHudMessage } from './pet-ipc.ts'
 import {
   ALLOWED_NOTICE_ACTION_HINTS, bool, bounds, canonical, enumChoice, hasControlCharacter,
@@ -246,6 +246,7 @@ export function createPetReportHandlers(
       const candidate = l.candidate
       if (!candidate || !l.candidatePrepared || !l.activationRequested || i.requestId !== candidate.requestId
         || i.appearanceRevision !== candidate.appearanceRevision) throw new Error('pet activated identity mismatch')
+      clearPetActivationTimer(l)
       l.active = candidate; l.candidate = undefined; l.candidatePrepared = false
       l.activationRequested = false; l.lastPrimarySide = undefined
       notify(l, { type: 'activated', generation: l.generation, requestId: candidate.requestId, appearanceRevision: candidate.appearanceRevision })

@@ -589,10 +589,13 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
       }
       if (event.type !== 'turn/end' || request.turn !== event.data.turn || state.turn !== event.data.turn) continue
       const { inputs, matches, output } = state
+      const now = Date.now()
       if (event.data.reason.kind === 'completed' && inputs === 1 && matches && isValidWhisperOutputText(output)
-        && request.expiresAt > Date.now()
+        && request.expiresAt > now
         && runtime.generation === request.generation && runtime.ready && runtime.state.enabled && !runtime.writing) {
         if (request.timer !== undefined) { clearTimeout(request.timer); delete request.timer }
+        const displayRetentionMs = Math.min(Math.max(1_000, request.expiresAt - now), 15_000)
+        request.expiresAt = now + displayRetentionMs
         request.result = {
           petId,
           requestId: request.requestId,
@@ -605,6 +608,7 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
         }
         runtime.lastWhisperBySession.set(session, output)
         this.rememberWhisper(output, session)
+        this.scheduleWhisperExpiry(runtime, request)
       } else {
         this.clearWhisper(runtime, 'none')
       }

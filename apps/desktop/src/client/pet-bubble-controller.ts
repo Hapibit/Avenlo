@@ -24,6 +24,7 @@ export interface PetBubbleTimerController {
   readonly onCleared: () => void
   readonly setHovered: (hovered: boolean, canResume: boolean) => void
   readonly onSpeakingChanged: (speaking: boolean, hasCaption: boolean, isBubbleVisible: boolean) => void
+  readonly releaseSpeakingHold: (isBubbleVisible: boolean) => void
 }
 
 export function createPetBubbleTimerController(
@@ -81,6 +82,14 @@ export function createPetBubbleTimerController(
     }
   }
 
+  const releaseSpeakingHold = (isBubbleVisible: boolean): void => {
+    const wasHeld = speakingHold
+    speakingHold = false
+    if (wasHeld && isBubbleVisible) {
+      armExpiry(interactiveLock ? 8_000 : 4_000, true)
+    }
+  }
+
   const onSpeakingChanged = (speaking: boolean, hasCaption: boolean, isBubbleVisible: boolean): void => {
     if (speaking && !hasCaption) {
       speakingHold = true
@@ -88,11 +97,7 @@ export function createPetBubbleTimerController(
       return
     }
     if (!speaking && !hasCaption) {
-      const wasHeld = speakingHold
-      speakingHold = false
-      if (wasHeld && isBubbleVisible) {
-        armExpiry(interactiveLock ? 8_000 : 4_000, true)
-      }
+      releaseSpeakingHold(isBubbleVisible)
       return
     }
     if (!speaking && hasCaption) {
@@ -115,5 +120,6 @@ export function createPetBubbleTimerController(
     onCleared,
     setHovered,
     onSpeakingChanged,
+    releaseSpeakingHold,
   }
 }

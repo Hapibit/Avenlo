@@ -338,6 +338,7 @@ export interface BridgeProjection {
   prepared: boolean
   confirming: boolean
   readySession: SessionId | null | undefined
+  handshakeTimer?: ReturnType<typeof setTimeout> | undefined
   startupTimer?: ReturnType<typeof setTimeout>
   startupGreeting?: { text: string | undefined; expiresAt: number; waitUntil: number | undefined } | false
   feedingActions?: ReadonlySet<string>

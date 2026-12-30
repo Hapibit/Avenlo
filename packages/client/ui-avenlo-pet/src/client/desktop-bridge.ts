@@ -78,6 +78,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const cancelled = () => lifetime.signal.aborted
   const MAX_ASSET_CACHE_ENTRIES = 64
   const MAX_ASSET_CACHE_BYTES = 48 * 1024 * 1024
+  const BRIDGE_HANDSHAKE_TIMEOUT_MS = 15_000
   interface CachedAssetEntry {
     readonly revisionKey: string
     readonly promise: Promise<PetDesktopAsset>
@@ -459,6 +460,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if (old?.sent && !old.activated && !old.activationRequested && !old.rejected) {
       void desktop.discard({ generation: old.generation, requestId: old.requestId, appearanceRevision: old.revision }).catch(onError)
     }
+    clearTimeout(old?.handshakeTimer)
     clearTimeout(old?.startupTimer)
     old?.controller.abort(); projection = undefined
     clearAssetCache()
@@ -484,6 +486,20 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     requestId: item.requestId,
     appearanceRevision: item.revision,
   })
+  const armHandshakeWatchdog = (item: BridgeProjection): void => {
+    clearTimeout(item.handshakeTimer); item.handshakeTimer = undefined
+    if (!current(item) || item.activated || item.rejected) return
+    item.handshakeTimer = setTimeout(() => {
+      item.handshakeTimer = undefined
+      if (!current(item) || item.activated || item.rejected) return
+      const err = new Error('Pet renderer handshake timed out')
+      if (item.candidate) {
+        void remote.confirmAppearance(item.requestId, false, err.message, lifetime.signal).catch(onError)
+        void discard(item).catch(onError)
+      }
+      failPreparation(item, err)
+    }, BRIDGE_HANDSHAKE_TIMEOUT_MS)
+  }
   const requestActivation = (item: BridgeProjection, confirmed: PetView): void => {
     if (!current(item) || !item.prepared || item.rejected || !matchesCommitted(item, confirmed)) return
     item.committed = confirmed
@@ -491,6 +507,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if (item.activationRequested) return
     // The request may synchronously produce its receipt; install the guard first.
     item.activationRequested = true
+    armHandshakeWatchdog(item)
     void desktop.activate(decision(item)).catch((error: unknown) => { failPreparation(item, error) })
   }
   const discard = async (item: BridgeProjection): Promise<void> => {
@@ -604,8 +621,10 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       const finish = (ok: boolean): void => {
         if (settled) return
         settled = true
+        clearTimeout(lazyTimer)
         resolveCompletion(ok)
       }
+      const lazyTimer = setTimeout(() => { finish(false) }, BRIDGE_HANDSHAKE_TIMEOUT_MS)
       pendingLazyPrepare.set(lazyRequestId, {
         generation: item.generation,
         revision: item.revision,
@@ -661,32 +680,28 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     const key = `${command.commandId}:${stopping ? 'stop' : 'play'}`
     if (key === commandKey || (!stopping && command.status !== 'accepted')) return
     commandKey = key
+    const identity = {
+      petId: command.petId, sessionId: command.sessionId, playbackId: command.playbackId,
+      commandId: command.commandId, appearanceRevision: command.appearanceRevision, rendererGeneration: command.rendererGeneration,
+    }
     const message = stopping
       ? { kind: 'stop' as const, generation: item.generation, commandId: command.commandId }
-      : {
-        kind: 'play' as const,
-        generation: item.generation,
-        identity: {
-          petId: command.petId,
-          sessionId: command.sessionId,
-          playbackId: command.playbackId,
-          commandId: command.commandId,
-          appearanceRevision: command.appearanceRevision,
-          rendererGeneration: command.rendererGeneration,
-        },
-        appearanceId: appearance.id,
-        appearanceVersion: appearance.version,
-        name: command.name,
-      }
+      : { kind: 'play' as const, generation: item.generation, identity, appearanceId: appearance.id, appearanceVersion: appearance.version, name: command.name }
     if (!stopping) {
       const lazy = lazyAssetsByProjection.get(item)
       if (lazy !== undefined && !lazy.loaded.has(command.name) && lazy.actionsByName.has(command.name)) {
         void ensureLazyActionLoaded(item, command.name)
           .then((ready) => {
-            if (!ready || !current(item) || commandKey !== key) return
+            if (!current(item) || commandKey !== key) return
+            if (!ready) {
+              commandKey = ''
+              void remote.report({ ...identity, status: 'failed', reason: 'lazy-asset-unavailable' }, lifetime.signal)
+                .catch((error: unknown) => { if (current(item)) onError(error) })
+              return
+            }
             return desktop.command(message)
           })
-          .catch((error: unknown) => { if (current(item)) fail(error) })
+          .catch((error: unknown) => { if (commandKey === key) commandKey = ''; if (current(item)) fail(error) })
         return
       }
     }
@@ -695,6 +710,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const presentIfReady = (item: BridgeProjection): void => {
     if (!current(item) || !item.nativeReady || item.packet === undefined || item.sent) return
     item.sent = true
+    armHandshakeWatchdog(item)
     void desktop.present(item.packet).then(() => { delete item.packet }).catch(async (error: unknown) => {
       delete item.packet
       if (!current(item)) return
@@ -768,6 +784,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       ...(frame.pendingAppearance === null ? { committed: frame } : {}),
     }
     projection = item
+    armHandshakeWatchdog(item)
     syncWork()
     syncBehavior()
     syncDesktopInteraction()
@@ -791,6 +808,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         item.drinkActions = new Set(selectFeedingActionsForTreat(catalog.actions, 'drink').map(action => action.name))
         const loadAsset = (action: Pick<PetDesktopAsset, 'name' | 'role'>): Promise<PetDesktopAsset> =>
           loadAssetCached(item.id, item.version, item.revision, action, item.controller.signal)
+            .then((asset) => { if (current(item) && !item.sent) armHandshakeWatchdog(item); return asset })
         const header = {
           generation: item.generation, requestId: item.requestId, appearanceId: item.id,
           appearanceVersion: item.version, appearanceRevision: item.revision,
@@ -999,6 +1017,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         || event.requestId !== item.requestId || event.appearanceRevision !== item.revision || item.committed === undefined) return
       item.activated = true
       item.activatedAt = Date.now()
+      clearTimeout(item.handshakeTimer); item.handshakeTimer = undefined
       syncedPanicHidden = false
       syncPanicHidden()
       placementCtrl.syncPlacement()
@@ -1030,7 +1049,8 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       sleeping = true; visible = false; speechCtrl.cancelWhisper()
       void (voiceParticipant?.leave(event.generation) ?? voiceCtrl.disposeCall()).catch(onError)
       cancelProjection()
-      await remote.rendererDetached(event.generation, lifetime.signal)
+      try { await remote.rendererDetached(event.generation, lifetime.signal) }
+      catch (error) { if (!cancelled()) { fail(error); void dispose(false).catch(onError) } }
       return
     }
     if (event.type === 'receipt') {

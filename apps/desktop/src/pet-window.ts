@@ -9,7 +9,7 @@ import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { PetDesktopDisplay, PetDesktopHome, PetDesktopLayout, PetDesktopMessage, PetRendererInputState } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { excludeWindowFromCapture } from './capture-exclusion.ts'
 import { applyWin32ToolWindowStyle } from './ghost-spotlight-win32.ts'
-import { PET_IPC, runDesktopTeardown } from './pet-ipc.ts'
+import { PET_IPC, reportDesktopMainFallback, runDesktopTeardown } from './pet-ipc.ts'
 import {
   convertPhysicalRectToDip, createExternalDragButtonProbe, createSystemWin32ForegroundProbe,
   doesForegroundWindowOverlap, readNativeWindowHandle, type ForegroundWindowInfo,
@@ -98,6 +98,8 @@ export interface PetWindowHandle {
   setGazeSuppressed?(suppressed: boolean): boolean
   /** 按需开启或关闭系统截屏与录屏排除；仅在 Skydive 活跃或被动穿透期间启用。 */
   setCaptureExcluded?(excluded: boolean): boolean
+  /** 系统锁屏/休眠/RDP 解锁或 GPU 进程重建后恢复视口缓存、光标轮询、命中检测与置顶层级。 */
+  reconcileAfterResume?(): boolean
 }
 
 /**
@@ -116,15 +118,18 @@ const OVERLAY_OUTSIDE_MS = 120
 const OVERLAY_CORRIDOR_MAX_SPAN = 16
 const TOPMOST_REASSERT_MS = 5000
 const WINDOW_SUPERVISOR_POLL_MS = 250
+const DRAG_WATCHDOG_INTERVAL_MS = 150
+const DRAG_WATCHDOG_RELEASE_TICKS = 2
+const POINTER_TICK_WARN_THROTTLE_MS = 30_000
 
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
-let customExternalDragProbe: (() => boolean) | undefined
+let customExternalDragProbe: (() => boolean | undefined) | undefined
 
 let cachedWin32ForegroundProbe: ((w: BrowserWindow, ex?: (hwnd: bigint) => boolean) => ForegroundWindowInfo | null) | null | undefined
 let customForegroundWindowProbe: (() => ForegroundWindowInfo | null) | undefined
 
-/** 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复，生产默认走 Win32 GetAsyncKeyState）。 */
-export function setExternalDragButtonProbeForTest(probe?: () => boolean): void {
+/** 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复与拖拽释放看门狗，生产默认走 Win32 GetAsyncKeyState）。 */
+export function setExternalDragButtonProbeForTest(probe?: () => boolean | undefined): void {
   customExternalDragProbe = probe
 }
 
@@ -164,19 +169,29 @@ function readForegroundWindowInfo(
   }
 }
 
-function isExternalDragButtonDown(): boolean {
-  if (customExternalDragProbe !== undefined) return customExternalDragProbe()
-  if (process.env.VITEST !== undefined || process.platform !== 'win32') return false
-  if (cachedWin32ButtonProbe === undefined) {
-    try { cachedWin32ButtonProbe = createExternalDragButtonProbe(loadWin32Koffi) } catch { cachedWin32ButtonProbe = null }
+function readExternalDragButtonDown(): boolean | undefined {
+  if (customExternalDragProbe !== undefined) {
+    try { return customExternalDragProbe() } catch (error: unknown) {
+      reportDesktopMainFallback('pet-window-button-probe', error, true); return undefined
+    }
   }
-  if (cachedWin32ButtonProbe === null) return false
-  try { return cachedWin32ButtonProbe() } catch { return false }
+  if (process.env.VITEST !== undefined || process.platform !== 'win32') return undefined
+  if (cachedWin32ButtonProbe === undefined) {
+    try { cachedWin32ButtonProbe = createExternalDragButtonProbe(loadWin32Koffi) }
+    catch (error: unknown) { reportDesktopMainFallback('pet-window-button-probe-init', error, true); cachedWin32ButtonProbe = null }
+  }
+  if (cachedWin32ButtonProbe === null) return undefined
+  try { return cachedWin32ButtonProbe() } catch (error: unknown) {
+    reportDesktopMainFallback('pet-window-button-probe', error, true); return undefined
+  }
 }
+
+function isExternalDragButtonDown(): boolean { return readExternalDragButtonDown() === true }
 
 interface ScheduledPointerWindow {
   readonly ownerSetInterval: typeof setInterval
-  readonly isEligible: () => boolean
+  readonly shouldSchedule: () => boolean
+  readonly canTick: () => boolean
   readonly tick: () => void
 }
 
@@ -184,6 +199,14 @@ const activePointerWindows = new Set<ScheduledPointerWindow>()
 let sharedPointerTimer: ReturnType<typeof setInterval> | undefined
 let sharedTimerSetInterval: typeof setInterval | undefined
 let sharedTimerClearInterval: typeof clearInterval | undefined
+let lastPointerTickWarnMs = Number.NEGATIVE_INFINITY
+
+function warnThrottledPointerTickError(scope: string, error: unknown): void {
+  const now = Date.now()
+  if (now >= lastPointerTickWarnMs && now - lastPointerTickWarnMs < POINTER_TICK_WARN_THROTTLE_MS) return
+  lastPointerTickWarnMs = now
+  console.warn(`pet: ${scope} failed`, error instanceof Error ? error.name : typeof error)
+}
 
 function stopSharedTimer(clearFn: typeof clearInterval | undefined): void {
   if (sharedPointerTimer === undefined) return
@@ -203,7 +226,9 @@ function reconcileSharedPointerTimer(skipEntry?: ScheduledPointerWindow): void {
     stopSharedTimer(sharedTimerClearInterval)
   }
   for (const entry of [...activePointerWindows]) {
-    if (entry.ownerSetInterval !== currentSetInterval || (entry !== skipEntry && !entry.isEligible())) activePointerWindows.delete(entry)
+    if (entry.ownerSetInterval !== currentSetInterval || (entry !== skipEntry && !entry.shouldSchedule())) {
+      activePointerWindows.delete(entry)
+    }
   }
   if (activePointerWindows.size === 0) {
     stopSharedTimer(sharedTimerClearInterval ?? currentClearInterval)
@@ -214,12 +239,17 @@ function reconcileSharedPointerTimer(skipEntry?: ScheduledPointerWindow): void {
   sharedTimerClearInterval = currentClearInterval
   const timer = currentSetInterval(() => {
     for (const entry of [...activePointerWindows]) {
-      if (!entry.isEligible()) {
+      if (!entry.shouldSchedule()) {
         activePointerWindows.delete(entry)
         continue
       }
-      entry.tick()
-      if (!entry.isEligible()) activePointerWindows.delete(entry)
+      try {
+        if (!entry.canTick()) continue
+        entry.tick()
+      } catch (error: unknown) {
+        warnThrottledPointerTickError('pointer tick', error)
+      }
+      if (!entry.shouldSchedule()) activePointerWindows.delete(entry)
     }
     if (activePointerWindows.size === 0) reconcileSharedPointerTimer()
   }, POINTER_INTERVAL_MS)
@@ -493,7 +523,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const pointerEntry: ScheduledPointerWindow = {
     ownerSetInterval: globalThis.setInterval,
-    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && window.isVisible() && !isMinimized(),
+    shouldSchedule: () => alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && (loaded || window.isVisible()),
+    canTick: () => window.isVisible() && !isMinimized(),
     tick: () => {
       syncInput(false)
       const yielded = syncWindowSupervisor()
@@ -504,10 +535,38 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       }
     },
   }
-  const syncPointerSchedule = (eligibleOverride?: boolean): void => {
-    if (eligibleOverride ?? pointerEntry.isEligible()) activePointerWindows.add(pointerEntry)
+  const syncPointerSchedule = (scheduledOverride?: boolean): void => {
+    if (scheduledOverride ?? pointerEntry.shouldSchedule()) activePointerWindows.add(pointerEntry)
     else activePointerWindows.delete(pointerEntry)
     reconcileSharedPointerTimer(pointerEntry)
+  }
+  let dragWatchdogTimer: ReturnType<typeof setInterval> | undefined
+  let dragReleasedTicks = 0
+  const stopDragWatchdog = (): void => {
+    dragReleasedTicks = 0
+    if (dragWatchdogTimer === undefined) return
+    const timer = dragWatchdogTimer
+    dragWatchdogTimer = undefined
+    clearInterval(timer)
+  }
+  const startDragWatchdog = (): void => {
+    if (dragWatchdogTimer !== undefined || !alive()) return
+    dragReleasedTicks = 0
+    const timer = setInterval(() => {
+      if (!alive() || !inputState.dragging) { stopDragWatchdog(); return }
+      const down = readExternalDragButtonDown()
+      if (down !== false) { dragReleasedTicks = 0; return }
+      dragReleasedTicks += 1
+      if (dragReleasedTicks < DRAG_WATCHDOG_RELEASE_TICKS) return
+      stopDragWatchdog()
+      inputState = { ...inputState, dragging: false, interactive: false }
+      inputSyncRevision += 1
+      syncWindowSupervisor(true)
+      syncPointerSchedule()
+      syncInput()
+    }, DRAG_WATCHDOG_INTERVAL_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    dragWatchdogTimer = timer
   }
   const onScheduleEvent = (): void => { syncPointerSchedule() }
   const visibilityRequested = (): boolean => wantsVisible
@@ -516,9 +575,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (alive() && loaded && wantsVisible && (!window.isVisible() || minimized)) {
       if (minimized && typeof window.restore === 'function') window.restore()
       window.showInactive()
-      const eligible = pointerEntry.isEligible()
-      syncPointerSchedule(eligible)
-      syncInput(eligible ? false : undefined)
+      const scheduled = pointerEntry.shouldSchedule()
+      const canTick = scheduled && pointerEntry.canTick()
+      syncPointerSchedule(scheduled)
+      syncInput(canTick ? false : undefined)
       if (alive() && visibilityRequested() && window.isVisible()) reassertTopmost()
     }
   }
@@ -542,6 +602,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (disposed) return
     disposed = true
     wantsVisible = false
+    stopDragWatchdog()
     activePointerWindows.delete(pointerEntry)
     reconcileSharedPointerTimer()
     if (!window.isDestroyed()) {
@@ -643,6 +704,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     const suppressed = inputSuppressed()
     if (suppressed === wasSuppressed) return
     if (suppressed) {
+      stopDragWatchdog()
+      if (inputState.dragging) inputState = { ...inputState, dragging: false }
       if (inputState.menuOpen || inputState.panelOpen === true) { overlayCancelled = 'none'; cancelOverlay(true) }
       syncFocusable(false)
       externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
@@ -730,10 +793,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         syncPointerSchedule()
       } else {
         inputSyncRevision += 1
-        const eligible = pointerEntry.isEligible()
-        syncPointerSchedule(eligible)
+        const scheduled = pointerEntry.shouldSchedule()
+        const canTick = scheduled && pointerEntry.canTick()
+        syncPointerSchedule(scheduled)
         if (window.isVisible()) {
-          syncInput(eligible ? false : undefined)
+          syncInput(canTick ? false : undefined)
           if (!syncWindowSupervisor(true)) reassertTopmost()
         }
       }
@@ -767,6 +831,27 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       if (applied) captureExcluded = excluded
       return applied
     },
+    reconcileAfterResume: () => {
+      if (!alive()) return false
+      invalidateViewport()
+      lastPolledCursorX = Number.NaN
+      lastPolledCursorY = Number.NaN
+      lastTopmostAssertMs = 0
+      if (wantsVisible && loaded) {
+        if (isMinimized() && typeof window.restore === 'function') window.restore()
+        if (!window.isVisible()) window.showInactive()
+      }
+      syncPointerSchedule()
+      if (wantsVisible && window.isVisible()) {
+        try {
+          syncInput()
+        } catch (error: unknown) {
+          console.warn('pet: resume input sync failed', error instanceof Error ? error.name : typeof error)
+        }
+        if (!syncWindowSupervisor(true)) reassertTopmost()
+      }
+      return true
+    },
     setInputState: (state) => {
       if (!alive()) return false
       if (![state.interactive, state.dragging, state.menuOpen].every(value => typeof value === 'boolean')
@@ -782,6 +867,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         || (state.panelOpen === true) !== wasPanel
       inputState = { ...state }
       inputSyncRevision += 1
+      if (state.dragging && !inputSuppressed()) startDragWatchdog()
+      else stopDragWatchdog()
       if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = 'none' }
       else if ((state.panelOpen === true) !== wasPanel) { overlayCancelled = 'none' }
       if (supervisorStateChanged) syncWindowSupervisor(true)

@@ -9,7 +9,7 @@ import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { PetBridgeOptions } from './desktop-bridge.ts'
 import type { NS } from './locales.ts'
 import { inferChatAffectFromText, inferCompanionMoodAffect } from './schedule.ts'
-import { watchPetWithRetry } from './watch-retry.ts'
+import { watchPetWithRetry, watchPetWithSlowRecovery } from './watch-retry.ts'
 
 export interface AmbientSnapshot {
   readonly resting: 'awake' | 'nap' | 'sleep'
@@ -253,7 +253,9 @@ export function mountCompanionState({
           }
           void (async () => {
             try {
-              for await (const frame of watchPetWithRetry(watchFresh, controller.signal, 'Companion expression watch ended')) {
+              for await (const frame of watchPetWithSlowRecovery(watchFresh, controller.signal, 'Companion expression watch ended', {
+                onFastRetriesExhausted: () => { finishExpressionWait() },
+              })) {
                 if (controller.signal.aborted) return
                 clearTimeout(expressionDeadline)
                 const nextMoodLabel = frame.moodLabel?.trim()
@@ -295,7 +297,7 @@ export function mountCompanionState({
         if (watchAmbient !== undefined) {
           void (async () => {
             try {
-              for await (const frame of watchPetWithRetry(watchAmbient, controller.signal, 'Companion ambient watch ended')) {
+              for await (const frame of watchPetWithSlowRecovery(watchAmbient, controller.signal, 'Companion ambient watch ended')) {
                 if (controller.signal.aborted) return
                 const activity = typeof frame.activity === 'string' && frame.activity.trim().length > 0 ? frame.activity.trim() : undefined
                 ambientStore.set({

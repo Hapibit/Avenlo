@@ -3875,7 +3875,7 @@ describe('createBrowserPetCarrier', () => {
       })
 
       // Trigger autonomous walk via idle loop.
-      vi.advanceTimersByTime(33_000)
+      vi.advanceTimersToNextTimer()
       expect(root.dataset.petMotion).toBe('move')
       expect(root.dataset.anchorY).toBe('bottom')
 

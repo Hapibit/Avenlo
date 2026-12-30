@@ -1,6 +1,7 @@
 /** 固定桌宠频道；沙箱preload不能选择任意IPC名称。 */
 export const PET_IPC = {
   claimOwner: 'dsh:pet:claim-owner',
+  ownerRevoked: 'dsh:pet:owner-revoked',
   open: 'dsh:pet:open', hide: 'dsh:pet:hide', present: 'dsh:pet:present',
   preview: 'dsh:pet:preview',
   presentBegin: 'dsh:pet:present-begin', presentAsset: 'dsh:pet:present-asset',

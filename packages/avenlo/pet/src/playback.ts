@@ -9,6 +9,9 @@ import type {
   PlaybackRecord, PlaybackReport, PlaybackStatus, PlaybackStoreOptions, PlaybackWaitResult,
 } from './types.ts'
 
+/** 未终态播放记录的安全超时上限，防止丢失终态回执导致僵尸命令永久滞留。 */
+export const PLAYBACK_NON_TERMINAL_SAFETY_TTL_MS = 120_000
+
 interface Waiter {
   statuses: ReadonlySet<PlaybackStatus>
   resolve: (result: PlaybackWaitResult) => void
@@ -127,6 +130,27 @@ export class PlaybackStore {
   }
 
   /**
+   * 渲染器失活或代次失效时终结命令为 cancelled（`rendererTerminalReported: false`），
+   * 立即唤醒等待者并释放活跃索引，防止旧代次命令永久滞留。
+   * @param lookup - 所属会话与请求。
+   * @param reason - 失活原因（默认 `'renderer-invalidated'`）。
+   * @returns ok 表示已终结，ignored 表示本就处于终态，unknown 表示无此记录。
+   */
+  invalidate(lookup: PlaybackLookup, reason = 'renderer-invalidated'): PlaybackOutcome {
+    this.sweep()
+    const record = this.find(lookup)
+    if (!record) return 'unknown'
+    if (isTerminal(record.status)) return 'ignored'
+    const now = this.now()
+    if (record.cancelRequestedAt === undefined) {
+      record.cancelRequestedAt = now
+      record.cancelReason = reason
+    }
+    this.update(record, 'cancelled', reason, false)
+    return 'ok'
+  }
+
+  /**
    * 等目标状态；不同终态、超时或卸载返回 matched=false，均不改动作状态。
    * @param lookup - 所属会话与单一请求。
    * @param statuses - 非空目标状态集合。
@@ -154,11 +178,18 @@ export class PlaybackStore {
     })
   }
 
-  /** 清理超过显式保留时长的终态及其去重索引；未终态记录仅受容量上限限制。 */
+  /** 清理超过显式保留时长的终态记录，以及超过安全 TTL 的滞留未终态记录。 */
   sweep(): void {
     const now = this.now()
+    const cancelledNonTerminalTtlMs = Math.max(PLAYBACK_NON_TERMINAL_SAFETY_TTL_MS, this.keepMs * 2)
+    const activeNonTerminalTtlMs = Math.max(30 * 60_000, this.keepMs * 2)
     for (const [id, record] of this.records) {
-      if (!isTerminal(record.status) || now - record.updatedAt < this.keepMs) continue
+      const terminal = isTerminal(record.status)
+      const nonTerminalTtlMs = record.cancelRequestedAt !== undefined ? cancelledNonTerminalTtlMs : activeNonTerminalTtlMs
+      if (terminal ? now - record.updatedAt < this.keepMs : now - record.updatedAt < nonTerminalTtlMs) continue
+      if (!terminal && this.activeByPet.get(record.petId) === record.playbackId) {
+        this.activeByPet.delete(record.petId)
+      }
       this.wakeAll(record, true)
       this.records.delete(id)
       const index = this.commands.get(record.sessionId)

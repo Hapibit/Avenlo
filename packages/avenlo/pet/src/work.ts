@@ -5,6 +5,12 @@ export type PetWorkState = (typeof PET_WORK_STATES)[number]
 
 /** 终止态在无新事件时的展示时长；之后回落到其他会话或空闲。 */
 export const WORK_TERMINAL_KEEP_MS = 60_000
+/** 等待确认态在无新事件时的最长展示时长；超时后回落到其他会话或空闲。 */
+export const WORK_WAITING_KEEP_MS = 120_000
+/** 桌面脉冲合成工作态未刷新时的最长展示时长；超时后回落到空闲。 */
+export const WORK_PULSE_KEEP_MS = 180_000
+/** 桌面脉冲合成工作条目的固定会话键。 */
+export const DESKTOP_PULSE_WORK_SESSION_ID = 'avenlo-desktop-pulse'
 /** 任务详情只取一行，避免撑爆气泡；按码点截断。 */
 const WORK_TASK_MAX = 40
 /** 并行会话工作字幕最多保留的活跃会话条数。 */
@@ -229,15 +235,31 @@ export function taskFromTodo(event: unknown): string | null {
 }
 
 /**
+ * 返回单个工作条目的自动过期时长（毫秒）；`undefined` 表示不随时间自动过期。
+ * @param sessionId 会话键。
+ * @param entry 工作状态条目。
+ * @returns 过期窗口时长或 `undefined`。
+ */
+export function workEntryKeepMs(sessionId: string, entry: PetWorkEntry): number | undefined {
+  if (entry.state === 'success' || entry.state === 'error') return WORK_TERMINAL_KEEP_MS
+  if (entry.state === 'waiting') return WORK_WAITING_KEEP_MS
+  if (sessionId === DESKTOP_PULSE_WORK_SESSION_ID && (entry.state === 'working' || entry.state === 'thinking')) {
+    return WORK_PULSE_KEEP_MS
+  }
+  return undefined
+}
+
+/**
  * 多会话仲裁：等待批准 > 失败 > 执行 > 思考 > 本轮结果 > 成功；同级取最近更新。
  * @param entries 每会话条目。
- * @param now 当前时间，用于终止态过期。
+ * @param now 当前时间，用于终止态、超时等待与陈旧脉冲过期。
  * @returns 一个稳定的公开档位；没有活动任务时为 idle。
  */
 export function arbitrateWork(entries: ReadonlyMap<string, PetWorkEntry>, now: number): PetWorkView {
   let best: PetWorkEntry | undefined
-  for (const entry of entries.values()) {
-    if ((entry.state === 'success' || entry.state === 'error') && now - entry.updatedAt > WORK_TERMINAL_KEEP_MS) continue
+  for (const [sessionId, entry] of entries) {
+    const keepMs = workEntryKeepMs(sessionId, entry)
+    if (keepMs !== undefined && now - entry.updatedAt > keepMs) continue
     if (best === undefined || priority[entry.state] > priority[best.state]
       || (priority[entry.state] === priority[best.state] && entry.updatedAt >= best.updatedAt)) best = entry
   }
@@ -247,7 +269,7 @@ export function arbitrateWork(entries: ReadonlyMap<string, PetWorkEntry>, now: n
 /**
  * Collect up to `WORK_SESSIONS_MAX` active/non-expired session work entries ordered by urgency and recency.
  * @param entries Per-session work states keyed by `sessionId`.
- * @param now Current timestamp in ms for terminal-state expiry.
+ * @param now Current timestamp in ms for bounded expiry checks.
  * @returns Ordered list of session work pills for multi-session desktop subtitles.
  */
 export function arbitrateWorkSessions(
@@ -256,7 +278,8 @@ export function arbitrateWorkSessions(
 ): readonly PetWorkSessionItem[] {
   const active: { sessionId: string; entry: PetWorkEntry }[] = []
   for (const [sessionId, entry] of entries) {
-    if ((entry.state === 'success' || entry.state === 'error') && now - entry.updatedAt > WORK_TERMINAL_KEEP_MS) continue
+    const keepMs = workEntryKeepMs(sessionId, entry)
+    if (keepMs !== undefined && now - entry.updatedAt > keepMs) continue
     active.push({ sessionId, entry })
   }
   active.sort((a, b) => {

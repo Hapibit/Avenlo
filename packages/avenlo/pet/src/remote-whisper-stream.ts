@@ -6,7 +6,7 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { SESSION_QUERY_READ_WINDOW_MAX } from '@deepseek-ai/dsh-session-query'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { parsePetId } from './collection.ts'
+import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import {
   checkPetBackgroundLlmPermit, debugPetOptionalError,
   readCompanionAmbient, readCompanionPersonaContext, readPetSessionMemoryLens, recordPetBackgroundLlmUsage,
@@ -87,7 +87,9 @@ export function createWatchViewStream(
     while (true) {
       combined.throwIfAborted()
       const version = readVersion()
-      yield store.view()
+      const view = await store.readPetView(LEGACY_PET_ID, combined)
+      if (view === null) throw new Error('pet: unknown or removed pet')
+      yield view
       await waitChannelChange(observers, readVersion, version, combined)
     }
   })()

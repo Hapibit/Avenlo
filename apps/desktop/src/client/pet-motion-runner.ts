@@ -70,6 +70,11 @@ const SQUASH_ORIGINS: Readonly<Record<'floor' | 'ceiling' | 'left' | 'right', st
 export const WALL_DIZZY_IMPACT_SPEED = 1100
 /** Minimum impact speed (px/s) on floor landing to trigger dizzy bounce feedback. */
 export const FLOOR_DIZZY_IMPACT_SPEED = 1500
+/** Uncaptured drag inactivity recovery watchdog (ms). */
+const DRAG_INACTIVITY_WATCHDOG_MS = 5_000
+/** Short retry delay & cap when `walkReturnTimer` fires during transient motion. */
+const WALK_RETURN_RETRY_MS = 400
+const WALK_RETURN_MAX_RETRIES = 15
 
 /** Whether a flight collision hit exceeds the edge-specific dizzy impact threshold. */
 export const isDizzyImpact = (
@@ -88,6 +93,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
 
   let squashTimer: ReturnType<typeof setTimeout> | undefined
   let walkReturnTimer: ReturnType<typeof setTimeout> | undefined
+  let dragWatchdogTimer: ReturnType<typeof setTimeout> | undefined
   let walkCancelCallback: (() => void) | undefined
   let lastDizzyBounceAt = Number.NEGATIVE_INFINITY
   let lastPublishedMotionKey: string | undefined
@@ -121,9 +127,17 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     if (!notifyCancel) walkCancelCallback = undefined
   }
 
+  const clearDragWatchdog = (): void => {
+    if (dragWatchdogTimer !== undefined) {
+      clearTimeout(dragWatchdogTimer)
+      dragWatchdogTimer = undefined
+    }
+  }
+
   const clearTimers = (): void => {
     if (squashTimer !== undefined) { clearTimeout(squashTimer); squashTimer = undefined }
     clearWalkReturn(false)
+    clearDragWatchdog()
     lastPublishedMotionKey = undefined
     lastCommittedClipShape = undefined
     lastCommittedClipId = undefined
@@ -192,6 +206,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     const motion = shape.motion
     cancelMotionFrame(shape)
     clearWalkReturn(true)
+    clearDragWatchdog()
     shape.motion = undefined
     if (motion?.kind === 'drag') { clearDragTilt(shape, true); setSlingshotLine?.(null) }
     if (motion && motion.kind !== 'move') clearClipAmbient(shape, motion.clipCommandId)
@@ -279,13 +294,14 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     origin?: { x: number; y: number },
     preservedClipCommandId?: string,
   ): boolean => {
-    if (shape.disposed || shape !== getCurrent()) return false
+    if (shape.disposed || shape !== getCurrent() || !Number.isFinite(vx) || !Number.isFinite(vy)) return false
     const box = bodyBox(shape)
     const space = motionSpace(box)
     if (space.areas.length === 0) return false
     const normalScreen = getNormalScreen(), normalWindow = getNormalWindow()
     const x = (origin?.x ?? normalScreen.x) + box.offsetX
     const y = (origin?.y ?? normalScreen.y) + box.offsetY
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false
     cancelMotionFrame(shape)
     let clipCommandId = preservedClipCommandId !== undefined && preservedClipCommandId === shape.ambient
       ? preservedClipCommandId : undefined
@@ -306,66 +322,86 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     resetMotionInputSync(motion.x, motion.y)
     publishMotion()
     console.log(`[avenlo-pet] flight start x=${Math.round(x)} y=${Math.round(y)} vx=${Math.round(vx)} vy=${Math.round(vy)} lock=${lockScreen}`)
+    const settleFlightSafely = (spaceForClamp: ThrowSpace, fallbackX: number, fallbackY: number): void => {
+      const safeX = Number.isFinite(motion.x) ? motion.x : fallbackX
+      const safeY = Number.isFinite(motion.y) ? motion.y : fallbackY
+      const landed = spaceForClamp.areas.length > 0
+        ? clampBoxToSpace(spaceForClamp, safeX, safeY, motion.lockScreen)
+        : { x: safeX, y: safeY }
+      motion.x = Number.isFinite(landed.x) ? landed.x : fallbackX
+      motion.y = Number.isFinite(landed.y) ? landed.y : fallbackY
+      clearMotionInternal(shape, false)
+      moveWindow(shape, motion.x - motion.body.offsetX, motion.y - motion.body.offsetY, motion.width, motion.height)
+      host.onMotionSettled?.()
+      syncInput()
+      resumeAfterMotion(shape, deferredWallReaction)
+    }
     const step = (frameTime: number): void => {
       if (shape.disposed || shape !== getCurrent() || shape.motion !== motion) return
       shape.motionFrame = undefined
-      const dt = Math.min(Math.max((frameTime - motion.last) / 1000, 0), MAX_STEP_DT)
-      motion.last = frameTime
-      const latestDisplays = getDisplays()
-      if (latestDisplays.length === 0 || latestDisplays !== cachedDisplays) {
-        cachedDisplays = latestDisplays
-        cachedSpace = motionSpace(motion.body)
+      const prevX = motion.x
+      const prevY = motion.y
+      try {
+        const safeFrameTime = Number.isFinite(frameTime) ? frameTime : performance.now()
+        const rawDt = (safeFrameTime - motion.last) / 1000
+        const dt = Number.isFinite(rawDt) ? Math.min(Math.max(rawDt, 0), MAX_STEP_DT) : 0
+        motion.last = safeFrameTime
+        const latestDisplays = getDisplays()
+        if (latestDisplays.length === 0 || latestDisplays !== cachedDisplays) {
+          cachedDisplays = latestDisplays
+          cachedSpace = motionSpace(motion.body)
+        }
+        const currentSpace = cachedSpace
+        const physics = toPhysicsParams(shape.behavior.physics)
+        const fallingVy = motion.vy
+        const stepResult = integrateFlightSubsteps(motion, dt, currentSpace, physics, motion.lockScreen)
+        if (!Number.isFinite(stepResult.x) || !Number.isFinite(stepResult.y)
+          || !Number.isFinite(stepResult.vx) || !Number.isFinite(stepResult.vy)) {
+          console.warn('[avenlo-pet] flight step produced non-finite state; aborting flight')
+          settleFlightSafely(currentSpace, prevX, prevY)
+          return
+        }
+        const { anyBounced, strongestHit, floorImpactSpeed, grounded } = stepResult
+        motion.x = stepResult.x; motion.y = stepResult.y; motion.vx = stepResult.vx; motion.vy = stepResult.vy
+        if (anyBounced && shape.behavior.physics.collisionShake && strongestHit !== null && strongestHit.speed >= 500) {
+          motion.shakeUntil = safeFrameTime + 80
+        }
+        const shake = safeFrameTime < motion.shakeUntil ? 3 : 0
+        moveWindow(shape, motion.x - motion.body.offsetX + (Math.random() - 0.5) * shake,
+          motion.y - motion.body.offsetY + (Math.random() - 0.5) * shake, motion.width, motion.height, true)
+        maybeSyncMotionInput(motion.x, motion.y, safeFrameTime)
+        publishMotion()
+        if ((floorImpactSpeed > 0 || (anyBounced && grounded)) && !motion.previousGrounded) {
+          const impact = floorImpactSpeed > 0 ? floorImpactSpeed : fallingVy
+          startSquash(shape, landingSquash(impact), 'floor')
+          onBounceSound?.('floor', impact)
+          console.log(`[avenlo-pet] landing y=${Math.round(motion.y)} impact=${Math.round(impact)}`)
+        } else if (anyBounced && strongestHit !== null && strongestHit.edge !== 'floor') {
+          startSquash(shape, landingSquash(strongestHit.speed), strongestHit.edge)
+          onBounceSound?.(strongestHit.edge, strongestHit.speed)
+        }
+        motion.previousGrounded = grounded
+        if (anyBounced && strongestHit !== null && isDizzyImpact(strongestHit) && Date.now() - lastDizzyBounceAt >= 3500) {
+          lastDizzyBounceAt = Date.now()
+          const wallReaction = onWallImpact(strongestHit.speed)
+          applyAffectReaction(shape, wallReaction, { skipClip: true })
+          if (wallReaction.preferredActions.length > 0) deferredWallReaction = wallReaction
+          onWallImpactEmote?.()
+        }
+        if (anyBounced && strongestHit !== null && strongestHit.edge !== 'floor') {
+          console.log(`[avenlo-pet] bounce ${strongestHit.edge} speed=${Math.round(strongestHit.speed)} `
+            + `vx=${Math.round(motion.vx)} vy=${Math.round(motion.vy)}`)
+        }
+        if (stepResult.atRest || safeFrameTime - motion.started > 15000) {
+          settleFlightSafely(currentSpace, prevX, prevY)
+          console.log(`[avenlo-pet] flight rest x=${Math.round(motion.x)} y=${Math.round(motion.y)}`)
+          return
+        }
+        shape.motionFrame = view.requestAnimationFrame(step)
+      } catch (error: unknown) {
+        console.warn('[avenlo-pet] flight step failed; recovering motion', error instanceof Error ? error.message : String(error))
+        settleFlightSafely(cachedSpace, prevX, prevY)
       }
-      const currentSpace = cachedSpace
-      const physics = toPhysicsParams(shape.behavior.physics)
-      const fallingVy = motion.vy
-      const stepResult = integrateFlightSubsteps(motion, dt, currentSpace, physics, motion.lockScreen)
-      const { anyBounced, strongestHit, floorImpactSpeed, grounded } = stepResult
-      motion.x = stepResult.x; motion.y = stepResult.y; motion.vx = stepResult.vx; motion.vy = stepResult.vy
-      if (anyBounced && shape.behavior.physics.collisionShake && strongestHit !== null && strongestHit.speed >= 500) {
-        motion.shakeUntil = frameTime + 80
-      }
-      const shake = frameTime < motion.shakeUntil ? 3 : 0
-      moveWindow(shape, motion.x - motion.body.offsetX + (Math.random() - 0.5) * shake,
-        motion.y - motion.body.offsetY + (Math.random() - 0.5) * shake, motion.width, motion.height, true)
-      maybeSyncMotionInput(motion.x, motion.y, frameTime)
-      publishMotion()
-      if ((floorImpactSpeed > 0 || (anyBounced && grounded)) && !motion.previousGrounded) {
-        const impact = floorImpactSpeed > 0 ? floorImpactSpeed : fallingVy
-        startSquash(shape, landingSquash(impact), 'floor')
-        onBounceSound?.('floor', impact)
-        console.log(`[avenlo-pet] landing y=${Math.round(motion.y)} impact=${Math.round(impact)}`)
-      } else if (anyBounced && strongestHit !== null && strongestHit.edge !== 'floor') {
-        startSquash(shape, landingSquash(strongestHit.speed), strongestHit.edge)
-        onBounceSound?.(strongestHit.edge, strongestHit.speed)
-      }
-      motion.previousGrounded = grounded
-      if (anyBounced && strongestHit !== null && isDizzyImpact(strongestHit) && Date.now() - lastDizzyBounceAt >= 3500) {
-        lastDizzyBounceAt = Date.now()
-        const wallReaction = onWallImpact(strongestHit.speed)
-        applyAffectReaction(shape, wallReaction, { skipClip: true })
-        if (wallReaction.preferredActions.length > 0) deferredWallReaction = wallReaction
-        onWallImpactEmote?.()
-      }
-      if (anyBounced && strongestHit !== null && strongestHit.edge !== 'floor') {
-        console.log(`[avenlo-pet] bounce ${strongestHit.edge} speed=${Math.round(strongestHit.speed)} `
-          + `vx=${Math.round(motion.vx)} vy=${Math.round(motion.vy)}`)
-      }
-      if (stepResult.atRest || frameTime - motion.started > 15000) {
-        const landed = currentSpace.areas.length > 0
-          ? clampBoxToSpace(currentSpace, motion.x, motion.y, motion.lockScreen)
-          : { x: motion.x, y: motion.y }
-        motion.x = landed.x
-        motion.y = landed.y
-        clearMotionInternal(shape, false)
-        moveWindow(shape, motion.x - motion.body.offsetX, motion.y - motion.body.offsetY, motion.width, motion.height)
-        host.onMotionSettled?.()
-        syncInput()
-        console.log(`[avenlo-pet] flight rest x=${Math.round(motion.x)} y=${Math.round(motion.y)}`)
-        resumeAfterMotion(shape, deferredWallReaction)
-        return
-      }
-      shape.motionFrame = view.requestAnimationFrame(step)
     }
     shape.motionFrame = view.requestAnimationFrame(step)
     return true
@@ -541,13 +577,23 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
           target.onArrive?.()
           if (target.returnAfterMs !== undefined && target.returnAfterMs > 0 && !shape.disposed && shape === getCurrent()) {
             walkCancelCallback = target.onCancel
-            walkReturnTimer = setTimeout(() => {
-              walkReturnTimer = undefined
-              if (shape.disposed || shape !== getCurrent() || shape.sleep !== 'awake' || shape.motion !== undefined) {
-                const cb = walkCancelCallback; walkCancelCallback = undefined; cb?.(); return
-              }
-              runSegment(toX, toY, originX, originY, true)
-            }, target.returnAfterMs)
+            const scheduleReturn = (delayMs: number, retriesLeft: number): void => {
+              walkReturnTimer = setTimeout(() => {
+                walkReturnTimer = undefined
+                if (shape.disposed || shape !== getCurrent() || shape.sleep !== 'awake') {
+                  const cb = walkCancelCallback; walkCancelCallback = undefined; cb?.(); return
+                }
+                if (shape.motion !== undefined) {
+                  if (retriesLeft > 0) {
+                    scheduleReturn(WALK_RETURN_RETRY_MS, retriesLeft - 1)
+                    return
+                  }
+                  const cb = walkCancelCallback; walkCancelCallback = undefined; cb?.(); return
+                }
+                runSegment(toX, toY, originX, originY, true)
+              }, delayMs)
+            }
+            scheduleReturn(target.returnAfterMs, WALK_RETURN_MAX_RETRIES)
           } else { resumeAfterMotion(shape) }
         } else {
           target.onReturn?.()
@@ -704,7 +750,12 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       if (shouldResume) resumeAfterMotion(shape)
     }
     if (cancelled || wasDragging) shape.lastPressAt = 0
-    if (!wasDragging) { finalize(false); return }
+    if (!wasDragging) {
+      const stalled = shape.ambient === undefined && shape.timer === undefined
+        && (shape.commands?.size ?? 0) === 0 && shape.sleep === 'awake'
+      finalize(stalled)
+      return
+    }
     shape.justDraggedUntil = now + JUST_DRAGGED_MS
     if (cancelled) { finalize(true); return }
     let velocity: { vx: number; vy: number } | null
@@ -738,6 +789,15 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     finalize(true)
   }
 
+  const armDragInactivityWatchdog = (shape: TShape, motion: Extract<Motion, { kind: 'drag' }>): void => {
+    clearDragWatchdog()
+    dragWatchdogTimer = setTimeout(() => {
+      dragWatchdogTimer = undefined
+      if (shape.disposed || shape !== getCurrent() || shape.motion !== motion) return
+      finishDrag(shape, true, () => {})
+    }, DRAG_INACTIVITY_WATCHDOG_MS)
+  }
+
   const beginDragPress = (shape: TShape, event: MouseEvent, onPointerCaptured: (id: number) => void): void => {
     if (shape.motion !== undefined) stopMotion(shape)
     const now = performance.now(), sling = now - shape.lastPressAt < SLINGSHOT_DOUBLE_MS
@@ -745,22 +805,30 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     const metrics = bodyBox(shape), currentScreen = getCurrentScreen?.() ?? getNormalScreen(), normalWindow = getNormalWindow()
     const pointerId = 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined
     const dpr = Number.isFinite(view.devicePixelRatio) && view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
-    shape.motion = {
+    const motion: Extract<Motion, { kind: 'drag' }> = {
       kind: 'drag', dragging: false, clipCommandId: undefined, startScreenX: event.screenX, startScreenY: event.screenY,
       startWindowX: currentScreen.x, startWindowY: currentScreen.y, x: currentScreen.x, y: currentScreen.y,
       targetX: currentScreen.x, targetY: currentScreen.y, vx: 0, vy: 0, tiltDeg: 0, last: now, trail: [],
       sling, anchorX: currentScreen.x + metrics.offsetX + metrics.width / 2,
-      anchorY: currentScreen.y + metrics.offsetY + metrics.height / 2, pointerId, width: normalWindow.width, height: normalWindow.height,
+      anchorY: currentScreen.y + metrics.offsetY + metrics.height / 2, pointerId, pointerCaptured: false,
+      width: normalWindow.width, height: normalWindow.height,
       bodyMetrics: metrics, lastScreenX: event.screenX, lastScreenY: event.screenY, lastMoveAt: now, lastDpr: dpr,
       pointerX: event.screenX, pointerY: event.screenY,
     }
+    shape.motion = motion
     publishMotion()
     if (pointerId !== undefined && typeof body.setPointerCapture === 'function') {
-      runPetClientBestEffort('motion-set-pointer-capture', () => { body.setPointerCapture(pointerId); onPointerCaptured(pointerId) })
+      runPetClientBestEffort('motion-set-pointer-capture', () => {
+        body.setPointerCapture(pointerId)
+        motion.pointerCaptured = true
+        onPointerCaptured(pointerId)
+      })
     }
+    if (motion.pointerCaptured !== true) armDragInactivityWatchdog(shape, motion)
   }
 
   const stepDragPointerMove = (shape: TShape, motion: Extract<Motion, { kind: 'drag' }>, event: MouseEvent): void => {
+    if (motion.pointerCaptured !== true) armDragInactivityWatchdog(shape, motion)
     const now = performance.now()
     const filtered = filterDragPointerStep(motion, {
       screenX: event.screenX,
