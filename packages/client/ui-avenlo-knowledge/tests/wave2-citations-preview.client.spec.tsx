@@ -18,6 +18,7 @@ import * as knowledgeUi from '../src/client/index.ts'
 import { CitationPreviewModal } from '../src/client/CitationPreviewModal.tsx'
 import { createEmbeddingSettings, type KnowledgeProfileConfig } from '../src/client/embedding-settings.ts'
 import { KnowledgeCitations, KnowledgeTurnCitations } from '../src/client/KnowledgeCitations.tsx'
+import { fetchVerifyAnswerCitations } from '../src/client/knowledge-citation.ts'
 import { KnowledgeIndexSearch } from '../src/client/KnowledgeIndexSearch.tsx'
 import { KnowledgeSettings } from '../src/client/KnowledgeSettingsPage.tsx'
 import { createOcrSettings } from '../src/client/ocr-settings.ts'
@@ -811,6 +812,127 @@ describe('Knowledge Base 2.0 Wave 2 citations modal and search UI fixes', () => 
     } finally {
       await fiber.dispose()
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('renders subtle verified and unverified answer citation check badges and validates fetchVerifyAnswerCitations payloads', async () => {
+    const sid = SessionId('sess-verify-badge')
+    const workspace = workspacesFor(sid, '/ws/verify', 'ws-verify')
+    const toolBlock: ToolCallBlock = {
+      kind: 'tool-result',
+      seq: 2,
+      time: 0,
+      callId: 'kb-search-1',
+      name: 'avenlo_kb_search',
+      args: PartialArguments.EMPTY,
+      call: { name: 'avenlo_kb_search', argsRaw: '{}' },
+      callTime: 0,
+      isError: false,
+      subCalls: [],
+      content: [{ type: 'text', text: '{}' }],
+      meta: {},
+    }
+    const snapshot: ChatSnapshot = {
+      ...EMPTY_CHAT_SNAPSHOT,
+      nodes: {
+        ...EMPTY_CHAT_SNAPSHOT.nodes,
+        turnDataSource<K extends ChatNodeKind>(_turn: number, kind: K) {
+          return {
+            getSnapshot: () => (kind === 'tool-call' ? [{ root: toolBlock }] as ChatNode<K>['data'][] : []),
+            subscribe: () => () => {},
+          }
+        },
+      },
+    }
+    const verifyAnswerCitations = vi.fn<NonNullable<TurnProps['verifyAnswerCitations']>>()
+      .mockResolvedValueOnce({ verified: true, matchedTokens: ['24%', 'v2.1'], unsupportedTokens: [] })
+      .mockResolvedValueOnce({
+        verified: false,
+        matchedTokens: ['24%'],
+        unsupportedTokens: ['99%', '88%', '77%', '66%', '55%', '44%', '33%'],
+      })
+      .mockResolvedValueOnce(null)
+    const renderOriginal = vi.fn<TurnProps['renderOriginal']>(async () => ({ width: 400, height: 600 }))
+
+    const renderTurn = async (answerText: string, key: string): Promise<void> => {
+      await act(async () => {
+        root?.render(
+          <KnowledgeTurnCitations
+            key={key}
+            t={formatZh}
+            sessionId={sid}
+            seq={4}
+            turn={{
+              turn: 1,
+              status: 'closed',
+              start: undefined,
+              end: undefined,
+              steps: [],
+              data: {
+                get: () => ({
+                  closing: {
+                    status: 'settled',
+                    finalNode: { seq: 4, blocks: [{ kind: 'text', text: answerText }] },
+                  },
+                }),
+              } as never,
+            }}
+            useSession={sessionHook(sid)}
+            useWorkspaces={select => select(workspace)}
+            useChat={select => select(snapshot)}
+            useActiveSession={select => select(sid)}
+            renderOriginal={renderOriginal}
+            verifyAnswerCitations={verifyAnswerCitations}
+          />,
+        )
+      })
+    }
+
+    await renderTurn('增长率为 24%，版本为 v2.1。', 'verified')
+    await vi.waitFor(() => {
+      const badge = container?.querySelector('[data-avenlo-kb-citation-check="verified"]')
+      expect(badge?.textContent).toBe('已核对原件')
+      expect(badge?.getAttribute('title')).toContain('24%')
+    })
+    expect(verifyAnswerCitations).toHaveBeenCalledWith(
+      sid,
+      '增长率为 24%，版本为 v2.1。',
+      1,
+      expect.any(AbortSignal),
+    )
+
+    await renderTurn('增长率为 99%。', 'unverified')
+    await vi.waitFor(() => {
+      const badge = container?.querySelector('[data-avenlo-kb-citation-check="unverified"]')
+      expect(badge?.textContent).toContain('请核查未佐证项：99%、88%、77%、66%、55%、44% 等 +1 项')
+      expect(badge?.getAttribute('title')).toContain('33%')
+    })
+
+    await renderTurn('无缓存原文。', 'null-result')
+    await act(async () => { await Promise.resolve() })
+    expect(container?.querySelector('[data-avenlo-kb-citation-check]')).toBeNull()
+
+    const mockFetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        verified: true,
+        matchedTokens: ['2026'],
+        unsupportedTokens: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ invalid: true }), { status: 200 }))
+    vi.stubGlobal('fetch', mockFetch)
+    try {
+      await expect(fetchVerifyAnswerCitations(sid, '2026', 1, AbortSignal.timeout(5_000))).resolves.toEqual({
+        verified: true,
+        matchedTokens: ['2026'],
+        unsupportedTokens: [],
+      })
+      await expect(fetchVerifyAnswerCitations(sid, '2026', 1, AbortSignal.timeout(5_000))).resolves.toBeNull()
+      expect(mockFetch).toHaveBeenCalledWith(
+        'api/avenlo/knowledge/verify-citations',
+        expect.objectContaining({ method: 'POST', credentials: 'same-origin', cache: 'no-store' }),
+      )
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 })

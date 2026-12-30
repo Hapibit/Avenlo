@@ -120,7 +120,6 @@ export function apply(ctx: Context, cfg: AvenloQqPluginConfig = {}): void {
   let applyDisposed = false
   const disposeTools = attachQqDesktopTools(ctx, {
     chat: runtime.chat,
-    surf: runtime.surf,
     getGatewayStatus: () => runtime.getGatewayStatus(),
     isSilent: () => runtime.isSilent(),
     isDisposed: () => applyDisposed,

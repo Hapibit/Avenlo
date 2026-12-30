@@ -139,18 +139,26 @@ describe('LiveVoiceOwner and LiveClientSession teardown', () => {
     } finally { owner.dispose() }
   })
 
-  it('does not dial another cloud service from an OpenAI-compatible voice configuration', async () => {
+  it('accepts an OpenAI-compatible voice provider configuration for Skydive', async () => {
     const owner = new LiveVoiceOwner()
     vi.mocked(fetchLiveStatus).mockResolvedValueOnce({
-      skydive: true, ready: true, voices: [], defaultVoice: 'Tina', provider: { kind: 'openai-compatible', ready: true },
+      skydive: true, ready: true, voices: [], defaultVoice: 'alloy', provider: { kind: 'openai-compatible', ready: true },
     })
     vi.mocked(startLiveCall).mockClear()
+    vi.mocked(startLiveCall).mockResolvedValueOnce({
+      callToken: 'openai-sky-token-1',
+      callId: 'openai-sky-1',
+      voice: 'alloy',
+      transport: 'aliyun-websocket',
+      audioPath: '/plugins/avenlo-voice/audio?call=openai-sky-token-1',
+      skydive: true,
+      shareScreen: false,
+    })
     try {
       const session = owner.sessionOf('local-only')
-      await session.toggle({ skydive: true })
-      expect(session.snapshot).toMatchObject({ phase: 'idle', errorCode: 'SKYDIVE_REALTIME_REQUIRED' })
-      expect(mocks.audioContextCtorCount).toBe(0)
-      expect(startLiveCall).not.toHaveBeenCalled()
+      await session.toggle({ skydive: true, shareScreen: false })
+      expect(vi.mocked(startLiveCall).mock.lastCall?.[0]).toMatchObject({ skydive: true, shareScreen: false })
+      expect(session.snapshot.errorCode).toBeUndefined()
     } finally { owner.dispose() }
   })
 

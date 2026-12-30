@@ -48,7 +48,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-avenlo-memory` | yes | Avenlo scoped local memory, in-turn evolution and bounded recent notes |
 | `@deepseek-ai/dsh-avenlo-observation` | yes | Avenlo computer observation plugin with split observe/control consent, L0 ambient pulse, UI Automation snapshots, @trycua/cua-driver integration, and settings/revocation Remote |
 | `@deepseek-ai/dsh-avenlo-pet` | yes | Avenlo session-bound desktop pet with reversible file organizer, desktop watcher, proactive/flow-break/inner-state schedulers, personal todos, whispers, and appearance growth |
-| `@deepseek-ai/dsh-avenlo-qq` | yes | Avenlo QQ companion channel with 3-tier MemoryLens isolation, cloud/WASM SILK voice PTT, borderless sticker vault, DeepSeek-V4.1-Flash vision router, and Bilibili/Douyin surfing |
+| `@deepseek-ai/dsh-avenlo-qq` | yes | Avenlo QQ companion channel with 3-tier MemoryLens isolation, cloud/WASM SILK voice PTT, borderless sticker vault, and provider-neutral vision routing |
 | `@deepseek-ai/dsh-avenlo-voice` | yes | Avenlo realtime voice: Aliyun DashScope realtime provider and DSH session delegation. |
 | `@deepseek-ai/dsh-plugin-state` | no | Fiber-owned current domain state projected through logical-model context |
 

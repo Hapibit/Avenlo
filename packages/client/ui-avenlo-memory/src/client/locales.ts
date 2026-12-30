@@ -5,6 +5,7 @@ import { memoryV4Zh, memoryV4En } from './contract/locales/memory-v4.ts'
 import { companionSaveErrZh, companionSaveErrEn } from './contract/locales/companion-save-errors.ts'
 import { memorySettingsStatesZh, memorySettingsStatesEn } from './contract/locales/memory-settings-states.ts'
 import { memoryLocalEndpointZh, memoryLocalEndpointEn } from './contract/locales/memory-local-endpoint.ts'
+import { turnCapsuleZh, turnCapsuleEn } from './turn-capsule-locales.ts'
 /** Locale-owned copy for the lightweight human entry. */
 export const NS = 'avenlo.memory'
 export const zh = {
@@ -44,6 +45,7 @@ export const zh = {
   automaticScope: '按内容确定范围',
   editConflict: '这条记忆已变化，已保留你的编辑。请先取消编辑，再重新更正当前内容。',
   companionNavigation: '搭子', companionDescription: '设置搭子、了解日常状态，并查看和管理记忆。',
+  memoryNavigation: '记忆本',
   vitals: '身体感受', hunger: '饱腹度', thirst: '水分', sleepiness: '精力', simulated: '模拟',
   vitalsUnavailable: '暂未读取到生理状态，请刷新。',
   editPersona: '编辑人设', personaName: '搭子名称', personaDescription: '基础设定', savePersona: '保存人设',
@@ -670,6 +672,7 @@ export const zh = {
   memoryAttributionEdit: '去改掉',
   memoryAttributionOpenAria: '打开记忆簿修改这条记忆',
   memoryAttributionMuteAria: '本次对话暂时忽略：{text}', memoryAttributionUnmuteAria: '恢复本次对话参考：{text}', lifePersonaMissingTitle: '搭子人设尚未初始化', lifePersonaMissingDesc: '先在对话中初始化搭子人设即可查看生活、作息与身体状态；也可以直接前往 QQ 分身进行配置。',
+  ...turnCapsuleZh,
 } as const
 /** Stable keys shared by the memory book dictionaries. */
 export type MemoryKey = keyof typeof zh
@@ -711,6 +714,7 @@ export const en: Record<MemoryKey, string> = {
   automaticScope: 'Choose scope from content',
   editConflict: 'This memory changed. Your edit is kept; cancel editing and start again to use the current version.',
   companionNavigation: 'Companion', companionDescription: 'Configure your companion, follow daily life, and manage memories.',
+  memoryNavigation: 'Memory',
   vitals: 'Body feelings', hunger: 'Satiety', thirst: 'Hydration', sleepiness: 'Energy', simulated: 'Simulated',
   vitalsUnavailable: 'Physiology is unavailable. Refresh to try again.',
   editPersona: 'Edit persona', personaName: 'Companion name', personaDescription: 'Base description', savePersona: 'Save persona',
@@ -1274,7 +1278,7 @@ export const en: Record<MemoryKey, string> = {
   userAddressesSceneCycleAria: 'Switch moment for “{name}”, currently {scene}',
   userAddressesRemoveAria: 'Remove nickname “{name}”',
   userAddressesDuplicateHint: 'This nickname is already in your list',
-  userAddressesTooLongHint: 'Keep each nickname within 32 UTF-8 bytes',
+  userAddressesTooLongHint: 'Keep each nickname within 10 CJK or 32 standard characters',
   userAddressesPreviewEmpty: 'None (natural)',
   userAddressesScenePrefix: 'Moment',
   openCompanionSettings: 'Companion settings', backToCompanion: 'Back to overview',
@@ -1338,6 +1342,7 @@ export const en: Record<MemoryKey, string> = {
   memoryAttributionEdit: 'Edit',
   memoryAttributionOpenAria: 'Open memory book to edit this memory',
   memoryAttributionMuteAria: 'Temporarily ignore in this chat: {text}', memoryAttributionUnmuteAria: 'Restore in this chat: {text}', lifePersonaMissingTitle: 'Companion persona not initialized yet', lifePersonaMissingDesc: 'Initialize your companion persona in chat to view diary, routine, and body state, or go straight to QQ Companion to configure it now.',
+  ...turnCapsuleEn,
 }
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap { 'avenlo.memory': MemoryKey }

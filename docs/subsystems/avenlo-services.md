@@ -826,6 +826,16 @@ Host Remote endpoints allowing the owner UI to inspect status and sync workspace
 
 ```ts cordis-catalog
 /**
+ * Verify a settled assistant reply against retained KB excerpts for an authorized owner Session.
+ * @param sessionId - Owning root Session identifier.
+ * @param answerText - Settled assistant plain-text answer to check against turn evidence.
+ * @param turn - Optional turn index scoping evidence strictly to that turn.
+ * @param signal - Cancellation signal for the RPC invocation.
+ * @returns Grounding verification summary, or `null` when no unexpired KB evidence exists.
+ */
+async verifyAnswerCitations( sessionId: string, answerText: string, turn: number | undefined, signal: AbortSignal, ): Promise<CitationSpanCheckResult | null>
+
+/**
  * Inspect whether the external RAGFlow connection is configured, reachable, and authenticated.
  * @param signal - Abort signal cancelling the RPC.
  * @returns Current RAGFlow connection state snapshot.
@@ -1144,6 +1154,30 @@ async readSourceForSession( sessionId: string, request: SessionSourcePassageRequ
 Types: [WorkspaceId](workspace.md)
 
 Source: [`packages/avenlo/knowledge/src/remote.ts`](../../packages/avenlo/knowledge/src/remote.ts)
+
+<a id="ctxavenlolocalembedding--localonnxembeddingservice"></a>
+
+### `ctx.avenloLocalEmbedding` — `LocalOnnxEmbeddingService`
+
+Cordis service contract exposed at `ctx.avenloLocalEmbedding`.
+
+```ts cordis-catalog
+/**
+ * Check whether the isolated worker script, runtime directory, model, and vocab are all present on disk.
+ * @returns `true` when local ONNX inference can run without errors.
+ */
+isAvailable(): boolean
+
+/**
+ * Compute L2-normalized local embeddings in batches of up to 16 texts without falling back to cloud APIs.
+ * @param texts - Non-empty texts to embed.
+ * @param signal - Optional cancellation signal; aborts propagate cleanly.
+ * @returns Vectors aligned with `texts`, or `{ vectors: null, reason }` when unavailable or timed out.
+ */
+embedTexts(texts: readonly string[], signal?: AbortSignal): Promise<LocalOnnxEmbedResult>
+```
+
+Source: [`packages/avenlo/memory/src/local-onnx-embedding.ts`](../../packages/avenlo/memory/src/local-onnx-embedding.ts)
 
 <a id="ctxavenlomemoryconsolidate--memoryconsolidateservice"></a>
 

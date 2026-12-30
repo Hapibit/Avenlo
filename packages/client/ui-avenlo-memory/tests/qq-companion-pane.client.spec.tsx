@@ -1186,70 +1186,26 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
     })
   })
 
-  it('supports Bilibili QR login (bili_qr_start), QR rendering, and logout (bili_logout) inside the Bilibili surf area', async () => {
+  it('does not render retired Bilibili QR login or logout controls in the QQ companion or ledger tabs', async () => {
     const zhT = createQqTranslator('zh')
     const guestState = makeLoginState({ safetyAcknowledged: true })
-    const qrState = makeLoginState({
-      safetyAcknowledged: true,
-      bili: {
-        loggedIn: false,
-        maskedUid: '',
-        uname: '',
-        phase: 'waiting',
-        qrDataUrl: SAMPLE_QR_SVG,
-        qrKey: 'bili-key-1',
-        error: '',
-      },
-    })
-    const loggedInState = makeLoginState({
-      safetyAcknowledged: true,
-      bili: {
-        loggedIn: true,
-        maskedUid: '98****21',
-        uname: '摸鱼UP',
-        phase: 'ok',
-        qrDataUrl: '',
-        qrKey: '',
-        error: '',
-      },
-    })
-    const performLoginAction = vi.fn(async (input: QqLoginActionInput) => {
-      if (input.action === 'bili_qr_start') return { ok: true as const, value: qrState }
-      if (input.action === 'bili_logout') return { ok: true as const, value: guestState }
-      return { ok: true as const, value: loggedInState }
-    })
+    const performLoginAction = vi.fn(async (_input: QqLoginActionInput) => ({
+      ok: true as const,
+      value: guestState,
+    }))
     const remote = makeRemote({
       getLoginState: vi.fn(async () => ({ ok: true as const, value: guestState })),
       performLoginAction,
     })
 
-    const view = render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    // First-screen QQ login tab stays calm without a separate Bilibili QR card or cross-tab surf clutter.
     expect(screen.queryByRole('button', { name: zhT.login.biliStartQrButton })).toBeNull()
     expect(screen.queryByRole('button', { name: zhT.login.manageBiliLink })).toBeNull()
     fireEvent.click(screen.getByRole('tab', { name: /^动态与群友/u }))
-
-    const startBtn = await screen.findByRole('button', { name: zhT.login.biliStartQrButton })
-    await act(async () => { fireEvent.click(startBtn) })
-    expect(performLoginAction).toHaveBeenCalledWith({ action: 'bili_qr_start' })
-    const biliImg = await screen.findByAltText(zhT.login.biliQrAlt)
-    expect(biliImg.getAttribute('src')).toBe(SAMPLE_QR_SVG)
-    expect(screen.getByText(zhT.login.biliPhaseWaiting)).toBeTruthy()
-    view.unmount()
-
-    // Now render logged-in Bilibili state and verify logout inside ledger tab.
-    const loggedInRemote = makeRemote({
-      getLoginState: vi.fn(async () => ({ ok: true as const, value: loggedInState })),
-      performLoginAction,
-    })
-    render(<QqCompanionPane remote={loggedInRemote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: /^动态与群友/u }))
-    expect(await screen.findByText(zhT.login.biliLoggedInSummary('摸鱼UP', '98****21'))).toBeTruthy()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zhT.login.biliLogoutButton })) })
-    expect(performLoginAction).toHaveBeenCalledWith({ action: 'bili_logout' })
-    expect(screen.getByRole('button', { name: zhT.login.biliStartQrButton })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: zhT.login.biliStartQrButton })).toBeNull()
+    expect(screen.queryByRole('button', { name: zhT.login.biliLogoutButton })).toBeNull()
+    expect(performLoginAction).not.toHaveBeenCalled()
   })
 
   it('auto-polls qq_poll and reloads overview when QQ login transitions to isLogin: true', async () => {
@@ -1389,9 +1345,9 @@ describe('QqLoginCard QR & Managed NapCat wizard', () => {
       await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: enT.login.safetyAckLabel })) })
       expect(screen.getByRole('alert').textContent).toContain(translateQqErrorCode('SAFETY_REQUIRED', 'en'))
 
-      // Switching to Activity & Friends displays the full Bilibili account summary.
+      // Switching to Activity & Friends omits retired Bilibili account summary cleanly.
       fireEvent.click(screen.getByRole('tab', { name: /^Activity & Friends/u }))
-      expect(screen.getByText(enT.login.biliLoggedInSummary('EnUser', '11****22'))).toBeTruthy()
+      expect(screen.queryByText(enT.login.biliLoggedInSummary('EnUser', '11****22'))).toBeNull()
     } finally {
       vi.useRealTimers()
     }
@@ -2477,105 +2433,19 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     expect(screen.getByText(/卖萌 · 早晚安/)).toBeTruthy()
   })
 
-  it('displays Bilibili surf status pills (等待空闲 / 冷却至 HH:MM / 未开启 / 运行中) + last reason and triggers manual surf', async () => {
+  it('keeps surf cooldown formatter pure and omits retired manual video surf triggers from the ledger tab', async () => {
     const zhT = createQqTranslator('zh')
     const baseMorning = new Date(2026, 5, 10, 10, 0).getTime()
     const nextDayMorning = new Date(2026, 5, 11, 10, 5).getTime()
     expect(formatSurfCooldownTime(nextDayMorning, 'zh', baseMorning)).toBe('明日 10:05')
     expect(formatSurfCooldownTime(nextDayMorning, 'en', baseMorning)).toBe('Tomorrow 10:05')
 
-    const futureCooldown = Date.now() + 2 * 60 * 60_000
-    const expectedDeadline = formatSurfCooldownTime(futureCooldown, 'zh', Date.now())
-    const cooldownOv = makeOverview({
-      surfStatus: {
-        enabled: true,
-        pausedUntilMs: futureCooldown,
-        lastSurfAt: 3000,
-        lastReason: 'platform_risk_backoff_active',
-        running: false,
-      },
-    })
-    const view1 = render(
-      <QqCompanionPane
-        remote={makeRemote({ getOverview: vi.fn(async () => ({ ok: true as const, value: cooldownOv })) })}
-        active
-        sampleTabLabel="QQ 分身"
-      />,
-    )
-    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
-    expect(screen.queryByText(zhT.surfStatusCooldown(expectedDeadline))).toBeNull()
-    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
-    expect(screen.getByText(zhT.surfStatusCooldown(expectedDeadline))).toBeTruthy()
-    expect(screen.getByText(zhT.surfLastReason(translateQqErrorCode('platform_risk_backoff_active', 'zh')))).toBeTruthy()
-    const cooldownTriggerBtn = screen.getByRole('button', { name: zhT.surfTriggerButton })
-    expect(cooldownTriggerBtn).toHaveProperty('disabled', true)
-    expect(cooldownTriggerBtn.getAttribute('title')).toContain(expectedDeadline)
-    view1.unmount()
-
-    // Disabled state shows 未开启 on ledger tab and disables 立即逛一次
-    const disabledOv = makeOverview({
-      surfConfig: { ...makeOverview().surfConfig, enabled: false },
-      surfStatus: { enabled: false, pausedUntilMs: null, lastSurfAt: null, lastReason: null, running: false },
-    })
-    const view2 = render(
-      <QqCompanionPane
-        remote={makeRemote({ getOverview: vi.fn(async () => ({ ok: true as const, value: disabledOv })) })}
-        active
-        sampleTabLabel="QQ 分身"
-      />,
-    )
-    await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
-    expect(screen.getByText(zhT.surfStatusDisabled)).toBeTruthy()
-    expect(screen.getByRole('button', { name: zhT.surfTriggerButton })).toHaveProperty('disabled', true)
-    view2.unmount()
-
-    // Waiting-for-idle state allows clicking 立即逛一次 -> shows loading, appends entry & notice
-    let resolveSurf!: (val: Awaited<ReturnType<QqCompanionUiRemote['triggerSurfNow']>>) => void
-    const triggerSurfNow = vi.fn(() => new Promise<Awaited<ReturnType<QqCompanionUiRemote['triggerSurfNow']>>>((resolve) => {
-      resolveSurf = resolve
-    }))
+    const triggerSurfNow = vi.fn()
     render(<QqCompanionPane remote={makeRemote({ triggerSurfNow })} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByRole('tab', { name: zhT.tabLedger(2) })).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(2) }))
-    expect(screen.getByText(zhT.surfStatusWaitingIdle)).toBeTruthy()
-
-    fireEvent.click(screen.getByRole('button', { name: zhT.surfTriggerButton }))
-    expect(triggerSurfNow).toHaveBeenCalledTimes(1)
-    expect(screen.getByText(zhT.surfStatusRunning)).toBeTruthy()
-    expect(screen.getByRole('button', { name: zhT.surfTriggeringButton })).toHaveProperty('disabled', true)
-
-    await act(async () => {
-      resolveSurf({
-        ok: true,
-        value: {
-          surfed: true,
-          reason: 'surfed_popular_bilibili',
-          entry: {
-            id: 's-manual-1',
-            platform: 'bilibili',
-            title: '手动测试逛到的视频',
-            summary: '只看不评的轻松片段',
-            moodTag: 'curious',
-            createdAtMs: 9999,
-            tokensUsed: 64,
-            simulatedSurf: true,
-            publicCommentSent: false,
-          },
-          surfStatus: {
-            enabled: true,
-            pausedUntilMs: null,
-            lastSurfAt: 9999,
-            lastReason: 'surfed_popular_bilibili',
-            running: false,
-          },
-        },
-      })
-      await Promise.resolve()
-    })
-
-    expect(screen.getByText('手动测试逛到的视频')).toBeTruthy()
-    expect(screen.getByRole('status').textContent).toContain('手动测试逛到的视频')
+    expect(screen.queryByRole('button', { name: zhT.surfTriggerButton })).toBeNull()
+    expect(triggerSurfNow).not.toHaveBeenCalled()
   })
 
   it('prevents stale overview readback race on PANIC_TOGGLE_EVENT by awaiting PANIC_TOGGLE_RESULT_SYMBOL and reconciling delayed updates', async () => {

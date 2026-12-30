@@ -2,34 +2,26 @@
  * 桌宠模块跨包可选服务的强类型结构守卫：
  * 彻底消除跨服务动态反射调用（`.call` / `.apply`）与跨包 Cordis TS2717 声明冲突。
  */
-import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import {
+  isAvenloCoreDbPort,
+  isPlainRecord,
+  type AvenloCoreDbPort,
+  type AvenloCoreDomain,
+  type AvenloCoreDomainEvent,
+  type AvenloCoreDomainListener,
+} from '@deepseek-ai/dsh-avenlo-contracts'
+
+export {
+  isAvenloCoreDbPort,
+  type AvenloCoreDbPort,
+  type AvenloCoreDomain,
+  type AvenloCoreDomainEvent,
+  type AvenloCoreDomainListener,
+}
 
 /** 可选 Cordis 服务只读查询接口（与 `Context` 结构兼容，零类型强转）。 */
 export interface OptionalServiceReader {
   get(name: string, strict?: boolean): unknown
-}
-
-/** 跨领域变更事件广播支持的领域名。 */
-export type AvenloCoreDomain = 'memory' | 'companion' | 'pet' | 'commitments' | (string & {})
-
-/** 跨领域变更通知事件载荷。 */
-export interface AvenloCoreDomainEvent {
-  readonly domain: AvenloCoreDomain
-  readonly detail?: Record<string, unknown>
-}
-
-/** 跨领域变更监听回调类型。 */
-export type AvenloCoreDomainListener = (event: AvenloCoreDomainEvent) => void
-
-/** 与 `memory/src/core-db.ts` 的 `AvenloCoreDbService` 方法签名精确对齐的端口接口。 */
-export interface AvenloCoreDbPort {
-  readonly dbPath: string
-  withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T
-  withImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T
-  getSqliteDataVersion(): number
-  notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void
-  subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void
-  close(): void
 }
 
 /** 五态专注等级枚举（与 `companion/src/attention-arbiter-types.ts` 精确对齐）。 */
@@ -243,25 +235,9 @@ export interface DebugLoggerPort {
 
 const REASONING_MODEL_ID_RE = /(?:reasoner|thinking|(?:^|[-:_/.])o[134](?=[-:_/.]|$)|(?:^|[-:_/.])r1(?=[-:_/.]|$)|\bqwq\b)/iu
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** 判断未知值是否满足 {@link AvenloCoreDbPort} 全部必需方法与属性。 */
-export function isAvenloCoreDbPort(value: unknown): value is AvenloCoreDbPort {
-  return isObjectRecord(value)
-    && typeof value['dbPath'] === 'string'
-    && typeof value['withRead'] === 'function'
-    && typeof value['withImmediateTx'] === 'function'
-    && typeof value['getSqliteDataVersion'] === 'function'
-    && typeof value['notifyDomainChanged'] === 'function'
-    && typeof value['subscribeDomainChanged'] === 'function'
-    && typeof value['close'] === 'function'
-}
-
 /** 判断未知值是否满足 {@link AttentionArbiterServicePort} 必需门控方法。 */
 export function isAttentionArbiterServicePort(value: unknown): value is AttentionArbiterServicePort {
-  return isObjectRecord(value)
+  return isPlainRecord(value)
     && typeof value['canEmitAmbient'] === 'function'
     && typeof value['recordAmbientEmitted'] === 'function'
 }
@@ -279,26 +255,26 @@ export function readAttentionArbiterPort(ctx: OptionalServiceReader | undefined)
   return isAttentionArbiterServicePort(gate) ? gate : undefined
 }
 
-function isMemoryContextServicePort(value: unknown): value is MemoryContextServicePort { return isObjectRecord(value) }
+function isMemoryContextServicePort(value: unknown): value is MemoryContextServicePort { return isPlainRecord(value) }
 function isMemoryDigestServicePort(value: unknown): value is MemoryDigestServicePort {
-  return isObjectRecord(value) && typeof value['getPetDigest'] === 'function'
+  return isPlainRecord(value) && typeof value['getPetDigest'] === 'function'
 }
-function isMemoryCueRecorderPort(value: unknown): value is MemoryCueRecorderPort { return isObjectRecord(value) }
-function isCompanionServicePort(value: unknown): value is CompanionServicePort { return isObjectRecord(value) }
-function isCompanionUiServicePort(value: unknown): value is CompanionUiServicePort { return isObjectRecord(value) }
-function isDesktopPulseServicePort(value: unknown): value is DesktopPulseServicePort { return isObjectRecord(value) }
+function isMemoryCueRecorderPort(value: unknown): value is MemoryCueRecorderPort { return isPlainRecord(value) }
+function isCompanionServicePort(value: unknown): value is CompanionServicePort { return isPlainRecord(value) }
+function isCompanionUiServicePort(value: unknown): value is CompanionUiServicePort { return isPlainRecord(value) }
+function isDesktopPulseServicePort(value: unknown): value is DesktopPulseServicePort { return isPlainRecord(value) }
 function isVoicePresenceServicePort(value: unknown): value is VoicePresenceServicePort {
-  return isObjectRecord(value) && typeof value['hasActiveCall'] === 'function'
+  return isPlainRecord(value) && typeof value['hasActiveCall'] === 'function'
 }
 function isKnowledgeUiServicePort(value: unknown): value is KnowledgeUiServicePort {
-  return isObjectRecord(value) && typeof value['importLocalFileForSession'] === 'function'
+  return isPlainRecord(value) && typeof value['importLocalFileForSession'] === 'function'
 }
 function isDefaultModelSelectionPort(value: unknown): value is DefaultModelSelectionPort {
-  return isObjectRecord(value) && typeof value['currentSelection'] === 'function'
+  return isPlainRecord(value) && typeof value['currentSelection'] === 'function'
 }
-function isLlmModelInfoResolverPort(value: unknown): value is LlmModelInfoResolverPort { return isObjectRecord(value) }
+function isLlmModelInfoResolverPort(value: unknown): value is LlmModelInfoResolverPort { return isPlainRecord(value) }
 function isDebugLoggerPort(value: unknown): value is DebugLoggerPort {
-  return isObjectRecord(value) && typeof value['debug'] === 'function'
+  return isPlainRecord(value) && typeof value['debug'] === 'function'
 }
 
 export function readMemoryContextService(ctx: OptionalServiceReader | undefined): MemoryContextServicePort | undefined {
@@ -355,7 +331,7 @@ export function readLlmModelInfoResolver(ctx: OptionalServiceReader | undefined)
 }
 
 export function readDebugLogger(ctx: OptionalServiceReader | undefined): DebugLoggerPort | undefined {
-  if (!isObjectRecord(ctx)) return undefined
+  if (!isPlainRecord(ctx)) return undefined
   const logger = ctx['logger']
   return isDebugLoggerPort(logger) ? logger : undefined
 }
@@ -365,14 +341,14 @@ export function extractReasoningModelCapabilities(info: unknown): {
   readonly hasReasoningCapability: boolean
   readonly reasoningEfforts: readonly string[]
 } {
-  if (!isObjectRecord(info)) return { hasReasoningCapability: false, reasoningEfforts: [] }
+  if (!isPlainRecord(info)) return { hasReasoningCapability: false, reasoningEfforts: [] }
   const reasoning = info['reasoning']
-  if (!isObjectRecord(reasoning)) return { hasReasoningCapability: false, reasoningEfforts: [] }
+  if (!isPlainRecord(reasoning)) return { hasReasoningCapability: false, reasoningEfforts: [] }
   const rawEfforts = reasoning['efforts']
   const efforts: string[] = []
   if (Array.isArray(rawEfforts)) {
     for (const item of rawEfforts) {
-      if (isObjectRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) efforts.push(item['id'].trim())
+      if (isPlainRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) efforts.push(item['id'].trim())
       else if (typeof item === 'string' && item.trim().length > 0) efforts.push(item.trim())
     }
   }

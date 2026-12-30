@@ -9,11 +9,17 @@ export const BAILIAN_EMBEDDING_REGIONS = ['beijing', 'singapore'] as const
 /** Text embedding models available at both supported endpoints. */
 export const BAILIAN_EMBEDDING_MODELS = ['text-embedding-v4', 'qwen3.7-text-embedding'] as const
 
-/** Host profile's explicit retrieval provider choice. */
+/** Host profile's explicit retrieval provider choice exposed in client settings. */
 export const KNOWLEDGE_EMBEDDING_MODES = ['lexical', 'local', 'bailian'] as const
 
-/** Retrieval provider choice saved in the Host profile. */
+/** Retrieval provider choice saved in the Host profile and rendered by client settings. */
 export type KnowledgeEmbeddingMode = typeof KNOWLEDGE_EMBEDDING_MODES[number]
+
+/** Host-side retrieval provider choices, including built-in offline ONNX embeddings. */
+export const KNOWLEDGE_HOST_EMBEDDING_MODES = ['lexical', 'local', 'builtin-local', 'bailian'] as const
+
+/** Host-side retrieval provider choice (superset of UI-selectable modes). */
+export type KnowledgeHostEmbeddingMode = typeof KNOWLEDGE_HOST_EMBEDDING_MODES[number]
 
 /** Persisted consent to use Bailian on the selected registered workspace. */
 export interface BailianEmbeddingSettings {
@@ -690,4 +696,16 @@ export interface CitationPreviewResult {
   readonly highlightEnd: number
   readonly stale: boolean
   readonly currentSha256?: string
+}
+
+/** Deterministic span-level grounding check result returned by `verifyCitationSpans`. */
+export interface CitationSpanCheckResult {
+  /** `true` when every extracted critical value and identifier in `answerText` is supported by `evidenceTexts`. */
+  readonly verified: boolean
+  /** Distinct extracted values and identifiers supported by at least one evidence passage. */
+  readonly matchedTokens: readonly string[]
+  /** Distinct extracted values and identifiers missing from all provided evidence passages. */
+  readonly unsupportedTokens: readonly string[]
+  /** Present and `true` when `answerText` exceeded `MAX_KB_VERIFICATION_ANSWER_CHARS` and could not be checked in full. */
+  readonly truncated?: boolean
 }

@@ -21,6 +21,7 @@ import { DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.
 import {
   assertDesktopSender,
   DESKTOP_IPC,
+  resolveDesktopCompanionEnabled,
   SCHEME,
   type DesktopPetLocaleId,
   type DesktopUpdateState,
@@ -45,7 +46,7 @@ import {
 } from './main-helpers.ts'
 import { registerMainIpcHandlers } from './main-ipc-handlers.ts'
 import { installMainMandatoryPolicy, type MainMandatoryPolicyHandles } from './main-mandatory-policy.ts'
-import { createMainShellChrome, type MainShellChrome } from './main-menu-and-tray.ts'
+import { createMainShellChrome, hasPackagedUpdateSource, type MainShellChrome } from './main-menu-and-tray.ts'
 import { installMainCompanionServices, type MainCompanionServices } from './main-pet-skydive.ts'
 import { createMainRecoveryController } from './main-recovery.ts'
 import { createMainUpdateOrchestrator } from './main-updates.ts'
@@ -372,8 +373,8 @@ async function main(): Promise<void> {
           console.warn('desktop: failed to read analytics preference; defaulting to disabled', error)
           return false
         })
-        if (process.env.VITEST === undefined || process.env.DSH_TEST_ENABLE_CODRIVE_BRIDGE === '1') {
-          companionRef.current?.coDriveBridge.connect(ready.url, cookie)
+        if (companionRef.current?.available === true && (process.env.VITEST === undefined || process.env.DSH_TEST_ENABLE_CODRIVE_BRIDGE === '1')) {
+          void companionRef.current.connectIfHostSupportsObservation(ready.url, cookie).catch((err: unknown) => { console.warn('desktop: observation extension probe failed', err instanceof Error ? err.name : typeof err) })
         }
         if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
         stopAccount?.()
@@ -398,7 +399,7 @@ async function main(): Promise<void> {
         }, (enabled) => { analyticsEnabled = enabled })
       },
       stop: async () => {
-        companionRef.current?.coDriveBridge.disconnect()
+        companionRef.current?.disconnectObservation()
         hostUrl = undefined
         hostCookie = undefined
         analyticsEnabled = false
@@ -538,7 +539,7 @@ async function main(): Promise<void> {
     return startup
   }
 
-  const AVENLO_AUTO_UPDATE_ENABLED = process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1'
+  const AVENLO_AUTO_UPDATE_ENABLED = process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1' || hasPackagedUpdateSource()
   const updates = new DesktopUpdateCoordinator(
     publishUpdate,
     async () => {
@@ -641,6 +642,8 @@ async function main(): Promise<void> {
 
   const petLocale = (): DesktopPetLocaleId => (locale.id === 'zh-CN' ? 'zh' : 'en')
   const companion = installMainCompanionServices({
+    enabled: resolveDesktopCompanionEnabled(process.env),
+    env: process.env,
     getMainWindow: currentMainWindow,
     assertProductSender,
     isSkydiveBlocked: () => quitting || sessionEnding || isMandatory() || shellInstallerOwnsQuit,
@@ -710,7 +713,7 @@ async function main(): Promise<void> {
       platformView.notifyLocaleChanged()
       windowsLanguage = locale.id
       refreshApplicationMenu()
-      companion.syncPetLocales()
+      if (companion.available) companion.syncPetLocales()
     },
     petLocale,
     getChannelState: () => channelState,
@@ -727,13 +730,13 @@ async function main(): Promise<void> {
   }
   const onPowerPause = (reason: 'lock-screen' | 'suspend'): void => {
     if (quitting || shuttingDown) return
-    companion.skydive.suspend()
+    if (companion.available) companion.skydive.suspend()
     if (mainWindowMemoryHygiene !== undefined) mainWindowMemoryHygiene.onSystemPowerPause(reason)
     else void hibernateObservationWorkers(reason)
   }
   const onLockScreen = (): void => { onPowerPause('lock-screen') }
   const onSuspend = (): void => { onPowerPause('suspend') }
-  const onUnlockScreen = (): void => { if (!quitting && !shuttingDown) companion.pet.reconcileAfterResume() }
+  const onUnlockScreen = (): void => { if (!quitting && !shuttingDown && companion.available) companion.pet.reconcileAfterResume() }
   const onResume = (): void => { automaticCheck(); onUnlockScreen() }
   powerMonitor.on('resume', onResume); powerMonitor.on('unlock-screen', onUnlockScreen)
   powerMonitor.on('lock-screen', onLockScreen); powerMonitor.on('suspend', onSuspend)
@@ -836,7 +839,7 @@ async function main(): Promise<void> {
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
-    companion.syncPetLocales()
+    if (companion.available) companion.syncPetLocales()
     await enterWorkspace()
   }
 

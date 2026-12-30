@@ -1,4 +1,5 @@
 /** Validate verified Host citations and fetch immutable originals through the authenticated Host. */
+import type { CitationSpanCheckResult } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 
 /** A PDF page verified by the workspace knowledge plugin. */
@@ -158,4 +159,62 @@ export async function fetchKnowledgeOriginal(
   const data = await response.arrayBuffer()
   signal.throwIfAborted()
   return new Uint8Array(data)
+}
+
+/** Verify settled assistant reply claims against retained turn KB excerpts on the Host. */
+export type VerifyAnswerCitations = (
+  sessionId: string,
+  answerText: string,
+  turn: number,
+  signal: AbortSignal,
+) => Promise<CitationSpanCheckResult | null>
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+/**
+ * Ask the Host to deterministically verify numeric, date, version, and clause tokens in a settled answer
+ * against the KB excerpts retrieved during the same turn.
+ * @param sessionId - Owning root session identifier.
+ * @param answerText - Settled assistant plain-text reply.
+ * @param turn - Zero- or one-based turn index from the chat Turn model.
+ * @param signal - Abort signal cancelling the verification request.
+ * @returns Validated verification summary, or `null` when unavailable or unsupported by the Host.
+ */
+export async function fetchVerifyAnswerCitations(
+  sessionId: string,
+  answerText: string,
+  turn: number,
+  signal: AbortSignal,
+): Promise<CitationSpanCheckResult | null> {
+  const response = await fetch('api/avenlo/knowledge/verify-citations', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId, answerText, turn }),
+    signal,
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    await response.body?.cancel()
+    return null
+  }
+  const payload: unknown = await response.json()
+  signal.throwIfAborted()
+  if (payload === null) return null
+  if (
+    !isPlainRecord(payload)
+    || typeof payload.verified !== 'boolean'
+    || !isStringArray(payload.matchedTokens)
+    || !isStringArray(payload.unsupportedTokens)
+  ) {
+    return null
+  }
+  return {
+    verified: payload.verified,
+    matchedTokens: payload.matchedTokens,
+    unsupportedTokens: payload.unsupportedTokens,
+  }
 }

@@ -21,7 +21,57 @@ export interface PrepareBundledOcrOptions {
   readonly downloadsRoot: string
   /** Optional model download timeout override in milliseconds. */
   readonly timeoutMs?: number
+  /** Opt in to provisioning pinned `bge-small-zh-v1.5` INT8 ONNX + vocab assets (requires valid SHA-256 pins). */
+  readonly includeEmbedding?: boolean
 }
+
+/** Pinned downloadable embedding model artifact definition awaiting or carrying integrity locks. */
+export interface PinnedEmbeddingArtifact {
+  /** Filename saved under `<modelsDest>/bge-small-zh-v1.5/`. */
+  readonly filename: string
+  /** Exact expected byte size, or `null` while integrity pin is pending. */
+  readonly size: number | null
+  /** Expected lowercase 64-hex SHA-256 digest, or `null` while integrity pin is pending. */
+  readonly sha256: string | null
+  /** Ordered download URLs (primary upstream followed by mirror fallbacks). */
+  readonly urls: readonly string[]
+}
+
+/** Options accepted by {@link prepareBundledEmbeddingModels}. */
+export interface PrepareBundledEmbeddingOptions {
+  /** Shared persistent cache root (`BUILD_PATHS.downloads`). */
+  readonly downloadsRoot: string
+  /** Target `<runtimeRoot>/ocr/models` directory; artifacts copy into `bge-small-zh-v1.5/`. */
+  readonly modelsDest: string
+  /** Optional per-file download timeout in milliseconds. */
+  readonly timeoutMs?: number
+  /** Explicitly enable provisioning (also enabled when `AVENLO_BUNDLE_EMBEDDING=1`). */
+  readonly enabled?: boolean
+  /** Optional pinned artifact specs overriding {@link EMBEDDING_MODEL_SPECS}. */
+  readonly artifacts?: readonly PinnedEmbeddingArtifact[]
+}
+
+/** Optional `BAAI/bge-small-zh-v1.5` INT8 ONNX + vocab specs with `hf-mirror.com` fallback. */
+export const EMBEDDING_MODEL_SPECS: readonly PinnedEmbeddingArtifact[] = [
+  {
+    filename: 'bge-small-zh-v1.5-int8.onnx',
+    size: null,
+    sha256: null,
+    urls: [
+      'https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
+      'https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
+    ],
+  },
+  {
+    filename: 'bge-small-zh-v1.5-vocab.txt',
+    size: null,
+    sha256: null,
+    urls: [
+      'https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt',
+      'https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt',
+    ],
+  },
+]
 
 const PINNED_PACKAGES: Readonly<Record<string, string>> = {
   'mupdf': '1.28.0',
@@ -40,6 +90,7 @@ const PINNED_MODELS = {
     sha256: 'a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d',
     urls: [
       'https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx',
+      'https://hf-mirror.com/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx',
     ],
   },
   rec: {
@@ -48,6 +99,7 @@ const PINNED_MODELS = {
     sha256: 'da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092',
     urls: [
       'https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.onnx',
+      'https://hf-mirror.com/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.onnx',
     ],
   },
   dict: {
@@ -56,6 +108,7 @@ const PINNED_MODELS = {
     sha256: '9a5b0e675766282fa1042f6ff7e153b11a3433cf29c053412d27438f11af1920',
     sourceYamlUrls: [
       'https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.yml',
+      'https://hf-mirror.com/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.yml',
     ],
   },
 } as const
@@ -98,6 +151,8 @@ function assertNoSymlinks(directory: string): void {
   }
 }
 
+const GPU_ONLY_ORT_DLLS = ['DirectML.dll', 'dxcompiler.dll', 'dxil.dll'] as const
+
 function trimNonWin64Binaries(modulesDirectory: string): void {
   rmSync(join(modulesDirectory, '.bin'), { recursive: true, force: true })
 
@@ -114,8 +169,14 @@ function trimNonWin64Binaries(modulesDirectory: string): void {
           continue
         }
         for (const arch of readdirSync(platDir, { withFileTypes: true })) {
-          if (arch.isDirectory() && arch.name !== 'x64') {
+          if (!arch.isDirectory()) continue
+          if (arch.name !== 'x64') {
             rmSync(join(platDir, arch.name), { recursive: true, force: true })
+            continue
+          }
+          // Bundled OCR runs strictly on the CPU execution provider; omit unused DirectML/DXC binaries.
+          for (const dll of GPU_ONLY_ORT_DLLS) {
+            rmSync(join(platDir, arch.name, dll), { force: true })
           }
         }
       }
@@ -155,7 +216,9 @@ function ensureCachedRuntime(cacheRuntimeDir: string): void {
   if (existsSync(readyMarker) && existsSync(join(cacheRuntimeDir, 'node_modules'))) {
     try {
       if (readFileSync(readyMarker, 'utf8') === expectedMarker) {
-        verifyInstalledRuntimePackages(join(cacheRuntimeDir, 'node_modules'))
+        const cachedModules = join(cacheRuntimeDir, 'node_modules')
+        trimNonWin64Binaries(cachedModules)
+        verifyInstalledRuntimePackages(cachedModules)
         return
       }
     } catch (_error) {
@@ -192,17 +255,21 @@ function ensureCachedRuntime(cacheRuntimeDir: string): void {
   writeFileSync(readyMarker, expectedMarker, 'utf8')
 }
 
-async function downloadVerifiedBinary(
-  filename: string,
-  urls: readonly string[],
-  expectedSize: number,
-  expectedSha256: string,
-  destination: string,
-  timeoutMs: number,
-): Promise<void> {
+interface VerifiedAssetSpec {
+  readonly filename: string
+  readonly urls: readonly string[]
+  readonly size: number
+  readonly sha256: string
+  readonly destination: string
+  readonly timeoutMs: number
+  readonly transform?: (rawBytes: Buffer, url: string) => Buffer
+}
+
+async function ensureVerifiedAssetFile(spec: VerifiedAssetSpec): Promise<void> {
+  const { filename, urls, size, sha256, destination, timeoutMs, transform } = spec
   if (existsSync(destination)) {
     const stat = statSync(destination)
-    if (stat.isFile() && stat.size === expectedSize && sha256Hex(readFileSync(destination)) === expectedSha256) {
+    if (stat.isFile() && stat.size === size && sha256Hex(readFileSync(destination)) === sha256) {
       return
     }
     rmSync(destination, { force: true })
@@ -213,13 +280,14 @@ async function downloadVerifiedBinary(
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
       if (!response.ok) throw new Error(`HTTP ${String(response.status)} downloading ${url}`)
-      const bytes = Buffer.from(await response.arrayBuffer())
-      if (bytes.byteLength !== expectedSize) {
-        throw new Error(`size mismatch for ${filename}: expected ${String(expectedSize)}, got ${String(bytes.byteLength)}`)
+      const rawBytes = Buffer.from(await response.arrayBuffer())
+      const bytes = transform === undefined ? rawBytes : transform(rawBytes, url)
+      if (bytes.byteLength !== size) {
+        throw new Error(`size mismatch for ${filename}: expected ${String(size)}, got ${String(bytes.byteLength)}`)
       }
       const actualSha = sha256Hex(bytes)
-      if (actualSha !== expectedSha256) {
-        throw new Error(`sha256 mismatch for ${filename}: expected ${expectedSha256}, got ${actualSha}`)
+      if (actualSha !== sha256) {
+        throw new Error(`sha256 mismatch for ${filename}: expected ${sha256}, got ${actualSha}`)
       }
       const temporary = join(dirname(destination), `.${filename}.${randomUUID()}.tmp`)
       try {
@@ -233,74 +301,49 @@ async function downloadVerifiedBinary(
       lastError = error
     }
   }
-  throw new Error(`bundled ocr: failed to provision ${filename}: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+  const detail = lastError instanceof Error ? lastError.message : String(lastError)
+  throw new Error(`bundled ocr: failed to provision ${filename}: ${detail}`)
 }
 
-async function provisionVerifiedDictionary(destination: string, timeoutMs: number): Promise<void> {
-  const { filename, size, sha256, sourceYamlUrls } = PINNED_MODELS.dict
-  if (existsSync(destination)) {
-    const stat = statSync(destination)
-    if (stat.isFile() && stat.size === size && sha256Hex(readFileSync(destination)) === sha256) {
-      return
-    }
-    rmSync(destination, { force: true })
+function extractDictionaryBytes(rawBytes: Buffer, url: string): Buffer {
+  const ymlText = new TextDecoder('utf-8').decode(rawBytes)
+  const parsed = yaml.load(ymlText) as { PostProcess?: { character_dict?: unknown } } | null | undefined
+  const charDict = parsed?.PostProcess?.character_dict
+  if (!Array.isArray(charDict) || charDict.some(item => typeof item !== 'string')) {
+    throw new Error(`invalid PostProcess.character_dict structure in ${url}`)
   }
-
-  let lastError: unknown
-  for (const url of sourceYamlUrls) {
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)} downloading ${url}`)
-      const ymlText = await response.text()
-      const parsed = yaml.load(ymlText) as { PostProcess?: { character_dict?: unknown } } | null | undefined
-      const charDict = parsed?.PostProcess?.character_dict
-      if (!Array.isArray(charDict) || charDict.some(item => typeof item !== 'string')) {
-        throw new Error(`invalid PostProcess.character_dict structure in ${url}`)
-      }
-      // Appending trailing space matches PP-OCRv5 CTC 18385-class decoding (ppu-paddle-ocr prepends blank at index 0).
-      const dictBytes = Buffer.from([...charDict, ' '].join('\n'), 'utf8')
-      if (dictBytes.byteLength !== size) {
-        throw new Error(`size mismatch for ${filename}: expected ${String(size)}, got ${String(dictBytes.byteLength)}`)
-      }
-      const actualSha = sha256Hex(dictBytes)
-      if (actualSha !== sha256) {
-        throw new Error(`sha256 mismatch for ${filename}: expected ${sha256}, got ${actualSha}`)
-      }
-      const temporary = join(dirname(destination), `.${filename}.${randomUUID()}.tmp`)
-      try {
-        writeFileSync(temporary, dictBytes)
-        renameSync(temporary, destination)
-      } finally {
-        rmSync(temporary, { force: true })
-      }
-      return
-    } catch (error) {
-      lastError = error
-    }
-  }
-  throw new Error(`bundled ocr: failed to provision ${filename}: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+  // Appending trailing space matches PP-OCRv5 CTC 18385-class decoding (ppu-paddle-ocr prepends blank at index 0).
+  return Buffer.from([...charDict, ' '].join('\n'), 'utf8')
 }
 
 async function ensureCachedModels(cacheModelsDir: string, timeoutMs: number): Promise<void> {
   mkdirSync(cacheModelsDir, { recursive: true })
   await Promise.all([
-    downloadVerifiedBinary(
-      PINNED_MODELS.det.filename,
-      PINNED_MODELS.det.urls,
-      PINNED_MODELS.det.size,
-      PINNED_MODELS.det.sha256,
-      join(cacheModelsDir, PINNED_MODELS.det.filename),
+    ensureVerifiedAssetFile({
+      filename: PINNED_MODELS.det.filename,
+      urls: PINNED_MODELS.det.urls,
+      size: PINNED_MODELS.det.size,
+      sha256: PINNED_MODELS.det.sha256,
+      destination: join(cacheModelsDir, PINNED_MODELS.det.filename),
       timeoutMs,
-    ),
-    downloadVerifiedBinary(
-      PINNED_MODELS.rec.filename,
-      PINNED_MODELS.rec.urls,
-      PINNED_MODELS.rec.size,
-      PINNED_MODELS.rec.sha256,
-      join(cacheModelsDir, PINNED_MODELS.rec.filename),
+    }),
+    ensureVerifiedAssetFile({
+      filename: PINNED_MODELS.rec.filename,
+      urls: PINNED_MODELS.rec.urls,
+      size: PINNED_MODELS.rec.size,
+      sha256: PINNED_MODELS.rec.sha256,
+      destination: join(cacheModelsDir, PINNED_MODELS.rec.filename),
       timeoutMs,
-    ),
-    provisionVerifiedDictionary(join(cacheModelsDir, PINNED_MODELS.dict.filename), timeoutMs),
+    }),
+    ensureVerifiedAssetFile({
+      filename: PINNED_MODELS.dict.filename,
+      urls: PINNED_MODELS.dict.sourceYamlUrls,
+      size: PINNED_MODELS.dict.size,
+      sha256: PINNED_MODELS.dict.sha256,
+      destination: join(cacheModelsDir, PINNED_MODELS.dict.filename),
+      timeoutMs,
+      transform: extractDictionaryBytes,
+    }),
   ])
 }
 
@@ -353,6 +396,79 @@ async function diagnosePreparedOcr(runtimeDirectory: string, modelDirectory: str
   }
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/u
+
+function hasValidArtifactPin(artifact: PinnedEmbeddingArtifact): artifact is PinnedEmbeddingArtifact & {
+  readonly size: number
+  readonly sha256: string
+} {
+  return typeof artifact.size === 'number'
+    && Number.isInteger(artifact.size)
+    && artifact.size > 0
+    && typeof artifact.sha256 === 'string'
+    && SHA256_HEX_RE.test(artifact.sha256)
+    && artifact.urls.length > 0
+}
+
+/**
+ * Optionally download and verify pinned `bge-small-zh-v1.5` INT8 ONNX and WordPiece vocab files
+ * into `<modelsDest>/bge-small-zh-v1.5/`. Skips cleanly when disabled; throws when enabled with
+ * missing or unpinned artifact definitions (byte size, lowercase 64-hex SHA-256 digest, or URLs).
+ * @param options - Cache directory, destination models root, opt-in flag, and optional artifact overrides.
+ * @returns Provisioning status and list of copied destination paths.
+ */
+export async function prepareBundledEmbeddingModels(
+  options: PrepareBundledEmbeddingOptions,
+): Promise<{ readonly provisioned: boolean; readonly files: readonly string[] }> {
+  const enabled = options.enabled ?? (process.env.AVENLO_BUNDLE_EMBEDDING === '1')
+  if (!enabled) {
+    return { provisioned: false, files: [] }
+  }
+  const artifacts = options.artifacts ?? EMBEDDING_MODEL_SPECS
+  if (artifacts.length === 0) {
+    throw new Error(
+      'bundled embedding: enabled via includeEmbedding or AVENLO_BUNDLE_EMBEDDING=1, '
+      + 'but no embedding model artifacts are configured',
+    )
+  }
+  const verifiedArtifacts: Array<PinnedEmbeddingArtifact & { readonly size: number; readonly sha256: string }> = []
+  const unpinnedNames: string[] = []
+  for (const artifact of artifacts) {
+    if (hasValidArtifactPin(artifact)) {
+      verifiedArtifacts.push(artifact)
+    } else {
+      unpinnedNames.push(artifact.filename)
+    }
+  }
+  if (unpinnedNames.length > 0) {
+    throw new Error(
+      `bundled embedding: cannot provision unpinned artifacts (${unpinnedNames.join(', ')}); `
+      + 'populate and verify exact byte size, lowercase 64-hex SHA-256 digest, and download URLs before enabling bundling',
+    )
+  }
+  const timeoutMs = options.timeoutMs ?? 120_000
+  const cacheDir = join(options.downloadsRoot, 'embedding-models-bge-small-zh-v1.5-v1')
+  const targetDir = join(options.modelsDest, 'bge-small-zh-v1.5')
+  mkdirSync(cacheDir, { recursive: true })
+  mkdirSync(targetDir, { recursive: true })
+
+  await Promise.all(verifiedArtifacts.map(artifact => ensureVerifiedAssetFile({
+    filename: artifact.filename,
+    urls: artifact.urls,
+    size: artifact.size,
+    sha256: artifact.sha256,
+    destination: join(cacheDir, artifact.filename),
+    timeoutMs,
+  })))
+  const copied: string[] = []
+  for (const artifact of verifiedArtifacts) {
+    const destPath = join(targetDir, artifact.filename)
+    cpSync(join(cacheDir, artifact.filename), destPath)
+    copied.push(destPath)
+  }
+  return { provisioned: true, files: copied }
+}
+
 /**
  * Prepare, dereference-copy, and verify the bundled CPU PP-OCRv5 runtime and model files into
  * `<runtimeRoot>/ocr/{runtime,models}` using cached downloads under `<downloadsRoot>`.
@@ -386,9 +502,19 @@ export async function prepareBundledOcr(options: PrepareBundledOcrOptions): Prom
     }
 
     assertNoSymlinks(ocrRoot)
-    verifyInstalledRuntimePackages(join(runtimeDest, 'node_modules'))
+    const runtimeModules = join(runtimeDest, 'node_modules')
+    trimNonWin64Binaries(runtimeModules)
+    verifyInstalledRuntimePackages(runtimeModules)
     await windowsRuntimeCode(ocrRoot)
     await diagnosePreparedOcr(runtimeDest, modelsDest)
+    if (options.includeEmbedding === true || process.env.AVENLO_BUNDLE_EMBEDDING === '1') {
+      await prepareBundledEmbeddingModels({
+        downloadsRoot: options.downloadsRoot,
+        modelsDest,
+        timeoutMs,
+        enabled: true,
+      })
+    }
   } catch (error) {
     rmSync(ocrRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
     throw error

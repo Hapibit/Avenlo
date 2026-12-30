@@ -5,7 +5,7 @@
  * @module @deepseek-ai/dsh-avenlo-explain/tool-call-fuzzy-triage
  */
 
-import { boundedDamerauLevenshtein, isPlainRecord } from './tool-deferral-search.ts'
+import { boundedDamerauLevenshtein, isPlainRecord } from './shared-utils.ts'
 
 const PARAMETER_SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ['query', 'q', 'keyword', 'keywords', 'search', 'term'],

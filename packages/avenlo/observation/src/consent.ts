@@ -419,8 +419,7 @@ export class ObservationConsentManager {
           rawTarget: rawTarget ?? target.label,
           ...context?.riskInput,
         })
-        const isSkydiveTurnActive = this.ctx.get('avenloSkydiveTurns')?.isTrustedR2Turn?.(agent.session.id) === true
-        if (classified.rule.tier === 'R2' && !isSkydiveTurnActive) {
+        if (classified.rule.tier === 'R2') {
           await this.confirmR2Action(agent, target, classified, context, combined)
           return
         }

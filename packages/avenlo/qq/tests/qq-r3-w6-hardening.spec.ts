@@ -21,7 +21,6 @@ import {
   type SqlDatabaseLike,
   type SqlPrepareFn,
 } from '../src/types.ts'
-import { CompanionSurfLedger } from '../src/video-surf.ts'
 import type { QqVoiceQueue } from '../src/voice-queue.ts'
 
 function initCoreMemoryTables(raw: DatabaseSync, initialDocRev = 1): void {
@@ -266,7 +265,6 @@ describe('R3-W6: turn-pipeline releases dedup reservation on send_failed and com
     try {
       const memory = new QqMemoryAdapter(raw)
       const stickers = new QqStickerVault(raw)
-      const surf = new CompanionSurfLedger(raw)
       const ownerId = asQqUserId('100001')
       memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -330,7 +328,6 @@ describe('R3-W6: turn-pipeline releases dedup reservation on send_failed and com
       const pipeline = createQqTurnPipeline({
         memory,
         stickers,
-        surf,
         voiceQueue: noopVoiceQueue,
         getClient: () => client,
         getLlm: () => llm,

@@ -9,7 +9,6 @@ import * as qqPlugin from '../src/index.ts'
 import {
   asQqGroupId,
   asQqUserId,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createQqTurnPipeline,
   evaluateAmbientGroupChimeIn,
@@ -254,7 +253,6 @@ describe('P0-1: Owner QQ rebind privacy isolation', () => {
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerA = asQqUserId('100001')
     const ownerB = asQqUserId('200002')
     memory.bindVerifiedOwner(ownerA, 'Alice', 1_000)
@@ -272,7 +270,6 @@ describe('P0-1: Owner QQ rebind privacy isolation', () => {
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -424,7 +421,6 @@ describe('P0-2: Private sticker isolation and durable disk persistence', () => {
     const db2 = new DatabaseSync(dbPath)
     const vault2 = new QqStickerVault(db2, { blobDir })
     const memory2 = new QqMemoryAdapter(db2)
-    const surf2 = new CompanionSurfLedger(db2)
     const harness = createFakeSocket()
     const client = new QqOneBotClient({
       wsUrl: 'ws://127.0.0.1:3001',
@@ -436,7 +432,6 @@ describe('P0-2: Private sticker isolation and durable disk persistence', () => {
     const pipeline2 = createQqTurnPipeline({
       memory: memory2,
       stickers: vault2,
-      surf: surf2,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -490,7 +485,6 @@ describe('P0-3: Per-scopeKey serial queue, superseded-turn cancel, and durable m
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     const groupId = asQqGroupId('90001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
@@ -510,7 +504,6 @@ describe('P0-3: Per-scopeKey serial queue, superseded-turn cancel, and durable m
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -607,7 +600,6 @@ describe('P0-3: Per-scopeKey serial queue, superseded-turn cancel, and durable m
       const memory = new QqMemoryAdapter(db)
       memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
       const stickers = new QqStickerVault(db)
-      const surf = new CompanionSurfLedger(db)
       const client = createStubOneBotClient({
         sendPrivateMsg: async (_u, segs) => {
           const data = segs[0]?.data as { text?: string } | undefined
@@ -621,7 +613,6 @@ describe('P0-3: Per-scopeKey serial queue, superseded-turn cancel, and durable m
         pipeline: createQqTurnPipeline({
           memory,
           stickers,
-          surf,
           voiceQueue: {
             synthesizeReply: async () => ({
               ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -712,7 +703,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
 
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     const peerId = asQqUserId('20002')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_700_000_000_000)
@@ -729,7 +719,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -825,7 +814,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -869,7 +857,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: true,
@@ -883,11 +870,16 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
       },
       getClient: () => client,
       getLlm: () => ({
+        listProviders: () => [{ id: 'acme-llm' }],
+        listModels: async () => [
+          { id: 'acme-chat', inputModalities: ['text', 'image'] },
+          { id: 'acme-vision', inputModalities: ['text', 'image'] },
+        ],
         resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
         async generate(req) {
           const images = req.content.filter(p => typeof p === 'object' && p !== null && (p as { type?: string }).type === 'image')
           const firstText = (req.content[0] as { text?: string } | undefined)?.text ?? ''
-          if (simulateImageModalityRejection && images.length > 0 && req.model === 'deepseek-chat') {
+          if (simulateImageModalityRejection && images.length > 0 && req.model === 'acme-chat') {
             throw new Error('Provider rejected multimodal image input')
           }
           if (images.length > 0 && firstText.includes('关键内容')) {
@@ -901,7 +893,7 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
       getAttachments: () => ({ admitPromptContent: async c => c }),
       getVoiceAsr: () => undefined,
       getFocusState: () => 'L1_ACTIVE_CHAT',
-      getModelSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }),
+      getModelSelection: () => ({ provider: 'acme-llm', model: 'acme-chat' }),
       isSilent: () => false,
       isDisposed: () => false,
       nowMs: () => 2_000,
@@ -937,7 +929,7 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     }], principal)
     expect(fallbackRes.action).toBe('replied')
     expect(visionFallbackSummaryCount).toBe(1)
-    expect(visionFallbackModels).toEqual(['deepseek-official/deepseek-flash'])
+    expect(visionFallbackModels).toEqual(['acme-llm/acme-vision'])
 
     // Breeze JSON URL audio download support
     const breezeBuf = await synthesizeBreezeMp3({
@@ -966,7 +958,7 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     expect(overview.ok).toBe(true)
     if (overview.ok) {
       expect(overview.value.ttsConfig.nativeSilkAvailable).toBe(isNativeSilkAvailable())
-      expect(overview.value.ttsConfig.nativeSilkAvailable).toBe(false)
+      expect(overview.value.ttsConfig.nativeSilkAvailable).toBe(true)
     }
 
     fetchSpy.mockRestore()
@@ -1014,7 +1006,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const sent: string[] = []
     const client = createStubOneBotClient({
       sendGroupMsg: async (_g, segs) => {
@@ -1027,7 +1018,6 @@ describe('P1: Owner core memory continuity, phantom tool removal, parallel multi
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],

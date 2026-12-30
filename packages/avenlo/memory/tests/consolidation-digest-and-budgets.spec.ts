@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -171,6 +172,7 @@ describe('consolidateCues safety, tool cues, parse guard, adjacent denial, per-s
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     const wsId = WorkspaceId('ws-consolidation')
     const rootSessionId = SessionId('consolidation-root')
@@ -742,12 +744,12 @@ describe('BM25 synonyms, Bailian recency & RRF normalization, authority double-n
     expect(matchesMultiTurnWrite(['我并非不喜欢咖啡。'], '喜欢咖啡')).toBe(true)
     expect(matchesMultiTurnWrite(['我不喜欢咖啡。'], '喜欢咖啡')).toBe(false)
 
-    // English cue classification
-    expect(classifyUserCue('I prefer using Neovim and TypeScript')?.kind).toBe('preference')
+    // English cue safety gate & lightweight hints (semantic typing delegated to auxiliary model)
+    expect(classifyUserCue('I prefer using Neovim and TypeScript')?.kind).toBe('experience')
     expect(classifyUserCue("Let's continue investigating this tomorrow")?.kind).toBe('promise')
-    expect(classifyUserCue('I am stuck on a deadlock in the worker pool')?.kind).toBe('blocker')
+    expect(classifyUserCue('I am stuck on a deadlock in the worker pool')?.kind).toBe('experience')
     expect(classifyUserCue('We finally shipped the new scheduler')?.kind).toBe('experience')
-    expect(classifyUserCue('I am so tired after staying up late')?.kind).toBe('affect')
+    expect(classifyUserCue('I am so tired after staying up late')?.kind).toBe('experience')
 
     // factSlot expansion: primary-language, editor, timezone, schedule, occupation
     const dir = await tempDir('avenlo-factslot-')
@@ -820,6 +822,7 @@ describe('Memory cue isolation, getPetDigest anti-swallow, 4096B shared_experien
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     ctx.llm.registerAdapter(['mock'], new MockAdapter())
 
@@ -1157,6 +1160,7 @@ describe('ephemeral cue status isolation, revertWrite cascade, and semantic draf
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     const askSpy = vi.fn(async (request: { questions: readonly { id: string }[] }) => ({
       answers: request.questions.map(q => ({ id: q.id, selected: ['保存记忆'] })),
     }))
@@ -1185,8 +1189,9 @@ describe('ephemeral cue status isolation, revertWrite cascade, and semantic draf
           }],
         }
       }
-      override async * stream(): AsyncIterable<StreamChunk> {
-        const next = scriptedCalls.shift()
+      override async * stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+        const isBg = String(request.sessionId ?? '').startsWith('avenlo-bg:')
+        const next = isBg ? undefined : scriptedCalls.shift()
         if (next !== undefined) {
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield {

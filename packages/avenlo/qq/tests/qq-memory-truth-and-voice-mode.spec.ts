@@ -22,7 +22,6 @@ import {
   resolveOwnerCoreMemoriesForTurn,
   resolveQqTurnPrincipal,
   SUPPLIED_QQ_CAPABILITIES,
-  CompanionSurfLedger,
   type AvenloCoreDbPort,
   type DshLlmServiceLike,
   type InboundQqMessage,
@@ -363,7 +362,6 @@ describe('A.3 & A.4: Chitchat flood prevention, concise facts, pre-LIMIT dedup, 
     initCoreMemoryAndTombstoneTables(raw)
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
     const principal = makeOwnerPrincipal(ownerId)
@@ -441,7 +439,6 @@ describe('A.3 & A.4: Chitchat flood prevention, concise facts, pre-LIMIT dedup, 
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
       },
@@ -521,8 +518,27 @@ describe('A.3 & A.4: Chitchat flood prevention, concise facts, pre-LIMIT dedup, 
       },
     }
 
+    const auxModel = {
+      async resolveForTask(
+        _task: { readonly id: string; readonly defaultModel: 'auxiliary'; readonly defaultEffort: 'lowest' | 'inherit' },
+        _primary?: { readonly provider: string; readonly model: string },
+        _signal?: AbortSignal,
+        options?: { readonly allowPrimaryFallback?: boolean },
+      ) {
+        expect(options?.allowPrimaryFallback).toBe(false)
+        return { route: { provider: 'mock', model: 'mock-aux' } }
+      },
+    }
+
     const rt = createAvenloQqRuntime(
-      { avenloCoreDb: port, get: k => (k === 'llm' ? llm : undefined) },
+      {
+        avenloCoreDb: port,
+        get: (k) => {
+          if (k === 'llm') return llm
+          if (k === 'auxiliaryModel') return auxModel
+          return undefined
+        },
+      },
       { botQqId: '123456', ownerQqId: ownerId },
       { nowMs: () => 8_000_000 },
     )
@@ -671,7 +687,6 @@ describe('B.1 & B.2: QQ 5-tier voiceReplyMode persistence, static prompt, and 4 
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
     const principal = makeOwnerPrincipal(ownerId)
@@ -691,7 +706,6 @@ describe('B.1 & B.2: QQ 5-tier voiceReplyMode persistence, static prompt, and 4 
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async (text) => {
           if (ttsShouldFail) {

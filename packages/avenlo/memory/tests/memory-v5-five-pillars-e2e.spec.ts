@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   createUserMessage,
@@ -61,6 +62,12 @@ class RecordingToolAdapter extends LlmAdapter {
   }
 
   override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+    if (String(request.sessionId ?? '').startsWith('avenlo-bg:')) {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '{"facts":[],"conflicts":[],"pitfalls":[]}' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     this.requests.push(request)
     const call = this.pending
     this.pending = undefined
@@ -128,6 +135,7 @@ async function createE2eHost(options: {
   await mountAgentLoopTestDependencies(ctx, {
     systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
   })
+  await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
   await ctx.plugin(TokenMeter)
   await ctx.plugin(UserQuestions)
   ctx.on('user-questions/request', async request => ({
@@ -307,12 +315,12 @@ describe('Memory v5 Five-Pillars End-to-End Integration Suite', () => {
   it('Pillar 2 (怎么存储): extracts mixed-clause cues, rejects filler noise, reinforces alias dupes, and preserves CJK refinements', () => {
     // 1. Declarative allergy clause captured cleanly from comma-attached question
     const allergyCue = classifyUserCue('我对海鲜过敏，今晚吃什么好？')
-    expect(allergyCue?.kind).toBe('preference')
+    expect(allergyCue?.kind).toBe('experience')
     expect(allergyCue?.snippet).toBe('我对海鲜过敏')
 
     // 2. Project tooling decision captured cleanly
     const stackCue = classifyUserCue('这个项目统一用 pnpm，数据库是 PostgreSQL')
-    expect(stackCue?.kind).toBe('preference')
+    expect(stackCue?.kind).toBe('experience')
     expect(stackCue?.snippet).toContain('pnpm')
     expect(stackCue?.snippet).toContain('PostgreSQL')
 

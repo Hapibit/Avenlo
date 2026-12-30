@@ -1,5 +1,11 @@
 /** Desktop-only omissions from already installed production npm packages. */
 
+/** Non-production inspector packages excluded from the packaged Desktop runtime payload. */
+export const DESKTOP_EXCLUDED_RUNTIME_PACKAGES: ReadonlySet<string> = new Set([
+  '@deepseek-ai/dsh-experimental-inspector',
+  '@deepseek-ai/dsh-experimental-inspector-profile',
+])
+
 function expectedCuaDriverSubpackage(target: { platform: NodeJS.Platform; arch: string }): string {
   switch (target.platform) {
     case 'win32':
@@ -40,6 +46,12 @@ export function desktopRuntimeFileExclusion(
     return 'replaced by the Linux Electron sharp distribution'
   }
   const entry = packageParts.slice(nameParts).join('/')
+  if (DESKTOP_EXCLUDED_RUNTIME_PACKAGES.has(name)) {
+    return 'non-production inspector package omitted from Desktop runtime'
+  }
+  if (name.startsWith('@deepseek-ai/') && (entry === 'src' || entry.startsWith('src/'))) {
+    return 'workspace TypeScript sources'
+  }
   if (name === '@deepseek-ai/dsh-cua-macos' && entry.startsWith('native/bin/')) {
     const platform = packageParts[nameParts + 2]
     if (platform !== `${target.platform}-${target.arch}`) return 'Computer Use helper for another target'

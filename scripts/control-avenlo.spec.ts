@@ -324,6 +324,35 @@ describe('control-avenlo CLI', () => {
     }
   })
 
+  it('requires both explicit AVENLO_CONTROLLED_LOCKFILES opt-in and a manifest change to admit pnpm-lock.yaml', () => {
+    const repo = initTempGitRepo({
+      'package.json': '{"name":"sandbox","private":true}\n',
+      'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+    })
+    const prev = process.env.AVENLO_CONTROLLED_LOCKFILES
+    try {
+      delete process.env.AVENLO_CONTROLLED_LOCKFILES
+      writeFileSync(join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n# updated\n', 'utf8')
+      expect(runDiffAuditCommand(repo).ok).toBe(false)
+
+      // Explicit opt-in without any package.json edit still fails closed.
+      process.env.AVENLO_CONTROLLED_LOCKFILES = 'pnpm-lock.yaml'
+      expect(runDiffAuditCommand(repo).ok).toBe(false)
+
+      // Pairing pnpm-lock.yaml with a package.json change passes while pnpm-workspace.yaml remains blocked.
+      writeFileSync(join(repo, 'package.json'), '{"name":"sandbox","private":true,"version":"1.0.0"}\n', 'utf8')
+      expect(runDiffAuditCommand(repo).ok).toBe(true)
+
+      writeFileSync(join(repo, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n  - apps/*\n', 'utf8')
+      expect(runDiffAuditCommand(repo).ok).toBe(false)
+    } finally {
+      if (prev === undefined) delete process.env.AVENLO_CONTROLLED_LOCKFILES
+      else process.env.AVENLO_CONTROLLED_LOCKFILES = prev
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('runs quick doctor (including compaction probes & memory SOTA) without waiving diff-audit and verifies JSON CLI overhead mode', async () => {
     const cleanGitSandbox = initTempGitRepo({
       'packages/core/session/src/types.ts': 'export const SESSION_FORMAT_VERSION = 4\n',

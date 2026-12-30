@@ -281,8 +281,9 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
       expect.any(AbortSignal),
     )
     expect(screen.getByRole('button', { name: 'QQ' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '语音通话' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '后台陪伴' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '视频冲浪' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '语音通话' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '后台陪伴' })).toBeNull()
     expect(document.querySelector('[data-cols="4"]')).not.toBeNull()
     expect(screen.getByText('78.6%')).toBeTruthy()
     expect(screen.getByText('连续 3 天')).toBeTruthy()
@@ -339,9 +340,13 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
         level: i === 7 ? 1 : i === 14 ? 4 : 0,
       }
     })
-    const overview = makeSampleOverview({ heatmap: cells })
+    const overview = makeSampleOverview({
+      heatmap: cells,
+      availableSources: ['chat', 'qq', 'voice', 'surf'],
+    })
     const zeroVoiceOverview = makeSampleOverview({
       sourceFilter: 'voice',
+      availableSources: ['chat', 'qq', 'voice', 'surf'],
       heatmap: cells.map(c => ({ ...c, totalTokens: 0, inputTokens: 0, callCount: 0, level: 0 })),
       totals: {
         ...makeSampleOverview().totals,
@@ -709,5 +714,45 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     expect(cssSource).toContain(".kpiStrip[data-cols='3']")
     expect(cssSource).toContain('.filterTab')
     expect(cssSource).not.toContain('--col-label-6')
+  })
+
+  it('hides optional and retired source filter chips on core-only usage and keeps empty copy free of optional extensions', async () => {
+    expect(zh.emptyDescription).not.toContain('QQ')
+    expect(zh.emptyDescription).not.toContain('语音通话')
+    expect(en.emptyDescription).not.toContain('QQ')
+    expect(en.emptyDescription).not.toContain('voice call')
+
+    const coreOnlyOverview = makeSampleOverview({
+      availableSources: ['chat'],
+      bySource: makeSampleOverview().bySource.map(row => (
+        row.source === 'chat'
+          ? row
+          : {
+            ...row,
+            totalTokens: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            callCount: 0,
+            exactTokens: 0,
+            estimatedTokens: 0,
+            cacheHitRate: 0,
+            estimatedUsd: null,
+            estimatedCny: null,
+          }
+      )),
+    })
+
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview: async () => coreOnlyOverview })} />)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '桌面对话' })).toBeTruthy()
+    })
+    expect(screen.getByRole('button', { name: '全部场景' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'QQ' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '语音通话' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '视频冲浪' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '后台陪伴' })).toBeNull()
   })
 })

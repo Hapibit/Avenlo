@@ -9,6 +9,7 @@
   "references": [
     { "path": "../../../vendor/cordis" },
     { "path": "../../../vendor/schemastery" },
+    { "path": "../contracts" },
     { "path": "../../core/agent" },
     { "path": "../../core/session" },
     { "path": "../plugin-state" },

@@ -459,7 +459,7 @@ it('does not diagnose a filesystem cause from error wording alone', async () => 
   expect((await f.coordinator.download('1.1.0-rc.2')).downloadFailure).toBeUndefined()
 })
 
-it('gates default enabled predicate on AVENLO_DESKTOP_AUTO_UPDATE even when packaged app-update.yml exists', async () => {
+it('enables default packaged update checks unless AVENLO_DESKTOP_AUTO_UPDATE=0 or unpackaged', async () => {
   const resources = mkdtempSync(join(tmpdir(), 'desktop-update-gate-'))
   writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://updates.example.com\n')
   const previousPackaged = electronApp.isPackaged
@@ -471,16 +471,23 @@ it('gates default enabled predicate on AVENLO_DESKTOP_AUTO_UPDATE even when pack
     const discard = vi.fn(async () => {})
     const persist = vi.fn(async () => {})
     const f = fixture('nightly', '1.0.0', discard, 'default')
+    expect(await f.coordinator.check(true)).toMatchObject({ phase: 'available', version: '1.1.0-rc.2' })
+    expect(f.checkForUpdates).toHaveBeenCalledOnce()
+
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '0')
     expect(await f.coordinator.check(true)).toMatchObject({ phase: 'error', failedOperation: 'check' })
     await expect(f.coordinator.switchChannel('stable', persist)).rejects.toThrow('no packaged update source')
     expect(persist).not.toHaveBeenCalled()
     expect(discard).not.toHaveBeenCalled()
     expect(f.coordinator.selectedChannel).toBe('nightly')
-    expect(f.checkForUpdates).not.toHaveBeenCalled()
-
-    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '1')
-    expect(await f.coordinator.check(true)).toMatchObject({ phase: 'available', version: '1.1.0-rc.2' })
     expect(f.checkForUpdates).toHaveBeenCalledOnce()
+
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', undefined)
+    electronApp.isPackaged = false
+    expect(await f.coordinator.check(true)).toMatchObject({ phase: 'error', failedOperation: 'check' })
+    expect(f.checkForUpdates).toHaveBeenCalledOnce()
+
+    electronApp.isPackaged = true
     expect(await f.coordinator.switchChannel('stable', persist)).toBe('applied')
     expect(persist).toHaveBeenCalledOnce()
     expect(discard).toHaveBeenCalledOnce()

@@ -26,11 +26,16 @@ function inlineWebPetVoicePackPlugin() {
   }
 }
 
-const bundle = clientBundle(import.meta.dirname, ['lib/types/index.js', 'lib/types/client/player.js'])
+const bundle = clientBundle(import.meta.dirname, [
+  'lib/types/index.js',
+  'lib/types/client/player.js',
+  'lib/types/client/schedule.js',
+  'lib/types/client/web-pet-voice-pack.js',
+])
 
 export default ((options) => bundle(options).map((config) => {
   const existingPlugins = Array.isArray(config.plugins) ? config.plugins : config.plugins ? [config.plugins] : []
-  if (config.name?.endsWith('/client') !== true) return config
+  if (config.entry === '') return config
   return {
     ...config,
     plugins: [...existingPlugins, inlineWebPetVoicePackPlugin()],

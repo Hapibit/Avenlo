@@ -1595,7 +1595,7 @@ it('prevents concurrent maybeConsolidateDream TOCTOU runs across resolveModelInf
 it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing, bills returned or conservative non-zero tokens, and settles cross-midnight with fresh Date.now()', async () => {
   const h = await createRuntimeFixture()
   await h.disposeRootB()
-  let clock = new Date(2026, 11, 3, 23, 59, 55).getTime()
+  let clock = Date.UTC(2026, 11, 3, 23, 59, 55)
   vi.spyOn(Date, 'now').mockImplementation(() => clock)
 
   let nextDreamOutcome: Record<string, unknown> = { committed: [], drafts: [], usedTokens: 420 }
@@ -1671,7 +1671,7 @@ it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing
 
   const usageSpy = vi.spyOn(arbiter, 'recordBackgroundLlmUsage')
   const day1Late = clock
-  const day2Early = new Date(2026, 11, 4, 0, 0, 5).getTime()
+  const day2Early = Date.UTC(2026, 11, 4, 0, 0, 5)
   const crossMidnightRun = maybeConsolidate.call(scheduler, h.rootA.session.id, day1Late)
   await enteredPromise
   clock = day2Early
@@ -1685,7 +1685,7 @@ it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing
   })
 
   // 4. Dispatched consolidateDream omitting token count bills conservative non-zero estimate (NOT 0)
-  clock = new Date(2026, 11, 5, 23, 15, 0).getTime()
+  clock = Date.UTC(2026, 11, 5, 23, 15, 0)
   dreamGate = undefined
   onDreamStart = undefined
   nextDreamOutcome = { committed: [], drafts: [] }

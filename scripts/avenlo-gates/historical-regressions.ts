@@ -53,21 +53,18 @@ export const FORBIDDEN_PREVIEW_URL_PROBES = [
 ] as const
 
 /**
- * Pure offline helper modules exempt ONLY from deferral identifier/import checks in
- * `no-runtime-tool-deferral-in-avenlo` (still enforced against `defineTool({ name: 'avenlo_tools_search' })`).
+ * Empty set retained for compatibility with external invariant test imports after deleting the
+ * retired `tool-deferral-{catalog,search,recovery}.ts` modules. Zero exemptions remain.
  */
-export const TOOL_DEFERRAL_HELPER_FILES: ReadonlySet<string> = new Set([
-  'packages/avenlo/explain/src/tool-deferral-catalog.ts',
-  'packages/avenlo/explain/src/tool-deferral-search.ts',
-  'packages/avenlo/explain/src/tool-deferral-recovery.ts',
-])
+export const TOOL_DEFERRAL_HELPER_FILES: ReadonlySet<string> = new Set()
 
 /** Allowed top-level chunk filename pattern (besides `index.js`) inside `ui-avenlo-<pkg>/lib/`. */
 export const ALLOWED_CLIENT_CHUNK_RE = /^client(?:\.[A-Za-z0-9][A-Za-z0-9._-]*)?\.js$/
 
 const PREVIEW_URL_BINDING_NAME_RE = /PREVIEW.*(?:URL|PREFIX)|VISUAL.*URL/i
 const BANNED_DEFERRAL_IDENT_RE = /avenloToolDeferral|registerDeferredTools?|installToolDeferral/i
-const BANNED_DEFERRAL_SPECIFIER_RE = /(?:avenloToolDeferral|registerDeferredTools?|installToolDeferral|tool-deferral(?:\.[cm]?[jt]s)?$)/i
+const BANNED_DEFERRAL_SPECIFIER_RE =
+  /(?:avenloToolDeferral|registerDeferredTools?|installToolDeferral|tool-deferral(?:-[a-z-]+)?(?:\.[cm]?[jt]s)?$)/i
 const FORBIDDEN_IMAGE_SLOT = 'tool.call.images'
 const TOOLVIEW_SLOT = 'tool.call.toolview'
 const AVENLO_TOOLS_SEARCH_TOOL = 'avenlo_tools_search'

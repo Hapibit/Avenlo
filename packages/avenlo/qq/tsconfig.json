@@ -8,6 +8,7 @@
   "references": [
     { "path": "../../../vendor/cordis" },
     { "path": "../../../vendor/schemastery" },
+    { "path": "../contracts" },
     { "path": "../../typert/protocol" }
   ]
 }

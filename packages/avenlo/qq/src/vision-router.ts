@@ -8,6 +8,7 @@ import {
 } from './types.ts'
 
 export { sliceUtf16Safe } from './types.ts'
+export { resolveQqAuxiliarySelection, type AuxiliaryModelLike } from './qq-auxiliary-selection.ts'
 
 /** Preferred model tuple passed into multimodal vision routing. */
 export interface VisionRoutePreference {
@@ -16,7 +17,7 @@ export interface VisionRoutePreference {
   readonly reasoningEffort?: string | undefined
 }
 
-/** Resolved vision route indicating whether fallback to `deepseek-flash` occurred. */
+/** Resolved vision route indicating whether a cross-model vision fallback occurred. */
 export interface VisionRoute extends VisionRoutePreference {
   readonly fellBackFromTextOnly: boolean
   readonly supportsImage: boolean
@@ -34,10 +35,10 @@ export interface VisionModelAnswer {
   readonly finalMaxTokens: number
 }
 
-/** Default same-key vision fallback (`DeepSeek-V4.1-Flash` with reasoning disabled). */
+/** Neutral empty vision fallback sentinel; never hardcodes a single vendor model. */
 export const DEFAULT_VISION_FALLBACK: Readonly<VisionRoutePreference> = {
-  provider: 'deepseek-official',
-  model: 'deepseek-flash',
+  provider: '',
+  model: '',
   reasoningEffort: 'off',
 }
 
@@ -205,7 +206,7 @@ export function selectConfiguredModelPreference(
     return { provider: '', model: selModel }
   }
   const configuredProviders = readConfiguredProviderIds(llm, log)
-  if (configuredProviders.length > 0 && !configuredProviders.includes(defaultProvider)) {
+  if (configuredProviders.length > 0 && (!defaultProvider || !configuredProviders.includes(defaultProvider))) {
     return { provider: configuredProviders[0] ?? '', model: '' }
   }
   return { provider: defaultProvider, model: defaultModel }
@@ -261,7 +262,7 @@ export async function resolveModelSelectionAsync(
       const altIds = await listProviderModelIds(llm, altProvider, log)
       if (altIds[0]) return { provider: altProvider, model: altIds[0] }
     }
-    if (provider === defaultProvider && canUseDefaultProvider) {
+    if (provider && defaultProvider && provider === defaultProvider && canUseDefaultProvider) {
       return { provider: defaultProvider, model: defaultModel }
     }
     return { provider, model: '' }
@@ -272,7 +273,7 @@ export async function resolveModelSelectionAsync(
       const ids = await listProviderModelIds(llm, candidateProvider, log)
       if (ids.includes(model)) return { provider: candidateProvider, model }
     }
-    if (!hasListProviders) return { provider: defaultProvider, model }
+    if (!hasListProviders && defaultProvider) return { provider: defaultProvider, model }
     return { provider: '', model: '' }
   }
 
@@ -281,7 +282,7 @@ export async function resolveModelSelectionAsync(
       const ids = await listProviderModelIds(llm, candidateProvider, log)
       if (ids[0]) return { provider: candidateProvider, model: ids[0] }
     }
-    if (configuredProviders.includes(defaultProvider)) {
+    if (defaultProvider && configuredProviders.includes(defaultProvider)) {
       return { provider: defaultProvider, model: defaultModel }
     }
     return { provider: configuredProviders[0] ?? '', model: '' }
@@ -370,9 +371,8 @@ function scoreVisionModelId(modelId: string): number {
 
 /**
  * Inspect `ctx.llm.resolveModelInfo` (with 10-minute caching) and dynamically discover a configured
- * image-capable fallback model (same provider first, then other configured providers) before ever
- * falling back to `deepseek-flash`. Degrades cleanly (`supportsImage: false`) when no configured
- * model supports images.
+ * image-capable fallback model (same provider first, then other configured providers).
+ * Degrades cleanly (`supportsImage: false`) without hardcoding any single vendor model.
  * @param ctx - Host LLM service, optional clock override, and optional logger.
  * @param preferred - Caller's active chat provider/model preference.
  * @param ttlMs - Capability cache lifetime in milliseconds.
@@ -407,9 +407,6 @@ export async function resolveVisionRoute(
   }
 
   if (typeof ctx.llm.listProviders !== 'function') {
-    if (!isBlocked(DEFAULT_VISION_FALLBACK.provider, DEFAULT_VISION_FALLBACK.model)) {
-      return { ...DEFAULT_VISION_FALLBACK, fellBackFromTextOnly: true, supportsImage: true, cached: pref.cached, reason: pref.entry.reason }
-    }
     return { ...preferred, fellBackFromTextOnly: true, supportsImage: false, cached: pref.cached, reason: 'no-vision-model-available' }
   }
 
@@ -481,38 +478,6 @@ export async function resolveVisionRoute(
     if (providerId === preferred.provider || excludedProviders.has(providerId)) continue
     const crossProviderHit = await probeProviderModels(providerId, 'cross-provider-vision-fallback')
     if (crossProviderHit) return crossProviderHit
-  }
-
-  if (configuredProviders.includes(DEFAULT_VISION_FALLBACK.provider)) {
-    const alreadyCheckedPreferred = preferred.provider === DEFAULT_VISION_FALLBACK.provider
-      && preferred.model === DEFAULT_VISION_FALLBACK.model
-    if (!alreadyCheckedPreferred && !isBlocked(DEFAULT_VISION_FALLBACK.provider, DEFAULT_VISION_FALLBACK.model)) {
-      if (typeof ctx.llm.resolveModelInfo === 'function') {
-        const defaultProbe = await probeModelCapability(
-          ctx,
-          DEFAULT_VISION_FALLBACK.provider,
-          DEFAULT_VISION_FALLBACK.model,
-          ttlMs,
-        )
-        if (defaultProbe.entry.supportsImage) {
-          return {
-            ...DEFAULT_VISION_FALLBACK,
-            fellBackFromTextOnly: true,
-            supportsImage: true,
-            cached: pref.cached,
-            reason: pref.entry.reason,
-          }
-        }
-      } else {
-        return {
-          ...DEFAULT_VISION_FALLBACK,
-          fellBackFromTextOnly: true,
-          supportsImage: true,
-          cached: pref.cached,
-          reason: pref.entry.reason,
-        }
-      }
-    }
   }
 
   return {

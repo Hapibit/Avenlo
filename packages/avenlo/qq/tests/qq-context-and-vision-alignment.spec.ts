@@ -8,7 +8,6 @@ import {
   buildQqStaticSystemPrompt,
   buildQqTurnDynamicPrefix,
   clearVisionRouteCache,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createQqProactiveReachoutController,
   createQqTurnPipeline,
@@ -197,7 +196,6 @@ describe('QQ multi-turn conversation context (qq-history & turn-pipeline)', () =
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     const peerId = asQqUserId('20002')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
@@ -246,7 +244,6 @@ describe('QQ multi-turn conversation context (qq-history & turn-pipeline)', () =
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -494,7 +491,6 @@ describe('Low-signal QQ chitchat filter (owner-memory-bridge)', () => {
     initCoreMemoryTables(raw)
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -521,7 +517,6 @@ describe('Low-signal QQ chitchat filter (owner-memory-bridge)', () => {
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -756,7 +751,6 @@ describe('Review round 2 P1 hardening regressions (all 6 fixes)', () => {
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerA = asQqUserId('10001')
     const ownerB = asQqUserId('20002')
     memory.bindVerifiedOwner(ownerA, 'Alice', 1_000)
@@ -794,7 +788,6 @@ describe('Review round 2 P1 hardening regressions (all 6 fixes)', () => {
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -1017,14 +1010,12 @@ describe('Review round 2 P1 hardening regressions (all 6 fixes)', () => {
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
     const warnings: string[] = []
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -1102,7 +1093,6 @@ describe('KV-Cache prefix stability, dynamic turn_context mounting, privacy wall
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -1211,7 +1201,6 @@ describe('KV-Cache prefix stability, dynamic turn_context mounting, privacy wall
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -1462,6 +1451,17 @@ describe('KV-Cache prefix stability, dynamic turn_context mounting, privacy wall
     let modelSupportsOff = true
     const services = new Map<string, unknown>([
       ['agentDefaultModel', { currentSelection: () => ({ provider: 'bailian', model: 'qwen-plus' }) }],
+      ['auxiliaryModel', {
+        async resolveForTask(
+          _task: { readonly id: string; readonly defaultModel: 'auxiliary'; readonly defaultEffort: 'lowest' | 'inherit' },
+          _primary?: { readonly provider: string; readonly model: string },
+          _signal?: AbortSignal,
+          options?: { readonly allowPrimaryFallback?: boolean },
+        ) {
+          expect(options?.allowPrimaryFallback).toBe(false)
+          return { route: { provider: 'bailian', model: 'qwen-plus' } }
+        },
+      }],
       ['llm', {
         async prepareCall(options: { provider: string; model: string; maxTokens?: number }, _signal: AbortSignal, configure?: unknown) {
           const fn = configure as ((c: Record<string, unknown>, m: Record<string, unknown>) => Record<string, unknown>) | undefined
@@ -1724,7 +1724,6 @@ describe('KV-Cache prefix stability, dynamic turn_context mounting, privacy wall
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
     const harness = createFakeSocketHarness()
@@ -1756,7 +1755,6 @@ describe('KV-Cache prefix stability, dynamic turn_context mounting, privacy wall
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],

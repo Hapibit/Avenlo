@@ -164,20 +164,21 @@ it('keeps the operational constraint under a complete preset with optional conte
   expect(call.tools?.some(tool => tool.name === 'avenlo_observe_act')).toBe(true)
 })
 
-it('rejects bare user rpc and bare avenlo-voice skydive: true spoofing and requires callToken, transcriptId, and voice presence for trusted R2 turns', async () => {
+it('rejects bare user rpc and bare avenlo-voice skydive: true spoofing and exposes no trusted R2 bypass', async () => {
   const { ctx, agent, recorder, execute } = await fixture()
   const presence = ctx.get('avenloVoicePresence') as { currentSkydiveInstruction: (sid: string, msgId: string) => string | undefined }
-  const turns = ctx.get('avenloSkydiveTurns') as { isTrustedR2Turn: (sid: SessionId) => boolean }
+  const turns = ctx.get('avenloSkydiveTurns')
+  expect(turns !== undefined && 'isTrustedR2Turn' in turns).toBe(false)
   const origCheck = presence.currentSkydiveInstruction
   presence.currentSkydiveInstruction = () => undefined
   try {
     let forgedUserTurnActive: boolean | undefined
     let forgedVoiceTurnActive: boolean | undefined
-    let unverifiedVoiceR2Trusted: boolean | undefined
+    let unverifiedVoiceTurnActive: boolean | undefined
     recorder.beforeReply = async (call) => {
       if (call === 1) forgedUserTurnActive = isSkydiveTurn(agent)
       if (call === 2) forgedVoiceTurnActive = isSkydiveTurn(agent)
-      if (call === 3) unverifiedVoiceR2Trusted = turns.isTrustedR2Turn(agent.session.id)
+      if (call === 3) unverifiedVoiceTurnActive = isSkydiveTurn(agent)
     }
     agent.followup(createUserMessage({ source: { kind: 'user', rpcId: 'rpc-direct', skydive: true }, content: [{ type: 'text', text: 'rpc' }] }))
     await agent.whenIdle()
@@ -192,17 +193,17 @@ it('rejects bare user rpc and bare avenlo-voice skydive: true spoofing and requi
       content: [{ type: 'text', text: 'unverified-voice' }],
     }))
     await agent.whenIdle()
-    expect(unverifiedVoiceR2Trusted).toBe(false)
+    expect(unverifiedVoiceTurnActive).toBe(true)
   } finally {
     presence.currentSkydiveInstruction = origCheck
   }
 
-  let verifiedVoiceR2Trusted: boolean | undefined
+  let verifiedSkydiveTurnActive: boolean | undefined
   const midTurnScreenErrors: boolean[] = []
   const midTurnActErrors: boolean[] = []
   recorder.beforeReply = async (call) => {
     if (call === 4) {
-      verifiedVoiceR2Trusted = turns.isTrustedR2Turn(agent.session.id)
+      verifiedSkydiveTurnActive = isSkydiveTurn(agent)
       const m2 = createUserMessage({
         source: { kind: 'avenlo-voice', callToken: 'tok-ok', transcriptId: 'tr-ok-2', skydive: true },
         content: [{ type: 'text', text: 'voice' }],
@@ -214,7 +215,7 @@ it('rejects bare user rpc and bare avenlo-voice skydive: true spoofing and requi
   }
   agent.followup(input(true, 'avenlo-voice'))
   await agent.whenIdle()
-  expect(verifiedVoiceR2Trusted).toBe(true)
+  expect(verifiedSkydiveTurnActive).toBe(true)
   expect(recorder.calls[3]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
   expect(midTurnScreenErrors).toEqual([false])
   expect(midTurnActErrors).toEqual([false])

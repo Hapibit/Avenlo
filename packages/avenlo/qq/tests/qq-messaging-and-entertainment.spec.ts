@@ -6,7 +6,6 @@ import {
   asQqUserId,
   attachQqDesktopTools,
   buildOutboundMessageSegments,
-  CompanionSurfLedger,
   computeBubbleGapMs,
   computeTypingDelayMs,
   createAvenloQqRuntime,
@@ -23,7 +22,6 @@ import {
   QqOutboundRateLimiter,
   QqStickerVault,
   resolveQqTurnPrincipal,
-  runIdleSurfTick,
   splitIntoBubbles,
   type DshHostContextLike,
   type InboundQqMessage,
@@ -203,7 +201,6 @@ describe('Trust enforcement, behavior config, companion persona privacy wall, an
     const db = new DatabaseSync(':memory:') as SqlDatabaseLike
     const memory = new QqMemoryAdapter(db)
     const stickers = new QqStickerVault(db)
-    const surf = new CompanionSurfLedger(db)
     const ownerId = asQqUserId('10001')
     const friendId = asQqUserId('20002')
     const blockedId = asQqUserId('30003')
@@ -231,7 +228,6 @@ describe('Trust enforcement, behavior config, companion persona privacy wall, an
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -335,6 +331,7 @@ describe('Trust enforcement, behavior config, companion persona privacy wall, an
 
     const ctx: DshHostContextLike = {
       avenloCoreDb: db,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'mock-chat' }) },
       llm: {
         async generate(req) {
           const firstText = (req.content[0] as { text?: string } | undefined)?.text ?? ''
@@ -474,7 +471,6 @@ describe('Trust enforcement, behavior config, companion persona privacy wall, an
     const db = new DatabaseSync(':memory:') as SqlDatabaseLike
     const memory = new QqMemoryAdapter(db)
     const stickers = new QqStickerVault(db)
-    const surf = new CompanionSurfLedger(db)
     const ownerId = asQqUserId('10001')
     const peerId = asQqUserId('20002')
     const groupId = asQqGroupId('90001')
@@ -502,7 +498,6 @@ describe('Trust enforcement, behavior config, companion persona privacy wall, an
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -884,7 +879,7 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     await rt.dispose()
   })
 
-  it('handles inbound QQ poke-back with trust/cooldown guards and shares Bilibili surf finds to Owner QQ setting shared_to_owner=1', async () => {
+  it('handles inbound QQ poke-back with trust/cooldown guards and rejects retired triggerSurfNow', async () => {
     const db = new DatabaseSync(':memory:') as SqlDatabaseLike
     const ownerId = asQqUserId('10001')
     const peerId = asQqUserId('20002')
@@ -892,29 +887,15 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     let clockMs = 1_000_000
     const harness = createActionSocketHarness()
 
-    const biliPopularFetch: typeof fetch = async () => new Response(JSON.stringify({
-      code: 0,
-      data: {
-        list: [{
-          bvid: 'BV1Ab411c7XY',
-          title: '超解压的猫咪手工教程',
-          desc: '手把手教你做毛毡小猫',
-          owner: { name: '手工喵' },
-        }],
-      },
-    }), { status: 200, headers: { 'content-type': 'application/json' } })
-
     const rt = createAvenloQqRuntime({ avenloCoreDb: db }, {
       onebotWsUrl: 'ws://127.0.0.1:3001',
       botQqId: '123456',
       ownerQqId: ownerId,
-      surfEnabled: true,
+      surfEnabled: false,
     }, {
       nowMs: () => clockMs,
       sleep: async () => {},
       createSocket: async () => harness.socket,
-      surfFetchImpl: biliPopularFetch,
-      surfResolveHostIps: async () => ['93.184.216.34'],
     })
     await rt.connectGateway()
 
@@ -951,35 +932,10 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     })
     expect(blockedPoke).toMatchObject({ handled: false, reason: 'sender_blocked' })
 
-    // 2. Bilibili surf trigger shares fresh video to Owner QQ and sets shared_to_owner = 1 in SQLite
+    // 2. Video surfing crawler is retired cleanly
     const surfRes = await rt.remote.triggerSurfNow()
-    expect(surfRes.ok).toBe(true)
-    if (surfRes.ok) {
-      expect(surfRes.value.surfed).toBe(true)
-    }
-    const ownerShares = harness.sent.filter(f => f.action === 'send_private_msg')
-    expect(ownerShares).toHaveLength(1)
-    const surfRow = db.prepare('SELECT shared_to_owner FROM companion_surf_log WHERE video_id = ?').get('BV1Ab411c7XY') as {
-      shared_to_owner: number
-    }
-    expect(surfRow.shared_to_owner).toBe(1)
-
-    // Direct runIdleSurfTick without share callback keeps shared_to_owner = 0
-    const directDb = new DatabaseSync(':memory:') as SqlDatabaseLike
-    const directLedger = new CompanionSurfLedger(directDb)
-    const directTick = await runIdleSurfTick({
-      surf: directLedger,
-      focusState: 'L2_IDLE_TRANSITION',
-      fetchImpl: biliPopularFetch,
-      resolveHostIps: async () => ['93.184.216.34'],
-      nowMs: clockMs,
-    })
-    expect(directTick.surfed).toBe(true)
-    expect(directTick.sharedToOwner).toBe(false)
-    const unsharedRow = directDb.prepare('SELECT shared_to_owner FROM companion_surf_log WHERE video_id = ?').get('BV1Ab411c7XY') as {
-      shared_to_owner: number
-    }
-    expect(unsharedRow.shared_to_owner).toBe(0)
+    expect(surfRes.ok).toBe(false)
+    if (!surfRes.ok) expect(surfRes.code).toBe('UNAVAILABLE')
 
     await rt.dispose()
   })
@@ -1073,7 +1029,6 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     const db = new DatabaseSync(':memory:') as SqlDatabaseLike
     const memory = new QqMemoryAdapter(db)
     const stickers = new QqStickerVault(db)
-    const surf = new CompanionSurfLedger(db)
     const ownerId = asQqUserId('10001')
     const normalPeer = asQqUserId('20002')
     const blockedPeer = asQqUserId('30003')
@@ -1094,7 +1049,6 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({
           ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -1228,6 +1182,9 @@ describe('Chat RPCs, contact sync, desktop agent tools, poke-back, and Bilibili 
         ...(emit ? { emit } : {}),
         logger: () => ({ warn: (msg: string) => { warns.push(msg) } }),
         get: (name: string) => {
+          if (name === 'agentDefaultModel') {
+            return { currentSelection: () => ({ provider: 'mock', model: 'mock-chat' }) }
+          }
           if (name !== 'llm') return undefined
           return {
             prepareCall: () => ({

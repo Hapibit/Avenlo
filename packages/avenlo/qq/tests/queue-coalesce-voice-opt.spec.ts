@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   GroupBatchCoalescer,
   isNearDuplicateGroupReply,
@@ -498,117 +498,141 @@ describe('createQqVoiceQueue encoded payload caching & codec isolation', () => {
     let synthCalls = 0
     const producedBuffers = new Map<string, Buffer>()
 
-    const queue = createQqVoiceQueue({
-      maxCacheEntries: 2,
-      get silkCodec() {
-        return activeCodec
-      },
-      synthesizeSegmentToPcm24k: async (seg) => {
-        synthCalls += 1
-        const buf = Buffer.alloc(640, synthCalls)
-        producedBuffers.set(seg.text, buf)
-        return buf
-      },
+    const defaultSilkQueue = createQqVoiceQueue({
+      synthesizeSegmentToPcm24k: async () => Buffer.alloc(4800, 1),
     })
+    const defaultSilkRes = await defaultSilkQueue.synthesizeReply('默认语音')
+    expect(defaultSilkRes.ok && defaultSilkRes.audioFormat).toBe('silk')
 
-    // 1. First synthesis with codecA: miss -> synthesizes + encodes once.
-    const r1 = await queue.synthesizeReply('你好世界')
-    expect(r1.ok).toBe(true)
-    if (!r1.ok) throw new Error('expected ok')
-    expect(r1.cacheHit).toBe(false)
-    expect(r1.audioFormat).toBe('silk')
-    expect(r1.durationMs).toBe(420)
-    expect(synthCalls).toBe(1)
-    expect(codecACalls).toBe(1)
+    vi.resetModules()
+    vi.doMock('../src/voice-dsp.ts', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../src/voice-dsp.ts')>()
+      return {
+        ...actual,
+        importDynamicModule: async (spec: string) => (
+          spec === 'silk-wasm'
+            ? Promise.reject(new Error('silk-wasm unavailable'))
+            : actual.importDynamicModule(spec)
+        ),
+      }
+    })
+    try {
+      const { createQqVoiceQueue: createNoSilkVoiceQueue } = await import('../src/voice-queue.ts')
+      const queue = createNoSilkVoiceQueue({
+        maxCacheEntries: 2,
+        get silkCodec() {
+          return activeCodec
+        },
+        synthesizeSegmentToPcm24k: async (seg) => {
+          synthCalls += 1
+          const buf = Buffer.alloc(640, synthCalls)
+          producedBuffers.set(seg.text, buf)
+          return buf
+        },
+      })
 
-    // 2. Second call with codecA: cache hit -> skips both TTS and codecA.encode!
-    const r2 = await queue.synthesizeReply('你好世界')
-    expect(r2.ok).toBe(true)
-    if (!r2.ok) throw new Error('expected ok')
-    expect(r2.cacheHit).toBe(true)
-    expect(r2.silkBase64Uri).toBe(r1.silkBase64Uri)
-    expect(r2.durationMs).toBe(420)
-    expect(synthCalls).toBe(1)
-    expect(codecACalls).toBe(1)
+      // 1. First synthesis with codecA: miss -> synthesizes + encodes once.
+      const r1 = await queue.synthesizeReply('你好世界')
+      expect(r1.ok).toBe(true)
+      if (!r1.ok) throw new Error('expected ok')
+      expect(r1.cacheHit).toBe(false)
+      expect(r1.audioFormat).toBe('silk')
+      expect(r1.durationMs).toBe(420)
+      expect(synthCalls).toBe(1)
+      expect(codecACalls).toBe(1)
 
-    // 3. Switch silkCodec to codecB: PCM cache hit (no TTS), encodes once with codecB, then caches codecB result.
-    activeCodec = codecB
-    const r3 = await queue.synthesizeReply('你好世界')
-    expect(r3.ok).toBe(true)
-    if (!r3.ok) throw new Error('expected ok')
-    expect(r3.cacheHit).toBe(true)
-    expect(r3.audioFormat).toBe('silk')
-    expect(r3.durationMs).toBe(840)
-    expect(r3.silkBase64Uri).not.toBe(r1.silkBase64Uri)
-    expect(synthCalls).toBe(1)
-    expect(codecBCalls).toBe(1)
+      // 2. Second call with codecA: cache hit -> skips both TTS and codecA.encode!
+      const r2 = await queue.synthesizeReply('你好世界')
+      expect(r2.ok).toBe(true)
+      if (!r2.ok) throw new Error('expected ok')
+      expect(r2.cacheHit).toBe(true)
+      expect(r2.silkBase64Uri).toBe(r1.silkBase64Uri)
+      expect(r2.durationMs).toBe(420)
+      expect(synthCalls).toBe(1)
+      expect(codecACalls).toBe(1)
 
-    const r4 = await queue.synthesizeReply('你好世界')
-    expect(r4.ok).toBe(true)
-    if (!r4.ok) throw new Error('expected ok')
-    expect(r4.cacheHit).toBe(true)
-    expect(r4.silkBase64Uri).toBe(r3.silkBase64Uri)
-    expect(codecBCalls).toBe(1)
+      // 3. Switch silkCodec to codecB: PCM cache hit (no TTS), encodes once with codecB, then caches codecB result.
+      activeCodec = codecB
+      const r3 = await queue.synthesizeReply('你好世界')
+      expect(r3.ok).toBe(true)
+      if (!r3.ok) throw new Error('expected ok')
+      expect(r3.cacheHit).toBe(true)
+      expect(r3.audioFormat).toBe('silk')
+      expect(r3.durationMs).toBe(840)
+      expect(r3.silkBase64Uri).not.toBe(r1.silkBase64Uri)
+      expect(synthCalls).toBe(1)
+      expect(codecBCalls).toBe(1)
 
-    // 4. Switch back to codecA: still cached in entry's WeakMap!
-    activeCodec = codecA
-    const r5 = await queue.synthesizeReply('你好世界')
-    expect(r5.ok).toBe(true)
-    if (!r5.ok) throw new Error('expected ok')
-    expect(r5.cacheHit).toBe(true)
-    expect(r5.silkBase64Uri).toBe(r1.silkBase64Uri)
-    expect(codecACalls).toBe(1)
+      const r4 = await queue.synthesizeReply('你好世界')
+      expect(r4.ok).toBe(true)
+      if (!r4.ok) throw new Error('expected ok')
+      expect(r4.cacheHit).toBe(true)
+      expect(r4.silkBase64Uri).toBe(r3.silkBase64Uri)
+      expect(codecBCalls).toBe(1)
 
-    // 5. Switch to WAV fallback (no silkCodec): encodes WAV once, then skips WAV re-encoding on hit.
-    activeCodec = undefined
-    const wav1 = await queue.synthesizeReply('你好世界')
-    expect(wav1.ok).toBe(true)
-    if (!wav1.ok) throw new Error('expected ok')
-    expect(wav1.cacheHit).toBe(true)
-    expect(wav1.audioFormat).toBe('wav')
-    expect(synthCalls).toBe(1)
+      // 4. Switch back to codecA: still cached in entry's WeakMap!
+      activeCodec = codecA
+      const r5 = await queue.synthesizeReply('你好世界')
+      expect(r5.ok).toBe(true)
+      if (!r5.ok) throw new Error('expected ok')
+      expect(r5.cacheHit).toBe(true)
+      expect(r5.silkBase64Uri).toBe(r1.silkBase64Uri)
+      expect(codecACalls).toBe(1)
 
-    // Mutate underlying PCM buffer; if WAV were re-encoded, base64 payload would change.
-    const cachedPcm = producedBuffers.get('你好世界')
-    expect(cachedPcm).toBeDefined()
-    cachedPcm?.fill(0x5a)
+      // 5. Switch to WAV fallback (no silkCodec): encodes WAV once, then skips WAV re-encoding on hit.
+      activeCodec = undefined
+      const wav1 = await queue.synthesizeReply('你好世界')
+      expect(wav1.ok).toBe(true)
+      if (!wav1.ok) throw new Error('expected ok')
+      expect(wav1.cacheHit).toBe(true)
+      expect(wav1.audioFormat).toBe('wav')
+      expect(synthCalls).toBe(1)
 
-    const wav2 = await queue.synthesizeReply('你好世界')
-    expect(wav2.ok).toBe(true)
-    if (!wav2.ok) throw new Error('expected ok')
-    expect(wav2.cacheHit).toBe(true)
-    expect(wav2.audioFormat).toBe('wav')
-    expect(wav2.silkBase64Uri).toBe(wav1.silkBase64Uri)
-    expect(wav2.durationMs).toBe(wav1.durationMs)
+      // Mutate underlying PCM buffer; if WAV were re-encoded, base64 payload would change.
+      const cachedPcm = producedBuffers.get('你好世界')
+      expect(cachedPcm).toBeDefined()
+      cachedPcm?.fill(0x5a)
 
-    // 6. LRU eviction with maxCacheEntries = 2:
-    // Currently cache has ['你好世界']. Add '第二句' -> ['你好世界', '第二句'].
-    // Touch '你好世界' -> ['第二句', '你好世界']. Add '第三句' -> evicts '第二句'!
-    activeCodec = codecA
-    await queue.synthesizeReply('第二句')
-    expect(synthCalls).toBe(2)
-    expect(codecACalls).toBe(2)
+      const wav2 = await queue.synthesizeReply('你好世界')
+      expect(wav2.ok).toBe(true)
+      if (!wav2.ok) throw new Error('expected ok')
+      expect(wav2.cacheHit).toBe(true)
+      expect(wav2.audioFormat).toBe('wav')
+      expect(wav2.silkBase64Uri).toBe(wav1.silkBase64Uri)
+      expect(wav2.durationMs).toBe(wav1.durationMs)
 
-    // Promote '你好世界' to MRU (still cached for codecA).
-    const promoted = await queue.synthesizeReply('你好世界')
-    expect(promoted.ok && promoted.cacheHit).toBe(true)
-    expect(codecACalls).toBe(2)
+      // 6. LRU eviction with maxCacheEntries = 2:
+      // Currently cache has ['你好世界']. Add '第二句' -> ['你好世界', '第二句'].
+      // Touch '你好世界' -> ['第二句', '你好世界']. Add '第三句' -> evicts '第二句'!
+      activeCodec = codecA
+      await queue.synthesizeReply('第二句')
+      expect(synthCalls).toBe(2)
+      expect(codecACalls).toBe(2)
 
-    // Insert '第三句' -> evicts LRU '第二句'.
-    await queue.synthesizeReply('第三句')
-    expect(synthCalls).toBe(3)
-    expect(codecACalls).toBe(3)
+      // Promote '你好世界' to MRU (still cached for codecA).
+      const promoted = await queue.synthesizeReply('你好世界')
+      expect(promoted.ok && promoted.cacheHit).toBe(true)
+      expect(codecACalls).toBe(2)
 
-    // '你好世界' must still be cached (hit, no re-encode).
-    const stillHit = await queue.synthesizeReply('你好世界')
-    expect(stillHit.ok && stillHit.cacheHit).toBe(true)
-    expect(synthCalls).toBe(3)
-    expect(codecACalls).toBe(3)
+      // Insert '第三句' -> evicts LRU '第二句'.
+      await queue.synthesizeReply('第三句')
+      expect(synthCalls).toBe(3)
+      expect(codecACalls).toBe(3)
 
-    // '第二句' was evicted -> miss, re-synthesizes & re-encodes.
-    const evictedMiss = await queue.synthesizeReply('第二句')
-    expect(evictedMiss.ok && evictedMiss.cacheHit).toBe(false)
-    expect(synthCalls).toBe(4)
-    expect(codecACalls).toBe(4)
+      // '你好世界' must still be cached (hit, no re-encode).
+      const stillHit = await queue.synthesizeReply('你好世界')
+      expect(stillHit.ok && stillHit.cacheHit).toBe(true)
+      expect(synthCalls).toBe(3)
+      expect(codecACalls).toBe(3)
+
+      // '第二句' was evicted -> miss, re-synthesizes & re-encodes.
+      const evictedMiss = await queue.synthesizeReply('第二句')
+      expect(evictedMiss.ok && evictedMiss.cacheHit).toBe(false)
+      expect(synthCalls).toBe(4)
+      expect(codecACalls).toBe(4)
+    } finally {
+      vi.doUnmock('../src/voice-dsp.ts')
+      vi.resetModules()
+    }
   })
 })

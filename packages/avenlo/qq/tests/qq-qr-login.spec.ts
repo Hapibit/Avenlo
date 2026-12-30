@@ -16,14 +16,10 @@ import {
 } from '../src/napcat-proxy.ts'
 import { allocateClosedEphemeralPort, allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 import {
-  BILI_AUTH_KV_KEY,
-  BiliQrLoginService,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createQqCompanionUiRemote,
   encodeQrMatrix,
   ensureNapcatTokens,
-  fetchBiliVideoDigest,
   hashWebuiToken,
   looksLikeQrPng,
   NapCatInstallError,
@@ -38,7 +34,6 @@ import {
   QqStickerVault,
   renderQrSvgDataUrl,
   resolveDownloadUrl,
-  runIdleSurfTick,
   validateMirrorBaseUrl,
   validateZipEntryNames,
   type AvenloCoreDbPort,
@@ -557,127 +552,6 @@ describe('napcat-provisioner safety, tokens, PNG fallback, and UIN config priori
   })
 })
 
-describe('bili-qr-login SQLite credentials and read-only surf cookie wiring', () => {
-  it('completes QR generate/poll/persist/mask/cookie/logout lifecycle and passes cookie to video-surf', async () => {
-    const db = new DatabaseSync(':memory:') as SqlDatabaseLike
-    let pollStage: 'waiting' | 'scanned' | 'expired' | 'ok' = 'waiting'
-
-    const fetchImpl: typeof fetch = async (input) => {
-      const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
-      if (url.includes('/qrcode/generate')) {
-        return jsonResponse({
-          code: 0,
-          data: { url: 'https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=bili-key-1', qrcode_key: 'bili-key-1' },
-        })
-      }
-      if (url.includes('/qrcode/poll')) {
-        if (pollStage === 'waiting') return jsonResponse({ code: 0, data: { code: 86101, message: '未扫码' } })
-        if (pollStage === 'scanned') return jsonResponse({ code: 0, data: { code: 86090, message: '已扫码未确认' } })
-        if (pollStage === 'expired') return jsonResponse({ code: 0, data: { code: 86038, message: '已失效' } })
-        return jsonResponse(
-          {
-            code: 0,
-            data: {
-              code: 0,
-              message: '',
-              url: 'https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=12345678&DedeUserID__ckMd5=md5val&bili_jct=csrf-from-url',
-            },
-          },
-          200,
-          { 'set-cookie': ['SESSDATA=secret_sess_token; Path=/; HttpOnly', 'buvid3=buvid-3-val; Path=/'] },
-        )
-      }
-      if (url.includes('/x/web-interface/nav')) {
-        return jsonResponse({ code: 0, data: { uname: '测试小肥鱼', mid: 12345678 } })
-      }
-      return jsonResponse({ code: -404 }, 404)
-    }
-
-    const bili = new BiliQrLoginService(db, { fetchImpl, nowMs: () => 1_700_000_000_000 })
-    const gen = await bili.generateQr()
-    expect(gen.ok).toBe(true)
-    if (gen.ok) {
-      expect(gen.qrKey).toBe('bili-key-1')
-      expect(gen.qrDataUrl.startsWith('data:image/svg+xml;base64,')).toBe(true)
-    }
-
-    expect(await bili.pollQr('bili-key-1')).toMatchObject({ ok: true, phase: 'waiting' })
-    pollStage = 'scanned'
-    expect(await bili.pollQr('bili-key-1')).toMatchObject({ ok: true, phase: 'scanned' })
-    pollStage = 'expired'
-    expect(await bili.pollQr('bili-key-1')).toMatchObject({ ok: true, phase: 'expired' })
-    pollStage = 'ok'
-    expect(await bili.pollQr('bili-key-1')).toMatchObject({ ok: true, phase: 'ok' })
-
-    // Verify persisted row in companion_kv & snapshot masking (never leaks SESSDATA / DedeUserID)
-    const row = db.prepare('SELECT value_json FROM companion_kv WHERE key = ?').get(BILI_AUTH_KV_KEY)
-    expect(typeof row?.value_json).toBe('string')
-    const snap = bili.getSnapshot()
-    expect(snap).toEqual({
-      loggedIn: true,
-      maskedUid: '12****78',
-      uname: '测试小肥鱼',
-      phase: 'ok',
-      qrDataUrl: '',
-      qrKey: '',
-      error: '',
-    })
-    expect(JSON.stringify(snap)).not.toContain('secret_sess_token')
-    expect(JSON.stringify(snap)).not.toContain('12345678')
-
-    // Reload in fresh instance
-    const biliReloaded = new BiliQrLoginService(db)
-    const cookieHeader = biliReloaded.getCookieHeader()
-    expect(cookieHeader).toContain('SESSDATA=secret_sess_token')
-    expect(cookieHeader).toContain('bili_jct=csrf-from-url')
-    expect(cookieHeader).toContain('buvid3=buvid-3-val')
-    expect(cookieHeader).toContain('DedeUserID=12345678')
-
-    // Verify video-surf passes read-only Cookie header when logged in
-    const seenCookies: string[] = []
-    const surfFetch: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
-      const hdrs = new Headers(init?.headers)
-      seenCookies.push(hdrs.get('cookie') ?? '')
-      if (url.includes('/x/web-interface/nav')) {
-        return jsonResponse({
-          code: 0,
-          data: { wbi_img: { img_url: 'https://i0.hdslb.com/a/7cd084941338484aae1ad9425b84077c.png', sub_url: 'https://i0.hdslb.com/a/4932caff0ff746eab6f01bf08b70ac45.png' } },
-        })
-      }
-      if (url.includes('/x/web-interface/view')) {
-        return jsonResponse({ code: 0, data: { bvid: 'BV1xx411c7mD', title: '测试视频', desc: '简介', duration: 90, owner: { name: 'UP' } } })
-      }
-      if (url.includes('/x/web-interface/popular')) {
-        return jsonResponse({ code: 0, data: { list: [{ bvid: 'BV1pop1234567', title: '热门视频', desc: '热榜', owner: { name: 'UP2' } }] } })
-      }
-      return jsonResponse({ code: 0, data: {} })
-    }
-
-    const digest = await fetchBiliVideoDigest('BV1xx411c7mD', {
-      fetchImpl: surfFetch,
-      resolveHostIps: async () => ['1.1.1.1'],
-      getBiliCookie: () => biliReloaded.getCookieHeader(),
-    })
-    expect(digest?.title).toBe('测试视频')
-    expect(seenCookies.some(c => c.includes('SESSDATA=secret_sess_token'))).toBe(true)
-
-    const surf = new CompanionSurfLedger(db)
-    const tick = await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      fetchImpl: surfFetch,
-      resolveHostIps: async () => ['1.1.1.1'],
-      getBiliCookie: () => biliReloaded.getCookieHeader(),
-    })
-    expect(tick.surfed).toBe(true)
-
-    biliReloaded.logout()
-    expect(biliReloaded.getCookieHeader()).toBeNull()
-    expect(biliReloaded.getSnapshot().loggedIn).toBe(false)
-  })
-})
-
 describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis Proxy', () => {
   it('gates actions by safety ack, completes real loopback WebUI QR login -> auto-populates overview/config, quick-login, and rejects non-owners', async () => {
     let loggedIn = false
@@ -890,29 +764,15 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         },
         memory: new QqMemoryAdapter(db),
         stickers: new QqStickerVault(db),
-        surf: new CompanionSurfLedger(db),
       })
       const unavail = await bareRemote.getLoginState()
       expect(unavail.ok).toBe(false)
       if (!unavail.ok) expect(unavail.code).toBe('UNAVAILABLE')
 
-      // 10. Verify QqLoginCoordinator Bilibili actions via injected mock BiliQrLoginService
-      const biliMock = new BiliQrLoginService(db, {
-        fetchImpl: async (input) => {
-          const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
-          if (url.includes('/qrcode/generate')) {
-            return jsonResponse({ code: 0, data: { url: 'https://passport.bilibili.com/scan?k=coord', qrcode_key: 'coord-key' } })
-          }
-          if (url.includes('/qrcode/poll')) {
-            return jsonResponse({ code: 0, data: { code: 86090, message: 'scanned' } })
-          }
-          return jsonResponse({ code: 0, data: {} })
-        },
-      })
+      // 10. Verify QqLoginCoordinator rejects retired Bilibili QR actions cleanly
       const coord = new QqLoginCoordinator({
         stateDir,
         sql: db,
-        bili: biliMock,
         getConfig: () => ({
           safetyAcknowledged: true,
           onebotMode: 'external',
@@ -926,11 +786,11 @@ describe('login-coordinator and QqCompanionUiService end-to-end via real Cordis 
         onQqAuthenticated: () => undefined,
       })
       const bStart = await coord.performLoginAction({ action: 'bili_qr_start' })
-      expect(bStart.ok && bStart.value.bili.phase === 'waiting' && bStart.value.bili.qrKey === 'coord-key').toBe(true)
+      expect(bStart.ok).toBe(false)
       const bPoll = await coord.performLoginAction({ action: 'bili_qr_poll' })
-      expect(bPoll.ok && bPoll.value.bili.phase === 'scanned').toBe(true)
+      expect(bPoll.ok).toBe(false)
       const bOut = await coord.performLoginAction({ action: 'bili_logout' })
-      expect(bOut.ok && bOut.value.bili.phase === 'idle').toBe(true)
+      expect(bOut.ok).toBe(false)
       await coord.dispose()
     } finally {
       await rt.dispose()

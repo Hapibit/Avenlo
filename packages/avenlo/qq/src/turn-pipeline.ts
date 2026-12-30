@@ -10,7 +10,6 @@ import {
 import {
   createBoundedBase64Cache,
   preprocessBatchMedia,
-  recordOutboundOwnerVideoLinks,
   resolveAllowedLocalAudioRoots,
   summarizeImagesViaVisionFallback,
   type BoundedBase64Cache,
@@ -57,7 +56,6 @@ import {
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
-import type { CompanionSurfLedger, DouyinOffscreenDriver } from './video-surf.ts'
 import {
   isImageModalityRejectionError,
   markVisionModelRejected,
@@ -82,11 +80,9 @@ const HISTORY_FETCH_LIMIT = 24
 const MAX_RECENT_GROUP_REPLIES = 6
 const NEAR_DUPLICATE_WINDOW_MS = 10 * 60_000
 const QUOTE_LOOKUP_TIMEOUT_MS = 3_000
-const DEFAULT_LLM_PROVIDER = 'deepseek-official'
-const DEFAULT_LLM_MODEL = 'deepseek-flash'
 
 const DEFAULT_INTEREST_KEYWORDS = [
-  'ai', 'llm', 'deepseek', '代码', '编程', 'bug', '游戏', '动漫', '视频', 'b站', '抖音', '音乐', '学习', '复习', '天气', '吃饭',
+  'ai', 'llm', '模型', '代码', '编程', 'bug', '游戏', '动漫', '视频', '音乐', '学习', '复习', '天气', '吃饭',
 ] as const
 
 const DEFAULT_BOT_NAMES = ['avenlo'] as const
@@ -103,14 +99,11 @@ const SKIP_REPLY_RE = /^\s*(?:\[SKIP\]|\[跳过\]|SKIP)\s*$/iu
 export interface QqTurnPipelineDeps {
   readonly memory: QqMemoryAdapter
   readonly stickers: QqStickerVault
-  readonly surf: CompanionSurfLedger
   readonly voiceQueue: QqVoiceQueue
   readonly getClient: () => QqOneBotClient | null
   readonly getLlm: () => DshLlmServiceLike | undefined
   readonly getAttachments: () => DshAttachmentsServiceLike | undefined
   readonly getVoiceAsr: () => VoiceAsrServiceLike | undefined
-  readonly getBiliCookie?: (() => string | null) | undefined
-  readonly getDouyinOffscreenDriver?: (() => DouyinOffscreenDriver | null | undefined) | undefined
   readonly stateDir?: string | undefined
   readonly getFocusState: () => AttentionFocusState
   readonly getModelSelection: () => { readonly provider: string; readonly model: string }
@@ -503,8 +496,8 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     const selection = await resolveModelSelectionAsync(
       deps.getModelSelection(),
       llm,
-      DEFAULT_LLM_PROVIDER,
-      DEFAULT_LLM_MODEL,
+      '',
+      '',
       deps.log,
     )
     if (isTurnCancelled()) {
@@ -523,11 +516,8 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       llm,
       attachments,
       voiceAsr: deps.getVoiceAsr(),
-      getBiliCookie: deps.getBiliCookie,
-      getDouyinOffscreenDriver: deps.getDouyinOffscreenDriver,
       allowedLocalAudioRoots: resolveAllowedLocalAudioRoots(deps.stateDir),
       stickers: deps.stickers,
-      surf: deps.surf,
       selection,
       recentHarvestMs,
       harvestedBase64BySha,
@@ -721,7 +711,6 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
           })
         }
         if (principal.scopeKey === 'owner_main' && !isOwnerRevoked()) {
-          recordOutboundOwnerVideoLinks(deps.surf, chatBody, sentTs, deps.log)
           const replyRefId = activeBatch.map(m => m.messageId.trim()).filter(Boolean).join(',') || String(sentTs)
           captureAssistantQqPromise({
             replyText: deliveredBody || replyText,

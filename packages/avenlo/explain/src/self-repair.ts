@@ -19,8 +19,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContextFormed, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { checkPlanModeService, isPlanModeActiveForAgent, resolvePlanModeService } from './tool-deferral-recovery.ts'
-import { isPlainRecord } from './tool-deferral-search.ts'
+import {
+  checkPlanModeService,
+  isPlainRecord,
+  isPlanModeActiveForAgent,
+  resolvePlanModeService,
+} from './shared-utils.ts'
 import { EXPLAIN_TOOL_NAME } from './types.ts'
 
 declare module '@deepseek-ai/dsh-llm' {

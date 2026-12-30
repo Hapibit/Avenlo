@@ -73,7 +73,7 @@ export interface ProviderDirectoryEntry {
  * Join declared configurable providers with the currently registered routes.
  * @param registered - live provider routes in registration order.
  * @param directory - declared configurable providers in declaration order.
- * @returns account and official routes first, then other routes in their original order.
+ * @returns active routes first, then stable alphabetical order across all providers.
  */
 export function joinProviderDirectory(
   registered: readonly LlmProviderInfo[],
@@ -103,9 +103,11 @@ export function joinProviderDirectory(
       active: true,
     })
   }
-  return rows.toSorted((left, right) =>
-    (left.provider === 'deepseek-account' ? 0 : left.provider === 'deepseek-official' ? 1 : 2)
-      - (right.provider === 'deepseek-account' ? 0 : right.provider === 'deepseek-official' ? 1 : 2))
+  return rows.toSorted((left, right) => {
+    const activeDiff = (left.active ? 0 : 1) - (right.active ? 0 : 1)
+    if (activeDiff !== 0) return activeDiff
+    return left.provider.localeCompare(right.provider)
+  })
 }
 
 /** One provider row the page renders. */
@@ -494,11 +496,9 @@ export type OnboardingReadiness =
 
 /**
  * Project first-run readiness from the provider/settings/credential join used
- * by the Models page. The step exists to leave the user with a model to talk
- * to, so ANY usable provider ends it; only when none exists does the official
- * DeepSeek route — the one route the prompt can offer a key field for — decide
- * whether prompting can help. A missing official configurable-provider
- * declaration means the adapter is not repairable by navigating to Models.
+ * by the Models page. ANY usable provider ends onboarding; otherwise any
+ * writable configurable provider adapter allows the vendor-neutral wizard to
+ * prompt once without locking users into a single vendor.
  * @param state - current shared Models join snapshot.
  * @returns the onboarding state without reading a parallel fact source.
  */
@@ -513,23 +513,16 @@ export function onboardingReadiness(state: ModelsSettingsState): OnboardingReadi
     }
   }
   if (state.rows.some(providerUsable)) return { kind: 'provider-ready' }
-  const row = state.rows.find(candidate =>
-    candidate.entry.provider === 'deepseek-official'
-    && candidate.entry.settingsNs === 'llm-deepseek'
-    && candidate.entry.settingsPath.length === 0)
-  if (row === undefined) return { kind: 'adapter-absent' }
-  if (!row.entry.active) {
+  const configurableRows = state.rows.filter(candidate => candidate.entry.settingsNs !== '')
+  const hasPiAiNamespace = state.namespaces.has(PI_AI_ADAPTER_NS)
+  if (configurableRows.length === 0 && !hasPiAiNamespace) {
+    return { kind: 'adapter-absent' }
+  }
+  const activeRows = configurableRows.filter(candidate => candidate.entry.active)
+  if (activeRows.length === 0 && !hasPiAiNamespace) {
     return {
       kind: 'unavailable',
       reason: 'provider-inactive',
-    }
-  }
-  // Past the usable gate an active route names a reference it has no stored
-  // credential for, so the remaining questions are all about that credential.
-  if (state.credentialError !== null || row.credential === undefined) {
-    return {
-      kind: 'unavailable',
-      reason: 'credentials-unavailable',
     }
   }
   if (!state.writable) {
@@ -538,7 +531,17 @@ export function onboardingReadiness(state: ModelsSettingsState): OnboardingReadi
       reason: 'settings-read-only',
     }
   }
-  if (!row.credential.writable) {
+  if (hasPiAiNamespace) {
+    // pi-ai supports keyless local providers (e.g., Ollama) and custom routes even when no credential ref exists yet.
+    return { kind: 'credential-missing' }
+  }
+  if (state.credentialError !== null || activeRows.every(row => row.credential === undefined)) {
+    return {
+      kind: 'unavailable',
+      reason: 'credentials-unavailable',
+    }
+  }
+  if (!activeRows.some(row => row.credential?.writable === true)) {
     return {
       kind: 'unavailable',
       reason: 'credential-read-only',

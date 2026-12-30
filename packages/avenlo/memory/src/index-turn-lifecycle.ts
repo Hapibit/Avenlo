@@ -21,6 +21,7 @@ import {
 } from './index-services.ts'
 import { errorMessage, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
 import { isKbEchoForSession } from './procedural-skill-lifecycle.ts'
+import { runPostTurnMemoryExtraction, type PostTurnToolRecoveryTrace } from './post-turn-extractor.ts'
 import { consolidateCues } from './remote.ts'
 import { CausalOutcomeTracker } from './retrieval-harness.ts'
 import { isOwnerSource, isSkydiveContinuation, isSkydiveCueSession } from './sources.ts'
@@ -394,13 +395,10 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       touchLruMap(lastTurnRecalledIdsBySession, session.id, pendingRecalled, 256)
     }
 
-    if (
-      event.data.reason.kind === 'completed' && !readOnly && !taintedSessions.has(session.id)
-      && (autonomousRecoveryDraftsBySession.get(session.id) ?? 0) < MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS
-    ) {
+    if (event.data.reason.kind === 'completed' && !readOnly && !taintedSessions.has(session.id)) {
       let recoveryView: ReturnType<typeof memoryView> | undefined
       try { recoveryView = memoryView(ctx, session.id) } catch (error) {
-        ctx.logger.debug('avenlo-memory: autonomous recovery view unavailable (%s): %s', session.id, error)
+        ctx.logger.debug('avenlo-memory: post-turn memory view unavailable (%s): %s', session.id, error)
       }
       if (recoveryView !== undefined) {
         const guardErrorPrefix = 'memory: autonomous recovery staging aborted'
@@ -408,34 +406,35 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
         const turnEndSeq = event.seq, inheritedCount = liveRoot.session.inheritedEventCount, targetView = recoveryView
         const prevQueue = autonomousRecoveryQueueBySession.get(session.id) ?? Promise.resolve()
         const nextTask = trackInFlight(prevQueue.then(async () => {
-          if (
-            combinedSignal.aborted
-            || (autonomousRecoveryDraftsBySession.get(session.id) ?? 0) >= MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS
-          ) return
+          if (combinedSignal.aborted) return
           const observation = await observe(session.id, combinedSignal)
           try {
             const ownEvents = observation.events.filter(ev => ev.seq >= inheritedCount)
             const turnStart = ownEvents.find(ev => ev.type === 'turn/start' && ev.data.turn === turnNum && ev.seq < turnEndSeq)
             const currentTurnUserTexts: string[] = []
+            const currentTurnUserSeqs: number[] = []
             if (turnStart !== undefined) {
               for (const ev of ownEvents) {
                 if (ev.seq <= turnStart.seq || ev.seq >= turnEndSeq || ev.type !== 'user/message') continue
                 const evKind: string = ev.data.source.kind, evMsgId = readMessageId(ev.data.id)
+                let acceptedText: string | undefined
                 if (evKind === 'user') {
-                  const joined = joinNonCompanionText(ev.data.content)
-                  if (joined !== undefined) currentTurnUserTexts.push(joined)
+                  acceptedText = joinNonCompanionText(ev.data.content)
                 } else if (evKind === 'avenlo-pet' && evMsgId !== undefined) {
                   const pet = ctx.get('avenloPetPresence')
                   const verifiedPet = pet?.verifiedPetTextForMessage?.(session.id, evMsgId)?.trim()
                   if (verifiedPet !== undefined && verifiedPet.length > 0 && !verifiedPet.startsWith('[avenlo-companion:')) {
-                    currentTurnUserTexts.push(verifiedPet)
+                    acceptedText = verifiedPet
                   } else if (pet?.isVerifiedPetMessage?.(session.id, evMsgId) === true) {
-                    const joined = joinNonCompanionText(ev.data.content)
-                    if (joined !== undefined) currentTurnUserTexts.push(joined)
+                    acceptedText = joinNonCompanionText(ev.data.content)
                   }
                 } else if (evKind === 'avenlo-voice' && evMsgId !== undefined) {
                   const verifiedAsr = ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(session.id, evMsgId)?.trim()
-                  if (verifiedAsr !== undefined && verifiedAsr.length > 0) currentTurnUserTexts.push(verifiedAsr)
+                  if (verifiedAsr !== undefined && verifiedAsr.length > 0) acceptedText = verifiedAsr
+                }
+                if (acceptedText !== undefined) {
+                  currentTurnUserTexts.push(acceptedText)
+                  currentTurnUserSeqs.push(Number(ev.seq))
                 }
               }
             }
@@ -452,6 +451,23 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
               if (staged === undefined) continue
               autonomousRecoveryDraftsBySession.set(session.id, currentCount + 1)
               if (!lifetimeSignal.aborted) refreshDigest()
+            }
+            const toolRecoveryTraces: PostTurnToolRecoveryTrace[] = candidates.map(c => ({
+              failedTools: c.recoveredFromTools ?? [],
+              recoveredTool: c.toolName,
+              ...pickDefined({ failureSummary: c.failureSummary, stepSequence: c.stepSequence }),
+              seqs: c.seqs,
+            }))
+            if (currentTurnUserTexts.length > 0 || toolRecoveryTraces.length > 0) {
+              const extracted = await runPostTurnMemoryExtraction({
+                ctx, agent: liveRoot, store, view: targetView, turn: turnNum,
+                reasonKind: event.data.reason.kind, readOnly, tainted: taintedSessions.has(session.id),
+                userTexts: currentTurnUserTexts, sourceSeqs: currentTurnUserSeqs, toolRecoveryTraces,
+                signal: combinedSignal, assertLive,
+              })
+              const totalChanged = extracted.memoriesCommitted + extracted.conflictsResolved
+                + extracted.pitfallsCommitted + extracted.draftsStaged
+              if (totalChanged > 0 && !lifetimeSignal.aborted) refreshDigest()
             }
           } finally { observation[Symbol.dispose]() }
         }).catch((error: unknown) => {

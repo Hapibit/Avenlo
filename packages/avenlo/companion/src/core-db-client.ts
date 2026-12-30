@@ -7,13 +7,13 @@
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import type {
-  AvenloCoreDbPort,
-  AvenloCoreDomain,
-  AvenloCoreDomainEvent,
-  AvenloCoreDomainListener,
-} from './service-contracts.ts'
-import { isAvenloCoreDbPort } from './service-contracts.ts'
+import {
+  isAvenloCoreDbPort,
+  type AvenloCoreDbPort,
+  type AvenloCoreDomain,
+  type AvenloCoreDomainEvent,
+  type AvenloCoreDomainListener,
+} from '@deepseek-ai/dsh-avenlo-contracts'
 
 /** 统一核心数据库默认文件名。 */
 export const COMPANION_CORE_DB_FILENAME = 'avenlo-core.sqlite'

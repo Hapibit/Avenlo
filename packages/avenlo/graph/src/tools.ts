@@ -796,7 +796,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         ops: {
           type: 'array',
           required: true,
-          description: '1–100 步补丁数组。例：[{"op":"add_node","node":{"id":"n1","label":"网关"}},{"op":"add_edge","edge":{"id":"e1","from":"n1","to":"n2"}},{"op":"update_node","id":"n1","patch":{"label":"API 网关"}}]',
+          description: '1–100 步补丁数组。例：[{"op":"add_node","node":{"id":"n1","label":"网关"}},{"op":"add_edge","edge":{"id":"e1","source":"n1","target":"n2"}},{"op":"update_node","id":"n1","patch":{"label":"API 网关"}}]',
           items: {
             type: 'object',
             additionalProperties: true,

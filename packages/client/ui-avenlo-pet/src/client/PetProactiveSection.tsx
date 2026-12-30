@@ -86,7 +86,6 @@ export interface WhisperIntervalDraft {
 export const DEFAULT_WHISPER_INTERVAL: WhisperInterval = { minMinutes: 60, maxMinutes: 180 }
 
 const VOICE_SETTINGS_SECTION = 'avenlo-voice'
-const PROACTIVE_SYNC_EVENT = 'avenlo:proactive-settings-sync'
 const VIBE_PRESET_ITEMS: readonly { readonly preset: PetVibePresetChoice; readonly labelKey: PetKey; readonly descKey: PetKey }[] = [
   { preset: 'focus-silent', labelKey: 'vibePresetFocusSilent', descKey: 'vibeDescFocusSilent' },
   { preset: 'quiet-companion', labelKey: 'vibePresetQuietCompanion', descKey: 'vibeDescQuietCompanion' },
@@ -303,17 +302,12 @@ export const PetProactiveSection = memo(function PetProactiveSection({
         windowSupervisorEnabled: summary.windowSupervisorEnabled ?? rpcPatch.windowSupervisorEnabled,
       })
       onProactiveSettingsConfirmed?.(confirmedPatch)
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...confirmedPatch } }))
-      }
       onSuccess?.()
       return
     }
     const profileUpdate: Partial<PetProfile> = profile as Partial<PetProfile>
     const revision = await writeProfile(profileUpdate, data.revision, signal)
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(PROACTIVE_SYNC_EVENT, { detail: { petId, source: 'pet-settings', ...rpcPatch } }))
-    }
+    onProactiveSettingsConfirmed?.(pickDefined(rpcPatch))
     if (currentIntervalEdit !== null) setIntervalEdit(currentIntervalEdit)
     onSuccess?.()
     if (profileBaseRevision !== data.revision) return

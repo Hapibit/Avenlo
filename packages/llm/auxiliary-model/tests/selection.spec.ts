@@ -44,9 +44,26 @@ const task = { id: 'summary', label: 'Summary', defaultModel: 'auxiliary', defau
 const chat = { provider: 'chat-provider', model: 'chat-model' }
 const summaryTask = { ...task, settingsNs: 'auxiliary-model-summary' }
 
+const TEST_CANDIDATES = [
+  { provider: 'deepseek-account', model: 'deepseek-flash' },
+  { provider: 'deepseek-official', model: 'deepseek-flash' },
+] as const
+
 describe('auxiliary model selection', () => {
+  it('defaults candidates to [] for vendor neutrality and makes zero catalog lookups', async () => {
+    const { ctx, slot, register } = await fixture()
+    const deepseek = register('deepseek-account', ['deepseek-flash'])
+    const lookup = vi.spyOn(ctx.llm, 'isModelInCatalog')
+    const listing = vi.spyOn(deepseek, 'listModels')
+    expect((await slot.resolve(chat)).route).toEqual(chat)
+    expect(lookup).not.toHaveBeenCalled()
+    expect(listing).not.toHaveBeenCalled()
+    await expect(slot.resolve(chat, undefined, { allowPrimaryFallback: false }))
+      .rejects.toMatchObject({ name: 'AuxiliaryModelError', code: 'AUXILIARY_MODEL_UNAVAILABLE' })
+  })
+
   it('prefers advertised account Flash regardless of provider registration order', async () => {
-    const { slot, register } = await fixture()
+    const { slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     const official = register('deepseek-official', ['deepseek-flash'])
     register('deepseek-account', ['deepseek-flash'])
     const listing = vi.spyOn(official, 'listModels')
@@ -55,14 +72,14 @@ describe('auxiliary model selection', () => {
   })
 
   it('uses API-key Flash when the account has no advertised Flash alias', async () => {
-    const { slot, register } = await fixture()
+    const { slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     register('deepseek-account', ['deepseek-v4-flash', 'deepseek-v4-pro'])
     register('deepseek-official', ['deepseek-flash'])
     expect((await slot.resolve(chat)).route).toMatchObject({ provider: 'deepseek-official', model: 'deepseek-flash' })
   })
 
   it('uses the supplied chat route when official catalogs contain no Flash alias', async () => {
-    const { slot, register } = await fixture()
+    const { slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     register('deepseek-account', [])
     register('deepseek-official', ['deepseek-v4-flash'])
     register(chat.provider, [chat.model])
@@ -84,10 +101,10 @@ describe('auxiliary model selection', () => {
   })
 
   it('reads conversation history only for a route that needs it', async () => {
-    const { slot, register, live } = await fixture({ model: chat })
+    const { slot, register, live } = await fixture({ model: chat, candidates: TEST_CANDIDATES })
     const read = vi.fn(async () => chat)
     expect((await slot.resolve(read)).route).toEqual(chat)
-    await live.replace({})
+    await live.replace({ candidates: TEST_CANDIDATES })
     expect(read).not.toHaveBeenCalled()
     expect((await slot.resolve(read)).route).toEqual(chat)
     register('deepseek-account', ['deepseek-flash'])
@@ -99,7 +116,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('shares a pending Flash lookup without reusing a settled listing', async () => {
-    const { ctx, slot } = await fixture()
+    const { ctx, slot } = await fixture({ candidates: TEST_CANDIDATES })
     const listing = vi.spyOn(ctx.llm, 'isModelInCatalog').mockResolvedValue(true)
     const caller = new AbortController()
     const first = slot.resolve(chat, caller.signal)
@@ -113,7 +130,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('starts a new discovery after an adapter change while earlier callers finish', async () => {
-    const { ctx, slot, register } = await fixture()
+    const { ctx, slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     const first = Promise.withResolvers<boolean>()
     onTestFinished(() => { first.resolve(true) })
     const lookup = vi.spyOn(ctx.llm, 'isModelInCatalog').mockReturnValueOnce(first.promise).mockResolvedValue(true)
@@ -126,7 +143,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('propagates discovery errors without trying the API-key or chat route', async () => {
-    const { slot, register } = await fixture()
+    const { slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     const account = register('deepseek-account', ['deepseek-flash'])
     const official = register('deepseek-official', ['deepseek-flash'])
     vi.spyOn(account, 'listModels').mockRejectedValue(new LlmError('catalog unavailable', 'SERVER'))
@@ -149,7 +166,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('keeps an in-flight selection stable and applies live changes to the next call', async () => {
-    const { slot, register, live } = await fixture()
+    const { slot, register, live } = await fixture({ candidates: TEST_CANDIDATES })
     const account = register('deepseek-account', [])
     register(chat.provider, [chat.model])
     const entered = Promise.withResolvers<undefined>()
@@ -166,7 +183,7 @@ describe('auxiliary model selection', () => {
     })
     await entered.promise
     fallback.model = 'changed'
-    await live.replace({ model: { provider: chat.provider, model: 'next-model' } })
+    await live.replace({ model: { provider: chat.provider, model: 'next-model' }, candidates: TEST_CANDIDATES })
     release.resolve([])
     expect((await pending).route).toMatchObject({ provider: chat.provider, model: chat.model })
     expect((await slot.resolve()).route).toMatchObject({ provider: chat.provider, model: 'next-model' })
@@ -174,7 +191,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('honors cancellation before and during discovery', async () => {
-    const { slot, register } = await fixture()
+    const { slot, register } = await fixture({ candidates: TEST_CANDIDATES })
     const account = register('deepseek-account', ['deepseek-flash'])
     const controller = new AbortController()
     controller.abort(new Error('cancelled'))
@@ -190,7 +207,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('never starts a second catalog read after the caller cancels at account lookup completion', async () => {
-    const { ctx, slot } = await fixture()
+    const { ctx, slot } = await fixture({ candidates: TEST_CANDIDATES })
     const account = Promise.withResolvers<boolean>()
     const controller = new AbortController()
     const lookup = vi.spyOn(ctx.llm, 'isModelInCatalog').mockReturnValueOnce(account.promise).mockResolvedValue(false)
@@ -205,7 +222,7 @@ describe('auxiliary model selection', () => {
   })
 
   it('ends cancellation promptly while retaining ownership of a pending catalog read', async () => {
-    const { slot, register, live } = await fixture()
+    const { slot, register, live } = await fixture({ candidates: TEST_CANDIDATES })
     const account = register('deepseek-account', [])
     const entered = Promise.withResolvers<undefined>(), release = Promise.withResolvers<readonly LlmModelInfo[]>()
     onTestFinished(() => { release.resolve([]) })
@@ -586,6 +603,110 @@ describe('auxiliary model selection', () => {
     listings.set('provider-a', null)
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'pro-a' })).toBeNull()
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' })).toBe('primary')
+  })
+
+  it('enforces allowPrimaryFallback: false across unmounted service, sibling routing, explicit override, and budget hook', async () => {
+    const bareCtx = new Context()
+    onTestFinished(() => bareCtx.fiber.dispose())
+    const bareSlot = AuxiliaryModel.bindSlot(bareCtx, task)
+    await expect(bareSlot.resolve(chat, undefined, { allowPrimaryFallback: false }))
+      .rejects.toMatchObject({ name: 'AuxiliaryModelError', code: 'AUXILIARY_MODEL_UNAVAILABLE' })
+
+    const { ctx, slot, register } = await fixture({
+      sameProviderSiblings: { 'provider-a': ['fast-a'] },
+    })
+    register('provider-a', ['pro-a', 'fast-a'])
+    register('provider-b', ['pro-b'])
+
+    // Same-provider cheaper sibling succeeds even with allowPrimaryFallback: false.
+    expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' }, undefined, { allowPrimaryFallback: false })).route)
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+
+    // No sibling, candidate, or override throws AUXILIARY_MODEL_UNAVAILABLE instead of burning primary.
+    await expect(slot.resolve({ provider: 'provider-b', model: 'pro-b' }, undefined, { allowPrimaryFallback: false }))
+      .rejects.toMatchObject({ name: 'AuxiliaryModelError', code: 'AUXILIARY_MODEL_UNAVAILABLE' })
+
+    // Shared budget hook gates resolution and cleans up on dispose.
+    let allowBudget = false
+    const hookCalls: Array<{ taskId: string; estimatedTokens?: number; creditId?: string }> = []
+    const disposeHook = ctx.auxiliaryModel.registerBudgetHook((req) => {
+      hookCalls.push({
+        taskId: req.taskId,
+        ...req.estimatedTokens === undefined ? {} : { estimatedTokens: req.estimatedTokens },
+        ...req.creditId === undefined ? {} : { creditId: req.creditId },
+      })
+      return allowBudget ? { allowed: true } : { allowed: false, reason: 'daily budget exhausted' }
+    })
+    await expect(ctx.auxiliaryModel.resolveForTask(
+      { id: 'compaction-precompact', defaultModel: 'auxiliary', defaultEffort: 'lowest' },
+      { provider: 'provider-a', model: 'pro-a' },
+      undefined,
+      { allowPrimaryFallback: false, estimatedTokens: 2048, creditId: 'pc-1' },
+    )).rejects.toMatchObject({ code: 'AUXILIARY_MODEL_UNAVAILABLE', message: 'daily budget exhausted' })
+    expect(hookCalls).toEqual([{ taskId: 'compaction-precompact', estimatedTokens: 2048, creditId: 'pc-1' }])
+
+    allowBudget = true
+    // Preflight resolveBudget: false resolves the route without calling the budget hook.
+    const callCountBeforePreflight = hookCalls.length
+    const preflight = await ctx.auxiliaryModel.resolveForTask(
+      { id: 'compaction-precompact', defaultModel: 'auxiliary', defaultEffort: 'lowest' },
+      { provider: 'provider-a', model: 'pro-a' },
+      undefined,
+      { allowPrimaryFallback: false, reserveBudget: false },
+    )
+    expect(preflight.route).toEqual({ provider: 'provider-a', model: 'fast-a' })
+    expect(preflight.release).toBeUndefined()
+    expect(hookCalls).toHaveLength(callCountBeforePreflight)
+
+    expect((await ctx.auxiliaryModel.resolveForTask(
+      { id: 'compaction-precompact', defaultModel: 'auxiliary', defaultEffort: 'lowest' },
+      { provider: 'provider-a', model: 'pro-a' },
+      undefined,
+      { allowPrimaryFallback: false, estimatedTokens: 512 },
+    )).route).toEqual({ provider: 'provider-a', model: 'fast-a' })
+    disposeHook()
+
+    // Forward release callback and invoke it if the caller aborts while the budget hook is in flight.
+    const releaseMock = vi.fn()
+    const abortCtrl = new AbortController()
+    const disposeReleaseHook = ctx.auxiliaryModel.registerBudgetHook(async () => {
+      if (abortCtrl.signal.aborted) return { allowed: true, release: releaseMock }
+      return { allowed: true, release: releaseMock }
+    })
+    const reservedSelection = await ctx.auxiliaryModel.resolveForTask(
+      { id: 'compaction-precompact', defaultModel: 'auxiliary', defaultEffort: 'lowest' },
+      { provider: 'provider-a', model: 'pro-a' },
+      undefined,
+      { allowPrimaryFallback: false, estimatedTokens: 256, creditId: 'pc-rel-1' },
+    )
+    expect(reservedSelection.release).toBe(releaseMock)
+    const directRes = await ctx.auxiliaryModel.reserveBudget({
+      taskId: 'compaction-precompact',
+      route: { provider: 'provider-a', model: 'fast-a' },
+      estimatedTokens: 128,
+      creditId: 'pc-rel-2',
+    })
+    expect(directRes).toEqual({ allowed: true, release: releaseMock })
+    disposeReleaseHook()
+
+    const lateRelease = vi.fn()
+    const lateHookEntered = Promise.withResolvers<undefined>()
+    const lateHookGate = Promise.withResolvers<{ allowed: boolean; release: () => void }>()
+    const disposeLateHook = ctx.auxiliaryModel.registerBudgetHook(() => {
+      lateHookEntered.resolve(undefined)
+      return lateHookGate.promise
+    })
+    const abortDuringReserve = new AbortController()
+    const inflight = ctx.auxiliaryModel.reserveBudget(
+      { taskId: 'compaction-precompact', route: { provider: 'provider-a', model: 'fast-a' }, estimatedTokens: 128 },
+      abortDuringReserve.signal,
+    )
+    await lateHookEntered.promise
+    abortDuringReserve.abort(new Error('cancelled while reserving'))
+    lateHookGate.resolve({ allowed: true, release: lateRelease })
+    await expect(inflight).rejects.toThrow('cancelled while reserving')
+    expect(lateRelease).toHaveBeenCalledOnce()
+    disposeLateHook()
   })
 
   it('withdraws its generated-page suppression on disposal', async () => {

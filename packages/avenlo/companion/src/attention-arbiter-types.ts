@@ -77,10 +77,55 @@ export interface PersistedBackgroundLlmBudget {
   readonly updatedAt: number
 }
 
-/** 后台 LLM 日预算持久化存储适配器（重启后保持当日已用额度，避免重启清零无限空烧）。 */
+/** 单个 `am_budget` 窗口状态快照。 */
+export interface AmBudgetWindowState {
+  readonly granted: number
+  readonly used: number
+}
+
+/** 单次原子事务中待校验并预占的预算窗口约束。 */
+export interface AmBudgetReservationItem {
+  readonly window: string
+  readonly amount: number
+  readonly defaultGrant: number
+  /** 可选子配额硬顶；缺省时仅受窗口自身的 `granted` 约束。 */
+  readonly maxCap?: number
+}
+
+/** 单次原子事务中待调整的预算窗口增量（正数记账、负数退还）。 */
+export interface AmBudgetReconciliationItem {
+  readonly window: string
+  readonly delta: number
+  readonly defaultGrant: number
+}
+
+/** 单次原子多窗口预占结果；`failedIndex` 指向首个未满足约束的窗口下标。 */
+export interface AmBudgetBundleReserveResult {
+  readonly allowed: boolean
+  readonly failedIndex?: number
+  readonly windows: readonly AmBudgetWindowState[]
+}
+
+/** 共享 SQLite `am_budget` 表窗口适配器（与 `memory` 统一复用 `bg:aux:YYYY-MM-DD`）。 */
+export interface SharedAmBudgetPort {
+  readonly windowPrefix: string
+  readWindow(window: string): AmBudgetWindowState | undefined
+  reserve(
+    window: string,
+    amount: number,
+    defaultGrant: number,
+    maxCap: number,
+  ): { readonly allowed: boolean; readonly granted: number; readonly used: number }
+  reconcile(window: string, delta: number, defaultGrant: number): AmBudgetWindowState
+  reserveBudgetBundle(items: readonly AmBudgetReservationItem[]): AmBudgetBundleReserveResult
+  reconcileBudgetBundle(items: readonly AmBudgetReconciliationItem[]): readonly AmBudgetWindowState[]
+}
+
+/** 后台 LLM 日预算持久化存储适配器（优先直连共享 SQLite `am_budget`，重启或跨子系统不丢账）。 */
 export interface BackgroundLlmBudgetStorage {
   load(): PersistedBackgroundLlmBudget | undefined
   save(state: PersistedBackgroundLlmBudget): void
+  readonly amBudget?: SharedAmBudgetPort
 }
 
 /** 环境打扰门控结构化判定结果。 */

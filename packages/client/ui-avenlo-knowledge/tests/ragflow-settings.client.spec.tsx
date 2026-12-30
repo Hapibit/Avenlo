@@ -65,7 +65,7 @@ it('shows the self-hosted service and a write-only key field even without an act
   const root = createRoot(element)
   try {
     await act(async () => { root.render(<RagflowSettings controls={controls} t={t} onChanged={() => {}} />) })
-    expect(element.textContent).toContain('RAGFlow')
+    expect(element.textContent).toContain(zh.ragflowTitle)
     const input = element.querySelector<HTMLInputElement>('input[type=password]')
     expect(input?.value).toBe('')
     expect(element.querySelector<HTMLInputElement>('input[type=url]')?.value).toBe(endpoint)
@@ -83,7 +83,7 @@ it('renders remote-only RAGFlow notice without legacy local Docker service contr
   const root = createRoot(container)
   try {
     await act(async () => { root.render(<RagflowSettings controls={controls} t={t} onChanged={() => {}} />) })
-    expect(container.textContent).toContain('纯远端连接模式')
+    expect(container.textContent).toContain(zh.ragflowRemoteOnlyHint)
     const buttons = [...container.querySelectorAll('button')].map(button => button.textContent)
     expect(buttons).not.toContain('管理本机服务')
     expect(buttons).not.toContain('启动本机 RAGFlow')

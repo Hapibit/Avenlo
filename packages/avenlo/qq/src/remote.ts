@@ -63,7 +63,6 @@ import {
   SECRET_MASK,
   toneWavBase64,
   toStickerView,
-  toSurfItemView,
   validateQqSettingsSaveRequest,
   type QqAuditionSynthRequest,
   type QqRemoteConfigState,
@@ -76,7 +75,6 @@ import {
   type QqStickerVault,
   type StickerRow,
 } from './stickers-store.ts'
-import type { CompanionSurfLedger } from './video-surf.ts'
 
 export type * from './types.ts'
 
@@ -107,7 +105,6 @@ export interface QqCompanionUiRemoteDeps {
   config: QqRemoteConfigState
   memory: QqMemoryAdapter
   stickers: QqStickerVault
-  surf: CompanionSurfLedger
   chat?: QqChatService | undefined
   login?: QqLoginController | undefined
   proactiveReachout?: QqProactiveReachoutController | undefined
@@ -137,7 +134,7 @@ export interface QqCompanionUiRemoteDeps {
  * @returns `QqCompanionUiRemote` implementation.
  */
 export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqCompanionUiRemote {
-  const { config: s, memory, stickers, surf } = deps
+  const { config: s, memory, stickers } = deps
   const now = deps.nowMs ?? Date.now
   const checkOwner = () => (deps.isOwnerAuthenticated && !deps.isOwnerAuthenticated()
     ? ({ ok: false, code: 'UNAUTHORIZED', message: 'Owner authentication required.' } as const)
@@ -147,7 +144,6 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
     config: s,
     memory,
     stickers,
-    surf,
     runtimeSurf: deps.getSurfRuntimeStatus?.(),
     proactiveStatus: deps.proactiveReachout?.getStatus(now()),
     ownerAgentTask: deps.getOwnerAgentTaskStatus?.(),
@@ -370,7 +366,7 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
     listSurfAndSocialLedger() {
       const denied = checkOwner()
       if (denied) return Promise.resolve(denied)
-      return Promise.resolve({ ok: true, value: buildSurfAndSocialLedgerView(surf, memory) })
+      return Promise.resolve({ ok: true, value: buildSurfAndSocialLedgerView(memory) })
     },
     clearSocialScope(scopeKey) {
       const denied = checkOwner()
@@ -458,53 +454,10 @@ export function createQqCompanionUiRemote(deps: QqCompanionUiRemoteDeps): QqComp
         return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
       }
     },
-    async triggerSurfNow(input) {
+    triggerSurfNow(_input) {
       const denied = checkOwner()
-      if (denied) return denied
-      if (s.availability === 'unavailable') {
-        return { ok: false, code: 'UNAVAILABLE', message: s.unavailableReason ?? 'Unavailable' }
-      }
-      if (s.silentLatchActive || s.activeDeliveryTarget === 'silent') {
-        return { ok: false, code: 'UNAVAILABLE', message: 'qq.err.surf_silent_active' }
-      }
-      if (!s.surfEnabled) {
-        return { ok: false, code: 'VALIDATION_ERROR', message: 'qq.err.surf_disabled' }
-      }
-      const rawPlatform: unknown = input?.platform
-      if (
-        rawPlatform !== undefined
-        && rawPlatform !== 'auto'
-        && rawPlatform !== 'bilibili'
-        && rawPlatform !== 'douyin'
-      ) {
-        return {
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: 'Surf platform must be auto, bilibili, or douyin.',
-          fieldErrors: { platform: 'Must be auto, bilibili, or douyin.' },
-        }
-      }
-      if (!deps.triggerSurfNow) {
-        return { ok: false, code: 'UNAVAILABLE', message: 'qq.err.surf_unavailable' }
-      }
-      try {
-        const result = await deps.triggerSurfNow(input)
-        const matched = result.entryId !== undefined
-          ? surf.listRecentEntries(10).find(item => item.id === result.entryId)
-          : undefined
-        const currentOv = overview()
-        return {
-          ok: true,
-          value: {
-            surfed: result.surfed,
-            reason: result.reason,
-            ...(matched ? { entry: toSurfItemView(matched) } : {}),
-            surfStatus: currentOv.surfStatus,
-          },
-        }
-      } catch (err) {
-        return { ok: false, code: 'UNAVAILABLE', message: err instanceof Error ? err.message : String(err) }
-      }
+      if (denied) return Promise.resolve(denied)
+      return Promise.resolve({ ok: false, code: 'UNAVAILABLE', message: '视频冲浪爬虫已下线' })
     },
     listConversations() {
       const denied = checkOwner()

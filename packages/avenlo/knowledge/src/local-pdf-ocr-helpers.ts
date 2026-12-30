@@ -245,17 +245,24 @@ export function readRecognizedPages(value: unknown, requested: readonly number[]
   if (!Array.isArray(value) || value.length > requested.length) throw invalid()
   const pending = new Set(requested)
   const recognized = new Map<number, KnowledgeOcrPage>()
-  let total = 0
   for (const item of value as unknown[]) {
     if (typeof item !== 'object' || item === null || !('page' in item) || !('text' in item)) throw invalid()
     const { page, text } = item
     if (typeof page !== 'number' || !pending.delete(page)
       || typeof text !== 'string' || text.length > MAX_PDF_PAGE_CHARS || text.trim().length === 0) throw invalid()
-    total += Buffer.byteLength(text)
-    if (total > MAX_PDF_TEXT_BYTES) throw invalid()
     recognized.set(page, { page, text })
   }
-  return requested.flatMap(page => recognized.get(page) ?? [])
+  const accepted: KnowledgeOcrPage[] = []
+  let total = 0
+  for (const page of requested) {
+    const entry = recognized.get(page)
+    if (entry === undefined) continue
+    const pageBytes = Buffer.byteLength(entry.text)
+    if (total + pageBytes > MAX_PDF_TEXT_BYTES) break
+    total += pageBytes
+    accepted.push(entry)
+  }
+  return accepted
 }
 
 /**

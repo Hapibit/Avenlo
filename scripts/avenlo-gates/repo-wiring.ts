@@ -143,37 +143,44 @@ export const REQUIRED_WAVE0_UI_PACKAGES = [
   '@deepseek-ai/dsh-client-ui-avenlo-support',
 ] as const
 
-/** Wave 2 required active host packages mounted in `web-app` overlays (knowledge stays standalone). */
+/** Core Wave 2 active host packages mounted in default `web-app` overlays (includes default raglite knowledge). */
 export const REQUIRED_WAVE2_HOST_PACKAGES = [
   ...REQUIRED_WAVE0_HOST_PACKAGES,
   '@deepseek-ai/dsh-avenlo-memory',
   '@deepseek-ai/dsh-avenlo-graph',
-  '@deepseek-ai/dsh-avenlo-companion',
+  '@deepseek-ai/dsh-avenlo-knowledge/raglite',
   '@deepseek-ai/dsh-avenlo-explain',
 ] as const
 
-/** Wave 2 required active UI packages mounted in `web-app` overlays (ui-avenlo-knowledge stays standalone). */
+/** Core Wave 2 active UI packages mounted in default `web-app` overlays (includes default knowledge UI). */
 export const REQUIRED_WAVE2_UI_PACKAGES = [
   ...REQUIRED_WAVE0_UI_PACKAGES,
   '@deepseek-ai/dsh-client-ui-avenlo-memory',
   '@deepseek-ai/dsh-client-ui-avenlo-graph',
+  '@deepseek-ai/dsh-client-ui-avenlo-knowledge',
   '@deepseek-ai/dsh-client-ui-avenlo-explain',
 ] as const
 
-/** Full Wave 3 active host packages mounted in `web-app` overlays (knowledge stays standalone). */
+/** Default active host packages mounted in `web-app` overlays (all flagship Avenlo modules ship built-in). */
 export const REQUIRED_WEB_APP_HOST_PACKAGES = [
   ...REQUIRED_WAVE2_HOST_PACKAGES,
+  '@deepseek-ai/dsh-avenlo-companion',
   '@deepseek-ai/dsh-avenlo-voice',
   '@deepseek-ai/dsh-avenlo-pet',
   '@deepseek-ai/dsh-avenlo-observation',
   '@deepseek-ai/dsh-avenlo-qq',
 ] as const
 
-/** Full Wave 3 active UI packages mounted in `web-app` overlays (ui-avenlo-knowledge stays standalone). */
+/** Default active UI packages mounted in `web-app` overlays (all flagship Avenlo surfaces ship built-in). */
 export const REQUIRED_WEB_APP_UI_PACKAGES = [
   ...REQUIRED_WAVE2_UI_PACKAGES,
   '@deepseek-ai/dsh-client-ui-avenlo-pet',
   '@deepseek-ai/dsh-client-ui-avenlo-observation',
+] as const
+
+/** External/heavy backends that stay detached from the default embedded `web-app` overlay. */
+export const DETACHED_OPTIONAL_WEB_APP_PACKAGES = [
+  '@deepseek-ai/dsh-avenlo-knowledge/ragflow',
 ] as const
 
 const REQUIRED_KNOWLEDGE_EXPORTS = [
@@ -710,9 +717,6 @@ export function findBundleWiringViolations(
   const mountedNames = new Set(
     webState.allActiveRows.filter(row => row.name !== undefined).map(row => row.name as string),
   )
-  const anyMentionedNames = new Set(
-    webState.allMentionedRows.filter(row => row.name !== undefined).map(row => row.name as string),
-  )
 
   const webOverlayRel = 'packages/bundle/web-app/avenlo.patch.yml'
   for (const pkg of requiredPackagesForWave(wave)) {
@@ -757,13 +761,15 @@ export function findBundleWiringViolations(
     }
   }
 
-  if (anyMentionedNames.has('@deepseek-ai/dsh-avenlo-knowledge') || anyMentionedNames.has('@deepseek-ai/dsh-client-ui-avenlo-knowledge')) {
-    violations.push({
-      file: webOverlayRel,
-      line: 1,
-      rule: 'knowledge-standalone-wiring',
-      what: 'knowledge plugins must stay isolated in packages/avenlo/knowledge/cordis.patch.yml, not web-app patches',
-    })
+  for (const detached of DETACHED_OPTIONAL_WEB_APP_PACKAGES) {
+    if (mountedNames.has(detached)) {
+      violations.push({
+        file: webOverlayRel,
+        line: 1,
+        rule: 'lean-core-optional-extension-detachment',
+        what: `optional or non-core package "${detached}" must not be force-mounted in default web-app overlay`,
+      })
+    }
   }
 
   if (wave >= 2) {

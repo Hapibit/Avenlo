@@ -68,7 +68,6 @@ export interface ConflictArbitrationResult {
   readonly evolutionPrimitive?: MemoryEvolutionPrimitive
   readonly scopePrecedenceWinner?: 'incoming' | 'existing' | 'tie'
   readonly suggestedUiActions?: readonly ConflictArbitrationAction[]
-  readonly triggerRipple: boolean
 }
 
 /** 判断文本是否为无持久价值的纯寒暄/应答闲聊噪声（委托唯一真相源 `isSycophanticFiller`）。 */
@@ -359,7 +358,6 @@ export function resolveMemoryConflict(
       decision: 'auto_supersede_evolve',
       reason: '同域时间演进冲突：已核验用户直说原话触发同槽状态演进，自动闭合旧事实时间轴并将新版推进为现状',
       evolutionPrimitive: 'evolve',
-      triggerRipple: true,
     }
   }
 
@@ -371,7 +369,6 @@ export function resolveMemoryConflict(
     level: 2,
     decision: 'authority_override',
     reason: '权威层级冲突：现役记忆拥有更高信任等级，拒绝低权威来源静默覆写',
-    triggerRipple: false,
   }
   if (inRank < exRank && sameExactScope(incoming.scope, existing.scope)) {
     return lowAuthVetoResult
@@ -395,7 +392,6 @@ export function resolveMemoryConflict(
       decision: 'auto_supersede_evolve',
       reason: '同域时间演进冲突：自动闭合旧事实时间轴并将新版推进为现状',
       evolutionPrimitive: 'evolve',
-      triggerRipple: true,
     }
   }
 
@@ -406,7 +402,6 @@ export function resolveMemoryConflict(
       decision: 'authority_override',
       reason: '权威层级冲突：高权威来源（Owner/已确认）自动覆盖低置信推断记忆',
       evolutionPrimitive: 'correct' as const,
-      triggerRipple: true,
     }
   }
 
@@ -420,7 +415,6 @@ export function resolveMemoryConflict(
       decision: 'scoped_coexist',
       reason: '作用域特异性冲突：保留不同层级规则共存，召回按 session > workspace > global 优先级加权标注',
       scopePrecedenceWinner,
-      triggerRipple: false,
     }
   }
 
@@ -430,7 +424,6 @@ export function resolveMemoryConflict(
     decision: 'flag_ambiguous_conflict',
     reason: '同权同域真实极性/槽位冲突，无法安全自动裁决，标注为待人工确认澄清态',
     suggestedUiActions: ['keep_newer', 'keep_older', 'coexist_evolved'],
-    triggerRipple: false,
   }
 }
 

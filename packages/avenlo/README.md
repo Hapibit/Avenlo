@@ -27,6 +27,7 @@ Each direct package below owns one capability domain; browser UI counterparts li
 | Package | Role |
 |---|---|
 | [`companion`](companion/README.md) | Global persona, simulated mood/physiology, lifestyle tasks, and root-Session expression posture |
+| [`contracts`](contracts/README.md) | Zero-dependency shared SQLite DDL, tombstone normalization/hashing, minimal service ports, and runtime safety guards |
 | [`explain`](explain/README.md) | Interactive offline HTML explanation widget tool persisted in `tool/result` metadata |
 | [`graph`](graph/README.md) | Workspace `.graph.json` file tools, atomic write sync, and root-Session `avenlo-graph-selection` state |
 | [`knowledge`](knowledge/README.md) | Workspace-folder document parsing (PDF text layer, OOXML, CSV/TSV, Markdown/code), BM25 retrieval, and page/line citations outside `pluginState` |
@@ -34,8 +35,8 @@ Each direct package below owns one capability domain; browser UI counterparts li
 | [`observation`](observation/README.md) | Split `observe` vs `control` desktop consent, read-only window/screen capture, and session-scoped `avenlo-observation` state |
 | [`pet`](pet/README.md) | Session-bound pet actions, owner-controlled appearance growth, and confirmed renderer state; persona and memory stay with their existing owners |
 | [`plugin-state`](plugin-state/README.md) | Fiber-owned global and session domain state projected through optional logical-model runtime context |
-| [`qq`](qq/README.md) | OneBot v11 WebSocket QQ companion channel with 3-tier MemoryLens isolation, 4-engine cloud TTS and `24 kHz` SILK voice bars, borderless stickers, vision fallback, and read-only idle video surfing |
-| [`voice`](voice/README.md) | Aliyun DashScope realtime voice bundle, bound-Session delegation/ASR-TTS handoffs, and voice audition disk cache |
+| [`qq`](qq/README.md) | OneBot v11 WebSocket QQ companion channel with 3-tier MemoryLens isolation, cloud TTS and `24 kHz` SILK voice bars, borderless stickers, and multi-provider vision/auxiliary routing |
+| [`voice`](voice/README.md) | Multi-provider realtime voice bundle (Aliyun DashScope & OpenAI-compatible), bound-Session delegation/ASR-TTS handoffs, and voice audition disk cache |
 
 <a id="related-documentation"></a>
 ## Related documentation

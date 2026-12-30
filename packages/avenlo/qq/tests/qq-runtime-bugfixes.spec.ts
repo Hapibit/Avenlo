@@ -9,7 +9,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { watchBiliVideoFrames } from '../src/bili-frame-watcher.ts'
 import { streamToFileWithStallGuard } from '../src/napcat-installer.ts'
 import {
   ensureNapcatTokens,
@@ -19,8 +18,6 @@ import { allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 import { openProxiedHttpsRequest } from '../src/napcat-proxy.ts'
 import {
   asQqUserId,
-  BILI_RISK_BACKOFF_MS,
-  CompanionSurfLedger,
   NapCatProvisioner,
   type NapCatStartResult,
   NapCatWebUI,
@@ -29,7 +26,6 @@ import {
   QqMemoryAdapter,
   QqOneBotClient,
   QqOutboundRateLimiter,
-  runIdleSurfTick,
   type SqlDatabaseLike,
 } from '../src/runtime.ts'
 
@@ -742,109 +738,5 @@ describe('Bug 6 [P2]: sendManualMessage and upsertPeerProfile preserve resolved 
     const resUnknown = await chat.sendManualMessage({ targetType: 'private', targetId: '123456', text: '陌生人消息' })
     expect(resUnknown.ok).toBe(true)
     expect(memory.listIsolatedPeerProfiles().find(p => p.scopeKey === 'social_dm:qq:123456')?.nicknameOrTitle).toBe('123456')
-  })
-})
-
-describe('Bug 7 [P2]: watchBiliVideoFrames and runIdleSurfTick propagate Bilibili risk-control codes into 24h backoff', () => {
-  const resolvePublic = async (): Promise<readonly string[]> => ['93.184.216.34']
-
-  it('returns riskCode for all Bilibili risk-control codes and HTTP 412 while ignoring ordinary non-risk errors', async () => {
-    for (const code of [-352, -412, 10031, 12051, 12015]) {
-      const res = await watchBiliVideoFrames({
-        bvid: 'BV1RiskCode01',
-        title: '风控测试视频',
-        author: '测试UP',
-        desc: '简介',
-        durationSec: 120,
-        frameCount: 4,
-        resolveHostIps: resolvePublic,
-        fetchImpl: async () => jsonResponse({ code, message: 'risk control' }),
-      })
-      expect(res.watchMode).toBe('metadata_only')
-      expect(res.riskCode).toBe(code)
-    }
-
-    const http412 = await watchBiliVideoFrames({
-      bvid: 'BV1RiskHttp412',
-      title: 'HTTP412测试',
-      author: '测试UP',
-      desc: '简介',
-      durationSec: 120,
-      frameCount: 4,
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response('blocked', { status: 412 }),
-    })
-    expect(http412.watchMode).toBe('metadata_only')
-    expect(http412.riskCode).toBe(-412)
-
-    const nonRisk = await watchBiliVideoFrames({
-      bvid: 'BV1NoShot404',
-      title: '无雪碧图视频',
-      author: '测试UP',
-      desc: '简介',
-      durationSec: 120,
-      frameCount: 4,
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => jsonResponse({ code: -404, message: 'not found' }),
-    })
-    expect(nonRisk.watchMode).toBe('metadata_only')
-    expect(nonRisk.riskCode).toBeUndefined()
-  })
-
-  it('records 24h Bilibili backoff via surf.recordRiskCode in runIdleSurfTick when videoshot returns a risk-control code', async () => {
-    const rawDb = new DatabaseSync(':memory:')
-    closeCallbacks.push(() => { rawDb.close() })
-    const db = rawDb as SqlDatabaseLike
-    const surf = new CompanionSurfLedger(db)
-    let fetchCalls = 0
-    const nowMs = 10_000_000
-
-    const fetchImpl: typeof fetch = async (input) => {
-      fetchCalls += 1
-      const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
-      if (url.includes('/x/web-interface/popular')) {
-        return jsonResponse({
-          code: 0,
-          data: {
-            list: [{ bvid: 'BV1RiskShot01', title: '风控抽帧测试', desc: '测试简介', duration: 180, owner: { name: 'UP主' } }],
-          },
-        })
-      }
-      if (url.includes('/x/player/videoshot')) {
-        return jsonResponse({ code: -352, message: '风控校验失败' })
-      }
-      return jsonResponse({ code: -404 }, 404)
-    }
-
-    const tick1 = await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      frameCount: 4,
-      fetchImpl,
-      resolveHostIps: resolvePublic,
-      nowMs,
-    })
-    expect(tick1).toEqual({ surfed: false, reason: 'bilibili_api_code:-352' })
-    expect(surf.getPausedUntilMs('bilibili')).toBe(nowMs + BILI_RISK_BACKOFF_MS)
-    expect(surf.listRecentEntries(10)).toHaveLength(0)
-
-    const callsAfterFirst = fetchCalls
-    const tick2 = await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      frameCount: 4,
-      fetchImpl,
-      resolveHostIps: resolvePublic,
-      nowMs: nowMs + 60_000,
-    })
-    expect(tick2).toEqual({ surfed: false, reason: 'platform_risk_backoff_active' })
-    expect(fetchCalls).toBe(callsAfterFirst)
-
-    // Backoff expires after 24 hours
-    expect(surf.canSurfNow({
-      platform: 'bilibili',
-      focusState: 'L2_IDLE_TRANSITION',
-      nowMs: nowMs + BILI_RISK_BACKOFF_MS + 1,
-    })).toEqual({ allowed: true, reason: 'idle_window_open' })
   })
 })

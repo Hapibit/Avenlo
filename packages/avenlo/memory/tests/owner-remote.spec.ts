@@ -4,10 +4,22 @@ import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
+import {
+  BudgetLedger,
+  closeStoreBudgetLedger,
+  DEFAULT_BACKGROUND_TOKEN_BUDGET,
+  estimateMemoryTokenCount,
+  getOrCreateStoreBudgetLedger,
+  refundBackgroundExtraCall,
+  reserveBackgroundExtraCall,
+  resolveDailyAuxBudgetWindow,
+} from '../src/budget-ledger.ts'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import { BACKGROUND_REVIEW_TIMEOUT_MS, MAX_BACKGROUND_REVIEW_CHARS, MemoryUiRemote } from '../src/remote.ts'
+import { tryBackgroundText } from '../src/remote-background-text.ts'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { spyEphemeralLlm } from './memory-test-helpers.ts'
@@ -17,6 +29,7 @@ afterEach(async () => { for (const dispose of disposers.splice(0).reverse()) awa
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-owner-remote-'))
   disposers.push(async () => {
+    closeStoreBudgetLedger(directory)
     closeRuntimeDb(directory)
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-owner-remote-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
@@ -264,4 +277,154 @@ it('exposes @Remote getPetDigest with owner authorization and returns sanitized 
     kind: 'aha',
     topic: '伪造学习事件',
   }, signal())).rejects.toThrow(/owner|拥有者/)
+})
+
+it('deduplicates requestReview budget charge, refunds pre-dispatch failures only, and keeps post-dispatch charges', async () => {
+  const { remote, ctx, store } = await fixture()
+  await mountAgentLoopTestDependencies(ctx)
+  await ctx.plugin(AuxiliaryModel, { model: { provider: 'aux-mock', model: 'aux-cheap' } })
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(SessionId('review-budget-root'), { provider: 'primary-mock', model: 'primary-model' })
+
+  const dbPath = store.getCoreDb().dbPath
+  const ledger = getOrCreateStoreBudgetLedger(dbPath)
+  const dailyWindow = resolveDailyAuxBudgetWindow()
+  const hookRequests: { readonly creditId?: string; readonly estimatedTokens?: number }[] = []
+  const disposeHook = ctx.auxiliaryModel.registerBudgetHook((request) => {
+    hookRequests.push({
+      ...(request.creditId === undefined ? {} : { creditId: request.creditId }),
+      ...(request.estimatedTokens === undefined ? {} : { estimatedTokens: request.estimatedTokens }),
+    })
+    const estimatedCost = request.estimatedTokens !== undefined
+      && Number.isFinite(request.estimatedTokens)
+      && request.estimatedTokens > 0
+      ? Math.ceil(request.estimatedTokens)
+      : 2_048
+    const reservation = reserveBackgroundExtraCall({
+      storeDirectory: dbPath,
+      estimatedCost,
+      defaultGrant: DEFAULT_BACKGROUND_TOKEN_BUDGET,
+      ...(request.creditId === undefined ? {} : { creditId: request.creditId }),
+    })
+    if (!reservation.allowed) return { allowed: false, reason: 'budget exhausted' }
+    if (reservation.deduplicated) return { allowed: true }
+    const releaseCreditId = request.creditId === undefined ? undefined : `release:${request.creditId}`
+    return {
+      allowed: true,
+      release: () => {
+        refundBackgroundExtraCall({
+          storeDirectory: dbPath,
+          window: reservation.window,
+          amount: estimatedCost,
+          ...(releaseCreditId === undefined ? {} : { creditId: releaseCreditId }),
+        })
+      },
+    }
+  })
+  disposers.push(async () => { disposeHook() })
+
+  const usedOf = () => ledger.getBudgetSnapshot(dailyWindow).windows[0]?.used ?? 0
+  const spy = spyEphemeralLlm(ctx, async () => '- 建议：精简重复记录')
+  expect(await remote.requestReview(agent, signal())).toEqual({ text: '- 建议：精简重复记录' })
+  expect(spy).toHaveBeenCalledOnce()
+  expect(hookRequests).toHaveLength(1)
+  expect(hookRequests[0]?.creditId).toMatch(/^review:/u)
+  const firstCharge = hookRequests[0]?.estimatedTokens ?? 0
+  expect(firstCharge).toBeGreaterThan(0)
+  // 预扣与 registerBudgetHook 共享同一 creditId，严禁双重扣费。
+  expect(usedOf()).toBe(firstCharge)
+
+  // unavailable：会话忙碌时抛错并全额退还本次预扣。
+  const prevStatus = Object.getOwnPropertyDescriptor(agent, 'status')
+  Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+  try {
+    await expect(remote.requestReview(agent, signal())).rejects.toThrow(/正在运行/u)
+  } finally {
+    if (prevStatus !== undefined) Object.defineProperty(agent, 'status', prevStatus)
+    else delete (agent as { status?: unknown }).status
+  }
+  expect(usedOf()).toBe(firstCharge)
+
+  // 派发后流抛错：上游请求已发出，严禁退费。
+  spy.mockRejectedValueOnce(new Error('review-boom'))
+  await expect(remote.requestReview(agent, signal())).rejects.toThrow(/review-boom/u)
+  expect(hookRequests).toHaveLength(2)
+  expect(hookRequests[1]?.creditId).toMatch(/^review:/u)
+  expect(hookRequests[1]?.creditId).not.toBe(hookRequests[0]?.creditId)
+  const secondCharge = hookRequests[1]?.estimatedTokens ?? 0
+  expect(secondCharge).toBeGreaterThan(0)
+  expect(usedOf()).toBe(firstCharge + secondCharge)
+
+  // 派发后超时：上游请求已发出，同样严禁退费。
+  vi.useFakeTimers()
+  try {
+    spy.mockImplementationOnce(({ signal: reqSignal }) => new Promise((_resolve, reject) => {
+      reqSignal?.addEventListener('abort', () => { reject(new Error('stream aborted')) }, { once: true })
+    }))
+    const pendingTimeout = remote.requestReview(agent, signal())
+    const timeoutAssertion = expect(pendingTimeout).rejects.toThrow(/超时/u)
+    await vi.advanceTimersByTimeAsync(BACKGROUND_REVIEW_TIMEOUT_MS + 50)
+    await timeoutAssertion
+  } finally {
+    vi.useRealTimers()
+  }
+  expect(hookRequests).toHaveLength(3)
+  const thirdCharge = hookRequests[2]?.estimatedTokens ?? 0
+  expect(thirdCharge).toBeGreaterThan(0)
+  expect(usedOf()).toBe(firstCharge + secondCharge + thirdCharge)
+})
+
+it('refunds undispatched tryBackgroundText calls and avoids double-charging on NO_ADAPTER fallback', async () => {
+  const { ctx } = await fixture()
+  await mountAgentLoopTestDependencies(ctx)
+  await ctx.plugin(AuxiliaryModel, { model: { provider: 'aux-mock', model: 'aux-cheap' } })
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(SessionId('try-bg-budget-root'), { provider: 'mock', model: 'mock' })
+
+  const bgCost = estimateMemoryTokenCount('bg prompt') + 1_024
+  const ledger = new BudgetLedger({ inMemoryOnly: true })
+  ledger.grant('try-bg-win', bgCost, bgCost, 'seed-one-call')
+
+  // 派发前不可用（会话运行中）：返回 undefined 并全额退还预扣额度。
+  const prevStatus = Object.getOwnPropertyDescriptor(agent, 'status')
+  Object.defineProperty(agent, 'status', { value: 'running', configurable: true })
+  try {
+    const res = await tryBackgroundText(ctx, agent, 'bg prompt', signal(), {
+      ledger,
+      window: 'try-bg-win',
+      creditId: 'try-bg-unavail',
+    })
+    expect(res).toBeUndefined()
+  } finally {
+    if (prevStatus !== undefined) Object.defineProperty(agent, 'status', prevStatus)
+    else delete (agent as { status?: unknown }).status
+  }
+  expect(ledger.getBudgetSnapshot('try-bg-win').windows[0]).toMatchObject({
+    granted: bgCost,
+    used: 0,
+    remaining: bgCost,
+  })
+
+  // NO_ADAPTER 回落到 llm.stream：复用同一 creditId，单倍额度即可放行且不双扣。
+  const streamSpy = vi.fn()
+  vi.spyOn(ctx.llm, 'prepareCall').mockRejectedValueOnce(Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' }))
+  vi.spyOn(ctx.llm, 'stream').mockImplementationOnce(() => {
+    streamSpy()
+    return (async function * () {
+      yield { type: 'text-delta', index: 0, text: 'fallback-ok' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
+  })
+  const fallbackRes = await tryBackgroundText(ctx, agent, 'bg prompt', signal(), {
+    ledger,
+    window: 'try-bg-win',
+    creditId: 'try-bg-fallback',
+  })
+  expect(fallbackRes).toBe('fallback-ok')
+  expect(streamSpy).toHaveBeenCalledTimes(1)
+  expect(ledger.getBudgetSnapshot('try-bg-win').windows[0]).toMatchObject({
+    granted: bgCost,
+    used: bgCost,
+    remaining: 0,
+  })
 })

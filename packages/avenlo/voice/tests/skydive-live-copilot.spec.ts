@@ -293,6 +293,7 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       await f.call.close()
     }
     const { agent } = createTestAgent('non-aliyun-sky')
+    const providerStart = vi.fn(async () => { throw new Error('provider-start-reached') })
     const nonAliyunRegistry = new LiveCallRegistry(() => agent, {
       prepareDial: async () => ({
         voice: 'alloy',
@@ -301,12 +302,13 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
           kind: 'openai-compatible',
           sessionOwned: true,
           status: async () => ({ kind: 'openai-compatible', ready: true, hasKey: true, voices: [] }),
-          start: async () => { throw new Error('must not start') },
+          start: providerStart,
         },
       }),
     })
     await expect(nonAliyunRegistry.start({ sessionId: 'non-aliyun-sky', skydive: true }))
-      .rejects.toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
+      .rejects.toThrow('provider-start-reached')
+    expect(providerStart).toHaveBeenCalledTimes(1)
   })
 
   it('immediately calls interruptForRedirect(sessionId, voice_barge_in) on user.speech.started while desktop control is running', async () => {

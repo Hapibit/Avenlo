@@ -18,7 +18,6 @@ export type { QqCompanionPaneProps } from './qq-contract.ts'
 import {
   isPromiseLikeBoolean,
   readEventSilenceTarget,
-  resolveSurfControlsView,
 } from './qq-pane-helpers.ts'
 import {
   buildSaveRequest,
@@ -76,7 +75,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const [state, dispatch] = useReducer(reduceQqUiState, undefined, createInitialQqUiState)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [auditioning, setAuditioning] = useState(false)
-  const [triggeringSurfPlatform, setTriggeringSurfPlatform] = useState<'auto' | 'bilibili' | 'douyin' | null>(null)
   const [refreshingLedger, setRefreshingLedger] = useState(false)
   const [reloadingBaseline, setReloadingBaseline] = useState(false)
   const [busyStickerIds, setBusyStickerIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -92,7 +90,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const savingRef = useRef(false)
   const pollingOverviewRef = useRef(false)
   const auditionInflightRef = useRef(false)
-  const triggeringSurfRef = useRef(false)
   const refreshingLedgerRef = useRef(false)
   const reloadingBaselineRef = useRef(false)
   const busyStickerIdsRef = useRef<Set<string>>(new Set())
@@ -442,47 +439,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       })
   }, [dispatchCatchError, dispatchRpcError, draft, remote])
 
-  const runTriggerSurfNow = useCallback((platform: 'bilibili' | 'douyin' = 'bilibili'): void => {
-    if (!remote || triggeringSurfRef.current) return
-    triggeringSurfRef.current = true
-    setTriggeringSurfPlatform(platform)
-    void remote.triggerSurfNow({ platform })
-      .then((res) => {
-        if (!mountedRef.current) return
-        if (res.ok) {
-          ledgerRefreshSeq.current += 1
-          dispatch({ type: 'APPLY_SURF_RESULT', result: res.value, requestedPlatform: platform })
-        } else {
-          dispatchRpcError(res)
-        }
-      })
-      .catch(dispatchCatchError)
-      .finally(() => {
-        triggeringSurfRef.current = false
-        if (mountedRef.current) setTriggeringSurfPlatform(null)
-      })
-  }, [dispatchCatchError, dispatchRpcError, remote])
-
-  const saveQuickSurfSettings = useCallback((patch: { readonly surfEnabled?: boolean; readonly surfFrameCount?: number }): void => {
-    if (!remote || !ov || state.saving || savingRef.current) return
-    savingRef.current = true
-    dispatch({ type: 'SAVE_START' })
-    void remote.saveSettings({ expectedRevision: ov.revision, ...patch })
-      .then((res) => {
-        if (!mountedRef.current) return
-        if (res.ok) {
-          overviewSyncSeq.current += 1
-          dispatch({ type: 'QUICK_SURF_SAVE_SUCCESS', overview: res.value })
-        } else if (res.code === 'REVISION_CONFLICT') {
-          dispatch({ type: 'SAVE_CONFLICT', currentRevision: res.currentRevision ?? ov.revision + 1 })
-        } else {
-          dispatchRpcError(res)
-        }
-      })
-      .catch(dispatchCatchError)
-      .finally(() => { savingRef.current = false })
-  }, [dispatchCatchError, dispatchRpcError, ov, remote, state.saving])
-
   const runStickerAction = useCallback((id: string, task: () => Promise<void>): void => {
     if (busyStickerIdsRef.current.has(id)) return
     busyStickerIdsRef.current.add(id)
@@ -591,12 +547,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const handleUploadBatchComplete = useCallback((count: number, hiddenByFilter: boolean) => {
     dispatch({ type: 'SET_NOTICE', notice: { kind: 'sticker_uploaded', count, hiddenByFilter } })
   }, [])
-  const handleToggleSurfEnabled = useCallback((surfEnabled: boolean) => {
-    saveQuickSurfSettings({ surfEnabled })
-  }, [saveQuickSurfSettings])
-  const handleChangeSurfFrameCount = useCallback((surfFrameCount: number) => {
-    saveQuickSurfSettings({ surfFrameCount })
-  }, [saveQuickSurfSettings])
   const handleClearSocialScope = useCallback((scopeKey: string) => {
     if (!remote) return
     runScopeAction(scopeKey, async () => {
@@ -615,14 +565,6 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
     })
   }, [dispatchCatchError, dispatchRpcError, remote, runScopeAction])
 
-  const surfControls = resolveSurfControlsView({
-    surfStatus: ov?.surfStatus,
-    silentLatchActive: ov?.silentLatchActive === true,
-    triggering: triggeringSurfPlatform !== null,
-    saving: state.saving,
-    locale,
-    t,
-  })
   const isQqConnected = ov?.gatewayStatus === 'connected' || loginSession.snapshot?.login.isLogin === true
   const prefsLocked = !isQqConnected
   const prefsDisabled = state.saving || prefsLocked
@@ -869,14 +811,9 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
       {isReady && activeSubTab === 'ledger' && (
         <QqLedgerPanel
           panelId={`${navId}-lg-p`} tabId={`${navId}-lg`} remote={remote} locale={locale} t={t}
-          loginSession={loginSession} overview={ov} surfItems={state.surfItems} peerProfiles={state.peerProfiles}
-          surfPillMeta={surfControls.pillMeta} surfSkipReason={surfControls.skipReason} savingSurf={state.saving}
-          triggeringPlatform={triggeringSurfPlatform} biliTriggerDisabled={surfControls.biliDisabled}
-          biliTriggerTitle={surfControls.biliTitle} douyinTriggerDisabled={surfControls.douyinDisabled}
-          douyinTriggerTitle={surfControls.douyinTitle} busyScopeKeys={busyScopeKeys}
+          peerProfiles={state.peerProfiles} busyScopeKeys={busyScopeKeys}
           refreshingLedger={refreshingLedger} onRefreshLedger={refreshLedger}
-          onToggleSurfEnabled={handleToggleSurfEnabled} onChangeSurfFrameCount={handleChangeSurfFrameCount}
-          onTriggerSurfNow={runTriggerSurfNow} onClearSocialScope={handleClearSocialScope}
+          onClearSocialScope={handleClearSocialScope}
         />
       )}
     </div>

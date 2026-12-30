@@ -128,6 +128,34 @@ export interface ManualCompactionOptions {
   readonly focus?: string
 }
 
+/** Minimal structural contract for optional `ctx.auxiliaryModel` without cross-package build coupling. */
+interface AuxiliaryModelPort {
+  resolveForTask?(
+    task: {
+      readonly id: string
+      readonly defaultModel: 'auxiliary'
+      readonly defaultEffort: 'lowest'
+    },
+    primary?: SummaryRoute,
+    signal?: AbortSignal,
+    options?: {
+      readonly allowPrimaryFallback?: boolean
+      readonly reserveBudget?: boolean
+      readonly estimatedTokens?: number
+      readonly creditId?: string
+    },
+  ): Promise<{ readonly route: SummaryRoute; readonly release?: () => void | Promise<void> }>
+  reserveBudget?(
+    request: {
+      readonly taskId: string
+      readonly route: SummaryRoute
+      readonly estimatedTokens?: number
+      readonly creditId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly allowed: boolean; readonly reason?: string; readonly release?: () => void | Promise<void> }>
+}
+
 /** Local structural extension for optional Layer-1 pruner capabilities without cross-package build coupling. */
 interface OptionalLayer1PruneResult {
   readonly pruned: readonly unknown[]
@@ -322,6 +350,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   /** One-shot revision-stamped measurement from a lowered-cap cut check to its `beforeResend` recovery. */
   private readonly pendingCutMeasurements = new WeakMap<Session, MeasuredSurfaceSnapshot>()
   private readonly preCompactionCache = new PreCompactionCache()
+  private readonly preCompactAuxRoutes = new WeakMap<Session, string>()
   /** Registered at construction; `summarize()` awaits it, so no read precedes readiness. */
   private readonly answeredRoute: Promise<ProjectionHandle<AnsweredRoute>>
 
@@ -350,11 +379,16 @@ export class BasicCompactionEngine extends CompactionEngine {
     }, 'compaction-basic: pre-compaction cache')
     ctx.on('session/disposed', (session) => {
       this.pendingCutMeasurements.delete(session)
+      this.preCompactAuxRoutes.delete(session)
       this.preCompactionCache.invalidate(session)
     })
     ctx.on('agent/disposed', ({ agent }) => {
       this.pendingCutMeasurements.delete(agent.session)
+      this.preCompactAuxRoutes.delete(agent.session)
       this.preCompactionCache.invalidate(agent.session)
+    })
+    ;(ctx as { on(event: string, listener: () => void): () => void }).on('auxiliary-model/changed', () => {
+      this.preCompactionCache.invalidateAll()
     })
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle') {
@@ -879,7 +913,7 @@ export class BasicCompactionEngine extends CompactionEngine {
                 )
                 this.skippedProactiveSpans.delete(agent.session)
                 if (!signal.aborted && spec.preCompactTokens > 0) {
-                  this._maybeStartPreCompaction(agent, refreshMeasurement(), spec, answered, signal)
+                  await this._maybeStartPreCompaction(agent, refreshMeasurement(), spec, policy, answered, signal)
                 } else {
                   this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
                 }
@@ -897,7 +931,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         }
       }
 
-      this._maybeStartPreCompaction(agent, measured.measurement, spec, answered, signal)
+      await this._maybeStartPreCompaction(agent, measured.measurement, spec, policy, answered, signal)
       return null
     }
 
@@ -1320,6 +1354,11 @@ export class BasicCompactionEngine extends CompactionEngine {
     const entry = this.preCompactionCache.inspect(agent.session)
     if (entry === undefined) return range
 
+    const target = conversationTarget(agent, answered)
+    const policy = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
+    const activeAuxRouteKey = policy.summarizationProvider.length > 0 && policy.summarizationModel.length > 0
+      ? `${policy.summarizationProvider}/${policy.summarizationModel}`
+      : (this.preCompactAuxRoutes.get(agent.session) ?? '')
     const match = matchPreCompactionPrefixSpan(
       agent.session.surface.nodes,
       entry.key,
@@ -1328,6 +1367,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         start: range.start,
         replaceGeneration: agent.session.surface.replaceGeneration,
         targetKey: summaryTargetKey,
+        auxRouteKey: activeAuxRouteKey,
         answeredRouteKey: formatAnsweredRouteKey(answered),
         toolsDigest: computeToolsDigest(agent.session),
         omittedSeqsKey: '',
@@ -1370,17 +1410,21 @@ export class BasicCompactionEngine extends CompactionEngine {
 
   /**
    * Launch non-blocking background pre-compaction when pressure crosses
-   * `spec.preCompactTokens` below `spec.thresholdTokens`, locking any active
-   * in-flight prefix and enforcing a minimum advance cooldown before refreshing
-   * a ready cached prefix. Caches ONLY the bare summary text string.
+   * `spec.preCompactTokens` below `spec.thresholdTokens`, strictly routed via
+   * `ctx.auxiliaryModel` (`allowPrimaryFallback: false`) or explicit
+   * `summarizationProvider`/`summarizationModel`. Never silently burns the primary model.
    */
-  private _maybeStartPreCompaction(
+  private async _maybeStartPreCompaction(
     agent: Agent,
     measurement: TokenMeasurement,
     spec: ResolvedCompactSpec,
+    policy: Pick<
+      ResolvedConfig,
+      'summarizationProvider' | 'summarizationModel' | 'maxTokens' | 'minSummaryTokens'
+    >,
     answered: AnsweredRoute,
     signal: AbortSignal,
-  ): void {
+  ): Promise<void> {
     const summaryTargetKey = resolveTargetKey(agent, answered)
     this.preCompactionCache.invalidateIfSuperseded(agent.session, summaryTargetKey, answered)
     if (signal.aborted || spec.preCompactTokens <= 0 || measurement.totalTokens < spec.preCompactTokens) {
@@ -1394,6 +1438,74 @@ export class BasicCompactionEngine extends CompactionEngine {
     const endIdx = nodes.indexOf(range.end)
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return
 
+    const toolsTokens = estimateToolsTokens(agent.session.requestHeader())
+    const headNode = measurement.nodes[0]
+    let headTokens = 0
+    if (headNode !== undefined) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const headEvent = agent.session.eventAt(headNode.seq)
+      if (headEvent?.type === 'system/message') headTokens = headNode.tokens
+    }
+    const inputScale = Math.max(1, measurement.totalTokens / Math.max(1, toolsTokens + measurement.surfaceTokens))
+    const estimatedInputTokens = Math.ceil(inputScale * (toolsTokens + headTokens + range.tokens))
+
+    const isAborted = (): boolean => signal.aborted
+    const auxService = (this.ctx as { get(name: string): unknown }).get('auxiliaryModel') as AuxiliaryModelPort | undefined
+    let auxTarget: SummaryRoute
+    if (policy.summarizationProvider.length > 0 && policy.summarizationModel.length > 0) {
+      auxTarget = { provider: policy.summarizationProvider, model: policy.summarizationModel }
+    } else {
+      if (auxService?.resolveForTask === undefined) {
+        this.preCompactAuxRoutes.delete(agent.session)
+        this.preCompactionCache.invalidate(agent.session)
+        this.ctx.logger.debug('background pre-compaction skipped: auxiliaryModel service unavailable (refusing primary fallback)')
+        return
+      }
+      try {
+        const selected = await auxService.resolveForTask(
+          { id: 'compaction-precompact', defaultModel: 'auxiliary', defaultEffort: 'lowest' },
+          conversationTarget(agent, answered),
+          signal,
+          {
+            allowPrimaryFallback: false,
+            reserveBudget: false,
+          },
+        )
+        auxTarget = selected.route
+      } catch (error: unknown) {
+        if (isAborted()) return
+        const reason = error instanceof Error ? error.message : String(error)
+        this.preCompactAuxRoutes.delete(agent.session)
+        this.preCompactionCache.invalidate(agent.session)
+        this.ctx.logger.info(`background pre-compaction skipped: ${reason}`)
+        return
+      }
+    }
+
+    if (isAborted()) return
+    const auxRouteKey = `${auxTarget.provider}/${auxTarget.model}`
+    let auxInfo: Awaited<ReturnType<Context['llm']['resolveModelInfo']>>
+    try {
+      auxInfo = await this.ctx.llm.resolveModelInfo(auxTarget.provider, auxTarget.model, signal)
+    } catch (error: unknown) {
+      if (isAborted()) return
+      const reason = error instanceof Error ? error.message : String(error)
+      this.preCompactAuxRoutes.delete(agent.session)
+      this.preCompactionCache.invalidate(agent.session)
+      this.ctx.logger.warn(`background pre-compaction skipped: resolveModelInfo failed for ${auxRouteKey}: ${reason}`)
+      return
+    }
+    if (isAborted()) return
+    if (auxInfo.context !== undefined && estimatedInputTokens + policy.minSummaryTokens > auxInfo.context.contextWindow) {
+      this.preCompactAuxRoutes.delete(agent.session)
+      this.preCompactionCache.invalidate(agent.session)
+      this.ctx.logger.info(
+        `background pre-compaction skipped: estimated input (${estimatedInputTokens} tokens) exceeds `
+        + `auxiliary window (${auxInfo.context.contextWindow}) for ${auxRouteKey}`,
+      )
+      return
+    }
+
     const toolsDigest = computeToolsDigest(agent.session)
     const existing = this.preCompactionCache.inspect(agent.session)
     if (existing !== undefined) {
@@ -1405,6 +1517,7 @@ export class BasicCompactionEngine extends CompactionEngine {
           start: range.start,
           replaceGeneration: agent.session.surface.replaceGeneration,
           targetKey: summaryTargetKey,
+          auxRouteKey,
           answeredRouteKey: formatAnsweredRouteKey(answered),
           toolsDigest,
           omittedSeqsKey: '',
@@ -1447,6 +1560,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       end: range.end,
       shadowedSeqs,
       targetKey: summaryTargetKey,
+      auxRouteKey,
       answeredRoute: answered,
       omittedSeqs: [],
       toolResultLimits: undefined,
@@ -1457,28 +1571,83 @@ export class BasicCompactionEngine extends CompactionEngine {
     if (this.preCompactionCache.hasMatching(agent.session, key)) return
 
     const replay = buildSummarizationInput(agent.session, shadowedSeqs)
-    const toolsTokens = estimateToolsTokens(agent.session.requestHeader())
-    const headNode = measurement.nodes[0]
-    let headTokens = 0
-    if (headNode !== undefined) {
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const headEvent = agent.session.eventAt(headNode.seq)
-      if (headEvent?.type === 'system/message') headTokens = headNode.tokens
-    }
-    const inputScale = Math.max(1, measurement.totalTokens / Math.max(1, toolsTokens + measurement.surfaceTokens))
     const input: SummarizationInput = {
       ...replay,
-      inputTokens: Math.ceil(inputScale * (toolsTokens + headTokens + range.tokens)),
+      inputTokens: estimatedInputTokens,
     }
-    this.preCompactionCache.start(
+
+    let releaseBudget: (() => void | Promise<void>) | undefined
+    let budgetReleased = false
+    const releaseOnce = (): void => {
+      if (budgetReleased || releaseBudget === undefined) return
+      budgetReleased = true
+      try {
+        void Promise.resolve(releaseBudget()).catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : String(error)
+          this.ctx.logger.warn(`background pre-compaction budget release failed: ${reason}`)
+        })
+      } catch (error: unknown) {
+        const reason = error instanceof Error ? error.message : String(error)
+        this.ctx.logger.warn(`background pre-compaction budget release failed: ${reason}`)
+      }
+    }
+
+    if (auxService?.reserveBudget !== undefined) {
+      const creditId = `precompact:${String(agent.session.id)}:${String(range.start)}:${String(range.end)}:${String(agent.session.surface.replaceGeneration)}`
+      try {
+        const reservation = await auxService.reserveBudget(
+          {
+            taskId: 'compaction-precompact',
+            route: auxTarget,
+            estimatedTokens: estimatedInputTokens,
+            creditId,
+          },
+          signal,
+        )
+        releaseBudget = reservation.release
+        if (isAborted()) {
+          if (reservation.allowed) releaseOnce()
+          return
+        }
+        if (!reservation.allowed) {
+          const reason = reservation.reason ?? 'auxiliary model budget exhausted'
+          this.ctx.logger.info(`background pre-compaction skipped: ${reason}`)
+          return
+        }
+      } catch (error: unknown) {
+        if (isAborted()) return
+        const reason = error instanceof Error ? error.message : String(error)
+        this.ctx.logger.info(`background pre-compaction skipped: ${reason}`)
+        return
+      }
+    }
+
+    this.preCompactAuxRoutes.set(agent.session, auxRouteKey)
+    const auxPolicy = {
+      ...policy,
+      summarizationProvider: auxTarget.provider,
+      summarizationModel: auxTarget.model,
+    }
+    const launched = this.preCompactionCache.start(
       agent.session,
       key,
-      bgSignal => this.summarize(input, agent, bgSignal),
+      (bgSignal) => {
+        if (bgSignal.aborted) {
+          releaseOnce()
+          const abortReason: unknown = bgSignal.reason
+          const error = abortReason instanceof Error
+            ? abortReason
+            : new Error('pre-compaction aborted before dispatch')
+          return Promise.reject(error)
+        }
+        return summarizeWithLlm(this.ctx, auxPolicy, input, agent, auxTarget, bgSignal)
+      },
       (error) => {
         const reason = error instanceof Error ? error.message : String(error)
         this.ctx.logger.warn(`background pre-compaction failed: ${reason}`)
       },
     )
+    if (!launched) releaseOnce()
   }
 
   /** Recent-dialogue settings and summary retry limits under the latest routed request's policy and context window. */
@@ -1513,12 +1682,18 @@ export class BasicCompactionEngine extends CompactionEngine {
       consumePreCompaction: async (session, lookup, owner, abort) => {
         if (lookup.foldMode === 'granular') return null
         const answered = (await this.answeredRoute).stateOf(session)
+        const target = conversationTarget(owner, answered)
+        const policy = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
+        const auxRouteKey = policy.summarizationProvider.length > 0 && policy.summarizationModel.length > 0
+          ? `${policy.summarizationProvider}/${policy.summarizationModel}`
+          : (this.preCompactAuxRoutes.get(session) ?? '')
         const key = buildPreCompactionKey({
           session,
           start: lookup.start,
           end: lookup.end,
           shadowedSeqs: lookup.shadowedSeqs,
           targetKey: resolveTargetKey(owner, answered),
+          auxRouteKey,
           answeredRoute: answered,
           omittedSeqs: lookup.omittedSeqs,
           toolResultLimits: lookup.toolResultLimits,

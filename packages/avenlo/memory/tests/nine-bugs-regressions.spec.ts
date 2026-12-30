@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { createToolResultMessage, createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -374,6 +375,7 @@ describe('memory nine verified bugs regression suite', () => {
       limit: 2,
       recallStrategy: 'model-first',
       embeddingMode: 'bailian',
+      rerankModel: 'qwen3-rerank',
       bailianRegion: 'singapore',
       readBailianKey: async () => 'sk-test-sg',
       isScopeAuthorized: () => true,
@@ -390,6 +392,7 @@ describe('memory nine verified bugs regression suite', () => {
       limit: 2,
       recallStrategy: 'model-first',
       embeddingMode: 'bailian',
+      rerankModel: 'qwen3-rerank',
       bailianRegion: 'beijing',
       readBailianKey: async () => 'sk-test-bj',
       isScopeAuthorized: () => true,
@@ -397,6 +400,36 @@ describe('memory nine verified bugs regression suite', () => {
     })
     expect(bjRerank.rerankedBy).toBe('bailian-rerank')
     expect(fetchedUrls[1]).toBe('https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank')
+
+    const defaultBailianRerank = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      query: '部署区域',
+      records: candidates,
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'bailian',
+      bailianRegion: 'beijing',
+      readBailianKey: async () => 'sk-test-bj',
+      isScopeAuthorized: () => true,
+      signal: new AbortController().signal,
+    })
+    expect(defaultBailianRerank.rerankedBy).toBe('bailian-rerank')
+    expect(fetchedUrls[2]).toBe('https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank')
+
+    const nonBailianRerank = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      query: '部署区域',
+      records: candidates,
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'lexical',
+      bailianRegion: 'beijing',
+      readBailianKey: async () => 'sk-test-bj',
+      isScopeAuthorized: () => true,
+      signal: new AbortController().signal,
+    })
+    expect(nonBailianRerank.rerankedBy).toBe('none')
+    expect(fetchedUrls).toHaveLength(3)
 
     // End-to-end avenlo_memory_search tool with Bailian Singapore config forwards bailianRegion -> dashscope-intl
     const home = await makeTempDir('avenlo-bug4-tool-')
@@ -587,6 +620,7 @@ describe('memory nine verified bugs regression suite', () => {
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     await ctx.plugin(UserQuestions)
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     const rootSessionId = SessionId('root-bug7')
     ctx.llm.registerAdapter(['mock'], new RecordingAdapter())
     const loop = await mountAgentLoopTestHarness(ctx)

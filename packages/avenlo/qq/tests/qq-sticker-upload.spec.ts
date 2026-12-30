@@ -5,7 +5,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  CompanionSurfLedger,
   createQqCompanionUiRemote,
   MAX_STICKER_PREVIEW_BYTES,
   MAX_STICKER_UPLOAD_BYTES,
@@ -88,7 +87,6 @@ function createHarness(opts: {
   const blobDir = opts.withBlobDir === false ? null : join(makeTempDir('avenlo-qq-upload-'), 'stickers')
   const memory = new QqMemoryAdapter(db)
   const stickers = new QqStickerVault(db, blobDir ? { blobDir } : undefined)
-  const surf = new CompanionSurfLedger(db)
   const config: QqRemoteConfigState = {
     availability: opts.availability ?? 'available',
     revision: 1,
@@ -109,7 +107,6 @@ function createHarness(opts: {
     config,
     memory,
     stickers,
-    surf,
     ...(opts.isOwnerAuthenticated ? { isOwnerAuthenticated: opts.isOwnerAuthenticated } : {}),
     nowMs: () => 1_700_000_000_000,
   })

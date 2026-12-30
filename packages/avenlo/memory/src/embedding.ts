@@ -5,6 +5,7 @@
  */
 import { credentialKey, credentialRef, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { isPlainRecord, pickDefined } from './internal-helpers.ts'
+import type { LocalOnnxEmbeddingService } from './local-onnx-embedding.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import {
   MEMORY_BAILIAN_MODELS,
@@ -307,6 +308,7 @@ export type ResolvedMemoryEmbedding =
   | { readonly mode: 'lexical' }
   | {
     readonly mode: 'local'
+    readonly provider?: 'builtin-local' | 'endpoint'
     readonly fingerprint: string
     readonly embedBatch: (texts: readonly string[], signal: AbortSignal) => Promise<number[][]>
   }
@@ -410,6 +412,7 @@ export function createMemoryEmbeddingResolver(
     readonly isWorkspaceRegistered: (workspaceId: string) => boolean
     readonly readBailianKey: () => Promise<string | undefined>
     readonly readRemoteKey?: (settings: Pick<MemoryRemoteEmbeddingSettings, 'apiKey' | 'apiKeyEnv'>) => Promise<string | undefined>
+    readonly localOnnx?: LocalOnnxEmbeddingService
   },
 ): () => ResolvedMemoryEmbedding {
   validateMemoryEmbeddingOptions(options)
@@ -454,10 +457,33 @@ export function createMemoryEmbeddingResolver(
       : relevant.some(scope => checkEmbeddingScope(settings, scope))
   }
 
+  const resolveBuiltinLocal = (): ResolvedMemoryEmbedding => {
+    const localOnnx = deps.localOnnx
+    if (localOnnx === undefined || !localOnnx.isAvailable()) return { mode: 'lexical' }
+    return {
+      mode: 'local',
+      provider: 'builtin-local',
+      fingerprint: localOnnx.fingerprint,
+      embedBatch: async (texts, signal) => {
+        signal.throwIfAborted()
+        const liveMode = unwrapVolatile(options.embeddingMode)
+        if ((liveMode !== undefined && liveMode !== 'builtin-local') || !localOnnx.isAvailable()) {
+          throw new Error('local-onnx-unavailable')
+        }
+        const res = await localOnnx.embedTexts(texts, signal)
+        if (res.vectors === null) throw new Error(res.reason ?? 'local-onnx-unavailable')
+        return res.vectors
+      },
+    }
+  }
+
   return (): ResolvedMemoryEmbedding => {
     const rawMode = unwrapVolatile(options.embeddingMode)
     if (rawMode === 'lexical') {
       return { mode: 'lexical' }
+    }
+    if (rawMode === 'builtin-local') {
+      return resolveBuiltinLocal()
     }
     if (rawMode === 'local') {
       const rawLocal = unwrapVolatile(options.localEmbedding)
@@ -465,6 +491,7 @@ export function createMemoryEmbeddingResolver(
       const local = resolveLocalMemoryEmbedding(rawLocal)
       return {
         mode: 'local',
+        provider: 'endpoint',
         fingerprint: `local|${local.endpoint}|${local.model}|${local.dimensions ?? 'default'}`,
         embedBatch: async (texts, signal) => {
           signal.throwIfAborted()
@@ -582,6 +609,7 @@ export function createMemoryEmbeddingResolver(
       const fingerprint = `${legacy.baseUrl}|${legacy.model}|${legacy.dimensions ?? 'default'}`
       return {
         mode: 'local',
+        provider: 'endpoint',
         fingerprint,
         embedBatch: async (texts, signal) => {
           const res = await embedTextsDetailed(legacy, texts, signal)
@@ -590,7 +618,7 @@ export function createMemoryEmbeddingResolver(
         },
       }
     }
-    return { mode: 'lexical' }
+    return resolveBuiltinLocal()
   }
 }
 

@@ -9,7 +9,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { extractBiliHttpRiskCode } from '../src/bili-frame-watcher.ts'
 import { runNapcatInstallPipeline } from '../src/napcat-installer.ts'
 import { ensureNapcatTokens } from '../src/napcat-provisioner-helpers.ts'
 import { allocateClosedEphemeralPortPair } from './port-test-helper.ts'
@@ -17,10 +16,6 @@ import { openPinnedHttpsRequest, openProxiedHttpsRequest } from '../src/napcat-p
 import { createQqOwnerAgentBridge, type StructuralBridgeAgent, type StructuralSessionEvent } from '../src/qq-agent-bridge.ts'
 import {
   asQqUserId,
-  BILI_RISK_BACKOFF_MS,
-  clearBiliWbiKeyCache,
-  CompanionSurfLedger,
-  fetchBiliVideoDigest,
   NapCatProvisioner,
   NapCatWebUI,
   QqChatService,
@@ -29,7 +24,6 @@ import {
   QqOneBotClient,
   QqOutboundRateLimiter,
   resolveQqTurnPrincipal,
-  runIdleSurfTick,
   type DshHostContextLike,
   type InboundQqMessage,
   type SqlDatabaseLike,
@@ -235,7 +229,6 @@ async function readIncomingText(res: IncomingMessage): Promise<string> {
 }
 
 afterEach(async () => {
-  clearBiliWbiKeyCache()
   vi.restoreAllMocks()
   while (closeCallbacks.length > 0) {
     const close = closeCallbacks.pop()
@@ -913,51 +906,7 @@ describe('A5 [P2]: QQ agent bridge pre-registers steered message IDs', () => {
   })
 })
 
-describe('A6 [P2] & A7 [P2]: Bilibili HTTP 412 risk backoff across digest/surf and syncContacts nickname guard', () => {
-  const resolvePublic = async (): Promise<readonly string[]> => ['93.184.216.34']
-
-  it('A6: records 24h Bilibili backoff on Media HTTP 412 in both fetchBiliVideoDigest and runIdleSurfTick', async () => {
-    expect(extractBiliHttpRiskCode(new Error('Media HTTP 412'))).toBe(-412)
-    expect(extractBiliHttpRiskCode(new Error('Media HTTP 500'))).toBeUndefined()
-
-    const rawDb = new DatabaseSync(':memory:')
-    closeCallbacks.push(() => { rawDb.close() })
-    const db = rawDb as SqlDatabaseLike
-    const surf1 = new CompanionSurfLedger(db)
-    const nowMs = 20_000_000
-
-    const digest = await fetchBiliVideoDigest('BV1xx411c7mD', {
-      surf: surf1,
-      nowMs,
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response('blocked', { status: 412 }),
-    })
-    expect(digest).toBeNull()
-    expect(surf1.getPausedUntilMs('bilibili')).toBe(nowMs + BILI_RISK_BACKOFF_MS)
-
-    const rawDb2 = new DatabaseSync(':memory:')
-    closeCallbacks.push(() => { rawDb2.close() })
-    const surf2 = new CompanionSurfLedger(rawDb2)
-    const tick412 = await runIdleSurfTick({
-      surf: surf2,
-      focusState: 'L2_IDLE_TRANSITION',
-      nowMs,
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response('precondition failed', { status: 412 }),
-    })
-    expect(tick412).toEqual({ surfed: false, reason: 'bilibili_api_code:-412' })
-    expect(surf2.getPausedUntilMs('bilibili')).toBe(nowMs + BILI_RISK_BACKOFF_MS)
-
-    const blockedTick = await runIdleSurfTick({
-      surf: surf2,
-      focusState: 'L2_IDLE_TRANSITION',
-      nowMs: nowMs + 60_000,
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => { throw new Error('must not fetch during backoff') },
-    })
-    expect(blockedTick).toEqual({ surfed: false, reason: 'platform_risk_backoff_active' })
-  })
-
+describe('A7 [P2]: syncContacts nickname guard', () => {
   it('A7: syncContacts preserves previously resolved display names against empty or raw-ID fallbacks while allowing real updates', async () => {
     const rawDb = new DatabaseSync(':memory:')
     closeCallbacks.push(() => { rawDb.close() })

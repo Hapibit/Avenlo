@@ -137,7 +137,7 @@ export function registerExplainTools(
       },
       html: {
         type: 'string',
-        description: 'create 时必填：自包含离线内联 HTML 片段（可含内联 <style>/<svg>/<canvas>/<script>，<= 128 KiB；沙箱禁用 SMIL <animate>、<foreignObject>、外部 <a href="https://"> 与外链资源）。',
+        description: 'create 时必填：自包含离线内联 HTML 片段（可含内联 <style>/<svg>/<canvas>/<script>，<= 128 KiB；禁止内联 on* 事件属性如 onclick/onload，必须改用内联 <script> + addEventListener 绑定交互；沙箱禁用 SMIL <animate>、<foreignObject>、外部 <a href="https://"> 与外链资源）。',
       },
       preferredHeight: {
         type: 'number',

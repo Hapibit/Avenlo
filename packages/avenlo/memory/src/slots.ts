@@ -4,28 +4,14 @@
  */
 import { isStudyMemoryText } from './confirmation-policy.ts'
 
-/** 规范过敏原中英双语识别模式表（过敏属于可叠加生命安全事实，仅按单一规范过敏原分槽）。 */
+/** 核心安全过敏原最小规范表（过敏为可叠加生命安全事实，仅按单一规范过敏原分槽）。 */
 export const CANONICAL_ALLERGEN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ['peanut', /(?:花生|\bpeanuts?\b)/iu],
   ['penicillin', /(?:青霉素|\bpenicillin\b)/iu],
   ['nut', /(?:坚果|\b(?:tree\s+)?nuts?\b)/iu],
   ['seafood', /(?:海鲜|\bseafood\b)/iu],
-  ['shellfish', /(?:贝壳|\bshellfish\b)/iu],
-  ['shrimp', /(?:虾蟹|虾|螃蟹|\bshrimps?\b|\bprawns?\b)/iu],
   ['milk', /(?:牛奶|乳糖|\b(?:milk|dairy|lactose)\b)/iu],
-  ['gluten', /(?:麸质|小麦|\b(?:gluten|wheat)\b)/iu],
-  ['soy', /(?:大豆|\bsoy(?:beans?)?\b)/iu],
-  ['sesame', /(?:芝麻|\bsesame\b)/iu],
   ['egg', /(?:鸡蛋|\beggs?\b)/iu],
-  ['mango', /(?:芒果|\bmang(?:o|oes|os)\b)/iu],
-  ['strawberry', /(?:草莓|\bstrawberr(?:y|ies)\b)/iu],
-  ['aspirin', /(?:阿司匹林|\baspirin\b)/iu],
-  ['cephalosporin', /(?:头孢|\bcephalosporins?\b)/iu],
-  ['sulfa', /(?:磺胺|\bsulfa(?:drugs?)?\b)/iu],
-  ['pollen', /(?:花粉|\bpollen\b)/iu],
-  ['dust-mite', /(?:尘螨|\bdust[\s-]?mites?\b)/iu],
-  ['pet-dander', /(?:猫毛|狗毛|\bpet[\s-]?dander\b)/iu],
-  ['alcohol', /(?:酒精|\balcohol\b)/iu],
 ]
 
 /** 常见技术缩写到规范全称的统一别名表（供 A-MAC 准入与实体抽取共用）。 */
@@ -144,54 +130,24 @@ const BILINGUAL_TIMEZONE_RE = new RegExp([
   String.raw`\b(?:asia|america|europe|pacific|australia)\/[a-z_]+\b|\b(?:pst|pdt|est|edt|cst|cet|jst)\b)`,
 ].join(''), 'iu')
 const NON_GEO_LOCATION_CONTEXT_RE = new RegExp([
-  String.raw`\b(?:config(?:uration)?|file|files|folder|directory|path|repo|repository|code(?:base)?|`,
-  String.raw`server|service|package|packages|module|branch|test|tests|vitest|jest|playwright|`,
-  String.raw`github|gitlab|bitbucket|docker|kubernetes|k8s|pnpm|npm|yarn|bun|vite|webpack|`,
-  String.raw`postgres(?:ql)?|mysql|sqlite|mongodb|redis|react|vue|next\.?js|angular|svelte|`,
-  String.raw`typescript|javascript|python|rust|golang|java|kotlin|swift|aws|gcp|azure|vercel|cloudflare|`,
-  String.raw`drizzle|prisma|graphql|grpc)\b`,
-  String.raw`|(?:^|[\s"'\x60(])(?:src|packages|apps|lib|dist|config)\/`,
-  String.raw`|(?:仓库|项目|代码|文件|目录|路径|配置|服务|数据库|框架|测试|构建|脚本)`,
-  String.raw`|迁(?:移|往)?到\s*(?:pnpm|npm|yarn|bun|vite|vitest|jest|postgres(?:ql)?|mysql|sqlite|github|gitlab|docker|react|vue|next\.?js)`,
+  String.raw`\b(?:config(?:uration)?|file|repo|repository|code(?:base)?|server|service|package|test|vitest|jest|`,
+  String.raw`github|gitlab|docker|pnpm|npm|yarn|bun|aws|gcp|azure)\b`,
+  String.raw`|(?:^|[\s"'\x60(])(?:src|packages|apps|config)\/`,
+  String.raw`|(?:仓库|项目|代码|文件|配置|服务|迁(?:移|往)?到\s*[a-z0-9_.-]+)`,
 ].join(''), 'iu')
-const ZH_RESIDENCE_LOCATION_RE = new RegExp([
-  String.raw`(?:居住在?|常驻(?!核心|全局|偏好|记忆|规则|内存|进程|后台|服务|任务|状态|窗口|卡片|索引|列表|缓存|目录|模块|字段|配置|提示|面板|条目|记录|连接|线程|实例|工作区|会话|摘要|置顶|长期)|`,
-  String.raw`住在|定居|搬(?:去|到)|迁(?:往|到)|所在地|老家在|生活在)`,
-].join(''), 'iu')
-const EN_UNAMBIGUOUS_LOCATION_RE = /(?:\b(?:live|lives|living|reside|resides)\s+(?:in|at)\b|\bmy\s+(?:city|location|hometown)\s+is\b)/iu
-const EN_AMBIGUOUS_LOCATION_RE = /\b(?:based|located|moved|relocated)\s+(?:in|to)\b/iu
-const EN_PERSONAL_RESIDENCE_FRAMING_RE = /\b(?:i|i'm|i\s+am|user|my\s+(?:home|family|city|office|hometown))\b/iu
-const EN_WE_RESIDENCE_FRAMING_RE = /\b(?:we|we're|we\s+are)\b/iu
-const RECOGNIZED_GEO_PLACE_RE = new RegExp([
-  String.raw`\b(?:beijing|shanghai|shenzhen|guangzhou|hangzhou|chengdu|wuhan|nanjing|xian|suzhou|chongqing|tianjin|`,
-  String.raw`tokyo|osaka|kyoto|singapore|london|paris|berlin|amsterdam|dublin|zurich|`,
-  String.raw`new\s+york|san\s+francisco|seattle|los\s+angeles|boston|chicago|austin|denver|`,
-  String.raw`toronto|vancouver|sydney|melbourne|hong\s*kong|taipei|seoul|`,
-  String.raw`china|japan|uk|usa|canada|australia|germany|france|europe|california|texas)\b`,
-].join(''), 'iu')
-
-const ZH_EXPLICIT_RESIDENCE_LOCATION_RE = new RegExp([
-  String.raw`(?:(?:我|用户|本人|全家|目前|现在|长期|平时|一直)住在|`,
-  String.raw`(?:^|[，,。；;！!？?\s])住在|居住在?|定居|老家在|生活在)`,
-].join(''), 'iu')
+const ZH_RESIDENCE_LOCATION_RE = /(?:居住在?|常驻(?!核心|全局|偏好|记忆|规则|配置)|住在|定居|搬(?:去|到)|老家在)/iu
 const EN_EXPLICIT_PERSONAL_RESIDENCE_RE = new RegExp([
-  String.raw`(?:\b(?:i(?:'m|\s+am)?|user|we(?:'re|\s+are)?)\s+`,
-  String.raw`(?:currently\s+|now\s+|permanently\s+)?(?:live|lives|living|reside|resides|residing)\s+(?:in|at)\b|`,
-  String.raw`\bmy\s+(?:city|location|hometown|residence)\s+is\b)`,
+  String.raw`(?:\b(?:i(?:'m|\s+am)?|user|we)\s+(?:currently\s+|now\s+)?`,
+  String.raw`(?:live|lives|living|reside|resides)\s+(?:in|at)\b|\bmy\s+(?:city|hometown)\s+is\b)`,
 ].join(''), 'iu')
 
 function isGeographicLocationFact(positiveNorm: string): boolean {
-  if (ZH_EXPLICIT_RESIDENCE_LOCATION_RE.test(positiveNorm) || EN_EXPLICIT_PERSONAL_RESIDENCE_RE.test(positiveNorm)) {
+  if (EN_EXPLICIT_PERSONAL_RESIDENCE_RE.test(positiveNorm)) return true
+  if (/(?:(?:我|用户|本人|目前|现在)住在|(?:^|[，,。；;\s])住在|居住在?|定居|老家在)/iu.test(positiveNorm)) {
     return true
   }
   if (NON_GEO_LOCATION_CONTEXT_RE.test(positiveNorm)) return false
-  if (ZH_RESIDENCE_LOCATION_RE.test(positiveNorm) || EN_UNAMBIGUOUS_LOCATION_RE.test(positiveNorm)) {
-    return true
-  }
-  if (!EN_AMBIGUOUS_LOCATION_RE.test(positiveNorm)) return false
-  if (RECOGNIZED_GEO_PLACE_RE.test(positiveNorm)) return true
-  if (EN_PERSONAL_RESIDENCE_FRAMING_RE.test(positiveNorm)) return true
-  return EN_WE_RESIDENCE_FRAMING_RE.test(positiveNorm) && /\b(?:home|family|city|office|hometown|apartment|house)\b/iu.test(positiveNorm)
+  return ZH_RESIDENCE_LOCATION_RE.test(positiveNorm)
 }
 
 const BILINGUAL_JS_RUNTIME_RE = new RegExp([
@@ -387,12 +343,6 @@ const CODE_IDENT_ENTITY_RE = new RegExp([
   String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
   String.raw`|\b[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)\b)`,
 ].join(''), 'gu')
-const ZH_TECH_COMPOUND_RE = new RegExp([
-  '(?:熔断器|限流器|令牌桶|漏桶|布隆过滤器|滑动窗口|指数退避|一致性哈希|分布式锁|网关鉴权',
-  '|审计日志|审计总线|降级开关|合规手册|事务超时|内存泄漏|死锁排查|缓存穿透|缓存击穿',
-  '|负载均衡|反向代理|消息队列|主从同步|读写分离|慢查询|微服务|链路追踪|灰度发布',
-  '|容器编排|幂等性|索引重建|冷启动)',
-].join(''), 'gu')
 
 /**
  * 0-Token 确定性提取卡片关联的规范实体键（供 HippoRAG 2 无损二分图 2-hop PPR 与 `card_entity_refs` 失效反链扫描）。
@@ -445,11 +395,6 @@ export function extractEntityKeys(input: {
   }
   for (const identMatch of norm.match(CODE_IDENT_ENTITY_RE) ?? []) {
     keys.add(`ident:${identMatch.toLowerCase()}`)
-  }
-  for (const zhCompound of norm.match(ZH_TECH_COMPOUND_RE) ?? []) {
-    if (!keys.has(`ent:${zhCompound}`)) {
-      keys.add(`zh_tech:${zhCompound}`)
-    }
   }
   return [...keys].slice(0, 24)
 }

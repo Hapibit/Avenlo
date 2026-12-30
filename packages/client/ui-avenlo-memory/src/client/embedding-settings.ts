@@ -11,7 +11,7 @@ import {
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 
 /** Supported memory retrieval modes saved in the `'avenlo-memory'` profile. */
-export type MemoryEmbeddingMode = 'lexical' | 'local' | 'bailian' | 'remote'
+export type MemoryEmbeddingMode = 'lexical' | 'builtin-local' | 'local' | 'bailian' | 'remote'
 /** Supported recall strategy when no dedicated embedding model is configured. */
 export type MemoryRecallStrategy = 'model-first' | 'embedding-only' | 'lexical'
 /** Supported Alibaba Cloud Bailian regions for memory embeddings. */
@@ -56,6 +56,7 @@ const REGION_OPTIONS: Record<MemoryBailianRegion, true> = {
 }
 const MODE_OPTIONS: Record<MemoryEmbeddingMode, true> = {
   lexical: true,
+  'builtin-local': true,
   local: true,
   bailian: true,
   remote: true,

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const electronMocks = vi.hoisted(() => {
@@ -6,19 +9,21 @@ const electronMocks = vi.hoisted(() => {
   const setApplicationMenu = vi.fn()
   const ipcHandle = vi.fn()
   const ipcOn = vi.fn()
+  const state = { isPackaged: false }
   return {
     setAboutPanelOptions,
     buildFromTemplate,
     setApplicationMenu,
     ipcHandle,
     ipcOn,
+    state,
   }
 })
 
 vi.mock('electron', () => ({
   app: {
     name: 'Avenlo',
-    isPackaged: false,
+    get isPackaged() { return electronMocks.state.isPackaged },
     getAppPath: () => '/app',
     getVersion: () => '0.4.0',
     getPath: () => '/tmp/avenlo-test',
@@ -46,7 +51,7 @@ vi.mock('electron', () => ({
 
 import { en, zh } from '../src/locale-en-zh.ts'
 import { DesktopCommandManager } from '../src/command-management.ts'
-import { createMainShellChrome, type MainShellChromeOptions } from '../src/main-menu-and-tray.ts'
+import { createMainShellChrome, hasPackagedUpdateSource, type MainShellChromeOptions } from '../src/main-menu-and-tray.ts'
 
 describe('desktop branding & update menu ui review fixes', () => {
   const originalPlatform = process.platform
@@ -160,5 +165,27 @@ describe('desktop branding & update menu ui review fixes', () => {
     }>
     const appSubmenuWithSource = templateWithSource[0]?.submenu ?? []
     expect(appSubmenuWithSource.some(item => item.label === zh.checkUpdatesMenu)).toBe(true)
+  })
+
+  it('defaults hasPackagedUpdateSource to true when packaged with app-update.yml unless disabled by =0', () => {
+    const resources = mkdtempSync(join(tmpdir(), 'avenlo-menu-update-'))
+    const previousResourcesPath = process.resourcesPath
+    writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://github.com/Hapibit/Avenlo/releases/latest/download\n')
+    Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true })
+    try {
+      electronMocks.state.isPackaged = false
+      delete process.env.AVENLO_DESKTOP_AUTO_UPDATE
+      expect(hasPackagedUpdateSource()).toBe(false)
+
+      electronMocks.state.isPackaged = true
+      expect(hasPackagedUpdateSource()).toBe(true)
+
+      process.env.AVENLO_DESKTOP_AUTO_UPDATE = '0'
+      expect(hasPackagedUpdateSource()).toBe(false)
+    } finally {
+      electronMocks.state.isPackaged = false
+      Object.defineProperty(process, 'resourcesPath', { value: previousResourcesPath, configurable: true })
+      rmSync(resources, { recursive: true, force: true })
+    }
   })
 })

@@ -5,6 +5,9 @@
  * Companion 领域表及跨领域物理级联触发器、以及 Pet 领域表。
  */
 import type { DatabaseSync } from 'node:sqlite'
+import { AM_BUDGET_SCHEMA_SQL, MEMORY_TOMBSTONES_TABLE_SQL } from '@deepseek-ai/dsh-avenlo-contracts'
+
+export { AM_BUDGET_SCHEMA_SQL }
 
 /** `memories` 软删/失效时级联清理证据并安全标记洞察状态（严禁物理删除 `persona_insights` 行）。 */
 const TRG_MEMORIES_CASCADE_UPDATE_NAME = 'trg_memories_cascade_persona_evidence_update'
@@ -94,24 +97,6 @@ function upgradeMemoriesCascadeTriggers(db: DatabaseSync): void {
     throw error
   }
 }
-
-/** Budget 账本与策略代次表 DDL（供 `avenlo-core.sqlite` 主模式与独立注入 `DatabaseSync` 共享）。 */
-export const AM_BUDGET_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS am_state (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  epoch INTEGER NOT NULL DEFAULT 0,
-  generation INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
-CREATE TABLE IF NOT EXISTS am_budget (
-  window TEXT PRIMARY KEY,
-  granted INTEGER NOT NULL DEFAULT 0,
-  used INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS am_credit (
-  id TEXT PRIMARY KEY,
-  created_at TEXT NOT NULL
-);`
 
 /** `avenlo-core.sqlite` 幂等建表、建索引与跨领域级联触发器 DDL。 */
 export const AVENLO_CORE_SCHEMA_SQL = `
@@ -211,35 +196,8 @@ CREATE TABLE IF NOT EXISTS memory_cues (
   created_at TEXT NOT NULL,
   payload_json TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS memory_tombstones (
-  id TEXT PRIMARY KEY,
-  memory_id TEXT NOT NULL,
-  scope_key TEXT NOT NULL,
-  category TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  content_hash TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_memory_tombstones_mem ON memory_tombstones(memory_id);
-CREATE INDEX IF NOT EXISTS idx_memory_tombstones_scope ON memory_tombstones(scope_key);
+${MEMORY_TOMBSTONES_TABLE_SQL}
 
-CREATE TABLE IF NOT EXISTS ripple_alerts (
-  id TEXT PRIMARY KEY,
-  scope_key TEXT NOT NULL,
-  source_memory_id TEXT NOT NULL,
-  target_memory_id TEXT NOT NULL,
-  severity TEXT NOT NULL,
-  confidence REAL NOT NULL,
-  payload_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_ripple_alerts_scope_created ON ripple_alerts(scope_key, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS memory_ripple_dismissals (
-  dismiss_key TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS memory_ops (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   tx_id TEXT NOT NULL,
@@ -563,6 +521,12 @@ function dropDeprecatedCardTokensTable(db: DatabaseSync): void {
   db.exec('DROP TABLE IF EXISTS card_tokens;')
 }
 
+function dropDeprecatedRippleTables(db: DatabaseSync): void {
+  db.exec('DROP INDEX IF EXISTS idx_ripple_alerts_scope_created;')
+  db.exec('DROP TABLE IF EXISTS ripple_alerts;')
+  db.exec('DROP TABLE IF EXISTS memory_ripple_dismissals;')
+}
+
 /**
  * 幂等初始化 `avenlo-core.sqlite` 全部表结构、索引、FTS5 虚拟表与跨领域物理级联触发器。
  * @param db - 已打开的可写 `DatabaseSync` 实例。
@@ -572,6 +536,7 @@ export function initAvenloCoreSchema(db: DatabaseSync): void {
   db.exec(AVENLO_CORE_SCHEMA_SQL)
   backfillMemoriesFactId(db)
   dropDeprecatedCardTokensTable(db)
+  dropDeprecatedRippleTables(db)
   upgradeMemoryTombstonesSchema(db)
   upgradeMemoriesCascadeTriggers(db)
 }

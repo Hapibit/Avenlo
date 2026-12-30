@@ -6,20 +6,18 @@
  * @module packages/avenlo/qq/src/memory-tombstone-guard.ts
  */
 
-import { createHash, randomUUID } from 'node:crypto'
-import { isRecord } from './qq-shared-utils.ts'
+import { randomUUID } from 'node:crypto'
+import {
+  computeTombstoneContentHash,
+  extractTombstoneShingleDigests,
+  isPlainRecord,
+  stripLeadingSpeakerPrefixes,
+} from '@deepseek-ai/dsh-avenlo-contracts'
 import { asSqlString, isInActiveWriteTx, type SqlDatabaseLike, type SqlPrepareFn } from './types.ts'
 
-const MAX_TOMBSTONES = 2_000
-const SPEAKER_PREFIX_RE = /^(?!https?:\/\/)[^\r\n:：]{1,32}:\s+/u
+export { stripLeadingSpeakerPrefixes }
 
-const SHINGLE_STOPWORDS: ReadonlySet<string> = new Set([
-  '我的', '你的', '他的', '她的', '我们', '自己', '什么', '多少', '哪个', '哪些', '哪里',
-  '在哪', '是否', '有没有', '是不是', '怎么', '怎样', '为何', '为什么', '之前', '以前',
-  '曾经', '现在', '目前', '请问', '告诉', '记得', '遗忘', '忘记', '删除', '记住', '记录',
-  'the', 'is', 'are', 'was', 'were', 'am', 'my', 'your', 'our', 'what', 'which', 'who',
-  'where', 'when', 'how', 'did', 'do', 'does', 'have', 'has', 'had', 'tell', 'remember', 'forget',
-])
+const MAX_TOMBSTONES = 2_000
 
 interface CoreTombstoneEntry {
   readonly id: string
@@ -40,73 +38,8 @@ export interface CoreTombstoneRecordInput {
   readonly category: string
 }
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex')
-}
-
-function shingleDigestHex(key: string): string {
-  return sha256Hex(key).slice(0, 16)
-}
-
-/** Strip optional leading `Nickname: ` speaker prefixes line-by-line while preserving URLs. */
-export function stripLeadingSpeakerPrefixes(text: string): string {
-  return text
-    .split(/\r?\n/u)
-    .map(line => line.trim().replace(SPEAKER_PREFIX_RE, '').trim())
-    .filter(Boolean)
-    .join('\n')
-    .trim()
-}
-
-function canonicalFactText(text: string): string {
-  const literal = text
-    .normalize('NFKC')
-    .toLocaleLowerCase()
-    .replace(/\s+/gu, '')
-    .replace(/[，。！？、；：,.!?;:]+$/u, '')
-  return literal.replace(/^(?:用户|我)/u, '').replace(/^不偏好/u, '不喜欢').replace(/^偏好/u, '喜欢')
-}
-
-function normalizeForTombstoneHash(text: string): string {
-  return canonicalFactText(text)
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s，。！？、；："'`~()[\]{}<>《》【】,.!?;:]+/gu, ' ')
-    .trim()
-}
-
-function extractShingleDigests(text: string): string[] {
-  const cleaned = text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/(?:^|[\s，。！？、；：])(?:用户(?!名|端|组|量|数)(?:的)?|咱(?:的)?|我(?!们)(?:的)?)/gu, ' ')
-    .replace(/(?:请问|告诉我|你还记得|我之前|什么是|是多少|是什么|在哪儿|在哪里|吗|呢|吧|啊)/gu, ' ')
-  const digests = new Set<string>()
-
-  const latinWords = (cleaned.match(/[a-z0-9._@-]{2,}/gu) ?? []).filter(w => !SHINGLE_STOPWORDS.has(w))
-  for (let i = 0; i < latinWords.length; i += 1) {
-    const word = latinWords[i]
-    if (word === undefined) continue
-    digests.add(shingleDigestHex(`tok:${word}`))
-    const nextWord = latinWords[i + 1]
-    if (nextWord !== undefined) digests.add(shingleDigestHex(`bi:${word}_${nextWord}`))
-  }
-
-  for (const hanSpan of cleaned.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
-    if (hanSpan.length <= 2) {
-      if (!SHINGLE_STOPWORDS.has(hanSpan)) digests.add(shingleDigestHex(`han:${hanSpan}`))
-      continue
-    }
-    for (let i = 0; i <= hanSpan.length - 2; i += 1) {
-      const bg = hanSpan.slice(i, i + 2)
-      if (!SHINGLE_STOPWORDS.has(bg)) digests.add(shingleDigestHex(`han:${bg}`))
-    }
-  }
-  return [...digests].slice(0, 48)
-}
-
 function parseTombstonePayload(raw: unknown): CoreTombstoneEntry | undefined {
-  if (!isRecord(raw)) return undefined
+  if (!isPlainRecord(raw)) return undefined
   if (
     typeof raw.id !== 'string'
     || typeof raw.contentHash !== 'string'
@@ -200,11 +133,10 @@ function matchesAnyTombstone(
   entries: readonly CoreTombstoneEntry[],
   contentHashes: ReadonlySet<string>,
 ): boolean {
-  const norm = normalizeForTombstoneHash(text)
-  if (norm.length === 0) return false
-  const contentHash = sha256Hex(norm)
+  const contentHash = computeTombstoneContentHash(text)
+  if (contentHash.length === 0) return false
   if (contentHashes.has(contentHash)) return true
-  const candShingles = new Set(extractShingleDigests(text))
+  const candShingles = new Set(extractTombstoneShingleDigests(text))
   if (candShingles.size === 0) return false
   for (const entry of entries) {
     if (entry.shingleDigests.length === 0) continue
@@ -234,15 +166,9 @@ export function isTombstonedInCoreDbInTx(prepare: SqlPrepareFn, text: string, db
   if (!hasMemoryTombstonesTable(prepare)) return false
   const { entries, contentHashes } = getGlobalTombstones(prepare, db)
   if (entries.length === 0) return false
-  const candidates = new Set<string>()
   const trimmed = text.trim()
-  if (trimmed) candidates.add(trimmed)
-  const stripped = stripLeadingSpeakerPrefixes(trimmed)
-  if (stripped) candidates.add(stripped)
-  for (const candidate of candidates) {
-    if (matchesAnyTombstone(candidate, entries, contentHashes)) return true
-  }
-  return false
+  if (!trimmed) return false
+  return matchesAnyTombstone(trimmed, entries, contentHashes)
 }
 
 function readTombstonesRev(prepare: SqlPrepareFn): number {
@@ -256,8 +182,20 @@ function readTombstonesRev(prepare: SqlPrepareFn): number {
   return Number.isSafeInteger(n) && n >= 0 ? n : -1
 }
 
+const contentHashColumnCache = new WeakMap<object, boolean>()
+
+function hasTombstoneContentHashColumn(prepare: SqlPrepareFn, db?: SqlDatabaseLike): boolean {
+  if (db !== undefined && contentHashColumnCache.get(db) === true) return true
+  const cols = prepare('PRAGMA table_info(memory_tombstones)').all()
+  const hasCol = cols.some(col => col.name === 'content_hash')
+  // Latch only positive schema detection so a subsequent ALTER TABLE migration is seen immediately.
+  if (db !== undefined && hasCol) contentHashColumnCache.set(db, true)
+  return hasCol
+}
+
 /**
  * Write zero-plaintext SHA-256 + bigram-shingle tombstones into `memory_tombstones` and bump `tombstones_rev`.
+ * Populates `content_hash` whenever the column exists while falling back to the legacy 6-column insert otherwise.
  * No-ops safely when `memory_tombstones` table is absent.
  */
 export function recordCoreTombstonesInTx(
@@ -265,19 +203,25 @@ export function recordCoreTombstonesInTx(
   records: readonly CoreTombstoneRecordInput[],
   reason: string,
   nowIso: string,
+  db?: SqlDatabaseLike,
 ): number {
   if (records.length === 0 || !hasMemoryTombstonesTable(prepare)) return 0
   const existing = loadTombstoneEntries(prepare)
+  const hasContentHash = hasTombstoneContentHashColumn(prepare, db)
   const deleteStmt = prepare('DELETE FROM memory_tombstones WHERE id = ?')
-  const insertStmt = prepare(
-    'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)',
-  )
+  const insertStmt = hasContentHash
+    ? prepare(
+      'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json, content_hash) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+    : prepare(
+      'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)',
+    )
   let created = 0
   for (const rec of records) {
     const cleanText = stripLeadingSpeakerPrefixes(rec.text.trim()) || rec.text.trim()
-    const norm = normalizeForTombstoneHash(cleanText)
-    if (norm.length === 0) continue
-    const contentHash = sha256Hex(norm)
+    const contentHash = computeTombstoneContentHash(cleanText)
+    if (contentHash.length === 0) continue
     const scopeKey = rec.scopeKey.trim() || 'global'
     const validCategory: 'user_fact' | 'ai_background' | 'shared_experience' =
       rec.category === 'user_fact' || rec.category === 'ai_background' || rec.category === 'shared_experience'
@@ -289,7 +233,7 @@ export function recordCoreTombstonesInTx(
     const entry: CoreTombstoneEntry = {
       id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
       contentHash,
-      shingleDigests: extractShingleDigests(cleanText),
+      shingleDigests: extractTombstoneShingleDigests(cleanText),
       forgottenAt: nowIso,
       scopeKey,
       ...(mergedMemoryIds.length > 0 ? { memoryIds: mergedMemoryIds } : {}),
@@ -300,7 +244,11 @@ export function recordCoreTombstonesInTx(
       deleteStmt.run(prior.id)
       existing.splice(existingIdx, 1)
     }
-    insertStmt.run(entry.id, rec.id, scopeKey, validCategory, nowIso, JSON.stringify(entry))
+    if (hasContentHash) {
+      insertStmt.run(entry.id, rec.id, scopeKey, validCategory, nowIso, JSON.stringify(entry), contentHash)
+    } else {
+      insertStmt.run(entry.id, rec.id, scopeKey, validCategory, nowIso, JSON.stringify(entry))
+    }
     existing.push(entry)
     created += 1
   }

@@ -1,6 +1,6 @@
 /** Open verified workspace citations from a settled Tool result or the settings search. */
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type JSX } from 'react'
-import type { CitationPreviewRequest } from '@deepseek-ai/dsh-avenlo-knowledge/types'
+import type { CitationPreviewRequest, CitationSpanCheckResult } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import { isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallBlock, ToolChatData } from '@deepseek-ai/dsh-client-ui-chat/client'
@@ -13,6 +13,7 @@ import {
   type KnowledgePreviewCitationEntry,
   verifiedPdfCitations,
   verifiedPreviewCitations,
+  type VerifyAnswerCitations,
 } from './knowledge-citation.ts'
 import { formatKnowledgeError, type NS } from './locales.ts'
 import type { ReadCitationPreview } from './remote.ts'
@@ -34,6 +35,7 @@ type CitationProps = PropsLocale<typeof NS> & {
   readonly sessionId?: string
   readonly citations: readonly KnowledgeCitation[]
   readonly previewCitations?: readonly KnowledgePreviewCitationEntry[]
+  readonly citationCheck?: CitationSpanCheckResult | null
   readonly readCitationPreview?: ReadCitationPreview
   readonly onResync?: (citation: KnowledgePreviewCitationEntry, sessionId?: string) => Promise<void> | void
   readonly prefillDraft?: PrefillKnowledgeDraft
@@ -41,7 +43,24 @@ type CitationProps = PropsLocale<typeof NS> & {
 }
 
 type TurnCitationInjection = Pick<CitationProps, 'renderOriginal' | 'prefillDraft' | 'readCitationPreview' | 'onResync'> & {
+  readonly verifyAnswerCitations?: VerifyAnswerCitations
   readonly hooks: { readonly activeSession: HostObservable<string | undefined> }
+}
+
+const MAX_DISPLAYED_UNSUPPORTED_TOKENS = 6
+
+function extractClosingAnswerText(closing: {
+  readonly finalNode?: { readonly blocks?: readonly { readonly kind: string; readonly text?: string }[] }
+} | undefined): string {
+  const blocks: unknown = closing?.finalNode?.blocks
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .filter((block: unknown): block is { readonly kind: 'text'; readonly text: string } =>
+      typeof block === 'object' && block !== null && 'kind' in block && block.kind === 'text'
+      && 'text' in block && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
 }
 
 type TurnCitationProps = Pick<PropsRuntime<'conversation.chat.turnTail'>,
@@ -67,7 +86,7 @@ function previewCitationKey({
  */
 export function KnowledgeTurnCitations({
   seq, turn, sessionId, useChat, useWorkspaces, useSession, useActiveSession, t, renderOriginal, prefillDraft,
-  readCitationPreview, onResync,
+  readCitationPreview, onResync, verifyAnswerCitations,
 }: TurnCitationProps): JSX.Element | null {
   const active = useActiveSession(id => id === sessionId)
   const removed = useSession(state => state.removed)
@@ -82,16 +101,39 @@ export function KnowledgeTurnCitations({
     return matchedId ?? ''
   })
   const closing = turn.data.get('turn-tail')?.closing
+  const isSettledTail = active && !removed && workspaceId !== undefined
+    && turn.status === 'closed' && closing?.status === 'settled' && closing.finalNode.seq === seq
   const rows = useChat((snapshot) => {
-    if (!active || removed || workspaceId === undefined || turn.status !== 'closed'
-      || closing?.status !== 'settled' || closing.finalNode.seq !== seq) return EMPTY_ROWS
+    if (!isSettledTail) return EMPTY_ROWS
     return snapshot.nodes.turnDataSource(turn.turn, 'tool-call').getSnapshot()
   })
-  const { pdfCitations, previewCitations } = useMemo(() => citationsInAnswer(rows, seq, workspaceId), [rows, seq, workspaceId])
+  const { pdfCitations, previewCitations, hasKbRetrieval } = useMemo(
+    () => citationsInAnswer(rows, seq, workspaceId),
+    [rows, seq, workspaceId],
+  )
+  const answerText = isSettledTail ? extractClosingAnswerText(closing) : ''
+  const [citationCheck, setCitationCheck] = useState<CitationSpanCheckResult | null>(null)
+  useEffect(() => {
+    if (!isSettledTail || !hasKbRetrieval || answerText.length === 0 || verifyAnswerCitations === undefined) {
+      setCitationCheck(null)
+      return
+    }
+    const controller = new AbortController()
+    void verifyAnswerCitations(sessionId, answerText, turn.turn, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setCitationCheck(result)
+      },
+      () => {
+        if (!controller.signal.aborted) setCitationCheck(null)
+      },
+    )
+    return () => { controller.abort() }
+  }, [answerText, hasKbRetrieval, isSettledTail, sessionId, turn.turn, verifyAnswerCitations])
   return <KnowledgeCitations
     key={`${sessionId}\0${workspaceId ?? ''}\0${turn.turn}`}
     citations={pdfCitations}
     previewCitations={previewCitations}
+    citationCheck={citationCheck}
     sessionId={sessionId}
     t={t}
     renderOriginal={renderOriginal}
@@ -102,14 +144,17 @@ export function KnowledgeTurnCitations({
 function citationsInAnswer(rows: readonly ToolChatData[], seq: number, workspaceId: string | undefined): {
   readonly pdfCitations: readonly KnowledgeCitation[]
   readonly previewCitations: readonly KnowledgePreviewCitationEntry[]
+  readonly hasKbRetrieval: boolean
 } {
-  if (workspaceId === undefined) return { pdfCitations: [], previewCitations: [] }
+  if (workspaceId === undefined) return { pdfCitations: [], previewCitations: [], hasKbRetrieval: false }
   const citations = new Map<string, KnowledgeCitation>()
   const previews = new Map<string, KnowledgePreviewCitationEntry>()
+  let hasKbRetrieval = false
   const pending: ToolCallBlock[] = rows.map(row => row.root)
   for (const block of pending) {
     if ('kind' in block && !block.isError && block.seq < seq &&
       ['', 'avenlo_kb_search', 'avenlo_kb_read'].includes(block.name)) {
+      if (block.name === 'avenlo_kb_search' || block.name === 'avenlo_kb_read') hasKbRetrieval = true
       for (const citation of verifiedPdfCitations(block.meta, workspaceId)) {
         if (citations.size >= 20) break
         citations.set(citationKey(citation), citation)
@@ -119,10 +164,10 @@ function citationsInAnswer(rows: readonly ToolChatData[], seq: number, workspace
         previews.set(previewCitationKey(preview), preview)
       }
     }
-    if (citations.size >= 20 && previews.size >= 20) break
+    if (citations.size >= 20 && previews.size >= 20 && hasKbRetrieval) break
     for (const child of block.subCalls) pending.push(child)
   }
-  return { pdfCitations: Array.from(citations.values()), previewCitations: Array.from(previews.values()) }
+  return { pdfCitations: Array.from(citations.values()), previewCitations: Array.from(previews.values()), hasKbRetrieval }
 }
 
 /**
@@ -133,6 +178,7 @@ function citationsInAnswer(rows: readonly ToolChatData[], seq: number, workspace
 export function KnowledgeCitations({
   citations,
   previewCitations = [],
+  citationCheck = null,
   readCitationPreview,
   onResync,
   renderOriginal,
@@ -176,7 +222,17 @@ export function KnowledgeCitations({
   }, [onResync, previewCitation, sessionId])
   const closePreview = useCallback(() => { setPreviewSelection(undefined) }, [])
   const closeOriginal = useCallback(() => { setSelection(undefined) }, [])
-  if (citations.length === 0 && visiblePreviews.length === 0) return null
+  const hasCheckBadge = citationCheck !== null && (
+    citationCheck.verified || citationCheck.unsupportedTokens.length > 0
+  )
+  if (citations.length === 0 && visiblePreviews.length === 0 && !hasCheckBadge) return null
+  const formatUnsupportedSummary = (tokens: readonly string[]): string => {
+    const shown = tokens.slice(0, MAX_DISPLAYED_UNSUPPORTED_TOKENS).join('、')
+    const overflow = tokens.length - MAX_DISPLAYED_UNSUPPORTED_TOKENS
+    return overflow > 0
+      ? `${shown}${t('citationCheckMoreSuffix', { count: overflow })}`
+      : shown
+  }
   const formatPreviewLabel = (source: KnowledgePreviewCitationEntry): string => {
     const baseName = source.path.split('/').at(-1) ?? source.path
     if (source.startLine !== undefined) {
@@ -190,31 +246,61 @@ export function KnowledgeCitations({
     }
     return t('openPreviewCitationDoc', { path: baseName })
   }
+  const checkBadge = hasCheckBadge
+    ? citationCheck.verified
+      ? (
+        <span
+          role="status"
+          className={`${css.citationCheck} ${css.citationCheckVerified}`}
+          data-avenlo-kb-citation-check="verified"
+          title={citationCheck.matchedTokens.length > 0
+            ? t('citationCheckMatchedTitle', { items: citationCheck.matchedTokens.join('、') })
+            : undefined}
+        >
+          {t('citationCheckVerified')}
+        </span>
+      )
+      : (
+        <span
+          role="status"
+          className={`${css.citationCheck} ${css.citationCheckUnverified}`}
+          data-avenlo-kb-citation-check="unverified"
+          title={citationCheck.unsupportedTokens.join('、')}
+        >
+          {t('citationCheckUnverified', { items: formatUnsupportedSummary(citationCheck.unsupportedTokens) })}
+        </span>
+      )
+    : null
   return <>
-    <ul className={css.citations} aria-label={t('verifiedSources')}>
-      {citations.map((source) => {
-        const key = citationKey(source)
-        return <li key={key}>
-          <button type="button" className={css.citation} title={source.path} onClick={() => { setSelection(key) }}>
-            {t('openOriginalPage', { path: source.path.split('/').at(-1) ?? source.path, page: source.page })}
-          </button>
-        </li>
-      })}
-      {visiblePreviews.map((source) => {
-        const key = previewCitationKey(source)
-        return <li key={`preview:${key}`}>
-          <button
-            type="button"
-            className={css.citation}
-            title={source.path}
-            data-avenlo-kb-preview-citation=""
-            onClick={() => { setPreviewSelection(key) }}
-          >
-            {formatPreviewLabel(source)}
-          </button>
-        </li>
-      })}
-    </ul>
+    <div className={css.citationsRow}>
+      {(citations.length > 0 || visiblePreviews.length > 0) && (
+        <ul className={css.citations} aria-label={t('verifiedSources')}>
+          {citations.map((source) => {
+            const key = citationKey(source)
+            return <li key={key}>
+              <button type="button" className={css.citation} title={source.path} onClick={() => { setSelection(key) }}>
+                {t('openOriginalPage', { path: source.path.split('/').at(-1) ?? source.path, page: source.page })}
+              </button>
+            </li>
+          })}
+          {visiblePreviews.map((source) => {
+            const key = previewCitationKey(source)
+            return <li key={`preview:${key}`}>
+              <button
+                type="button"
+                className={css.citation}
+                title={source.path}
+                data-avenlo-kb-preview-citation=""
+                onClick={() => { setPreviewSelection(key) }}
+              >
+                {formatPreviewLabel(source)}
+              </button>
+            </li>
+          })}
+        </ul>
+      )}
+      {checkBadge}
+    </div>
     {citation !== undefined && <OriginalPage key={selection} citation={citation} renderOriginal={renderOriginal}
       sessionId={sessionId} t={t} close={closeOriginal}
       {...(prefillDraft === undefined ? {} : { prefillDraft })}

@@ -88,7 +88,7 @@ const NON_VERIFICATION_TOOL_NAMES: ReadonlySet<string> = new Set([
   'replace_file_content', 'multi_replace_file_content', 'write', 'write_file', 'write_to_file',
   'create_file', 'delete_file', 'apply_edits', 'apply_patch', 'patch_file', 'str_replace_editor',
   'web_fetch', 'web_search', 'search_web', 'read_url_content', 'send_message', 'todo_write',
-  'get_goal', 'avenlo_tools_search', 'avenlo_readonly_ptc', 'avenlo_graph_read',
+  'get_goal', 'avenlo_readonly_ptc', 'avenlo_graph_read',
   'avenlo_graph_write', 'avenlo_graph_patch', 'avenlo_explain_widget',
 ])
 const NON_VERIFICATION_TOOL_PREFIXES = [

@@ -27,6 +27,7 @@ kind: "package-group"
 | 包 | 职责 |
 |---|---|
 | [`companion`](companion/README.zh.md) | 全局人设、模拟心情/生理、生活任务与根会话表达姿态 |
+| [`contracts`](contracts/README.zh.md) | 零依赖共享 SQLite DDL、墓碑规范化/哈希、最小服务端口接口与运行时安全守卫 |
 | [`explain`](explain/README.zh.md) | 交互式离线 HTML 讲解微件工具，结果持久写入 `tool/result` 元数据 |
 | [`graph`](graph/README.zh.md) | 工作区 `.graph.json` 图文件工具、原子写盘同步与根会话 `avenlo-graph-selection` 状态 |
 | [`knowledge`](knowledge/README.zh.md) | 工作区文件夹级多格式解析（PDF 文本层、OOXML、CSV/TSV、Markdown/代码）、BM25 检索与页码/行号引用，不写入 `pluginState` |
@@ -34,8 +35,8 @@ kind: "package-group"
 | [`observation`](observation/README.zh.md) | 观察与控制两级权限拆分、只读窗口/屏幕采集与会话级 `avenlo-observation` 状态 |
 | [`pet`](pet/README.zh.md) | 绑定原会话的桌宠动作、用户控制的形态成长与已确认渲染状态；人格与记忆归原拥有者 |
 | [`plugin-state`](plugin-state/README.zh.md) | 归属 Cordis fiber 的全局与会话域状态，通过可选逻辑模型运行时上下文投影 |
-| [`qq`](qq/README.zh.md) | OneBot v11 WebSocket QQ 分身通道，提供三层 MemoryLens 隔离、四引擎云端 TTS 与 `24 kHz` SILK 语音条、无白边表情包、视觉回退与只读闲时冲浪 |
-| [`voice`](voice/README.zh.md) | 阿里云百炼实时语音组合包、绑定会话的委托与 ASR/TTS 交接及音色试听磁盘缓存 |
+| [`qq`](qq/README.zh.md) | OneBot v11 WebSocket QQ 分身通道，提供三层 MemoryLens 隔离、云端 TTS 与 `24 kHz` SILK 语音条、无白边表情包以及多厂商视觉/辅助模型路由 |
+| [`voice`](voice/README.zh.md) | 多厂商实时语音组合包（阿里云百炼与 OpenAI 兼容端点）、绑定会话的委托与 ASR/TTS 交接及音色试听磁盘缓存 |
 
 <a id="related-documentation"></a>
 ## 相关文档

@@ -4,17 +4,20 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, LlmAdapter, ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from '../src/access.ts'
 import { registerWorkspaceKnowledge } from '../src/mount.ts'
+import { verifyAnswerCitationsRequest } from '../src/remote-helpers.ts'
 import {
   DEFAULT_KB_EXCERPT_TTL_MS,
   KbTurnCoordinator,
   MAX_KB_COORDINATED_SESSIONS,
   MAX_KB_EXCERPT_CHARS,
   MAX_KB_EXCERPTS_PER_SESSION,
+  MAX_KB_VERIFICATION_ANSWER_CHARS,
   normalizeKbCoordinationText,
 } from '../src/turn-coordination.ts'
 import { executeSingleTool, provideTestWorkspaceRegistry } from './fixtures.ts'
@@ -395,5 +398,172 @@ describe('registerWorkspaceKnowledge coordination wiring', () => {
     ctx.emit('session/disposed', agentB.session)
     expect(kbService?.hasActiveKbTurnContext(sessionB)).toBe(false)
     expect(kbService?.matchesRecentKbExcerpt(sessionB, EN_KB_EXCERPT)).toBe(false)
+  })
+
+  it('verifies settled assistant answers against per-turn raw KB excerpts with TTL isolation and no tool-table churn', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'avenlo-kb-verify-')))
+    const ws = join(base, 'ws-verify')
+    await mkdir(ws, { recursive: true })
+
+    const ctx = new Context()
+    const lifetime = new AbortController()
+    onTestFinished(async () => {
+      lifetime.abort()
+      await ctx.fiber.dispose()
+      await rm(base, { recursive: true, force: true })
+    })
+
+    const sid = SessionId('kb-verify-session-1')
+    provideTestWorkspaceRegistry(ctx, [{
+      id: 'ws-verify',
+      path: ws,
+      title: 'Workspace Verify',
+      sessionIds: [sid],
+    }])
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new NoopAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+
+    const stubAccess = createStubKnowledgeAccess(ws)
+    const manager: WorkspaceKnowledgeAccessManager = {
+      forCanonicalWorkspace: () => stubAccess,
+      forGlobal: () => stubAccess,
+    }
+    await registerWorkspaceKnowledge(ctx, manager, lifetime.signal, 'raglite')
+
+    const agent = await loop.create(sid, { provider: 'mock', model: 'mock' }, { cwd: ws })
+    const toolNamesBefore = agent.ctx.tools.getAll(agent).map(tool => tool.name).sort()
+
+    // Direct unit check: short raw excerpt (< 24 chars) still retained for citation verification & TTL-isolated
+    let clock = 10_000
+    const unitCoord = new KbTurnCoordinator({ now: () => clock })
+    unitCoord.beginTurn('u-1', 1)
+    unitCoord.recordKbRetrieval('u-1', ['SLA target is 99.9%.'])
+    unitCoord.recordAssistantText('u-1', 1, 'SLA target is 99.9%.')
+    unitCoord.clearTurnActivity('u-1', 1, { settled: true })
+    expect(unitCoord.getRecordedAnswerCheck('u-1', 1)).toEqual({
+      verified: true,
+      matchedTokens: ['99.9%'],
+      unsupportedTokens: [],
+    })
+    unitCoord.beginTurn('u-1', 2)
+    unitCoord.clearTurnActivity('u-1', 2, { settled: true })
+    expect(unitCoord.verifyAnswerCitations('u-1', 'SLA target is 99.9%.', 2)).toBeNull()
+    clock += DEFAULT_KB_EXCERPT_TTL_MS + 1
+    expect(unitCoord.verifyAnswerCitations('u-1', 'SLA target is 99.9%.', 1)).toBeNull()
+
+    // Truncation and stale step-1 assistantText regressions
+    unitCoord.beginTurn('u-trunc', 1)
+    unitCoord.recordKbRetrieval('u-trunc', ['SLA target is 99.9%.'])
+    const validPrefix = `${'a'.repeat(MAX_KB_VERIFICATION_ANSWER_CHARS - 19)} SLA target is 99.9%.`
+    const trimmedPrefix = validPrefix.slice(0, MAX_KB_VERIFICATION_ANSWER_CHARS)
+    expect(unitCoord.verifyAnswerCitations('u-trunc', trimmedPrefix, 1)?.truncated).toBeUndefined()
+    const overLimit = `${trimmedPrefix} and penalty is 500%.`
+    expect(unitCoord.verifyAnswerCitations('u-trunc', overLimit, 1)).toMatchObject({
+      verified: false,
+      truncated: true,
+    })
+
+    unitCoord.beginTurn('u-trunc-settle', 1)
+    unitCoord.recordKbRetrieval('u-trunc-settle', ['SLA target is 99.9%.'])
+    unitCoord.recordAssistantText('u-trunc-settle', 1, 'a'.repeat(MAX_KB_VERIFICATION_ANSWER_CHARS + 10))
+    unitCoord.clearTurnActivity('u-trunc-settle', 1, { settled: true })
+    expect(unitCoord.getRecordedAnswerCheck('u-trunc-settle', 1)).toMatchObject({
+      verified: false,
+      truncated: true,
+    })
+
+    unitCoord.beginTurn('u-step', 1)
+    unitCoord.recordKbRetrieval('u-step', ['Step 1 timeout is 10s.'])
+    unitCoord.recordAssistantText('u-step', 1, 'Transitional step 1 narration mentioning 10s.')
+    unitCoord.recordKbRetrieval('u-step', ['Step 2 timeout is 30s.'])
+    unitCoord.clearTurnActivity('u-step', 1, { settled: true })
+    expect(unitCoord.getRecordedAnswerCheck('u-step', 1)).toBeNull()
+
+    // Wired session lifecycle check: turn/start -> avenlo_kb_search -> assistant/message -> turn/end (completed)
+    agent.session.append('turn/start', { turn: 1 })
+    await executeKbTool(ctx, agent, 'avenlo_kb_search', { query: 'JWT signing keys rotation' })
+    agent.session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createAssistantMessage({
+        source: { provider: 'mock', model: 'mock' },
+        content: [{ type: 'text', text: 'The gateway rotates JWT signing keys every 24 hours and allows 99 days.' }],
+      }),
+    }, { surfaceOp: 'append' })
+    agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const makeKbInvocation = (principal: Principal): RemoteInvocation => {
+      const sig = new AbortController().signal
+      return {
+        request: { namespace: 'avenloKnowledge', method: 'verifyAnswerCitations', args: {} },
+        service: 'avenloKnowledgeUi',
+        peer: { id: `kb-coord-${principal.kind}` as PeerId, ctx, principal, interactions: 'none', signal: sig, dispose: async () => {} },
+        signal: sig,
+        uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+      }
+    }
+    const ownerRemote = ctx.extend({ invocation: makeKbInvocation({ kind: 'owner' }) }).avenloKnowledgeUi
+    const guestRemote = ctx.extend({ invocation: makeKbInvocation({ kind: 'test-knowledge-guest' }) }).avenloKnowledgeUi
+
+    await expect(guestRemote.verifyAnswerCitations(sid, '24 hours', 1, AbortSignal.timeout(5_000)))
+      .rejects.toThrow(/拥有者/)
+
+    const verifiedCheck = await ownerRemote.verifyAnswerCitations(
+      sid,
+      'In production deployments, the gateway rotates JWT signing keys every 24 hours.',
+      1,
+      AbortSignal.timeout(5_000),
+    )
+    expect(verifiedCheck?.verified).toBe(true)
+    expect(verifiedCheck?.unsupportedTokens).toEqual([])
+    expect(verifiedCheck?.matchedTokens).toContain('24')
+
+    const badCheck = await ownerRemote.verifyAnswerCitations(
+      sid,
+      'The gateway rotates JWT signing keys every 24 hours and allows 99 days.',
+      1,
+      AbortSignal.timeout(5_000),
+    )
+    expect(badCheck?.verified).toBe(false)
+    expect(badCheck?.unsupportedTokens).toContain('99')
+
+    // HTTP route handler enforces validation, auth, and body cap
+    const badJsonResp = await verifyAnswerCitationsRequest(
+      { ctx, manager, lifetime: lifetime.signal },
+      new Request('http://localhost/api/avenlo/knowledge/verify-citations', { method: 'POST', body: '{bad' }),
+    )
+    expect(badJsonResp.status).toBe(400)
+
+    const forbiddenResp = await verifyAnswerCitationsRequest(
+      { ctx, manager, lifetime: lifetime.signal },
+      new Request('http://localhost/api/avenlo/knowledge/verify-citations', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: 'unknown-session', answerText: '42%' }),
+      }),
+    )
+    expect(forbiddenResp.status).toBe(403)
+
+    const overLimitAnswerResp = await verifyAnswerCitationsRequest(
+      { ctx, manager, lifetime: lifetime.signal },
+      new Request('http://localhost/api/avenlo/knowledge/verify-citations', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: sid, answerText: 'x'.repeat(MAX_KB_VERIFICATION_ANSWER_CHARS + 1) }),
+      }),
+    )
+    expect(overLimitAnswerResp.status).toBe(400)
+
+    const oversizedResp = await verifyAnswerCitationsRequest(
+      { ctx, manager, lifetime: lifetime.signal },
+      new Request('http://localhost/api/avenlo/knowledge/verify-citations', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: sid, answerText: 'x'.repeat(260 * 1024) }),
+      }),
+    )
+    expect(oversizedResp.status).toBe(413)
+
+    const toolNamesAfter = agent.ctx.tools.getAll(agent).map(tool => tool.name).sort()
+    expect(toolNamesAfter).toEqual(toolNamesBefore)
   })
 })

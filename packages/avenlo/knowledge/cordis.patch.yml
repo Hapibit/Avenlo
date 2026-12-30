@@ -1,4 +1,4 @@
-# The profile owns activation for both the workspace knowledge Host and its UI.
+# 独立 profile 兼容层（默认核心版已直接挂载 ./raglite）。
 - insert:
     - id: avenlo-knowledge
       name: '@deepseek-ai/dsh-avenlo-knowledge/raglite'

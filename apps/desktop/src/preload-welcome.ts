@@ -4,7 +4,13 @@ import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-acc
 import { installLinuxCaption } from './linux-caption.ts'
 import { contextBridge, ipcRenderer } from 'electron'
 import { resolveDesktopLocale } from './locale.ts'
-import { WELCOME_IPC, type WelcomeApi, type WelcomeNotice, type WelcomeSaveResult } from './welcome-api.ts'
+import {
+  WELCOME_IPC,
+  type WelcomeApi,
+  type WelcomeNotice,
+  type WelcomeProviderSavePayload,
+  type WelcomeSaveResult,
+} from './welcome-api.ts'
 
 const prefix = '--dsh-welcome-locale='
 const locale = process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length)
@@ -26,6 +32,8 @@ const api: WelcomeApi = {
     return () => { ipcRenderer.removeListener(WELCOME_IPC.state, receive) }
   },
   saveApiKey: (value: string) => ipcRenderer.invoke(WELCOME_IPC.saveApiKey, value) as Promise<WelcomeSaveResult>,
+  saveProvider: (input: WelcomeProviderSavePayload) =>
+    ipcRenderer.invoke(WELCOME_IPC.saveProvider, input) as Promise<WelcomeSaveResult>,
   skip: () => ipcRenderer.invoke(WELCOME_IPC.skip) as Promise<void>,
 }
 contextBridge.exposeInMainWorld('dshWelcome', api)

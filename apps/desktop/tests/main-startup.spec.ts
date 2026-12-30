@@ -2451,11 +2451,21 @@ describe('desktop main startup', () => {
     expect(testAuth.constructed).not.toHaveBeenCalled()
   })
 
-  it('prevents manual update checks, channel switches, and feishu-test policy requests from bypassing disabled auto-update', async () => {
+  it('enables packaged auto-update by default when app-update.yml is present and AVENLO_DESKTOP_AUTO_UPDATE is unset', async () => {
+    const resources = mkdtempSync(join(tmpdir(), 'dsh-main-update-default-on-'))
+    onTestFinished(() => { rmSync(resources, { recursive: true, force: true }) })
+    writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://github.com/Hapibit/Avenlo/releases/latest/download\n')
+    vi.stubGlobal('process', { ...process, platform: 'win32', arch: 'x64', resourcesPath: resources })
+    await readyForUpdate()
+    expect(harness.updateEnabled?.()).toBe(true)
+  })
+
+  it('prevents manual update checks, channel switches, and feishu-test policy requests when AVENLO_DESKTOP_AUTO_UPDATE=0', async () => {
     const resources = mkdtempSync(join(tmpdir(), 'dsh-main-update-disabled-'))
     onTestFinished(() => { rmSync(resources, { recursive: true, force: true }) })
     writeFileSync(join(resources, 'app-update.yml'), 'provider: generic\nurl: https://updates.example.com\n')
     vi.stubGlobal('process', { ...process, platform: 'win32', arch: 'x64', resourcesPath: resources })
+    vi.stubEnv('AVENLO_DESKTOP_AUTO_UPDATE', '0')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', '1000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_MS', '4000')
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')

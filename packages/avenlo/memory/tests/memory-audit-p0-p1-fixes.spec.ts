@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import {
   callConfigEquals,
   createUserMessage,
@@ -98,6 +99,17 @@ class RecordingTextAdapter extends LlmAdapter {
     yield { type: 'block-end', index: 0, block: { type: 'text', text: this.replyText } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
+}
+
+async function mountStubAuxContext(
+  llmStub: unknown,
+  route: { readonly provider: string; readonly model: string } = { provider: 'deepseek', model: 'deepseek-chat' },
+): Promise<Context> {
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  ctx.provide('llm' as never, llmStub as never)
+  await ctx.plugin(AuxiliaryModel, { model: route })
+  return ctx
 }
 
 function makeRecord(id: string, text: string, scope: MemoryRecord['scope'] = { kind: 'global' }): MemoryRecord {
@@ -399,20 +411,14 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
         },
       }
     })
-    const strictCtx = {
-      logger: { debug: vi.fn() },
-      get(key: string) {
-        if (key === 'llm') return { prepareCall: strictPrepareCall, stream: vi.fn() }
-        return undefined
-      },
-    }
+    const strictCtx = await mountStubAuxContext({ prepareCall: strictPrepareCall, stream: vi.fn() })
     const agent = {
       status: 'running',
       session: { id: SessionId('sess-ds-rerank') },
       options: { provider: 'deepseek', model: 'deepseek-chat' },
     }
     const res = await rerankRecallCandidates({
-      ctx: strictCtx as never,
+      ctx: strictCtx,
       agent: agent as never,
       query: '数据库迁移规范',
       records,
@@ -430,6 +436,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     const realCtx = new Context()
     cleanups.push(() => realCtx.fiber.dispose())
     await mountAgentLoopTestDependencies(realCtx)
+    await realCtx.plugin(AuxiliaryModel, { model: { provider: 'deepseek', model: 'deepseek-chat' } })
     const realAdapter = new RecordingTextAdapter('[2, 1]', 'medium' as ReasoningEffortId)
     realCtx.llm.registerAdapter(['deepseek'], realAdapter)
     const realRes = await rerankRecallCandidates({
@@ -448,26 +455,18 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     expect(realAdapter.requests).toHaveLength(1)
 
     // 3. Explicit INVALID_PREPARED_CALL surfaces config-mismatch diagnostic and logs debug instead of silent swallow
-    const mismatchLogger = { debug: vi.fn() }
-    const mismatchCtx = {
-      logger: mismatchLogger,
-      get(key: string) {
-        if (key === 'llm') {
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'deepseek', model: 'deepseek-chat' },
-              stream: () => {
-                throw new LlmError('mismatch', 'INVALID_PREPARED_CALL')
-              },
-            }),
-            stream: vi.fn(),
-          }
-        }
-        return undefined
-      },
-    }
+    const mismatchCtx = await mountStubAuxContext({
+      prepareCall: async () => ({
+        config: { provider: 'deepseek', model: 'deepseek-chat' },
+        stream: () => {
+          throw new LlmError('mismatch', 'INVALID_PREPARED_CALL')
+        },
+      }),
+      stream: vi.fn(),
+    })
+    const mismatchDebug = vi.spyOn(mismatchCtx.logger, 'debug')
     const mismatchRes = await rerankRecallCandidates({
-      ctx: mismatchCtx as never,
+      ctx: mismatchCtx,
       agent: agent as never,
       query: '数据库迁移规范',
       records,
@@ -478,7 +477,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     })
     expect(mismatchRes.rerankedBy).toBe('none')
     expect(mismatchRes.diagnosticReason).toBe('config-mismatch')
-    expect(mismatchLogger.debug).toHaveBeenCalled()
+    expect(mismatchDebug).toHaveBeenCalled()
 
     // 4. enrichMemoryCardsWithModel also succeeds through strict prepareCall
     const memDir = await makeTempDir('avenlo-audit04-enrich-')
@@ -498,6 +497,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     const enrichCtx = new Context()
     cleanups.push(() => enrichCtx.fiber.dispose())
     await mountAgentLoopTestDependencies(enrichCtx)
+    await enrichCtx.plugin(AuxiliaryModel, { model: { provider: 'deepseek', model: 'deepseek-chat' } })
     enrichCtx.llm.registerAdapter(['deepseek'], enrichAdapter)
     const enrichRes = await enrichMemoryCardsWithModel({
       ctx: enrichCtx,
@@ -514,20 +514,20 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
   })
 
   it('Audit #05: enforces daily rolling window, gates Bailian+LLM rerank and fallback attempts, and fails closed on broken persistent SQLite ledger', async () => {
-    // 1. Daily rolling window rolls by UTC ISO date
-    expect(resolveDailyBackgroundBudgetWindow(new Date('2026-12-17T23:59:59.000Z'))).toBe('bg:extra-calls:2026-12-17')
-    expect(resolveDailyBackgroundBudgetWindow(new Date('2026-12-18T00:00:01.000Z'))).toBe('bg:extra-calls:2026-12-18')
+    // 1. Daily rolling window rolls by UTC ISO date onto shared bg:aux:YYYY-MM-DD
+    expect(resolveDailyBackgroundBudgetWindow(new Date('2026-12-17T23:59:59.000Z'))).toBe('bg:aux:2026-12-17')
+    expect(resolveDailyBackgroundBudgetWindow(new Date('2026-12-18T00:00:01.000Z'))).toBe('bg:aux:2026-12-18')
 
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-17T23:59:50.000Z'))
     const rollLedger = new BudgetLedger({ inMemoryOnly: true })
     const day1Res = reserveBackgroundExtraCall({ ledger: rollLedger, estimatedCost: 100 })
-    expect(day1Res).toMatchObject({ allowed: true, window: 'bg:extra-calls:2026-12-17', used: 100 })
+    expect(day1Res).toMatchObject({ allowed: true, window: 'bg:aux:2026-12-17', used: 100 })
     vi.setSystemTime(new Date('2026-12-18T00:00:05.000Z'))
     const day2Res = reserveBackgroundExtraCall({ ledger: rollLedger, estimatedCost: 100 })
     expect(day2Res).toMatchObject({
       allowed: true,
-      window: 'bg:extra-calls:2026-12-18',
+      window: 'bg:aux:2026-12-18',
       granted: DEFAULT_BACKGROUND_TOKEN_BUDGET,
       used: 100,
     })
@@ -576,20 +576,19 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     expect(llmSkipped.diagnosticReason).toBe('skipped-budget')
     expect(prepareSpy).not.toHaveBeenCalled()
 
-    // Fallback attempt in rerank consumes distinct creditId suffix when prepareCall throws NO_ADAPTER
+    // Fallback attempt in rerank reuses the same creditId when prepareCall throws NO_ADAPTER (no double charge)
     const twoAttemptLedger = new BudgetLedger({ inMemoryOnly: true })
     twoAttemptLedger.grant('rerank-win', 100_000, 100_000, 'seed')
+    const rerankFallbackCtx = await mountStubAuxContext({
+      prepareCall: async () => {
+        throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' })
+      },
+      stream: () => (async function* () {
+        yield { type: 'text-delta', index: 0, text: '[2, 1]' }
+      })(),
+    })
     const rerankFallbackRes = await rerankRecallCandidates({
-      ctx: {
-        get: (k: string) => (k === 'llm' ? {
-          prepareCall: async () => {
-            throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' })
-          },
-          stream: () => (async function* () {
-            yield { type: 'text-delta', index: 0, text: '[2, 1]' }
-          })(),
-        } : undefined),
-      } as never,
+      ctx: rerankFallbackCtx,
       agent: {
         status: 'running',
         session: { id: SessionId('sess-fallback-credit') },
@@ -607,9 +606,10 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     })
     expect(rerankFallbackRes.rerankedBy).toBe('llm-listwise')
     const rrSnap = twoAttemptLedger.getBudgetSnapshot('rerank-win').windows[0]!
-    expect(rrSnap.used).toBeGreaterThan(240)
+    expect(rrSnap.used).toBeGreaterThan(0)
+    expect(rrSnap.used).toBeLessThanOrEqual(400)
 
-    // 3. remote-background-text.ts reserves :fallback attempt separately
+    // 3. remote-background-text.ts reuses the same creditId on NO_ADAPTER fallback (1x charge, no double billing)
     const bgCost = estimateMemoryTokenCount('bg prompt') + 1_024
     const oneCallLedger = new BudgetLedger({ inMemoryOnly: true })
     oneCallLedger.grant('bg-win', bgCost, bgCost, 'one-call')
@@ -617,6 +617,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     const bgCtx = new Context()
     cleanups.push(() => bgCtx.fiber.dispose())
     await mountAgentLoopTestDependencies(bgCtx)
+    await bgCtx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     const bgHarness = await mountAgentLoopTestHarness(bgCtx)
     const bgAgent = await bgHarness.create(SessionId('sess-bg-fallback'), { provider: 'mock', model: 'mock' })
     vi.spyOn(bgCtx.llm, 'prepareCall').mockRejectedValue(Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' }))
@@ -627,26 +628,16 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
         yield { type: 'finish', reason: { kind: 'stop' } }
       })()
     })
-    const blockedFallback = await tryBackgroundText(bgCtx, bgAgent, 'bg prompt', new AbortController().signal, {
+    const allowedWithOneBudget = await tryBackgroundText(bgCtx, bgAgent, 'bg prompt', new AbortController().signal, {
       ledger: oneCallLedger,
       window: 'bg-win',
       creditId: 'bg-op-1',
     })
-    expect(blockedFallback).toBeUndefined()
-    expect(streamSpy).not.toHaveBeenCalled()
-
-    const twoCallLedger = new BudgetLedger({ inMemoryOnly: true })
-    twoCallLedger.grant('bg-win-2', bgCost * 2, bgCost * 2, 'two-calls')
-    const allowedFallback = await tryBackgroundText(bgCtx, bgAgent, 'bg prompt', new AbortController().signal, {
-      ledger: twoCallLedger,
-      window: 'bg-win-2',
-      creditId: 'bg-op-2',
-    })
-    expect(allowedFallback).toBe('fallback-ok')
+    expect(allowedWithOneBudget).toBe('fallback-ok')
     expect(streamSpy).toHaveBeenCalledTimes(1)
-    expect(twoCallLedger.getBudgetSnapshot('bg-win-2').windows[0]).toMatchObject({
-      granted: bgCost * 2,
-      used: bgCost * 2,
+    expect(oneCallLedger.getBudgetSnapshot('bg-win').windows[0]).toMatchObject({
+      granted: bgCost,
+      used: bgCost,
       remaining: 0,
     })
 
@@ -655,11 +646,11 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     const fileInsteadOfDir = join(brokenDir, 'not-a-directory')
     await writeFile(fileInsteadOfDir, 'corrupt', 'utf8')
     const brokenLedger = new BudgetLedger({ directory: fileInsteadOfDir })
-    const failedReserve = brokenLedger.reserve('bg:extra-calls:2026-12-17', 50, 'broken-1')
+    const failedReserve = brokenLedger.reserve('bg:aux:2026-12-17', 50, 'broken-1')
     expect(failedReserve).toEqual({
       allowed: false,
       deduplicated: false,
-      window: 'bg:extra-calls:2026-12-17',
+      window: 'bg:aux:2026-12-17',
       granted: 0,
       used: 0,
       remaining: 0,
@@ -667,7 +658,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
       reason: 'ledger-unavailable',
     })
     // Subsequent reserve stays fail-closed
-    expect(brokenLedger.reserve('bg:extra-calls:2026-12-17', 10, 'broken-2')).toMatchObject({
+    expect(brokenLedger.reserve('bg:aux:2026-12-17', 10, 'broken-2')).toMatchObject({
       allowed: false,
       reason: 'ledger-unavailable',
     })

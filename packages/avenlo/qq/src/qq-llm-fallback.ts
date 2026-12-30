@@ -133,9 +133,7 @@ function scoreFallbackChatModel(modelId: string): number {
   const id = modelId.toLowerCase()
   let score = 0
   if (PREFERRED_CHAT_ID_RE.test(id)) score += 6
-  if (id.includes('qwen-plus')) score += 4
-  if (id.includes('qwen-flash') || id.includes('omni-flash')) score += 3
-  if (id.includes('deepseek-flash') || id.includes('deepseek-chat')) score += 2
+  if (/(?:^|[-_/.])(?:plus|pro|mini|lite|flash|chat)(?:$|[-_/.])/iu.test(id)) score += 2
   if (/(?:^|[-_/.])(?:embed|embedding|rerank|tts|asr|whisper|wanx|flux|sd|cogview)(?:$|[-_/.])/iu.test(id)) {
     score -= 20
   }

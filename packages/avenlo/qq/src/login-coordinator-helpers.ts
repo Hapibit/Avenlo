@@ -4,7 +4,6 @@
  * @module packages/avenlo/qq/src/login-coordinator-helpers.ts
  */
 
-import type { BiliQrLoginService } from './bili-qr-login.ts'
 import {
   NapCatInstallError,
   validateMirrorBaseUrl,
@@ -70,7 +69,6 @@ export interface QqLoginCoordinatorOptions {
   readonly onDisconnectGateway?: (() => void) | undefined
   readonly isGatewayConnected?: (() => boolean) | undefined
   readonly provisioner?: NapCatProvisioner | undefined
-  readonly bili?: BiliQrLoginService | undefined
   readonly createWebui?: ((opts: { readonly baseUrl: string; readonly token: string }) => NapCatWebUI) | undefined
   readonly platform?: string | undefined
   readonly nowMs?: (() => number) | undefined

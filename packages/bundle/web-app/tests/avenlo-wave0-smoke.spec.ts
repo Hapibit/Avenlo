@@ -76,6 +76,8 @@ describe('avenlo wave 0 API-key-only & zero-telemetry smoke', () => {
         openai: ['gpt-5-mini', 'gpt-4.1-mini'],
         anthropic: ['claude-haiku-4-5', 'claude-3-5-haiku-latest'],
         google: ['gemini-2.5-flash', 'gemini-2.0-flash'],
+        'zai-coding-cn': ['glm-4.5-air', 'glm-4-flash'],
+        ollama: [],
       },
     })
     for (const id of [
@@ -115,7 +117,27 @@ describe('avenlo wave 0 API-key-only & zero-telemetry smoke', () => {
     }
     expect(byId.get('cua-runtime')?.config, 'cua-runtime group must clear config: []').toEqual([])
 
-    for (const id of ['plugin-state', 'ui-avenlo-kit', 'ui-avenlo-brand', 'ui-avenlo-support']) {
+    for (const id of [
+      'plugin-state',
+      'avenlo-memory',
+      'avenlo-graph',
+      'avenlo-knowledge',
+      'avenlo-companion',
+      'avenlo-voice',
+      'avenlo-pet',
+      'avenlo-observation',
+      'avenlo-explain',
+      'avenlo-qq',
+      'ui-avenlo-kit',
+      'ui-avenlo-brand',
+      'ui-avenlo-support',
+      'ui-avenlo-memory',
+      'ui-avenlo-pet',
+      'ui-avenlo-graph',
+      'ui-avenlo-knowledge',
+      'ui-avenlo-observation',
+      'ui-avenlo-explain',
+    ]) {
       expect(byId.get(id), `row "${id}" must be inserted`).toBeDefined()
       expect(byId.get(id)?.disabled).not.toBe(true)
     }

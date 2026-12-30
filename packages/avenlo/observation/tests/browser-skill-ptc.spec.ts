@@ -1335,7 +1335,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       steps: [{ action: 'click', riskTier: 'R2', targetSelector: 'WeChat', elementSelector: { role: 'button', name: '删除' } }],
     }, sig)
 
-    // Ordinary chat enforces R2 confirmation across L0..L4 (never bypassed by R1 grants); Skydive turns remain prompt-free.
+    // Enforce R2 confirmation across L0..L4 (never bypassed by R1 grants or Skydive turns).
     denyR2 = true
     backendCalls.length = 0
     askedR2Questions.length = 0

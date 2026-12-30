@@ -11,6 +11,7 @@ import type {
   TokenUsageOverview,
   TokenUsageOverviewQuery,
   TokenUsageRangeDays,
+  TokenUsageSource,
   TokenUsageSourceFilter,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import {
@@ -35,12 +36,13 @@ const ACTIVITY_MODES: readonly { readonly value: TokenActivityMode; readonly lab
   { value: 'weekly', labelKey: 'activityModeWeekly' },
   { value: 'cumulative', labelKey: 'activityModeCumulative' },
 ] as const
-const SOURCE_FILTER_OPTIONS: readonly TokenUsageSourceFilter[] = [
+const CORE_SOURCE_FILTER_OPTIONS: readonly TokenUsageSourceFilter[] = [
   'all',
   'chat',
+] as const
+const OPTIONAL_EXTENSION_SOURCE_ORDER: readonly TokenUsageSource[] = [
   'qq',
   'voice',
-  'surf',
   'companion',
 ] as const
 
@@ -299,7 +301,20 @@ export function TokenUsagePage({
     if (src !== undefined) setSourceFilter(src)
   }, [])
 
-  const sourceOptions = SOURCE_FILTER_OPTIONS
+  const sourceOptions = useMemo<readonly TokenUsageSourceFilter[]>(() => {
+    if (overview === null) return CORE_SOURCE_FILTER_OPTIONS
+    const present = new Set<TokenUsageSource>()
+    for (const src of overview.availableSources) {
+      present.add(src)
+    }
+    for (const row of overview.bySource) {
+      if (row.totalTokens > 0 || row.callCount > 0) present.add(row.source)
+    }
+    return [
+      ...CORE_SOURCE_FILTER_OPTIONS,
+      ...OPTIONAL_EXTENSION_SOURCE_ORDER.filter(src => present.has(src) || sourceFilter === src),
+    ]
+  }, [overview, sourceFilter])
   const hasPricedCost = overview !== null && overview.totals.cost.pricedCoverage > 0
 
   const renderCostKpi = (): React.JSX.Element | null => {

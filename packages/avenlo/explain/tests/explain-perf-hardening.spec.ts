@@ -2,13 +2,7 @@ import { performance } from 'node:perf_hooks'
 import { describe, expect, it } from 'vitest'
 import { truncateUtf8Bytes } from '../src/readonly-ptc.ts'
 import { prepareExplainWidgetMeta } from '../src/sanitize.ts'
-import {
-  boundedDamerauLevenshtein,
-  clearToolSearchIndexCache,
-  getToolSearchIndexCacheStats,
-  searchDeferredTools,
-  type IndexedDeferredTool,
-} from '../src/tool-deferral-search.ts'
+import { boundedDamerauLevenshtein } from '../src/shared-utils.ts'
 
 describe('@deepseek-ai/dsh-avenlo-explain perf & security hardening', () => {
   it('stays strictly linear (zero ReDoS) on adversarial malformed unclosed HTML5 attributes', () => {
@@ -52,41 +46,11 @@ describe('@deepseek-ai/dsh-avenlo-explain perf & security hardening', () => {
     expect(tiny.text).toBe('🚀')
   })
 
-  it('handles edit-distance-1 edge cases accurately and detects in-place catalog mutations in BM25 cache', () => {
+  it('handles edit-distance-1 edge cases accurately', () => {
     expect(boundedDamerauLevenshtein('ab', 'xb', 1)).toBe(1)
     expect(boundedDamerauLevenshtein('ab', 'ba', 1)).toBe(1)
     expect(boundedDamerauLevenshtein('screeshot', 'screenshot', 1)).toBe(1)
     expect(boundedDamerauLevenshtein('workflw', 'workflow', 1)).toBe(1)
     expect(boundedDamerauLevenshtein('abcd', 'wxyz', 1)).toBe(2)
-
-    clearToolSearchIndexCache()
-    const entries: IndexedDeferredTool[] = [
-      {
-        name: 'avenlo_alpha_helper',
-        category: 'knowledge',
-        description: 'Inspect alpha conceptual graph nodes',
-        keywords: ['alpha', 'graph'],
-        parametersSummary: '(id: string)',
-        activated: false,
-      },
-      {
-        name: 'avenlo_beta_runner',
-        category: 'practice',
-        description: 'Verify workflow sandbox boundaries',
-        keywords: ['beta', 'workflow'],
-        parametersSummary: '(path: string)',
-        activated: false,
-      },
-    ]
-
-    expect(searchDeferredTools(entries, 'alpha')[0]?.name).toBe('avenlo_alpha_helper')
-    expect(searchDeferredTools(entries, 'alpha')[0]?.name).toBe('avenlo_alpha_helper')
-    expect(getToolSearchIndexCacheStats()).toMatchObject({ hits: 1, misses: 1 })
-
-    // Mutate description in-place to prove WeakMap entry field snapshot check catches mutations safely.
-    entries[1] = { ...entries[1]!, description: 'Quantum entanglement matrix visualizer', keywords: ['quantum'] }
-    const mutatedHits = searchDeferredTools(entries, 'quantum')
-    expect(mutatedHits[0]?.name).toBe('avenlo_beta_runner')
-    expect(getToolSearchIndexCacheStats().misses).toBe(2)
   })
 })

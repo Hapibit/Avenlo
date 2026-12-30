@@ -417,10 +417,8 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
     )).toEqual([])
   })
 
-  it('Rule 5 (no-runtime-tool-deferral-in-avenlo): blocks runtime deferral hooks/imports and avenlo_tools_search defineTool while keeping offline helpers and blocklist clean', () => {
-    expect(TOOL_DEFERRAL_HELPER_FILES.has('packages/avenlo/explain/src/tool-deferral-catalog.ts')).toBe(true)
-    expect(TOOL_DEFERRAL_HELPER_FILES.has('packages/avenlo/explain/src/tool-deferral-search.ts')).toBe(true)
-    expect(TOOL_DEFERRAL_HELPER_FILES.has('packages/avenlo/explain/src/tool-deferral-recovery.ts')).toBe(true)
+  it('Rule 5 (no-runtime-tool-deferral-in-avenlo): blocks runtime deferral hooks/imports and avenlo_tools_search defineTool with zero helper-file exemptions', () => {
+    expect(TOOL_DEFERRAL_HELPER_FILES.size).toBe(0)
 
     const badDeferral = findRuntimeToolDeferralViolations(
       'packages/avenlo/explain/src/index.ts',
@@ -459,36 +457,36 @@ describe('historical Wave 0-3 & Opt R1-R8 structural regression gates', () => {
     const badDefineToolInHelper = findRuntimeToolDeferralViolations(
       'packages/avenlo/explain/src/tool-deferral-recovery.ts',
       [
-        'export function registerDeferredTools() { return "exempt identifier" }',
-        'defineTool({ name: "avenlo_tools_search", description: "Must still be blocked in helper", execute() {} })',
+        'export function registerDeferredTools() { return "no longer exempt" }',
+        'defineTool({ name: "avenlo_tools_search", description: "Must still be blocked", execute() {} })',
       ].join('\n'),
     )
     expect(badDefineToolInHelper.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-runtime-tool-deferral-in-avenlo', line: 1 },
       { rule: 'no-runtime-tool-deferral-in-avenlo', line: 2 },
     ])
 
-    // Clean: readonly-ptc blocklist + tool-call-diagnostics referencing offline helper modules + aliased non-search defineTool.
-    expect(findRuntimeToolDeferralViolations(
-      'packages/avenlo/explain/src/readonly-ptc.ts',
-      [
-        'import { defineTool as dt } from "@deepseek-ai/dsh-tools"',
-        'const BLOCKED_TOOLS = new Set(["avenlo_tools_search", "avenlo_readonly_ptc"])',
-        'const safeSpec = { name: "avenlo_readonly_ptc", description: "Safe" }',
-        'dt(safeSpec)',
-        'tools.defineTool({ name: "avenlo_memory_search" })',
-      ].join('\n'),
-    )).toEqual([])
-    expect(findRuntimeToolDeferralViolations(
+    const badDeletedCatalogImport = findRuntimeToolDeferralViolations(
       'packages/avenlo/explain/src/tool-call-diagnostics.ts',
       [
         'import { AVENLO_TOOLS_SEARCH_NAME } from "./tool-deferral-catalog.ts"',
         'import { findNearMissDeferredToolsInCatalog } from "./tool-deferral-search.ts"',
-        'export const hint = AVENLO_TOOLS_SEARCH_NAME && findNearMissDeferredToolsInCatalog',
       ].join('\n'),
-    )).toEqual([])
+    )
+    expect(badDeletedCatalogImport.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'no-runtime-tool-deferral-in-avenlo', line: 1 },
+      { rule: 'no-runtime-tool-deferral-in-avenlo', line: 2 },
+    ])
+
+    // Clean: non-search defineTool and normal explain imports stay allowed.
     expect(findRuntimeToolDeferralViolations(
-      'packages/avenlo/explain/src/tool-deferral-recovery.ts',
-      'export function registerDeferredTools() { return "exempt helper" }\n',
+      'packages/avenlo/explain/src/readonly-ptc.ts',
+      [
+        'import { defineTool as dt } from "@deepseek-ai/dsh-tools"',
+        'const safeSpec = { name: "avenlo_readonly_ptc", description: "Safe" }',
+        'dt(safeSpec)',
+        'tools.defineTool({ name: "avenlo_memory_search" })',
+      ].join('\n'),
     )).toEqual([])
   })
 

@@ -447,11 +447,11 @@ describe('Phase 2: Companion Prop Handoff & Memory/History P0/P1/P2 Fixes', () =
     expect((await screen.findAllByText('刚刚一起修好了一个棘手 Bug，很有成就感')).length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
 
-    // Opening the schedule preview must not navigate away until the full plan is requested.
-    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
+    // The schedule preview sits directly on the overview and only navigates when the full plan is requested.
     await waitFor(() => {
       expect(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule })).toBeTruthy()
     })
+    expect(screen.getByRole('tab', { name: zh.lifeLifestyleTab }).getAttribute('aria-selected')).toBe('false')
     fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmOpenSchedule }))
     expect(screen.getByRole('tab', { name: zh.lifeLifestyleTab }).getAttribute('aria-selected')).toBe('true')
     expect((await screen.findByRole('tab', { name: zh.lifeRoutine })).getAttribute('aria-selected')).toBe('true')

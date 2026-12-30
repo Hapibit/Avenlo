@@ -67,14 +67,6 @@ export type {
   ToolCallReliabilitySnapshot,
 } from './tool-call-diagnostics.ts'
 export type {
-  DeferredToolCategory,
-} from './tool-deferral-catalog.ts'
-export type {
-  DeferredToolSearchHit,
-  IndexedDeferredTool,
-  ToolDeferralSavingsReport,
-} from './tool-deferral-search.ts'
-export type {
   ExplainLimits,
   ExplainWidgetAction,
   ExplainWidgetInput,

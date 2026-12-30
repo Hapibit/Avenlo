@@ -376,6 +376,9 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({ ...baseParams }))).toBe(true)
 
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
+      ...baseParams, auxRouteKey: 'aux-provider/aux-fast',
+    }))).toBe(false)
+    expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
       ...baseParams, answeredRoute: { provider: 'alt', model: 'alt' },
     }))).toBe(false)
     expect(preCompactionKeysEqual(baseKey, buildPreCompactionKey({
@@ -500,25 +503,24 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
   })
 
   it('locks in-flight and ready pre-compaction across appended tail turns and reuses the cached prefix at threshold with zero extra LLM calls', async () => {
-    const { ctx } = createHarness(4_000)
+    const { ctx, adapter } = createHarness(4_000)
     activeContexts.push(ctx)
 
-    let resolveBg!: (result: SummaryResult) => void
+    let resolveBg!: (text: string) => void
+    let bgFinished = false
     const bgSignals: Array<AbortSignal | undefined> = []
-    class DeferredPreCompactEngine extends BasicCompactionEngine {
-      override summarize(
-        _input: SummarizationInput,
-        _owner: Agent,
-        signal?: AbortSignal,
-      ): Promise<SummaryResult> {
-        bgSignals.push(signal)
-        return new Promise<SummaryResult>((resolve) => {
-          resolveBg = resolve
-        })
-      }
-    }
+    vi.spyOn(adapter, 'stream').mockImplementation(async function* (options: GenerateOptions): AsyncIterable<StreamChunk> {
+      bgSignals.push(options.signal)
+      const text = await new Promise<string>((resolve) => {
+        resolveBg = resolve
+      })
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      bgFinished = true
+    })
 
-    const engine = new DeferredPreCompactEngine(ctx, {
+    const engine = new BasicCompactionEngine(ctx, {
       auto: false,
       headroomTokens: 0,
       thresholdRatio: 0.8,
@@ -528,6 +530,8 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
       quoteTokens: 200,
       maxTokens: 512,
       minSummaryTokens: 64,
+      summarizationProvider: MODEL,
+      summarizationModel: MODEL,
     })
 
     const session = await createDetachedSession(ctx, { id: brandString<SessionId>('precompact-prefix-reuse') })
@@ -565,7 +569,9 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
 
     // Step 1: enters pre-compact band -> starts 1 background summarization.
     expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
-    expect(bgSignals).toHaveLength(1)
+    await vi.waitFor(() => {
+      expect(bgSignals).toHaveLength(1)
+    })
     expect(bgSignals[0]?.aborted).toBe(false)
 
     // Step 2: append new tail turn while background pre-compaction is still PENDING.
@@ -594,13 +600,11 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
     expect(bgSignals[0]?.aborted).toBe(false)
 
     // Complete background pre-compaction -> entry becomes READY.
-    resolveBg({
-      summary: [{ type: 'text', text: '## Primary Request and Intent\n- Cached prefix summary.' }],
-      provider: MODEL,
-      model: MODEL,
+    resolveBg('## Primary Request and Intent\n- Cached prefix summary.')
+    await vi.waitFor(() => {
+      expect(bgFinished).toBe(true)
     })
-    await Promise.resolve()
-    await Promise.resolve()
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
 
     // Step 3: append another small tail turn below refresh cooldown -> READY cache must NOT be re-burned.
     session.append('user/message', createUserMessage({
@@ -658,6 +662,168 @@ describe('Contract 3 — PreCompactionCache key completeness & bare-summary re-v
     expect(derivedTexts).toContain('TAIL_STEP_2_UNIQUE_MARKER')
     expect(derivedTexts).toContain('TAIL_STEP_3_UNIQUE_MARKER')
     expect(derivedTexts).toContain('TAIL_STEP_4_CROSS_THRESHOLD')
+  })
+
+  it('skips background pre-compaction without auxiliaryModel or explicit summarization route, and reserves budget only after all preflight checks pass', async () => {
+    const seedPreCompactSession = async (ctx: Context, id: string): Promise<Session> => {
+      const session = await createDetachedSession(ctx, { id: brandString<SessionId>(id) })
+      session.append('turn/start', { turn: 1 })
+      session.append('step/start', { turn: 1, step: 1 })
+      session.append('request/header', {
+        header: { config: { provider: MODEL, model: MODEL } },
+        reason: 'initial',
+      })
+      session.append('system/message', {
+        turn: 1,
+        step: 1,
+        message: createSystemMessage('STATIC SYSTEM'),
+      }, { surfaceOp: 'append' })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'Initial heavy requirement '.repeat(200) }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      session.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: createMessage({
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Initial detailed engineering analysis '.repeat(180) }],
+          source: { kind: 'model', provider: MODEL, model: MODEL },
+        }),
+      }, { surfaceOp: 'append' })
+      return session
+    }
+
+    // 1. No auxiliaryModel & no explicit summarizationProvider/Model -> skip cleanly, 0 primary LLM calls.
+    const { ctx: bareCtx, adapter: bareAdapter } = createHarness(4_000)
+    activeContexts.push(bareCtx)
+    const bareEngine = new BasicCompactionEngine(bareCtx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.8,
+      preCompactRatio: 0.7,
+      progressiveMaskRatio: false,
+      retainTail: false,
+      quoteTokens: 200,
+      maxTokens: 512,
+      minSummaryTokens: 64,
+    })
+    const bareSession = await seedPreCompactSession(bareCtx, 'precompact-no-aux')
+    expect(await bareEngine.compactIfNeeded(makeAgent(bareSession), 'pressure', SIGNAL)).toBeNull()
+    expect(bareAdapter.captured).toHaveLength(0)
+
+    // 2. With auxiliaryModel mounted: preflight skips reserveBudget on errors/undersized windows, then reserves once when ready.
+    const { ctx, adapter } = createHarness(4_000)
+    activeContexts.push(ctx)
+    interface ReserveCall {
+      taskId: string
+      route: { provider: string; model: string }
+      estimatedTokens?: number
+      creditId?: string
+    }
+    const resolveCalls: Array<Record<string, unknown> | undefined> = []
+    const reserveCalls: ReserveCall[] = []
+    let allowReserve = false
+    const auxRoute = { provider: 'alt', model: 'aux-fast' }
+    ctx.provide('auxiliaryModel' as never, {
+      resolveForTask: async (_task: unknown, _primary: unknown, _sig: unknown, opts?: Record<string, unknown>) => {
+        resolveCalls.push(opts)
+        return { route: auxRoute }
+      },
+      reserveBudget: async (req: ReserveCall) => {
+        reserveCalls.push(req)
+        return allowReserve ? { allowed: true } : { allowed: false, reason: 'daily budget exhausted' }
+      },
+    } as never)
+    const engine = new BasicCompactionEngine(ctx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.8,
+      preCompactRatio: 0.7,
+      progressiveMaskRatio: false,
+      retainTail: false,
+      quoteTokens: 200,
+      maxTokens: 512,
+      minSummaryTokens: 64,
+    })
+    const session = await seedPreCompactSession(ctx, 'precompact-budget-gate')
+    const owner = makeAgent(session)
+
+    // Preflight 2a: resolveModelInfo failure on auxRoute skips safely without throwing or charging budget.
+    const infoSpy = vi.spyOn(ctx.llm, 'resolveModelInfo')
+    infoSpy.mockImplementation(async (provider: string, model: string) => {
+      if (provider === 'alt' && model === 'aux-fast') throw new Error('aux catalog offline')
+      return { provider, id: model, name: model, context: { contextWindow: 4_000 } }
+    })
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(resolveCalls[0]).toEqual({ allowPrimaryFallback: false, reserveBudget: false })
+    expect(reserveCalls).toHaveLength(0)
+
+    // Preflight 2b: undersized auxiliary window skips without charging budget.
+    infoSpy.mockImplementation(async (provider: string, model: string) => ({
+      provider,
+      id: model,
+      name: model,
+      context: { contextWindow: provider === 'alt' ? 512 : 4_000 },
+    }))
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(reserveCalls).toHaveLength(0)
+
+    // Preflight 2c: preflight passes, budget denied -> skips with 0 stream calls.
+    infoSpy.mockImplementation(async (provider: string, model: string) => ({
+      provider,
+      id: model,
+      name: model,
+      context: { contextWindow: 4_000 },
+    }))
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    expect(reserveCalls).toHaveLength(1)
+    expect(reserveCalls[0]?.route).toEqual(auxRoute)
+    expect(reserveCalls[0]?.creditId).toMatch(/^precompact:precompact-budget-gate:/u)
+    expect(adapter.captured).toHaveLength(0)
+
+    // Preflight 2d: budget allowed -> launches exactly 1 background summarization.
+    allowReserve = true
+    expect(await engine.compactIfNeeded(owner, 'pressure', SIGNAL)).toBeNull()
+    await vi.waitFor(() => {
+      expect(adapter.captured).toHaveLength(1)
+    })
+    expect(reserveCalls).toHaveLength(2)
+    expect(reserveCalls[1]?.creditId).toBe(reserveCalls[0]?.creditId)
+
+    // Preflight 2e: explicit summarizationProvider/Model still reserves budget when auxiliaryModel is mounted.
+    const { ctx: explicitCtx, adapter: explicitAdapter } = createHarness(4_000)
+    activeContexts.push(explicitCtx)
+    explicitCtx.provide('auxiliaryModel' as never, {
+      resolveForTask: async (_task: unknown, _primary: unknown, _sig: unknown, opts?: Record<string, unknown>) => {
+        resolveCalls.push(opts)
+        return { route: auxRoute }
+      },
+      reserveBudget: async (req: ReserveCall) => {
+        reserveCalls.push(req)
+        return allowReserve ? { allowed: true } : { allowed: false, reason: 'daily budget exhausted' }
+      },
+    } as never)
+    const explicitEngine = new BasicCompactionEngine(explicitCtx, {
+      auto: false,
+      headroomTokens: 0,
+      thresholdRatio: 0.8,
+      preCompactRatio: 0.7,
+      progressiveMaskRatio: false,
+      retainTail: false,
+      quoteTokens: 200,
+      maxTokens: 512,
+      minSummaryTokens: 64,
+      summarizationProvider: MODEL,
+      summarizationModel: MODEL,
+    })
+    const explicitSession = await seedPreCompactSession(explicitCtx, 'precompact-explicit-budget')
+    allowReserve = false
+    expect(await explicitEngine.compactIfNeeded(makeAgent(explicitSession), 'pressure', SIGNAL)).toBeNull()
+    expect(reserveCalls).toHaveLength(3)
+    expect(reserveCalls[2]?.route).toEqual({ provider: MODEL, model: MODEL })
+    expect(explicitAdapter.captured).toHaveLength(0)
   })
 })
 

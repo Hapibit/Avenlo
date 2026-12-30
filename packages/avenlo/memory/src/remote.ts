@@ -2,7 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { estimateMemoryTokenCount, reserveBackgroundExtraCall } from './budget-ledger.ts'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { estimateMemoryTokenCount, refundBackgroundExtraCall, reserveBackgroundExtraCall } from './budget-ledger.ts'
 import type { EvolutionIntentKind } from './decision-decoder.ts'
 import { pickDefined } from './internal-helpers.ts'
 import {
@@ -339,23 +340,47 @@ export class MemoryUiRemote extends TypertRemoteService {
       estimateMemoryTokenCount(MEMORY_REVIEW_INSTRUCTION)
       + estimateMemoryTokenCount(prompt)
       + 1_024
+    const storeDirectory = this.store.getCoreDb().dbPath
+    const creditId = `review:${randomUUID()}`
     const reservation = reserveBackgroundExtraCall({
       ctx: this.ctx,
       store: this.store,
-      storeDirectory: this.store.getCoreDb().dbPath,
+      storeDirectory,
       estimatedCost,
+      creditId,
     })
     if (!reservation.allowed) {
       throw new Error('memory: 今日后台记忆整理配额已用尽，请明日再试。')
     }
-    return {
-      text: await backgroundText(
-        this.ctx,
-        agent,
-        prompt,
-        combined,
-        { system: MEMORY_REVIEW_INSTRUCTION, purpose: 'review' },
-      ),
+    const dispatchState = { dispatched: false }
+    try {
+      return {
+        text: await backgroundText(
+          this.ctx,
+          agent,
+          prompt,
+          combined,
+          {
+            system: MEMORY_REVIEW_INSTRUCTION,
+            purpose: 'review',
+            budgetEstimatedTokens: estimatedCost,
+            budgetCreditId: creditId,
+            onDispatched: () => { dispatchState.dispatched = true },
+          },
+        ),
+      }
+    } catch (error: unknown) {
+      if (!dispatchState.dispatched && !reservation.deduplicated) {
+        refundBackgroundExtraCall({
+          ctx: this.ctx,
+          store: this.store,
+          storeDirectory,
+          window: reservation.window,
+          amount: estimatedCost,
+          creditId: `${creditId}:refund`,
+        })
+      }
+      throw error
     }
   }
 

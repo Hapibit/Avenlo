@@ -24,7 +24,11 @@ export type MemorySettingsPageProps = Pick<PropsRuntime<'settings.section'>, 'us
   & InjectFace<MemorySettingsInjected>
 
 type PrimaryRetrievalMode = 'lexical' | 'api'
-type ApiEmbeddingProvider = Exclude<MemoryEmbeddingMode, 'lexical'>
+type ApiEmbeddingProvider = Exclude<MemoryEmbeddingMode, 'lexical' | 'builtin-local'>
+
+function isApiEmbeddingProvider(mode: MemoryEmbeddingMode): mode is ApiEmbeddingProvider {
+  return mode !== 'lexical' && mode !== 'builtin-local'
+}
 
 const MEMORY_SETTINGS_PENDING_TIMEOUT_MS = 10_000
 
@@ -42,6 +46,7 @@ export function formatCompactMemoryPath(rawPath: string): string {
 
 const MODE_DESC_KEYS: Readonly<Record<MemoryEmbeddingMode, MemoryKey>> = {
   lexical: 'memoryModeLexicalDesc',
+  'builtin-local': 'memoryModeLocalDesc',
   local: 'memoryModeLocalDesc',
   bailian: 'memoryModeBailianDesc',
   remote: 'memoryModeRemoteDesc',
@@ -190,9 +195,9 @@ export function MemorySettingsPage({
   const [copiedPath, setCopiedPath] = useState(false)
   const [warmStatusText, setWarmStatusText] = useState<string | null>(null)
   const lastApiProviderRef = useRef<ApiEmbeddingProvider>(
-    state.mode !== 'lexical'
+    isApiEmbeddingProvider(state.mode)
       ? state.mode
-      : state.savedMode !== 'lexical'
+      : isApiEmbeddingProvider(state.savedMode)
         ? state.savedMode
         : state.remoteEndpoint.text.trim() !== ''
           ? 'remote'
@@ -200,7 +205,7 @@ export function MemorySettingsPage({
             ? 'local'
             : 'bailian',
   )
-  if (state.mode !== 'lexical') {
+  if (isApiEmbeddingProvider(state.mode)) {
     lastApiProviderRef.current = state.mode
   }
   const copyTimerRef = useRef<number | undefined>(undefined)
@@ -387,9 +392,9 @@ export function MemorySettingsPage({
     embedding.edit(field, String(next))
   }, [embedding])
 
-  const primaryMode: PrimaryRetrievalMode = state.mode === 'lexical' ? 'lexical' : 'api'
-  const activeApiProvider: ApiEmbeddingProvider = state.mode === 'lexical' ? lastApiProviderRef.current : state.mode
-  const isOfflineMode = state.mode === 'lexical' || state.mode === 'local'
+  const primaryMode: PrimaryRetrievalMode = isApiEmbeddingProvider(state.mode) ? 'api' : 'lexical'
+  const activeApiProvider: ApiEmbeddingProvider = isApiEmbeddingProvider(state.mode) ? state.mode : lastApiProviderRef.current
+  const isOfflineMode = state.mode === 'lexical' || state.mode === 'builtin-local' || state.mode === 'local'
   const recallStrategyDescKey: MemoryKey = state.recallStrategy === 'model-first' && isOfflineMode
     ? 'memoryRecallModelFirstOfflineDesc'
     : RECALL_STRATEGY_DESC_KEYS[state.recallStrategy]

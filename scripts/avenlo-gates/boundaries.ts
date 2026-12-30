@@ -3,6 +3,7 @@
  * - Alias-aware `sessionController.prompt()`, `pluginState.register()`, and `systemPrompt.context()`
  * - Dominance-aware `no-raw-ctx-plan-mode` (rejecting sibling/early raw `ctx.get('planMode')`)
  * - `no-timed-webrtc-unmute`, `memory-content-keys-exhaustive`, `no-cross-service-reflect-apply`
+ * - `no-duplicate-contracts-regex` (ban re-declaring `SPEAKER_PREFIX_RE` / `NT_DEVICE_PREFIX_RE` outside `contracts`)
  * - Companion persona CAS & subagent boundaries
  * - Unbound `Reflect.get(...)(...)`, raw `Reflect.get(args, ...)`, and `defineTool` contracts
  *
@@ -480,12 +481,19 @@ function isReflectApplyCall(node: ts.CallExpression): boolean {
     && callee.argumentExpression.text === 'apply'
 }
 
+/** Shared contract regex names that must only be declared in `packages/avenlo/contracts/`. */
+const DUPLICATE_CONTRACTS_REGEX_NAMES: ReadonlySet<string> = new Set([
+  'SPEAKER_PREFIX_RE',
+  'NT_DEVICE_PREFIX_RE',
+])
+
 /**
  * Enforce Poteto Layer-2 guiding invariants encoded from real historical regressions:
  * 1. `no-raw-ctx-plan-mode`: every `*.get('planMode')` must be dominated by `serviceFor(..., 'planMode')`.
  * 2. `no-timed-webrtc-unmute`: WebRTC `<audio>` must never unmute inside a fixed `setTimeout`.
  * 3. `memory-content-keys-exhaustive`: `store-usage.ts` must cover `keyof MemoryRecord` via `satisfies`.
  * 4. `no-cross-service-reflect-apply`: ban `Reflect.apply(...)` in `packages/avenlo/<pkg>/src/` outside the explicit allowlist.
+ * 5. `no-duplicate-contracts-regex`: ban re-declaring `SPEAKER_PREFIX_RE` or `NT_DEVICE_PREFIX_RE` outside `packages/avenlo/contracts/`.
  */
 export function findPotetoBoundaryViolationsFromAst(
   norm: string,
@@ -493,6 +501,34 @@ export function findPotetoBoundaryViolationsFromAst(
 ): AvenloInvariantViolation[] {
   const violations: AvenloInvariantViolation[] = []
   const category = classifyAvenloFile(norm)
+
+  if (
+    norm.startsWith('packages/avenlo/')
+    && !norm.startsWith('packages/avenlo/contracts/')
+    && !norm.includes('/tests/')
+    && !norm.includes('/__tests__/')
+  ) {
+    const scanContractRegexDupes = (node: ts.Node): void => {
+      if (
+        (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node))
+        && ts.isIdentifier(node.name)
+        && DUPLICATE_CONTRACTS_REGEX_NAMES.has(node.name.text)
+      ) {
+        addViolation(
+          violations,
+          norm,
+          sf,
+          node,
+          'no-duplicate-contracts-regex',
+          'import `SPEAKER_PREFIX_RE` / `stripLeadingSpeakerPrefixes` or '
+            + '`hasBlockedWindowsDevicePrefix` from `@deepseek-ai/dsh-avenlo-contracts` '
+            + `instead of re-declaring local regex copies ("${node.name.text}")`,
+        )
+      }
+      ts.forEachChild(node, scanContractRegexDupes)
+    }
+    scanContractRegexDupes(sf)
+  }
 
   if ((category === 'host' || category === 'session-controller') && !norm.includes('/__tests__/')) {
     violations.push(...findPlanModeViolationsFromAst(norm, sf))

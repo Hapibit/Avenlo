@@ -65,7 +65,7 @@ export class DesktopUpdateCoordinator {
     private readonly beforeRestart: () => Promise<boolean>,
     private readonly updater: AppUpdater = autoUpdater,
     private readonly enabled: () => boolean = () =>
-      process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1'
+      process.env.AVENLO_DESKTOP_AUTO_UPDATE !== '0'
       && app.isPackaged
       && existsSync(join(process.resourcesPath, 'app-update.yml')),
     private readonly currentVersion: () => string = () => app.getVersion(),

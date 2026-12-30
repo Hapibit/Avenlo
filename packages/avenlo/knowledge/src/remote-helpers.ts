@@ -16,15 +16,26 @@ import { normalizeEmbeddingProbeEndpoint, testEmbeddingConnection as probeEmbedd
 import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
 import { isMissing, UnavailableOriginalError } from './raglite/originals.ts'
 import { isPlainRecord, pickDefined } from './shared/utils.ts'
+import { MAX_KB_VERIFICATION_ANSWER_CHARS, type KbTurnCoordinator } from './turn-coordination.ts'
 import type {
   EmbeddingProbeRequest, EmbeddingProbeResult, KnowledgeSearchFilter, KnowledgeUploadResult,
 } from './types.ts'
-import { KNOWLEDGE_REVISION_ID, KnowledgeUploadError } from './upload.ts'
+import { handleKnowledgeUpload, KNOWLEDGE_ORIGINAL_PATH, KNOWLEDGE_REVISION_ID, KNOWLEDGE_UPLOAD_PATH, KnowledgeUploadError } from './upload.ts'
 import { computeWorkspaceHash, getWorkspaceDirectoryPath, resolveOptionalAgentWorkspaceRoot } from './workspace.ts'
 import { isLiveRootAgent } from './tools.ts'
 
 /** Strict 64-character lowercase SHA-256 hex pattern. */
 export const SHA256_HEX = /^[a-f0-9]{64}$/u
+
+/** Owner-only JSON endpoint verifying settled assistant answers against retained turn KB excerpts. */
+export const KNOWLEDGE_VERIFY_CITATIONS_PATH = '/api/avenlo/knowledge/verify-citations'
+
+const MAX_VERIFY_CITATIONS_BODY_BYTES = 256 * 1024
+const verifyCitationsRequestSchema = z.object({
+  sessionId: z.string().trim().min(1).max(256),
+  answerText: z.string().max(MAX_KB_VERIFICATION_ANSWER_CHARS),
+  turn: z.number().int().nonnegative().optional(),
+})
 
 /** Sandbox security headers attached to every verified original download response. */
 export const ORIGINAL_SECURITY_HEADERS = {
@@ -543,4 +554,102 @@ export async function probeEmbeddingEndpointForOwner(
     { endpoint: normalizedEndpoint, model: request.model, ...pickDefined({ provider: request.provider, apiKey }) },
     { signal: combined },
   )
+}
+
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string | null> {
+  if (request.body === null) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder('utf-8').decode(merged)
+}
+
+/** Verify a settled assistant answer against retained KB excerpts for an authorized root Session. */
+export async function verifyAnswerCitationsRequest(
+  deps: {
+    readonly ctx: Context
+    readonly manager: WorkspaceKnowledgeAccessManager
+    readonly lifetime: AbortSignal
+    readonly coordinator?: KbTurnCoordinator | undefined
+  },
+  request: Request,
+): Promise<Response> {
+  const headers = { ...ORIGINAL_SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' }
+  const signal = AbortSignal.any([deps.lifetime, request.signal])
+  signal.throwIfAborted()
+  const rawBody = await readBoundedRequestText(request, MAX_VERIFY_CITATIONS_BODY_BYTES)
+  if (rawBody === null) return new Response(JSON.stringify({ error: 'payload too large' }), { status: 413, headers })
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(rawBody)
+  } catch {
+    return new Response(JSON.stringify({ error: 'invalid json' }), { status: 400, headers })
+  }
+  const parsed = verifyCitationsRequestSchema.safeParse(parsedJson)
+  if (!parsed.success) {
+    return new Response(JSON.stringify({ error: 'invalid request' }), { status: 400, headers })
+  }
+  try {
+    await resolveSessionTargetAccess(deps.ctx, deps.manager, deps.lifetime, parsed.data.sessionId, signal)
+  } catch (error) {
+    signal.throwIfAborted()
+    debugKnowledgeOptionalError(deps.ctx, 'verify-citations-auth', error)
+    return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403, headers })
+  }
+  const result = deps.coordinator?.verifyAnswerCitations(
+    parsed.data.sessionId,
+    parsed.data.answerText,
+    parsed.data.turn,
+  ) ?? null
+  return new Response(JSON.stringify(result), { status: 200, headers })
+}
+
+/** Register owner-only upload, verified original download, and citation verification HTTP routes. */
+export function registerKnowledgeFetchRoutes(deps: {
+  readonly ctx: Context
+  readonly manager: WorkspaceKnowledgeAccessManager
+  readonly lifetime: AbortSignal
+  readonly onStoreMutated?: (() => void) | undefined
+  readonly coordinator?: KbTurnCoordinator | undefined
+}): void {
+  deps.ctx.inject(['connection'], (scope) => {
+    scope.effect(() => scope.connection.fetch.register({
+      path: KNOWLEDGE_UPLOAD_PATH,
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: request => handleKnowledgeUpload(request, (...args) => uploadRegisteredWorkspaceFile(deps, ...args)),
+    }), 'avenlo-knowledge: original upload route')
+    scope.effect(() => scope.connection.fetch.register({
+      path: KNOWLEDGE_ORIGINAL_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: request => openOriginalRequest(deps, request),
+    }), 'avenlo-knowledge: verified original route')
+    scope.effect(() => scope.connection.fetch.register({
+      path: KNOWLEDGE_VERIFY_CITATIONS_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: request => verifyAnswerCitationsRequest(deps, request),
+    }), 'avenlo-knowledge: verify answer citations route')
+  })
 }

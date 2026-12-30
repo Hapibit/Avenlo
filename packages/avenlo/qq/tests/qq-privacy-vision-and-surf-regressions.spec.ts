@@ -2,17 +2,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveSqlRunner } from '../src/types.ts'
 import * as mediaGuard from '../src/media-guard.ts'
+import type { AuxiliaryModelLike } from '../src/vision-router.ts'
 import {
   asQqGroupId,
   asQqUserId,
   clearVisionRouteCache,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createBoundedBase64Cache,
   createQqCompanionUiRemote,
-  createQqDesktopToolDefinitions,
-  createQqProactiveReachoutController,
-  createQqSurfOrchestrator,
   createQqTurnPipeline,
   isVisionModelRejected,
   MEMORY_EXTRACT_REASONS,
@@ -26,7 +23,6 @@ import {
   QqStickerVault,
   resolveQqTurnPrincipal,
   resolveVisionRoute,
-  watchBiliVideoFrames,
   type AvenloCoreDbPort,
   type DshLlmServiceLike,
   type InboundQqMessage,
@@ -258,12 +254,10 @@ describe('P1 #1: Owner rebind archives owner_main private stickers and isolates 
     const pipeDb = new DatabaseSync(':memory:')
     const pipeMem = new QqMemoryAdapter(pipeDb)
     const pipeStickers = new QqStickerVault(pipeDb)
-    const pipeSurf = new CompanionSurfLedger(pipeDb)
     pipeMem.bindVerifiedOwner(ownerA, 'OwnerA', 1_000)
     const pipeline = createQqTurnPipeline({
       memory: pipeMem,
       stickers: pipeStickers,
-      surf: pipeSurf,
       voiceQueue: {
         synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
       },
@@ -327,6 +321,23 @@ describe('P1 #2: extractQqMemoriesNow & turn-pipeline taint isolation against as
 
     const seenTranscripts: string[] = []
     let llmOutputs: string[] = ['["主人每天喝手冲咖啡"]']
+    let auxAvailable = true
+    let auxResolves = 0
+    let auxReleases = 0
+    let onAuxResolve: (() => void) | undefined
+    const auxAllowPrimaryFlags: Array<boolean | undefined> = []
+    const auxiliaryModel: AuxiliaryModelLike = {
+      async resolveForTask(_task, _primary, _signal, options) {
+        if (!auxAvailable) throw new Error('auxiliary model unavailable')
+        auxResolves += 1
+        auxAllowPrimaryFlags.push(options?.allowPrimaryFallback)
+        onAuxResolve?.()
+        return {
+          route: { provider: 'mock', model: 'mock-aux' },
+          release: () => { auxReleases += 1 },
+        }
+      },
+    }
     const llm: DshLlmServiceLike = {
       available: true,
       listProviders: () => [{ id: 'mock' }],
@@ -339,7 +350,10 @@ describe('P1 #2: extractQqMemoriesNow & turn-pipeline taint isolation against as
     }
 
     const rt = createAvenloQqRuntime(
-      { avenloCoreDb: port, get: key => (key === 'llm' ? llm : undefined) },
+      {
+        avenloCoreDb: port,
+        get: key => (key === 'llm' ? llm : (key === 'auxiliaryModel' ? auxiliaryModel : undefined)),
+      },
       { botQqId: '123456', ownerQqId: ownerId },
       { nowMs: () => 5_000_000 },
     )
@@ -367,6 +381,12 @@ describe('P1 #2: extractQqMemoriesNow & turn-pipeline taint isolation against as
       createdAt: 5_000_002,
     })
     llmOutputs = ['主人每天早上喜欢喝不加糖的手冲咖啡']
+    auxAvailable = false
+    const noAuxExt = await rt.remote.extractQqMemoriesNow({ scopeKey: 'owner_main' })
+    expect(noAuxExt).toEqual({ ok: true, value: { extracted: 0, items: [], reason: 'llm_unavailable' } })
+    expect(seenTranscripts).toHaveLength(0)
+
+    auxAvailable = true
     const cleanExt = await rt.remote.extractQqMemoriesNow({ scopeKey: 'owner_main' })
     expect(cleanExt.ok).toBe(true)
     if (cleanExt.ok) {
@@ -397,6 +417,20 @@ describe('P1 #2: extractQqMemoriesNow & turn-pipeline taint isolation against as
     }
     const leakedCore = raw.prepare("SELECT 1 FROM memories WHERE text LIKE '%只吃生菜%'").get()
     expect(leakedCore).toBeUndefined()
+    expect(auxAllowPrimaryFlags).toEqual([false, false])
+    expect(auxResolves).toBe(2)
+    expect(auxReleases).toBe(0)
+
+    // Pre-dispatch owner rebind during resolveForTask refunds reservation without calling LLM
+    const ownerB = asQqUserId('20002')
+    onAuxResolve = () => { rt.memory.bindVerifiedOwner(ownerB, 'OwnerB', 5_000_500) }
+    const reboundExt = await rt.remote.extractQqMemoriesNow({ scopeKey: 'owner_main' })
+    onAuxResolve = undefined
+    expect(reboundExt).toEqual({ ok: true, value: { extracted: 0, items: [], reason: 'owner_rebound' } })
+    expect(seenTranscripts).toHaveLength(2)
+    expect(auxResolves).toBe(3)
+    expect(auxReleases).toBe(1)
+    rt.memory.bindVerifiedOwner(ownerId, 'Owner', 5_000_600)
 
     // 4. turn-pipeline inbound owner message containing external URL does NOT bridge raw text to desktop `memories`
     const client = createStubOneBotClient({
@@ -406,7 +440,6 @@ describe('P1 #2: extractQqMemoriesNow & turn-pipeline taint isolation against as
     const pipe = createQqTurnPipeline({
       memory: rt.memory,
       stickers: rt.stickers,
-      surf: rt.surf,
       voiceQueue: {
         synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
       },
@@ -447,7 +480,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', clockMs)
 
@@ -494,7 +526,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
       },
@@ -557,7 +588,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
     const raw = new DatabaseSync(':memory:')
     const memory = new QqMemoryAdapter(raw)
     const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -605,7 +635,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
       attachments: { admitPromptContent: async () => { throw new Error('attachment store write failed') } },
       voiceAsr: undefined,
       stickers,
-      surf,
       selection: { provider: 'p', model: 'm' },
       recentHarvestMs: [],
       harvestedBase64BySha: createBoundedBase64Cache(),
@@ -622,7 +651,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
     const pipeline = createQqTurnPipeline({
       memory,
       stickers,
-      surf,
       voiceQueue: {
         synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
       },
@@ -645,311 +673,6 @@ describe('P1 #3 & P2 #8: Vision negative cache / excludeModels on UNSUPPORTED_CO
   })
 })
 
-describe('P1 #4B & #4C: Outbound owner video links auto-logged to surf ledger + auto-share throttle', () => {
-  it('logs valid outbound Bilibili/Douyin links from turn-pipeline, avenlo_qq_send, and proactive reachout with dedup & sharedToOwner', async () => {
-    const raw = new DatabaseSync(':memory:')
-    const memory = new QqMemoryAdapter(raw)
-    const stickers = new QqStickerVault(raw)
-    const surf = new CompanionSurfLedger(raw)
-    const ownerId = asQqUserId('10001')
-    const peerId = asQqUserId('20002')
-    memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
-
-    const client = createStubOneBotClient({
-      sendPrivateMsg: async () => ({ message_id: 's1' }),
-      sendGroupMsg: async () => ({ message_id: 's2' }),
-      sendSegments: async () => ({ message_id: 's3' }),
-    })
-    const rateLimiter = new QqOutboundRateLimiter({ minGapMs: 0, maxPerMinute: 100, maxPerHour: 1000 })
-    const chat = new QqChatService({
-      sql: raw,
-      memory,
-      rateLimiter,
-      getClient: () => client,
-      getBotQq: () => '123456',
-      isSilent: () => false,
-      nowMs: () => 5_000,
-    })
-
-    // 1. turn-pipeline outbound reply to owner with Bilibili link -> logged & marked sharedToOwner
-    const pipeline = createQqTurnPipeline({
-      memory,
-      stickers,
-      surf,
-      chat,
-      voiceQueue: {
-        synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }),
-      },
-      getClient: () => client,
-      getLlm: () => ({
-        async generate() {
-          return { text: '推荐你看《猫猫学钢琴》https://www.bilibili.com/video/BV1Outbnd01A 超治愈！' }
-        },
-      }),
-      getAttachments: () => undefined,
-      getVoiceAsr: () => undefined,
-      getFocusState: () => 'L1_ACTIVE_CHAT',
-      getModelSelection: () => ({ provider: 'p', model: 'm' }),
-      isSilent: () => false,
-      isDisposed: () => false,
-      nowMs: () => 5_000,
-    })
-    const ownerMsg: InboundQqMessage = {
-      messageId: 'ob1',
-      senderId: ownerId,
-      senderNickname: 'Owner',
-      surface: 'qq_dm',
-      text: '推荐个 B 站视频',
-      isMentionBot: true,
-      isReplyToBot: false,
-      receivedAtMs: 5_000,
-      segments: [{ type: 'text', data: { text: '推荐个 B 站视频' } }],
-    }
-    await pipeline.processBatch([ownerMsg], resolveQqTurnPrincipal({ messages: [ownerMsg], verifiedOwnerQqId: ownerId }))
-    // Repeat within 60 min deduplicates
-    await pipeline.processBatch(
-      [{ ...ownerMsg, messageId: 'ob2', receivedAtMs: 6_000 }],
-      resolveQqTurnPrincipal({ messages: [ownerMsg], verifiedOwnerQqId: ownerId }),
-    )
-    // Social DM outbound link does NOT log as owner shared entry
-    const peerMsg: InboundQqMessage = {
-      ...ownerMsg,
-      messageId: 'ob_peer',
-      senderId: peerId,
-      senderNickname: 'Peer',
-      groupId: undefined,
-    }
-    await pipeline.processBatch([peerMsg], resolveQqTurnPrincipal({ messages: [peerMsg], verifiedOwnerQqId: ownerId }))
-
-    const afterPipe = surf.listRecentEntries(10)
-    expect(afterPipe).toHaveLength(1)
-    expect(afterPipe[0]).toMatchObject({
-      platform: 'bilibili',
-      videoId: 'BV1Outbnd01A',
-      title: '猫猫学钢琴',
-      watchMode: 'chat_link',
-      sharedToOwner: true,
-    })
-
-    // 2. avenlo_qq_send desktop tool to owner with Douyin link -> logged & marked sharedToOwner
-    const [, sendTool] = createQqDesktopToolDefinitions({
-      chat,
-      surf,
-      getGatewayStatus: () => 'connected',
-      isSilent: () => false,
-      isDisposed: () => false,
-    })
-    const toolOut = await sendTool.execute({
-      target_type: 'private',
-      target_id: ownerId,
-      text: '刚刷到《街头拉面》https://www.douyin.com/video/7345678901234567890',
-    })
-    expect(JSON.parse(toolOut.result)).toMatchObject({ ok: true })
-    expect(surf.listRecentEntries(10).find(e => e.videoId === '7345678901234567890')).toMatchObject({
-      platform: 'douyin',
-      title: '街头拉面',
-      watchMode: 'chat_link',
-      sharedToOwner: true,
-    })
-
-    // 3. Proactive reachout to owner with Bilibili short link -> logged & marked sharedToOwner
-    const reachout = createQqProactiveReachoutController({
-      sql: raw,
-      memory,
-      chat,
-      surf,
-      rateLimiter,
-      getConfig: () => ({
-        enabled: true, minIntervalMinutes: 60, quietStartHour: 23, quietEndHour: 8, threshold: 80, ratePerMin: 1,
-      }),
-      getClient: () => client,
-      getLlm: () => ({
-        available: true,
-        async generate() { return { text: '顺手分享给你《露营日记》https://b23.tv/CampLog9' } },
-      }),
-      getModelSelection: () => ({ provider: 'p', model: 'm' }),
-      getBotQq: () => '123456',
-      isSilent: () => false,
-      isDisposed: () => false,
-      nowMs: () => 8_000,
-    })
-    const proRes = await reachout.runTick({ manual: true })
-    expect(proRes.sent).toBe(true)
-    expect(surf.listRecentEntries(10).find(e => e.videoId === 'b23_CampLog9')).toMatchObject({
-      platform: 'bilibili',
-      title: '露营日记',
-      watchMode: 'chat_link',
-      sharedToOwner: true,
-    })
-
-    reachout.dispose()
-    pipeline.dispose()
-    raw.close()
-  })
-
-  it('throttles automatic background idle surf sharing while keeping manual triggerNow immediate', async () => {
-    const raw = new DatabaseSync(':memory:')
-    const memory = new QqMemoryAdapter(raw)
-    const surf = new CompanionSurfLedger(raw)
-    const ownerId = asQqUserId('10001')
-    memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
-
-    const sentNotes: string[] = []
-    const client = createStubOneBotClient({
-      sendPrivateMsg: async (_uid, segs) => {
-        const text = segs.map(s => (s.data as { text?: string } | undefined)?.text ?? '').join('')
-        sentNotes.push(text)
-        return { message_id: `m_${sentNotes.length}` }
-      },
-      sendGroupMsg: async () => ({ message_id: 'g1' }),
-    })
-    const rateLimiter = new QqOutboundRateLimiter({ minGapMs: 0, maxPerMinute: 100, maxPerHour: 1000 })
-    let clockMs = 10_000_000
-    const chat = new QqChatService({
-      sql: raw,
-      memory,
-      rateLimiter,
-      getClient: () => client,
-      getBotQq: () => '123456',
-      isSilent: () => false,
-      nowMs: () => clockMs,
-    })
-
-    let seq = 0
-    const orch = createQqSurfOrchestrator({
-      surf,
-      memory,
-      chat,
-      rateLimiter,
-      autoShareMinIntervalMs: 2 * 60 * 60_000,
-      maxAutoSharesPerDay: 2,
-      runBiliTick: async ({ shareToOwner, nowMs }) => {
-        seq += 1
-        const videoId = `BV1Throttle0${seq}`
-        const title = `视频${seq}`
-        const url = `https://www.bilibili.com/video/${videoId}`
-        const entryId = surf.recordSurfEntry({
-          platform: 'bilibili',
-          videoId,
-          title,
-          digest: `摘要${seq}`,
-          url,
-          focusState: 'L2_IDLE_TRANSITION',
-          tokensUsed: 50,
-          nowMs,
-        })
-        const shared = await shareToOwner({ entryId, videoId, title, digest: `摘要${seq}`, url })
-        if (shared) surf.markSharedToOwner(entryId)
-        return { surfed: true, reason: 'surfed_popular_bilibili', entryId, sharedToOwner: shared }
-      },
-      getClient: () => client,
-      idlePlatforms: ['bilibili'],
-      getFocusState: () => 'L2_IDLE_TRANSITION',
-      getBotQq: () => '123456',
-      getSelfName: () => 'Avenlo',
-      isSurfEnabled: () => true,
-      isShareToOwnerEnabled: () => true,
-      isSilent: () => false,
-      isDisposed: () => false,
-      nowMs: () => clockMs,
-    })
-
-    // 1st background idle surf -> shares to owner
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 15))
-    expect(sentNotes).toHaveLength(1)
-
-    // 2nd background idle surf 15 min later -> video logged, but share throttled
-    clockMs += 15 * 60_000
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 15))
-    expect(sentNotes).toHaveLength(1)
-    expect(surf.listRecentEntries(10)).toHaveLength(2)
-    expect(surf.listRecentEntries(10)[0]?.sharedToOwner).toBe(false)
-
-    // Manual button trigger inside cooldown -> bypasses auto-share throttle immediately!
-    const manualRes = await orch.triggerNow({ platform: 'bilibili' })
-    expect(manualRes.surfed).toBe(true)
-    expect(manualRes.sharedToOwner).toBe(true)
-    expect(sentNotes).toHaveLength(2)
-
-    raw.close()
-  })
-
-  it('routes manual triggerNow({ platform: "douyin" }) through injected runDouyinTick and passes a bounded AbortSignal to askVisionModel', async () => {
-    const raw = new DatabaseSync(':memory:')
-    const memory = new QqMemoryAdapter(raw)
-    const surf = new CompanionSurfLedger(raw)
-    const ownerId = asQqUserId('10001')
-    memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
-    const chat = new QqChatService({
-      sql: raw, memory, rateLimiter: new QqOutboundRateLimiter(),
-      getClient: () => null, getBotQq: () => '123456', getOwnerQqFallback: () => ownerId,
-      getSelfName: () => 'Avenlo', isSilent: () => false,
-    })
-    const runBiliTick = vi.fn(async () => ({ surfed: false, reason: 'bili_not_expected' }))
-    const runDouyinTick = vi.fn(async () => ({ surfed: true, reason: 'injected_douyin_ok' }))
-    const orch = createQqSurfOrchestrator({
-      surf, memory, chat, rateLimiter: new QqOutboundRateLimiter(),
-      runBiliTick,
-      runDouyinTick,
-      getClient: () => null,
-      getFocusState: () => 'L2_IDLE_TRANSITION',
-      getBotQq: () => '123456',
-      getSelfName: () => 'Avenlo',
-      isSurfEnabled: () => true,
-      isShareToOwnerEnabled: () => false,
-      isSilent: () => false,
-      isDisposed: () => false,
-      nowMs: () => 1_000_000,
-    })
-
-    const res = await orch.triggerNow({ platform: 'douyin' })
-    expect(res).toEqual({ surfed: true, reason: 'injected_douyin_ok' })
-    expect(runDouyinTick).toHaveBeenCalledTimes(1)
-    expect(runBiliTick).not.toHaveBeenCalled()
-
-    const seenSignals: Array<AbortSignal | undefined> = []
-    const pngBytes = makePng(7)
-    const watchRes = await watchBiliVideoFrames({
-      bvid: 'BV1SignalTst',
-      title: '信号超时测试',
-      author: 'UP',
-      desc: 'desc',
-      durationSec: 60,
-      frameCount: 1,
-      preferredSelection: { provider: 'p1', model: 'v1' },
-      llm: {
-        listProviders: () => [{ id: 'p1' }],
-        listModels: async () => [{ id: 'v1', inputModalities: ['image'] }],
-        resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
-        stream: (req) => {
-          seenSignals.push(req.signal)
-          return (async function* () {
-            yield { type: 'text-delta' as const, text: '画面清晰' }
-          })()
-        },
-      },
-      attachments: { admitPromptContent: async content => content },
-      fetchImpl: async (input) => {
-        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        if (u.includes('videoshot')) {
-          return new Response(JSON.stringify({
-            code: 0,
-            data: { pvdata: '', img_x_len: 1, img_y_len: 1, img_x_size: 16, img_y_size: 16, image: ['https://i0.hdslb.com/sheet.png'], index: [0, 30] },
-          }), { status: 200, headers: { 'content-type': 'application/json' } })
-        }
-        return new Response(new Uint8Array(pngBytes), { status: 200, headers: { 'content-type': 'image/png' } })
-      },
-      resolveHostIps: async () => ['93.184.216.34'],
-      nowMs: 1_000_000,
-    })
-    expect(watchRes.watchMode).toBe('frames_vision')
-    expect(seenSignals[0]).toBeInstanceOf(AbortSignal)
-    raw.close()
-  })
-})
-
 describe('P2 #5 & #7: saveSettings atomic DB+memory rollback on onOwnerRebound failure & canonical reason exports', () => {
   it('rolls back im_identities, qq_owner_state, memories, stickers, chat, and configState atomically when onOwnerRebound throws', async () => {
     const raw = new DatabaseSync(':memory:')
@@ -961,7 +684,6 @@ describe('P2 #5 & #7: saveSettings atomic DB+memory rollback on onOwnerRebound f
     const configStore = new QqConfigStore(port)
     const memory = new QqMemoryAdapter(port)
     const stickers = new QqStickerVault(port)
-    const surf = new CompanionSurfLedger(port)
     const rateLimiter = new QqOutboundRateLimiter()
     const chat = new QqChatService({
       sql: port,
@@ -1051,7 +773,7 @@ describe('P2 #5 & #7: saveSettings atomic DB+memory rollback on onOwnerRebound f
     }
     cfg.onSettingsPersisted?.()
 
-    const remote = createQqCompanionUiRemote({ config: cfg, memory, stickers, surf, chat })
+    const remote = createQqCompanionUiRemote({ config: cfg, memory, stickers, chat })
     const res = await remote.saveSettings({ expectedRevision: 1, ownerQq: ownerB })
     expect(res).toEqual({
       ok: false,

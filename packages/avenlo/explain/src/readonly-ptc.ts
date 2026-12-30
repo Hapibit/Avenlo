@@ -75,7 +75,6 @@ export const READONLY_PTC_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_observe_replay_skill',
   'avenlo_observe_l1',
   'avenlo_explain_widget',
-  'avenlo_tools_search',
   'avenlo_voice_hangup',
 ])
 

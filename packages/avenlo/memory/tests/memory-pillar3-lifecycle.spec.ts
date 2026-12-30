@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -34,7 +35,13 @@ class ToolDriverAdapter extends LlmAdapter {
   pending: { readonly name: string; readonly args: () => object } | undefined
   private serial = 0
 
-  override async *stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
+  override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+    if (String(request.sessionId ?? '').startsWith('avenlo-bg:')) {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '{"facts":[],"conflicts":[],"pitfalls":[]}' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     const call = this.pending
     this.pending = undefined
     if (call !== undefined) {
@@ -81,6 +88,7 @@ async function createToolFixture(options: { readonly workspaceId?: string } = {}
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
   await ctx.plugin(UserQuestions)
   ctx.on('user-questions/request', async request => ({
     answers: request.questions.map(q => ({ id: q.id, selected: [q.options?.[0]?.label ?? '保存记忆'] })),
@@ -552,7 +560,7 @@ describe('Pillar 3/4/5 evolution, authority plumbing, lifecycle hygiene, and idl
     await scheduler.dispose()
   })
 
-  it('uses active cluster member IDs for merge targets (preserving separate sourceIds provenance) and retains longest unique canonical details', () => {
+  it('uses active cluster member IDs for merge targets (preserving separate sourceIds entries) and retains longest unique canonical details', () => {
     const rec1 = makeRecord('ep-1', '部署网关服务发布上线前统一通过 scripts/deploy-gateway.ts 检查配置，端口固定为 8443', {
       category: 'shared_experience',
       tier: 'short_term',

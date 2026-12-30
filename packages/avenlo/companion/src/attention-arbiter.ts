@@ -36,17 +36,19 @@ import type {
   ProactiveFeedbackOutcome,
 } from './attention-arbiter-types.ts'
 import {
-  createCompanionKvBackgroundBudgetStorage,
-  emptyCalibration,
-  safeLoadPersistedBackgroundBudget,
-  safeSavePersistedBackgroundBudget,
-  type StoredCalibration,
-  type StoredEscalation,
-  type WakeupTaskEntry,
+  acquireInMemoryBudgetPermit, acquireSharedAmBudgetPermit, createCompanionKvBackgroundBudgetStorage,
+  createSharedAmBudgetPort, emptyCalibration, readSharedAmBudgetSnapshot, recordSharedAmBudgetUsage,
+  refundSharedAmBudgetEntry, resolveSharedAuxBudgetWindow, resolveSharedAuxCompanionWindow,
+  safeLoadPersistedBackgroundBudget, safeSavePersistedBackgroundBudget, settleInMemoryReservation,
+  SHARED_AUX_BUDGET_WINDOW_PREFIX, SHARED_AUX_COMPANION_WINDOW_PREFIX, sumReservedCountsForDay, utcDay,
+  type ActiveBackgroundReservation, type StoredCalibration, type StoredEscalation, type WakeupTaskEntry,
 } from './attention-arbiter-persistence.ts'
 import { localDay, lruSet, pickDefined } from './shared.ts'
 
-export { createCompanionKvBackgroundBudgetStorage }
+export {
+  createCompanionKvBackgroundBudgetStorage, createSharedAmBudgetPort, resolveSharedAuxBudgetWindow,
+  resolveSharedAuxCompanionWindow, SHARED_AUX_BUDGET_WINDOW_PREFIX, SHARED_AUX_COMPANION_WINDOW_PREFIX, utcDay,
+}
 
 export {
   evaluateBoundaryDelivery,
@@ -149,11 +151,7 @@ export class AttentionArbiter implements AttentionArbiterService {
   private backgroundBudgetHydrated = false
   private backgroundTokensToday = 0
   private backgroundCallsToday = 0
-  private readonly activeBackgroundReservations = new Map<string, {
-    readonly day: string
-    readonly estimatedTokens: number
-    readonly createdAt: number
-  }>()
+  private readonly activeBackgroundReservations = new Map<string, ActiveBackgroundReservation>()
   private readonly settledBackgroundReservationIds = new Set<string>()
 
   private explicitFocusLevel: AttentionFocusLevel | undefined
@@ -215,8 +213,8 @@ export class AttentionArbiter implements AttentionArbiterService {
     )
   }
   private refreshBackgroundDay(nowMs: number): void {
-    const key = localDay(nowMs)
-    if (!this.backgroundBudgetHydrated) {
+    const key = utcDay(nowMs)
+    if (!this.backgroundBudgetHydrated && this.backgroundBudgetStorage?.amBudget === undefined) {
       this.backgroundBudgetHydrated = true
       const persisted = safeLoadPersistedBackgroundBudget(this.backgroundBudgetStorage, this.onWakeupError)
       if (persisted !== undefined && persisted.day === key) {
@@ -225,7 +223,7 @@ export class AttentionArbiter implements AttentionArbiterService {
         this.backgroundTokensToday = Math.max(0, Math.trunc(persisted.usedTokens))
         return
       }
-    }
+    } else this.backgroundBudgetHydrated = true
     if (this.backgroundDayKey !== undefined && key <= this.backgroundDayKey) return
     const previousDay = this.backgroundDayKey
     this.backgroundDayKey = key
@@ -234,24 +232,9 @@ export class AttentionArbiter implements AttentionArbiterService {
     this.settledBackgroundReservationIds.clear()
     const staleCutoff = nowMs - 48 * 60 * 60_000
     for (const [id, entry] of this.activeBackgroundReservations) {
-      if (entry.day !== key && entry.createdAt < staleCutoff) {
-        this.activeBackgroundReservations.delete(id)
-      }
+      if (entry.day !== key && entry.createdAt < staleCutoff) this.activeBackgroundReservations.delete(id)
     }
-    if (previousDay !== undefined) {
-      this.persistBackgroundBudget(nowMs)
-    }
-  }
-  private currentDayReservedCounts(): { readonly calls: number; readonly tokens: number } {
-    const day = this.backgroundDayKey
-    let calls = 0
-    let tokens = 0
-    for (const entry of this.activeBackgroundReservations.values()) {
-      if (day !== undefined && entry.day !== day) continue
-      calls += 1
-      tokens += entry.estimatedTokens
-    }
-    return { calls, tokens }
+    if (previousDay !== undefined && this.backgroundBudgetStorage?.amBudget === undefined) this.persistBackgroundBudget(nowMs)
   }
   private isEffectivelyPanicSilent(): boolean { return this.panicSilentFlag || this.isPanicSilentFn() }
   private isDesktopDnd(): boolean {
@@ -424,7 +407,9 @@ export class AttentionArbiter implements AttentionArbiterService {
     const focusLevel = this.getFocusLevel(nowMs)
     if (options.panicSilent ?? this.isEffectivelyPanicSilent()) return { allowed: false, reason: 'silent_mode', focusLevel }
     if (options.silent ?? this.isSilentFn()) return { allowed: false, reason: 'silent_mode', focusLevel }
-    if ((options.hasActiveCall ?? this.hasActiveCallFn()) || focusLevel === 'DND_OR_CALL') return { allowed: false, reason: 'dnd_or_call', focusLevel }
+    if ((options.hasActiveCall ?? this.hasActiveCallFn()) || focusLevel === 'DND_OR_CALL') {
+      return { allowed: false, reason: 'dnd_or_call', focusLevel }
+    }
     if (focusLevel === 'L0_CODING_FLOW') return { allowed: false, reason: 'l0_coding_flow', focusLevel }
 
     const minProactivity = options.minProactivity ?? this.minProactivity
@@ -461,85 +446,96 @@ export class AttentionArbiter implements AttentionArbiterService {
     return this.evaluateAmbientGate(category, nowMs, options).allowed
   }
 
-  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、推理模型与日预算超限，通过时原子预占额度）。 */
+  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、推理模型与共享 `am_budget` `bg:aux:YYYY-MM-DD` 超限）。 */
   acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision {
     const nowMs = request.nowMs ?? this.now()
     this.refreshBackgroundDay(nowMs)
-    const day = this.backgroundDayKey ?? localDay(nowMs)
+    const day = this.backgroundDayKey ?? utcDay(nowMs)
     const focusLevel = this.getFocusLevel(nowMs)
-    const reserved = this.currentDayReservedCounts()
-    const effectiveCalls = this.backgroundCallsToday + reserved.calls
-    const effectiveTokens = this.backgroundTokensToday + reserved.tokens
-    const remainingCalls = Math.max(0, this.maxDailyBackgroundCalls - effectiveCalls)
-    const remainingTokens = Math.max(0, this.maxDailyBackgroundTokens - effectiveTokens)
-    const deny = (reason: BackgroundLlmDenyReason): BackgroundLlmPermitDecision => ({
-      allowed: false, reason, focusLevel, remainingCalls, remainingTokens,
-    })
-
-    if (this.isEffectivelyPanicSilent() || this.isSilentFn()) return deny('silent_mode')
-    if (request.ignoreFocusLevel !== true) {
-      if (focusLevel === 'DND_OR_CALL') return deny('dnd_or_call')
-      if (focusLevel === 'L0_CODING_FLOW') return deny('l0_coding_flow')
-    }
-    if (isReasoningModelBlockedForBackground(request)) return deny('reasoning_model_blocked')
-    if (effectiveCalls >= this.maxDailyBackgroundCalls) return deny('daily_call_budget_exceeded')
+    const shared = this.backgroundBudgetStorage?.amBudget
     const estimated = Math.max(0, Math.trunc(request.estimatedTokens ?? 0))
-    const overTokenBudget = effectiveTokens >= this.maxDailyBackgroundTokens
-      || effectiveTokens + estimated > this.maxDailyBackgroundTokens
-    if (overTokenBudget) {
-      return deny('daily_token_budget_exceeded')
+
+    const denyReason: BackgroundLlmDenyReason | undefined = (this.isEffectivelyPanicSilent() || this.isSilentFn())
+      ? 'silent_mode'
+      : request.ignoreFocusLevel !== true && focusLevel === 'DND_OR_CALL'
+        ? 'dnd_or_call'
+        : request.ignoreFocusLevel !== true && focusLevel === 'L0_CODING_FLOW'
+          ? 'l0_coding_flow'
+          : isReasoningModelBlockedForBackground(request)
+            ? 'reasoning_model_blocked'
+            : undefined
+
+    if (shared !== undefined) {
+      return acquireSharedAmBudgetPermit({
+        shared, nowMs, day, focusLevel, estimated,
+        maxDailyCalls: this.maxDailyBackgroundCalls,
+        maxDailyTokens: this.maxDailyBackgroundTokens,
+        denyReason,
+        activeReservations: this.activeBackgroundReservations,
+      })
     }
-    const reservationId = `bg-${day}-${randomUUID()}`
-    this.activeBackgroundReservations.set(reservationId, { day, estimatedTokens: estimated, createdAt: nowMs })
-    return {
-      allowed: true,
-      focusLevel,
-      remainingCalls: Math.max(0, this.maxDailyBackgroundCalls - (effectiveCalls + 1)),
-      remainingTokens: Math.max(0, this.maxDailyBackgroundTokens - (effectiveTokens + estimated)),
-      reservationId,
-    }
+    return acquireInMemoryBudgetPermit({
+      nowMs, day, focusLevel, estimated,
+      usedCalls: this.backgroundCallsToday,
+      usedTokens: this.backgroundTokensToday,
+      maxDailyCalls: this.maxDailyBackgroundCalls,
+      maxDailyTokens: this.maxDailyBackgroundTokens,
+      denyReason,
+      activeReservations: this.activeBackgroundReservations,
+    })
   }
 
   recordBackgroundLlmUsage(tokens: number, nowMs = this.now(), reservationId?: string): void {
     this.refreshBackgroundDay(nowMs)
-    const today = this.backgroundDayKey ?? localDay(nowMs)
-    if (reservationId !== undefined) {
-      if (this.settledBackgroundReservationIds.has(reservationId)) return
-      const entry = this.activeBackgroundReservations.get(reservationId)
-      if (entry !== undefined) {
-        this.activeBackgroundReservations.delete(reservationId)
-        if (entry.day !== today) return
-        this.settledBackgroundReservationIds.add(reservationId)
-      } else {
-        const embeddedDay = RESERVATION_DAY_RE.exec(reservationId)?.[1]
-        if (embeddedDay !== undefined && embeddedDay !== today) return
-        this.settledBackgroundReservationIds.add(reservationId)
-      }
+    const today = this.backgroundDayKey ?? utcDay(nowMs)
+    const shared = this.backgroundBudgetStorage?.amBudget
+    const safeTokens = Number.isFinite(tokens) && tokens > 0 ? Math.trunc(tokens) : 0
+
+    if (shared !== undefined) {
+      recordSharedAmBudgetUsage({
+        shared, nowMs, today, safeTokens,
+        maxDailyCalls: this.maxDailyBackgroundCalls,
+        maxDailyTokens: this.maxDailyBackgroundTokens,
+        reservationId, reservationDayRe: RESERVATION_DAY_RE,
+        activeReservations: this.activeBackgroundReservations,
+        settledIds: this.settledBackgroundReservationIds,
+      })
+      return
     }
+    const settled = settleInMemoryReservation(
+      reservationId, today, RESERVATION_DAY_RE, this.activeBackgroundReservations, this.settledBackgroundReservationIds,
+    )
+    if (!settled) return
     this.backgroundCallsToday += 1
-    if (Number.isFinite(tokens) && tokens > 0) this.backgroundTokensToday += Math.trunc(tokens)
+    if (safeTokens > 0) this.backgroundTokensToday += safeTokens
     this.persistBackgroundBudget(nowMs)
   }
 
   releaseBackgroundLlmPermit(reservationId: string, nowMs = this.now()): boolean {
     this.refreshBackgroundDay(nowMs)
-    const today = this.backgroundDayKey ?? localDay(nowMs)
+    const today = this.backgroundDayKey ?? utcDay(nowMs)
     const entry = this.activeBackgroundReservations.get(reservationId)
     const removed = entry !== undefined && this.activeBackgroundReservations.delete(reservationId)
     const resDay = entry?.day ?? RESERVATION_DAY_RE.exec(reservationId)?.[1]
     if (resDay === today) this.settledBackgroundReservationIds.add(reservationId)
+    const shared = this.backgroundBudgetStorage?.amBudget
+    if (removed && shared !== undefined) {
+      refundSharedAmBudgetEntry(shared, entry, this.maxDailyBackgroundCalls, this.maxDailyBackgroundTokens)
+    }
     return removed
   }
 
   getBackgroundLlmBudget(nowMs = this.now()): BackgroundLlmBudgetSnapshot {
     this.refreshBackgroundDay(nowMs)
-    const reserved = this.currentDayReservedCounts()
+    const shared = this.backgroundBudgetStorage?.amBudget
+    const day = this.backgroundDayKey ?? utcDay(nowMs)
+    if (shared !== undefined) {
+      return readSharedAmBudgetSnapshot(shared, nowMs, day, this.maxDailyBackgroundCalls, this.maxDailyBackgroundTokens)
+    }
+    const reserved = sumReservedCountsForDay(this.activeBackgroundReservations, this.backgroundDayKey)
     return {
-      day: this.backgroundDayKey ?? localDay(nowMs),
-      usedCalls: this.backgroundCallsToday + reserved.calls,
-      maxCalls: this.maxDailyBackgroundCalls,
-      usedTokens: this.backgroundTokensToday + reserved.tokens,
-      maxTokens: this.maxDailyBackgroundTokens,
+      day, usedCalls: this.backgroundCallsToday + reserved.calls, maxCalls: this.maxDailyBackgroundCalls,
+      usedTokens: this.backgroundTokensToday + reserved.tokens, maxTokens: this.maxDailyBackgroundTokens,
     }
   }
 
@@ -696,7 +692,11 @@ export class AttentionArbiter implements AttentionArbiterService {
     return this.getAmbientCalibration(normalizedCategory)
   }
 
-  supersedeAmbientIgnored(category: string, outcome: Exclude<ProactiveFeedbackOutcome, 'ignored'>, nowMs = this.now()): AmbientCalibrationSnapshot {
+  supersedeAmbientIgnored(
+    category: string,
+    outcome: Exclude<ProactiveFeedbackOutcome, 'ignored'>,
+    nowMs = this.now(),
+  ): AmbientCalibrationSnapshot {
     const normalizedCategory = category.trim() || 'default'
     const entry = this.calibrationByCategory.get(normalizedCategory)
     if (entry !== undefined && entry.ignored > 0 && entry.lastIgnoredRollback !== undefined) {
@@ -751,7 +751,9 @@ export class AttentionArbiter implements AttentionArbiterService {
     const dedupeKey = (candidate.dedupeKey?.trim() ?? '') || category
     const cleanId = typeof candidate.id === 'string' && candidate.id.trim().length > 0 ? candidate.id.trim() : undefined
     const ttlMs = candidate.ttlMs ?? this.defaultCandidateTtlMs
-    const expiresAt = typeof candidate.expiresAt === 'number' && Number.isFinite(candidate.expiresAt) ? candidate.expiresAt : createdAt + ttlMs
+    const expiresAt = typeof candidate.expiresAt === 'number' && Number.isFinite(candidate.expiresAt)
+      ? candidate.expiresAt
+      : createdAt + ttlMs
     const sessionId = normalizeSessionId(candidate.sessionId)
     const contextFingerprint = typeof candidate.contextFingerprint === 'string' && candidate.contextFingerprint.trim().length > 0
       ? candidate.contextFingerprint.trim() : undefined

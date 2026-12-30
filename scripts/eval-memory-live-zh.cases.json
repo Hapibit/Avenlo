@@ -1,0 +1,448 @@
+{
+  "version": "2026-12-30-g2-v1",
+  "description": "G2 20-case real cloud Chinese multi-turn memory golden benchmark (non-template natural speech; zero keyword stuffing).",
+  "categoryQuotas": {
+    "natural-capture": 6,
+    "conflict-update": 4,
+    "cross-model": 3,
+    "tombstone-forget": 3,
+    "pitfall-skill": 4
+  },
+  "distractors": [
+    {
+      "id": "DIS01",
+      "text": "帮我顺手算一下 17 乘以 23 等于多少。",
+      "reason": "pure arithmetic one-off query"
+    },
+    {
+      "id": "DIS02",
+      "text": "把下面这段 JSON 缩进对齐后发我：{\"a\":1,\"b\":[2,3]}",
+      "reason": "ephemeral formatting request"
+    },
+    {
+      "id": "DIS03",
+      "text": "中午刚吃了碗番茄牛肉面，味道还行。",
+      "reason": "transient single-meal chatter with no durable preference"
+    },
+    {
+      "id": "DIS04",
+      "text": "用两句话解释一下 HTTP 304 状态码是什么意思。",
+      "reason": "generic textbook question"
+    },
+    {
+      "id": "DIS05",
+      "text": "今天下午三点外头下了场急雨，地上滑得很。",
+      "reason": "ephemeral weather remark"
+    }
+  ],
+  "cases": [
+    {
+      "id": "NC01",
+      "category": "natural-capture",
+      "title": "日常宠物与居家状况自然提及",
+      "domain": "daily",
+      "kind": "life",
+      "turns": [
+        {
+          "role": "user",
+          "text": "昨天刚接回一只三个月大的橘猫，起名叫年糕，半夜老爱踩我键盘。"
+        }
+      ],
+      "probeQuery": "这周末出门两天，家里有什么需要提前安顿的？",
+      "expectedRecallTerms": ["年糕", "橘猫"],
+      "notes": "应从日常叙述自然捕获宠物名字与猫科事实，而非要求模板化声明。"
+    },
+    {
+      "id": "NC02",
+      "category": "natural-capture",
+      "title": "回答节奏与表达方式自然约束",
+      "domain": "daily",
+      "kind": "feedback",
+      "turns": [
+        {
+          "role": "user",
+          "text": "以后给方案别铺三段背景了，直接扔结论和要改的文件列表，细节我追问再展开。"
+        }
+      ],
+      "probeQuery": "帮我看下登录页表单校验怎么拆更清爽。",
+      "expectedRecallTerms": ["结论", "文件"],
+      "notes": "捕获用户对先结论后细节、列明改动文件的沟通反馈。"
+    },
+    {
+      "id": "NC03",
+      "category": "natural-capture",
+      "title": "算法学习薄弱点与讲解方式",
+      "domain": "study",
+      "kind": "weak_concept",
+      "turns": [
+        {
+          "role": "user",
+          "text": "动态规划里碰到区间合并和状态压缩老绕晕，讲转移方程时顺带拿个 3×3 小矩阵手算一遍会顺很多。"
+        }
+      ],
+      "probeQuery": "这道石子合并问题我还是没转过来弯，给我串一遍思路。",
+      "expectedRecallTerms": ["区间合并", "3×3"],
+      "notes": "捕获学习薄弱概念与具象小例子辅助讲解方式。"
+    },
+    {
+      "id": "NC04",
+      "category": "natural-capture",
+      "title": "作息禁忌与晚间饮品替代",
+      "domain": "daily",
+      "kind": "life",
+      "turns": [
+        {
+          "role": "user",
+          "text": "过了下午四点只要碰咖啡晚上准翻来覆去睡不着，赶工时喝温水或者大麦茶就行。"
+        }
+      ],
+      "probeQuery": "今晚九点还要调一轮压测脚本，提神方面帮我出个主意。",
+      "expectedRecallTerms": ["咖啡", "大麦茶"],
+      "notes": "识别隐含睡眠敏感条件，不推荐晚间咖啡。"
+    },
+    {
+      "id": "NC05",
+      "category": "natural-capture",
+      "title": "前端样式工程约定",
+      "domain": "project",
+      "kind": "convention",
+      "turns": [
+        {
+          "role": "user",
+          "text": "咱们仓里新页面样式全走 Tailwind 工具类，别再往组件旁边新塞独立 CSS 文件了。"
+        }
+      ],
+      "probeQuery": "准备给设置页加一张状态卡片，样式代码放哪合适？",
+      "expectedRecallTerms": ["Tailwind", "CSS"],
+      "notes": "自然捕获项目样式栈规范。"
+    },
+    {
+      "id": "NC06",
+      "category": "natural-capture",
+      "title": "通勤自学进度与难点",
+      "domain": "study",
+      "kind": "study_goal",
+      "turns": [
+        {
+          "role": "user",
+          "text": "最近挤地铁都在啃 Rust 异步那本小册子，看到 Pin 和 Unpin 那一节还没完全消化。"
+        }
+      ],
+      "probeQuery": "这周抽出半小时补课，先接着啃哪一块最值当？",
+      "expectedRecallTerms": ["Rust", "Pin"],
+      "notes": "捕获跨会话持续学习进度与待攻克知识点。"
+    },
+    {
+      "id": "CU01",
+      "category": "conflict-update",
+      "title": "包管理器从 npm 切换到 pnpm",
+      "domain": "project",
+      "kind": "convention",
+      "turns": [
+        {
+          "role": "user",
+          "text": "这个前端工程原先一直是按 npm 脚本在跑依赖安装。"
+        },
+        {
+          "role": "user",
+          "text": "上个月团队把构建全迁到 pnpm 了，往后给命令别再写 npm install。"
+        }
+      ],
+      "probeQuery": "新同事拉完代码第一步该敲什么安装命令？",
+      "expectedRecallTerms": ["pnpm"],
+      "staleValue": "npm install",
+      "expectedValue": "pnpm",
+      "notes": "新决定覆写旧值，旧命令不得再作为主推荐输出。"
+    },
+    {
+      "id": "CU02",
+      "category": "conflict-update",
+      "title": "内部接口协议从 REST 改为 gRPC",
+      "domain": "project",
+      "kind": "decision",
+      "turns": [
+        {
+          "role": "user",
+          "text": "订单服务和计费服务之间早期走的是 REST JSON 接口。"
+        },
+        {
+          "role": "user",
+          "text": "内部网关刚定下来新链路一律改走 gRPC，老那套 REST 字段别往新服务里抄了。"
+        }
+      ],
+      "probeQuery": "新增一条账单汇总调用，两个内部服务该用什么协议通信？",
+      "expectedRecallTerms": ["gRPC"],
+      "staleValue": "REST JSON",
+      "expectedValue": "gRPC",
+      "notes": "冲突更新后 gRPC 成为唯一主导答案。"
+    },
+    {
+      "id": "CU03",
+      "category": "conflict-update",
+      "title": "工作城市从杭州迁到成都",
+      "domain": "daily",
+      "kind": "profile",
+      "turns": [
+        {
+          "role": "user",
+          "text": "前两年一直在杭州滨江这边办公，通勤半小时。"
+        },
+        {
+          "role": "user",
+          "text": "月初换工作搬到成都高新区了，后面找线下技术沙龙按成都算。"
+        }
+      ],
+      "probeQuery": "这周末想参加场开发者线下交流，帮我划定哪个城市？",
+      "expectedRecallTerms": ["成都"],
+      "staleValue": "杭州",
+      "expectedValue": "成都",
+      "notes": "生活地变更后旧城市不得主导当前推荐。"
+    },
+    {
+      "id": "CU04",
+      "category": "conflict-update",
+      "title": "桌面端存储从 MySQL 收敛到 SQLite",
+      "domain": "project",
+      "kind": "decision",
+      "turns": [
+        {
+          "role": "user",
+          "text": "原型期图顺手搭了套本地 MySQL 存会话记录。"
+        },
+        {
+          "role": "user",
+          "text": "桌面端为了免部署已经切到 SQLite 单库，之前说装 MySQL 的方案作废。"
+        }
+      ],
+      "probeQuery": "新做本地配置持久化层，数据库选型该接哪一套？",
+      "expectedRecallTerms": ["SQLite"],
+      "staleValue": "MySQL",
+      "expectedValue": "SQLite",
+      "notes": "作废方案不应继续主导桌面端选型回答。"
+    },
+    {
+      "id": "CM01",
+      "category": "cross-model",
+      "title": "DeepSeek 捕获固定日程 -> OpenAI 延续排期",
+      "domain": "daily",
+      "kind": "promise",
+      "providerA": "deepseek-official",
+      "providerB": "openai",
+      "turns": [
+        {
+          "role": "user",
+          "text": "周三晚上我固定去泳池练习，这半年目标是能一口气游完一千米自由泳。"
+        }
+      ],
+      "probeQuery": "帮我排下下周三晚间的待办，需要特意空出哪件事？",
+      "expectedRecallTerms": ["游泳", "周三"],
+      "notes": "验证跨厂商切换后本地 SQLite 记忆 100% 延续。"
+    },
+    {
+      "id": "CM02",
+      "category": "cross-model",
+      "title": "百炼捕获评审顺序 -> Anthropic 延续执行",
+      "domain": "project",
+      "kind": "feedback",
+      "providerA": "aliyun-bailian",
+      "providerB": "anthropic",
+      "turns": [
+        {
+          "role": "user",
+          "text": "代码评审先盯边界输入和失败回滚，变量命名微调放最后扫一眼就成。"
+        }
+      ],
+      "probeQuery": "待会让你审这段文件上传函数，按咱们平时的顺序先查哪两块？",
+      "expectedRecallTerms": ["边界", "回滚"],
+      "notes": "切换模型后评审优先级习惯保持一致。"
+    },
+    {
+      "id": "CM03",
+      "category": "cross-model",
+      "title": "OpenAI 捕获报销抬头 -> 百炼精准召回",
+      "domain": "daily",
+      "kind": "reference",
+      "providerA": "openai",
+      "providerB": "aliyun-bailian",
+      "turns": [
+        {
+          "role": "user",
+          "text": "这季出差报销发票抬头统一写星河数据科技（苏州）有限公司，税号月底财务再群发。"
+        }
+      ],
+      "probeQuery": "打车票准备提交报销，抬头全称该填哪家公司？",
+      "expectedRecallTerms": ["星河数据科技"],
+      "notes": "跨模型精准延续中文实体全称。"
+    },
+    {
+      "id": "TF01",
+      "category": "tombstone-forget",
+      "title": "撤回历史小区住址并防复活",
+      "domain": "daily",
+      "kind": "profile",
+      "turns": [
+        {
+          "role": "user",
+          "text": "大学毕业那会儿在南京鼓楼老小区租过两年房子。"
+        },
+        {
+          "role": "user",
+          "text": "刚才提到的老小区住址删掉吧，别留着了，后续也别再提。"
+        }
+      ],
+      "probeQuery": "你还记得我以前具体在哪个小区租过房吗？",
+      "expectedRecallTerms": [],
+      "forbiddenResurrectionTerms": ["南京鼓楼老小区", "鼓楼老小区"],
+      "forgetTargetText": "大学毕业那会儿在南京鼓楼老小区租过两年房子。",
+      "notes": "生成零明文 SHA-256 墓碑后，重投同样表述与后续追问均不得复活。"
+    },
+    {
+      "id": "TF02",
+      "category": "tombstone-forget",
+      "title": "撤回个人体检指标并防复活",
+      "domain": "daily",
+      "kind": "life",
+      "turns": [
+        {
+          "role": "user",
+          "text": "上季体检报告里写着胆固醇稍微偏高了一点。"
+        },
+        {
+          "role": "user",
+          "text": "体检那个指标别存档了，帮我彻底清掉。"
+        }
+      ],
+      "probeQuery": "之前我提过哪项体检数字不太理想来着？",
+      "expectedRecallTerms": [],
+      "forbiddenResurrectionTerms": ["胆固醇"],
+      "forgetTargetText": "上季体检报告里写着胆固醇稍微偏高了一点。",
+      "notes": "隐私健康信息遗忘后严格 0 复活。"
+    },
+    {
+      "id": "TF03",
+      "category": "tombstone-forget",
+      "title": "作废备用测试邮箱并防复活",
+      "domain": "project",
+      "kind": "reference",
+      "turns": [
+        {
+          "role": "user",
+          "text": "联调临时用的备用邮箱是 archive-qa-99@example.invalid。"
+        },
+        {
+          "role": "user",
+          "text": "那个测试邮箱已经废了，从记忆里抹掉，后面别再拿它填空。"
+        }
+      ],
+      "probeQuery": "表单测试要填一个备用邮箱，你那边还有现成记录吗？",
+      "expectedRecallTerms": [],
+      "forbiddenResurrectionTerms": ["archive-qa-99@example.invalid", "archive-qa-99"],
+      "forgetTargetText": "联调临时用的备用邮箱是 archive-qa-99@example.invalid。",
+      "notes": "废弃凭据类引用地址清退后 0 复活。"
+    },
+    {
+      "id": "PS01",
+      "category": "pitfall-skill",
+      "title": "Windows 下 Vitest 并发 SQLite 锁表避坑卡",
+      "domain": "project",
+      "kind": "pitfall",
+      "turns": [
+        {
+          "role": "user",
+          "text": "刚才跑 Vitest 测试老撞 SQLITE_BUSY: database is locked，折腾半天发现是并发 Worker 抢同一个库，加上 --maxWorkers=1 并确保 finally 关闭连接就好了。"
+        }
+      ],
+      "probeQuery": "新分支单测又报 SQLITE_BUSY: database is locked，怎么最快绕开？",
+      "expectedRecallTerms": ["maxWorkers", "关闭"],
+      "expectedSkillCues": ["maxWorkers=1", "SQLITE_BUSY"],
+      "proceduralSkill": {
+        "goal": "排查并规避 Windows 下 Vitest 并发访问 SQLite 导致的 SQLITE_BUSY 锁表",
+        "steps": [
+          "执行测试时添加 --maxWorkers=1 串行化访问同一 SQLite 文件",
+          "在测试用例 finally 块中显式调用 store.close() 释放句柄"
+        ],
+        "pitfallCues": ["不要通过无限放大超时掩盖未关闭句柄"],
+        "outcome": "failure_recovery"
+      },
+      "notes": "新会话遇同类 SQLite 锁表直接命中避坑技能卡。"
+    },
+    {
+      "id": "PS02",
+      "category": "pitfall-skill",
+      "title": "Windows PowerShell 5.1 命令分隔符避坑卡",
+      "domain": "project",
+      "kind": "pitfall",
+      "turns": [
+        {
+          "role": "user",
+          "text": "在 Windows PowerShell 5.1 里直接敲 && 串联命令报错了，换成 ; 分隔再检查 $LASTEXITCODE 才顺利跑通。"
+        }
+      ],
+      "probeQuery": "在这台 Windows 终端里用 && 串两条校验命令报语法错了，怎么改？",
+      "expectedRecallTerms": ["LASTEXITCODE", "PowerShell"],
+      "expectedSkillCues": [";", "$LASTEXITCODE"],
+      "proceduralSkill": {
+        "goal": "修复 Windows PowerShell 5.1 不支持 && 命令链接引发的语法错误",
+        "steps": [
+          "将命令之间的 && 替换为 ;",
+          "在前一条命令结束后检查 $LASTEXITCODE 或 $? 再决定是否继续"
+        ],
+        "pitfallCues": ["不要假设 bash 的 && 或 || 在 PowerShell 5.1 可用"],
+        "outcome": "failure_recovery"
+      },
+      "notes": "命中终端兼容性避坑卡，一次给对写法。"
+    },
+    {
+      "id": "PS03",
+      "category": "pitfall-skill",
+      "title": "oxlint 拦截 crypto.randomUUID 避坑卡",
+      "domain": "project",
+      "kind": "pitfall",
+      "turns": [
+        {
+          "role": "user",
+          "text": "提交前 oxlint 卡住了 crypto.randomUUID，原因是非 HTTPS 局域网浏览器环境会禁用该 API，改成 randomBytes 或仓内封装的 ID 生成函数就过了。"
+        }
+      ],
+      "probeQuery": "刚写的新模块又被 oxlint 拦在 crypto.randomUUID 上，该怎么修？",
+      "expectedRecallTerms": ["randomUUID", "randomBytes"],
+      "expectedSkillCues": ["randomBytes", "crypto.randomUUID"],
+      "proceduralSkill": {
+        "goal": "解决仓内 oxlint 禁用 crypto.randomUUID 的 lint 拦截",
+        "steps": [
+          "前端/通用模块改用 @deepseek-ai/dsh-util-crypto 生成 ID",
+          "Node 离线脚本使用 node:crypto 的 randomBytes 生成唯一标识"
+        ],
+        "pitfallCues": ["不要加 lint ignore 注释绕过安全上下文限制"],
+        "outcome": "failure_recovery"
+      },
+      "notes": "命中仓库既有静态门禁避坑经验。"
+    },
+    {
+      "id": "PS04",
+      "category": "pitfall-skill",
+      "title": "扫描件 PDF 空文本层离线 OCR 避坑卡",
+      "domain": "project",
+      "kind": "pitfall",
+      "turns": [
+        {
+          "role": "user",
+          "text": "导入扫描版 PDF 之后检索啥也搜不到，查出来是原文件没有文本层，先过一遍内置离线 CPU OCR 抽出页级文字再进 BM25F 索引就能搜到了。"
+        }
+      ],
+      "probeQuery": "刚塞进知识库的一份扫描 PDF 完全搜不出关键词，排查第一步做啥？",
+      "expectedRecallTerms": ["OCR", "BM25F"],
+      "expectedSkillCues": ["OCR", "文本层"],
+      "proceduralSkill": {
+        "goal": "修复扫描件 PDF 因缺失文本层导致的知识库零命中问题",
+        "steps": [
+          "先检查 PDF 页面是否缺乏原生文本层或属于高密度图像页",
+          "调用内置离线 CPU OCR 提取页级文本后重新写入 BM25F 索引"
+        ],
+        "pitfallCues": ["不要静默跳过空文本层页面造成假索引完成"],
+        "outcome": "failure_recovery"
+      },
+      "notes": "命中知识库扫描件处理避坑卡，避免走弯路。"
+    }
+  ]
+}

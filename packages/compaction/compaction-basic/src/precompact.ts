@@ -51,6 +51,8 @@ export interface PreCompactionKey {
   readonly replaceGeneration: number
   /** Canonical routed `provider/model` target identifier. */
   readonly targetKey: string
+  /** Canonical `provider/model` of the auxiliary model that generated this summary, or `''` when unspecified. */
+  readonly auxRouteKey: string
   /** Canonical `provider/model` of `answeredRoute`, or `''` before any assistant reply. */
   readonly answeredRouteKey: string
   /** Deterministic SHA-256 hex digest over exact seqs, message roles/block types, and content digests in `[start, end]`. */
@@ -76,6 +78,7 @@ export interface BuildPreCompactionKeyParams {
   readonly end: SessionSeq
   readonly shadowedSeqs: readonly SessionSeq[]
   readonly targetKey: string
+  readonly auxRouteKey?: string | undefined
   readonly answeredRoute: AnsweredRoute
   readonly omittedSeqs?: readonly SessionSeq[] | undefined
   readonly toolResultLimits?: ToolResultLimits | undefined
@@ -96,6 +99,7 @@ export interface PreCompactionPrefixMatchCriteria {
   readonly start: SessionSeq
   readonly replaceGeneration: number
   readonly targetKey: string
+  readonly auxRouteKey?: string | undefined
   readonly answeredRouteKey: string
   readonly toolsDigest: string
   readonly omittedSeqsKey: string
@@ -433,6 +437,7 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     end,
     shadowedSeqs,
     targetKey,
+    auxRouteKey = '',
     answeredRoute,
     omittedSeqs,
     toolResultLimits,
@@ -447,6 +452,7 @@ export function buildPreCompactionKey(params: BuildPreCompactionKeyParams): PreC
     end,
     replaceGeneration,
     targetKey,
+    auxRouteKey,
     answeredRouteKey: formatAnsweredRouteKey(answeredRoute),
     rangeDigest: computeRangeDigest(session, shadowedSeqs),
     toolsDigest: computeToolsDigest(session),
@@ -478,6 +484,7 @@ export function preCompactionKeysEqual(a: PreCompactionKey, b: PreCompactionKey)
     && a.end === b.end
     && a.replaceGeneration === b.replaceGeneration
     && a.targetKey === b.targetKey
+    && a.auxRouteKey === b.auxRouteKey
     && a.answeredRouteKey === b.answeredRouteKey
     && a.rangeDigest === b.rangeDigest
     && a.toolsDigest === b.toolsDigest
@@ -508,6 +515,7 @@ export function matchPreCompactionPrefixSpan(
     cached.start !== criteria.start
     || cached.replaceGeneration !== criteria.replaceGeneration
     || cached.targetKey !== criteria.targetKey
+    || cached.auxRouteKey !== (criteria.auxRouteKey ?? '')
     || cached.answeredRouteKey !== criteria.answeredRouteKey
     || cached.toolsDigest !== criteria.toolsDigest
     || cached.omittedSeqsKey !== criteria.omittedSeqsKey
@@ -823,13 +831,18 @@ export class PreCompactionCache {
     return false
   }
 
-  /** Abort all in-flight background work, clear all timers, and disable future starts. */
-  dispose(): void {
-    this.disposed = true
+  /** Abort and clear every active cached entry without permanently disposing the cache. */
+  invalidateAll(): void {
     for (const [session, entry] of [...this.entries]) {
       this.invalidateEntry(session, entry)
     }
     this.entries.clear()
+  }
+
+  /** Abort all in-flight background work, clear all timers, and disable future starts. */
+  dispose(): void {
+    this.disposed = true
+    this.invalidateAll()
   }
 
   private invalidateEntry(session: Session, entry: PreCompactionEntry): void {

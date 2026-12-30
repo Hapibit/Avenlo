@@ -36,7 +36,7 @@ import { NS } from './locales.ts'
 import { buildEvolutionRecordLookup } from './MemoryEvolutionCard.tsx'
 import { pendingDraftReasonKey } from './ui-helpers.ts'
 import { DOMAIN_FILTER_LABELS, SCOPE_FILTER_LABELS } from './memory-entry-parts.tsx'
-import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
+import { visibleBookTabs, type BookTab } from './CompanionNavigation.tsx'
 import { personaBaseOf, readCompanionDrafts, restoreCompanionDrafts, writeCompanionDrafts } from './companion-draft-storage.ts'
 import {
   CompanionCapsuleTrigger,
@@ -136,24 +136,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   tRef.current = t
   const mountedRef = useRef(true)
 
-  const hasQq = page && owner && companionActions?.qqPane !== undefined
   const [requestedTab, setTab] = useState<BookTab>(page ? 'companion' : 'current')
   const [tabNavDir, setTabNavDir] = useState<'none' | 'forward' | 'backward'>('none')
-  const tabOrder = page && owner
-    ? OWNER_TAB_ORDER.filter(key => hasQq || key !== 'qq')
-    : SESSION_TAB_ORDER
-  const prevTabIndexRef = useRef(tabOrder.indexOf(page ? 'companion' : 'current'))
-  const selectTab = useCallback((next: BookTab): void => {
-    const nextIdx = tabOrder.indexOf(next)
-    const prevIdx = prevTabIndexRef.current
-    if (nextIdx >= 0 && nextIdx !== prevIdx) {
-      setTabNavDir(nextIdx > prevIdx ? 'forward' : 'backward')
-      prevTabIndexRef.current = nextIdx
-    } else {
-      setTabNavDir('none')
-    }
-    setTab(next)
-  }, [tabOrder])
+  const prevTabIndexRef = useRef<number | null>(null)
 
   const [lifestyleRequest, setLifestyleRequest] = useState<CompanionLifestyleTabRequest | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -223,10 +208,29 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   }
   const data = resource.value ?? (resource.status === 'loading' ? lastLiveResourceRef.current?.value : undefined)
   const hasCompanion = data?.persona !== undefined && data.current !== undefined
-  const tab = (!hasCompanion && (requestedTab === 'companion' || (!owner && requestedTab === 'lifestyle')))
+  const hasCompanionService = companionActions !== undefined || hasCompanion
+  const hasQq = page && owner && hasCompanionService && companionActions?.qqPane !== undefined
+  const tab = (!hasCompanion && requestedTab === 'companion')
+    || (!hasCompanionService && (requestedTab === 'lifestyle' || requestedTab === 'todo'))
+    || (!owner && !hasCompanion && requestedTab === 'lifestyle')
     || (!hasQq && requestedTab === 'qq')
     ? 'current'
     : requestedTab
+  const tabOrder = useMemo(
+    () => visibleBookTabs(page && owner, hasCompanion, hasQq, hasCompanionService),
+    [hasCompanion, hasCompanionService, hasQq, owner, page],
+  )
+  const selectTab = useCallback((next: BookTab): void => {
+    const nextIdx = tabOrder.indexOf(next)
+    const prevIdx = prevTabIndexRef.current ?? tabOrder.indexOf(tab)
+    if (nextIdx >= 0 && prevIdx >= 0 && nextIdx !== prevIdx) {
+      setTabNavDir(nextIdx > prevIdx ? 'forward' : 'backward')
+      prevTabIndexRef.current = nextIdx
+    } else {
+      setTabNavDir('none')
+    }
+    setTab(next)
+  }, [tab, tabOrder])
   const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<BookTab>>(() => new Set())
   useEffect(() => {
     if (tab === 'lifestyle' || tab === 'todo' || tab === 'qq') setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)))
@@ -541,7 +545,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     setRequestedOpen(value => !value)
   }, [])
 
-  const heading = page && (hasCompanion || data === undefined) ? t('companionNavigation') : t('title')
+  const heading = page && hasCompanionService
+    ? t('companionNavigation')
+    : (page && owner ? t('memoryNavigation') : t('title'))
   const showPending = pendingUpdatesExpanded ?? (page && data?.pendingTotal === 1)
   const canRejectDraft = (props.view === 'owner' && props.reject !== undefined) || capsuleRuntime?.rejectDraft !== undefined
 
@@ -549,7 +555,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     <MemoryEntryPanelBody
       t={t} activeLocale={activeLocale} useResource={useResource} page={page} owner={owner} ready={ready}
       tab={tab} tabId={tabId} tabNavDir={tabNavDir} visitedTabs={visitedTabs}
-      hasCompanion={hasCompanion} hasQq={hasQq} settingsOpen={settingsOpen} memoryOnlyPopover={memoryOnlyPopover}
+      hasCompanion={hasCompanion} hasCompanionService={hasCompanionService} hasQq={hasQq}
+      settingsOpen={settingsOpen} memoryOnlyPopover={memoryOnlyPopover}
       heading={heading} revision={revision} resourceStatus={resource.status}
       data={data} emptyLibrary={emptyLibrary} reviewSessionId={reviewSessionId}
       currentSessionId={props.view === 'owner' ? undefined : props.sessionId}

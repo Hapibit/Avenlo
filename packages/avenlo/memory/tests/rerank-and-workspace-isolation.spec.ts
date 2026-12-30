@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { inferMemoryMetadata } from '../src/confirmation-policy.ts'
@@ -57,19 +59,17 @@ describe('pitfall metadata, running-turn rerank, context protection, and workspa
     const streamMock = vi.fn(() => (async function* () {
       yield { type: 'text-delta', text: '[2, 1]' }
     })())
-    const ctx = {
-      get(key: string) {
-        if (key === 'llm') return { stream: streamMock }
-        return undefined
-      },
-    }
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    ctx.provide('llm' as never, { stream: streamMock } as never)
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'deepseek', model: 'deepseek-chat' } })
     const runningAgent = {
       status: 'running',
       session: { id: SessionId('sess-active') },
       options: { provider: 'deepseek', model: 'deepseek-chat' },
     }
     const res = await rerankRecallCandidates({
-      ctx: ctx as never,
+      ctx,
       agent: runningAgent as never,
       query: '项目用什么包管理器',
       records,

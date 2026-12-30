@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { officialClientBuildEnvironment, writeClientBuildRecord } from '../client-build-environment.ts'
 import { runGate, type Gate } from '../run-gates.ts'
 import { removeFixtureSafely } from '../test-fixture-cleanup.ts'
@@ -228,7 +229,10 @@ describe('release pack CLI', () => {
     const root = fixture()
     packageFixture(root, 'packages/util/alpha', '@deepseek-ai/alpha')
     packageFixture(root, 'apps/cli', '@deepseek-ai/dsh', { files: ['lib/index.js', 'src/bin.ts'] })
-    for (const name of ['subagent-claude-code', 'subagent-codex']) packageFixture(root, `packages/subagent/${name}`, `@deepseek-ai/dsh-${name}`)
+    for (const pkgName of ON_DEMAND_BUNDLES) {
+      const slug = pkgName.replace(/^@deepseek-ai\/dsh-/u, '')
+      packageFixture(root, `packages/bundle/${slug}`, pkgName)
+    }
     write(join(root, 'apps/cli/src/bin.ts'), 'export const bin = 1\n')
     write(join(root, 'apps/web/dist/index.html'), '<main></main>')
     writeClientBuildRecord(root, officialClientBuildEnvironment(root, { DSH_CLIENT_COMMIT_HASH: commit }))
@@ -411,7 +415,11 @@ describe('release pack CLI', () => {
     stagedDocumentation(root)
     // pnpmfile.test-fixture installs a docs tree without the generated index while the fixture packs.
     installPackedDocsWithoutIndex(root)
-    for (const name of ['subagent-claude-code', 'subagent-codex', 'library']) packageFixture(root, `packages/subagent/${name}`, `@deepseek-ai/dsh-${name}`)
+    for (const pkgName of ON_DEMAND_BUNDLES) {
+      const slug = pkgName.replace(/^@deepseek-ai\/dsh-/u, '')
+      packageFixture(root, `packages/bundle/${slug}`, pkgName)
+    }
+    packageFixture(root, 'packages/subagent/library', '@deepseek-ai/dsh-library')
     write(join(root, 'apps/cli/src/bin.ts'), 'export const bin = 1\n')
     write(join(root, 'apps/web/dist/index.html'), '<main></main>')
     writeClientBuildRecord(root, officialClientBuildEnvironment(root, { DSH_CLIENT_COMMIT_HASH: commit }))
@@ -421,7 +429,7 @@ describe('release pack CLI', () => {
     // The installed entry validates last: every member tarball exists before its payload is rejected.
     expect(result.status, result.stderr).not.toBe(0)
     expect(result.stderr).toContain('@deepseek-ai/dsh packed no upgrade guide index')
-    expect(readdirSync(join(root, 'packed')).filter(name => name.endsWith('.tgz')).sort()).toHaveLength(5)
+    expect(readdirSync(join(root, 'packed')).filter(name => name.endsWith('.tgz')).sort()).toHaveLength(ON_DEMAND_BUNDLES.length + 3)
     expect(existsSync(join(root, 'packed', PUBLISH_ORDER_FILE))).toBe(false)
   })
 

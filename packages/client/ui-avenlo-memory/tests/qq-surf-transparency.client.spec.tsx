@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createQqTranslator, translateQqErrorCode } from '../src/client/qq/locales.ts'
 import {
@@ -16,6 +16,7 @@ import type {
   QqCompanionUiOverview,
   QqCompanionUiRemote,
   QqLoginStateSnapshot,
+  QqPeerProfile,
   QqSettingsSaveRequest,
   QqSurfItem,
   QqSurfTriggerInput,
@@ -336,72 +337,26 @@ function makeRemote(
   }
 }
 
-describe('QqLedgerPanel inline controls & surfFrameCount state parity', () => {
-  it('toggles 开启闲时看视频 and changes 每次抽帧数 (0/2/4/6/8) directly via saveSettings without leaving the subtab', async () => {
+describe('QqLedgerPanel retired surf UI removal & surfFrameCount controller compatibility', () => {
+  it('omits retired Bilibili/Douyin idle video surf toggles, frame selectors, and trigger buttons while keeping Tab 1 edits intact', async () => {
     const zhT = createQqTranslator('zh')
     const surfT = createQqSurfTranslator('zh')
-    const baseOff = makeOverview({
-      revision: 4,
-      surfConfig: {
-        enabled: false,
-        publicCommentLockedOff: true,
-        biliPausedUntilMs: null,
-        dailyTokensUsed: 0,
-        dailyTokensCap: 12000,
-        frameCount: 4,
-      },
-      surfStatus: {
-        enabled: false,
-        pausedUntilMs: null,
-        lastSurfAt: null,
-        lastReason: null,
-        running: false,
-      },
-    })
-    const remote = makeRemote({}, { overview: baseOff, surfItems: [] })
-    const saveSettingsSpy = vi.spyOn(remote, 'saveSettings')
+    const remote = makeRemote({}, { surfItems: [] })
 
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
 
-    // Dirty an unrelated Tab 1 field to prove Tab 4 inline quick-saves do NOT wipe Tab 1 draft edits.
     const ownerInput = screen.getByRole('textbox', { name: zhT.ownerQqField })
     fireEvent.change(ownerInput, { target: { value: '99887766' } })
     expect(screen.getByText(zhT.phaseDraft)).toBeTruthy()
 
-    // Switch to Tab 4 (动态与群友) and verify inline controls + disabled action buttons.
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
-    const enableBox = screen.getByRole('checkbox', { name: surfT.enableWatchCheck })
-    const frameSelect = screen.getByRole('combobox', { name: surfT.frameCountLabel })
-    expect(enableBox).toHaveProperty('checked', false)
-    expect(frameSelect).toHaveProperty('value', '4')
-    expect(screen.getByText(surfT.methodReadout(4))).toBeTruthy()
+    expect(screen.queryByRole('checkbox', { name: surfT.enableWatchCheck })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: surfT.frameCountLabel })).toBeNull()
+    expect(screen.queryByRole('button', { name: surfT.bilibiliTriggerButton })).toBeNull()
+    expect(screen.queryByRole('button', { name: surfT.douyinTriggerButton })).toBeNull()
+    expect(screen.queryByRole('list', { name: surfT.listAria })).toBeNull()
 
-    const optionValues = Array.from(frameSelect.querySelectorAll('option')).map(opt => opt.value)
-    expect(optionValues).toEqual(['0', '2', '4', '6', '8'])
-    expect(screen.getByRole('button', { name: surfT.bilibiliTriggerButton })).toHaveProperty('disabled', true)
-    expect(screen.getByRole('button', { name: surfT.douyinTriggerButton })).toHaveProperty('disabled', true)
-
-    // One-click enable saves surfEnabled directly and immediately unlocks both trigger buttons.
-    await act(async () => { fireEvent.click(enableBox) })
-    expect(saveSettingsSpy).toHaveBeenNthCalledWith(1, { expectedRevision: 4, surfEnabled: true })
-    expect(enableBox).toHaveProperty('checked', true)
-    expect(screen.getByRole('button', { name: surfT.bilibiliTriggerButton })).toHaveProperty('disabled', false)
-    expect(screen.getByRole('button', { name: surfT.douyinTriggerButton })).toHaveProperty('disabled', false)
-
-    // Switch frame count to 0 -> saves surfFrameCount: 0 and updates method readout to 0-frame mode.
-    await act(async () => { fireEvent.change(frameSelect, { target: { value: '0' } }) })
-    expect(saveSettingsSpy).toHaveBeenNthCalledWith(2, { expectedRevision: 5, surfFrameCount: 0 })
-    expect(frameSelect).toHaveProperty('value', '0')
-    expect(screen.getByText(surfT.methodReadout(0))).toBeTruthy()
-
-    // Switch frame count to 8 -> saves surfFrameCount: 8 and updates method readout to 8 frames.
-    await act(async () => { fireEvent.change(frameSelect, { target: { value: '8' } }) })
-    expect(saveSettingsSpy).toHaveBeenNthCalledWith(3, { expectedRevision: 6, surfFrameCount: 8 })
-    expect(frameSelect).toHaveProperty('value', '8')
-    expect(screen.getByText(surfT.methodReadout(8))).toBeTruthy()
-
-    // Verify Tab 1 unsaved ownerQq edit was preserved cleanly.
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabGateway }))
     expect(screen.getByRole('textbox', { name: zhT.ownerQqField })).toHaveProperty('value', '99887766')
   })
@@ -436,94 +391,17 @@ describe('QqLedgerPanel inline controls & surfFrameCount state parity', () => {
   })
 })
 
-describe('QqLedgerPanel Bilibili & Douyin manual triggers and skip localization', () => {
-  it('invokes triggerSurfNow({ platform: "bilibili" | "douyin" }) with isolated busy states and localizes douyin_anticrawl_blocked', async () => {
-    const zhT = createQqTranslator('zh')
-    const surfT = createQqSurfTranslator('zh')
+describe('Surf URL sanitizer, duration/timestamp formatters & error code localization', () => {
+  it('blocks non-https URLs, formats timestamps cleanly, and localizes legacy surf reason codes', () => {
+    expect(toSafeHttpsUrl('https://www.bilibili.com/video/BV1xx411c7mD')).toBe('https://www.bilibili.com/video/BV1xx411c7mD')
+    expect(toSafeHttpsUrl('javascript:alert(1)')).toBeNull()
+    expect(toSafeHttpsUrl('http://example.com/v')).toBeNull()
+    expect(toSafeHttpsUrl('data:text/html,<h1>x</h1>')).toBeNull()
+    expect(formatSurfDuration(225)).toBe('3:45')
+    expect(formatSurfDuration(3661)).toBe('1:01:01')
+    expect(formatSurfTimestamps([18, 42, 65, 90])).toBe('0:18 · 0:42 · 1:05 · 1:30')
+    expect(formatSurfWatchTime(SAMPLE_WATCH_MS)).toBe('12-24 21:15')
 
-    let resolveBili!: (val: Awaited<ReturnType<QqCompanionUiRemote['triggerSurfNow']>>) => void
-    let resolveDouyin!: (val: Awaited<ReturnType<QqCompanionUiRemote['triggerSurfNow']>>) => void
-    const triggerSurfNow = vi.fn((input?: QqSurfTriggerInput) => (
-      new Promise<Awaited<ReturnType<QqCompanionUiRemote['triggerSurfNow']>>>((resolve) => {
-        if (input?.platform === 'douyin') resolveDouyin = resolve
-        else resolveBili = resolve
-      })
-    ))
-    const remote = makeRemote({ triggerSurfNow }, { surfItems: [] })
-
-    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
-
-    // Trigger Bilibili -> calls { platform: 'bilibili' } and shows Bilibili busy label only.
-    fireEvent.click(screen.getByRole('button', { name: surfT.bilibiliTriggerButton }))
-    expect(triggerSurfNow).toHaveBeenNthCalledWith(1, { platform: 'bilibili' })
-    expect(screen.getByRole('button', { name: surfT.bilibiliTriggeringButton })).toHaveProperty('disabled', true)
-    expect(screen.getByRole('button', { name: surfT.douyinTriggerButton })).toHaveProperty('disabled', true)
-
-    await act(async () => {
-      resolveBili({
-        ok: true,
-        value: {
-          surfed: true,
-          reason: 'surfed_popular_bilibili',
-          entry: {
-            id: 's-bili-new',
-            platform: 'bilibili',
-            title: '新逛到的手冲咖啡指南',
-            summary: '看了 4 帧手冲萃取，挺解压的。',
-            moodTag: '放松',
-            createdAtMs: SAMPLE_WATCH_MS,
-            tokensUsed: 60,
-            simulatedSurf: true,
-            publicCommentSent: false,
-            url: 'https://www.bilibili.com/video/BV1aa411c111',
-            watchMode: 'frames_vision',
-            framesSampled: 4,
-            frameTimestampsSec: [10, 25, 45, 70],
-          },
-          surfStatus: {
-            enabled: true,
-            pausedUntilMs: null,
-            lastSurfAt: SAMPLE_WATCH_MS,
-            lastReason: 'surfed_popular_bilibili',
-            running: false,
-          },
-        },
-      })
-      await Promise.resolve()
-    })
-    expect(screen.getByText('新逛到的手冲咖啡指南')).toBeTruthy()
-    expect(screen.getByRole('status').textContent).toContain('逛完 B 站啦')
-
-    // Trigger Douyin -> calls { platform: 'douyin' }, surfaces localized Chinese feedback on douyin_anticrawl_blocked.
-    fireEvent.click(screen.getByRole('button', { name: surfT.douyinTriggerButton }))
-    expect(triggerSurfNow).toHaveBeenNthCalledWith(2, { platform: 'douyin' })
-    expect(screen.getByRole('button', { name: surfT.douyinTriggeringButton })).toHaveProperty('disabled', true)
-
-    await act(async () => {
-      resolveDouyin({
-        ok: true,
-        value: {
-          surfed: false,
-          reason: 'douyin_anticrawl_blocked',
-          surfStatus: {
-            enabled: true,
-            pausedUntilMs: null,
-            lastSurfAt: SAMPLE_WATCH_MS,
-            lastReason: 'douyin_anticrawl_blocked',
-            running: false,
-          },
-        },
-      })
-      await Promise.resolve()
-    })
-
-    const statusBanner = screen.getByRole('status').textContent ?? ''
-    expect(statusBanner).toContain('抖音触发反爬验证')
-    expect(statusBanner).not.toContain('douyin_anticrawl_blocked')
-
-    // Verify all 6 required skip/anti-crawl reason codes map cleanly in ZH and EN.
     const reasons = [
       'douyin_anticrawl_blocked',
       'douyin_unavailable',
@@ -540,107 +418,6 @@ describe('QqLedgerPanel Bilibili & Douyin manual triggers and skip localization'
       expect(/[\u3400-\u9fff]/u.test(zhReason)).toBe(true)
       expect(/[\u3400-\u9fff]/u.test(enReason)).toBe(false)
     }
-  })
-})
-
-describe('QqLedgerPanel transparent watched-video list, safe links & platform filter', () => {
-  it('renders safe https links (blocking javascript:/http:), all 4 watch modes, timestamps, metadata, shared tag, and 3-way filter', async () => {
-    const zhT = createQqTranslator('zh')
-    const surfT = createQqSurfTranslator('zh')
-    const remote = makeRemote()
-
-    expect(toSafeHttpsUrl('https://www.bilibili.com/video/BV1xx411c7mD')).toBe('https://www.bilibili.com/video/BV1xx411c7mD')
-    expect(toSafeHttpsUrl('javascript:alert(1)')).toBeNull()
-    expect(toSafeHttpsUrl('http://example.com/v')).toBeNull()
-    expect(toSafeHttpsUrl('data:text/html,<h1>x</h1>')).toBeNull()
-    expect(formatSurfDuration(225)).toBe('3:45')
-    expect(formatSurfDuration(3661)).toBe('1:01:01')
-    expect(formatSurfTimestamps([18, 42, 65, 90])).toBe('0:18 · 0:42 · 1:05 · 1:30')
-    expect(formatSurfWatchTime(SAMPLE_WATCH_MS)).toBe('12-24 21:15')
-
-    document.documentElement.setAttribute('data-theme', 'dark')
-    const view = render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
-    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
-
-    const list = screen.getByRole('list', { name: surfT.listAria })
-    expect(within(list).getAllByRole('listitem')).toHaveLength(3)
-    fireEvent.click(screen.getByRole('button', { name: zhT.expandList(1) }))
-    const rows = within(list).getAllByRole('listitem')
-    expect(rows).toHaveLength(4)
-
-    // Row 1 (Bilibili frames_vision): safe https link, UP主, MM-DD HH:MM, duration, watch mode, sharedToOwner, sampled timestamps.
-    const row1 = rows[0]!
-    const link1 = within(row1).getByRole('link', { name: surfT.openOriginalLink })
-    expect(link1.getAttribute('href')).toBe('https://www.bilibili.com/video/BV1xx411c7mD')
-    expect(link1.getAttribute('target')).toBe('_blank')
-    expect(link1.getAttribute('rel')).toBe('noopener noreferrer')
-    expect(row1.textContent).toContain('B站')
-    expect(row1.textContent).toContain('UP主 老巷厨房')
-    expect(row1.textContent).toContain('12-24 21:15')
-    expect(row1.textContent).toContain('3:45')
-    expect(row1.textContent).toContain('看了 4 张画面')
-    expect(row1.textContent).toContain('心情：嘴馋')
-    expect(row1.textContent).toContain('已分享给主人')
-    expect(row1.textContent).toContain('查看时间点：0:18 · 0:42 · 1:05 · 1:30')
-    expect(screen.getByText('今日浏览额度已用 180 / 12000')).toBeTruthy()
-    expect(surfT.methodReadout(4)).toContain('画面截图')
-    expect(surfT.methodReadout(4)).not.toContain('雪碧图')
-    expect(surfT.frameCountLabel).not.toContain('抽帧')
-
-    // Row 2 (Bilibili videoshot_only with javascript: URL): NO link rendered!
-    const row2 = rows[1]!
-    expect(within(row2).queryByRole('link')).toBeNull()
-    expect(row2.textContent).toContain('仅读简介（2 张未识图）')
-    expect(row2.textContent).toContain('查看时间点：0:15 · 1:15')
-
-    // Row 3 (Douyin chat_link with https URL): safe link + 作者 + 聊天链接记录.
-    const row3 = rows[2]!
-    const link3 = within(row3).getByRole('link', { name: surfT.openOriginalLink })
-    expect(link3.getAttribute('href')).toBe('https://www.douyin.com/video/7390001')
-    expect(row3.textContent).toContain('抖音')
-    expect(row3.textContent).toContain('作者 街头美食记')
-    expect(row3.textContent).toContain('0:45')
-    expect(row3.textContent).toContain('聊天链接记录')
-
-    // Row 4 (Douyin metadata_only with http: URL): NO link rendered + 仅标题简介.
-    const row4 = rows[3]!
-    expect(within(row4).queryByRole('link')).toBeNull()
-    expect(row4.textContent).toContain('仅标题简介')
-
-    // Platform filter uses SegmentedControl (tablist/tab) switching visible items accurately.
-    const filterGroup = screen.getByRole('tablist', { name: surfT.filterGroupAria })
-    const allBtn = within(filterGroup).getByRole('tab', { name: '全部 4' })
-    const biliBtn = within(filterGroup).getByRole('tab', { name: 'B 站 2' })
-    const douyinBtn = within(filterGroup).getByRole('tab', { name: '抖音 2' })
-    expect(allBtn.getAttribute('aria-selected')).toBe('true')
-
-    fireEvent.click(biliBtn)
-    expect(biliBtn.getAttribute('aria-selected')).toBe('true')
-    expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(2)
-    expect(screen.queryByText('夜市铁板豆腐滋滋作响')).toBeNull()
-
-    fireEvent.click(douyinBtn)
-    expect(douyinBtn.getAttribute('aria-selected')).toBe('true')
-    expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(2)
-    expect(screen.queryByText('手工拉面师傅一小时还原老味道')).toBeNull()
-
-    fireEvent.click(allBtn)
-    expect(within(screen.getByRole('list', { name: surfT.listAria })).getAllByRole('listitem')).toHaveLength(3)
-    expect(screen.getByRole('button', { name: zhT.expandList(1) }).getAttribute('aria-expanded')).toBe('false')
-    view.unmount()
-
-    // English locale in light theme renders clean EN copy with zero CJK leaks in labels.
-    document.documentElement.setAttribute('data-theme', 'light')
-    const enT = createQqTranslator('en')
-    const enSurf = createQqSurfTranslator('en')
-    render(<QqCompanionPane remote={makeRemote()} active sampleTabLabel="QQ Companion" />)
-    await waitFor(() => { expect(screen.getByText(enT.phaseSaved)).toBeTruthy() })
-    fireEvent.click(screen.getByRole('tab', { name: enT.tabLedger(0) }))
-    expect(screen.getByRole('checkbox', { name: enSurf.enableWatchCheck })).toBeTruthy()
-    expect(screen.getByRole('combobox', { name: enSurf.frameCountLabel })).toBeTruthy()
-    expect(screen.getByRole('button', { name: enSurf.bilibiliTriggerButton })).toBeTruthy()
-    expect(screen.getByRole('button', { name: enSurf.douyinTriggerButton })).toBeTruthy()
   })
 })
 
@@ -795,107 +572,73 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
     expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('no_unseen_douyin_trend', 'zh'))).toBe(true)
     expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('no_unseen_douyin_trend', 'en'))).toBe(false)
 
-    // 2. Switching to ledger tab auto-refreshes newly added background Bilibili video + Refresh button guards re-entry
-    let dynamicItems: QqSurfItem[] = []
+    // 2. Switching to ledger tab auto-refreshes peer profiles + Refresh button guards re-entry
+    let dynamicPeers: QqPeerProfile[] = []
     let releaseManualRefresh: (() => void) | undefined
     let ledgerCalls = 0
-    const remote = makeRemote({}, {
-      overview: {
-        surfStatus: {
-          enabled: true,
-          pausedUntilMs: null,
-          lastSurfAt: 1_710_000_000_000,
-          lastReason: 'surfed_trending_douyin',
-          running: false,
-        },
-      },
-    })
+    const remote = makeRemote({}, { surfItems: [] })
     remote.listSurfAndSocialLedger = vi.fn(async () => {
       ledgerCalls += 1
       if (ledgerCalls === 3) {
         await new Promise<void>((resolvePromise) => { releaseManualRefresh = resolvePromise })
       }
-      return { ok: true as const, value: { surfItems: [...dynamicItems], peerProfiles: [] } }
+      return { ok: true as const, value: { surfItems: [], peerProfiles: [...dynamicPeers] } }
     })
 
     const view = render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
     expect(ledgerCalls).toBe(1)
 
-    // Simulate background surf finishing while user was on gateway tab
-    dynamicItems = [
+    dynamicPeers = [
       {
-        id: 'bg-1',
-        platform: 'bilibili',
-        videoId: 'BV1BgAuto001',
-        title: '后台刚刷到的猫猫弹钢琴',
-        summary: '小猫弹琴超治愈',
-        moodTag: 'curious',
-        author: '猫琴手',
-        url: 'https://www.bilibili.com/video/BV1BgAuto001',
-        durationSec: 95,
-        watchMode: 'frames_vision',
-        framesSampled: 4,
-        frameTimestampsSec: [12, 34, 56, 78],
-        sharedToOwner: true,
-        createdAtMs: 1_710_000_500_000,
-        tokensUsed: 180,
-        simulatedSurf: true,
-        publicCommentSent: false,
+        scopeKey: 'social_dm:qq:9001',
+        scopeType: 'social_dm',
+        maskedPeerId: '90****01',
+        displayName: '阿猫同学',
+        interactionCount: 3,
+        summaryNote: '聊过手冲咖啡',
+        lastActiveAtMs: 1_710_000_500_000,
+        isolatedFromOwnerMain: true,
       },
     ]
 
-    // Switch into Activity & Friends -> auto-refreshes new Bilibili video and hides surfed_trending_douyin skip text
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
-    await waitFor(() => { expect(screen.getByText('后台刚刷到的猫猫弹钢琴')).toBeTruthy() })
+    await waitFor(() => { expect(screen.getByText(/阿猫同学/u)).toBeTruthy() })
     expect(ledgerCalls).toBe(2)
-    expect(screen.queryByText(/surfed_trending_douyin/)).toBeNull()
 
-    // Click Refresh button -> enters disabled loading state, prevents duplicate re-entry, then renders newly pushed item
-    const surfT = createQqSurfTranslator('zh')
-    dynamicItems = [
+    dynamicPeers = [
       {
-        id: 'bg-2',
-        platform: 'bilibili',
-        videoId: 'BV1Manual002',
-        title: '刷新后出现的新番混剪',
-        summary: '刚刚私聊发给主人的视频',
-        moodTag: 'shared',
-        url: 'https://www.bilibili.com/video/BV1Manual002',
-        durationSec: 0,
-        watchMode: 'chat_link',
-        framesSampled: 0,
-        frameTimestampsSec: [],
-        sharedToOwner: true,
-        createdAtMs: 1_710_000_900_000,
-        tokensUsed: 0,
-        simulatedSurf: true,
-        publicCommentSent: false,
+        scopeKey: 'social_group:qq:8002',
+        scopeType: 'social_group',
+        maskedPeerId: '80****02',
+        displayName: '周末徒步群',
+        interactionCount: 7,
+        summaryNote: '周六爬山集合',
+        lastActiveAtMs: 1_710_000_900_000,
+        isolatedFromOwnerMain: true,
       },
-      ...dynamicItems,
+      ...dynamicPeers,
     ]
-    const refreshBtn = screen.getByRole('button', { name: surfT.refreshButton })
+    const refreshBtn = screen.getByRole('button', { name: '刷新' })
     fireEvent.click(refreshBtn)
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: surfT.refreshingButton }).hasAttribute('disabled')).toBe(true)
+      expect(screen.getByRole('button', { name: '刷新中…' }).hasAttribute('disabled')).toBe(true)
     })
-    fireEvent.click(screen.getByRole('button', { name: surfT.refreshingButton }))
+    fireEvent.click(screen.getByRole('button', { name: '刷新中…' }))
     expect(ledgerCalls).toBe(3)
     await act(async () => { releaseManualRefresh?.() })
-    await waitFor(() => { expect(screen.getByText('刷新后出现的新番混剪')).toBeTruthy() })
-    expect(screen.getByRole('button', { name: surfT.refreshButton }).hasAttribute('disabled')).toBe(false)
+    await waitFor(() => { expect(screen.getByText(/周末徒步群/u)).toBeTruthy() })
+    expect(screen.getByRole('button', { name: '刷新' }).hasAttribute('disabled')).toBe(false)
     view.unmount()
 
-    // English Refresh button renders cleanly
-    const enSurf = createQqSurfTranslator('en')
     const viewEn = render(<QqCompanionPane remote={makeRemote()} active sampleTabLabel="QQ Companion" />)
     await waitFor(() => { expect(screen.getByText(enT.phaseSaved)).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: enT.tabLedger(0) }))
-    await waitFor(() => { expect(screen.getByRole('button', { name: enSurf.refreshButton })).toBeTruthy() })
+    await waitFor(() => { expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy() })
     viewEn.unmount()
   })
 
-  it('surfaces douyinPausedUntilMs cooldown readout and disables only Douyin trigger while keeping Bilibili active', async () => {
+  it('keeps pure douyinPausedUntilMs cooldown helper intact without rendering retired surf trigger buttons', async () => {
     const zhT = createQqTranslator('zh')
     const surfT = createQqSurfTranslator('zh')
     const futureMs = Date.now() + 2 * 3_600_000
@@ -931,8 +674,7 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
     render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
     await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
     fireEvent.click(screen.getByRole('tab', { name: zhT.tabLedger(0) }))
-    expect(screen.getByText(controls.douyinCooldownLabel!)).toBeTruthy()
-    expect(screen.getByRole('button', { name: surfT.bilibiliTriggerButton })).toHaveProperty('disabled', false)
-    expect(screen.getByRole('button', { name: surfT.douyinTriggerButton })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: surfT.bilibiliTriggerButton })).toBeNull()
+    expect(screen.queryByRole('button', { name: surfT.douyinTriggerButton })).toBeNull()
   })
 })

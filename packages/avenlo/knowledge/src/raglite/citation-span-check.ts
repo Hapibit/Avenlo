@@ -27,15 +27,8 @@ import {
   type TextSentenceSpan,
 } from './citation-span-check-tokens.ts'
 
-/** Deterministic span-level grounding check result returned by {@link verifyCitationSpans}. */
-export interface CitationSpanCheckResult {
-  /** `true` when every extracted critical value and identifier in `answerText` is supported by `evidenceTexts`. */
-  readonly verified: boolean
-  /** Distinct extracted values and identifiers supported by at least one evidence passage. */
-  readonly matchedTokens: readonly string[]
-  /** Distinct extracted values and identifiers missing from all provided evidence passages. */
-  readonly unsupportedTokens: readonly string[]
-}
+import type { CitationSpanCheckResult } from '../types.ts'
+export type { CitationSpanCheckResult }
 
 interface ContextTerm {
   readonly term: string
@@ -287,6 +280,18 @@ function isBareAnchorFragment(analysis: ContextAnalysis): boolean {
     && isAnchorTokenKind(analysis.tokens[0].kind)
 }
 
+function isSentenceScopePreamble(firstClause: string, restClauses: readonly string[]): boolean {
+  const firstAnalysis = analyzeContextTerms(firstClause)
+  if (firstAnalysis.hasMeasuredValue || firstAnalysis.tokens.length === 0) return false
+  if (!firstAnalysis.tokens.every(token => token.kind === 'clause' || token.kind === 'date')) return false
+  const restAnalyses = restClauses.map(clause => analyzeContextTerms(clause))
+  for (const kind of ['clause', 'date'] as const) {
+    if (firstAnalysis.anchorsByKind[kind].size === 0) continue
+    if (restAnalyses.some(analysis => analysis.anchorsByKind[kind].size > 0)) return false
+  }
+  return true
+}
+
 function areKeySetsDistinct(sets: ReadonlyArray<ReadonlySet<string>>): boolean {
   const first = sets[0]
   if (first === undefined) return false
@@ -427,8 +432,19 @@ function buildPreparedEvidenceSentences(evidenceTexts: readonly string[]): {
 
       const splitIntoClauses = shouldSplitEvidenceSubClauses(subClauses)
       const targets = splitIntoClauses ? subClauses : [span.text]
-      for (const unitText of targets) {
-        const { terms } = analyzeContextTerms([unitText, ...sharedContextParts].join('\n'), {
+      const preambleContext = splitIntoClauses
+        && subClauses.length >= 2
+        && subClauses[0] !== undefined
+        && isSentenceScopePreamble(subClauses[0], subClauses.slice(1))
+        ? subClauses[0]
+        : undefined
+      for (let unitIdx = 0; unitIdx < targets.length; unitIdx += 1) {
+        const unitText = targets[unitIdx]
+        if (unitText === undefined) continue
+        const unitSharedParts = preambleContext !== undefined && unitIdx > 0
+          ? [preambleContext, ...sharedContextParts]
+          : sharedContextParts
+        const { terms } = analyzeContextTerms([unitText, ...unitSharedParts].join('\n'), {
           includeDateSubKeys: true,
         })
         const contextTerms = new Set<string>()

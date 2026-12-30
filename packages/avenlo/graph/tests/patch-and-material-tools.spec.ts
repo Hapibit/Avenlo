@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { applyGraphPatch, MAX_GRAPH_PATCH_OPS } from '../src/patch.ts'
 import { getGraphWritePerfStats, parseGraphJson } from '../src/graph-file.ts'
 import {
@@ -15,6 +16,11 @@ import {
 
 interface RegisteredTool {
   readonly name: string
+  readonly parameters?: {
+    readonly properties?: {
+      readonly ops?: { readonly description?: string }
+    }
+  }
   readonly isConcurrencySafe?: (args: unknown) => boolean
   execute(args: Record<string, unknown>, execCtx?: { readonly signal?: AbortSignal }): Promise<{
     readonly result: string
@@ -628,5 +634,68 @@ describe('graph patch and material reader tools', () => {
     expect(newCollapsed?.x === 160 && newCollapsed?.y === 580).toBe(false)
     expect(typeof newCollapsed?.x === 'number' && newCollapsed.x >= 100 && newCollapsed.x <= 360).toBe(true)
     expect(typeof newCollapsed?.y === 'number' && newCollapsed.y >= 500 && newCollapsed.y <= 680).toBe(true)
+  })
+
+  it('normalizes from/to aliases to source/target, rejects conflicting endpoints with ToolArgsError, and keeps patch schema zero-poisoning', () => {
+    const initial = `${JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      nodes: [
+        { id: 'n1', label: 'Gateway', x: 0, y: 0 },
+        { id: 'n2', label: 'Auth', x: 480, y: 0 },
+        { id: 'n3', label: 'Billing', x: 960, y: 0 },
+      ],
+      edges: [],
+    })}\n`
+
+    // Standard source/target, legacy from/to alias, and agreeing alias+canonical all produce canonical edges
+    const normalized = applyGraphPatch(initial, [
+      { op: 'add_edge', edge: { id: 'e-std', source: 'n1', target: 'n2' } },
+      { op: 'add_edge', edge: { id: 'e-alias', from: 'n2', to: 'n3' } },
+      { op: 'add_edge', edge: { id: 'e-same', from: 'n1', source: 'n1', to: 'n3', target: 'n3' } },
+      { op: 'add_edge', edge: { id: 'e-undef', source: 'n2', target: 'n3', from: undefined, to: undefined } },
+      { op: 'update_edge', id: 'e-alias', patch: { from: 'n1', to: 'n2', label: 're-routed' } },
+      { op: 'update_edge', id: 'e-undef', patch: { from: undefined, to: undefined } },
+    ])
+    const parsed = parseGraphJson(normalized.text)
+    const edges = parsed.edges as ReadonlyArray<Record<string, unknown>>
+    expect(edges).toEqual([
+      { id: 'e-std', source: 'n1', target: 'n2' },
+      { id: 'e-alias', source: 'n1', target: 'n2', label: 're-routed' },
+      { id: 'e-same', source: 'n1', target: 'n3' },
+      { id: 'e-undef', source: 'n2', target: 'n3' },
+    ])
+    const rawUndefEdge = (normalized.graph.edges as ReadonlyArray<Record<string, unknown>>).find(edge => edge.id === 'e-undef')
+    expect(rawUndefEdge).toBeDefined()
+    if (rawUndefEdge !== undefined) {
+      expect(Object.hasOwn(rawUndefEdge, 'from')).toBe(false)
+      expect(Object.hasOwn(rawUndefEdge, 'to')).toBe(false)
+    }
+    for (const edge of edges) {
+      expect('from' in edge).toBe(false)
+      expect('to' in edge).toBe(false)
+    }
+
+    // Conflicting from/source or to/target must fail loudly with ToolArgsError
+    expect(() => applyGraphPatch(initial, [
+      { op: 'add_edge', edge: { id: 'e-bad-src', from: 'n1', source: 'n2', to: 'n3' } },
+    ])).toThrow(ToolArgsError)
+    expect(() => applyGraphPatch(initial, [
+      { op: 'add_edge', edge: { id: 'e-bad-tgt', source: 'n1', to: 'n2', target: 'n3' } },
+    ])).toThrow(ToolArgsError)
+    expect(() => applyGraphPatch(normalized.text, [
+      { op: 'update_edge', id: 'e-std', patch: { from: 'n2', source: 'n3' } },
+    ])).toThrow(ToolArgsError)
+    expect(() => applyGraphPatch(normalized.text, [
+      { op: 'update_edge', id: 'e-std', patch: { to: 'n2', target: 'n3' } },
+    ])).toThrow(ToolArgsError)
+
+    // Tool schema description must advertise canonical source/target with zero from/to poisoning
+    const harness = createMockToolsAgent({ cwd })
+    const patchTool = harness.getTool(GRAPH_PATCH_TOOL)
+    const opsDescription = patchTool.parameters?.properties?.ops?.description ?? ''
+    expect(opsDescription).toContain('"source":"n1","target":"n2"')
+    expect(opsDescription).not.toContain('"from"')
+    expect(opsDescription).not.toContain('"to"')
   })
 })

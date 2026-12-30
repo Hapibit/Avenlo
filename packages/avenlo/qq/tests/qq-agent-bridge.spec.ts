@@ -17,7 +17,6 @@ import {
   QqStickerVault,
   resolveQqTurnPrincipal,
   splitReplyIntoQqChunks,
-  CompanionSurfLedger,
   GUI_TAKEOVER_DENIED_TOOLS,
   QQ_BRIDGE_DENIED_TOOLS,
   QQ_LIST_CONTACTS_TOOL_NAME,
@@ -737,7 +736,6 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     const store = new QqConfigStore(db)
     const memory = new QqMemoryAdapter(db)
     const stickers = new QqStickerVault(db)
-    const surf = new CompanionSurfLedger(db)
     let isOwner = true
 
     const config = {
@@ -787,7 +785,6 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
       config,
       memory,
       stickers,
-      surf,
       isOwnerAuthenticated: () => isOwner,
       getOwnerAgentTaskStatus: () => ({ status: 'running', taskId: 't-1', summary: 'test' }),
       listAvailableAgentSessions: () => [{ id: 'sess-a', label: 'Avenlo · sess-a' }],
@@ -869,6 +866,7 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
 
     const ctx: DshHostContextLike = {
       avenloCoreDb: db,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'mock-chat' }) },
       llm: {
         available: true,
         async generate(req) {

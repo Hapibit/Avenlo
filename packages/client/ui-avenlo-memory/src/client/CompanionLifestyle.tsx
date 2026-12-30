@@ -75,6 +75,7 @@ export function CompanionLifestyle({
   companionActions,
   actionSessionId,
   active = true,
+  refreshKey = 0,
   sessionOptions,
   milestones,
   requestedTab,
@@ -108,7 +109,7 @@ export function CompanionLifestyle({
     }
     setTab(requestedTab.tab)
   }, [onOpenQq, requestedTab?.token, requestedTab?.tab])
-  const address = active ? lifestyleAddress(day, month, retryNonce) : ''
+  const address = active ? lifestyleAddress(day, month, retryNonce + refreshKey) : ''
   const resource = useResource<'avenlolifestyle'>(address)
   if (!active || resource.status === 'failed') {
     lastLiveRef.current = null

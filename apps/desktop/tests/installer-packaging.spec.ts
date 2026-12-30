@@ -55,7 +55,29 @@ describe('installer preparation preserves application dependencies', () => {
       DSH_DESKTOP_AUTO_UPDATE_ENV: 'production', DSH_DESKTOP_UPDATE_CHANNEL: channel,
       DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN: 'https://policy.example.com' }, 'linux', 'x64')
     expect(config).toMatchObject({ toolsets: { appimage: '1.0.3' }, appId: 'com.deepseek.dsh', extraMetadata: { dshDesktopUpdateChannel: channel },
-      publish: [{ provider: 'generic', url: 'https://download.deepseek.com/dsh-desk/feeds/linux-x64/', channel }] })
+      publish: [{ provider: 'generic', url: 'https://github.com/Hapibit/Avenlo/releases/latest/download', channel }] })
+  })
+
+  it('trims Electron locales and allows explicit HTTPS GitHub Releases feed overrides on unsigned CI builds', async () => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const feedUrl = 'https://github.com/Hapibit/Avenlo/releases/latest/download'
+    const config = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_UPDATE_URL: feedUrl,
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+    }, 'win32', 'x64')
+    expect(config.electronLanguages).toEqual(['en-US', 'zh-CN', 'zh-TW', 'ja', 'es', 'fr', 'de', 'ru', 'pt-BR'])
+    expect(config.publish).toEqual([{ provider: 'generic', url: feedUrl, channel: 'stable' }])
+    expect(config.nsis.differentialPackage).toBe(true)
+    expect(() => createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_UPDATE_URL: 'http://insecure.example.com/updates',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+    }, 'win32', 'x64')).toThrow(/https:/u)
   })
 
   it.each(['win32', 'darwin'] as const)('rejects a missing production policy before signing on %s', async (platform) => {
@@ -214,6 +236,7 @@ describe('installer preparation preserves application dependencies', () => {
     expect(config.asarUnpack).toEqual(expect.arrayContaining([
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-memory/assets/local-onnx-embed-worker.mjs',
       '**/node_modules/@trycua/cua-driver/**/*',
       '**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*',
     ]))
@@ -265,5 +288,20 @@ describe('installer preparation preserves application dependencies', () => {
     }, 'darwin', 'arm64')
     const packaged = new Set(config.files.filter((entry): entry is string => typeof entry === 'string'))
     for (const name of referenced) expect(packaged.has(`lib/${name}`)).toBe(true)
+  })
+
+  it.each(['win32', 'darwin', 'linux'] as const)('unpacks all standalone ELECTRON_RUN_AS_NODE workers on %s', async (platform) => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const config = createElectronBuilderConfig({
+      DSH_DESKTOP_APP_ID: 'com.avenlo.desktop',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN: 'https://policy.example.com',
+      DSH_DESKTOP_MANDATORY_UPDATE_CONFIG: JSON.stringify({ allowedAuthOrigins: ['https://login.example.com'] }),
+    }, platform, 'x64')
+    expect(config.asarUnpack).toEqual(expect.arrayContaining([
+      '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-memory/assets/local-onnx-embed-worker.mjs',
+    ]))
   })
 })

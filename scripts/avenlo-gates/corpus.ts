@@ -74,6 +74,29 @@ export function isProtectedChange(
   return false
 }
 
+/**
+ * Resolve an explicit operator opt-in (`AVENLO_CONTROLLED_LOCKFILES=pnpm-lock.yaml`)
+ * into a controlled lockfile allowlist. Only exact paths in {@link PROTECTED_EXACT_PATHS}
+ * are admitted, and `pnpm-lock.yaml` is admitted only when at least one `package.json`
+ * is also changed in the same working tree diff.
+ */
+export function resolveControlledLockfileAllowlist(
+  changedPaths: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ReadonlySet<string> | undefined {
+  const raw = env.AVENLO_CONTROLLED_LOCKFILES?.trim()
+  if (!raw) return undefined
+  const hasPackageManifestChange = changedPaths.some(p => p === 'package.json' || p.endsWith('/package.json'))
+  const allowed = new Set<string>()
+  for (const token of raw.split(',')) {
+    const norm = normalizePosix(token.trim())
+    if (!PROTECTED_EXACT_PATHS.has(norm)) continue
+    if (norm === 'pnpm-lock.yaml' && !hasPackageManifestChange) continue
+    allowed.add(norm)
+  }
+  return allowed.size > 0 ? allowed : undefined
+}
+
 /** Governance category for one repository file. */
 export type AvenloFileCategory =
   | 'host'

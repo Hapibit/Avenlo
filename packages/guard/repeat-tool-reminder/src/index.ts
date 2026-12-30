@@ -178,7 +178,6 @@ const INVALID_CALL_CODES: ReadonlySet<string> = new Set([
 ])
 
 interface ToolSearchVisibility {
-  readonly hasToolsSearch: boolean
   readonly isPtcMode: boolean
   readonly schemaHint?: string
 }
@@ -251,12 +250,6 @@ function invalidCallStreakReminder(
   const streakLabel = streakCount === 2 ? 'twice in a row' : `${String(streakCount)} times in a row`
   if (errorCode === 'UNKNOWN_TOOL') {
     const header = `Repeated invalid tool call ("${toolName}" failed with UNKNOWN_TOOL ${streakLabel}). `
-    if (visibility.hasToolsSearch && visibility.isPtcMode) {
-      return `${header}Stop guessing tool names: inspect the declared \`tools.*\` SDK or call \`await tools.avenlo_tools_search(...)\` inside \`run_code\` to discover and activate the right tool (never call SDK tools directly outside \`run_code\`).`
-    }
-    if (visibility.hasToolsSearch) {
-      return `${header}Stop guessing tool names: inspect your currently visible tools or call \`avenlo_tools_search\` to discover and activate the right tool before retrying.`
-    }
     if (visibility.isPtcMode) {
       return `${header}Stop guessing tool names: inspect the declared \`tools.*\` SDK inside \`run_code\` and call an available tool through \`run_code\` (never call SDK tools directly outside \`run_code\`).`
     }
@@ -1297,7 +1290,6 @@ export function apply(ctx: Context, config: Config): void {
         ? undefined
         : summarizeVisibleToolSchema(ctx, exec.agent, exec.name)
       const visibility: ToolSearchVisibility = {
-        hasToolsSearch: isToolVisible(ctx, exec.agent, 'avenlo_tools_search'),
         isPtcMode: isToolVisible(ctx, exec.agent, 'run_code'),
         ...(schemaHint === undefined ? {} : { schemaHint }),
       }

@@ -119,9 +119,6 @@ export class LiveCallRegistryBase {
       input.signal?.throwIfAborted()
       const provider = prepared?.provider ?? this.aliyunProvider
       const sessionOwned = prepared?.sessionOwned ?? provider.sessionOwned === true
-      if (input.skydive && provider.kind !== 'aliyun') {
-        throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
-      }
       const eventBridge = createPendingProviderEvents()
       const usesWebRtc = input.transport === 'aliyun-webrtc'
       const readScreenFrame = input.skydive && input.shareScreen && !usesWebRtc && !sessionOwned && this.opts.ctx
@@ -159,7 +156,6 @@ export class LiveCallRegistryBase {
       let voiceDomain: VoiceDomainBinding | undefined
       try {
         input.signal?.throwIfAborted()
-        if (input.skydive && providerSession.kind !== 'aliyun') throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
         voiceDomain = await openVoiceDomain({ hostCtx: this.opts.ctx, pluginState: this.opts.pluginState, sessionId: input.sessionId })
       } catch (error) {
         await providerSession.close().catch((closeErr: unknown) => {

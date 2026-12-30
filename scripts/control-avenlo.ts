@@ -39,13 +39,8 @@ import {
   type MemorySotaEvalReport,
 } from './eval-memory-sota.ts'
 import {
-  isAvenloSourceFile,
-  isProtectedChange,
-  isScannedByVerifyInvariants,
-  isStrictAvenloSource,
-  PROTECTED_EXACT_PATHS,
-  PROTECTED_PRESERVE_PREFIXES,
-  PROTECTED_STRICT_PREFIXES,
+  isAvenloSourceFile, isProtectedChange, isScannedByVerifyInvariants, isStrictAvenloSource,
+  PROTECTED_EXACT_PATHS, PROTECTED_PRESERVE_PREFIXES, PROTECTED_STRICT_PREFIXES, resolveControlledLockfileAllowlist,
 } from './avenlo-gates/corpus.ts'
 import {
   findEmptyCatchViolationsFromAst,
@@ -854,17 +849,15 @@ function buildDiffAuditReport(
     silentCatchCeilings = loadFileSizeRatchet(dshRoot).legacySilentPromiseCatchCeilings
   }
 
+  const allowControlledLockfiles = resolveControlledLockfileAllowlist(changedEntries.map(e => e.path))
   const fileIssues = auditChangedFiles(changedEntries, (relPosix) => {
     const abs = resolve(dshRoot, relPosix)
     if (!existsSync(abs)) return undefined
-    try {
-      return readFileSync(abs, 'utf8')
-    } catch {
-      return undefined
-    }
+    try { return readFileSync(abs, 'utf8') } catch { return undefined }
   }, {
     ...(silentCatchCeilings === undefined ? {} : { silentCatchCeilings }),
     ...(registeredBaseModPaths === undefined ? {} : { registeredBaseModPaths }),
+    ...(allowControlledLockfiles === undefined ? {} : { allowControlledLockfiles }),
   })
   issues.push(...fileIssues)
 

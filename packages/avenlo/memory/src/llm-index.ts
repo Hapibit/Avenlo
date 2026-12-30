@@ -1,12 +1,22 @@
 /**
- * Model-First 索引与按需语义精排（DeepSeek-Only 零外置 Embedding 也能高精度跨语种/同义召回）：
+ * Model-First 索引与按需语义精排（无外置 Embedding 也能跨语种/同义召回）：
  * - 写入/巩固后后台异步生成双语同义词别名、标签与压缩摘要，写回 `model_index` 加速 `pre-step` 零在线耗时召回；
- * - 按需工具检索（`avenlo_memory_search`）支持百炼 Cross-Encoder Rerank 与 DeepSeek Listwise 语义精排（严格 2.5s 超时回退，绝不阻塞 `pre-step`）。
+ * - 按需工具检索（`avenlo_memory_search`）仅在用户显式启用 `embeddingMode: 'bailian'` 且全部候选均已授权并持有百炼 Key 时
+ *   调用百炼精排（默认 `gte-rerank-v2`，可通过 `rerankModel` 覆盖并严格校验 `rerankEndpoint` 防 SSRF）；
+ *   对其他所有厂商默认走同族 `AuxiliaryModel` Listwise 语义精排（严格 2.5s 超时回退，绝不静默跨厂商或回退主模型）。
  */
+import { randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
 import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { type BudgetLedger, estimateMemoryTokenCount, reserveBackgroundExtraCall } from './budget-ledger.ts'
+import {
+  type BudgetLedger,
+  type BudgetReserveResult,
+  estimateMemoryTokenCount,
+  refundBackgroundExtraCall,
+  reserveBackgroundExtraCall,
+} from './budget-ledger.ts'
 import {
   type BoundedEphemeralLlmResult,
   type MemoryBackgroundCallPurpose,
@@ -24,6 +34,65 @@ import type {
 
 const BAILIAN_BEIJING_RERANK_URL = 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank'
 const BAILIAN_SINGAPORE_RERANK_URL = 'https://dashscope-intl.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank'
+const DEFAULT_BAILIAN_RERANK_MODEL = 'gte-rerank-v2'
+const OFFICIAL_BAILIAN_HOST_PATTERN =
+  /^(?:dashscope(?:-intl)?\.aliyuncs\.com|[a-z0-9][a-z0-9-]*\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com)$/iu
+
+function isPrivateIpv4Octets(a: number, b: number): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 198 && (b === 18 || b === 19))
+  )
+}
+
+function isDisallowedRerankHost(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').split('%')[0]?.replace(/\.+$/u, '') ?? ''
+  if (bare.length === 0) return true
+  if (
+    bare === 'localhost'
+    || bare.endsWith('.localhost')
+    || bare.endsWith('.local')
+    || bare.endsWith('.internal')
+  ) {
+    return true
+  }
+  const ipKind = isIP(bare)
+  if (ipKind === 4) {
+    const parts = bare.split('.').map(Number)
+    return parts.length !== 4 || isPrivateIpv4Octets(parts[0] ?? 0, parts[1] ?? 0)
+  }
+  if (ipKind === 6) return true
+  return false
+}
+
+function validateBailianRerankEndpoint(rawEndpoint: string): string | undefined {
+  const trimmed = rawEndpoint.trim()
+  if (trimmed.length === 0 || /[\\\u0000-\u001f\u007f]/u.test(trimmed)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.search !== ''
+    || parsed.hash !== ''
+    || parsed.pathname.includes('..')
+    || isDisallowedRerankHost(parsed.hostname)
+    || !OFFICIAL_BAILIAN_HOST_PATTERN.test(parsed.hostname.toLowerCase())
+  ) {
+    return undefined
+  }
+  return parsed.href
+}
 
 export { computeRecordRevisionHash }
 
@@ -60,11 +129,15 @@ function runBoundedEphemeralText(params: {
   readonly signal: AbortSignal
   readonly allowDuringActiveTurn?: boolean
   readonly onBeforeFallback?: () => boolean
+  readonly onDispatched?: () => void
+  readonly budgetEstimatedTokens?: number
+  readonly budgetCreditId?: string
 }): Promise<BoundedEphemeralLlmResult> {
   return runBoundedEphemeralLlmCall({
     ...params,
     maxResponseChars: 3072,
     overflowBehavior: 'truncate',
+    allowPrimaryFallback: false,
   })
 }
 
@@ -162,29 +235,51 @@ export async function enrichMemoryCardsWithModel(options: {
     estimateMemoryTokenCount(MODEL_INDEX_SYSTEM_PROMPT)
     + estimateMemoryTokenCount(userPrompt)
     + 768
+  const indexCreditId = `mem-idx:${randomUUID()}`
   const budgetReservation = reserveBackgroundExtraCall({
     ctx,
     store,
     storeDirectory,
     estimatedCost,
+    creditId: indexCreditId,
   })
   if (!budgetReservation.allowed) return { enriched: 0 }
-  const outcome = await runBoundedEphemeralText({
-    ctx,
-    agent,
-    system: MODEL_INDEX_SYSTEM_PROMPT,
-    prompt: userPrompt,
-    purpose: 'index',
-    maxOutputTokens: 768,
-    timeoutMs: 15_000,
-    signal,
-    onBeforeFallback: () => reserveBackgroundExtraCall({
+  const dispatchState = { dispatched: false }
+  let outcome: BoundedEphemeralLlmResult
+  try {
+    outcome = await runBoundedEphemeralText({
       ctx,
-      store,
-      storeDirectory,
-      estimatedCost,
-    }).allowed,
-  })
+      agent,
+      system: MODEL_INDEX_SYSTEM_PROMPT,
+      prompt: userPrompt,
+      purpose: 'index',
+      maxOutputTokens: 768,
+      timeoutMs: 15_000,
+      signal,
+      budgetEstimatedTokens: estimatedCost,
+      budgetCreditId: indexCreditId,
+      onDispatched: () => { dispatchState.dispatched = true },
+      onBeforeFallback: () => reserveBackgroundExtraCall({
+        ctx,
+        store,
+        storeDirectory,
+        window: budgetReservation.window,
+        estimatedCost,
+        creditId: indexCreditId,
+      }).allowed,
+    })
+  } finally {
+    if (!dispatchState.dispatched && !budgetReservation.deduplicated) {
+      refundBackgroundExtraCall({
+        ctx,
+        store,
+        storeDirectory,
+        window: budgetReservation.window,
+        amount: estimatedCost,
+        creditId: `${indexCreditId}:refund`,
+      })
+    }
+  }
   if (outcome.status !== 'ok') {
     if (outcome.status !== 'aborted') recordFailures(new Set())
     return { enriched: 0 }
@@ -242,9 +337,10 @@ export async function enrichMemoryCardsWithModel(options: {
 
 /**
  * 按需工具召回精排（仅用于 `avenlo_memory_search`，绝不阻塞 `pre-step`）：
- * - 百炼云端已授权时优先调用 `gte-rerank-v2` Cross-Encoder 精排（严格遵守记忆三域授权与背景调用预算）；
- * - DeepSeek-Only / `model-first` 模式下执行有界 Listwise 语义精排（严格 2.5s 超时平滑回退原序，输出非静默诊断状态）。
- * @param options - 查询词、候选记录、数量上限、召回/嵌入策略、预算账本与密钥读取配置。
+ * - 当且仅当用户显式选择 `embeddingMode: 'bailian'`、全部候选均已授权且持有百炼 Key 时启用百炼精排
+ *   （模型缺省为 `'gte-rerank-v2'`，可由 `rerankModel` 覆盖；自定义 `rerankEndpoint` 须通过官方 DashScope HTTPS 防 SSRF 校验）；
+ * - 对其他所有厂商默认走同族 `AuxiliaryModel` 有界 Listwise 语义精排（严格 2.5s 超时平滑回退原序，绝不静默跨厂商或回退主模型）。
+ * @param options - 查询词、候选记录、数量上限、召回/嵌入策略、可选云端精排模型、预算账本与密钥读取配置。
  * @returns 截断至 `limit` 的精排结果列表、命中通道标识与可选结构化诊断原因。
  */
 export async function rerankRecallCandidates(options: {
@@ -255,6 +351,8 @@ export async function rerankRecallCandidates(options: {
   readonly limit: number
   readonly recallStrategy: MemoryRecallStrategy
   readonly embeddingMode: MemoryEmbeddingMode
+  readonly rerankModel?: string
+  readonly rerankEndpoint?: string
   readonly bailianRegion?: MemoryBailianRegion
   readonly readBailianKey?: () => Promise<string | undefined>
   readonly isScopeAuthorized?: (scope: MemoryScope) => boolean
@@ -270,7 +368,8 @@ export async function rerankRecallCandidates(options: {
   readonly diagnosticReason?: ModelRerankDiagnosticReason
 }> {
   const {
-    ctx, agent, query, records, limit, recallStrategy, embeddingMode, bailianRegion, readBailianKey, isScopeAuthorized, signal,
+    ctx, agent, query, records, limit, recallStrategy, embeddingMode,
+    rerankModel, rerankEndpoint, bailianRegion, readBailianKey, isScopeAuthorized, signal,
   } = options
   if (signal.aborted) {
     return { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: 'aborted' }
@@ -278,14 +377,20 @@ export async function rerankRecallCandidates(options: {
   if (records.length <= 1 || recallStrategy === 'lexical') {
     return { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: 'not-applicable' }
   }
+  const configuredRerankModel = typeof rerankModel === 'string' && rerankModel.trim().length > 0
+    ? rerankModel.trim()
+    : undefined
   const pool = records.slice(0, 16)
   let attemptSeq = 0
-  const reserveAttempt = (attemptTag: string, estimatedCost: number): boolean => {
+  const reserveAttempt = (
+    attemptTag: string,
+    estimatedCost: number,
+  ): { readonly creditId: string; readonly reservation: BudgetReserveResult } => {
     attemptSeq += 1
     const attemptCreditId = options.creditId === undefined
-      ? undefined
+      ? `mem-rr:${attemptTag}:${randomUUID()}`
       : `${options.creditId}:${attemptTag}:${String(attemptSeq)}`
-    return reserveBackgroundExtraCall({
+    const reservation = reserveBackgroundExtraCall({
       ctx,
       estimatedCost,
       ...pickDefined({
@@ -295,35 +400,39 @@ export async function rerankRecallCandidates(options: {
         window: options.budgetWindow,
         creditId: attemptCreditId,
       }),
-    }).allowed
+    })
+    return { creditId: attemptCreditId, reservation }
   }
   let lastDiagnostic: ModelRerankDiagnosticReason = recallStrategy === 'model-first' && agent === undefined
     ? 'unavailable'
     : 'not-applicable'
 
-  // 路径 1：百炼 Cross-Encoder 精排（仅当全部候选均获百炼三域外发授权时启用，绝不外泄未授权记忆）
+  // 路径 1：当且仅当用户显式选择百炼嵌入模式、全部候选均已授权且持有百炼 Key 时启用百炼云端精排；
+  // 其他所有厂商（DeepSeek/OpenAI/Anthropic/Gemini/Ollama/lexical/local/remote）绝不触发百炼精排。
   if (
     embeddingMode === 'bailian'
     && readBailianKey !== undefined
     && isScopeAuthorized !== undefined
     && pool.every(row => isScopeAuthorized(row.scope))
   ) {
-    const bailianOutcome = await tryBailianRerank({
+    const cloudOutcome = await tryBailianRerank({
       ctx,
       query,
       pool,
       records,
       limit,
+      rerankModel: configuredRerankModel ?? DEFAULT_BAILIAN_RERANK_MODEL,
+      rerankEndpoint,
       bailianRegion,
       readBailianKey,
-      reserveAttempt,
+      reserveAttempt: (attemptTag, estimatedCost) => reserveAttempt(attemptTag, estimatedCost).reservation.allowed,
       signal,
     })
-    if (bailianOutcome.result !== undefined) return bailianOutcome.result
-    lastDiagnostic = bailianOutcome.diagnostic
+    if (cloudOutcome.result !== undefined) return cloudOutcome.result
+    lastDiagnostic = cloudOutcome.diagnostic
   }
 
-  // 路径 2：DeepSeek-Only / model-first 有界 Listwise 语义精排（严格 2.5s 超时回退）
+  // 路径 2：默认同族 AuxiliaryModel 有界 Listwise 语义精排（严格 2.5s 超时回退，禁止静默回退主模型）
   if (recallStrategy === 'model-first' && agent !== undefined) {
     const compactList = pool.map((row, idx) =>
       `[${String(idx + 1)}] (${row.domain ?? 'daily'}/${row.kind ?? row.category}) ${row.text.replaceAll(/\s+/gu, ' ').slice(0, 100)}`,
@@ -337,21 +446,53 @@ export async function rerankRecallCandidates(options: {
       estimateMemoryTokenCount(LISTWISE_RERANK_SYSTEM_PROMPT)
       + estimateMemoryTokenCount(userPrompt)
       + 120
-    if (!reserveAttempt('listwise', listwiseCost)) {
+    const { creditId: listwiseCreditId, reservation: listwiseReservation } = reserveAttempt('listwise', listwiseCost)
+    if (!listwiseReservation.allowed) {
       return { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: 'skipped-budget' }
     }
-    const outcome = await runBoundedEphemeralText({
-      ctx,
-      agent,
-      system: LISTWISE_RERANK_SYSTEM_PROMPT,
-      prompt: userPrompt,
-      purpose: 'rerank',
-      maxOutputTokens: 120,
-      timeoutMs: 2_500,
-      signal,
-      allowDuringActiveTurn: true,
-      onBeforeFallback: () => reserveAttempt('listwise-fallback', listwiseCost),
-    })
+    const dispatchState = { dispatched: false }
+    let outcome: BoundedEphemeralLlmResult
+    try {
+      outcome = await runBoundedEphemeralText({
+        ctx,
+        agent,
+        system: LISTWISE_RERANK_SYSTEM_PROMPT,
+        prompt: userPrompt,
+        purpose: 'rerank',
+        maxOutputTokens: 120,
+        timeoutMs: 2_500,
+        signal,
+        allowDuringActiveTurn: true,
+        budgetEstimatedTokens: listwiseCost,
+        budgetCreditId: listwiseCreditId,
+        onDispatched: () => { dispatchState.dispatched = true },
+        onBeforeFallback: () => reserveBackgroundExtraCall({
+          ctx,
+          estimatedCost: listwiseCost,
+          window: listwiseReservation.window,
+          creditId: listwiseCreditId,
+          ...pickDefined({
+            ledger: options.budgetLedger,
+            storeDirectory: options.storeDirectory,
+            store: options.store,
+          }),
+        }).allowed,
+      })
+    } finally {
+      if (!dispatchState.dispatched && !listwiseReservation.deduplicated) {
+        refundBackgroundExtraCall({
+          ctx,
+          window: listwiseReservation.window,
+          amount: listwiseCost,
+          creditId: `${listwiseCreditId}:refund`,
+          ...pickDefined({
+            ledger: options.budgetLedger,
+            storeDirectory: options.storeDirectory,
+            store: options.store,
+          }),
+        })
+      }
+    }
     if (outcome.status !== 'ok') {
       lastDiagnostic = outcome.status
       if (outcome.status === 'skipped-budget') {
@@ -392,6 +533,8 @@ async function tryBailianRerank(params: {
   readonly pool: readonly MemoryRecord[]
   readonly records: readonly MemoryRecord[]
   readonly limit: number
+  readonly rerankModel: string
+  readonly rerankEndpoint?: string | undefined
   readonly bailianRegion?: MemoryBailianRegion | undefined
   readonly readBailianKey: () => Promise<string | undefined>
   readonly reserveAttempt: (attemptTag: string, estimatedCost: number) => boolean
@@ -404,12 +547,19 @@ async function tryBailianRerank(params: {
   }
   readonly diagnostic: ModelRerankDiagnosticReason
 }> {
-  const { ctx, query, pool, records, limit, bailianRegion, readBailianKey, reserveAttempt, signal } = params
+  const { ctx, query, pool, records, limit, rerankModel, rerankEndpoint, bailianRegion, readBailianKey, reserveAttempt, signal } = params
   const timeout = AbortSignal.timeout(2_500)
   try {
     const apiKey = await readBailianKey()
     if (!apiKey) return { diagnostic: 'unavailable' }
     if (signal.aborted) return { diagnostic: 'aborted' }
+    const rerankUrl = rerankEndpoint !== undefined && rerankEndpoint.trim().length > 0
+      ? validateBailianRerankEndpoint(rerankEndpoint)
+      : (bailianRegion === 'singapore' ? BAILIAN_SINGAPORE_RERANK_URL : BAILIAN_BEIJING_RERANK_URL)
+    if (rerankUrl === undefined) {
+      logContextDebug(ctx, 'avenlo-memory: rejected unsafe or non-official bailian rerankEndpoint', undefined)
+      return { diagnostic: 'error' }
+    }
     const bailianCost = Math.max(
       128,
       estimateMemoryTokenCount(query.slice(0, 400))
@@ -421,7 +571,6 @@ async function tryBailianRerank(params: {
         result: { records: records.slice(0, limit), rerankedBy: 'none', diagnosticReason: 'skipped-budget' },
       }
     }
-    const rerankUrl = bailianRegion === 'singapore' ? BAILIAN_SINGAPORE_RERANK_URL : BAILIAN_BEIJING_RERANK_URL
     const response = await fetch(rerankUrl, {
       method: 'POST',
       redirect: 'error',
@@ -430,7 +579,7 @@ async function tryBailianRerank(params: {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: 'gte-rerank-v2',
+        model: rerankModel,
         input: {
           query: query.slice(0, 400),
           documents: pool.map(row => row.text.slice(0, 400)),

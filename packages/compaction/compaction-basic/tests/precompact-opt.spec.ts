@@ -241,6 +241,7 @@ describe('PreCompactionCache verifiedContentGeneration optimization & soundness'
       replaceGeneration: validKey.replaceGeneration,
       targetKey: validKey.targetKey,
       answeredRouteKey: validKey.answeredRouteKey,
+      auxRouteKey: validKey.auxRouteKey,
       rangeDigest: 'forged-stale-range-digest',
       toolsDigest: validKey.toolsDigest,
       omittedSeqsKey: validKey.omittedSeqsKey,

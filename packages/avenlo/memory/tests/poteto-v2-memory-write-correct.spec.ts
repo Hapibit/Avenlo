@@ -17,11 +17,6 @@ import { registerMemoryTools } from '../src/tools.ts'
 import { MemoryHost } from '../src/approval.ts'
 import type { MemoryRecord } from '../src/types.ts'
 import { executeSingleTool } from './memory-test-helpers.ts'
-import {
-  AVENLO_TOOLS_SEARCH_NAME,
-  DEFAULT_EAGER_AVENLO_TOOLS,
-  detectPlainLanguageToolPrewarm,
-} from '../../explain/src/tool-deferral-catalog.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -168,27 +163,14 @@ function makeRecord(overrides: Partial<MemoryRecord> & { readonly text: string }
 }
 
 describe('Poteto v2: formal memory write & correct root-cause regressions', () => {
-  it('RC1: mounts avenlo_memory_remember & avenlo_memory_correct eagerly by default and broadens memory prewarm', () => {
-    expect(DEFAULT_EAGER_AVENLO_TOOLS.has(AVENLO_TOOLS_SEARCH_NAME)).toBe(true)
-    expect(DEFAULT_EAGER_AVENLO_TOOLS.has('avenlo_memory_search')).toBe(true)
-    expect(DEFAULT_EAGER_AVENLO_TOOLS.has('avenlo_memory_remember')).toBe(true)
-    expect(DEFAULT_EAGER_AVENLO_TOOLS.has('avenlo_memory_correct')).toBe(true)
-
-    for (const phrase of [
-      '帮我修改记忆，我搬到上海了',
-      '更正记忆：我改喝乌龙茶了',
-      '更新记忆里的偏好',
-      '改一下记忆，以后叫我老陈',
-      '写入正式记忆：本项目用 pnpm',
-      '写入记忆：我喜欢简洁回复',
-      '保存记忆：平时常驻深圳',
-      '请忘记我喜欢美式咖啡',
-      '帮我删掉记忆里那条旧地址',
-    ]) {
-      const prewarmed = detectPlainLanguageToolPrewarm(phrase)
-      expect(prewarmed, phrase).toContain('avenlo_memory_forget')
-      expect(prewarmed, phrase).toContain('avenlo_memory_index')
-    }
+  it('RC1: mounts core memory write/correct/forget/search tools eagerly with zero retired deferral search tool', async () => {
+    const h = await createFixture()
+    const toolNames = new Set(h.agent.ctx.tools.getAll(h.agent).map(tool => tool.name))
+    expect(toolNames.has('avenlo_memory_search')).toBe(true)
+    expect(toolNames.has('avenlo_memory_remember')).toBe(true)
+    expect(toolNames.has('avenlo_memory_correct')).toBe(true)
+    expect(toolNames.has('avenlo_memory_forget')).toBe(true)
+    expect(toolNames.has('avenlo_tools_search')).toBe(false)
   })
 
   it('RC2: treats verified avenlo-voice messages as owner for direct write/correct while still rejecting unverified voice and confirming sensitive facts', async () => {

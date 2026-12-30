@@ -311,7 +311,7 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
     'cordis.raglite.patch.yml', 'lib/ragflow.js', 'lib/raglite.js', 'lib/index-worker.js', 'assets/local-pdf-ocr.mjs',
     'THIRD_PARTY_NOTICES.md',
   ],
-  '@deepseek-ai/dsh-avenlo-memory': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-memory': ['assets/local-onnx-embed-worker.mjs', 'THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-observation': ['FREEFALL-LICENSE.txt'],
   '@deepseek-ai/dsh-avenlo-pet': ['assets/dsh-pet/**/*', 'THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-voice': ['THIRD_PARTY_NOTICES.md'],
@@ -320,7 +320,7 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-client-ui-avenlo-graph': ['lib/client.*.js', 'THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-client-ui-avenlo-knowledge': ['lib/client.*.js'],
   '@deepseek-ai/dsh-client-ui-avenlo-memory': ['lib/client.*.js', 'THIRD_PARTY_NOTICES.md'],
-  '@deepseek-ai/dsh-client-ui-avenlo-pet': ['lib/client/player.js', 'THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-client-ui-avenlo-pet': ['lib/client/player.js', 'lib/client/schedule.js', 'lib/client/web-pet-voice-pack.js', 'THIRD_PARTY_NOTICES.md'],
 }
 
 function sameStringList(actual: readonly string[] | undefined, expected: readonly string[]): boolean {

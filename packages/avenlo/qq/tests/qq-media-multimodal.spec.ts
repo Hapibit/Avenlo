@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   isPrivateOrLoopbackIp,
   safeFetchArbitraryHttpsAudio,
@@ -12,18 +12,6 @@ import {
   QqStickerVault,
 } from '../src/stickers-store.ts'
 import type { SqlDatabaseLike } from '../src/types.ts'
-import {
-  clearBiliWbiKeyCache,
-  CompanionSurfLedger,
-  extractUrlFromQqArkJson,
-  fetchBiliVideoDigest,
-  fetchDouyinShareDigest,
-  fetchVideoLinkDigest,
-  locateBiliVideoshotTile,
-  resolveDouyinViaOffscreenDriver,
-  runIdleSurfTick,
-  signBiliWbiParams,
-} from '../src/video-surf.ts'
 import { askVisionModel, clearVisionRouteCache, consumeLlmTextStream } from '../src/vision-router.ts'
 import { encodePcm16LeToWavBase64, splitSpeakableReply } from '../src/voice-dsp.ts'
 import { synthesizeBailianPcm24k, synthesizeBreezeMp3, synthesizeDoubaoSeed2Pcm24k } from '../src/voice-providers.ts'
@@ -236,18 +224,53 @@ describe('voice DSP, providers, and queue without silk-wasm', () => {
     ).rejects.toThrow(/Bailian audio stream exceeded/)
   })
 
-  it('falls back to WAV in voice queue and handles WAV/bounds/errors in transcribeInboundQqPtt', async () => {
-    const q = createQqVoiceQueue({
+  it('encodes SILK by default, falls back to WAV when silk-wasm is unavailable, and handles ASR bounds', async () => {
+    const qSilk = createQqVoiceQueue({
       synthesizeSegmentToPcm24k: async () => Buffer.alloc(4800, 1),
     })
-    const out = await q.synthesizeReply('你好呀')
-    expect(out.ok).toBe(true)
-    if (out.ok) {
-      expect(out.audioFormat).toBe('wav')
-      expect(out.silkBase64Uri.startsWith('base64://')).toBe(true)
-      const wavBuf = Buffer.from(out.silkBase64Uri.slice('base64://'.length), 'base64')
-      expect(wavBuf.toString('ascii', 0, 4)).toBe('RIFF')
-      expect(out.durationMs).toBeGreaterThanOrEqual(120)
+    const silkOut = await qSilk.synthesizeReply('你好呀')
+    expect(silkOut.ok).toBe(true)
+    if (silkOut.ok) {
+      expect(silkOut.audioFormat).toBe('silk')
+      expect(silkOut.silkBase64Uri.startsWith('base64://')).toBe(true)
+      const silkPayload = silkOut.silkBase64Uri.slice('base64://'.length)
+      expect(silkPayload.length).toBeGreaterThan(0)
+      const silkBuf = Buffer.from(silkPayload, 'base64')
+      const silkHeader = silkBuf.toString('ascii', 0, Math.min(10, silkBuf.length))
+      expect(silkHeader.startsWith('#!SILK_V3') || silkHeader.startsWith('\x02#!SILK_V3')).toBe(true)
+      // 4800 B PCM16LE @ 24 kHz = 2400 samples = 100 ms (5 × 20 ms SILK frames).
+      expect(silkOut.durationMs).toBeGreaterThanOrEqual(80)
+    }
+
+    vi.resetModules()
+    vi.doMock('../src/voice-dsp.ts', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../src/voice-dsp.ts')>()
+      return {
+        ...actual,
+        importDynamicModule: async (spec: string) => (
+          spec === 'silk-wasm'
+            ? Promise.reject(new Error('silk-wasm unavailable'))
+            : actual.importDynamicModule(spec)
+        ),
+      }
+    })
+    try {
+      const { createQqVoiceQueue: createNoSilkVoiceQueue } = await import('../src/voice-queue.ts')
+      const q = createNoSilkVoiceQueue({
+        synthesizeSegmentToPcm24k: async () => Buffer.alloc(4800, 1),
+      })
+      const out = await q.synthesizeReply('你好呀')
+      expect(out.ok).toBe(true)
+      if (out.ok) {
+        expect(out.audioFormat).toBe('wav')
+        expect(out.silkBase64Uri.startsWith('base64://')).toBe(true)
+        const wavBuf = Buffer.from(out.silkBase64Uri.slice('base64://'.length), 'base64')
+        expect(wavBuf.toString('ascii', 0, 4)).toBe('RIFF')
+        expect(out.durationMs).toBeGreaterThanOrEqual(120)
+      }
+    } finally {
+      vi.doUnmock('../src/voice-dsp.ts')
+      vi.resetModules()
     }
 
     const wavBytes = Buffer.from(encodePcm16LeToWavBase64(Buffer.alloc(3200, 2), 16_000), 'base64')
@@ -455,125 +478,7 @@ describe('stickers-store fixes and metadata parsing', () => {
   })
 })
 
-describe('video-surf security, fetchers, and idle tick', () => {
-  it('prevents caller wts/w_rid override and blocks non-allowlisted hosts in tile/ark/offscreen helpers', async () => {
-    const signed = signBiliWbiParams(
-      { foo: '1', wts: 999999, w_rid: 'evil' },
-      '7cd084941338484aae1ad9425b84077c',
-      '4932caff0ff746eab6f01bf08b70ac45',
-      1702204169,
-    )
-    expect(signed.query).toContain('wts=1702204169')
-    expect(signed.query).not.toContain('999999')
-    expect(signed.query).not.toContain('evil')
-
-    expect(
-      locateBiliVideoshotTile(
-        { img_x_len: 10, img_y_len: 10, img_x_size: 160, img_y_size: 90, image: ['//evil.example.com/a.jpg'], index: [0] },
-        0,
-      ),
-    ).toBeNull()
-    expect(extractUrlFromQqArkJson(JSON.stringify({ meta: { news: { jumpUrl: 'https://evil.example.com/x' } } }))).toBeNull()
-    expect(extractUrlFromQqArkJson(JSON.stringify({ meta: { news: { jumpUrl: 'https://www.bilibili.com/video/BV1xx411c7mD' } } })))
-      .toBe('https://www.bilibili.com/video/BV1xx411c7mD')
-
-    await expect(
-      resolveDouyinViaOffscreenDriver('https://www.bilibili.com/video/BV1xx411c7mD', {
-        openIsolated: async () => ({
-          readHtml: async () => '',
-          dispose: async () => undefined,
-        }),
-      }),
-    ).rejects.toThrow(/Disallowed Douyin/)
-  })
-
-  it('fetches Bilibili/Douyin digests safely, backs off on -352/-412, and deduplicates idle surf ticks', async () => {
-    clearBiliWbiKeyCache()
-    const surf = new CompanionSurfLedger(createMemDb())
-    const resolvePublic = async () => ['1.1.1.1']
-    const biliFetch: typeof fetch = async (input) => {
-      const u = urlOf(input)
-      if (u.includes('/finger/spi')) return new Response(JSON.stringify({ code: 0, data: { b_3: 'BUVID3_TEST' } }))
-      if (u.includes('/web-interface/nav')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: {
-            wbi_img: {
-              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
-              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
-            },
-          },
-        }))
-      }
-      if (u.includes('/web-interface/view')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { bvid: 'BV1xx411c7mD', title: '测试视频', owner: { name: 'UP主' }, desc: '简介内容', duration: 95 },
-        }))
-      }
-      if (u.includes('/web-interface/popular')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { list: [{ bvid: 'BV1popular01', title: '热门视频', owner: { name: '作者' }, desc: '有意思' }] },
-        }))
-      }
-      return new Response(JSON.stringify({ code: -404 }), { status: 404 })
-    }
-
-    const digest = await fetchBiliVideoDigest('https://www.bilibili.com/video/BV1xx411c7mD', {
-      fetchImpl: biliFetch,
-      resolveHostIps: resolvePublic,
-      surf,
-      nowMs: 1_000_000,
-    })
-    expect(digest).toEqual({
-      platform: 'bilibili',
-      videoId: 'BV1xx411c7mD',
-      title: '测试视频',
-      author: 'UP主',
-      desc: '简介内容',
-      durationSec: 95,
-    })
-
-    const dy = await fetchVideoLinkDigest('https://www.iesdouyin.com/share/video/7123456789', {
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response(
-        '<script>window._ROUTER_DATA = {"loaderData":{"page":{"videoInfoRes":{"item_list":[{"aweme_id":"7123456789","desc":"小猫打哈欠","author":{"nickname":"猫奴"},"video":{"duration":15000}}]}}}}</script>',
-      ),
-    })
-    expect(dy?.platform).toBe('douyin')
-    expect(dy?.durationSec).toBe(15)
-    expect(await fetchDouyinShareDigest('https://evil.example.com/share/video/1', { resolveHostIps: resolvePublic })).toBeNull()
-
-    const tick1 = await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      fetchImpl: biliFetch,
-      resolveHostIps: resolvePublic,
-      nowMs: 1_000_100,
-    })
-    expect(tick1.surfed).toBe(true)
-    const tick2 = await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      fetchImpl: biliFetch,
-      resolveHostIps: resolvePublic,
-      nowMs: 1_000_200,
-    })
-    expect(tick2).toEqual({ surfed: false, reason: 'no_unseen_popular_video' })
-
-    expect(surf.recordRiskCode('bilibili', -352, 2_000_000)).toBe(true)
-    expect(surf.canSurfNow({ platform: 'bilibili', focusState: 'L3_DEEP_IDLE', nowMs: 2_001_000 }).allowed).toBe(false)
-    expect(surf.recordRiskCode('bilibili', -412, 3_000_000)).toBe(true)
-
-    const deepJson = `${'{"a":'.repeat(60)}{"aweme_id":"7123456789","desc":"too deep"}${'}'.repeat(60)}`
-    const deepRes = await fetchDouyinShareDigest('https://www.iesdouyin.com/share/video/7123456789', {
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response(`<script>window._ROUTER_DATA = ${deepJson}</script>`),
-    })
-    expect(deepRes).toBeNull()
-  })
-
+describe('Doubao Seed-TTS response guards', () => {
   it('rejects oversized Doubao Seed-TTS responses before buffering unbounded text', async () => {
     await expect(
       synthesizeDoubaoSeed2Pcm24k({

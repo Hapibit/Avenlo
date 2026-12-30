@@ -144,6 +144,7 @@ jobs:
           AVENLO_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '0' || '1' }}
           DSH_DESKTOP_SKIP_BUNDLED_OCR: ${{ inputs.ocr_mode == 'lite' && '1' || '0' }}
           DSH_DESKTOP_WIN_TARGET: ${{ inputs.win_format || 'nsis' }}
+          DSH_DESKTOP_UPDATE_URL: https://github.com/Hapibit/Avenlo/releases/latest/download
           DSH_DESKTOP_BUILD_ROOT: C:\b
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           EVENT_NAME: ${{ github.event_name }}
@@ -205,6 +206,7 @@ jobs:
           }
 
           $checksumLines = @()
+          $renamedMap = @{}
           foreach ($installer in $installers) {
             $destName = if ($assetName -ne '' -and $installers.Count -eq 1) {
               $assetName
@@ -215,8 +217,45 @@ jobs:
             }
             $destPath = Join-Path $stagingDir $destName
             Copy-Item -Path $installer.FullName -Destination $destPath -Force
+            $renamedMap[$installer.Name] = $destName
             $hash = (Get-FileHash -Path $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $checksumLines += "$hash  $destName"
+
+            $blockmapSrc = "$($installer.FullName).blockmap"
+            if (Test-Path -Path $blockmapSrc -PathType Leaf) {
+              $blockmapDestName = "$destName.blockmap"
+              $blockmapDestPath = Join-Path $stagingDir $blockmapDestName
+              Copy-Item -Path $blockmapSrc -Destination $blockmapDestPath -Force
+              $bmHash = (Get-FileHash -Path $blockmapDestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $checksumLines += "$bmHash  $blockmapDestName"
+            }
+          }
+
+          if ($winFormat -eq 'nsis' -and $ocrMode -eq 'full') {
+            $stagingRoot = (Resolve-Path $stagingDir).Path
+            $metadataFiles = @(Get-ChildItem -Path $artifactDir -File -Filter '*.yml' | Sort-Object Name)
+            $stagedYmlNames = @()
+            foreach ($yml in $metadataFiles) {
+              $content = [IO.File]::ReadAllText($yml.FullName, [Text.UTF8Encoding]::new($false))
+              foreach ($oldName in $renamedMap.Keys) {
+                $newName = $renamedMap[$oldName]
+                if ($oldName -ne $newName) {
+                  $content = $content.Replace($oldName, $newName)
+                }
+              }
+              $ymlDestPath = Join-Path $stagingRoot $yml.Name
+              [IO.File]::WriteAllText($ymlDestPath, $content, [Text.UTF8Encoding]::new($false))
+              $stagedYmlNames += $yml.Name
+              $ymlHash = (Get-FileHash -Path $ymlDestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $checksumLines += "$ymlHash  $($yml.Name)"
+            }
+            if ($stagedYmlNames -contains 'stable.yml' -and -not ($stagedYmlNames -contains 'latest.yml')) {
+              $stablePath = Join-Path $stagingRoot 'stable.yml'
+              $latestPath = Join-Path $stagingRoot 'latest.yml'
+              Copy-Item -Path $stablePath -Destination $latestPath -Force
+              $latestHash = (Get-FileHash -Path $latestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $checksumLines += "$latestHash  latest.yml"
+            }
           }
 
           $checksumFile = if ($winFormat -eq 'msi' -and $ocrMode -eq 'lite') {
@@ -244,7 +283,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Attach installer and SHA256SUMS.txt to GitHub Release
+      - name: Attach installer, update metadata, and SHA256SUMS.txt to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

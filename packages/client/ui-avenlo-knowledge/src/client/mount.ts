@@ -23,6 +23,7 @@ import { createOcrSettings } from './ocr-settings.ts'
 import { createRerankSettings } from './rerank-settings.ts'
 import { createWorkspaceUpload } from './workspace-upload.ts'
 import { KnowledgeTurnCitations, type PrefillKnowledgeDraft, type RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
+import { fetchVerifyAnswerCitations } from './knowledge-citation.ts'
 import {
   KNOWLEDGE_TOOLVIEW_NS,
   knowledgeToolviewEn,
@@ -286,6 +287,7 @@ function registerKnowledgeUi(innerCtx: Context): void {
     inject: () => ({
       renderOriginal,
       prefillDraft,
+      verifyAnswerCitations: fetchVerifyAnswerCitations,
       ...pickDefined({ readCitationPreview, onResync: resyncTurnCitation }),
       hooks: { activeSession: settingsSession },
     }),

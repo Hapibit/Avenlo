@@ -575,7 +575,7 @@ describe('P1-1: NapCat local .zip & directory import escape hatch', () => {
 
       const surfRes = await svc.triggerSurfNow()
       expect(surfRes.ok).toBe(false)
-      if (!surfRes.ok) expect(surfRes.code).toBe('VALIDATION_ERROR')
+      if (!surfRes.ok) expect(surfRes.code).toBe('UNAVAILABLE')
     } finally {
       await cordisCtx.fiber.dispose()
       await rt.dispose()
@@ -620,39 +620,9 @@ describe('P1-2 & P1-3: Sticker inline edit preservation + Bilibili surfStatus & 
     raw.close()
   })
 
-  it('exposes surfStatus in overview and executes manual read-only triggerSurfNow while honoring disable, silent, and backoff guards', async () => {
+  it('reports retired surfStatus in overview and returns UNAVAILABLE from triggerSurfNow', async () => {
     const raw = new DatabaseSync(':memory:')
-    let now = 1_700_000_100_000
-    let biliApiCode = 0
-    const popularBody = () => JSON.stringify(
-      biliApiCode !== 0
-        ? { code: biliApiCode, message: 'risk limited' }
-        : {
-          code: 0,
-          data: {
-            list: [{
-              bvid: 'BV1xx411c7mD',
-              title: '轻松小猫午睡实录',
-              desc: '午后晒太阳',
-              owner: { name: '橘猫频道' },
-            }],
-          },
-        },
-    )
-    const rt = createAvenloQqRuntime(
-      { avenloCoreDb: raw },
-      { surfEnabled: false },
-      {
-        nowMs: () => now,
-        surfResolveHostIps: async () => ['1.1.1.1'],
-        surfFetchImpl: async () => new Response(popularBody(), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      },
-    )
-
-    // 1. Disabled initially -> overview.surfStatus.enabled=false & triggerSurfNow returns honest error
+    const rt = createAvenloQqRuntime({ avenloCoreDb: raw }, { surfEnabled: false })
     const ov0 = await rt.remote.getOverview()
     expect(ov0.ok).toBe(true)
     if (ov0.ok) {
@@ -661,58 +631,13 @@ describe('P1-2 & P1-3: Sticker inline edit preservation + Bilibili surfStatus & 
         pausedUntilMs: null,
         douyinPausedUntilMs: null,
         lastSurfAt: null,
-        lastReason: null,
+        lastReason: 'surf_retired',
         running: false,
       })
     }
-    const disabledTrigger = await rt.remote.triggerSurfNow()
-    expect(disabledTrigger.ok).toBe(false)
-    if (!disabledTrigger.ok) {
-      expect(disabledTrigger.code).toBe('VALIDATION_ERROR')
-      expect(disabledTrigger.message).toBe('qq.err.surf_disabled')
-    }
-
-    // 2. Enable surf -> triggerSurfNow succeeds even while focusState defaults to L1_ACTIVE_CHAT
-    const enabled = await rt.remote.saveSettings({ expectedRevision: 1, surfEnabled: true })
-    expect(enabled.ok).toBe(true)
-    const manualRun = await rt.remote.triggerSurfNow()
-    expect(manualRun.ok).toBe(true)
-    if (manualRun.ok) {
-      expect(manualRun.value.surfed).toBe(true)
-      expect(manualRun.value.reason).toBe('surfed_popular_bilibili')
-      expect(manualRun.value.entry?.title).toBe('轻松小猫午睡实录')
-      expect(manualRun.value.entry?.publicCommentSent).toBe(false)
-      expect(manualRun.value.surfStatus.lastSurfAt).toBe(now)
-      expect(manualRun.value.surfStatus.lastReason).toBe('surfed_popular_bilibili')
-      expect(manualRun.value.surfStatus.running).toBe(false)
-    }
-
-    // 3. Risk code triggers 24h backoff, exposed in overview.surfStatus.pausedUntilMs & enforced on next trigger
-    now += 10_000
-    biliApiCode = -352
-    const riskRun = await rt.remote.triggerSurfNow()
-    expect(riskRun.ok).toBe(true)
-    if (riskRun.ok) {
-      expect(riskRun.value.surfed).toBe(false)
-      expect(riskRun.value.reason).toBe('bilibili_api_code:-352')
-      expect(riskRun.value.surfStatus.pausedUntilMs).toBeGreaterThan(now)
-    }
-    const cooledRun = await rt.remote.triggerSurfNow()
-    expect(cooledRun.ok).toBe(true)
-    if (cooledRun.ok) {
-      expect(cooledRun.value.surfed).toBe(false)
-      expect(cooledRun.value.reason).toBe('platform_risk_backoff_active')
-    }
-
-    // 4. Panic silent blocks manual surf cleanly
-    await rt.remote.triggerPanicSilent()
-    const silentRun = await rt.remote.triggerSurfNow()
-    expect(silentRun.ok).toBe(false)
-    if (!silentRun.ok) {
-      expect(silentRun.code).toBe('UNAVAILABLE')
-      expect(silentRun.message).toBe('qq.err.surf_silent_active')
-    }
-
+    const retired = await rt.remote.triggerSurfNow()
+    expect(retired.ok).toBe(false)
+    if (!retired.ok) expect(retired.code).toBe('UNAVAILABLE')
     await rt.dispose()
     raw.close()
   })

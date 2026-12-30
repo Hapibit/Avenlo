@@ -4,9 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import * as explainPlugin from '../src/index.ts'
@@ -17,7 +15,6 @@ import {
 } from '../src/readonly-ptc.ts'
 import type { ReadonlyPtcRunRequest, ReadonlyPtcRunResult, ReadonlyPtcRunSpec } from '../src/readonly-ptc.ts'
 import { prepareExplainWidgetMeta } from '../src/sanitize.ts'
-import { ModelUpdateCapabilityCache } from '../src/tool-deferral-recovery.ts'
 import { createPresetRootAgent, executeToolCall, markReadonlyTool } from './_helpers.ts'
 
 const okOutput = {
@@ -168,17 +165,15 @@ describe('explain readonly-ptc throttling, HTML5 security bypasses, and capabili
       expect(() => prepareExplainWidgetMeta({ title: 'Foreign Desync Probe', html: vector }), vector).toThrow('离线沙箱')
     }
 
-    const svgTitleEventStrip = prepareExplainWidgetMeta({
-      title: 'SVG Prefixed Title Breakout Event Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'SVG Prefixed Title Breakout Event Reject',
       html: `<svg><svg:title><textarea/><img src="${SAFE_GIF}" onerror="alert(1)"></textarea></svg:title></svg>`,
-    })
-    expect(svgTitleEventStrip.html).not.toMatch(/onerror=/iu)
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
 
-    const mathHtmlEncStrip = prepareExplainWidgetMeta({
+    expect(() => prepareExplainWidgetMeta({
       title: 'MathML HTML Encoding Entity Decoded',
       html: `<math><annotation-xml encoding="text&#x2f;html"><img src="${SAFE_GIF}" onerror="alert(1)"></annotation-xml></math>`,
-    })
-    expect(mathHtmlEncStrip.html).not.toMatch(/onerror=/iu)
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
 
     for (const [cssVector, expectedErr] of [
       ['<svg><style><![CDATA[</style>@import "https://evil.example/cdata.css";]]></style></svg>', '离线沙箱'],
@@ -231,17 +226,15 @@ describe('explain readonly-ptc throttling, HTML5 security bypasses, and capabili
       expect(() => prepareExplainWidgetMeta({ title: 'Foreign Integration P0', html: vector }), vector).toThrow()
     }
 
-    const mglyphEventStrip = prepareExplainWidgetMeta({
-      title: 'MathML mglyph CDATA Event Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'MathML mglyph CDATA Event Reject',
       html: `<math><mtext><mglyph><![CDATA[><textarea>]]></mglyph><img src="${SAFE_GIF}" onerror="alert(1)"></mtext></math>`,
-    })
-    expect(mglyphEventStrip.html).not.toMatch(/onerror=/iu)
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
 
-    const nestedHtmlCrossCloseStrip = prepareExplainWidgetMeta({
-      title: 'SVG desc div math Cross-Close Event Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'SVG desc div math Cross-Close Event Reject',
       html: `<svg><desc><div><math><mrow></svg><![CDATA[><textarea>]]></mrow></math><img src="${SAFE_GIF}" onerror="alert(1)"></div></desc></svg>`,
-    })
-    expect(nestedHtmlCrossCloseStrip.html).not.toMatch(/onerror=/iu)
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
 
     const failClosedVectors = [
       '<svg><style>/*<title><xmp></style></xmp></title>*/@import "https://evil.example/mxss.css";</style></svg>',
@@ -329,54 +322,5 @@ describe('explain readonly-ptc throttling, HTML5 security bypasses, and capabili
     for (const [html, expected] of f3Vectors) {
       expect(() => prepareExplainWidgetMeta({ title: 'F3 Entity & Resource Attrs', html }), html).toThrow(expected)
     }
-  })
-
-  it('re-probes ModelUpdateCapabilityCache.prefetch across adapterGeneration bumps (F5)', async () => {
-    const cache = new ModelUpdateCapabilityCache()
-    let probeCalls = 0
-    let releaseGen0: (() => void) | undefined
-    const gen0Gate = new Promise<void>((resolve) => {
-      releaseGen0 = resolve
-    })
-    class ReprobingAdapter extends LlmAdapter {
-      override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-        probeCalls += 1
-        if (probeCalls === 1) {
-          await gen0Gate
-          return { provider, id: model, name: model }
-        }
-        return {
-          provider,
-          id: model,
-          name: model,
-          toolUpdate: 'in-history',
-          systemPromptUpdate: 'in-history',
-        }
-      }
-
-      override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    }
-
-    const probeCtx = new Context()
-    cleanups.push(() => probeCtx.fiber.dispose())
-    await mountAgentLoopTestDependencies(probeCtx, { systemPrompt: { includeHarnessIdentity: false } })
-    probeCtx.llm.registerAdapter(['reprobe'], new ReprobingAdapter())
-    const probeLoop = await mountAgentLoopTestHarness(probeCtx)
-    const probeAgent = await probeLoop.create(SessionId('prefetch-reprobe-root'), { provider: 'reprobe', model: 'm-dyn' })
-
-    const firstPrefetch = cache.prefetch(probeCtx, probeAgent, () => false)
-    await new Promise(resolve => setTimeout(resolve, 5))
-    const joinedPrefetch = cache.prefetch(probeCtx, probeAgent, () => false)
-    cache.onAdaptersUpdated()
-    releaseGen0?.()
-    await Promise.all([firstPrefetch, joinedPrefetch])
-
-    expect(probeCalls).toBe(2)
-    expect(cache.getCapabilities(probeCtx, probeAgent)).toEqual({
-      toolUpdate: 'in-history',
-      systemPromptUpdate: 'in-history',
-    })
   })
 })

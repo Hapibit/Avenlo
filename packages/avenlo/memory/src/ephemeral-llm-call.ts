@@ -135,6 +135,12 @@ export async function runBoundedEphemeralLlmCall(options: {
   /** 仅在调用方显式允许时才在辅助模型解析失败后回退主对话路由；静默后台任务默认 `false` 防止暗中劫持昂贵主模型。 */
   readonly allowPrimaryFallback?: boolean
   readonly onBeforeFallback?: () => boolean
+  /** 透传至 `AuxiliaryModel` 预算门控钩子的 Token 估值。 */
+  readonly budgetEstimatedTokens?: number
+  /** 透传至 `AuxiliaryModel` 预算门控钩子的幂等键（避免与调用方预先扣减重复计费）。 */
+  readonly budgetCreditId?: string
+  /** 真正启动上游流式生成（`prepared.stream` 或 `llm.stream`）前触发一次，用于区分派发前拒绝与派发后失败。 */
+  readonly onDispatched?: () => void
 }): Promise<BoundedEphemeralLlmResult> {
   const {
     ctx,
@@ -157,6 +163,7 @@ export async function runBoundedEphemeralLlmCall(options: {
     emptyResultMessage = 'memory: 后台整理没有返回文本。',
     allowPrimaryFallback = false,
     onBeforeFallback,
+    onDispatched,
   } = options
 
   if (signal.aborted) {
@@ -176,6 +183,29 @@ export async function runBoundedEphemeralLlmCall(options: {
 
   let streamExhausted = true
   let iterator: AsyncIterator<StreamChunk> | undefined
+  let dispatched = false
+  let budgetReleased = false
+  let releaseBudget: (() => void | Promise<void>) | undefined
+  const markDispatched = (): void => {
+    if (dispatched) return
+    dispatched = true
+    onDispatched?.()
+  }
+  const releaseUndispatchedBudget = (): void => {
+    if (dispatched || budgetReleased || releaseBudget === undefined) return
+    budgetReleased = true
+    try {
+      void Promise.resolve(releaseBudget()).catch((error: unknown) => {
+        if (typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn('avenlo-memory: auxiliary budget release failed: %s', error)
+        }
+      })
+    } catch (error: unknown) {
+      if (typeof ctx.logger.warn === 'function') {
+        ctx.logger.warn('avenlo-memory: auxiliary budget release failed: %s', error)
+      }
+    }
+  }
 
   try {
     signal.throwIfAborted()
@@ -204,6 +234,10 @@ export async function runBoundedEphemeralLlmCall(options: {
       ? { provider: agent.options.provider, model: agent.options.model }
       : undefined
     const slot = bindMemoryAuxiliarySlot(ctx)
+    if (slot === undefined && !allowPrimaryFallback) {
+      if (throwOnUnavailable) throw new Error('memory: 辅助模型不可用，已阻止静默回退主对话模型。')
+      return { status: 'unavailable' }
+    }
     let route: { readonly provider: string; readonly model: string } | undefined = slot === undefined
       ? primaryRoute
       : undefined
@@ -213,8 +247,14 @@ export async function runBoundedEphemeralLlmCall(options: {
     })
     if (slot !== undefined) {
       try {
-        const selection = await slot.resolve(primaryRoute, combinedSignal)
+        const resolveOptions = {
+          allowPrimaryFallback,
+          ...(options.budgetEstimatedTokens === undefined ? {} : { estimatedTokens: options.budgetEstimatedTokens }),
+          ...(options.budgetCreditId === undefined ? {} : { creditId: options.budgetCreditId }),
+        }
+        const selection = await slot.resolve(primaryRoute, combinedSignal, resolveOptions)
         route = selection.route
+        releaseBudget = selection.release
         configureCall = (controls, modelInfo) => {
           const configured = selection.configure(controls, modelInfo)
           return {
@@ -278,6 +318,7 @@ export async function runBoundedEphemeralLlmCall(options: {
             combinedSignal,
             configureCall,
           )
+          markDispatched()
           stream = prepared.stream({
             ...prepared.config,
             sessionId: bgSessionId,
@@ -291,12 +332,14 @@ export async function runBoundedEphemeralLlmCall(options: {
             if (onBeforeFallback !== undefined && !onBeforeFallback()) {
               return { status: 'skipped-budget' }
             }
+            markDispatched()
             stream = fallbackStream()
           } else {
             throw prepareError
           }
         }
       } else {
+        markDispatched()
         stream = fallbackStream()
       }
 
@@ -368,6 +411,7 @@ export async function runBoundedEphemeralLlmCall(options: {
     }
     return { status: 'ok', text: outputText }
   } finally {
+    releaseUndispatchedBudget()
     clearTimeout(timer)
     if (!streamAbort.signal.aborted) {
       streamAbort.abort(new Error('memory: background stream closed'))

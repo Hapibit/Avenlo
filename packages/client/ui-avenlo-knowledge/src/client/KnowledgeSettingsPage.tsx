@@ -26,7 +26,6 @@ import { KnowledgeUpload } from './KnowledgeUpload.tsx'
 import { FileDetails, findExistingRevisionAcrossPages } from './KnowledgeFileActions.tsx'
 import { LinkedFoldersSection } from './LinkedFoldersSection.tsx'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
-import { RagflowSettings } from './RagflowSettings.tsx'
 import css from './KnowledgeSettingsPage.module.css'
 import { formatKnowledgeError, type NS } from './locales.ts'
 import type { KnowledgeLibraryActions, KnowledgeSettingsInjected } from './remote.ts'
@@ -101,9 +100,7 @@ export function KnowledgeSettings({
   const workspaceError = useWorkspaces(snapshot => snapshot.error)
   const embeddingMode = useEmbeddingSettings(snapshot => snapshot.savedMode ?? snapshot.mode)
   const authorizedWorkspaceIds = useEmbeddingSettings(snapshot => snapshot.savedWorkspaceIds ?? snapshot.workspaceIds)
-  const [ragflowActive, setRagflowActive] = useState(false)
   const [librariesUnsupported, setLibrariesUnsupported] = useState(false)
-  const [backendRevision, setBackendRevision] = useState(0)
   const [selectedLibraryId, setSelectedLibraryId] = useState<string | null>(null)
   const [bindingState, setBindingState] = useState<WorkspaceBindingState>({ kind: 'idle' })
   const [libraryRefresh, setLibraryRefresh] = useState(0)
@@ -120,7 +117,7 @@ export function KnowledgeSettings({
   useEffect(() => {
     setLibrariesUnsupported(false)
     setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
-  }, [actions.libraries, backendRevision, ragflowActive])
+  }, [actions.libraries])
   useEffect(() => {
     setManualSelection(prev => (prev !== null && prev.forDefaultId !== currentWorkspaceId ? null : prev))
   }, [currentWorkspaceId])
@@ -135,11 +132,6 @@ export function KnowledgeSettings({
       setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
     }
   }, [currentWorkspaceId, effectiveWorkspaceId])
-  const handleBackendChanged = useCallback(() => {
-    setBackendRevision(value => value + 1)
-    setLibrariesUnsupported(false)
-    setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
-  }, [])
   const handleBindingUpdated = useCallback((next: WorkspaceLibraryBinding | null) => {
     if (next === null) {
       setBindingState(prev => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
@@ -169,7 +161,7 @@ export function KnowledgeSettings({
     }
     : {}
   const { t } = actions
-  const libs = ragflowActive || librariesUnsupported ? undefined : actions.libraries
+  const libs = librariesUnsupported ? undefined : actions.libraries
   const binding = bindingState.kind === 'ready' && bindingState.workspaceId === effectiveWorkspaceId
     ? bindingState.binding
     : null
@@ -203,7 +195,7 @@ export function KnowledgeSettings({
           />
           {selectedLibraryId !== null && (
             <ScopeDetails
-              key={JSON.stringify([selectedLibraryId, backendRevision])}
+              key={selectedLibraryId}
               scope={{
                 kind: 'library',
                 libraryId: selectedLibraryId,
@@ -253,7 +245,6 @@ export function KnowledgeSettings({
         <WorkspaceSelection
           selectedWorkspaceId={effectiveWorkspaceId}
           workspaces={workspaces}
-          backendRevision={backendRevision}
           embeddingMode={embeddingMode}
           authorizedWorkspaceIds={authorizedWorkspaceIds}
           onSelectWorkspace={handleSelectWorkspace}
@@ -265,7 +256,6 @@ export function KnowledgeSettings({
         )
       )}
       <EngineSettingsSection
-        ragflow={actions.ragflow}
         {...(activeWorkspace === undefined ? {} : { workspace: activeWorkspace })}
         embedding={embedding}
         useEmbeddingSettings={useEmbeddingSettings}
@@ -273,8 +263,6 @@ export function KnowledgeSettings({
         {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
         {...rerankProps}
         {...ocrProps}
-        onRagflowActiveChange={setRagflowActive}
-        onBackendChanged={handleBackendChanged}
         t={t}
       />
     </section>
@@ -282,7 +270,6 @@ export function KnowledgeSettings({
 }
 
 function EngineSettingsSection({
-  ragflow,
   workspace,
   embedding,
   useEmbeddingSettings,
@@ -294,52 +281,39 @@ function EngineSettingsSection({
   useOcrSettings,
   inspectLocalPdfOcr,
   localPdfOcrStatus,
-  onRagflowActiveChange,
-  onBackendChanged,
   t,
 }: EmbeddingProps & RerankProps & OcrProps & {
-  readonly ragflow?: SelectedProps['ragflow']
   readonly workspace?: WorkspaceView
-  readonly onRagflowActiveChange: (active: boolean) => void
-  readonly onBackendChanged: () => void
   readonly t: Translator
 }): React.JSX.Element {
   return (
     <details className={css.disclosure}>
       <summary>{t('engineSectionHeading')}</summary>
-      <RagflowSettings
-        controls={ragflow}
-        {...(workspace === undefined ? {} : { workspaceId: workspace.workspaceId })}
+      <KnowledgeEmbeddingSettings
+        embedding={embedding}
+        useEmbeddingSettings={useEmbeddingSettings}
+        {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
+        {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
         t={t}
-        onActiveChange={onRagflowActiveChange}
-        onChanged={onBackendChanged}
-      >
-        <KnowledgeEmbeddingSettings
-          embedding={embedding}
-          useEmbeddingSettings={useEmbeddingSettings}
-          {...(discoverLocalEmbeddings === undefined ? {} : { discoverLocalEmbeddings })}
-          {...(testEmbeddingConnection === undefined ? {} : { testEmbeddingConnection })}
+        {...(workspace === undefined ? {} : { workspace })}
+      />
+      {rerank !== undefined && useRerankSettings !== undefined && (
+        <KnowledgeRerankSettings
+          rerank={rerank}
+          useRerankSettings={useRerankSettings}
           t={t}
           {...(workspace === undefined ? {} : { workspace })}
         />
-        {rerank !== undefined && useRerankSettings !== undefined && (
-          <KnowledgeRerankSettings
-            rerank={rerank}
-            useRerankSettings={useRerankSettings}
-            t={t}
-            {...(workspace === undefined ? {} : { workspace })}
-          />
-        )}
-        {ocr !== undefined && useOcrSettings !== undefined && (
-          <KnowledgeOcrSettings
-            ocr={ocr}
-            useOcrSettings={useOcrSettings}
-            {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
-            {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
-            t={t}
-          />
-        )}
-      </RagflowSettings>
+      )}
+      {ocr !== undefined && useOcrSettings !== undefined && (
+        <KnowledgeOcrSettings
+          ocr={ocr}
+          useOcrSettings={useOcrSettings}
+          {...(inspectLocalPdfOcr === undefined ? {} : { inspectOcr: inspectLocalPdfOcr })}
+          {...(localPdfOcrStatus === undefined ? {} : { fetchOcrStatus: localPdfOcrStatus })}
+          t={t}
+        />
+      )}
     </details>
   )
 }
@@ -448,7 +422,6 @@ function WorkspaceScopeSection({
 function WorkspaceSelection({
   selectedWorkspaceId,
   workspaces,
-  backendRevision,
   embeddingMode,
   authorizedWorkspaceIds,
   onSelectWorkspace,
@@ -456,7 +429,6 @@ function WorkspaceSelection({
 }: SelectedProps & {
   readonly selectedWorkspaceId: string
   readonly workspaces: readonly WorkspaceView[]
-  readonly backendRevision: number
   readonly embeddingMode: EmbeddingSettingsState['mode']
   readonly authorizedWorkspaceIds: readonly string[]
   readonly onSelectWorkspace: (workspaceId: string) => void
@@ -473,7 +445,7 @@ function WorkspaceSelection({
       />
       {workspace !== undefined && (
         <ScopeDetails
-          key={JSON.stringify([workspace.workspaceId, workspace.path, backendRevision])}
+          key={JSON.stringify([workspace.workspaceId, workspace.path])}
           scope={{
             kind: 'workspace',
             workspaceId: workspace.workspaceId,

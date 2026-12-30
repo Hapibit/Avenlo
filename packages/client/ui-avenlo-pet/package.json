@@ -18,6 +18,18 @@
       "types": "./lib/types/client/player.d.ts",
       "default": "./lib/client/player.js"
     },
+    "./schedule": {
+      "types": "./lib/types/client/schedule.d.ts",
+      "default": "./lib/client/schedule.js"
+    },
+    "./voice-pack": {
+      "types": "./lib/types/client/web-pet-voice-pack.d.ts",
+      "default": "./lib/client/web-pet-voice-pack.js"
+    },
+    "./types": {
+      "types": "./lib/types/client/types.d.ts",
+      "default": "./lib/types/client/types.js"
+    },
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
@@ -26,7 +38,10 @@
     "lib/index.js",
     "lib/client.js",
     "lib/client/player.js",
+    "lib/client/schedule.js",
+    "lib/client/web-pet-voice-pack.js",
     "THIRD_PARTY_NOTICES.md",
+    "lib/types/**/*.js",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",
     "lib/**/*.js.map",

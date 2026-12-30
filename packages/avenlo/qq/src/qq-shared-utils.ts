@@ -13,13 +13,6 @@ import { isAbsolute, relative, resolve as resolvePath } from 'node:path'
 /** Masked secret placeholder rendered in UI password fields without echoing real credentials. */
 export const SECRET_MASK = '••••••••' as const
 
-/** Maximum response size in bytes accepted for Bilibili JSON API calls (1 MiB). */
-export const BILI_API_MAX_BYTES = 1_048_576
-/** Allowlisted Bilibili hostname pattern (`b23.tv` or `*.bilibili.com`). */
-export const BILI_HOST_RE = /^(?:b23\.tv|(?:[^.]+\.)*bilibili\.com)$/iu
-/** Allowlisted Douyin hostname pattern (`*.douyin.com` or `*.iesdouyin.com`). */
-export const DOUYIN_HOST_RE = /^(?:[^.]+\.)*(?:ies)?douyin\.com$/iu
-
 /** Windows NT/Win32 device path prefixes (`\\?\`, `\\.\`, `\??\`, `/??/`, `\?\`). */
 export const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/][?]{2}[\\/]|\\[?][\\/])/u
 /** Windows reserved DOS device names (including `CONIN$`/`CONOUT$`, `COM0`/`LPT0`, and superscripts `¹²³`). */

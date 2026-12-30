@@ -5,12 +5,23 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/turn-coordination
  */
 
+import { createHash } from 'node:crypto'
+import { verifyCitationSpans, type CitationSpanCheckResult } from './raglite/citation-span-check.ts'
+
 /** Maximum number of distinct sessions tracked in the LRU coordination table. */
 export const MAX_KB_COORDINATED_SESSIONS = 64
 /** Maximum number of recent normalized KB excerpts retained per session. */
 export const MAX_KB_EXCERPTS_PER_SESSION = 8
 /** Maximum UTF-16 code units kept per normalized KB excerpt. */
 export const MAX_KB_EXCERPT_CHARS = 1_200
+/** Maximum number of raw KB excerpts retained per turn for answer citation verification. */
+export const MAX_KB_VERIFICATION_EXCERPTS_PER_TURN = 24
+/** Maximum UTF-16 code units kept per raw KB excerpt used in answer citation verification. */
+export const MAX_KB_VERIFICATION_EXCERPT_CHARS = 4_000
+/** Maximum number of completed turns with cached citation evidence retained per session. */
+export const MAX_KB_VERIFICATION_TURNS_PER_SESSION = 16
+/** Maximum UTF-16 code units inspected when verifying a settled assistant answer. */
+export const MAX_KB_VERIFICATION_ANSWER_CHARS = 32_000
 /** Default post-turn retention window (15 minutes) for recent KB excerpts used in anti-echo checks. */
 export const DEFAULT_KB_EXCERPT_TTL_MS = 15 * 60 * 1_000
 
@@ -74,10 +85,59 @@ interface StoredKbExcerpt {
   readonly recordedAt: number
 }
 
+interface StoredRawKbExcerpt {
+  readonly text: string
+  readonly recordedAt: number
+}
+
+interface StoredAnswerCheck {
+  readonly answerKey: string
+  readonly result: CitationSpanCheckResult
+}
+
+interface TurnCitationEvidence {
+  readonly recordedAt: number
+  rawExcerpts: StoredRawKbExcerpt[]
+  assistantText?: string
+  assistantTextTruncated?: boolean
+  check?: StoredAnswerCheck
+}
+
 interface SessionKbState {
   activeTurn: boolean
   lastUpdatedAt: number
   excerpts: StoredKbExcerpt[]
+  activeRawExcerpts: StoredRawKbExcerpt[]
+  latestRawExcerpts: StoredRawKbExcerpt[]
+  latestCheck?: StoredAnswerCheck
+  turnEvidence: Map<number, TurnCitationEvidence>
+}
+
+function hashAnswerKey(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function cloneCheckResult(result: CitationSpanCheckResult): CitationSpanCheckResult {
+  return {
+    verified: result.verified,
+    matchedTokens: [...result.matchedTokens],
+    unsupportedTokens: [...result.unsupportedTokens],
+    ...(result.truncated === true ? { truncated: true } : {}),
+  }
+}
+
+function pushBoundedRawExcerpts(target: StoredRawKbExcerpt[], rawExcerpts: readonly string[], ts: number): void {
+  for (const raw of rawExcerpts) {
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) continue
+    const bounded = sliceUtf16Safe(trimmed, MAX_KB_VERIFICATION_EXCERPT_CHARS)
+    const dupIdx = target.findIndex(item => item.text === bounded)
+    if (dupIdx >= 0) target.splice(dupIdx, 1)
+    target.push({ text: bounded, recordedAt: ts })
+  }
+  if (target.length > MAX_KB_VERIFICATION_EXCERPTS_PER_TURN) {
+    target.splice(0, target.length - MAX_KB_VERIFICATION_EXCERPTS_PER_TURN)
+  }
 }
 
 function sliceUtf16Safe(text: string, maxCodeUnits: number): string {
@@ -165,6 +225,7 @@ function hasSufficientTokenOverlap(candidateTokens: ReadonlySet<string>, excerpt
 /** Bounded per-session coordinator tracking active KB retrieval turns and recent KB chunk excerpts. */
 export class KbTurnCoordinator implements KbTurnCoordinationService {
   private readonly sessions = new Map<string, SessionKbState>()
+  private readonly currentTurnBySession = new Map<string, number>()
   private readonly maxSessions: number
   private readonly maxExcerptsPerSession: number
   private readonly maxExcerptChars: number
@@ -180,7 +241,55 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
   }
 
   /**
-   * Mark `sessionId` active for the current turn and record normalized recent KB excerpts.
+   * Track the active turn number for `sessionId` so retrieved raw excerpts stay scoped per turn.
+   * @param sessionId - Target session identifier.
+   * @param turn - Non-negative turn index from `turn/start`.
+   */
+  beginTurn(sessionId: string, turn: number): void {
+    const key = sessionId.trim()
+    if (key.length === 0 || !Number.isSafeInteger(turn) || turn < 0) return
+    this.currentTurnBySession.delete(key)
+    this.currentTurnBySession.set(key, turn)
+    while (this.currentTurnBySession.size > this.maxSessions) {
+      const oldestKey = this.currentTurnBySession.keys().next().value
+      if (oldestKey === undefined) break
+      this.currentTurnBySession.delete(oldestKey)
+    }
+    const existing = this.sessions.get(key)
+    if (existing !== undefined) {
+      existing.activeRawExcerpts = []
+      existing.activeTurn = false
+    }
+  }
+
+  /**
+   * Record settled assistant answer text for `turn` when KB evidence was retrieved in that turn.
+   * @param sessionId - Target session identifier.
+   * @param turn - Turn index from `assistant/message`.
+   * @param answerText - Settled assistant plain-text content.
+   */
+  recordAssistantText(sessionId: string, turn: number, answerText: string): void {
+    const key = sessionId.trim()
+    if (key.length === 0 || !Number.isSafeInteger(turn) || turn < 0) return
+    const trimmed = answerText.trim()
+    if (trimmed.length === 0) return
+    const state = this.sessions.get(key)
+    if (state === undefined) return
+    const ts = this.now()
+    const entry = this.ensureTurnEvidence(state, turn, ts)
+    if (entry !== undefined) {
+      entry.assistantText = sliceUtf16Safe(trimmed, MAX_KB_VERIFICATION_ANSWER_CHARS)
+      if (trimmed.length > MAX_KB_VERIFICATION_ANSWER_CHARS) {
+        entry.assistantTextTruncated = true
+      } else {
+        delete entry.assistantTextTruncated
+      }
+      delete entry.check
+    }
+  }
+
+  /**
+   * Mark `sessionId` active for the current turn and record normalized anti-echo & raw verification excerpts.
    * @param sessionId - Target session identifier whose KB turn state is updated.
    * @param excerpts - Raw text snippets returned by `avenlo_kb_search` or `avenlo_kb_read`.
    */
@@ -192,8 +301,23 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
 
     const existing = this.sessions.get(key)
     const state: SessionKbState = existing === undefined
-      ? { activeTurn: true, lastUpdatedAt: ts, excerpts: [] }
-      : { activeTurn: true, lastUpdatedAt: ts, excerpts: this.filterFreshExcerpts(existing.excerpts, ts) }
+      ? {
+        activeTurn: true,
+        lastUpdatedAt: ts,
+        excerpts: [],
+        activeRawExcerpts: [],
+        latestRawExcerpts: [],
+        turnEvidence: new Map(),
+      }
+      : {
+        activeTurn: true,
+        lastUpdatedAt: ts,
+        excerpts: this.filterFreshExcerpts(existing.excerpts, ts),
+        activeRawExcerpts: this.filterFreshRawExcerpts(existing.activeRawExcerpts, ts),
+        latestRawExcerpts: this.filterFreshRawExcerpts(existing.latestRawExcerpts, ts),
+        ...(existing.latestCheck === undefined ? {} : { latestCheck: existing.latestCheck }),
+        turnEvidence: this.filterFreshTurnEvidence(existing.turnEvidence, ts),
+      }
 
     for (const rawExcerpt of excerpts) {
       const normalized = normalizeKbCoordinationText(rawExcerpt, this.maxExcerptChars)
@@ -206,6 +330,30 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
       state.excerpts.splice(0, state.excerpts.length - this.maxExcerptsPerSession)
     }
 
+    pushBoundedRawExcerpts(state.activeRawExcerpts, excerpts, ts)
+    pushBoundedRawExcerpts(state.latestRawExcerpts, excerpts, ts)
+    delete state.latestCheck
+    const currentTurn = this.currentTurnBySession.get(key)
+    if (currentTurn !== undefined) {
+      if (state.activeRawExcerpts.length > 0) {
+        // Drop any prior staged assistantText so step-1 narration is never checked against step-2 evidence.
+        const entry: TurnCitationEvidence = {
+          recordedAt: ts,
+          rawExcerpts: [...state.activeRawExcerpts],
+        }
+        state.turnEvidence.delete(currentTurn)
+        state.turnEvidence.set(currentTurn, entry)
+        this.capTurnEvidence(state.turnEvidence)
+      } else {
+        const prev = state.turnEvidence.get(currentTurn)
+        if (prev !== undefined) {
+          delete prev.assistantText
+          delete prev.assistantTextTruncated
+          delete prev.check
+        }
+      }
+    }
+
     this.sessions.delete(key)
     this.sessions.set(key, state)
     while (this.sessions.size > this.maxSessions) {
@@ -216,17 +364,128 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
   }
 
   /**
-   * Clear active-turn flag on `turn/end` while preserving unexpired recent excerpts for post-turn checks.
+   * Clear active-turn flag on `turn/end`, verify a settled answer against turn excerpts, and keep TTL evidence.
    * @param sessionId - Session identifier whose current turn just ended.
+   * @param turn - Optional turn index from `turn/end`.
+   * @param options - Optional settlement flag triggering eager answer verification.
    */
-  clearTurnActivity(sessionId: string): void {
+  clearTurnActivity(sessionId: string, turn?: number, options?: { readonly settled?: boolean }): void {
     const key = sessionId.trim()
     if (key.length === 0) return
     const state = this.sessions.get(key)
     if (state === undefined) return
+    const ts = this.now()
     state.activeTurn = false
-    state.excerpts = this.filterFreshExcerpts(state.excerpts, this.now())
-    if (state.excerpts.length === 0) this.sessions.delete(key)
+    state.excerpts = this.filterFreshExcerpts(state.excerpts, ts)
+    state.activeRawExcerpts = this.filterFreshRawExcerpts(state.activeRawExcerpts, ts)
+    state.latestRawExcerpts = this.filterFreshRawExcerpts(state.latestRawExcerpts, ts)
+    state.turnEvidence = this.filterFreshTurnEvidence(state.turnEvidence, ts)
+
+    if (turn !== undefined && Number.isSafeInteger(turn) && turn >= 0) {
+      const currentTurn = this.currentTurnBySession.get(key)
+      if ((currentTurn === undefined || currentTurn === turn) && state.activeRawExcerpts.length > 0) {
+        const prev = state.turnEvidence.get(turn)
+        state.turnEvidence.delete(turn)
+        state.turnEvidence.set(turn, {
+          recordedAt: ts,
+          rawExcerpts: [...state.activeRawExcerpts],
+          ...(prev?.assistantText === undefined ? {} : { assistantText: prev.assistantText }),
+          ...(prev?.assistantTextTruncated === true ? { assistantTextTruncated: true } : {}),
+        })
+        this.capTurnEvidence(state.turnEvidence)
+      }
+      const turnEntry = state.turnEvidence.get(turn)
+      if (options?.settled === true && turnEntry?.assistantText !== undefined && turnEntry.rawExcerpts.length > 0) {
+        this.verifyBoundedAnswer(key, turnEntry.assistantText, turnEntry.assistantTextTruncated === true, turn)
+      }
+      if (currentTurn === undefined || currentTurn === turn) {
+        state.activeRawExcerpts = []
+      }
+    }
+
+    if (
+      state.excerpts.length === 0
+      && state.activeRawExcerpts.length === 0
+      && state.latestRawExcerpts.length === 0
+      && state.turnEvidence.size === 0
+    ) {
+      this.sessions.delete(key)
+    }
+  }
+
+  /**
+   * Verify a settled assistant answer against retained raw KB excerpts and cache the result.
+   * Returns `null` when no unexpired raw excerpts exist for the target session/turn or `answerText` is empty.
+   * @param sessionId - Owning root session identifier.
+   * @param answerText - Settled assistant reply plain text.
+   * @param turn - Optional turn index scoping evidence strictly to that turn.
+   * @returns Verification summary or `null` when verification evidence is unavailable.
+   */
+  verifyAnswerCitations(sessionId: string, answerText: string, turn?: number): CitationSpanCheckResult | null {
+    const key = sessionId.trim()
+    const trimmedAnswer = answerText.trim()
+    if (key.length === 0 || trimmedAnswer.length === 0) return null
+    const truncated = trimmedAnswer.length > MAX_KB_VERIFICATION_ANSWER_CHARS
+    const boundedAnswer = truncated ? sliceUtf16Safe(trimmedAnswer, MAX_KB_VERIFICATION_ANSWER_CHARS) : trimmedAnswer
+    return this.verifyBoundedAnswer(key, boundedAnswer, truncated, turn)
+  }
+
+  private verifyBoundedAnswer(
+    key: string,
+    boundedAnswer: string,
+    truncated: boolean,
+    turn?: number,
+  ): CitationSpanCheckResult | null {
+    const state = this.sessions.get(key)
+    if (state === undefined) return null
+    const ts = this.now()
+    state.excerpts = this.filterFreshExcerpts(state.excerpts, ts)
+    state.activeRawExcerpts = this.filterFreshRawExcerpts(state.activeRawExcerpts, ts)
+    state.latestRawExcerpts = this.filterFreshRawExcerpts(state.latestRawExcerpts, ts)
+    state.turnEvidence = this.filterFreshTurnEvidence(state.turnEvidence, ts)
+
+    const answerKey = `${truncated ? 'T' : 'F'}:${hashAnswerKey(boundedAnswer)}`
+    const evaluate = (rawExcerpts: readonly StoredRawKbExcerpt[]): CitationSpanCheckResult => {
+      const checked = verifyCitationSpans(boundedAnswer, rawExcerpts.map(item => item.text))
+      return truncated ? { ...checked, verified: false, truncated: true } : checked
+    }
+
+    if (turn !== undefined) {
+      if (!Number.isSafeInteger(turn) || turn < 0) return null
+      const entry = this.ensureTurnEvidence(state, turn, ts)
+      if (entry === undefined || entry.rawExcerpts.length === 0) return null
+      if (entry.check?.answerKey === answerKey) return cloneCheckResult(entry.check.result)
+      const result = evaluate(entry.rawExcerpts)
+      entry.check = { answerKey, result: cloneCheckResult(result) }
+      return cloneCheckResult(result)
+    }
+
+    const fallbackExcerpts = state.activeRawExcerpts.length > 0 ? state.activeRawExcerpts : state.latestRawExcerpts
+    if (fallbackExcerpts.length === 0) return null
+    if (state.latestCheck?.answerKey === answerKey) return cloneCheckResult(state.latestCheck.result)
+    const result = evaluate(fallbackExcerpts)
+    state.latestCheck = { answerKey, result: cloneCheckResult(result) }
+    return cloneCheckResult(result)
+  }
+
+  /**
+   * Read the most recently recorded answer verification result for `sessionId` (and optional `turn`).
+   * @param sessionId - Target session identifier.
+   * @param turn - Optional turn index.
+   * @returns Recorded verification result, or `null` if unavailable or expired.
+   */
+  getRecordedAnswerCheck(sessionId: string, turn?: number): CitationSpanCheckResult | null {
+    const key = sessionId.trim()
+    if (key.length === 0) return null
+    const state = this.sessions.get(key)
+    if (state === undefined) return null
+    const ts = this.now()
+    state.turnEvidence = this.filterFreshTurnEvidence(state.turnEvidence, ts)
+    if (turn !== undefined) {
+      const check = state.turnEvidence.get(turn)?.check
+      return check === undefined ? null : cloneCheckResult(check.result)
+    }
+    return state.latestCheck === undefined ? null : cloneCheckResult(state.latestCheck.result)
   }
 
   /**
@@ -235,12 +494,16 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
    */
   forgetSession(sessionId: string): void {
     const key = sessionId.trim()
-    if (key.length > 0) this.sessions.delete(key)
+    if (key.length > 0) {
+      this.sessions.delete(key)
+      this.currentTurnBySession.delete(key)
+    }
   }
 
   /** Purge all tracked sessions on plugin teardown. */
   clear(): void {
     this.sessions.clear()
+    this.currentTurnBySession.clear()
   }
 
   /** Current number of tracked sessions (for diagnostics and tests). */
@@ -289,11 +552,58 @@ export class KbTurnCoordinator implements KbTurnCoordinationService {
     return excerpts.filter(item => ts - item.recordedAt <= this.ttlMs)
   }
 
+  private filterFreshRawExcerpts(excerpts: readonly StoredRawKbExcerpt[], ts: number): StoredRawKbExcerpt[] {
+    return excerpts.filter(item => ts - item.recordedAt <= this.ttlMs)
+  }
+
+  private filterFreshTurnEvidence(
+    entries: ReadonlyMap<number, TurnCitationEvidence>,
+    ts: number,
+  ): Map<number, TurnCitationEvidence> {
+    const fresh = new Map<number, TurnCitationEvidence>()
+    for (const [turn, entry] of entries) {
+      const rawExcerpts = this.filterFreshRawExcerpts(entry.rawExcerpts, ts)
+      if (rawExcerpts.length === 0 || ts - entry.recordedAt > this.ttlMs) continue
+      fresh.set(turn, { ...entry, rawExcerpts })
+    }
+    return fresh
+  }
+
+  private capTurnEvidence(entries: Map<number, TurnCitationEvidence>): void {
+    while (entries.size > MAX_KB_VERIFICATION_TURNS_PER_SESSION) {
+      const oldestTurn = entries.keys().next().value
+      if (oldestTurn === undefined) break
+      entries.delete(oldestTurn)
+    }
+  }
+
+  private ensureTurnEvidence(state: SessionKbState, turn: number, ts: number): TurnCitationEvidence | undefined {
+    const existing = state.turnEvidence.get(turn)
+    if (existing !== undefined && ts - existing.recordedAt <= this.ttlMs) return existing
+    const rawExcerpts = this.filterFreshRawExcerpts(state.activeRawExcerpts, ts)
+    if (rawExcerpts.length === 0) return undefined
+    const created: TurnCitationEvidence = { recordedAt: ts, rawExcerpts: [...rawExcerpts] }
+    state.turnEvidence.set(turn, created)
+    this.capTurnEvidence(state.turnEvidence)
+    return created
+  }
+
   private pruneExpiredSessions(ts: number): void {
     for (const [key, state] of this.sessions) {
       state.excerpts = this.filterFreshExcerpts(state.excerpts, ts)
+      state.activeRawExcerpts = this.filterFreshRawExcerpts(state.activeRawExcerpts, ts)
+      state.latestRawExcerpts = this.filterFreshRawExcerpts(state.latestRawExcerpts, ts)
+      state.turnEvidence = this.filterFreshTurnEvidence(state.turnEvidence, ts)
       if (ts - state.lastUpdatedAt > this.ttlMs) state.activeTurn = false
-      if (!state.activeTurn && state.excerpts.length === 0) this.sessions.delete(key)
+      if (
+        !state.activeTurn
+        && state.excerpts.length === 0
+        && state.activeRawExcerpts.length === 0
+        && state.latestRawExcerpts.length === 0
+        && state.turnEvidence.size === 0
+      ) {
+        this.sessions.delete(key)
+      }
     }
   }
 }

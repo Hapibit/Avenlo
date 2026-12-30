@@ -19,6 +19,7 @@ import {
   NAPCAT_MIRROR_DEFAULTS,
   NapCatInstallError,
   NapCatProvisioner,
+  parseSha256ChecksumsFile,
   parseSha256Digest,
   type QqDesktopToolDefinition,
   type StructuralDesktopAgent,
@@ -492,6 +493,9 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
             const repo = url.includes('XingYunStar') ? 'XingYunStar/NapCatQQ' : 'NapNeko/NapCatQQ'
             return new Response(null, { status: 302, headers: { location: `https://github.com/${repo}/releases/tag/v4.19.99` } })
           }
+          if (url.endsWith('.sha256') || url.endsWith('/SHA256SUMS') || url.endsWith('/SHA256SUMS.txt')) {
+            return new Response('not found', { status: 404 })
+          }
           downloaded = true
           return new Response(new Uint8Array(validZipBuf), { status: 200 })
         },
@@ -882,6 +886,100 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
       hasOwnedSpy.mockRestore()
       stopSpy.mockRestore()
       db.close()
+    }
+  })
+
+  it('unlocks synthetic redirect releases via expectedSha256 or companion .sha256/SHA256SUMS while staying fail-closed', async () => {
+    const validZipBuf = makeValidInstallZipBuf(1024 * 1024 + 64, 0x61)
+    const validHash = sha256Hex(validZipBuf)
+    const otherHash = 'b'.repeat(64)
+
+    expect(parseSha256ChecksumsFile(`${validHash}\n`, 'NapCat.Shell.Windows.Node.zip')).toBe(validHash)
+    expect(parseSha256ChecksumsFile(
+      `${otherHash}  other.zip\n${validHash} *NapCat.Shell.Windows.Node.zip\n`,
+      'NapCat.Shell.Windows.Node.zip',
+    )).toBe(validHash)
+    expect(parseSha256ChecksumsFile(
+      `${validHash}  NapCat.Shell.Windows.Node.zip\n${otherHash}  NapCat.Shell.Windows.Node.zip\n`,
+      'NapCat.Shell.Windows.Node.zip',
+    )).toBeNull()
+
+    // 1. GitHub API 403 -> synthetic redirect + explicit expectedSha256 succeeds
+    {
+      const stateDir = makeTempDir('avenlo-qq-synthetic-expected-')
+      const prov = new NapCatProvisioner({
+        stateDir,
+        platform: 'win32',
+        qqCommonPaths: [],
+        resolveHostIps: async () => ['1.1.1.1'],
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
+          if (url.includes('api.github.com/')) return new Response('rate limited', { status: 403 })
+          if (url.endsWith('/releases/latest')) {
+            return new Response(null, { status: 302, headers: { location: 'https://github.com/NapNeko/NapCatQQ/releases/tag/v4.19.88' } })
+          }
+          return new Response(new Uint8Array(validZipBuf), { status: 200 })
+        },
+        execFileImpl: makeTarStub(),
+      })
+      const installed = await prov.install({ expectedSha256: validHash })
+      expect(installed.ok).toBe(true)
+      prov.dispose()
+    }
+
+    // 2. GitHub API 403 -> synthetic redirect + companion SHA256SUMS file succeeds with empty PINNED_NAPCAT_SHA256
+    {
+      const stateDir = makeTempDir('avenlo-qq-synthetic-sidecar-')
+      const prov = new NapCatProvisioner({
+        stateDir,
+        platform: 'win32',
+        qqCommonPaths: [],
+        resolveHostIps: async () => ['1.1.1.1'],
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
+          if (url.includes('api.github.com/')) return new Response('rate limited', { status: 403 })
+          if (url.endsWith('/releases/latest')) {
+            return new Response(null, { status: 302, headers: { location: 'https://github.com/NapNeko/NapCatQQ/releases/tag/v4.19.89' } })
+          }
+          if (url.endsWith('/SHA256SUMS')) {
+            return new Response(`${validHash}  NapCat.Shell.Windows.Node.zip\n`, { status: 200 })
+          }
+          if (url.endsWith('.sha256') || url.endsWith('/SHA256SUMS.txt')) {
+            return new Response('not found', { status: 404 })
+          }
+          return new Response(new Uint8Array(validZipBuf), { status: 200 })
+        },
+        execFileImpl: makeTarStub(),
+      })
+      const installed = await prov.install()
+      expect(installed.ok).toBe(true)
+      prov.dispose()
+    }
+
+    // 3. No expectedSha256, no sidecar, empty pinned table -> fail-closed with remediation hint
+    {
+      const stateDir = makeTempDir('avenlo-qq-synthetic-missing-hint-')
+      const prov = new NapCatProvisioner({
+        stateDir,
+        platform: 'win32',
+        qqCommonPaths: [],
+        resolveHostIps: async () => ['1.1.1.1'],
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
+          if (url.includes('api.github.com/')) return new Response('rate limited', { status: 403 })
+          if (url.endsWith('/releases/latest')) {
+            return new Response(null, { status: 302, headers: { location: 'https://github.com/NapNeko/NapCatQQ/releases/tag/v4.19.90' } })
+          }
+          return new Response('not found', { status: 404 })
+        },
+        execFileImpl: makeTarStub(),
+      })
+      await expect(prov.install()).rejects.toSatisfy(
+        (err: unknown) => err instanceof NapCatInstallError
+          && err.code === 'MISSING_SHA256_DIGEST'
+          && err.message.includes('expectedSha256'),
+      )
+      prov.dispose()
     }
   })
 })

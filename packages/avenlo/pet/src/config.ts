@@ -10,11 +10,14 @@ export const defaults: PetLimits = {
 }
 /** Host部署配置；可缩小字节预算，也可在首次空目录启动时自动预置内置大肥鱼形象。 */
 export interface Config extends Partial<PetLimits> {
+  /** 是否在会话启动前启用桌宠运行时（默认 `true`；设为 `false` 时零存储、零定时器、零工具注册）。 */
+  enabled?: boolean
   /** 首次初始化未修改过的空 `pet.json` 时，自动安装并启用内置大肥鱼形象。 */
   autoProvisionBuiltin?: boolean
 }
 /** Host配置解析器。 */
 export const Config: z<Config> = z.object({
+  enabled: z.boolean().default(true),
   autoProvisionBuiltin: z.boolean().default(false),
   maxPets: z.number().step(1).min(1).max(16).default(defaults.maxPets),
   maxSnapshotBytes: z.number().step(1).min(512).max(16_384).default(defaults.maxSnapshotBytes),

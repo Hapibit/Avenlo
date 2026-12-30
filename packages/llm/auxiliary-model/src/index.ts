@@ -52,7 +52,37 @@ export interface AuxiliarySelection {
   readonly requestedEffort?: string
   /** Compose with prepareCall controls. An unsupported task override rejects before dispatch. */
   readonly configure: ConfigureCall
+  /** Optional idempotent release callback forwarded from the budget hook when tokens were reserved. */
+  readonly release?: () => void | Promise<void>
 }
+
+/** Options controlling per-call auxiliary resolution behavior and budget reservation. */
+export interface AuxiliaryResolveOptions {
+  /** When `false`, refuse silent fallback to `primary` if no override, candidate, or sibling is available. */
+  readonly allowPrimaryFallback?: boolean
+  /** When `false`, resolve only the route without invoking the registered budget hook (for preflight checks). */
+  readonly reserveBudget?: boolean
+  /** Optional estimated token cost forwarded to the registered budget reservation hook. */
+  readonly estimatedTokens?: number
+  /** Optional idempotency key forwarded to the registered budget reservation hook. */
+  readonly creditId?: string
+}
+
+/** Result returned by the unified auxiliary-model budget reservation hook. */
+export interface AuxiliaryBudgetReservation {
+  readonly allowed: boolean
+  readonly reason?: string
+  /** Optional idempotent release callback refunding this reservation if the call is aborted or never dispatched. */
+  readonly release?: () => void | Promise<void>
+}
+
+/** Host hook gating background auxiliary model selections against a single shared budget ledger. */
+export type AuxiliaryBudgetHook = (request: {
+  readonly taskId: string
+  readonly route: Route
+  readonly estimatedTokens?: number
+  readonly creditId?: string
+}) => AuxiliaryBudgetReservation | Promise<AuxiliaryBudgetReservation>
 
 /** A caller samples its current preference once per operation. */
 export interface AuxiliarySlot {
@@ -60,10 +90,11 @@ export interface AuxiliarySlot {
    * Resolve a route without inheriting primary model sampling controls.
    * @param primary - current conversation's provider and model, or a lazy reader for the primary route.
    * @param signal - cancels model discovery.
+   * @param options - optional fallback policy and budget reservation metadata.
    * @returns the route and effort policy to use during call preparation.
-   * @throws If discovery fails, a required primary model is missing, or the caller cancels.
+   * @throws If discovery fails, a required primary model is missing, fallback is disallowed, budget is exhausted, or the caller cancels.
    */
-  resolve(primary?: PrimaryModel, signal?: AbortSignal): Promise<AuxiliarySelection>
+  resolve(primary?: PrimaryModel, signal?: AbortSignal, options?: AuxiliaryResolveOptions): Promise<AuxiliarySelection>
 }
 
 function conflict(id: string): AuxiliaryModelError {
@@ -99,10 +130,7 @@ export class AuxiliaryModel extends Service {
   static Config = z.object({
     model: z.union(['automatic', exact]).default('automatic').volatile(),
     reasoningEffort: reasoningEffort.volatile(),
-    candidates: z.array(exact).default([
-      { provider: 'deepseek-account', model: 'deepseek-flash' },
-      { provider: 'deepseek-official', model: 'deepseek-flash' },
-    ]),
+    candidates: z.array(exact).default([]),
     sameProviderSiblings: z.dict(z.array(z.string().min(1))).default({}),
   })
 
@@ -111,6 +139,7 @@ export class AuxiliaryModel extends Service {
   private readonly lifetime = new AbortController()
   private readonly pending = new Set<Promise<boolean>>()
   private readonly lookups = new Map<string, Promise<boolean>>()
+  private readonly budgetHookSlot: { current: AuxiliaryBudgetHook | undefined } = { current: undefined }
 
   constructor(ctx: Context, private readonly config: Config) {
     super(ctx, 'auxiliaryModel')
@@ -147,16 +176,24 @@ export class AuxiliaryModel extends Service {
       child.effect(() => child.auxiliaryModel.register(descriptor))
     })
     return {
-      async resolve(primary, signal) {
+      async resolve(primary, signal, options) {
         signal?.throwIfAborted()
         const service = ctx.get('auxiliaryModel')
-        if (!service) return capture(descriptor, typeof primary === 'function' ? await primary() : primary)
+        if (!service) {
+          if (options?.allowPrimaryFallback === false) {
+            throw new AuxiliaryModelError(
+              'Auxiliary model service is unavailable; refusing primary model fallback.',
+              'AUXILIARY_MODEL_UNAVAILABLE',
+            )
+          }
+          return capture(descriptor, typeof primary === 'function' ? await primary() : primary)
+        }
         // A service installed after its callers can reject an incompatible declaration during injection.
         if (!service.tasks.get(task.id)?.includes(descriptor)) await binding.await()
         if (owner && !service.preferences.has(task.id)) {
           warn(`Missing or disabled ${descriptor.settingsNs} row for ${owner}. Using the declared model policy.`)
         }
-        return service.select(descriptor, warn, primary, signal)
+        return service.select(descriptor, warn, primary, signal, options)
       },
     }
   }
@@ -211,6 +248,83 @@ export class AuxiliaryModel extends Service {
     return () => { this.preferences.delete(task) }
   }
 
+  /**
+   * Register the single shared budget reservation hook enforced before returning auxiliary routes.
+   * @param hook - Reservation callback returning `{ allowed: false }` when budget is exhausted.
+   * @returns Idempotent disposer removing this hook if still active.
+   */
+  registerBudgetHook(hook: AuxiliaryBudgetHook): () => void {
+    if (this.budgetHookSlot.current !== undefined && this.budgetHookSlot.current !== hook) {
+      throw new AuxiliaryModelError('Duplicate auxiliary model budget hook registration', 'AUXILIARY_TASK_CONFLICT')
+    }
+    this.budgetHookSlot.current = hook
+    return () => {
+      if (this.budgetHookSlot.current === hook) this.budgetHookSlot.current = undefined
+    }
+  }
+
+  /**
+   * Reserve background budget for a resolved auxiliary (or explicit summarization) route via the single shared hook.
+   * @param request - Task identifier, target route, optional token estimate and idempotency key.
+   * @param signal - Optional cancellation signal; releases any granted reservation if aborted concurrently.
+   * @returns Reservation result including optional idempotent `release` callback.
+   */
+  async reserveBudget(
+    request: {
+      readonly taskId: string
+      readonly route: Route
+      readonly estimatedTokens?: number
+      readonly creditId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<AuxiliaryBudgetReservation> {
+    const active = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
+    active.throwIfAborted()
+    const hook = this.budgetHookSlot.current
+    if (hook === undefined) return { allowed: true }
+    const reservation = await hook({
+      taskId: request.taskId,
+      route: request.route,
+      ...request.estimatedTokens === undefined ? {} : { estimatedTokens: request.estimatedTokens },
+      ...request.creditId === undefined ? {} : { creditId: request.creditId },
+    })
+    if (active.aborted) {
+      if (reservation.allowed && reservation.release !== undefined) {
+        try {
+          await reservation.release()
+        } catch (error: unknown) {
+          this.ctx.logger.warn(error)
+        }
+      }
+      active.throwIfAborted()
+    }
+    return reservation
+  }
+
+  /**
+   * Resolve an auxiliary route directly via the live service for callers that do not hold a bound slot handle.
+   * @param task - Task identifier and default model/effort policy.
+   * @param primary - Optional current conversation primary route or lazy resolver.
+   * @param signal - Optional cancellation signal.
+   * @param options - Optional fallback control (`allowPrimaryFallback`) and budget reservation metadata.
+   * @returns Resolved route and effort configuration callback.
+   */
+  async resolveForTask(
+    task: Pick<AuxiliarySlotDescriptor, 'id' | 'defaultModel' | 'defaultEffort'>,
+    primary?: PrimaryModel,
+    signal?: AbortSignal,
+    options?: AuxiliaryResolveOptions,
+  ): Promise<AuxiliarySelection> {
+    const descriptor: AuxiliarySlotDescriptor = {
+      id: task.id,
+      label: task.id,
+      defaultModel: task.defaultModel,
+      defaultEffort: task.defaultEffort,
+      settingsNs: SLOT_PREFIX + task.id,
+    }
+    return this.select(descriptor, (message) => { this.ctx.logger.warn(message) }, primary, signal, options)
+  }
+
   private checkDeclaration(task: AuxiliarySlotDescriptor): void {
     const first = this.tasks.get(task.id)?.[0]
     if (first && !isDeepStrictEqual({ ...first, rowId: undefined }, { ...task, rowId: undefined })) {
@@ -245,22 +359,45 @@ export class AuxiliaryModel extends Service {
     return map[provider]
   }
 
-  private async select(task: AuxiliarySlotDescriptor, warn: (message: string) => void, primary?: PrimaryModel, signal?: AbortSignal) {
+  private async select(
+    task: AuxiliarySlotDescriptor,
+    warn: (message: string) => void,
+    primary?: PrimaryModel,
+    signal?: AbortSignal,
+    options?: AuxiliaryResolveOptions,
+  ) {
     const active = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
     active.throwIfAborted()
+    const allowPrimaryFallback = options?.allowPrimaryFallback !== false
     const override = this.preferences.get(task.id)?.()
     const source = override?.model ?? task.defaultModel
     const selection = source === 'auxiliary' ? this.config.model.get() : source
     const inherit = source === 'auxiliary' && task.defaultEffort === 'inherit' && override?.reasoningEffort === undefined
     const effort = inherit ? this.config.reasoningEffort.get() : override?.reasoningEffort
-    const selectRoute = (route?: Route) => capture(task, route, effort, inherit ? warn : undefined)
-    if (typeof selection === 'object') return selectRoute(selection)
+    const finalize = async (route?: Route): Promise<AuxiliarySelection> => {
+      const captured = capture(task, route, effort, inherit ? warn : undefined)
+      if (options?.reserveBudget === false || this.budgetHookSlot.current === undefined) return captured
+      const reservation = await this.reserveBudget({
+        taskId: task.id,
+        route: captured.route,
+        ...options?.estimatedTokens === undefined ? {} : { estimatedTokens: options.estimatedTokens },
+        ...options?.creditId === undefined ? {} : { creditId: options.creditId },
+      }, active)
+      if (!reservation.allowed) {
+        throw new AuxiliaryModelError(
+          reservation.reason ?? `Auxiliary model budget exhausted for task "${task.id}".`,
+          'AUXILIARY_MODEL_UNAVAILABLE',
+        )
+      }
+      return reservation.release === undefined ? captured : { ...captured, release: reservation.release }
+    }
+    if (typeof selection === 'object') return finalize(selection)
     const fallback = typeof primary === 'function' ? primary : primary && { ...primary }
     if (selection === 'automatic') {
       for (const { provider, model } of this.config.candidates) {
         const listed = await this.wait(provider, model, active)
         active.throwIfAborted()
-        if (listed) return selectRoute({ provider, model })
+        if (listed) return finalize({ provider, model })
       }
     }
     const route = typeof fallback === 'function' ? await fallback() : fallback
@@ -272,11 +409,17 @@ export class AuxiliaryModel extends Service {
           if (siblingModel === route.model) break
           const listed = await this.wait(route.provider, siblingModel, active)
           active.throwIfAborted()
-          if (listed) return selectRoute({ provider: route.provider, model: siblingModel })
+          if (listed) return finalize({ provider: route.provider, model: siblingModel })
         }
       }
     }
-    return selectRoute(route)
+    if (!allowPrimaryFallback) {
+      throw new AuxiliaryModelError(
+        `No auxiliary model candidate, override, or same-provider sibling available for task "${task.id}"; refusing primary model fallback.`,
+        'AUXILIARY_MODEL_UNAVAILABLE',
+      )
+    }
+    return finalize(route)
   }
 
   /** Discovery can outlive a caller deadline. Drain outstanding provider work when the service stops. */

@@ -318,7 +318,7 @@ export interface RecentWriter {
   append(note: RecentNoteInput, signal?: AbortSignal): Promise<RecentNote>
 }
 /** 支持的记忆检索向量模式。 */
-export const MEMORY_EMBEDDING_MODES = ['lexical', 'local', 'bailian', 'remote'] as const
+export const MEMORY_EMBEDDING_MODES = ['lexical', 'local', 'builtin-local', 'bailian', 'remote'] as const
 /** 记忆检索向量模式标识。 */
 export type MemoryEmbeddingMode = typeof MEMORY_EMBEDDING_MODES[number]
 /** 阿里云百炼官方 Embeddings 支持的地域。 */

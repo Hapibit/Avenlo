@@ -3,13 +3,19 @@
  * 磁盘仅保存标准化 SHA-256 内容哈希与词元双元组（token-bigram）摘要，绝不留存明文秘钥；
  * 在召回与自动抽取阶段防复活，并在存在冲突/已遗忘/缺失个人事实时显式拒答或澄清。
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import {
+  computeTombstoneContentHash,
+  extractTombstoneShingleDigests,
+  isPlainRecord,
+  normalizeForTombstoneHash,
+  shingleDigestHex,
+} from '@deepseek-ai/dsh-avenlo-contracts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
-import { canonicalFact } from './evolution.ts'
 import { extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
-import { escapeXmlAngles, isPlainRecord, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
+import { escapeXmlAngles, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { personalFactRecallKeywords } from './personal-fact-query.ts'
 import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
 
@@ -52,14 +58,6 @@ export interface EpistemicRecallEvaluation {
 
 const MAX_TOMBSTONES = 2000
 
-const SHINGLE_STOPWORDS = new Set([
-  '我的', '你的', '他的', '她的', '我们', '自己', '什么', '多少', '哪个', '哪些', '哪里',
-  '在哪', '是否', '有没有', '是不是', '怎么', '怎样', '为何', '为什么', '之前', '以前',
-  '曾经', '现在', '目前', '请问', '告诉', '记得', '遗忘', '忘记', '删除', '记住', '记录',
-  'the', 'is', 'are', 'was', 'were', 'am', 'my', 'your', 'our', 'what', 'which', 'who',
-  'where', 'when', 'how', 'did', 'do', 'does', 'have', 'has', 'had', 'tell', 'remember', 'forget',
-])
-
 const PERSONAL_FACT_QUERY_RE = new RegExp([
   String.raw`(?:(?:我|咱|本人).{0,24}(?:吗|呢|什么|多少|哪(?:里|儿|个|些|家)?|谁|几|是否|有没有|是不是|还是))`,
   String.raw`|(?:你还?记得我.{1,24}|我(?:的)?.{1,12}(?:是什么|是多少|叫什么|在哪|几个|哪家|哪个))`,
@@ -78,70 +76,7 @@ const hasDistinctConditionOrQualifier = (a: MemoryRecord, b: MemoryRecord): bool
     || setsDiverge(a.text.match(CONDITIONAL_QUALIFIER_RE) ?? [], b.text.match(CONDITIONAL_QUALIFIER_RE) ?? [])
 }
 
-const MAX_SHINGLE_DIGEST_CACHE = 4096
-const shingleDigestCache = new Map<string, string>()
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex')
-}
-
-function shingleDigestHex(key: string): string {
-  const cached = shingleDigestCache.get(key)
-  if (cached !== undefined) return cached
-  const digest = sha256Hex(key).slice(0, 16)
-  if (shingleDigestCache.size >= MAX_SHINGLE_DIGEST_CACHE) {
-    const oldest = shingleDigestCache.keys().next().value
-    if (oldest !== undefined) shingleDigestCache.delete(oldest)
-  }
-  shingleDigestCache.set(key, digest)
-  return digest
-}
-
 const ZERO_WIDTH_FORMAT_RE = /\p{Default_Ignorable_Code_Point}/gu
-
-function stripFormatChars(text: string): string {
-  return text.replace(ZERO_WIDTH_FORMAT_RE, '')
-}
-
-function normalizeForHash(text: string): string {
-  return canonicalFact(stripFormatChars(text))
-    .normalize('NFKC')
-    .replace(ZERO_WIDTH_FORMAT_RE, '')
-    .toLowerCase()
-    .replace(/[\s，。！？、；："'`~()[\]{}<>《》【】,.!?;:]+/gu, ' ')
-    .trim()
-}
-
-function extractShingleDigests(text: string): string[] {
-  const cleaned = stripFormatChars(text)
-    .normalize('NFKC')
-    .replace(ZERO_WIDTH_FORMAT_RE, '')
-    .toLowerCase()
-    .replace(/(?:^|[\s，。！？、；：])(?:用户(?!名|端|组|量|数)(?:的)?|咱(?:的)?|我(?!们)(?:的)?)/gu, ' ')
-    .replace(/(?:请问|告诉我|你还记得|我之前|什么是|是多少|是什么|在哪儿|在哪里|吗|呢|吧|啊)/gu, ' ')
-  const digests = new Set<string>()
-
-  const latinWords = (cleaned.match(/[a-z0-9._@-]{2,}/gu) ?? []).filter(w => !SHINGLE_STOPWORDS.has(w))
-  for (let i = 0; i < latinWords.length; i += 1) {
-    const word = latinWords[i]
-    if (word === undefined) continue
-    digests.add(shingleDigestHex(`tok:${word}`))
-    const nextWord = latinWords[i + 1]
-    if (nextWord !== undefined) digests.add(shingleDigestHex(`bi:${word}_${nextWord}`))
-  }
-
-  for (const hanSpan of cleaned.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
-    if (hanSpan.length <= 2) {
-      if (!SHINGLE_STOPWORDS.has(hanSpan)) digests.add(shingleDigestHex(`han:${hanSpan}`))
-      continue
-    }
-    for (let i = 0; i <= hanSpan.length - 2; i += 1) {
-      const bg = hanSpan.slice(i, i + 2)
-      if (!SHINGLE_STOPWORDS.has(bg)) digests.add(shingleDigestHex(`han:${bg}`))
-    }
-  }
-  return [...digests].slice(0, 48)
-}
 
 /** 序列化记忆作用域键。 */
 export function formatTombstoneScopeKey(scope?: MemoryScope): string {
@@ -239,10 +174,9 @@ export function isTombstonedMemoryText(
   options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
 ): boolean {
   if (tombstones.length === 0) return false
-  const norm = normalizeForHash(text)
-  if (norm.length === 0) return false
+  const contentHash = computeTombstoneContentHash(text)
+  if (contentHash.length === 0) return false
   const matchesScope = createScopeMatcher(scope, options.sessionId, options.workspaceId)
-  const contentHash = sha256Hex(norm)
   const index = getTombstoneIndex(tombstones)
 
   const hashMatches = index.byContentHash.get(contentHash)
@@ -254,7 +188,7 @@ export function isTombstonedMemoryText(
       }
     }
   }
-  const candShingles = new Set(extractShingleDigests(text))
+  const candShingles = new Set(extractTombstoneShingleDigests(text))
   if (candShingles.size === 0) return false
 
   const allowedScopes = collectAllowedScopeKeys(scope, options.sessionId, options.workspaceId)
@@ -307,10 +241,9 @@ function findBestTombstoneMatch(
   options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
 ): TombstoneMatchResult | undefined {
   if (tombstones.length === 0) return undefined
-  const norm = normalizeForHash(query)
-  if (norm.length === 0) return undefined
+  const queryHash = computeTombstoneContentHash(query)
+  if (queryHash.length === 0) return undefined
   const matchesScope = createScopeMatcher(scope, options.sessionId, options.workspaceId)
-  const queryHash = sha256Hex(norm)
   const index = getTombstoneIndex(tombstones)
 
   const exactMatches = index.byContentHash.get(queryHash)
@@ -322,7 +255,7 @@ function findBestTombstoneMatch(
       }
     }
   }
-  const queryShingles = new Set(extractShingleDigests(query))
+  const queryShingles = new Set(extractTombstoneShingleDigests(query))
   if (queryShingles.size === 0) return undefined
 
   const sharedCounts = new Map<number, number>()
@@ -373,13 +306,13 @@ function findInlineHitConflict(hits: readonly MemoryRecord[]): readonly [MemoryR
   if (active.length < 2) return undefined
   const precomputed = active.map(record => ({
     record,
-    shingles: new Set(extractShingleDigests(record.text)),
+    shingles: new Set(extractTombstoneShingleDigests(record.text)),
     neg: NEGATION_CUES_RE.test(record.text),
     slot: normalizeFactSlotKey(record.text, {
       domain: record.domain ?? (record.scope.kind === 'workspace' ? 'project' : 'daily'),
       ...pickDefined({ kind: record.kind, slotKey: record.slotKey }),
     }),
-    norm: normalizeForHash(record.text),
+    norm: normalizeForTombstoneHash(record.text),
   }))
 
   for (let i = 0; i < precomputed.length; i += 1) {
@@ -423,12 +356,12 @@ function findHitConflict(
 }
 
 function hasPostForgetGroundedHit(query: string, hits: readonly MemoryRecord[], tombstone: MemoryTombstoneEntry): boolean {
-  const queryShingles = new Set(extractShingleDigests(query))
+  const queryShingles = new Set(extractTombstoneShingleDigests(query))
   return hits.some((hit) => {
     if (hit.status !== 'active') return false
     if (hit.createdAt <= tombstone.forgottenAt) return false
     if (queryShingles.size === 0) return false
-    const hitShingles = extractShingleDigests(hit.text)
+    const hitShingles = extractTombstoneShingleDigests(hit.text)
     return hitShingles.some(s => queryShingles.has(s))
   })
 }
@@ -581,7 +514,7 @@ const backfilledContentHashDbs = new WeakSet<DatabaseSync>()
 
 function extractEntityKeyHashes(rec: TombstoneForgetInput): readonly string[] | undefined {
   const keys = new Set<string>(extractEntityKeys({
-    text: stripFormatChars(rec.text),
+    text: rec.text.replace(ZERO_WIDTH_FORMAT_RE, ''),
     ...pickDefined({ topic: rec.topic, tags: rec.tags, globs: rec.globs }),
   }))
   for (const extra of rec.entityKeys ?? []) {
@@ -763,9 +696,8 @@ export class MemoryTombstoneStore {
     )
     let netInserted = 0
     for (const rec of records) {
-      const norm = normalizeForHash(rec.text)
-      if (norm.length === 0) continue
-      const contentHash = sha256Hex(norm)
+      const contentHash = computeTombstoneContentHash(rec.text)
+      if (contentHash.length === 0) continue
       const scopeKey = formatTombstoneScopeKey(rec.scope)
       const mapKey = `${contentHash}\0${scopeKey}`
       let priorEntry = batchByKey.get(mapKey)
@@ -792,7 +724,7 @@ export class MemoryTombstoneStore {
       const entry: MemoryTombstoneEntry = {
         id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
         contentHash,
-        shingleDigests: extractShingleDigests(rec.text),
+        shingleDigests: extractTombstoneShingleDigests(rec.text),
         forgottenAt: nowIso,
         scopeKey,
         ...pickDefined({
@@ -861,9 +793,9 @@ export class MemoryTombstoneStore {
     }
     const missing: T[] = []
     for (const rec of records) {
-      const norm = normalizeForHash(rec.text)
-      if (norm.length === 0) continue
-      const key = `${sha256Hex(norm)}\0${formatTombstoneScopeKey(rec.scope)}`
+      const contentHash = computeTombstoneContentHash(rec.text)
+      if (contentHash.length === 0) continue
+      const key = `${contentHash}\0${formatTombstoneScopeKey(rec.scope)}`
       const matched = byHashAndScope.get(key)
       const covered = matched !== undefined && matched.some(entry =>
         entry.memoryIds === undefined || entry.memoryIds.includes(rec.id))

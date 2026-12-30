@@ -41,13 +41,13 @@ it.each([false, true])('retains configuration diagnostics when the route is acti
   }])
 })
 
-it('places account and official before third-party providers', () => {
+it('orders active providers before inactive ones alphabetically without DeepSeek pinning', () => {
   const providers = ['custom', 'deepseek-official', 'deepseek-account', 'openai']
   const directory = providers.map(provider => ({
     provider, displayName: provider, settingsNs: 'fixture', settingsPath: [],
   }))
-  expect(joinProviderDirectory([], directory).map(row => row.provider))
-    .toEqual(['deepseek-account', 'deepseek-official', 'custom', 'openai'])
+  expect(joinProviderDirectory([{ id: 'openai', name: 'OpenAI' }], directory).map(row => row.provider))
+    .toEqual(['openai', 'custom', 'deepseek-account', 'deepseek-official'])
   expect(directory.map(row => row.provider)).toEqual(providers)
 })
 
@@ -253,8 +253,8 @@ describe('ModelsSettingsStore', () => {
     await store.load()
     expect(seenRefs.map(refs => refs.length)).toEqual([64, 64, 2])
     expect(seenRefs.flat()).toContain('NATIVE_64')
-    expect(store.store.getSnapshot().rows[64]!.credentialChecks)
-      .toEqual({ NATIVE_64: { configured: false, writable: true } })
+    const row64 = store.store.getSnapshot().rows.find(row => row.entry.provider === 'fixture-64')
+    expect(row64?.credentialChecks).toEqual({ NATIVE_64: { configured: false, writable: true } })
   })
 
   it('joins rows with configured, removable, and credential state', async () => {
@@ -265,9 +265,8 @@ describe('ModelsSettingsStore', () => {
     expect(state.status).toBe('ready')
     expect(state.writable).toBe(true)
     expect(state.credentialError).toBeNull()
-    // Named references first (rows order), then the derived <ROUTE>_API_KEY
-    // of every row whose profile names none — one batched describe.
-    expect(seenRefs).toEqual([['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GHOST_API_KEY']])
+    // Named references first in active-alphabetical provider order, then derived refs.
+    expect(seenRefs).toEqual([['DEEPSEEK_API_KEY', 'GHOST_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY']])
     const byProvider = new Map(state.rows.map(row => [row.entry.provider, row]))
     expect(byProvider.get('deepseek-official')).toMatchObject({
       configured: true,

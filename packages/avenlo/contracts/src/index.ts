@@ -1,0 +1,43 @@
+/**
+ * `@deepseek-ai/dsh-avenlo-contracts` 公共导出入口。
+ * 收口跨包共享的 SQLite DDL、后台预算常量、零明文墓碑哈希原语、服务端口与边界安全守卫。
+ */
+export {
+  AM_BUDGET_SCHEMA_SQL,
+  AM_BUDGET_TABLE_SQL,
+  MEMORY_TOMBSTONES_TABLE_SQL,
+  SHARED_AUX_BUDGET_WINDOW_PREFIX,
+  SHARED_AUX_CALLS_WINDOW_PREFIX,
+  SHARED_AUX_COMPANION_WINDOW_PREFIX,
+  SHARED_AUX_DEFAULT_TOKEN_GRANT,
+  utcDay,
+} from './schema.ts'
+
+export {
+  canonicalFactText,
+  computeTombstoneContentHash,
+  extractTombstoneShingleDigests,
+  normalizeForTombstoneHash,
+  shingleDigestHex,
+  SPEAKER_PREFIX_RE,
+  stripLeadingSpeakerPrefixes,
+} from './tombstone.ts'
+
+export {
+  isAvenloCoreDbPort,
+  isAvenloCoreDbReadOnlyPort,
+  type AuxiliaryBudgetWindowState,
+  type AvenloCoreDbPort,
+  type AvenloCoreDbReadOnlyPort,
+  type AvenloCoreDomain,
+  type AvenloCoreDomainEvent,
+  type AvenloCoreDomainListener,
+  type SharedLocalEmbeddingPort,
+  type SharedLocalEmbeddingResult,
+} from './ports.ts'
+
+export {
+  hasBlockedWindowsDevicePrefix,
+  isPlainRecord,
+  sliceUtf16Safe,
+} from './guards.ts'

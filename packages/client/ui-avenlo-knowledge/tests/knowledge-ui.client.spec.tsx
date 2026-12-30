@@ -1130,7 +1130,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     }
   })
 
-  it('renders Local PDF OCR settings when ocr props are provided and hides them when remote RAGFlow is active', async () => {
+  it('renders Local PDF OCR settings across empty and bound workspaces without external RagflowSettings', async () => {
     const sessionId = SessionId('ocr-settings-page')
     const registered = workspaces(sessionId, '/repo/alpha', 'ws-alpha')
     const profileStore = createSnapshotStore({
@@ -1152,7 +1152,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
     const ocr = createOcrSettings(profile)
     root = createRoot(container)
 
-    function Harness({ list, activeRagflow }: { readonly list: WorkspaceState; readonly activeRagflow: boolean }) {
+    function Harness({ list }: { readonly list: WorkspaceState }) {
       return (
         <KnowledgeSettings
           t={formatZh}
@@ -1163,16 +1163,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
           uploadWorkspaceFile={vi.fn()}
           syncWorkspace={vi.fn()}
           searchWorkspaceIndex={vi.fn()}
-          ragflow={{
-            profile,
-            connection: async () => ({
-              active: activeRagflow,
-              endpoint: activeRagflow ? 'https://ragflow.example' : '',
-              keyConfigured: activeRagflow,
-            }),
-            setKey: async () => true,
-            create: async () => 'ds-1',
-          }}
           {...unavailableEmbedding}
           ocr={ocr.actions}
           useOcrSettings={selector => selector(useSyncExternalStore(
@@ -1185,24 +1175,28 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
 
     try {
       const emptyWorkspaces: WorkspaceState = { ...registered, items: [] }
-      await act(async () => { root?.render(<Harness list={emptyWorkspaces} activeRagflow={false} />) })
+      await act(async () => { root?.render(<Harness list={emptyWorkspaces} />) })
       await vi.waitFor(() => {
         expect(container.querySelector('#knowledge-ocr-runtime-directory')).not.toBeNull()
       })
       expect(container.textContent).toContain(zh.ocrSettingsTitle)
       expect(container.textContent).toContain(zh.ocrSettingsUnconfigured)
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
+      expect(container.textContent).not.toContain(zh.ragflowEndpoint)
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
 
-      await act(async () => { root?.render(<Harness list={registered} activeRagflow={false} />) })
+      await act(async () => { root?.render(<Harness list={registered} />) })
       await vi.waitFor(() => {
         expect(container.querySelector('#knowledge-ocr-model-directory')).not.toBeNull()
       })
+      expect(container.querySelector('#knowledge-ocr-runtime-directory')).not.toBeNull()
       expect(container.textContent).toContain(zh.ocrSettingsTitle)
-
-      await act(async () => { root?.render(<Harness list={registered} activeRagflow={true} />) })
-      await vi.waitFor(() => {
-        expect(container.textContent).toContain(zh.ragflowTitle)
-      })
-      expect(container.querySelector('#knowledge-ocr-runtime-directory')).toBeNull()
+      expect(container.textContent).toContain(zh.ocrSettingsUnconfigured)
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
+      expect(container.textContent).not.toContain(zh.ragflowEndpoint)
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
     } finally {
       ocr.dispose()
     }

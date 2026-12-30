@@ -30,6 +30,36 @@ export function parseSha256Digest(raw: unknown): string | null {
 }
 
 /**
+ * Parse a companion `.sha256` file or `SHA256SUMS` manifest for an exact release asset filename.
+ * Accepts either a standalone `<64-hex>` / `sha256:<64-hex>` line or standard `sha256sum` rows
+ * (`<64-hex>  [*]<assetName>`). Returns `null` when absent, malformed, or conflicting.
+ * @param text - Raw UTF-8 checksum file body.
+ * @param assetName - Exact release asset filename to match.
+ * @returns Normalized lowercase 64-character hex digest or `null`.
+ */
+export function parseSha256ChecksumsFile(text: string, assetName: string): string | null {
+  const target = assetName.trim()
+  if (!target) return null
+  const lines = text.split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0 && !line.startsWith('#'))
+  if (lines.length === 0) return null
+  if (lines.length === 1) {
+    const standalone = parseSha256Digest(lines[0])
+    if (standalone) return standalone
+  }
+  let matched: string | null = null
+  for (const line of lines) {
+    const row = /^([0-9a-f]{64})[ \t]+\*?(.+)$/iu.exec(line)
+    if (!row?.[1] || !row[2]) continue
+    const entryName = row[2].trim().replace(/^\.\//u, '')
+    if (entryName !== target) continue
+    const digest = row[1].toLowerCase()
+    if (matched !== null && matched !== digest) return null
+    matched = digest
+  }
+  return matched
+}
+
+/**
  * Build the canonical pinned-table key for a NapCat repository, release tag, and asset filename.
  * @param repo - GitHub repository slug (`owner/repo`).
  * @param tag - Release tag (e.g. `v4.18.42`).
@@ -71,6 +101,7 @@ export function resolveRequiredNapcatSha256(input: {
   readonly url: string
   readonly expectedSha256?: string | undefined
   readonly releaseDigest?: string | undefined
+  readonly sidecarDigest?: string | undefined
   readonly repo?: string | undefined
   readonly tag?: string | undefined
   readonly assetName?: string | undefined
@@ -98,6 +129,7 @@ export function resolveRequiredNapcatSha256(input: {
 
   const trustReleaseDigest = isPrimaryNapcatReleaseRepo(input.repo)
   const releaseDigest = trustReleaseDigest ? parseSha256Digest(input.releaseDigest) : null
+  const sidecarDigest = trustReleaseDigest ? parseSha256Digest(input.sidecarDigest) : null
   const pinnedDigest = input.repo && input.tag && input.assetName
     ? lookupPinnedNapcatSha256(input.repo, input.tag, input.assetName, input.pinnedDigests ?? PINNED_NAPCAT_SHA256)
     : null
@@ -109,6 +141,13 @@ export function resolveRequiredNapcatSha256(input: {
     )
   }
 
+  if (explicitDigest && sidecarDigest && explicitDigest !== sidecarDigest) {
+    throw new NapCatInstallError(
+      '显式 expectedSha256 与校验文件（.sha256/SHA256SUMS）摘要不一致，拒绝安装',
+      { stage: 'resolve', code: 'SHA256_MISMATCH', url: input.url },
+    )
+  }
+
   if (explicitDigest && pinnedDigest && explicitDigest !== pinnedDigest) {
     throw new NapCatInstallError(
       '显式 expectedSha256 与本地 pinned SHA-256 不一致，拒绝安装',
@@ -116,11 +155,12 @@ export function resolveRequiredNapcatSha256(input: {
     )
   }
 
-  const required = explicitDigest ?? releaseDigest ?? pinnedDigest
+  const required = explicitDigest ?? releaseDigest ?? sidecarDigest ?? pinnedDigest
   if (!required) {
+    const remediation = '请显式传入 expectedSha256、提供上游 .sha256/SHA256SUMS 伴随校验文件、传入 pinnedDigests，或改用本地 .zip 导入'
     const message = !trustReleaseDigest && parseSha256Digest(input.releaseDigest)
-      ? `备用镜像源 ${input.repo ?? ''} 的自报 GitHub API 摘要不可信，且未命中本地 pinned SHA-256 表，拒绝安装未校验归档`
-      : '安装包缺少有效的 SHA-256 校验摘要，拒绝安装未校验归档'
+      ? `备用镜像源 ${input.repo ?? ''} 的自报 GitHub API 摘要不可信，且未命中校验来源，拒绝安装未校验归档；${remediation}`
+      : `安装包缺少有效的 SHA-256 校验摘要，拒绝安装未校验归档；${remediation}`
     throw new NapCatInstallError(
       message,
       { stage: 'resolve', code: 'MISSING_SHA256_DIGEST', url: input.url },

@@ -1,13 +1,10 @@
-import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename } from 'node:path'
-import { DEFAULT_MEDIA_TIMEOUT_MS, isAllowedMediaHost, safeFetchMediaBuffer } from './media-guard.ts'
+import { DEFAULT_MEDIA_TIMEOUT_MS, safeFetchMediaBuffer } from './media-guard.ts'
 import type { QqOneBotClient } from './onebot-client.ts'
 import {
-  BILI_HOST_RE,
-  DOUYIN_HOST_RE,
   isSameOrParentPath,
   sniffImageMime,
   WINDOWS_DEVICE_PREFIX_RE,
@@ -29,12 +26,6 @@ import {
   type VoiceAsrServiceLike,
 } from './types.ts'
 import {
-  extractUrlFromQqArkJson,
-  fetchVideoLinkDigest,
-  type CompanionSurfLedger,
-  type DouyinOffscreenDriver,
-} from './video-surf.ts'
-import {
   askVisionModel,
   isImageModalityRejectionError,
   markVisionModelRejected,
@@ -46,14 +37,10 @@ import { MAX_RAW_WAV_BYTES, transcribeInboundQqPtt } from './voice-queue.ts'
 export { sniffImageMime } from './qq-shared-utils.ts'
 
 const MAX_RAW_WAV_BASE64_CHARS = Math.ceil((MAX_RAW_WAV_BYTES * 4) / 3) + 64
-const MAX_VIDEO_DIGESTS_PER_BATCH = 2
 const MAX_DIRECT_IMAGES_PER_TURN = 4
 const MAX_HARVESTED_CACHE_ENTRIES = 16
 const MAX_HARVESTED_CACHE_CHARS = 32 * 1024 * 1024
 const VISION_TIMEOUT_MS = 30_000
-const VIDEO_URL_RE = /https:\/\/(?:[a-z0-9-]+\.)?(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com)[^\s<>"')。，；！？、」』】）]+/giu
-const TRAILING_URL_PUNCT_RE = /[.,;:!?)。，；！？、」』】）]+$/u
-const BVID_RE = /\b(BV[0-9A-Za-z]{10})\b/gu
 
 /** Bounded true-LRU cache mapping sticker SHA-256 digests to base64 payloads. */
 export interface BoundedBase64Cache {
@@ -145,146 +132,6 @@ export interface BatchMediaPreprocessResult {
   readonly directImageParts: readonly unknown[]
   readonly rawImageParts: readonly RawImageContentPart[]
   readonly hasExternalMedia: boolean
-}
-
-function validateChatLinkUrl(rawUrl: string, platform: 'bilibili' | 'douyin', videoId: string): string {
-  const trimmed = rawUrl.trim()
-  if (URL.canParse(trimmed)) {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && isAllowedMediaHost(parsed.hostname)) {
-      return parsed.toString()
-    }
-  }
-  return platform === 'bilibili'
-    ? `https://www.bilibili.com/video/${videoId}`
-    : `https://www.douyin.com/video/${videoId}`
-}
-
-function extractVideoUrlsFromBatch(batch: readonly InboundQqMessage[]): string[] {
-  const found: string[] = []
-  const add = (url: string): void => {
-    const cleaned = url.trim().replace(TRAILING_URL_PUNCT_RE, '')
-    if (cleaned && !found.includes(cleaned) && found.length < MAX_VIDEO_DIGESTS_PER_BATCH) found.push(cleaned)
-  }
-  for (const msg of batch) {
-    for (const seg of msg.segments) {
-      if (seg.type === 'json') {
-        const extracted = extractUrlFromQqArkJson(seg.data.data)
-        if (extracted) add(extracted)
-      }
-    }
-    for (const m of msg.text.matchAll(VIDEO_URL_RE)) add(m[0])
-    for (const m of msg.text.matchAll(BVID_RE)) {
-      const bvid = m[1]
-      if (bvid && !found.some(url => url.includes(bvid))) add(`https://www.bilibili.com/video/${bvid}`)
-    }
-  }
-  return found
-}
-
-const MAX_OUTBOUND_OWNER_VIDEO_LINKS = 3
-const OUTBOUND_TITLE_HINT_RE = /《([^《》\r\n]{1,100})》/u
-
-function parseOutboundVideoLink(rawUrl: string): {
-  readonly platform: 'bilibili' | 'douyin'
-  readonly videoId: string
-  readonly url: string
-  readonly fallbackTitle: string
-} | null {
-  const cleaned = rawUrl.trim().replace(TRAILING_URL_PUNCT_RE, '')
-  if (!cleaned || !URL.canParse(cleaned)) return null
-  const parsed = new URL(cleaned)
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !isAllowedMediaHost(parsed.hostname)) {
-    return null
-  }
-  const host = parsed.hostname.toLowerCase()
-  const pathAndQuery = `${parsed.pathname}${parsed.search}`
-  if (BILI_HOST_RE.test(host)) {
-    const bv = /\b(BV[0-9A-Za-z]{10})\b/u.exec(pathAndQuery)?.[1]
-    if (bv) {
-      return { platform: 'bilibili', videoId: bv, url: `https://www.bilibili.com/video/${bv}`, fallbackTitle: `B 站视频 ${bv}` }
-    }
-    const av = /\bav(\d+)\b/iu.exec(pathAndQuery)?.[1]
-    if (av) {
-      return { platform: 'bilibili', videoId: `av${av}`, url: `https://www.bilibili.com/video/av${av}`, fallbackTitle: `B 站视频 av${av}` }
-    }
-    if (host === 'b23.tv') {
-      const slug = /^\/([A-Za-z0-9_-]{4,32})\/?$/u.exec(parsed.pathname)?.[1]
-      if (slug) {
-        return { platform: 'bilibili', videoId: `b23_${slug}`, url: parsed.toString(), fallbackTitle: `B 站分享 ${slug}` }
-      }
-    }
-    return null
-  }
-  if (DOUYIN_HOST_RE.test(host)) {
-    const awemeId = /\/(?:share\/)?video\/(\d{6,24})\b/u.exec(parsed.pathname)?.[1]
-    if (awemeId) {
-      return { platform: 'douyin', videoId: awemeId, url: parsed.toString(), fallbackTitle: `抖音视频 ${awemeId}` }
-    }
-    const searchMatch = /^\/search\/([^/?#]+)\/?$/u.exec(parsed.pathname)?.[1]
-    if (searchMatch) {
-      let decoded = searchMatch
-      try {
-        decoded = decodeURIComponent(searchMatch)
-      } catch (err) {
-        if (!(err instanceof URIError)) throw err
-      }
-      const word = sliceUtf16Safe(decoded.trim(), 120)
-      if (word) {
-        const hashId = createHash('sha256').update(word).digest('hex').slice(0, 16)
-        return { platform: 'douyin', videoId: hashId, url: parsed.toString(), fallbackTitle: word }
-      }
-    }
-    if (host === 'v.douyin.com') {
-      const slug = /^\/([A-Za-z0-9_-]{4,32})\/?$/u.exec(parsed.pathname)?.[1]
-      if (slug) {
-        return { platform: 'douyin', videoId: `dy_${slug}`, url: parsed.toString(), fallbackTitle: `抖音分享 ${slug}` }
-      }
-    }
-  }
-  return null
-}
-
-/**
- * Record valid Bilibili/Douyin video links sent outbound to the owner into `companion_surf_log`
- * with 60-minute deduplication and `sharedToOwner: true` so Activity & Friends stays in sync.
- */
-export function recordOutboundOwnerVideoLinks(
-  surf: CompanionSurfLedger | undefined,
-  text: string,
-  nowMs: number,
-  log?: LoggerLike,
-): number {
-  if (!surf || !text.trim()) return 0
-  const matches = [...text.matchAll(VIDEO_URL_RE)]
-  if (matches.length === 0) return 0
-  const titleHint = OUTBOUND_TITLE_HINT_RE.exec(text)?.[1]?.trim() ?? ''
-  const digestText = sliceUtf16Safe(text.replace(VIDEO_URL_RE, '').replace(/\s+/gu, ' ').trim() || text.trim(), 240)
-  const seenKeys = new Set<string>()
-  let recorded = 0
-  for (const m of matches) {
-    if (seenKeys.size >= MAX_OUTBOUND_OWNER_VIDEO_LINKS) break
-    const parsed = parseOutboundVideoLink(m[0])
-    if (!parsed) continue
-    const key = `${parsed.platform}:${parsed.videoId}`
-    if (seenKeys.has(key)) continue
-    seenKeys.add(key)
-    try {
-      const rowId = surf.recordChatLinkEntry({
-        platform: parsed.platform,
-        videoId: parsed.videoId,
-        title: titleHint || parsed.fallbackTitle,
-        digest: digestText || parsed.fallbackTitle,
-        url: parsed.url,
-        sharedToOwner: true,
-        nowMs,
-      })
-      if (rowId !== null) recorded += 1
-    } catch (err) {
-      log?.warn?.(`[avenlo-qq] outbound owner video link log skipped: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-  return recorded
 }
 
 /** Summarize raw image parts via `askVisionModel` as a fallback when the primary reply model lacks image input.
@@ -476,15 +323,12 @@ export async function preprocessBatchMedia(params: {
   readonly attachments: DshAttachmentsServiceLike | undefined
   readonly voiceAsr: VoiceAsrServiceLike | undefined
   readonly stickers: QqStickerVault
-  readonly surf: CompanionSurfLedger
   readonly selection: { readonly provider: string; readonly model: string }
   readonly recentHarvestMs: number[]
   readonly harvestedBase64BySha: BoundedBase64Cache
   readonly now: () => number
   readonly withTimeout: <T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   readonly isCancelled: () => boolean
-  readonly getBiliCookie?: (() => string | null) | undefined
-  readonly getDouyinOffscreenDriver?: (() => DouyinOffscreenDriver | null | undefined) | undefined
   readonly allowedLocalAudioRoots?: readonly string[] | undefined
   readonly fetchImpl?: typeof fetch | undefined
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
@@ -561,9 +405,7 @@ export async function preprocessBatchMedia(params: {
     }
   }
 
-  const videoUrls = extractVideoUrlsFromBatch(batch)
-
-  const [pttSettled, stickerSettled, imageSettled, videoSettled] = await Promise.all([
+  const [pttSettled, stickerSettled, imageSettled] = await Promise.all([
     Promise.allSettled(pttTasks.map(task => task())),
     Promise.allSettled(
       stickerFetchTasks.map(async (item) => {
@@ -604,50 +446,6 @@ export async function preprocessBatchMedia(params: {
           mediaType: mime,
           data: fetched.buffer.toString('base64'),
         }
-      }),
-    ),
-    Promise.allSettled(
-      videoUrls.map(async (url) => {
-        if (isCancelled()) return null
-        const t = now()
-        const digest = await params.withTimeout(
-          DEFAULT_MEDIA_TIMEOUT_MS,
-          signal => fetchVideoLinkDigest(url, {
-            surf: params.surf,
-            nowMs: t,
-            getBiliCookie: params.getBiliCookie,
-            offscreenDriver: params.getDouyinOffscreenDriver?.() ?? undefined,
-            fetchImpl: params.fetchImpl,
-            resolveHostIps: params.resolveHostIps,
-            signal,
-            log,
-          }),
-        )
-        if (!digest || isCancelled()) return null
-        try {
-          const validUrl = validateChatLinkUrl(url, digest.platform, digest.videoId)
-          const summaryBody = sliceUtf16Safe(
-            digest.author && digest.desc
-              ? `${digest.author}: ${digest.desc}`
-              : digest.desc || digest.author || digest.title,
-            320,
-          )
-          params.surf.recordChatLinkEntry({
-            platform: digest.platform,
-            videoId: digest.videoId,
-            title: digest.title || digest.videoId,
-            digest: summaryBody,
-            author: digest.author,
-            url: validUrl,
-            durationSec: digest.durationSec,
-            nowMs: t,
-          })
-        } catch (err) {
-          log?.warn?.(`[avenlo-qq] chat video link surf log skipped: ${err instanceof Error ? err.message : String(err)}`)
-        }
-        const desc = digest.desc ? ` - ${sliceUtf16Safe(digest.desc, 180)}` : ''
-        const author = digest.author ? ` (${sliceUtf16Safe(digest.author, 32)})` : ''
-        return `[视频摘要: ${sliceUtf16Safe(digest.title, 80)}${author}${desc}]`
       }),
     ),
   ])
@@ -691,13 +489,6 @@ export async function preprocessBatchMedia(params: {
       notes.push(`[已收藏表情: ${noteCaption}]`)
     } catch (err) {
       log?.warn?.(`[avenlo-qq] sticker harvest skipped: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  for (const res of videoSettled) {
-    if (res.status === 'fulfilled' && res.value) notes.push(res.value)
-    else if (res.status === 'rejected' && !isCancelled()) {
-      log?.warn?.(`[avenlo-qq] video digest skipped: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
     }
   }
 

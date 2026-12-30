@@ -4,7 +4,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createQqTranslator } from '../src/client/qq/locales.ts'
 import { createQqMemoriesTranslator } from '../src/client/qq/locales/proactive.ts'
-import { createQqSurfTranslator } from '../src/client/qq/locales/surf.ts'
 import { createQqChatTranslator } from '../src/client/qq/qq-chat-locales.ts'
 import type {
   QqChatMessageItem,
@@ -16,13 +15,11 @@ import type {
   QqLoginStateSnapshot,
   QqPeerProfile,
   QqStickerRecord,
-  QqSurfItem,
 } from '../src/client/qq/qq-contract.ts'
 import { QqChatPanel } from '../src/client/qq/QqChatPanel.tsx'
 import { QqLedgerPanel } from '../src/client/qq/QqLedgerPanel.tsx'
 import { QqMemoriesCard } from '../src/client/qq/QqMemoriesCard.tsx'
 import { QqStickersPanel } from '../src/client/qq/QqStickersPanel.tsx'
-import type { QqLoginSession } from '../src/client/qq/use-qq-login.ts'
 
 afterEach(() => {
   cleanup()
@@ -109,26 +106,6 @@ function makeOverview(): QqCompanionUiOverview {
       peersTotal: 0,
       surfLogsToday: 0,
     },
-  }
-}
-
-function makeLoginSession(): QqLoginSession {
-  return {
-    snapshot: makeLoginState(),
-    qqBusyAction: null,
-    importingLocal: false,
-    biliBusyAction: null,
-    qqError: null,
-    localImportError: null,
-    advancedError: null,
-    biliError: null,
-    mirrorBaseInput: '',
-    setMirrorBaseInput: vi.fn(),
-    clearLocalImportError: vi.fn(),
-    refreshLoginState: vi.fn(async () => undefined),
-    runQqAction: vi.fn(async () => true),
-    importLocalNapCat: vi.fn(async () => true),
-    runBiliAction: vi.fn(async () => true),
   }
 }
 
@@ -273,22 +250,6 @@ function makeMemories(count: number): QqLearnedMemoryItem[] {
     tags: ['daily'],
     bridgedToCore: true,
     createdAtMs: BASE_TIME_MS - idx * 60_000,
-  }))
-}
-
-function makeSurfItems(count: number): QqSurfItem[] {
-  return Array.from({ length: count }, (_, idx) => ({
-    id: `surf-${String(idx).padStart(3, '0')}`,
-    platform: idx % 2 === 0 ? 'bilibili' : 'douyin',
-    title: `Watched Video #${String(idx).padStart(3, '0')}`,
-    summary: `Summary for video #${String(idx).padStart(3, '0')}`,
-    moodTag: 'chill',
-    createdAtMs: BASE_TIME_MS - idx * 60_000,
-    tokensUsed: 40,
-    simulatedSurf: true,
-    publicCommentSent: false,
-    watchMode: 'frames_vision',
-    framesSampled: 4,
   }))
 }
 
@@ -511,11 +472,8 @@ describe('QqMemoriesCard and QqLedgerPanel virtualization thresholds', () => {
     expect(flatRows[0]?.getAttribute('data-index')).toBeNull()
   })
 
-  it('virtualizes QqLedgerPanel surf items (80) and peer profiles (80) while keeping <= 30 items flat', async () => {
+  it('virtualizes QqLedgerPanel peer profiles (80) while keeping <= 30 items flat', async () => {
     const t = createQqTranslator('en')
-    const surfT = createQqSurfTranslator('en')
-    const overview = makeOverview()
-    const loginSession = makeLoginSession()
 
     const largeView = render(
       <QqLedgerPanel
@@ -523,47 +481,12 @@ describe('QqMemoriesCard and QqLedgerPanel virtualization thresholds', () => {
         tabId="tab-ledger"
         locale="en"
         t={t}
-        loginSession={loginSession}
-        overview={overview}
-        surfItems={makeSurfItems(80)}
         peerProfiles={makePeerProfiles(80)}
-        surfPillMeta={{ tone: 'info', label: 'Ready' }}
-        surfSkipReason={null}
-        savingSurf={false}
-        triggeringPlatform={null}
-        biliTriggerDisabled={false}
-        biliTriggerTitle={undefined}
-        douyinTriggerDisabled={false}
-        douyinTriggerTitle={undefined}
         busyScopeKeys={new Set()}
-        onToggleSurfEnabled={vi.fn()}
-        onChangeSurfFrameCount={vi.fn()}
-        onTriggerSurfNow={vi.fn()}
         onClearSocialScope={vi.fn()}
       />,
     )
 
-    // Surf items start collapsed to 3, then virtualize when expanded to 80.
-    const collapsedSurfList = screen.getByRole('list', { name: surfT.listAria })
-    expect(within(collapsedSurfList).getAllByRole('listitem')).toHaveLength(3)
-    fireEvent.click(screen.getByRole('button', { name: t.expandList(77) }))
-    const virtualSurfList = screen.getByRole('list', { name: surfT.listAria })
-    const virtualSurfRows = within(virtualSurfList).getAllByRole('listitem')
-    expect(virtualSurfRows.length).toBeGreaterThan(3)
-    expect(virtualSurfRows.length).toBeLessThan(40)
-    expect(virtualSurfRows[0]?.getAttribute('data-index')).toBe('0')
-
-    const surfScroll = virtualSurfList.parentElement
-    expect(surfScroll).not.toBeNull()
-    if (surfScroll !== null) {
-      surfScroll.scrollTop = 60 * 72
-      fireEvent.scroll(surfScroll)
-      await waitFor(() => {
-        expect(within(virtualSurfList).getByText('Watched Video #060')).toBeTruthy()
-      })
-    }
-
-    // Peer profiles (80) virtualize immediately.
     const peerButtons = screen.getAllByRole('button', { name: t.clearScopeButton })
     expect(peerButtons.length).toBeGreaterThan(0)
     expect(peerButtons.length).toBeLessThan(40)
@@ -581,38 +504,17 @@ describe('QqMemoriesCard and QqLedgerPanel virtualization thresholds', () => {
     }
     largeView.unmount()
 
-    // <= 30 surf items & <= 30 peer profiles render completely flat.
     render(
       <QqLedgerPanel
         panelId="panel-ledger-small"
         tabId="tab-ledger-small"
         locale="en"
         t={t}
-        loginSession={loginSession}
-        overview={overview}
-        surfItems={makeSurfItems(25)}
         peerProfiles={makePeerProfiles(25)}
-        surfPillMeta={{ tone: 'info', label: 'Ready' }}
-        surfSkipReason={null}
-        savingSurf={false}
-        triggeringPlatform={null}
-        biliTriggerDisabled={false}
-        biliTriggerTitle={undefined}
-        douyinTriggerDisabled={false}
-        douyinTriggerTitle={undefined}
         busyScopeKeys={new Set()}
-        onToggleSurfEnabled={vi.fn()}
-        onChangeSurfFrameCount={vi.fn()}
-        onTriggerSurfNow={vi.fn()}
         onClearSocialScope={vi.fn()}
       />,
     )
-
-    fireEvent.click(screen.getByRole('button', { name: t.expandList(22) }))
-    const flatSurfList = screen.getByRole('list', { name: surfT.listAria })
-    const flatSurfRows = within(flatSurfList).getAllByRole('listitem')
-    expect(flatSurfRows).toHaveLength(25)
-    expect(flatSurfRows[0]?.getAttribute('data-index')).toBeNull()
 
     const flatPeerButtons = screen.getAllByRole('button', { name: t.clearScopeButton })
     expect(flatPeerButtons).toHaveLength(25)

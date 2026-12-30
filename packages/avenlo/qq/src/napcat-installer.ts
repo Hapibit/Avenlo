@@ -8,15 +8,15 @@
 
 import { randomBytes } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
-import { once } from 'node:events'
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { Readable } from 'node:stream'
-import { finished } from 'node:stream/promises'
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
+import { extractZip, listZipEntries, streamToFileWithStallGuard, type RunExecFn } from './napcat-archive-io.ts'
 import {
   computeFileSha256,
   lookupPinnedNapcatSha256,
+  parseSha256ChecksumsFile,
   parseSha256Digest,
   PINNED_NAPCAT_SHA256,
   resolveRequiredNapcatSha256,
@@ -32,7 +32,6 @@ import {
   assertInside,
   chmodBestEffort,
   ensureNapcatTokens,
-  escapePowerShell,
   findReleaseAsset,
   isPrimaryNapcatReleaseRepo,
   isSafeReleaseSegment,
@@ -66,7 +65,7 @@ import {
   WINDOWS_RESERVED_DEVICE_RE,
 } from './qq-shared-utils.ts'
 
-export { validateInstallOutboundUrl }
+export { extractZip, listZipEntries, streamToFileWithStallGuard, validateInstallOutboundUrl, type RunExecFn }
 
 /** Progress callback payload emitted during NapCat installation. */
 export interface NapCatInstallProgress {
@@ -83,14 +82,6 @@ export interface NormalizedNapCatRelease {
   readonly version: string
   readonly assets: readonly NapCatReleaseAsset[]
 }
-
-/** Command runner callback injected from `NapCatProvisioner`. */
-export type RunExecFn = (
-  command: string,
-  args: readonly string[],
-  timeoutMs: number,
-  maxBuffer?: number,
-) => Promise<{ readonly error: Error | null; readonly stdout: string; readonly stderr: string }>
 
 /** Options for `runNapcatInstallPipeline`. */
 export interface NapCatInstallPipelineInput {
@@ -120,6 +111,7 @@ export interface NapCatInstallPipelineInput {
 
 const DEFAULT_RELEASE_ATTEMPT_TIMEOUT_MS = 12_000
 const MAX_RELEASE_BODY_BYTES = 512 * 1024
+const MAX_SHA256_SIDECAR_BYTES = 64 * 1024
 
 function removeFileBestEffort(filePath: string): boolean {
   try { rmSync(filePath, { force: true }); return true } catch { return false }
@@ -231,19 +223,36 @@ function extractTagFromHtml(html: string, repo: string): string | null {
 function buildSyntheticRelease(
   repo: string,
   tag: string,
-  pinnedDigests: Readonly<Record<string, string>> = PINNED_NAPCAT_SHA256,
+  opts?: {
+    readonly pinnedDigests?: Readonly<Record<string, string>> | undefined
+    readonly wantedAsset?: string | undefined
+    readonly sidecarDigest?: string | null | undefined
+    readonly allowDigestlessAsset?: boolean | undefined
+  },
 ): NormalizedNapCatRelease | null {
+  const pinnedDigests = opts?.pinnedDigests ?? PINNED_NAPCAT_SHA256
   const dlPrefix = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}`
-  const assets: Array<{ name: string; size: number; browser_download_url: string; digest: string }> = []
-  for (const name of Object.values(NAPCAT_ASSETS)) {
+  const assets: Array<{ name: string; size: number; browser_download_url: string; digest?: string }> = []
+  const candidates = new Set<string>(Object.values(NAPCAT_ASSETS))
+  if (opts?.wantedAsset) candidates.add(opts.wantedAsset)
+  for (const name of candidates) {
     const pinned = lookupPinnedNapcatSha256(repo, tag, name, pinnedDigests)
-    if (!pinned) continue
-    assets.push({
-      name,
-      size: 0,
-      browser_download_url: `${dlPrefix}/${encodeURIComponent(name)}`,
-      digest: `sha256:${pinned}`,
-    })
+    const sidecar = name === opts?.wantedAsset && opts.sidecarDigest ? parseSha256Digest(opts.sidecarDigest) : null
+    const digest = pinned ?? sidecar
+    if (digest) {
+      assets.push({
+        name,
+        size: 0,
+        browser_download_url: `${dlPrefix}/${encodeURIComponent(name)}`,
+        digest: `sha256:${digest}`,
+      })
+    } else if (opts?.allowDigestlessAsset && name === opts.wantedAsset) {
+      assets.push({
+        name,
+        size: 0,
+        browser_download_url: `${dlPrefix}/${encodeURIComponent(name)}`,
+      })
+    }
   }
   if (assets.length === 0) return null
   return normalizeRelease({ repo, tag_name: tag, assets }, repo)
@@ -255,6 +264,8 @@ interface ReleaseFetchContext {
   readonly resolveHostIps: (hostname: string) => Promise<readonly string[]>
   readonly releaseTimeoutMs: number
   readonly pinnedDigests: Readonly<Record<string, string>>
+  readonly expectedSha256?: string | undefined
+  readonly mirrors: readonly string[]
   readonly signal?: AbortSignal | undefined
 }
 
@@ -265,17 +276,82 @@ interface RepoReleaseAttempt {
   readonly repoHasNoRelease?: boolean
 }
 
-function syntheticAttemptForTag(
+async function fetchReleaseSidecarSha256(
   repo: string,
   tag: string,
   wantedAsset: string,
-  pinnedDigests: Readonly<Record<string, string>>,
-): RepoReleaseAttempt {
-  const synthetic = buildSyntheticRelease(repo, tag, pinnedDigests)
+  ctx: ReleaseFetchContext,
+): Promise<string | null> {
+  if (!isPrimaryNapcatReleaseRepo(repo)) return null
+  const sidecarNames = [`${wantedAsset}.sha256`, 'SHA256SUMS', 'SHA256SUMS.txt']
+  const baseMirrors = ['', ...ctx.mirrors.filter(m => m && new URL(m).hostname.toLowerCase() !== 'github.com')]
+  for (const sidecarName of sidecarNames) {
+    for (const mirror of baseMirrors) {
+      if (ctx.signal?.aborted) {
+        throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED' })
+      }
+      const url = mirror
+        ? resolveDownloadUrl({ mirrorBase: mirror, tag, assetName: sidecarName, repo })
+        : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(sidecarName)}`
+      const attemptSignal = makeAttemptSignal(ctx.releaseTimeoutMs, ctx.signal)
+      try {
+        const res = await fetchSafeWithRedirects({
+          url,
+          headers: { accept: 'text/plain', 'user-agent': 'avenlo-qq' },
+          signal: attemptSignal,
+          fetchImpl: ctx.fetchImpl,
+          usePinnedHttps: ctx.usePinnedHttps,
+          resolveHostIps: ctx.resolveHostIps,
+          stage: 'resolve',
+        })
+        if (res.status < 200 || res.status >= 300 || res.contentLength > MAX_SHA256_SIDECAR_BYTES) {
+          await res.drain()
+          continue
+        }
+        const body = await readHopTextBounded(res, MAX_SHA256_SIDECAR_BYTES, attemptSignal)
+        const parsed = parseSha256ChecksumsFile(body, wantedAsset)
+        if (parsed) return parsed
+      } catch (err) {
+        if (ctx.signal?.aborted) {
+          throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED', cause: err })
+        }
+      }
+    }
+  }
+  return null
+}
+
+async function syntheticAttemptForTag(
+  repo: string,
+  tag: string,
+  wantedAsset: string,
+  ctx: ReleaseFetchContext,
+): Promise<RepoReleaseAttempt> {
+  const hasExplicit = ctx.expectedSha256 !== undefined
+  const validExplicit = hasExplicit ? parseSha256Digest(ctx.expectedSha256) : null
+  if (hasExplicit && !validExplicit) {
+    return {
+      error: new NapCatInstallError(
+        '提供的 expectedSha256 格式无效（需为 64 位十六进制 SHA-256 摘要），拒绝安装',
+        { stage: 'resolve', code: 'INVALID_SHA256_DIGEST' },
+      ),
+    }
+  }
+  const pinned = lookupPinnedNapcatSha256(repo, tag, wantedAsset, ctx.pinnedDigests)
+  const sidecarDigest = !validExplicit && !pinned
+    ? await fetchReleaseSidecarSha256(repo, tag, wantedAsset, ctx)
+    : null
+  const synthetic = buildSyntheticRelease(repo, tag, {
+    pinnedDigests: ctx.pinnedDigests,
+    wantedAsset,
+    sidecarDigest,
+    allowDigestlessAsset: Boolean(validExplicit),
+  })
   if (synthetic && findReleaseAsset(synthetic.assets, wantedAsset)) return { release: synthetic }
   return {
     error: new NapCatInstallError(
-      `无法通过页面跳转验证 ${repo} ${tag} 的 SHA-256 摘要（未命中本地 pinned SHA-256 表），拒绝安装未校验归档`,
+      `无法验证 ${repo} ${tag} 的 SHA-256 摘要（未命中本地 pinned SHA-256 表，且未找到有效的 .sha256/SHA256SUMS 校验文件）；`
+      + '请显式传入 expectedSha256、pinnedDigests 或改用本地 .zip 导入',
       { stage: 'resolve', code: 'MISSING_SHA256_DIGEST' },
     ),
   }
@@ -305,13 +381,13 @@ async function fetchReleaseViaPage(
     })
     if (res.earlyRedirect?.kind === 'no-release') return { httpStatus: 404, repoHasNoRelease: true }
     if (res.earlyRedirect?.kind === 'tag') {
-      return syntheticAttemptForTag(repo, res.earlyRedirect.tag, wantedAsset, ctx.pinnedDigests)
+      return await syntheticAttemptForTag(repo, res.earlyRedirect.tag, wantedAsset, ctx)
     }
     if (res.status < 200 || res.status >= 300) { await res.drain(); return { httpStatus: res.status } }
     const fromFinalUrl = extractTagFromUrl(res.finalUrl, repo)
     if (fromFinalUrl) {
       await res.drain()
-      return syntheticAttemptForTag(repo, fromFinalUrl, wantedAsset, ctx.pinnedDigests)
+      return await syntheticAttemptForTag(repo, fromFinalUrl, wantedAsset, ctx)
     }
     const body = await readHopTextBounded(res, MAX_RELEASE_BODY_BYTES, attemptSignal)
     const trimmed = body.trim()
@@ -324,7 +400,7 @@ async function fetchReleaseViaPage(
       }
     }
     const fromHtml = extractTagFromHtml(body, repo)
-    if (fromHtml) return syntheticAttemptForTag(repo, fromHtml, wantedAsset, ctx.pinnedDigests)
+    if (fromHtml) return await syntheticAttemptForTag(repo, fromHtml, wantedAsset, ctx)
     if (isRepoReleasesRootUrl(res.finalUrl, repo)) return { httpStatus: 404, repoHasNoRelease: true }
     return { httpStatus: 404 }
   } catch (err) {
@@ -426,69 +502,9 @@ async function fetchLatestRelease(
   })
 }
 
-const PROGRESS_BYTE_STEP = 262_144
-const PROGRESS_INTERVAL_MS = 1_000
 const MIN_RESUME_BYTES = 65_536
 const MAX_RESUME_ATTEMPTS = 2
 const DEFAULT_DOWNLOAD_STALL_MS = 45_000
-
-/**
- * Stream download chunks to `destFile` while resetting the stall timer on every chunk.
- * Flushes partial bytes cleanly on error for HTTP 206 resume without deadlocking on closed/destroyed streams.
- */
-export async function streamToFileWithStallGuard(
-  source: AsyncIterable<Buffer | Uint8Array>,
-  destFile: string,
-  total: number,
-  initialBytes: number,
-  append: boolean,
-  resetStall: () => void,
-  onProgress: (rx: number, total: number) => void,
-): Promise<void> {
-  const out = createWriteStream(destFile, { flags: append ? 'a' : 'w' })
-  const streamState: { error: Error | null } = { error: null }
-  const onWriteError = (err: Error): void => {
-    streamState.error ??= err
-  }
-  out.on('error', onWriteError)
-  let received = initialBytes
-  let lastReportBytes = initialBytes
-  let lastReportAt = Date.now()
-  try {
-    for await (const chunk of source) {
-      if (streamState.error) throw streamState.error
-      resetStall()
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      received += buf.length
-      if (!out.write(buf)) await once(out, 'drain')
-      const now = Date.now()
-      if (received - lastReportBytes >= PROGRESS_BYTE_STEP || now - lastReportAt >= PROGRESS_INTERVAL_MS) {
-        lastReportBytes = received
-        lastReportAt = now
-        onProgress(received, total)
-      }
-    }
-    if (streamState.error) throw streamState.error
-    out.end()
-    await finished(out)
-  } catch (err) {
-    // End gracefully so already-written bytes flush to disk for HTTP 206 Range resume on the next attempt.
-    if (!out.closed && !out.destroyed) {
-      const done = finished(out)
-      if (!out.writableEnded) out.end()
-      try {
-        await done
-      } catch (closeErr) {
-        out.destroy()
-        console.warn(`[avenlo-qq/napcat] download stream close warning: ${errorMessageOf(closeErr)}`)
-      }
-    }
-    throw err
-  } finally {
-    if (out.closed || out.destroyed) out.off('error', onWriteError)
-  }
-  onProgress(received, total || received)
-}
 
 function existingPartSize(filePath: string): number {
   try { return existsSync(filePath) ? statSync(filePath).size : 0 } catch { return 0 }
@@ -634,46 +650,6 @@ function assertSafeAssetName(rawName: string): string {
   return name
 }
 
-/** Enumerate relative entry names inside a ZIP archive via `tar` or PowerShell `.NET ZipFile`. */
-export async function listZipEntries(runExec: RunExecFn, platform: string, zipPath: string): Promise<string[] | null> {
-  const tar = platform === 'win32' ? 'tar.exe' : 'tar'
-  const res = await runExec(tar, ['-tf', zipPath], 120_000, 64 * 1024 * 1024)
-  if (!res.error) return res.stdout.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)
-  if (platform !== 'win32') return null
-  const cmd = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem;"
-    + ` $z=[System.IO.Compression.ZipFile]::OpenRead('${escapePowerShell(zipPath)}');`
-    + ' try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }'
-  const ps = await runExec(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
-    120_000,
-    64 * 1024 * 1024,
-  )
-  return ps.error ? null : ps.stdout.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)
-}
-
-/** Extract a pre-validated ZIP archive into `destDir` via `tar` or PowerShell `Expand-Archive`. */
-export async function extractZip(runExec: RunExecFn, platform: string, zipPath: string, destDir: string): Promise<void> {
-  const tar = platform === 'win32' ? 'tar.exe' : 'tar'
-  const res = await runExec(tar, ['-xf', zipPath, '-C', destDir], 300_000)
-  if (!res.error) return
-  if (platform !== 'win32') throw new NapCatInstallError('tar 解压失败', { stage: 'extract', code: 'EXTRACT_FAILED', targetDir: destDir })
-  const cmd = `$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '${escapePowerShell(zipPath)}'`
-    + ` -DestinationPath '${escapePowerShell(destDir)}' -Force`
-  const ps = await runExec(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
-    300_000,
-  )
-  if (ps.error) {
-    throw new NapCatInstallError('解压失败：tar 与 PowerShell Expand-Archive 均失败', {
-      stage: 'extract',
-      code: 'EXTRACT_FAILED',
-      targetDir: destDir,
-    })
-  }
-}
-
 /**
  * Execute the full NapCat download, validation, extraction, and loopback configuration pipeline.
  * @param input - Pipeline paths, platform, injected runners, and optional mirror/release overrides.
@@ -713,6 +689,8 @@ export async function runNapcatInstallPipeline(input: NapCatInstallPipelineInput
           resolveHostIps,
           releaseTimeoutMs: input.releaseTimeoutMs ?? DEFAULT_RELEASE_ATTEMPT_TIMEOUT_MS,
           pinnedDigests,
+          expectedSha256: input.expectedSha256,
+          mirrors: releaseMirrors,
           signal: input.signal,
         },
         input.report,

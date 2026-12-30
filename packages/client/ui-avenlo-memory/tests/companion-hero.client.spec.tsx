@@ -296,15 +296,10 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(profile.textContent).not.toContain('兑现 4 项约定')
     expect(hero.textContent).not.toContain('[模拟]')
     expect(hero.querySelectorAll('details')).toHaveLength(0)
-    expect(within(hero).queryByRole('meter')).toBeNull()
-    expect(within(hero).queryByRole('switch')).toBeNull()
-    expect(within(hero).queryByRole('button', { name: zh.heroConsolidateNowBtn })).toBeNull()
+    expect(hero.querySelectorAll('[aria-expanded]')).toHaveLength(0)
     const growthDetails = hero.querySelector<HTMLElement>('[data-avenlo-growth-details]')
     expect(growthDetails).not.toBeNull()
-    const growthTrigger = within(growthDetails!).getByRole('button', { name: new RegExp(zh.heroGrowthProgressSummary) })
-    expect(growthTrigger.getAttribute('aria-expanded')).toBe('false')
-    fireEvent.click(growthTrigger)
-    expect(growthTrigger.getAttribute('aria-expanded')).toBe('true')
+    expect(within(growthDetails!).getByRole('heading', { name: zh.heroGrowthProgressSummary, level: 3 })).toBeTruthy()
     expect(within(growthDetails!).getByText('并肩搭子 相伴 19 天 兑现 4 项约定')).toBeTruthy()
     expect(within(growthDetails!).getByRole('progressbar', { name: zh.heroRelationshipProgressAria }).getAttribute('value')).toBe('64')
     expect(within(growthDetails!).getByText('摸头哄消气达成和解')).toBeTruthy()
@@ -318,8 +313,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(hero).getByRole('meter', { name: zh.heroVitalEnergy }).getAttribute('aria-valuenow')).toBe('85')
 
     // 此刻心里挂念的 3 件事 + 线索徽章 + 一键立刻整理记住
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
-    expect(growthTrigger.getAttribute('aria-expanded')).toBe('false')
     expect(within(hero).getByRole('heading', { name: zh.heroMindHeading, level: 3 })).toBeTruthy()
     expect(within(hero).getByText('5 条线索待整理')).toBeTruthy()
     expect(within(hero).getByText('熬夜写码时爱喝冰乌龙')).toBeTruthy()
@@ -339,7 +332,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(screen.queryByRole('meter', { name: zh.energy })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.warmth })).toBeNull()
     expect(screen.queryByRole('meter', { name: zh.calm })).toBeNull()
-    fireEvent.click(growthTrigger)
     expect(screen.getAllByRole('meter', { name: zh.hunger })).toHaveLength(1)
     expect(screen.getAllByRole('meter', { name: zh.thirst })).toHaveLength(1)
     expect(screen.getAllByRole('meter', { name: zh.sleepiness })).toHaveLength(1)
@@ -409,14 +401,12 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     expect(screen.queryByText('早该过期的互动余韵')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     expect(screen.queryByText('桌面陪伴感知')).toBeNull()
     expect(screen.getByText(zh.heroMindEmpty)).toBeTruthy()
     expect(screen.getByRole('button', { name: zh.heroConsolidateCompactBtn })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: zh.heroMindHeading, level: 3 })).toBeNull()
 
     // 4 档氛围必须为 <fieldset> 且支持左右方向键切换焦点
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const vibeGroup = screen.getByRole('group', { name: zh.capsuleVibeGroup })
     expect(vibeGroup.tagName).toBe('FIELDSET')
     const focusSilentBtn = within(vibeGroup).getByRole('button', { name: zh.capsuleVibeFocusSilent })
@@ -525,7 +515,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
         }}
       />,
     )
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const raceGroup = screen.getByRole('group', { name: zh.capsuleVibeGroup })
     await waitFor(() => {
       expect(within(raceGroup).getByRole('button', { name: zh.capsuleVibeChattyClingy }).getAttribute('aria-pressed')).toBe('true')
@@ -770,7 +759,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const dreamSwitch = screen.getByRole('switch', { name: zh.heroAutoDreamToggle })
     expect(dreamSwitch.getAttribute('aria-checked')).toBe('false')
     await act(async () => {
@@ -803,7 +791,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     expect(screen.queryByText(/决定主动搭话、语音与打扰节奏/)).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const subTexts = Array.from(view.container.querySelectorAll('[class*="settingSub"]')).map(el => el.textContent?.trim() ?? '')
     expect(subTexts).toHaveLength(4)
     for (const sub of subTexts) {
@@ -830,7 +817,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
 
     // 2. Promise item in mindList exposes one-click 做到 -> calls applyLife with exact promise id and updates count
     const mindSection = view.container.querySelector('[data-avenlo-mind-list]')!
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     const doneBtn = within(mindSection as HTMLElement).getByRole('button', { name: zh.lifeMarkDone })
     await act(async () => { fireEvent.click(doneBtn) })
     expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-status', id: 'p-due-1', status: 'done' }, expect.any(AbortSignal))
@@ -947,7 +933,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
     expect(heroView.container.querySelectorAll('details')).toHaveLength(0)
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const silentPresetBtn = within(heroView.container).getByRole('button', { name: zh.capsuleVibeFocusSilent })
     const quietPresetBtn = within(heroView.container).getByRole('button', { name: zh.capsuleVibeQuietCompanion })
     // Rapid synchronous clicks before React re-renders busy=true must execute only the first request
@@ -1045,7 +1030,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       const getPetDigest = vi.fn(async () => [])
       const view = render(<CompanionLifeHero t={t} actions={{ getLifeHeroSnapshot, getPetDigest }} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-      fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
       const current = () => screen.getByText(zh.heroRhythmNow).closest('li')?.textContent
       expect(current()).toContain('在公园散步')
       await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
@@ -1075,8 +1059,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       const getLifeHeroSnapshot = vi.fn(async () => (++calls === 1 ? initial : refreshed))
       const view = render(<CompanionLifeHero t={t} actions={{ getLifeHeroSnapshot }} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-      const growthDetails = view.container.querySelector<HTMLElement>('[data-avenlo-growth-details]')!
-      fireEvent.click(within(growthDetails).getByRole('button', { name: new RegExp(zh.heroGrowthProgressSummary) }))
       expect(screen.getByRole('meter', { name: zh.heroVitalSatiety }).getAttribute('aria-valuenow')).toBe('55')
       expect(screen.getByRole('meter', { name: zh.heroVitalHydration }).getAttribute('aria-valuenow')).toBe('72')
       expect(screen.getByRole('meter', { name: zh.heroVitalEnergy }).getAttribute('aria-valuenow')).toBe('26')
@@ -1106,7 +1088,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
     const diaryBtn = await screen.findByRole('button', { name: '写下第一篇日记' })
     await act(async () => {
       fireEvent.click(diaryBtn)
@@ -1114,7 +1095,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(generateSilently).toHaveBeenCalledWith('diary', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/u), expect.any(AbortSignal))
     expect(screen.getByRole('status').textContent).toContain(zh.heroWriteDiaryDone)
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     expect(screen.queryByRole('button', { name: zh.heroPlanTodayBtn })).toBeNull()
     expect(screen.queryByRole('button', { name: zh.lifeReplanToday })).toBeNull()
 
@@ -1137,7 +1117,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     expect(view.container.querySelector('progress')?.getAttribute('value')).toBe('0')
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     await waitFor(() => {
       expect(getPetDigest).toHaveBeenCalledTimes(1)
     })
@@ -1171,11 +1150,9 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     // 1. Trigger a slow hero op (vibe switch), then synchronously click quick diary before re-render
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const quietBtn = within(screen.getByRole('group', { name: zh.capsuleVibeGroup }))
       .getByRole('button', { name: zh.capsuleVibeQuietCompanion })
     fireEvent.click(quietBtn)
-    fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
     const diaryBtn = screen.getByRole('button', { name: '写下第一篇日记' })
     fireEvent.click(diaryBtn)
 
@@ -1198,7 +1175,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(mindSection).queryByText(zh.heroWriteDiaryDone)).toBeNull()
 
     // 3. Completing consolidateNow renders notice ONLY in Mind Digest, without overwriting quickTaskNotice
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.heroConsolidateNowBtn }))
     })
@@ -1239,14 +1215,11 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     )
 
     // 1. Semantic vital levels
-    fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
     expect(view.container.querySelector('[data-vital="satiety"]')?.getAttribute('data-level')).toBe('low')
     expect(view.container.querySelector('[data-vital="hydration"]')?.getAttribute('data-level')).toBe('mid')
     expect(view.container.querySelector('[data-vital="energy"]')?.getAttribute('data-level')).toBe('high')
     expect(view.container.querySelector('[class*="statusLine"]')?.getAttribute('data-has-moment')).toBe('true')
 
-    expect(view.container.querySelector('[data-avenlo-rhythm-strip]')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
     const rhythm = view.container.querySelector<HTMLElement>('[data-avenlo-rhythm-strip]')!
     expect(rhythm).toBeTruthy()
     expect(within(rhythm).getByText('窝在书桌旁听雨')).toBeTruthy()
@@ -1256,7 +1229,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(onOpenLifestyle).toHaveBeenCalledTimes(1)
 
     // 3. Dynamic vibe preset description updates when switching vibe preset
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     expect(view.container.querySelector('[data-avenlo-vibe-desc]')?.textContent).toBe(zh.capsuleVibeDescNormalBuddy)
     const chattyBtn = within(screen.getByRole('group', { name: zh.capsuleVibeGroup }))
       .getByRole('button', { name: zh.capsuleVibeChattyClingy })
@@ -1361,12 +1333,10 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       )
 
       // Blank timeline slot is filtered out; remaining 2 render cleanly with stripped prefix and unique keys
-      fireEvent.click(screen.getByRole('button', { name: zh.heroRhythmHeading }))
       const rhythmSlots = view.container.querySelectorAll('[data-avenlo-rhythm-strip] li')
       expect(rhythmSlots).toHaveLength(2)
 
       // Duplicate learning highlights (same topic + timestamp) also render cleanly with unique keys
-      fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
       expect(view.container.querySelectorAll('[data-avenlo-learning-highlights] li')).toHaveLength(2)
 
       const duplicateKeyWarnings = errorSpy.mock.calls.filter(args =>
@@ -1406,7 +1376,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     const highlightSection = view.container.querySelector('[data-avenlo-learning-highlights]')
     expect(highlightSection).toBeTruthy()
     const highlightButtons = Array.from(highlightSection!.querySelectorAll('button'))
@@ -1433,7 +1402,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       zh.heroLearningDraftAha.replace('{topic}', '红黑树旋转'),
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const teachingGroup = view.container.querySelector('[data-avenlo-teaching-style-group]')
     expect(teachingGroup).toBeTruthy()
     const styleButtons = Array.from(teachingGroup!.querySelectorAll('button'))
@@ -1483,7 +1451,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
         actions={{ prefillSessionDraft }}
       />,
     )
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     const highlightSection = view.container.querySelector('[data-avenlo-learning-highlights]')!
     const btn = highlightSection.querySelector('button')!
     await act(async () => {
@@ -1495,7 +1462,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(prefillSessionDraft).toHaveBeenCalledTimes(1)
   })
 
-  it('skips duplicate setProactiveSettings echo when receiving avenlo:proactive-settings-sync from pet-settings (Bug #5)', async () => {
+  it('ignores legacy avenlo:proactive-settings-sync events without extra writes while persisting companion toggles', async () => {
     const ctx = new Context()
     try {
       const setProactiveSettings = vi.fn(async (patch: Record<string, unknown>) => ({
@@ -1562,7 +1529,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       const page = ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')
       const injected = Reflect.apply(page!.inject!, undefined, []) as Partial<MemoryOwnerInjected>
 
-      // External sync from Pet settings must NOT re-write stale voiceEnabled back to Host
+      // Removed legacy sync event must not trigger duplicate setProactiveSettings writes to Host
       window.dispatchEvent(new CustomEvent('avenlo:proactive-settings-sync', {
         detail: { source: 'pet-settings', voiceEnabled: false },
       }))
@@ -1646,7 +1613,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     expect(within(heroView.container).getByText('4 条线索待整理')).toBeTruthy()
     await act(async () => {
       fireEvent.click(within(heroView.container).getByRole('button', { name: zh.heroConsolidateNowBtn }))
@@ -1718,7 +1684,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     expect(within(heroView.container).getByText('3 条线索待整理')).toBeTruthy()
     await act(async () => {
       fireEvent.click(within(heroView.container).getByRole('button', { name: zh.heroConsolidateNowBtn }))
@@ -1771,7 +1736,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     await waitFor(() => {
       expect(within(view.container).getByText('记忆里的约定（非 companion duePromise）')).toBeTruthy()
       expect(within(view.container).getByText('周末一起复盘重构')).toBeTruthy()
@@ -1812,7 +1776,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     expect(within(view.container).getByText(/兑现 5 项约定/)).toBeTruthy()
     expect(within(view.container).queryByText(/兑现 6 项约定/)).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     await act(async () => {
       fireEvent.click(within(view.container).getByRole('button', { name: new RegExp(zh.capsuleVibeFocusSilent) }))
     })
@@ -1855,7 +1818,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroUpdates }))
     const highlightSection = view.container.querySelector('[data-avenlo-learning-highlights]')!
     const buttons = Array.from(highlightSection.querySelectorAll('button'))
     expect(buttons).toHaveLength(2)
@@ -2075,7 +2037,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       expect(getProactiveBudget).toHaveBeenCalledTimes(1)
     })
 
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const proactiveSwitch = within(view.container).getByRole('switch', { name: zh.capsuleProactiveToggle })
     const voiceSwitch = within(view.container).getByRole('switch', { name: zh.capsuleVoiceToggle })
     expect(proactiveSwitch.getAttribute('aria-checked')).toBe('false')
@@ -2136,7 +2097,6 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       />,
     )
     await waitFor(() => { expect(getProactiveBudget).toHaveBeenCalledTimes(1) })
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     expect(within(heroView.container).getByRole('button', { name: zh.capsuleVibeFocusSilent }).getAttribute('aria-pressed')).toBe('true')
     expect(within(heroView.container).getByRole('switch', { name: zh.capsuleProactiveToggle }).getAttribute('aria-checked')).toBe('false')
 

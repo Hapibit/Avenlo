@@ -278,11 +278,11 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(blockedCmd.isError).toBe(true)
       ownerResult = { windowId: 77n, pid: 222, foreground: 77n }
 
-      // Multi-monitor and R2 controls run with zero modal prompts under human-in-the-loop contract.
+      // Multi-monitor and R2 controls always require explicit confirmation via confirmR2Action.
       askedQuestions.length = 0
       const r2Res = await runTool(skydiveAgent, 'avenlo_observe_act', { action: 'click', target: 'screen:all', x: 100, y: 100 })
       expect(r2Res.isError).toBe(false)
-      expect(askedQuestions).toHaveLength(0)
+      expect(askedQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
 
       // Emergency stop (`panic`) immediately revokes active control and fails closed on same-step
       // `avenlo_observe_act`; subsequent explicit user Skydive `steer` recovers cleanly with zero modals.
@@ -341,7 +341,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     if (callbackError !== undefined) throw callbackError
     expect(callbackRuns).toBe(3)
 
-    // Turn after aborted Skydive turn continues with zero modals including screen:all.
+    // Turn after aborted Skydive turn keeps R1 zero-modal and still requires explicit R2 confirmation on screen:all.
     askedQuestions.length = 0
     finishReason = 'stop'
     turnCallback = async () => {
@@ -350,7 +350,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(askedQuestions).toHaveLength(0)
       const r2AfterAbort = await runTool(skydiveAgent, 'avenlo_observe_act', { action: 'click', target: 'screen:all', x: 500, y: 400 })
       expect(r2AfterAbort.isError).toBe(false)
-      expect(askedQuestions).toHaveLength(0)
+      expect(askedQuestions.map(q => q.id)).toEqual(['avenlo-control-r2-consent'])
     }
     skydiveAgent.followup(createUserMessage({
       source: { kind: 'avenlo-voice', skydive: true, callToken: 'cc-tok-1', transcriptId: 'cc-tr-4' },

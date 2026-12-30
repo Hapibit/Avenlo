@@ -119,7 +119,7 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     expect(disabled.enableControl).toBe(false)
   })
 
-  it('requires userQuestions.ask for ordinary R2 while keeping observe/R1 and Skydive turns prompt-free and unlocked after revoke', async () => {
+  it('requires userQuestions.ask for R2 across ordinary and Skydive turns while keeping observe/R1 prompt-free and unlocked after revoke', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     let choice: string = observation.CONTROL_ALLOW_ONCE_LABEL
@@ -169,16 +169,21 @@ describe('Poteto v2 Direct Desktop Control & WeChat Fixes', () => {
     })
     expect(askSpy).toHaveBeenCalledTimes(7)
 
-    // Skydive turns remain prompt-free for R2 when marked as a trusted voice R2 turn.
+    // Skydive turns MUST still trigger explicit R2 confirmation (no silent bypass).
     ctx.provide('avenloSkydiveTurns', {
       has: (id: SessionId) => id === sid,
-      isTrustedR2Turn: (id: SessionId) => id === sid,
     } as never)
     askSpy.mockClear()
+    choice = observation.DENY_LABEL
+    await expect(consent.authorize(agent, 'control', 'WeChat', sig, {
+      riskInput: { actionKind: 'click', elementName: '发送', processName: 'WeChat.exe', windowTitle: '微信' },
+    })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(askSpy).toHaveBeenCalledTimes(1)
+    choice = observation.CONTROL_ALLOW_ONCE_LABEL
     await consent.authorize(agent, 'control', 'WeChat', sig, {
       riskInput: { actionKind: 'click', elementName: '发送', processName: 'WeChat.exe', windowTitle: '微信' },
     })
-    expect(askSpy).not.toHaveBeenCalled()
+    expect(askSpy).toHaveBeenCalledTimes(2)
 
     // Non-R2 works even when userQuestions service is absent; R2 fails closed.
     const ctxNoQ = new Context()

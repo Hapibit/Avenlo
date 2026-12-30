@@ -708,7 +708,7 @@ export async function parseDocumentBytes(
     switch (format) {
       case 'pdf': {
         const pdfOpts = options.signal === undefined ? {} : { signal: options.signal }
-        const { numPages, pages, blankPages, failedPages = [], outline } = await extractPdfPages(bytes, pdfOpts)
+        const { numPages, pages, blankPages, failedPages = [], truncatedAtPage, outline } = await extractPdfPages(bytes, pdfOpts)
         const pageSections = buildPdfPageSectionMap(outline, numPages, pages)
         const provider = options.pdfOcr
         const ocr = provider !== undefined && blankPages.length > 0
@@ -726,7 +726,7 @@ export async function parseDocumentBytes(
           numPages,
           chunks.length > 0,
           unresolvedPages.length > 0,
-          ocr?.diagnostic,
+          ocr?.diagnostic, truncatedAtPage,
         )
         return {
           format: 'pdf',

@@ -455,7 +455,8 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
         })
       }
       await writeProviderConfig({ provider: 'openai-compatible' })
-      expect(await read()).toMatchObject({ ready: false, provider: { errorCode: 'SKYDIVE_REALTIME_REQUIRED' } })
+      expect(await read()).toMatchObject({ skydive: true, provider: { kind: 'openai-compatible' } })
+      expect((await read()).provider).not.toMatchObject({ errorCode: 'SKYDIVE_REALTIME_REQUIRED' })
       expect(transport.omniCalls + transport.ttsCalls).toBe(0)
     } finally {
       await ctx.fiber.dispose()

@@ -315,10 +315,42 @@ function assertSafeUrlAttrValue(attrName: string, rawValue: string, tagName = ''
   }
 }
 
-function validateSvgMarkerOpenTag(html: string, attrStart: number, attrEnd: number): void {
+interface InlineHandlerViolation {
+  readonly tag: string
+  readonly attr: string
+}
+
+function recordInlineHandler(
+  violations: InlineHandlerViolation[],
+  seen: Set<string>,
+  tag: string,
+  attr: string,
+): void {
+  const key = `${tag.toLowerCase()}:${attr.toLowerCase()}`
+  if (seen.has(key)) return
+  seen.add(key)
+  violations.push({ tag, attr })
+}
+
+function formatInlineHandlerError(violations: readonly InlineHandlerViolation[]): string {
+  const preview = violations.slice(0, 8).map(v => `<${v.tag}> 的 ${v.attr}`).join('、')
+  const suffix = violations.length > 8 ? ` 等 ${String(violations.length)} 处` : ''
+  return `explain: 禁止使用内联事件处理器属性（${preview}${suffix}）；为避免按钮静默失效，请改用内联 <script> 配合 addEventListener 绑定交互，或通过 action:"update" 原地修补。`
+}
+
+function validateSvgMarkerOpenTag(
+  html: string,
+  attrStart: number,
+  attrEnd: number,
+  inlineHandlers: InlineHandlerViolation[],
+  seenInlineHandlers: Set<string>,
+): void {
   for (const attr of parseTagAttributesSlice(html, attrStart, attrEnd)) {
     const name = attr.name
-    if (EVENT_HANDLER_ATTR_RE.test(name)) continue
+    if (EVENT_HANDLER_ATTR_RE.test(name)) {
+      recordInlineHandler(inlineHandlers, seenInlineHandlers, 'marker', name)
+      continue
+    }
     if (URL_BEARING_ATTRS.has(name)) {
       throw new Error(SVG_SECURITY_MARKER_ERROR)
     }
@@ -355,14 +387,17 @@ function stripDangerousTagAttributesIfChanged(
   attrStart: number,
   attrEnd: number,
   hasClosingGt: boolean,
+  inlineHandlers: InlineHandlerViolation[],
+  seenInlineHandlers: Set<string>,
 ): string | undefined {
   const removed: Array<{ readonly sepStart: number; readonly rawEnd: number }> = []
 
   walkHtml5Tag(html, attrStart, attrEnd, (sepStart, nameStart, nameEnd, valStart, valEnd, rawEnd) => {
-    if (
-      isEventHandlerAttrSlice(html, nameStart, nameEnd)
-      || isDangerousMalformedAttrNameSlice(html, nameStart)
-    ) {
+    if (isEventHandlerAttrSlice(html, nameStart, nameEnd)) {
+      recordInlineHandler(inlineHandlers, seenInlineHandlers, tagName, html.slice(nameStart, nameEnd))
+      return
+    }
+    if (isDangerousMalformedAttrNameSlice(html, nameStart)) {
       removed.push({ sepStart, rawEnd })
       return
     }
@@ -398,6 +433,8 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   let unchangedStart = 0
   let chunks: string[] | null = null
   let insideMarker = false
+  const inlineHandlers: InlineHandlerViolation[] = []
+  const seenInlineHandlers = new Set<string>()
   const scopeState: Html5ScopeState = { foreignStack: [], inSelect: false }
   const { foreignStack } = scopeState
   const n = html.length
@@ -479,7 +516,7 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
       if (insideMarker || !hasClosingGt) {
         throw new Error(SVG_SECURITY_MARKER_ERROR)
       }
-      validateSvgMarkerOpenTag(html, attrStart, attrEnd)
+      validateSvgMarkerOpenTag(html, attrStart, attrEnd, inlineHandlers, seenInlineHandlers)
       if (!isSelfClosing) {
         insideMarker = true
       }
@@ -488,7 +525,16 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
     }
 
     if (attrEnd > attrStart) {
-      const cleanedOpen = stripDangerousTagAttributesIfChanged(html, lt, tagName, attrStart, attrEnd, hasClosingGt)
+      const cleanedOpen = stripDangerousTagAttributesIfChanged(
+        html,
+        lt,
+        tagName,
+        attrStart,
+        attrEnd,
+        hasClosingGt,
+        inlineHandlers,
+        seenInlineHandlers,
+      )
       if (cleanedOpen !== undefined) {
         chunks ??= []
         if (lt > unchangedStart) chunks.push(html.slice(unchangedStart, lt))
@@ -559,6 +605,9 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
     throw new Error(SVG_SECURITY_MARKER_ERROR)
   }
   assertHtml5ScopeClosedAtEof(scopeState)
+  if (inlineHandlers.length > 0) {
+    throw new Error(formatInlineHandlerError(inlineHandlers))
+  }
   if (chunks === null) return html
   if (unchangedStart < n) chunks.push(html.slice(unchangedStart))
   return chunks.join('')

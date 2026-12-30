@@ -120,8 +120,18 @@ export async function registerWorkspaceKnowledge(
   ctx.provide('avenloKnowledge', knowledgeService)
   ctx.on('session/event', (session, event) => {
     if (lifetime.aborted) return
-    if (event.type === 'turn/end') {
-      coordinator.clearTurnActivity(session.id)
+    if (event.type === 'turn/start') {
+      coordinator.beginTurn(session.id, event.data.turn)
+    } else if (event.type === 'assistant/message' && event.data.interrupted !== true) {
+      const text = event.data.message.content
+        .filter((block): block is { readonly type: 'text'; readonly text: string } => block.type === 'text')
+        .map(block => block.text)
+        .join('\n')
+      if (text.trim().length > 0) coordinator.recordAssistantText(session.id, event.data.turn, text)
+    } else if (event.type === 'turn/end') {
+      coordinator.clearTurnActivity(session.id, event.data.turn, {
+        settled: event.data.reason.kind === 'completed',
+      })
     }
   }, { global: true })
   ctx.on('session/disposed', (session) => {
@@ -148,6 +158,7 @@ export async function registerWorkspaceKnowledge(
     backend === 'raglite' ? undefined : backend,
     localPdfOcrStatus,
     () => { invalidateManifests() },
+    coordinator,
   )
   const isRemoteRagflow = backend !== undefined && backend !== 'raglite'
   ctx.inject(['systemPrompt'], (scope) => {

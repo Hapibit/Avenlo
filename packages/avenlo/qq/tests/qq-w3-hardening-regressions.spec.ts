@@ -3,14 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   asQqGroupId,
   asQqUserId,
-  BiliQrLoginService,
-  clearBiliWbiKeyCache,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createBoundedBase64Cache,
   createQqCompanionUiRemote,
   createQqTurnPipeline,
-  fetchVideoLinkDigest,
   isNapcatProcessMetadata,
   NEVER_RANDOM,
   pickForReply,
@@ -21,7 +17,6 @@ import {
   QqOneBotClient,
   QqOutboundRateLimiter,
   QqStickerVault,
-  resolveDouyinViaOffscreenDriver,
   resolveQqTurnPrincipal,
   type DshHostContextLike,
   type InboundQqMessage,
@@ -44,14 +39,6 @@ function makePng(seed: number, width = 64, height = 64): Buffer {
   buf.writeUInt32BE(height, 20)
   buf.writeUInt32BE(seed, 28)
   return buf
-}
-
-function jsonResponse(body: unknown, status = 200, setCookies?: readonly string[]): Response {
-  const headers = new Headers({ 'content-type': 'application/json' })
-  if (setCookies) {
-    for (const cookie of setCookies) headers.append('set-cookie', cookie)
-  }
-  return new Response(JSON.stringify(body), { status, headers })
 }
 
 function createStubClient(overrides: {
@@ -98,7 +85,6 @@ function createStubClient(overrides: {
 
 describe('W3 P0/P1 QQ hardening regressions', () => {
   afterEach(() => {
-    clearBiliWbiKeyCache()
     vi.restoreAllMocks()
   })
 
@@ -175,7 +161,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       const configStore = new QqConfigStore(db)
       const memory = new QqMemoryAdapter(db)
       const stickers = new QqStickerVault(db)
-      const surf = new CompanionSurfLedger(db)
       const rateLimiter = new QqOutboundRateLimiter({ nowMs: () => 1_000 })
       const chat = new QqChatService({
         sql: db,
@@ -243,7 +228,7 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       }
       cfg.onSettingsPersisted?.()
 
-      const remote = createQqCompanionUiRemote({ config: cfg, memory, stickers, surf, chat, nowMs: () => 2_000 })
+      const remote = createQqCompanionUiRemote({ config: cfg, memory, stickers, chat, nowMs: () => 2_000 })
       const failed = await remote.saveSettings({ expectedRevision: 1, ownerQq: ownerB })
       expect(failed).toEqual({
         ok: false,
@@ -274,7 +259,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
     const { raw, db } = createMemDb()
     try {
       const vault = new QqStickerVault(db)
-      const surf = new CompanionSurfLedger(db)
       const png = makePng(777)
 
       const ownerRow = vault.admitSticker({
@@ -365,7 +349,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
         attachments: undefined,
         voiceAsr: undefined,
         stickers: vault,
-        surf,
         selection: { provider: 'p', model: 'm' },
         recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(),
@@ -400,149 +383,12 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
     }
   })
 
-  it('P1 #3: Bilibili QR re-login never merges prior account cookies/uname across accounts and requires fresh SESSDATA', async () => {
-    const { raw, db } = createMemDb()
-    try {
-      type Scenario = 'accountA' | 'accountB_sparse' | 'accountC_no_sessdata' | 'accountA_relogin'
-      let scenario: Scenario = 'accountA'
-      const navCookiesSeen: string[] = []
-
-      const fetchImpl: typeof fetch = async (input, init) => {
-        const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url)
-        if (url.includes('/qrcode/poll')) {
-          if (scenario === 'accountA') {
-            return jsonResponse(
-              {
-                code: 0,
-                data: {
-                  code: 0,
-                  message: '',
-                  url: 'https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=111111&DedeUserID__ckMd5=md5_A&bili_jct=csrf_A',
-                },
-              },
-              200,
-              ['SESSDATA=sess_A; Path=/', 'buvid3=b3_A; Path=/', 'buvid4=b4_A; Path=/'],
-            )
-          }
-          if (scenario === 'accountB_sparse') {
-            return jsonResponse(
-              {
-                code: 0,
-                data: {
-                  code: 0,
-                  message: '',
-                  url: 'https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=222222',
-                },
-              },
-              200,
-              ['SESSDATA=sess_B; Path=/'],
-            )
-          }
-          if (scenario === 'accountC_no_sessdata') {
-            return jsonResponse(
-              {
-                code: 0,
-                data: {
-                  code: 0,
-                  message: '',
-                  url: 'https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=333333&bili_jct=csrf_C',
-                },
-              },
-              200,
-            )
-          }
-          return jsonResponse(
-            {
-              code: 0,
-              data: {
-                code: 0,
-                message: '',
-                url: 'https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=111111',
-              },
-            },
-            200,
-            ['SESSDATA=sess_A2; Path=/'],
-          )
-        }
-        if (url.includes('/x/web-interface/nav')) {
-          const hdrs = new Headers(init?.headers)
-          navCookiesSeen.push(hdrs.get('cookie') ?? '')
-          if (scenario === 'accountA') return jsonResponse({ code: 0, data: { uname: 'Alice', mid: 111111 } })
-          if (scenario === 'accountB_sparse') return jsonResponse({ code: -101, message: 'nav unavailable' })
-          return jsonResponse({ code: 0, data: { uname: 'AliceRefreshed', mid: 111111 } })
-        }
-        return jsonResponse({ code: -404 }, 404)
-      }
-
-      const bili = new BiliQrLoginService(db, { fetchImpl, nowMs: () => 1_700_000_000_000 })
-
-      // 1. Login Account A
-      expect(await bili.pollQr('qr-1')).toMatchObject({ ok: true, phase: 'ok' })
-      expect(bili.loadAuth()).toMatchObject({
-        SESSDATA: 'sess_A',
-        bili_jct: 'csrf_A',
-        buvid3: 'b3_A',
-        buvid4: 'b4_A',
-        DedeUserID: '111111',
-        DedeUserID__ckMd5: 'md5_A',
-        uname: 'Alice',
-      })
-
-      // 2. Re-login SAME account retains device cookies buvid3/buvid4 but drops old bili_jct and uses fresh SESSDATA
-      scenario = 'accountA_relogin'
-      expect(await bili.pollQr('qr-2')).toMatchObject({ ok: true, phase: 'ok' })
-      expect(bili.loadAuth()).toMatchObject({
-        SESSDATA: 'sess_A2',
-        bili_jct: '',
-        buvid3: 'b3_A',
-        buvid4: 'b4_A',
-        DedeUserID: '111111',
-        DedeUserID__ckMd5: '',
-        uname: 'AliceRefreshed',
-      })
-
-      // 3. Switch to Account B without bili_jct/buvid3/buvid4 and failing /nav -> ZERO fields leaked from Account A
-      scenario = 'accountB_sparse'
-      expect(await bili.pollQr('qr-3')).toMatchObject({ ok: true, phase: 'ok' })
-      const authB = bili.loadAuth()
-      expect(authB).toMatchObject({
-        SESSDATA: 'sess_B',
-        bili_jct: '',
-        buvid3: '',
-        buvid4: '',
-        DedeUserID: '222222',
-        DedeUserID__ckMd5: '',
-        uname: '',
-      })
-      const cookieB = bili.getCookieHeader() ?? ''
-      expect(cookieB).toContain('SESSDATA=sess_B')
-      expect(cookieB).not.toContain('sess_A')
-      expect(cookieB).not.toContain('csrf_A')
-      expect(cookieB).not.toContain('b3_A')
-      expect(cookieB).not.toContain('b4_A')
-      expect(cookieB).not.toContain('111111')
-      // /nav probe for Account B also never sent Account A's cookies
-      expect(navCookiesSeen[navCookiesSeen.length - 1]).not.toContain('b3_A')
-      expect(navCookiesSeen[navCookiesSeen.length - 1]).not.toContain('sess_A')
-
-      // 4. Account C missing SESSDATA fails closed and never reuses Account B's SESSDATA
-      scenario = 'accountC_no_sessdata'
-      const missingRes = await bili.pollQr('qr-4')
-      expect(missingRes.ok).toBe(false)
-      expect(bili.loadAuth()?.DedeUserID).toBe('222222')
-      expect(bili.loadAuth()?.SESSDATA).toBe('sess_B')
-    } finally {
-      raw.close()
-    }
-  })
-
   it('P1 #4: partial multi-bubble and voice fallback send failure preserves outbound history, cooldown, daily cap, near-dup suppression, and video link log', async () => {
     const { raw, db } = createMemDb()
     try {
       let currentMs = Date.UTC(2025, 0, 15, 8, 0, 0)
       const memory = new QqMemoryAdapter(db)
       const stickers = new QqStickerVault(db)
-      const surf = new CompanionSurfLedger(db)
       const rateLimiter = new QqOutboundRateLimiter({ nowMs: () => currentMs })
       const ownerId = asQqUserId('10001')
       memory.bindVerifiedOwner(ownerId, 'Owner', currentMs)
@@ -579,7 +425,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       const pipeline = createQqTurnPipeline({
         memory,
         stickers,
-        surf,
         chat,
         voiceQueue: {
           synthesizeReply: async () => ({
@@ -698,7 +543,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       }
       const rOwner = await pipeline.processBatch([ownerMsg], resolveQqTurnPrincipal({ messages: [ownerMsg], verifiedOwnerQqId: ownerId }))
       expect(rOwner).toMatchObject({ action: 'replied', textSent: 1, voiceSent: 0, fallbackTextForVoice: 0 })
-      expect(surf.listRecentEntries(10).some(e => e.videoId === 'BV1xx411c7mD' && e.sharedToOwner)).toBe(true)
 
       // 6. If the very first bubble fails -> skipped with send_failed
       llmReplyText = '根本发不出去的消息'
@@ -714,7 +558,7 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
     }
   })
 
-  it('P1 #5: OneBotClient & withTurnSignal abort hung non-signal-aware getMessage, fetchPttText, getRecord, and fetchVideoLinkDigest promptly', async () => {
+  it('P1 #5: OneBotClient & withTurnSignal abort hung non-signal-aware getMessage, fetchPttText, and getRecord promptly', async () => {
     const { raw, db } = createMemDb()
     try {
       // 5a. QqOneBotClient.getMessage / fetchPttText / getRecord reject immediately on AbortSignal
@@ -749,7 +593,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       // 5b. TurnPipeline with non-signal-aware hung getMessage aborts promptly on cancelInFlight()
       const memory = new QqMemoryAdapter(db)
       const stickers = new QqStickerVault(db)
-      const surf = new CompanionSurfLedger(db)
       const ownerId = asQqUserId('10001')
       memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -769,7 +612,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       const pipeline = createQqTurnPipeline({
         memory,
         stickers,
-        surf,
         voiceQueue: {
           synthesizeReply: async () => ({
             ok: false, reason: 'empty-speakable', message: 'skip', textOnlyBlocks: [], stickerQueries: [],
@@ -837,49 +679,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       expect(Date.now() - t1).toBeLessThan(1_500)
       expect(pttSignal?.aborted).toBe(true)
 
-      // 5d. fetchVideoLinkDigest propagates AbortSignal (Bilibili & Douyin offscreen cleanup)
-      const acVideo = new AbortController()
-      let fetchSawSignal: AbortSignal | undefined
-      const biliAbortPromise = fetchVideoLinkDigest('https://www.bilibili.com/video/BV1xx411c7mD', {
-        signal: acVideo.signal,
-        resolveHostIps: async () => ['113.96.232.215'],
-        fetchImpl: (_url, init) => {
-          fetchSawSignal = init?.signal ?? undefined
-          return new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              const err = new Error('video fetch aborted')
-              err.name = 'AbortError'
-              reject(err)
-            }, { once: true })
-          })
-        },
-      })
-      await new Promise(r => setTimeout(r, 15))
-      acVideo.abort(new Error('VIDEO_ABORTED'))
-      await expect(biliAbortPromise).rejects.toThrow(/aborted|VIDEO_ABORTED/iu)
-      expect(fetchSawSignal?.aborted).toBe(true)
-
-      // Douyin offscreen driver disposes handle cleanly if aborted mid-readHtml
-      const acDouyin = new AbortController()
-      let offscreenDisposed = false
-      const douyinPromise = fetchVideoLinkDigest('https://www.douyin.com/video/7123456789012345678', {
-        signal: acDouyin.signal,
-        resolveHostIps: async () => ['113.96.232.215'],
-        fetchImpl: async () => new Response('<html>no data</html>', { status: 200 }),
-        offscreenDriver: {
-          async openIsolated() {
-            return {
-              readHtml: () => new Promise<string>(() => {}),
-              dispose: async () => { offscreenDisposed = true },
-            }
-          },
-        },
-      })
-      await new Promise(r => setTimeout(r, 20))
-      acDouyin.abort(new Error('DOUYIN_ABORTED'))
-      await expect(douyinPromise).rejects.toThrow('DOUYIN_ABORTED')
-      expect(offscreenDisposed).toBe(true)
-
       pipeline.dispose()
     } finally {
       raw.close()
@@ -938,70 +737,5 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
       executablePath: '',
       commandLine: '"C:\\Program Files\\Tencent\\QQNT\\QQ.exe" --foo',
     }, '')).toBe(true)
-  })
-
-  it('P2 #8: resolveDouyinViaOffscreenDriver handles late handle.dispose() rejection after abort with zero unhandledRejection', async () => {
-    const unhandled: unknown[] = []
-    const onUnhandled = (reason: unknown): void => {
-      unhandled.push(reason)
-    }
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    process.on('unhandledRejection', onUnhandled)
-    try {
-      type OffscreenHandle = Awaited<ReturnType<Parameters<typeof resolveDouyinViaOffscreenDriver>[1]['openIsolated']>>
-      let resolveOpen!: (handle: OffscreenHandle) => void
-      const ac = new AbortController()
-      const pending = resolveDouyinViaOffscreenDriver(
-        'https://www.douyin.com/video/7123456789012345678',
-        {
-          openIsolated: () => new Promise<OffscreenHandle>((resolve) => {
-            resolveOpen = resolve
-          }),
-        },
-        12_000,
-        ac.signal,
-      )
-
-      ac.abort(new Error('ABORT_DURING_OPEN'))
-      await expect(pending).rejects.toThrow('ABORT_DURING_OPEN')
-
-      let disposeInvoked = false
-      resolveOpen({
-        readHtml: async () => '',
-        dispose: async () => {
-          disposeInvoked = true
-          throw new Error('late dispose boom')
-        },
-      })
-      await new Promise(r => setTimeout(r, 25))
-
-      expect(disposeInvoked).toBe(true)
-      expect(unhandled).toEqual([])
-      expect(warnSpy).toHaveBeenCalledWith(
-        '[avenlo-qq] late Douyin offscreen handle dispose failed:',
-        expect.objectContaining({ message: 'late dispose boom' }),
-      )
-
-      // Also verify late openIsolated rejection after abort emits zero unhandledRejection
-      let rejectOpen!: (err: Error) => void
-      const ac2 = new AbortController()
-      const pending2 = resolveDouyinViaOffscreenDriver(
-        'https://www.douyin.com/video/7123456789012345678',
-        {
-          openIsolated: () => new Promise<OffscreenHandle>((_resolve, reject) => {
-            rejectOpen = reject
-          }),
-        },
-        12_000,
-        ac2.signal,
-      )
-      ac2.abort(new Error('ABORT_BEFORE_REJECT'))
-      await expect(pending2).rejects.toThrow('ABORT_BEFORE_REJECT')
-      rejectOpen(new Error('late open boom'))
-      await new Promise(r => setTimeout(r, 25))
-      expect(unhandled).toEqual([])
-    } finally {
-      process.off('unhandledRejection', onUnhandled)
-    }
   })
 })

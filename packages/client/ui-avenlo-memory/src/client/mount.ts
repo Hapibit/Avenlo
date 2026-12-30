@@ -21,6 +21,12 @@ import { MemoryEntry } from './MemoryEntry.tsx'
 import { readCompanionClip } from './companion-appearance.ts'
 import { LazyMemorySettingsPage } from './memory-lazy-panels.tsx'
 import { MemoryToolChip } from './MemoryToolChip.tsx'
+import {
+  MemoryTurnCapsule,
+  type MemoryTurnCapsuleHookFace,
+  type TurnCapsuleActivityView,
+  type TurnCapsuleMemoryItem,
+} from './MemoryTurnCapsule.tsx'
 import { MEMORY_TOOLVIEW_MAP } from './memory-toolviews.tsx'
 import { COMPANION_QQ_TOOLVIEW_MAP } from './companion-qq-toolviews.tsx'
 import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
@@ -40,7 +46,6 @@ import {
   callBestEffort,
   createLiveExpressionTracker,
   extractSessionMutedIds,
-  isVibePreset,
   logOptionalError,
   nonEmptyString,
   optionalCompanion,
@@ -66,8 +71,70 @@ export {
 
 export const inject = ['remote', 'slots', 'locale', 'resources', 'sessions']
 
-const PROACTIVE_SYNC_EVENT = 'avenlo:proactive-settings-sync'
 const MAX_SUBSCRIBE_RETRIES = 8
+
+function parseActivityItems(raw: unknown, kind: 'recalled' | 'captured'): readonly TurnCapsuleMemoryItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const items: TurnCapsuleMemoryItem[] = []
+  for (const entry of raw) {
+    if (!isPlainRecord(entry)) continue
+    const id = nonEmptyString(entry.id)
+    const summary = nonEmptyString(entry.summary)
+    if (id === undefined || summary === undefined) continue
+    items.push({ id, summary, kind })
+    if (items.length >= 8) break
+  }
+  return items.length > 0 ? items : undefined
+}
+
+function parseMemoryActivityView(raw: unknown): TurnCapsuleActivityView | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const recalledCount = typeof raw.recalledCount === 'number' && Number.isFinite(raw.recalledCount) && raw.recalledCount >= 0
+    ? Math.floor(raw.recalledCount)
+    : undefined
+  const writtenCount = typeof raw.writtenCount === 'number' && Number.isFinite(raw.writtenCount) && raw.writtenCount >= 0
+    ? Math.floor(raw.writtenCount)
+    : undefined
+  if (recalledCount === undefined || writtenCount === undefined) return undefined
+  const recentRecalled = parseActivityItems(raw.recentRecalled, 'recalled')
+  const recentCaptured = parseActivityItems(raw.recentCaptured, 'captured')
+  return {
+    recalledCount,
+    writtenCount,
+    ...(recentRecalled === undefined ? {} : { recentRecalled }),
+    ...(recentCaptured === undefined ? {} : { recentCaptured }),
+  }
+}
+
+function observeMemoryActivity(
+  ctx: Context,
+  sessionId: SessionId,
+): MemoryTurnCapsuleHookFace['hooks']['memoryActivity'] {
+  const list = (ctx.sessions as { readonly list?: { getSnapshot(): unknown; subscribe(listener: () => void): () => void } }).list
+  if (list === undefined || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') {
+    return { getSnapshot: () => undefined, subscribe: () => () => {} }
+  }
+  let cachedRaw: unknown
+  let cachedView: TurnCapsuleActivityView | undefined
+  return {
+    getSnapshot: () => {
+      const snap = list.getSnapshot()
+      const bySession = isPlainRecord(snap) && isPlainRecord(snap.projectionsBySession)
+        ? snap.projectionsBySession[sessionId]
+        : undefined
+      const values = isPlainRecord(bySession) && isPlainRecord(bySession.values)
+        ? bySession.values
+        : undefined
+      const raw = values?.avenloMemoryActivity
+      if (raw !== cachedRaw) {
+        cachedRaw = raw
+        cachedView = parseMemoryActivityView(raw)
+      }
+      return cachedView
+    },
+    subscribe: listener => list.subscribe(listener),
+  }
+}
 
 function isSignalActive(signal: AbortSignal): boolean {
   return !signal.aborted
@@ -106,10 +173,44 @@ type CompanionRemoteWithPanic = Omit<Context['remote']['avenloCompanion'], 'pani
   panicSilence?: (signal?: AbortSignal) => Promise<RemoteResult<{ silent: boolean }>>
 }
 
+const COMPANION_PACKAGE = '@deepseek-ai/dsh-avenlo-companion'
+const TOKEN_USAGE_SUBPATH = '@deepseek-ai/dsh-avenlo-companion/token-usage'
+const TOKEN_USAGE_NAMESPACE = 'avenloTokenUsage'
+const QQ_PACKAGE = '@deepseek-ai/dsh-avenlo-qq'
+
+async function readEnabledHostModules(ctx: Context): Promise<ReadonlySet<string> | undefined> {
+  const inventory = optionalService(ctx, 'remote:pluginInventory')
+  if (inventory === undefined || getOptionalMethod(inventory, 'list') === undefined) {
+    return undefined
+  }
+  try {
+    const raw = await callOptionalMethod(inventory, 'list')
+    const snapshot = unwrapDynamicReply(raw)
+    if (!isPlainRecord(snapshot) || !Array.isArray(snapshot.entries)) {
+      ctx.logger.warn('Avenlo plugin inventory returned an unexpected payload; skipping optional companion and QQ Remotes')
+      return new Set<string>()
+    }
+    const enabled = new Set<string>()
+    for (const entry of snapshot.entries) {
+      if (!isPlainRecord(entry)) continue
+      const moduleName = nonEmptyString(entry.moduleName)
+      if (moduleName === undefined) continue
+      if (entry.enabled === true && entry.fiberPhase !== 'failed' && entry.fiberPhase !== 'unloading') {
+        enabled.add(moduleName)
+      }
+    }
+    return enabled
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'pluginInventory.list', error)
+    ctx.logger.warn('Avenlo plugin inventory could not be read; skipping optional companion and QQ Remotes')
+    return new Set<string>()
+  }
+}
+
 /**
- * Install memory entry points even when the optional companion Remote is unavailable.
+ * Install memory entry points even when the optional companion or QQ Remotes are unavailable.
  * @param ctx - Client context.
- * @param contributions - Required memory Remote followed by the optional companion Remote.
+ * @param contributions - Required memory Remote followed by optional companion and QQ Remotes.
  * @param qqAssembly - Optional QQ domain bridge and pane assembled at the package entry.
  * @returns the complete reverse-order withdrawal.
  */
@@ -121,14 +222,36 @@ export async function mountMemoryUi(
   const remotes: (() => void | Promise<void>)[] = []
   const disposeRemotes = async (): Promise<void> => { for (const dispose of [...remotes].reverse()) await dispose() }
   try {
+    const enabledModules = await readEnabledHostModules(ctx)
+    const selectContribution = (
+      contribution: TypertRemoteContribution,
+      index: number,
+    ): TypertRemoteContribution | undefined => {
+      if (index === 0 || enabledModules === undefined) return contribution
+      if (contribution.package === COMPANION_PACKAGE) {
+        if (enabledModules.has(COMPANION_PACKAGE)) return contribution
+        if (!enabledModules.has(TOKEN_USAGE_SUBPATH)) return undefined
+        const usageDescriptors = contribution.descriptors.filter(d => d.namespace === TOKEN_USAGE_NAMESPACE)
+        return usageDescriptors.length > 0
+          ? { package: contribution.package, descriptors: usageDescriptors }
+          : undefined
+      }
+      if (contribution.package === QQ_PACKAGE) return enabledModules.has(QQ_PACKAGE) ? contribution : undefined
+      return contribution
+    }
+    let qqMounted = enabledModules === undefined || enabledModules.has(QQ_PACKAGE)
     for (const [index, contribution] of contributions.entries()) {
-      try { remotes.push(await ctx.remote.$mount(contribution)) }
+      const selected = selectContribution(contribution, index)
+      if (selected === undefined) continue
+      try { remotes.push(await ctx.remote.$mount(selected)) }
       catch (error) {
         if (index === 0) throw error
-        ctx.logger.warn('Avenlo companion Remote could not be mounted')
+        if (contribution.package === QQ_PACKAGE) qqMounted = false
+        ctx.logger.warn(`Avenlo optional Remote (${contribution.package}) could not be mounted`)
       }
     }
-    const ui = ctx.inject(['remote:avenloMemory'], (inner) => { registerUi(inner, qqAssembly) })
+    const effectiveQqAssembly = qqMounted ? qqAssembly : undefined
+    const ui = ctx.inject(['remote:avenloMemory'], (inner) => { registerUi(inner, effectiveQqAssembly) })
     try { await ui } catch (error) { await ui.dispose(); throw error }
     return async () => { await ui.dispose(); await disposeRemotes() }
   } catch (error) {
@@ -315,7 +438,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   }, CompanionPage))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: COMPANION_PANEL_ID, order: 20, locale: NS,
-    label: () => optionalCompanion(ctx) === undefined ? t('title') : t('companionNavigation'),
+    label: () => optionalCompanion(ctx) === undefined ? t('memoryNavigation') : t('companionNavigation'),
   }, CompanionIcon))
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities', id: 'avenlo-memory-entry', order: -6, locale: NS,
@@ -351,6 +474,27 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     const nextMuted = serverMuted ?? currentMuted.filter(id => id !== targetId)
     liveExpression.update({ mutedIds: nextMuted }, sessionId)
   }
+  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+    name: 'conversation.composer.dock',
+    id: 'avenlo-memory-turn-capsule',
+    order: 2,
+    locale: NS,
+    inject: (sessionId: SessionId) => ({
+      sessionId,
+      hooks: { memoryActivity: observeMemoryActivity(ctx, sessionId) },
+      onCorrect: async (id: string, text: string, signal: AbortSignal) => {
+        unwrapDynamicReply(await ctx.remote.avenloMemory.correct(sessionId, id as MemoryId, text, undefined, signal))
+      },
+      onRevert: async (id: string, kind: 'recalled' | 'captured', signal: AbortSignal) => {
+        if (kind === 'captured' && getOptionalMethod(ctx.remote.avenloMemory, 'revertWrite') !== undefined) {
+          await undoMemoryWrite(sessionId, id, signal)
+          return
+        }
+        unwrapDynamicReply(await ctx.remote.avenloMemory.forget(sessionId, [id as MemoryId], signal))
+      },
+      onMuteForSession: (id: string, signal: AbortSignal) => muteMemoryForSession(sessionId, id, signal),
+    }),
+  }, MemoryTurnCapsule))
   const openMemoryPanel = (sessionId: SessionId): void => {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent('avenlo:open-memory-entry', { detail: { sessionId, open: true } }))
@@ -497,7 +641,6 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     }
   })
   ctx.effect(() => {
-    const syncAbort = new AbortController()
     const isEditableElement = (el: Element | null): boolean =>
       el !== null && (
         Boolean(el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
@@ -516,30 +659,14 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       }
     }
     const onCustomToggle = (event: Event) => { handlePanicToggleEvent(event, panic) }
-    const onProactiveSyncEvent = (event: Event) => {
-      const detail = (event as CustomEvent<Record<string, unknown> | null | undefined>).detail
-      if (!isPlainRecord(detail)) return
-      if (isVibePreset(detail.vibePreset)) {
-        callBestEffort(ctx.logger, 'companion.setVibePreset', optionalCompanion(ctx), 'setVibePreset', syncAbort.signal, detail.vibePreset, syncAbort.signal)
-      }
-      if (typeof detail.ambientSightEnabled === 'boolean') {
-        callBestEffort(ctx.logger, 'avenloObservation.setAmbientEnabled', optionalService(ctx, 'remote:avenloObservation'), 'setAmbientEnabled', syncAbort.signal, detail.ambientSightEnabled, syncAbort.signal)
-      }
-      if (detail.source !== 'pet-settings') {
-        callBestEffort(ctx.logger, 'avenloPet.setProactiveSettings', optionalService(ctx, 'remote:avenloPet'), 'setProactiveSettings', syncAbort.signal, detail, syncAbort.signal)
-      }
-    }
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onKeyDown)
       window.addEventListener(PANIC_TOGGLE_EVENT, onCustomToggle)
-      window.addEventListener(PROACTIVE_SYNC_EVENT, onProactiveSyncEvent)
     }
     return () => {
-      syncAbort.abort()
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onKeyDown)
         window.removeEventListener(PANIC_TOGGLE_EVENT, onCustomToggle)
-        window.removeEventListener(PROACTIVE_SYNC_EVENT, onProactiveSyncEvent)
       }
       panic.dispose()
     }

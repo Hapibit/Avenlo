@@ -1281,7 +1281,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     }
   })
 
-  it('degrades to WorkspaceSelection on structured knowledge/libraries-unsupported error and recovers on reset or engine change', async () => {
+  it('degrades on knowledge/libraries-unsupported and recovers on reset or libraries change', async () => {
     const libId = '11111111-1111-4111-8111-111111111111'
     const sessionId = SessionId('unsupported-backend-session')
     const unsupportedError = new RemoteError('knowledge/libraries-unsupported', 'Codfish backend does not support libraries', {})
@@ -1368,10 +1368,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
 
     const profileStore = createSnapshotStore({
       status: 'ready' as const,
-      value: {
-        embeddingMode: 'lexical',
-        ragflow: { endpoint: 'http://127.0.0.1:9380', workspaceDatasets: { 'ws-alpha': 'ds-alpha' } },
-      } satisfies KnowledgeProfileConfig,
+      value: { embeddingMode: 'lexical' } satisfies KnowledgeProfileConfig,
       base: {},
       user: { embeddingMode: 'lexical' },
       writable: true,
@@ -1388,49 +1385,41 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       set: vi.fn(),
       unset: vi.fn(),
     }
-    let ragflowConnActive = false
-    const ragflow = {
-      profile,
-      connection: vi.fn(async () => ({
-        active: ragflowConnActive,
-        endpoint: 'http://127.0.0.1:9380',
-        keyConfigured: true,
-      })),
-      setKey: vi.fn(async () => true),
-      create: vi.fn(async () => 'ds-new'),
-    }
     const embedding = createEmbeddingSettings(profile)
     root = createRoot(container)
+    const renderSettings = (nextLibraries: KnowledgeLibraryActions) => act(async () => {
+      root?.render(
+        <KnowledgeSettings
+          t={formatZh}
+          useSettingsSession={select => select(sessionId)}
+          useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
+          libraries={nextLibraries}
+          subscribeReset={subscribeReset}
+          workspaceStatus={workspaceStatus}
+          workspaceFiles={workspaceFiles}
+          uploadWorkspaceFile={vi.fn()}
+          syncWorkspace={vi.fn()}
+          searchWorkspaceIndex={vi.fn()}
+          embedding={embedding.actions}
+          useEmbeddingSettings={selector => selector(useSyncExternalStore(
+            listener => embedding.store.subscribe(listener),
+            () => embedding.store.getSnapshot(),
+          ))}
+        />,
+      )
+    })
     try {
-      await act(async () => {
-        root?.render(
-          <KnowledgeSettings
-            t={formatZh}
-            useSettingsSession={select => select(sessionId)}
-            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
-            libraries={libraries}
-            ragflow={ragflow}
-            subscribeReset={subscribeReset}
-            workspaceStatus={workspaceStatus}
-            workspaceFiles={workspaceFiles}
-            uploadWorkspaceFile={vi.fn()}
-            syncWorkspace={vi.fn()}
-            searchWorkspaceIndex={vi.fn()}
-            embedding={embedding.actions}
-            useEmbeddingSettings={selector => selector(useSyncExternalStore(
-              listener => embedding.store.subscribe(listener),
-              () => embedding.store.getSnapshot(),
-            ))}
-          />,
-        )
-      })
+      await renderSettings(libraries)
       await vi.waitFor(() => {
         expect(container.textContent).toContain('codfish-fallback.md')
       })
       expect(workspaceStatus).toHaveBeenCalledWith('ws-alpha', expect.any(AbortSignal))
       expect(container.textContent).not.toContain(zh.librariesShelfTitle)
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
 
-      // 1. Recovery via subscribeReset once backend switches to RAGLite.
+      // 1. Recovery via subscribeReset once backend supports libraries again.
       supported = true
       await act(async () => {
         for (const listener of resetListeners) listener()
@@ -1440,42 +1429,20 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
         expect(container.textContent).toContain('.avenlo/knowledge/recovered.md')
       })
 
-      // 2. Recovery via engine settings change (onBackendChanged from RagflowSettings) while degraded in WorkspaceSelection.
+      // 2. Degrade again on reset, then recover via a new libraries backend reference without RagflowSettings.
       supported = false
-      ragflowConnActive = true
       await act(async () => {
-        root?.render(
-          <KnowledgeSettings
-            t={formatZh}
-            useSettingsSession={select => select(sessionId)}
-            useWorkspaces={select => select(workspacesFor(sessionId, '/repo/alpha', 'ws-alpha'))}
-            libraries={libraries}
-            ragflow={{ ...ragflow }}
-            subscribeReset={subscribeReset}
-            workspaceStatus={workspaceStatus}
-            workspaceFiles={workspaceFiles}
-            uploadWorkspaceFile={vi.fn()}
-            syncWorkspace={vi.fn()}
-            searchWorkspaceIndex={vi.fn()}
-            embedding={embedding.actions}
-            useEmbeddingSettings={selector => selector(useSyncExternalStore(
-              listener => embedding.store.subscribe(listener),
-              () => embedding.store.getSnapshot(),
-            ))}
-          />,
-        )
+        for (const listener of resetListeners) listener()
       })
       await vi.waitFor(() => {
-        expect(container.textContent).toContain(zh.ragflowDisableButton)
+        expect(container.textContent).toContain('codfish-fallback.md')
       })
+      expect(container.textContent).not.toContain(zh.librariesShelfTitle)
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+
       supported = true
-      ragflowConnActive = false
-      const disableBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableButton)
-      assert(disableBtn)
-      await act(async () => { disableBtn.click() })
-      const confirmDisableBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ragflowDisableConfirm)
-      assert(confirmDisableBtn)
-      await act(async () => { confirmDisableBtn.click() })
+      await renderSettings({ ...libraries })
       await vi.waitFor(() => {
         expect(container.textContent).toContain(zh.librariesShelfTitle)
         expect(container.textContent).toContain('.avenlo/knowledge/recovered.md')
@@ -1766,7 +1733,7 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     }
   })
 
-  it('keeps controlled workspace identity unified across WorkspaceScopeSection remounts (ragflowActive toggle and reset)', async () => {
+  it('keeps controlled workspace identity unified across WorkspaceScopeSection remounts (libraries toggle and reset)', async () => {
     const wsAlpha = brandString<WorkspaceId>('ws-alpha')
     const wsBeta = brandString<WorkspaceId>('ws-beta')
     const sessAlpha = SessionId('sess-alpha-controlled')
@@ -1868,10 +1835,6 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       value: {
         embeddingMode: 'bailian',
         bailianEmbedding: { region: 'beijing', model: 'text-embedding-v4', workspaceIds: [wsBeta] },
-        ragflow: {
-          endpoint: 'http://127.0.0.1:9380',
-          workspaceDatasets: { [wsAlpha]: 'ds-alpha', [wsBeta]: 'ds-beta' },
-        },
       } satisfies KnowledgeProfileConfig,
       base: {},
       user: {
@@ -1892,58 +1855,45 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       set: vi.fn(),
       unset: vi.fn(),
     }
-    const ragflow = {
-      profile,
-      connection: vi.fn(async () => ({
-        active: true,
-        endpoint: 'http://127.0.0.1:9380',
-        keyConfigured: true,
-      })),
-      setKey: vi.fn(async () => true),
-      create: vi.fn(async () => 'ds-created'),
-    }
     const embedding = createEmbeddingSettings(profile)
     const backfillHint = formatZh('embeddingBackfillHint', { count: 1 })
     root = createRoot(container)
+    const renderSettings = (nextLibraries?: KnowledgeLibraryActions) => act(async () => {
+      root?.render(
+        <KnowledgeSettings
+          t={formatZh}
+          useSettingsSession={select => select(sessAlpha)}
+          useWorkspaces={select => select(twoWorkspaces)}
+          {...(nextLibraries === undefined ? {} : { libraries: nextLibraries })}
+          subscribeReset={subscribeReset}
+          workspaceStatus={workspaceStatus}
+          workspaceFiles={vi.fn(async () => ({ total: 0, offset: 0, undocumentedOversizedCount: 0, items: [] }))}
+          uploadWorkspaceFile={vi.fn()}
+          syncWorkspace={vi.fn()}
+          searchWorkspaceIndex={vi.fn()}
+          embedding={embedding.actions}
+          useEmbeddingSettings={selector => selector(useSyncExternalStore(
+            listener => embedding.store.subscribe(listener),
+            () => embedding.store.getSnapshot(),
+          ))}
+        />,
+      )
+    })
     try {
-      await act(async () => {
-        root?.render(
-          <KnowledgeSettings
-            t={formatZh}
-            useSettingsSession={select => select(sessAlpha)}
-            useWorkspaces={select => select(twoWorkspaces)}
-            libraries={libraries}
-            ragflow={ragflow}
-            subscribeReset={subscribeReset}
-            workspaceStatus={workspaceStatus}
-            workspaceFiles={vi.fn(async () => ({ total: 0, offset: 0, undocumentedOversizedCount: 0, items: [] }))}
-            uploadWorkspaceFile={vi.fn()}
-            syncWorkspace={vi.fn()}
-            searchWorkspaceIndex={vi.fn()}
-            embedding={embedding.actions}
-            useEmbeddingSettings={selector => selector(useSyncExternalStore(
-              listener => embedding.store.subscribe(listener),
-              () => embedding.store.getSnapshot(),
-            ))}
-          />,
-        )
-      })
-      // Disable active RAGFlow once so WorkspaceScopeSection mounts and reconnect button stays available.
-      await vi.waitFor(() => {
-        expect(container.textContent).toContain(zh.ragflowDisableButton)
-      })
       const clickButton = async (label: string) => {
         const btn = [...container.querySelectorAll('button')].find(item => item.textContent === label)
         assert(btn, `Expected button "${label}"`)
         await act(async () => { btn.click() })
       }
-      await clickButton(zh.ragflowDisableButton)
-      await clickButton(zh.ragflowDisableConfirm)
+      await renderSettings(libraries)
       await vi.waitFor(() => {
         expect(container.textContent).toContain('.avenlo/knowledge/shared-doc.md')
       })
       expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsAlpha)
       expect(container.textContent).not.toContain(backfillHint)
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
 
       // Switch workspace dropdown from ws-alpha -> ws-beta.
       const wsSelect = container.querySelector<HTMLButtonElement>('#knowledge-workspace-select')
@@ -1958,22 +1908,19 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       })
       expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
 
-      // Unmount WorkspaceScopeSection via ragflowActive = true (Reconnect RAGFlow).
-      await clickButton(zh.ragflowReconnectButton)
+      // Unmount WorkspaceScopeSection by dropping libraries (renders WorkspaceSelection without external RagflowSettings).
+      await renderSettings(undefined)
       await vi.waitFor(() => {
-        expect(container.textContent).toContain(zh.ragflowDisableButton)
+        expect(workspaceStatus).toHaveBeenLastCalledWith(wsBeta, expect.any(AbortSignal))
       })
       expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
-      expect(workspaceStatus).toHaveBeenLastCalledWith(wsBeta, expect.any(AbortSignal))
-      const ragflowSection = container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)
-      assert(ragflowSection)
-      const ragflowDatasetInput = ragflowSection.querySelector<HTMLInputElement>('input[type="text"]')
-      expect(ragflowDatasetInput?.value).toBe('ds-beta')
+      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
+      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
+      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
 
-      // Remount WorkspaceScopeSection via ragflowActive = false (Disable RAGFlow again).
+      // Remount WorkspaceScopeSection by restoring libraries.
       workspaceLibraries.mockClear()
-      await clickButton(zh.ragflowDisableButton)
-      await clickButton(zh.ragflowDisableConfirm)
+      await renderSettings(libraries)
       await vi.waitFor(() => {
         expect(container.textContent).toContain(zh.librariesShelfTitle)
         expect(container.textContent).toContain(backfillHint)

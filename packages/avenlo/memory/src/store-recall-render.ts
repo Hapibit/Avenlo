@@ -36,6 +36,8 @@ import type { MemoryUsageTracker } from './store-usage.ts'
 import type { MemoryId, MemoryPreference, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
 
 const EMPTY_SEQ_SET: ReadonlySet<number> = new Set()
+const LOCAL_PRE_STEP_RECALL_TIMEOUT_MS = 120
+const REMOTE_PRE_STEP_RECALL_TIMEOUT_MS = 1500
 
 /** 稳定上下文缓存键与渲染回调参数。 */
 export interface StableContextCacheParams {
@@ -91,7 +93,7 @@ export interface RenderRecalledAsyncBase {
   readonly signal?: AbortSignal
   readonly excludeTexts?: ReadonlySet<string>
   readonly coreIds: ReadonlySet<MemoryId>
-  readonly embeddingMode: ResolvedMemoryEmbedding['mode']
+  readonly embeddingMode: ResolvedMemoryEmbedding['mode'] | 'builtin-local'
   readonly recallStrategy?: MemoryRecallStrategy
   readonly preferences: readonly MemoryPreference[]
   readonly usageTracker: MemoryUsageTracker
@@ -403,7 +405,10 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
   const maxHits = Math.min(limit, domainKnobs.recommendedLimit, 5)
   const relativeNoiseRatio = Math.max(0.12, Math.min(0.45, domainKnobs.lexicalNoiseRatio * 0.66))
   const candidateLimit = Math.min(20, Math.max(maxHits * 4, 16))
-  const timeoutSignal = AbortSignal.timeout(1500)
+  const timeoutMs = embeddingMode === 'local' || embeddingMode === 'builtin-local'
+    ? LOCAL_PRE_STEP_RECALL_TIMEOUT_MS
+    : REMOTE_PRE_STEP_RECALL_TIMEOUT_MS
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
   const combinedSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
   try {
     const outcome = await recallReadOnly(cleaned, candidateLimit, combinedSignal)

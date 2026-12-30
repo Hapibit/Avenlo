@@ -59,7 +59,7 @@ export const AUTO_SPILL_DIR_PREFIX = 'dsh-tool-spill-'
 /** Default age cutoff (24 hours) for sweeping orphaned ephemeral auto-spill directories. */
 export const DEFAULT_AUTO_SPILL_TTL_MS = 24 * 60 * 60 * 1000
 
-/** Default tool names and prefixes protected from aged observation masking (memory, goal, todo, plan, search, GUI observation). */
+/** Default tool names and prefixes protected from aged observation masking (memory, goal, todo, plan, GUI observation). */
 export const DEFAULT_PROTECTED_AGED_TOOL_NAMES: readonly string[] = deepFreeze([
   'avenlo_memory_*',
   'avenlo_observe_*',
@@ -70,7 +70,6 @@ export const DEFAULT_PROTECTED_AGED_TOOL_NAMES: readonly string[] = deepFreeze([
   'update_goal',
   'todo_write',
   'exit_plan_mode',
-  'avenlo_tools_search',
 ])
 
 /** Tool-name prefixes whose payloads MUST remain RAM-only and NEVER spill to disk. */

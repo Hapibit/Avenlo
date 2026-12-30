@@ -199,8 +199,8 @@ describe('core-db durable read fail-closed and zero-disk-write contracts', () =>
       coreDbExtra.close()
     }
 
-    // 6. Missing any of the 4 non-SELECTed sibling tables (cues, tombstones, ripple_dismissals, ops) must still fail closed.
-    for (const missingTable of ['memory_cues', 'memory_tombstones', 'memory_ripple_dismissals', 'memory_ops'] as const) {
+    // 6. Missing any of the 3 non-SELECTed sibling tables (cues, tombstones, ops) must still fail closed.
+    for (const missingTable of ['memory_cues', 'memory_tombstones', 'memory_ops'] as const) {
       const dirMissingSibling = await mkdtemp(join(tmpdir(), `avenlo-core-no-${missingTable}-`))
       dirs.push(dirMissingSibling)
       const dbMissing = new DatabaseSync(resolveCoreDbPath(dirMissingSibling))

@@ -176,7 +176,6 @@ describe('UI, polarity, layout and copy regressions', () => {
     }
 
     const heroView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} initialSnapshot={heroSnapshot} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }))
     const heroValues = [
       screen.getByRole('meter', { name: '饱腹度' }).getAttribute('aria-valuenow'),
       screen.getByRole('meter', { name: '水分' }).getAttribute('aria-valuenow'),
@@ -217,7 +216,6 @@ describe('UI, polarity, layout and copy regressions', () => {
 
   it('honestly disables auto-diary switch in CompanionLifeHero when no scheduler is wired', () => {
     render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
-    fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
     const switchBtn = screen.getByRole('switch', { name: zh.heroAutoDreamUnavailableTitle })
     expect(switchBtn.getAttribute('aria-checked')).toBe('false')
     expect(switchBtn).toHaveProperty('disabled', true)
@@ -596,7 +594,7 @@ describe('UI, polarity, layout and copy regressions', () => {
     view.unmount()
   })
 
-  it('keeps the growth/vitals overview panel collapsed by default on desktop and mobile viewports', () => {
+  it('shows the growth/vitals overview section directly without nested disclosures on desktop and mobile viewports', () => {
     const originalMatchMedia = window.matchMedia
     try {
       Object.defineProperty(window, 'matchMedia', {
@@ -615,9 +613,12 @@ describe('UI, polarity, layout and copy regressions', () => {
       })
 
       const desktopView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
-      const growthBtn = screen.getByRole('button', { name: zh.heroGrowthProgressSummary })
-      expect(growthBtn.getAttribute('aria-expanded')).toBe('false')
-      expect(desktopView.container.querySelector('[data-expanded="false"]')).not.toBeNull()
+      const desktopGrowth = desktopView.container.querySelector<HTMLElement>('[data-avenlo-growth-details]')
+      expect(desktopGrowth).not.toBeNull()
+      expect(within(desktopGrowth!).getByRole('heading', { name: zh.heroGrowthProgressSummary, level: 3 })).toBeTruthy()
+      expect(within(desktopGrowth!).getByRole('meter', { name: zh.heroVitalSatiety })).toBeTruthy()
+      expect(desktopView.container.querySelectorAll('[aria-expanded]')).toHaveLength(0)
+      expect(desktopView.container.querySelector('[data-expanded]')).toBeNull()
       desktopView.unmount()
 
       Object.defineProperty(window, 'matchMedia', {
@@ -636,8 +637,12 @@ describe('UI, polarity, layout and copy regressions', () => {
       })
 
       const mobileView = render(<CompanionLifeHero t={t} persona={basePersona} current={baseCurrent} />)
-      expect(screen.getByRole('button', { name: zh.heroGrowthProgressSummary }).getAttribute('aria-expanded')).toBe('false')
-      expect(mobileView.container.querySelector('[data-expanded="false"]')).not.toBeNull()
+      const mobileGrowth = mobileView.container.querySelector<HTMLElement>('[data-avenlo-growth-details]')
+      expect(mobileGrowth).not.toBeNull()
+      expect(within(mobileGrowth!).getByRole('heading', { name: zh.heroGrowthProgressSummary, level: 3 })).toBeTruthy()
+      expect(within(mobileGrowth!).getByRole('meter', { name: zh.heroVitalSatiety })).toBeTruthy()
+      expect(mobileView.container.querySelectorAll('[aria-expanded]')).toHaveLength(0)
+      expect(mobileView.container.querySelector('[data-expanded]')).toBeNull()
       mobileView.unmount()
     } finally {
       Object.defineProperty(window, 'matchMedia', {

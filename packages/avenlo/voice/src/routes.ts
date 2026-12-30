@@ -328,13 +328,28 @@ export function registerLiveVoiceRoutes(
       const stored = await readStoredProviderConfig()
       const searchParams = new URL(req.url ?? '/', 'http://x').searchParams
       if (searchParams.get('skydive') === '1') {
-        // Check single-model Skydive (`qwen3.8-omni-flash` + streaming ASR/TTS) prerequisites locally.
+        // Check configured voice provider prerequisites locally without hard-locking Skydive to a single vendor.
         const kind = stored.provider ?? 'aliyun'
-        const resolvedAliyun = kind === 'aliyun' ? await resolveAliyunConfigFor(webCtx, process.env, stored) : undefined
-        const issue = kind === 'aliyun' && resolvedAliyun !== undefined
-          ? (aliyunConfigError(resolvedAliyun, 'omni')
-            ?? (canUseSkydiveOmniLlmConfig(resolvedAliyun) ? undefined : voiceConnectionError('WORKSPACE_ID_REQUIRED')))
-          : voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
+        if (kind === 'openai-compatible') {
+          const openai = await openAiCompatibleProviderState(webCtx, stored)
+          json(res, 200, {
+            skydive: true,
+            ready: openai.ready,
+            webrtc: false,
+            voices: [],
+            defaultVoice: openai.voiceId,
+            provider: {
+              kind,
+              ready: openai.ready,
+              ...(openai.error !== undefined ? { error: openai.error } : {}),
+              ...(openai.errorCode !== undefined ? { errorCode: openai.errorCode } : {}),
+            },
+          })
+          return
+        }
+        const resolvedAliyun = await resolveAliyunConfigFor(webCtx, process.env, stored)
+        const issue = aliyunConfigError(resolvedAliyun, 'omni')
+          ?? (canUseSkydiveOmniLlmConfig(resolvedAliyun) ? undefined : voiceConnectionError('WORKSPACE_ID_REQUIRED'))
         const ready = issue === undefined
         const webrtc = false
         json(res, 200, {

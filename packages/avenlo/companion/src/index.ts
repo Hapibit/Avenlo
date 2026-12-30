@@ -179,7 +179,10 @@ export type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts
 export type { ExpressionContextOptions, ExpressionSnapshotInput } from './context.ts'
 export type { LifeCommand, LifeOverview, BodyUpdate, BodyAction, BodyActionOutcome, BodyOverview, CompanionLifestyleView } from './types.ts'
 /** Companion部署可配置的状态和成长上限。 */
-export type Config = CompanionLimits
+export type Config = CompanionLimits & {
+  /** 是否在会话启动前启用伴侣运行时（默认 `true`；设为 `false` 时零存储、零定时器、零工具注册）。 */
+  readonly enabled?: boolean
+}
 export { CompanionUiRemote } from './remote.ts'
 export type {
   CompanionContextCacheOptions,
@@ -212,6 +215,7 @@ export type {
 export type * from './super-agent-governance.ts'
 /** Companion部署可配置的状态和成长上限。 */
 export const Config: z<Config> = z.object({
+  enabled: z.boolean().default(true),
   maxSnapshotBytes: z.number().step(1).min(512).max(16_384).default(16_384),
   maxGrowthEntries: z.number().step(1).min(1).max(30).default(12),
   maxVisibleGrowthEntries: z.number().step(1).min(1).max(12).default(8),
@@ -221,12 +225,17 @@ export const inject = ['pluginState', 'systemPrompt']
 
 /** 打开唯一的人设拥有者，并为领取中的任务注册动态上下文。 */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
+  if (config.enabled === false) {
+    ctx.logger.debug('avenlo-companion: disabled by config; skipping store, timers, and tool registration')
+    return
+  }
+  const { enabled: _enabled, ...limits } = config
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort(new Error('avenlo-companion disposed')) })
   const governance = installSuperAgentGovernance(ctx)
   const coreDbPath = dshHomePath('avenlo', 'avenlo-core.sqlite')
   const sharedCoreDb = readCoreDbPort(ctx)
-  const store = await CompanionStore.open(coreDbPath, config, sharedCoreDb === undefined ? undefined : { coreDb: sharedCoreDb })
+  const store = await CompanionStore.open(coreDbPath, limits, sharedCoreDb === undefined ? undefined : { coreDb: sharedCoreDb })
   store.setPromiseFulfilledListener((info) => {
     try {
       ctx.emit('avenlo/promise-fulfilled', info)

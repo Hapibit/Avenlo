@@ -8,12 +8,10 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
       html: '<div title=x\u00A0a="><img src=\'https://evil.example/beacon.png\' onerror=\'alert(1)\'><svg><foreignObject>boom</foreignObject></svg><div b=">ok</div>',
     })).toThrow('离线沙箱')
 
-    const stripped = prepareExplainWidgetMeta({
-      title: 'NBSP Event Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'NBSP Event Reject',
       html: '<div title=x\u00A0a="><button onclick="alert(1)">Step</button><div b=">ok</div>',
-    })
-    expect(stripped.html).not.toMatch(/onclick=/iu)
-    expect(stripped.html).toContain('<button>Step</button>')
+    })).toThrow(/禁止使用内联事件处理器属性.*onclick.*addEventListener/su)
   })
 
   it('blocks nameless equals (</div ="> and </div /=">) tag-close desync vectors', () => {
@@ -79,22 +77,20 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
     expect(headRes.html).toContain('<style>.ok{color:green}</style>')
     expect(headRes.html).toContain('<div>Body</div>')
 
-    const tightAttr = prepareExplainWidgetMeta({
-      title: 'Tight Attribute Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'Tight Attribute Event Reject',
       html: '<div onclick="alert(1)"id="panel">Safe</div>',
-    })
-    expect(tightAttr.html).toBe('<div id="panel">Safe</div>')
+    })).toThrow(/禁止使用内联事件处理器属性.*onclick.*addEventListener/su)
   })
 
   it('handles RCDATA/RAWTEXT blocks, foreign <script> comments, and SVG/MathML integration-point CDATA breakouts', () => {
     // P0-1: Allowed body RCDATA/RAWTEXT blocks (<textarea>, <title>, <noscript>) scan directly to matching end tag,
     // while legacy mXSS rawtext tags (<xmp>, <noembed>, <noframes>, <plaintext>) fail closed in body fragments.
     for (const tag of ['textarea', 'title', 'noscript']) {
-      const stripped = prepareExplainWidgetMeta({
+      expect(() => prepareExplainWidgetMeta({
         title: `RCDATA ${tag}`,
         html: `<${tag}><!--</${tag}><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">--></${tag}>`,
-      })
-      expect(stripped.html).not.toMatch(/onerror=/iu)
+      }), tag).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
     }
     for (const legacyTag of ['xmp', 'noembed', 'noframes', 'plaintext']) {
       expect(() => prepareExplainWidgetMeta({
@@ -105,11 +101,10 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
 
     // P0-1: Foreign <svg><script> / <math><script> must scan to </script> without entering HTML comment state.
     for (const root of ['svg', 'math']) {
-      const stripped = prepareExplainWidgetMeta({
+      expect(() => prepareExplainWidgetMeta({
         title: `Foreign script ${root}`,
         html: `<${root}><script><!--</script><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">--></script></${root}>`,
-      })
-      expect(stripped.html).not.toMatch(/onerror=/iu)
+      }), root).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
     }
 
     // P0-2: SVG/MathML HTML integration points, HTML5 breakout tags, mismatched close, and bogus CDATA comments.
@@ -124,17 +119,15 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
       '<svg><math></svg><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]>',
     ]
     for (const html of cdataVectors) {
-      const cleaned = prepareExplainWidgetMeta({ title: 'CDATA Breakout', html })
-      expect(cleaned.html).not.toMatch(/onerror=/iu)
+      expect(() => prepareExplainWidgetMeta({ title: 'CDATA Breakout', html }), html)
+        .toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
     }
 
     // Document wrapper path must also handle RCDATA and integration-point CDATA safely.
-    const wrapped = prepareExplainWidgetMeta({
+    expect(() => prepareExplainWidgetMeta({
       title: 'Wrapped RCDATA & CDATA',
       html: '<!doctype html><html><body><textarea><!--</textarea><meta http-equiv="refresh" content="0;url=https://evil.test">--></textarea><svg><desc><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></desc></svg></body></html>',
-    })
-    expect(wrapped.html).not.toContain('http-equiv')
-    expect(wrapped.html).not.toMatch(/onerror=/iu)
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
   })
 
   it('blocks HTML5 named-entity obfuscated external URLs and dangerous schemes in attributes and inline styles', () => {

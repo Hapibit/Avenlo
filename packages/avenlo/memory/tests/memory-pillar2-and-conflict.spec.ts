@@ -71,17 +71,17 @@ describe('Pillar-2: assertion extraction, cue capture, admission & dedup', () =>
     expect(snippet.length).toBeLessThanOrEqual(240)
   })
 
-  it('captures identity and project-decision cues while filtering bare mood filler', () => {
-    expect(classifyUserCue('我叫林默，英文名是 Leo')?.kind).toBe('preference')
-    expect(classifyUserCue('这个项目后端用 Go，数据库是 PostgreSQL')?.kind).toBe('preference')
-    expect(classifyUserCue('本项目统一用 pnpm，严禁使用 npm')?.kind).toBe('preference')
-    expect(classifyUserCue('My name is Alex and we use PostgreSQL in this project')?.kind).toBe('preference')
+  it('captures identity, natural facts, and project-decision cues while filtering bare mood filler', () => {
+    expect(classifyUserCue('我叫林默，英文名是 Leo')?.snippet).toBe('我叫林默，英文名是 Leo')
+    expect(classifyUserCue('这个项目后端用 Go，数据库是 PostgreSQL')?.snippet).toContain('PostgreSQL')
+    expect(classifyUserCue('本项目统一用 pnpm，严禁使用 npm')?.snippet).toContain('pnpm')
+    expect(classifyUserCue('My name is Alex and we use PostgreSQL in this project')?.snippet).toContain('Alex')
     expect(classifyUserCue('我对海鲜过敏，今晚吃什么好？')?.snippet).toBe('我对海鲜过敏')
 
     expect(classifyUserCue('好累')).toBeUndefined()
     expect(classifyUserCue('太棒了')).toBeUndefined()
     expect(classifyUserCue('awesome')).toBeUndefined()
-    expect(classifyUserCue('I am so tired after staying up late')?.kind).toBe('affect')
+    expect(classifyUserCue('I am so tired after staying up late')?.kind).toBe('experience')
   })
 
   it('preserves CJK refinements instead of collapsing them into reinforce_existing and normalizes tech aliases', () => {

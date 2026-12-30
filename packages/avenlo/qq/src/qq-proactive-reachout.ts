@@ -6,12 +6,9 @@
  */
 
 import { COMPANION_KV_DDL } from './config-store.ts'
-import { recordOutboundOwnerVideoLinks } from './media-preprocess.ts'
-import { sanitizeSocialText } from './memory-lens-policy.ts'
 import type { QqMemoryAdapter } from './memory-lens.ts'
 import type { QqOneBotClient } from './onebot-client.ts'
 import type { QqChatService } from './qq-chat-service.ts'
-import type { CompanionSurfLedger } from './video-surf.ts'
 import {
   buildMultiTurnLlmMessages,
   resolveOwnerCoreMemoriesForTurn,
@@ -44,7 +41,12 @@ import {
   type QqTurnPrincipal,
   type SqlRunner,
 } from './types.ts'
-import { emitQqTokenUsage, resolveModelSelectionAsync } from './vision-router.ts'
+import {
+  emitQqTokenUsage,
+  resolveModelSelectionAsync,
+  resolveQqAuxiliarySelection,
+  type AuxiliaryModelLike,
+} from './vision-router.ts'
 
 /** KV key persisting last proactive reachout timestamp in `companion_kv`. */
 export const PROACTIVE_REACHOUT_STATE_KV_KEY = 'avenlo_qq:proactive_reachout_v1' as const
@@ -74,8 +76,6 @@ const PROACTIVE_SCHEDULER_INTERVAL_MS = 5 * 60_000
 const PROACTIVE_LLM_TIMEOUT_MS = 25_000
 const PROACTIVE_MAX_TOKENS = 160
 const PROACTIVE_MAX_CHARS = 120
-const DEFAULT_PROVIDER = 'deepseek-official'
-const DEFAULT_MODEL = 'deepseek-flash'
 const PROACTIVE_SHARED_CAPABILITIES = ['sticker_send', 'voice_say'] as const
 const PROACTIVE_TURN_DIRECTIVE =
   'proactive_reachout_mode: true（本轮为主动给对方发一条简短消息：如有 current_address_hint 请优先使用该称呼、不要默认叫“主人”；只输出 1 条自然、真诚、简短的纯中文消息，不超过 120 字，不加引号、不加解释、不带 Markdown，不要使用 |||、[voice:...] 或 <sticker:...>。）'
@@ -102,20 +102,14 @@ export interface QqProactiveReachoutConfig {
   readonly ratePerMin: number
 }
 
-const PROACTIVE_RECENT_SURF_WINDOW_MS = 24 * 60 * 60_000
-
 /** Optional live hooks used to ground QQ proactive owner reachouts in real current context. */
 export interface ProactiveReachoutCueInput {
   readonly companion?: CompanionLiveContext | null | undefined
-  readonly recentSurfEntry?: {
-    readonly title: string
-    readonly platform?: 'bilibili' | 'douyin' | undefined
-  } | null | undefined
 }
 
 /**
  * Build a context-rich user-turn prompt cue for proactive owner reachouts using optional live
- * companion activity/mood, today's pending due promise, or a recently surfed video title.
+ * companion activity/mood and today's pending due promise.
  * Degrades cleanly to the neutral greeting cue when no live hooks are available.
  */
 export function buildProactiveReachoutPromptCue(input: ProactiveReachoutCueInput = {}): string {
@@ -136,14 +130,6 @@ export function buildProactiveReachoutPromptCue(input: ProactiveReachoutCueInput
     const duePromise = companion.duePromises.map(p => p.trim()).find(Boolean)
     if (duePromise) {
       cues.push(`今日待办约定：${sliceUtf16Safe(duePromise, 60)}`)
-    }
-  }
-  const rawSurfTitle = input.recentSurfEntry?.title.trim() ?? ''
-  if (rawSurfTitle) {
-    const sanitized = sanitizeSocialText(rawSurfTitle, 60)
-    if (sanitized.text && !sanitized.flags.includes('prompt_override_phrase')) {
-      const platformLabel = input.recentSurfEntry?.platform === 'douyin' ? '抖音' : 'B 站'
-      cues.push(`刚在${platformLabel}刷到的视频：《${sanitized.text}》`)
     }
   }
   if (cues.length === 0) {
@@ -196,11 +182,11 @@ export function createQqProactiveReachoutController(deps: {
   readonly sql: AvenloSqlSource
   readonly memory: QqMemoryAdapter
   readonly chat: QqChatService
-  readonly surf?: CompanionSurfLedger | undefined
   readonly rateLimiter: QqOutboundRateLimiter
   readonly getConfig: () => QqProactiveReachoutConfig
   readonly getClient: () => QqOneBotClient | null
   readonly getLlm: () => DshLlmServiceLike | undefined
+  readonly getAuxiliaryModel?: (() => AuxiliaryModelLike | undefined) | undefined
   readonly getModelSelection: () => { readonly provider: string; readonly model: string }
   readonly getCompanionContext?: (() => CompanionLiveContext | null) | undefined
   readonly recallDesktopOwnerMemories?: ((query: string, limit: number) => readonly DesktopOwnerMemoryHit[]) | undefined
@@ -295,14 +281,39 @@ export function createQqProactiveReachoutController(deps: {
     if (!llm || llm.available === false) return fail('llm_unavailable')
 
     inFlight = true
+    let releaseBudget: (() => void | Promise<void>) | undefined
+    const releaseBudgetOnce = async (): Promise<void> => {
+      if (!releaseBudget) return
+      const fn = releaseBudget
+      releaseBudget = undefined
+      await fn()
+    }
+    const commitBudget = (): void => {
+      // auxiliaryModel.resolveForTask's release() refunds an un-dispatched reservation; drop it once LLM dispatch begins.
+      releaseBudget = undefined
+    }
     try {
-      const selection = await resolveModelSelectionAsync(
-        deps.getModelSelection(),
-        llm,
-        DEFAULT_PROVIDER,
-        DEFAULT_MODEL,
-        deps.log,
-      )
+      let selection: { readonly provider: string; readonly model: string }
+      if (deps.getAuxiliaryModel) {
+        const auxResult = await resolveQqAuxiliarySelection({
+          auxiliaryModel: deps.getAuxiliaryModel(),
+          taskId: 'avenlo-qq-proactive-reachout',
+          primaryHint: deps.getModelSelection(),
+          signal: disposeController.signal,
+          log: deps.log,
+        })
+        if (!auxResult.route) return fail('llm_unavailable')
+        selection = auxResult.route
+        releaseBudget = auxResult.release
+      } else {
+        selection = await resolveModelSelectionAsync(
+          deps.getModelSelection(),
+          llm,
+          '',
+          '',
+          deps.log,
+        )
+      }
       if (!selection.provider || !selection.model) return fail('llm_unavailable')
       if (isClosed()) return fail('disposed')
       if (deps.isSilent()) return fail('panic_silent_active')
@@ -336,17 +347,6 @@ export function createQqProactiveReachoutController(deps: {
         log: deps.log,
       })
 
-      const recentSurfEntry = (() => {
-        if (!deps.surf) return null
-        try {
-          const freshCutoff = t - PROACTIVE_RECENT_SURF_WINDOW_MS
-          return deps.surf.listRecentEntries(5).find(e => e.createdAtMs >= freshCutoff && e.title.trim().length > 0) ?? null
-        } catch (err) {
-          deps.log?.warn?.(`[avenlo-qq] proactive reachout surf read skipped: ${err instanceof Error ? err.message : String(err)}`)
-          return null
-        }
-      })()
-
       // Reuse the shared static QQ system prompt prefix so proactive reachouts hit the same KV-cache as regular owner turns.
       const systemPrompt = buildQqStaticSystemPrompt(syntheticPrincipal, {
         suppliedCapabilities: PROACTIVE_SHARED_CAPABILITIES,
@@ -358,7 +358,7 @@ export function createQqProactiveReachoutController(deps: {
         nowMs: t,
       })
       const dynamicPrefix = attachProactiveTurnDirective(baseDynamicPrefix)
-      const promptCue = buildProactiveReachoutPromptCue({ companion, recentSurfEntry })
+      const promptCue = buildProactiveReachoutPromptCue({ companion })
       const buildMessages = (sel: { readonly provider: string; readonly model: string }) => buildMultiTurnLlmMessages({
         history: recentHistory,
         principal: syntheticPrincipal,
@@ -375,6 +375,11 @@ export function createQqProactiveReachoutController(deps: {
       let replyProvider = selection.provider
       let replyModel = selection.model
       let generated: string
+      if (isClosed()) return fail('disposed')
+      if (deps.isSilent()) return fail('panic_silent_active')
+      if (deps.memory.getVerifiedOwnerQqId() !== ownerQq) return fail('owner_rebound')
+      if (signal.aborted) return fail('llm_unavailable')
+      commitBudget()
       try {
         const reply = await generateReplyWithFallback({
           llm,
@@ -456,7 +461,6 @@ export function createQqProactiveReachoutController(deps: {
         text: cleanText,
         createdAt: sentAt,
       })
-      recordOutboundOwnerVideoLinks(deps.surf, cleanText, sentAt, deps.log)
       lastSentAtMs = sentAt
       lastReason = 'sent'
       try {
@@ -476,6 +480,7 @@ export function createQqProactiveReachoutController(deps: {
       }
     } finally {
       inFlight = false
+      await releaseBudgetOnce()
     }
   }
 

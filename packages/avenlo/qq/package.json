@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-avenlo-qq",
   "version": "0.4.0-alpha.1",
-  "description": "Avenlo QQ companion channel with 3-tier MemoryLens isolation, cloud/WASM SILK voice PTT, borderless sticker vault, DeepSeek-V4.1-Flash vision router, and Bilibili/Douyin surfing",
+  "description": "Avenlo QQ companion channel with 3-tier MemoryLens isolation, cloud/WASM SILK voice PTT, borderless sticker vault, and provider-neutral vision routing",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -58,8 +58,10 @@
   },
   "dependencies": {
     "@andresaya/edge-tts": "^1.9.1",
+    "@deepseek-ai/dsh-avenlo-contracts": "workspace:*",
     "@deepseek-ai/schemastery": "workspace:~",
     "mpg123-decoder": "^1.0.3",
+    "silk-wasm": "^3.7.1",
     "ws": "^8.18.3"
   },
   "peerDependencies": {

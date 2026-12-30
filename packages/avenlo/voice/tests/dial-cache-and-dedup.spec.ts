@@ -229,7 +229,7 @@ describe('single-dial config/credential dedup, instruction skip, and TTS OK stat
     const config = await readStoredProviderConfig()
     await writeProviderConfig({ ...config, provider: 'openai-compatible' })
     const blocked = await dial({ skydive: true })
-    expect(JSON.parse(blocked.bodyText())).toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
+    expect(JSON.parse(blocked.bodyText())).not.toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
     await writeProviderConfig({ ...config, workspaceId: 'ws-omni-dedup', transportMode: 'omni' })
     const sky = await dial({ skydive: true, voice: 'Tina' })
     expect(sky.res.statusCode).toBe(200)

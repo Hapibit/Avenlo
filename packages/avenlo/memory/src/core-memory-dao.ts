@@ -120,7 +120,7 @@ function emptyCoreMemoryState(): LoadedCoreMemoryState {
 
 const REQUIRED_MEMORY_TABLES = [
   'memories', 'memory_meta', 'memory_drafts', 'memory_approvals', 'memory_evolutions', 'memory_recent_notes',
-  'memory_preferences', 'memory_cues', 'memory_tombstones', 'memory_ripple_dismissals', 'memory_ops',
+  'memory_preferences', 'memory_cues', 'memory_tombstones', 'memory_ops',
 ] as const
 const REQUIRED_MEMORY_TABLES_SQL = REQUIRED_MEMORY_TABLES.map(name => `'${name}'`).join(', ')
 const HOT_STATUS_SQL = "'active', 'stale_suspect', 'needs_reverify'"

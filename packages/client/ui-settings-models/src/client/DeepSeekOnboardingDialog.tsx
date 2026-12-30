@@ -1,42 +1,119 @@
 /**
- * Official-DeepSeek first-run step. Readiness comes from the same
- * provider/settings/credential join as the Models page: any provider the user
- * can already talk to ends the step, and only a user with none is offered the
- * official DeepSeek route. The step reuses that page's credential editor in
- * the onboarding plugin's shared modal, so the key is entered once.
+ * Single vendor-neutral first-run onboarding wizard shared across Web and Desktop.
+ * Readiness derives from the same provider/settings/credential join as the Models
+ * page: any usable provider ends the step immediately, so a Desktop user who
+ * already configured a provider never sees a second blocking modal.
  */
 import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytics/client'
-import { useCallback, useEffect, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { KeyboardEvent, ReactNode, SyntheticEvent } from 'react'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsRuntime, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { apiKeyFailure } from './apiKey.ts'
 import type { ModelsSettingsState, ModelsSettingsStore } from './store.ts'
-import { onboardingReadiness, providerUsable } from './store.ts'
+import { deriveKeyRef, onboardingReadiness, PI_AI_ADAPTER_NS } from './store.ts'
 import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
-import { ProviderEditor } from './ProviderEditor.tsx'
 import type {} from './slot-contract.ts'
 import type { en } from './locales.ts'
 import { OnboardingModal } from './OnboardingModal.tsx'
 import styles from './DeepSeekOnboardingDialog.module.css'
 
-/** Registration-side dependencies of {@link DeepSeekOnboardingDialog}. */
-export interface DeepSeekOnboardingInjected {
-  /** Desktop-only event collection. */
+/** Preset descriptor for one of the eight equal-parity first-run providers. */
+interface OnboardingProviderPreset {
+  readonly id: 'deepseek' | 'openai' | 'anthropic' | 'gemini' | 'bailian' | 'zhipu' | 'ollama' | 'custom'
+  readonly provider: string
+  readonly settingsNs: string
+  readonly settingsPath: readonly string[]
+  readonly apiKeyEnv?: string
+  readonly defaultBaseUrl: string
+  readonly api?: string
+  readonly keyRequired: boolean
+  readonly showBaseUrl: boolean
+  readonly showModel: boolean
+  readonly needsModel: boolean
+  readonly labelKey: keyof typeof en
+}
+
+const ONBOARDING_PROVIDERS: readonly OnboardingProviderPreset[] = [
+  {
+    id: 'deepseek', provider: 'deepseek-official', settingsNs: 'llm-deepseek', settingsPath: [],
+    apiKeyEnv: 'DEEPSEEK_API_KEY', defaultBaseUrl: 'https://api.deepseek.com/anthropic',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderDeepseek',
+  },
+  {
+    id: 'openai', provider: 'openai', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'openai'],
+    apiKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: 'https://api.openai.com/v1',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderOpenai',
+  },
+  {
+    id: 'anthropic', provider: 'anthropic', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'anthropic'],
+    apiKeyEnv: 'ANTHROPIC_API_KEY', defaultBaseUrl: 'https://api.anthropic.com',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderAnthropic',
+  },
+  {
+    id: 'gemini', provider: 'google', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'google'],
+    apiKeyEnv: 'GEMINI_API_KEY', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderGemini',
+  },
+  {
+    id: 'bailian', provider: 'aliyun-bailian', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'aliyun-bailian'],
+    apiKeyEnv: 'DASHSCOPE_API_KEY', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    api: 'openai-completions', keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderBailian',
+  },
+  {
+    id: 'zhipu', provider: 'zai-coding-cn', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'zai-coding-cn'],
+    apiKeyEnv: 'ZAI_CODING_CN_API_KEY', defaultBaseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderZhipu',
+  },
+  {
+    id: 'ollama', provider: 'ollama', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'ollama'],
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions',
+    keyRequired: false, showBaseUrl: true, showModel: true, needsModel: false,
+    labelKey: 'onboardingProviderOllama',
+  },
+  {
+    id: 'custom', provider: 'custom', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'custom'],
+    apiKeyEnv: 'CUSTOM_API_KEY', defaultBaseUrl: '', api: 'openai-completions',
+    keyRequired: false, showBaseUrl: true, showModel: true, needsModel: true,
+    labelKey: 'onboardingProviderCustom',
+  },
+]
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const protocol = new URL(value).protocol
+    return protocol === 'http:' || protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/** Registration-side dependencies of {@link ProviderOnboardingDialog}. */
+export interface ProviderOnboardingInjected {
+  /** Optional product event callback. */
   track?: TrackProductEvent
   hooks: {
     /** Shared Models-page join state, bound by the slot renderer. */
     models: SnapshotStore<ModelsSettingsState>
     /**
-     * Whether first-run setup should show automatically; the step reads it once when it mounts, so a later change
-     * never withdraws a step that already took its turn. Explicit requests remain available.
+     * Whether first-run setup should show automatically; read once on mount so a
+     * later config update never dismisses an active wizard mid-entry.
      */
     automatic: ObservableSnapshot<boolean>
   }
   /** Shared Models-page join controller. */
   controller: ModelsSettingsStore
-  /** The Host operations the reused Models credential editor writes through. */
+  /** Host settings and credential mutation callbacks. */
   operations: ModelsOperations
   /** Settings schema and immutable path callbacks. */
   schema: SettingsSchemaOperations
@@ -44,35 +121,39 @@ export interface DeepSeekOnboardingInjected {
   t: (key: keyof typeof en) => string
 }
 
-/** Slot owner props plus the feature's injected dependencies. */
-export type DeepSeekOnboardingDialogProps =
-  PropsRuntime<'settings.onboarding'> & PropsRenderSlots<'settings.models.sign-in'> & InjectFace<DeepSeekOnboardingInjected>
+/** Slot owner props plus the wizard's injected dependencies. */
+export type ProviderOnboardingDialogProps =
+  PropsRuntime<'settings.onboarding'> & PropsRenderSlots<'settings.models.sign-in'> & InjectFace<ProviderOnboardingInjected>
 
-/* v8 ignore next 3 -- closed-union defaults only defend future source widening */
-function assertNever(_value: never): never {
-  throw new Error('unexpected DeepSeek onboarding state')
-}
+/** Backward-compatible type aliases for existing imports. */
+export type DeepSeekOnboardingInjected = ProviderOnboardingInjected
+/** Backward-compatible props alias for existing imports. */
+export type DeepSeekOnboardingDialogProps = ProviderOnboardingDialogProps
 
 /**
- * Prompt a first-run user for the official DeepSeek credential while no
- * provider can serve requests and that credential is writable.
+ * Render the single 30-second vendor-neutral onboarding wizard while no provider
+ * is usable and settings/credentials can be written.
  * @param props - settings-shell owner state and Models feature dependencies.
- * @returns the onboarding modal or null when onboarding needs no intervention.
+ * @returns the onboarding modal or null when no intervention is needed.
  */
-export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): ReactNode {
-  const { complete, openSection, controller, useModels, useAutomatic, operations, schema, t, renderSlot, track, explicit = false } = props
-  const [apiKey, setApiKey] = useState(explicit)
+export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): ReactNode {
+  const { complete, openSection, controller, useModels, useAutomatic, operations, schema, t, track, explicit = false } = props
   const automaticOnMount = useAutomatic(value => value)
   const [automatic] = useState(automaticOnMount)
   const state = useModels(snapshot => snapshot)
   const readiness = onboardingReadiness(state)
-  const hasOtherConfigurableProvider = state.status === 'ready'
-    && state.writable
-    && !state.rows.some(providerUsable)
-    && state.rows.some(candidate =>
-      candidate.entry.provider !== 'deepseek-official' && candidate.entry.settingsNs !== '')
-  const fallbackModelGuide = automatic && !explicit && hasOtherConfigurableProvider
-    && (readiness.kind === 'adapter-absent' || (readiness.kind === 'unavailable' && readiness.reason === 'provider-inactive'))
+  const [selectedId, setSelectedId] = useState<OnboardingProviderPreset['id']>('deepseek')
+  const [apiKey, setApiKey] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
+  const [modelId, setModelId] = useState('')
+  const [status, setStatus] = useState<'draft' | 'saving' | 'saved'>('draft')
+  const [error, setError] = useState('')
+  const keyInputRef = useRef<HTMLInputElement | null>(null)
+  const urlInputRef = useRef<HTMLInputElement | null>(null)
+  const modelInputRef = useRef<HTMLInputElement | null>(null)
+
+  const selected = ONBOARDING_PROVIDERS.find(item => item.id === selectedId) ?? ONBOARDING_PROVIDERS[0]
+  if (selected === undefined) throw new Error('missing onboarding provider preset')
 
   useEffect(() => {
     if ((automatic || explicit) && state.status === 'idle') void controller.load()
@@ -81,88 +162,237 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
   useEffect(() => {
     if (
       (!automatic && !explicit)
-      || (!fallbackModelGuide && readiness.kind === 'adapter-absent')
+      || readiness.kind === 'adapter-absent'
       || (!explicit && readiness.kind === 'provider-ready')
-      || (!fallbackModelGuide && readiness.kind === 'unavailable')
+      || readiness.kind === 'unavailable'
     ) complete()
-  }, [complete, readiness.kind, explicit, automatic, fallbackModelGuide])
+  }, [complete, readiness.kind, explicit, automatic])
 
-  const finishCredential = useCallback((changed: boolean): void => {
-    if (!changed) {
-      complete()
-      return
+  useEffect(() => {
+    if (status === 'draft' && (readiness.kind === 'credential-missing' || (explicit && readiness.kind === 'provider-ready'))) {
+      if (selected.showBaseUrl) urlInputRef.current?.focus()
+      else keyInputRef.current?.focus()
     }
-    void controller.load()
-  }, [complete, controller])
+  }, [readiness.kind, explicit, selected.showBaseUrl, status])
 
   const openModelsSettings = useCallback((): void => {
     complete()
     openSection('models')
   }, [complete, openSection])
 
-  const onSubmitCredential = useCallback((): void => { track?.('api_key_save_click', {}) }, [track])
+  const selectProvider = useCallback((option: OnboardingProviderPreset): void => {
+    if (status === 'saving') return
+    setSelectedId(option.id)
+    setBaseUrl(option.defaultBaseUrl)
+    setModelId('')
+    setError('')
+    setStatus('draft')
+  }, [status])
+
+  const onProviderKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0
+    if (delta === 0) return
+    event.preventDefault()
+    const next = ONBOARDING_PROVIDERS[(index + delta + ONBOARDING_PROVIDERS.length) % ONBOARDING_PROVIDERS.length]
+    if (next === undefined) return
+    selectProvider(next)
+    document.getElementById(`onboarding-provider-${next.id}`)?.focus()
+  }, [selectProvider])
+
+  const trimmedKey = apiKey.trim()
+  const trimmedUrl = baseUrl.trim()
+  const trimmedModel = modelId.trim()
+  const canSubmit = status !== 'saving'
+    && (!selected.keyRequired || trimmedKey.length > 0)
+    && (!selected.showBaseUrl || trimmedUrl.length > 0)
+    && (!selected.needsModel || trimmedModel.length > 0)
+
+  const handleSubmit = useCallback(async (event: SyntheticEvent): Promise<void> => {
+    event.preventDefault()
+    if (status === 'saving') return
+    if (selected.showBaseUrl && !isHttpUrl(trimmedUrl)) {
+      setError(t('onboardingUrlInvalid'))
+      urlInputRef.current?.focus()
+      return
+    }
+    if (selected.needsModel && trimmedModel.length === 0) {
+      setError(t('onboardingModelRequired'))
+      modelInputRef.current?.focus()
+      return
+    }
+    if (selected.keyRequired && trimmedKey.length === 0) {
+      setError(t('keyRequired'))
+      keyInputRef.current?.focus()
+      return
+    }
+    if (trimmedKey.length > 0) {
+      const invalidKey = apiKeyFailure(trimmedKey)
+      if (invalidKey !== undefined) {
+        setError(t(invalidKey))
+        keyInputRef.current?.focus()
+        return
+      }
+    }
+
+    setStatus('saving')
+    setError('')
+    track?.('api_key_save_click', {})
+
+    const matchedRow = state.rows.find(row => row.entry.provider === selected.provider)
+    const targetNs = matchedRow !== undefined && matchedRow.entry.settingsNs !== ''
+      ? matchedRow.entry.settingsNs
+      : selected.settingsNs
+    const targetPath = matchedRow !== undefined && matchedRow.entry.settingsNs !== ''
+      ? matchedRow.entry.settingsPath
+      : selected.settingsPath
+    const nsView = state.namespaces.get(targetNs)
+    const existingProfile = nsView === undefined ? undefined : schema.getPath(nsView.value, targetPath)
+    const existingRef = typeof existingProfile === 'object' && existingProfile !== null
+      && typeof (existingProfile as { apiKeyEnv?: unknown }).apiKeyEnv === 'string'
+      && (existingProfile as { apiKeyEnv: string }).apiKeyEnv.trim().length > 0
+      ? (existingProfile as { apiKeyEnv: string }).apiKeyEnv.trim()
+      : undefined
+    const keyRef = existingRef ?? selected.apiKeyEnv ?? deriveKeyRef(selected.provider)
+
+    const ops: SettingsPathOpView[] = []
+    if (targetNs === PI_AI_ADAPTER_NS && nsView !== undefined) {
+      if (trimmedKey.length > 0 && existingRef === undefined) {
+        ops.push({ op: 'set', path: [...targetPath, 'apiKeyEnv'], value: keyRef })
+      }
+      if (selected.showBaseUrl) {
+        ops.push({ op: 'set', path: [...targetPath, 'baseURL'], value: trimmedUrl })
+      }
+      if (selected.api !== undefined && (typeof existingProfile !== 'object' || existingProfile === null || typeof (existingProfile as { api?: unknown }).api !== 'string')) {
+        ops.push({ op: 'set', path: [...targetPath, 'api'], value: selected.api })
+      }
+      if (trimmedModel.length > 0) {
+        ops.push({ op: 'set', path: [...targetPath, 'models'], value: [{ id: trimmedModel }] as JsonValue })
+      }
+    } else if (selected.showBaseUrl && nsView !== undefined) {
+      ops.push({ op: 'set', path: [...targetPath, 'baseURL'], value: trimmedUrl })
+    }
+
+    if (ops.length > 0) {
+      const written = await operations.writeSettings(targetNs, ops, nsView?.revision)
+      if (written.kind !== 'written') {
+        setStatus('draft')
+        setError(written.kind === 'conflict' ? t('conflict') : written.message)
+        return
+      }
+    }
+
+    if (trimmedKey.length > 0) {
+      const stored = await operations.storeCredential(keyRef, trimmedKey)
+      if (stored !== undefined) {
+        setStatus('draft')
+        setError(stored)
+        return
+      }
+    }
+
+    setApiKey('')
+    setStatus('saved')
+    await controller.load()
+    complete()
+  }, [
+    complete, controller, operations, schema, selected, state.namespaces, state.rows,
+    status, t, track, trimmedKey, trimmedModel, trimmedUrl,
+  ])
 
   if (!automatic && !explicit) return null
-
-  if (fallbackModelGuide) {
-    return (
-      <OnboardingModal title={t('onboardingTitle')} focusTitle>
-        <p className={styles.description}>{t('onboardingAnyProviderDescription')}</p>
-        <div className={styles.fallbackActions}>
-          <Button variant="outline" onClick={complete}>{t('onboardingLater')}</Button>
-          <Button variant="primary" onClick={openModelsSettings}>{t('onboardingOpenModels')}</Button>
-        </div>
-      </OnboardingModal>
-    )
+  if (readiness.kind === 'loading' || readiness.kind === 'adapter-absent' || readiness.kind === 'unavailable') {
+    return null
   }
+  if (readiness.kind === 'provider-ready' && !explicit) return null
 
-  switch (readiness.kind) {
-    case 'loading':
-    case 'adapter-absent':
-    case 'unavailable':
-      return null
-    case 'provider-ready':
-      if (!explicit) return null
-      break
-    case 'credential-missing':
-      break
-    /* v8 ignore next -- every current readiness variant is handled above */
-    default:
-      return assertNever(readiness)
-  }
-
-  const row = state.rows.find(candidate =>
-    candidate.entry.provider === 'deepseek-official'
-    && candidate.entry.settingsNs === 'llm-deepseek'
-    && candidate.entry.settingsPath.length === 0)
-  const namespace = state.namespaces.get('llm-deepseek')
-  /* v8 ignore next 2 -- credential-missing is derived only from this exact joined row. */
-  if (row === undefined || namespace === undefined) return null
-
-  const editor = (
+  return (
     <OnboardingModal title={t('onboardingTitle')}>
       <p className={styles.description}>{t('onboardingDescription')}</p>
-      <div className={styles.editor}>
-        <ProviderEditor
-          provider={row.entry.provider}
-          displayName={row.entry.displayName}
-          namespace={namespace}
-          schema={schema}
-          settingsPath={row.entry.settingsPath}
-          operations={operations}
-          t={t}
-          readOnly={false}
-          hideTitle
-          credentialOnly
-          onSubmitCredential={onSubmitCredential}
-          credentialRequired
-          autoFocusCredential
-          cancelLabelKey="onboardingLater"
-          submitLabelKey="onboardingSave"
-          submitBusyLabelKey="onboardingSaving"
-          onClose={finishCredential}
-        />
-      </div>
+      <form className={styles.form} noValidate onSubmit={(event) => { void handleSubmit(event) }} aria-busy={status === 'saving'}>
+        <div className={styles.providerGrid} role="radiogroup" aria-label={t('onboardingProviderLabel')}>
+          {ONBOARDING_PROVIDERS.map((option, index) => {
+            const active = option.id === selected.id
+            return (
+              <button
+                key={option.id}
+                id={`onboarding-provider-${option.id}`}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                tabIndex={active ? 0 : -1}
+                disabled={status === 'saving'}
+                className={active ? `${styles.providerChip} ${styles.providerChipActive}` : styles.providerChip}
+                onClick={() => { selectProvider(option) }}
+                onKeyDown={(event) => { onProviderKeyDown(event, index) }}
+              >
+                {t(option.labelKey)}
+              </button>
+            )
+          })}
+        </div>
+        <div className={styles.fields}>
+          {selected.showBaseUrl && (
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>{t('baseUrl')}</span>
+              <input
+                ref={urlInputRef}
+                className={styles.input}
+                type="url"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={t('onboardingBaseUrlPlaceholder')}
+                value={baseUrl}
+                disabled={status === 'saving'}
+                onChange={(event) => { setBaseUrl(event.target.value); setError('') }}
+              />
+            </label>
+          )}
+          {selected.showModel && (
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>{t('modelId')}</span>
+              <input
+                ref={modelInputRef}
+                className={styles.input}
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={selected.needsModel ? t('onboardingModelPlaceholder') : t('onboardingModelOptionalPlaceholder')}
+                value={modelId}
+                disabled={status === 'saving'}
+                onChange={(event) => { setModelId(event.target.value); setError('') }}
+              />
+            </label>
+          )}
+          <label className={styles.field}>
+            <span className={styles.fieldLabel}>
+              {selected.keyRequired ? t('keyInput') : t('onboardingKeyOptionalLabel')}
+            </span>
+            <input
+              ref={keyInputRef}
+              className={styles.input}
+              type="password"
+              autoComplete="new-password"
+              spellCheck={false}
+              required={selected.keyRequired}
+              aria-invalid={error !== ''}
+              placeholder={selected.keyRequired ? t('keyPlaceholder') : t('onboardingKeyOptionalPlaceholder')}
+              value={apiKey}
+              disabled={status === 'saving'}
+              onChange={(event) => { setApiKey(event.target.value); setError('') }}
+            />
+          </label>
+          {selected.id === 'ollama' && <p className={styles.hint}>{t('onboardingOllamaHint')}</p>}
+          {status === 'saved' && <p className={styles.saved} role="status">{t('onboardingSaved')}</p>}
+          {error !== '' && <p className={styles.error} role="alert">{error}</p>}
+        </div>
+        <div className={styles.actions}>
+          <Button variant="outline" disabled={status === 'saving'} onClick={complete}>{t('onboardingLater')}</Button>
+          <Button variant="primary" type="submit" disabled={!canSubmit}>
+            {status === 'saving' ? t('onboardingSaving') : t('onboardingStartChatting')}
+          </Button>
+        </div>
+      </form>
       <div className={styles.alternateProvider}>
         <Button variant="outline" size="sm" onClick={openModelsSettings}>
           {t('onboardingOpenModels')}
@@ -170,5 +400,7 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
       </div>
     </OnboardingModal>
   )
-  return apiKey ? editor : renderSlot('settings.models.sign-in', { complete, useApiKey: () => { setApiKey(true) } }, { fallback: editor })
 }
+
+/** Backward-compatible component alias for existing imports. */
+export const DeepSeekOnboardingDialog = ProviderOnboardingDialog

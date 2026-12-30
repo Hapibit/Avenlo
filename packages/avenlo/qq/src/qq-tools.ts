@@ -6,11 +6,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { recordOutboundOwnerVideoLinks } from './media-preprocess.ts'
 import { MAX_MANUAL_TEXT_CHARS, type QqChatService } from './qq-chat-service.ts'
 import { isRecord } from './qq-shared-utils.ts'
 import { QQ_ID_RE, sliceUtf16Safe, type LoggerLike, type QqGatewayStatus } from './types.ts'
-import type { CompanionSurfLedger } from './video-surf.ts'
 
 /** Tool name for listing synced QQ friends, groups, and recent chats. */
 export const QQ_LIST_CONTACTS_TOOL_NAME = 'avenlo_qq_list_contacts' as const
@@ -117,10 +115,13 @@ interface StructuralHostToolsContext {
 /** Dependencies consumed by `createQqDesktopToolDefinitions` and `attachQqDesktopTools`. */
 export interface QqDesktopToolsDeps {
   readonly chat: QqChatService
-  readonly surf?: CompanionSurfLedger | undefined
   readonly getGatewayStatus: () => QqGatewayStatus
   readonly isSilent: () => boolean
   readonly isDisposed: () => boolean
+  /** Optional pre-session static switch; when `false`, zero QQ tools are mounted on any agent. */
+  readonly enabled?: boolean | undefined
+  /** Optional pre-session enablement predicate evaluated only at agent creation (never mutated mid-session). */
+  readonly isEnabled?: (() => boolean) | undefined
   readonly log?: LoggerLike | undefined
 }
 
@@ -628,9 +629,6 @@ export function createQqDesktopToolDefinitions(
         enforceRateLimit: true,
         signal: exec?.signal,
       })
-      if (res.ok && res.value.scopeKey === 'owner_main') {
-        recordOutboundOwnerVideoLinks(deps.surf, cleanText, res.value.sentAt, deps.log)
-      }
       return { result: JSON.stringify(res) }
     },
   }
@@ -679,6 +677,9 @@ function isQqDesktopToolsEnabledPreset(agentPreset: string | undefined): boolean
  * @returns Cleanup function removing all tool registrations.
  */
 export function attachQqDesktopTools(ctx: StructuralHostToolsContext, deps: QqDesktopToolsDeps): () => void {
+  if (deps.enabled === false) {
+    return () => {}
+  }
   const disposers = new Set<() => void>()
   let disposed = false
 
@@ -691,6 +692,7 @@ export function attachQqDesktopTools(ctx: StructuralHostToolsContext, deps: QqDe
 
       const install = (candidate: unknown): void => {
         if (disposed || !isDesktopAgent(candidate) || byAgent.has(candidate)) return
+        if (deps.isEnabled?.() === false) return
         if (!isLiveRootDesktopAgent(rawAgents, candidate)) return
         if (!isQqDesktopToolsEnabledPreset(candidate.session?.header?.agentPreset)) return
         const undo = registerToolPairOnAgent(candidate, rawAgents, deps, ctx)

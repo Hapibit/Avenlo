@@ -20,7 +20,6 @@ export type SkydiveVerifyStatus = 'changed' | 'unchanged' | 'unknown'
 
 export interface SkydiveTurnTracker {
   has(id: SessionId): boolean
-  isTrustedR2Turn?(id: SessionId): boolean
   recordVerifyOutcome?(id: SessionId, verifyStatus: SkydiveVerifyStatus): number
   getConsecutiveUnchanged?(id: SessionId): number
   resetConsecutiveUnchanged?(id: SessionId): void
@@ -153,21 +152,6 @@ export function isTrustedSkydiveSource(source: unknown): boolean {
     || (source.kind === 'user' && source.form === 'voice-final')
 }
 
-function isVerifiedR2SkydiveMessage(
-  ctx: Context,
-  sessionId: SessionId,
-  message: { readonly id?: unknown; readonly source: unknown },
-): boolean {
-  if (!isTrustedSkydiveSource(message.source)) return false
-  const presence = (ctx as {
-    get(name: string): { currentSkydiveInstruction?(sid: string, msgId: string): string | undefined } | undefined
-  }).get('avenloVoicePresence')
-  if (presence?.currentSkydiveInstruction === undefined) return false
-  return typeof message.id === 'string'
-    && message.id.length > 0
-    && presence.currentSkydiveInstruction(sessionId, message.id) !== undefined
-}
-
 function marked({ source }: { source: unknown }): boolean {
   return isTrustedSkydiveSource(source)
 }
@@ -224,11 +208,9 @@ export function installSkydivePolicy(
   isGlobalControlEnabled?: () => boolean,
 ): void {
   const active = new Map<SessionId, Agent>()
-  const trustedR2Turns = new Set<SessionId>()
   const consecutiveUnchanged = new Map<SessionId, number>()
   ctx.provide('avenloSkydiveTurns', {
     has: id => active.has(id),
-    isTrustedR2Turn: id => trustedR2Turns.has(id),
     recordVerifyOutcome: (id, verifyStatus) => {
       if (!active.has(id)) return 0
       if (verifyStatus === 'changed') {
@@ -251,9 +233,6 @@ export function installSkydivePolicy(
     const isNewTurn = !active.has(agent.session.id)
     if (isNewTurn) consecutiveUnchanged.delete(agent.session.id)
     active.set(agent.session.id, agent)
-    if (isVerifiedR2SkydiveMessage(ctx, agent.session.id, message)) {
-      trustedR2Turns.add(agent.session.id)
-    }
     if (createdAtMs === undefined && controlEpoch === undefined) onEnter?.(agent, isNewTurn)
     else if (controlEpoch === undefined) onEnter?.(agent, isNewTurn, createdAtMs)
     else onEnter?.(agent, isNewTurn, createdAtMs, controlEpoch)
@@ -266,7 +245,6 @@ export function installSkydivePolicy(
     if (event.type === 'turn/end') {
       const agent = active.get(session.id)
       if (agent && active.delete(session.id)) {
-        trustedR2Turns.delete(session.id)
         consecutiveUnchanged.delete(session.id)
         const completed = event.data.reason.kind === 'completed'
         onExit?.(agent, completed)
@@ -281,7 +259,6 @@ export function installSkydivePolicy(
   }, { global: true })
   ctx.on('agent/disposed', ({ agent }) => {
     if (active.get(agent.session.id) === agent && active.delete(agent.session.id)) {
-      trustedR2Turns.delete(agent.session.id)
       consecutiveUnchanged.delete(agent.session.id)
       onExit?.(agent, false)
     }

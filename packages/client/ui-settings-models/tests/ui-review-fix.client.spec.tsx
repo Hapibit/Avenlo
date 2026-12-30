@@ -154,9 +154,9 @@ describe('desktop first-run model onboarding UI review fixes', () => {
     try {
       await ctx.plugin({ inject: [...inject], apply }, syncedConfig({ credentialOnboarding: true })).await()
       const entries = ctx.slots.entries('settings.onboarding')
-      expect(entries.map(e => e.options.id)).toEqual(['welcome-notice', 'deepseek-official'])
-      const deepSeek = entries.find(e => e.options.id === 'deepseek-official')!
-      const automatic = (deepSeek.inject as () => { hooks: { automatic: ObservableSnapshot<boolean> } })().hooks.automatic
+      expect(entries.map(e => e.options.id)).toEqual(['provider-onboarding'])
+      const wizard = entries.find(e => e.options.id === 'provider-onboarding')!
+      const automatic = (wizard.inject as () => { hooks: { automatic: ObservableSnapshot<boolean> } })().hooks.automatic
       expect(automatic.getSnapshot()).toBe(true)
     } finally {
       await ctx.fiber.dispose()

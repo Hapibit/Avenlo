@@ -37,10 +37,10 @@ function buildToolsAndRoutingLines(
   const lines = [
     '## Tools & Routing',
     toolsLead,
-    `- Tasks: personal reminder/alarm/todo -> \`${t('avenlo_companion_todo')}\` (never \`${t('todo_write')}\`/\`${t('schedule_create')}\`); work checklist -> \`${t('todo_write')}\`; promise -> \`${t('avenlo_companion_life')}\`; cron -> \`${t('schedule_create')}\`.`,
-    `- Companion/Memory: permanent name/address/tone -> \`${t('avenlo_companion_profile_set')}\` (never only memory); session tone -> \`${t('avenlo_companion_posture')}\`; facts -> \`${t('avenlo_memory_search')}\`/\`${t('avenlo_memory_remember')}\`/\`${t('avenlo_memory_correct')}\`; web -> \`${t('web_search')}\`/\`${t('web_fetch')}\`.`,
+    `- Batch exploration & tasks: batch parallel reads/searches via \`${t('avenlo_batch_read')}\`/\`${t('avenlo_batch_search')}\`/\`${t('avenlo_code_outline')}\` when available; personal reminder/alarm/todo -> \`${t('avenlo_companion_todo')}\` (never \`${t('todo_write')}\`/\`${t('schedule_create')}\`); work checklist -> \`${t('todo_write')}\`; promise -> \`${t('avenlo_companion_life')}\`; cron -> \`${t('schedule_create')}\`.`,
+    `- Companion/Memory & Web: permanent name/address/tone -> \`${t('avenlo_companion_profile_set')}\` (never only memory); session tone -> \`${t('avenlo_companion_posture')}\`; durable user/project facts and verified pitfalls -> \`${t('avenlo_memory_search')}\`/\`${t('avenlo_memory_remember')}\`/\`${t('avenlo_memory_correct')}\`/\`${t('avenlo_memory_forget')}\`; web -> \`${t('web_search')}\`/\`${t('web_fetch')}\`.`,
     `- Graph/Explain: \`.graph.json\` diagrams -> \`${t('avenlo_graph_write')}\`/\`${t('avenlo_graph_patch')}\`/\`${t('avenlo_graph_read')}\` (never raw Mermaid/SVG); interactive demos -> \`${t('avenlo_explain_widget')}\` (only when visuals beat prose, never routine code fixes).`,
-    `- Pet/QQ/Desktop: pet motion/stage -> \`${t('avenlo_pet_get')}\`/\`${t('avenlo_pet_catalog')}\`/\`${t('avenlo_pet_action')}\`/\`${t('avenlo_pet_grow')}\` (pet only); QQ chat/contacts -> \`${t('avenlo_qq_send')}\`/\`${t('avenlo_qq_list_contacts')}\` (not Email/Music/QZone); screen read -> \`${t('avenlo_observe_windows')}\`/\`${t('avenlo_observe_screen')}\` (Office L1 or GUI/browser control only when enabled in catalog).`,
+    `- Pet/QQ/Desktop: pet motion/stage -> \`${t('avenlo_pet_get')}\`/\`${t('avenlo_pet_catalog')}\`/\`${t('avenlo_pet_action')}\`/\`${t('avenlo_pet_grow')}\` (pet only); QQ chat/contacts -> \`${t('avenlo_qq_send')}\`/\`${t('avenlo_qq_list_contacts')}\`; screen read -> \`${t('avenlo_observe_windows')}\`/\`${t('avenlo_observe_screen')}\` (GUI control only when enabled in settings and confirmed).`,
   ]
   if (mode === 'cordis') {
     lines.push(

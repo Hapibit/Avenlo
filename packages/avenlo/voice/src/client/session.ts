@@ -602,8 +602,8 @@ export class LiveClientSession {
       if (intent.skydive) {
         status = await fetchLiveStatus(abort.signal, true)
         if (gen !== this.startGen) return
-        if (status.skydive !== true || status.provider?.kind !== 'aliyun') {
-          throw new LiveCallError('Skydive requires Bailian realtime voice.', 'signaling', undefined, 'SKYDIVE_REALTIME_REQUIRED')
+        if (status.skydive !== true || (status.provider?.kind !== 'aliyun' && status.provider?.kind !== 'openai-compatible')) {
+          throw new LiveCallError('Skydive requires a supported voice provider.', 'signaling', undefined, 'SKYDIVE_REALTIME_REQUIRED')
         }
         this.patch({ provider: status.provider.kind })
       } else {

@@ -187,6 +187,60 @@ describe('desktop welcome window', () => {
     expect(needsWelcome({ loggedIn: false, hasApiKey: true })).toBe(false)
     expect(needsWelcome({ loggedIn: true, hasApiKey: true })).toBe(false)
   })
+
+  it('validates saveProvider field lengths and formats before forwarding over IPC', async () => {
+    const window = createWindow()
+    electron.create.mockReturnValue(window)
+    const saveProvider = vi.fn(async () => ({ ok: true as const }))
+    await openWelcomeWindow(resolveDesktopLocale('en'), { ...operations, saveProvider })
+    const own = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
+    const save = electron.handlers.get(WELCOME_IPC.saveProvider)!
+
+    const invalidPayloads: unknown[] = [
+      null,
+      [],
+      { provider: '   ' },
+      { provider: 'p'.repeat(65) },
+      { provider: 'openai', apiKey: 'k'.repeat(2049) },
+      { provider: 'openai', apiKey: 'bad key' },
+      { provider: 'openai', apiKey: 'sk-line1\nsk-line2' },
+      { provider: 'openai', apiKey: 123 },
+      { provider: 'openai', baseUrl: `https://example.com/${'a'.repeat(1025)}` },
+      { provider: 'openai', baseUrl: null },
+      { provider: 'openai', model: 'm'.repeat(257) },
+      { provider: 'openai', model: {} },
+      { provider: 'openai', api: '' },
+      { provider: 'openai', api: 'openai completions' },
+      { provider: 'openai', api: '/openai' },
+      { provider: 'openai', api: `a${'b'.repeat(64)}` },
+      { provider: 'openai', apiKeyEnv: '' },
+      { provider: 'openai', apiKeyEnv: 'lowercase' },
+      { provider: 'openai', apiKeyEnv: '1OPENAI_KEY' },
+      { provider: 'openai', apiKeyEnv: 'OPENAI-KEY' },
+      { provider: 'openai', apiKeyEnv: 'A'.repeat(129) },
+    ]
+    for (const payload of invalidPayloads) {
+      expect(await save(own, payload)).toEqual({ ok: false })
+    }
+    expect(saveProvider).not.toHaveBeenCalled()
+
+    const boundary = {
+      provider: 'p'.repeat(64),
+      apiKey: 'k'.repeat(2048),
+      baseUrl: `https://example.com/${'u'.repeat(1004)}`,
+      model: 'm'.repeat(256),
+      api: `a${'b._-'.repeat(15)}xyz`,
+      apiKeyEnv: `A${'B0_'.repeat(42)}Z`,
+    }
+    expect(boundary.baseUrl).toHaveLength(1024)
+    expect(boundary.api).toHaveLength(64)
+    expect(boundary.apiKeyEnv).toHaveLength(128)
+    expect(await save(own, boundary)).toEqual({ ok: true })
+    expect(saveProvider).toHaveBeenLastCalledWith(boundary)
+
+    expect(await save(own, { provider: 'ollama', apiKey: '' })).toEqual({ ok: true })
+    expect(saveProvider).toHaveBeenLastCalledWith({ provider: 'ollama', apiKey: '' })
+  })
 })
 
 it('accepts only permitted event fields and reads the current policy over IPC', async () => {

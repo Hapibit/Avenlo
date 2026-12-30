@@ -14,7 +14,7 @@ import {
   BAILIAN_EMBEDDING_MODELS,
   BAILIAN_EMBEDDING_REGIONS,
   BAILIAN_RERANK_MODELS,
-  KNOWLEDGE_EMBEDDING_MODES,
+  KNOWLEDGE_HOST_EMBEDDING_MODES,
   KNOWLEDGE_RERANK_MODES,
 } from './types.ts'
 import type {
@@ -43,7 +43,7 @@ const localPdfOcrConfig = z.object({
   modelDirectory: z.string(),
 }).extra('default', undefined).volatile()
 
-const embeddingMode = z.union([...KNOWLEDGE_EMBEDDING_MODES]).volatile()
+const embeddingMode = z.union([...KNOWLEDGE_HOST_EMBEDDING_MODES]).volatile()
 const bailianEmbeddingConfig = z.object({
   region: z.union([...BAILIAN_EMBEDDING_REGIONS]).required(),
   model: z.union([...BAILIAN_EMBEDDING_MODELS]).required(),
@@ -59,8 +59,8 @@ const bailianRerankConfig = z.object({
 
 /** Validated configuration for workspace knowledge. */
 export interface Config extends KnowledgeStoreLimits {
-  /** Explicit choice; absence preserves the original local-or-keyword configuration. */
-  readonly embeddingMode?: ReturnType<typeof embeddingMode> | typeof KNOWLEDGE_EMBEDDING_MODES[number]
+  /** Explicit choice (`'builtin-local'` reuses shared offline ONNX); absence prefers custom local then shared ONNX. */
+  readonly embeddingMode?: ReturnType<typeof embeddingMode> | typeof KNOWLEDGE_HOST_EMBEDDING_MODES[number]
   /** Regional model and explicit set of registered workspaces that may send document text. */
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingConfig> | BailianEmbeddingSettings
   /** Explicit opt-in to a local embeddings service. Unset uses lexical retrieval. */
@@ -107,6 +107,28 @@ export const Config = knowledgeConfig(DEFAULT_MAX_INDEXED_FILES)
 interface LocalPdfOcrPaths {
   readonly runtimeDirectory: string
   readonly modelDirectory: string
+}
+
+interface SharedLocalOnnxEmbedding {
+  readonly fingerprint: string
+  isAvailable(): boolean
+  embedTexts(
+    texts: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly vectors: number[][] | null; readonly reason: string | null }>
+}
+
+function getSharedLocalOnnxEmbedding(ctx: Context): SharedLocalOnnxEmbedding | undefined {
+  const candidate: unknown = ctx.get('avenloLocalEmbedding' as string)
+  if (typeof candidate !== 'object' || candidate === null) return undefined
+  if (
+    !('fingerprint' in candidate) || typeof candidate.fingerprint !== 'string'
+    || !('isAvailable' in candidate) || typeof candidate.isAvailable !== 'function'
+    || !('embedTexts' in candidate) || typeof candidate.embedTexts !== 'function'
+  ) {
+    return undefined
+  }
+  return candidate as SharedLocalOnnxEmbedding
 }
 
 function embeddingPair(config: Partial<LocalEmbeddingConfig> | undefined): LocalEmbeddingConfig | undefined {
@@ -206,9 +228,35 @@ export function configuredKnowledgeServices(
   }
   let lastLocal: Partial<LocalEmbeddingConfig> | undefined
   let localProvider: KnowledgeEmbeddingProvider | undefined
+  let lastBuiltinService: SharedLocalOnnxEmbedding | undefined
+  let builtinProvider: KnowledgeEmbeddingProvider | undefined
+  const resolveBuiltinLocal = (): KnowledgeEmbeddingProvider | undefined => {
+    const shared = getSharedLocalOnnxEmbedding(ctx)
+    if (shared === undefined || !shared.isAvailable()) {
+      lastBuiltinService = undefined
+      builtinProvider = undefined
+      return undefined
+    }
+    if (shared !== lastBuiltinService || builtinProvider === undefined) {
+      lastBuiltinService = shared
+      builtinProvider = {
+        modelKey: shared.fingerprint,
+        async embed(texts, signal) {
+          if (!shared.isAvailable()) throw new Error('knowledge: 本地内置词向量服务不可用。')
+          const result = await shared.embedTexts(texts, signal)
+          if (result.vectors === null) {
+            throw new Error(`knowledge: 本地内置词向量不可用（${result.reason ?? 'unknown'}）。`)
+          }
+          return result.vectors
+        },
+      }
+    }
+    return builtinProvider
+  }
   const embedding = (workspaceRoot: string, workspaceId?: string): KnowledgeEmbeddingProvider | undefined => {
     const selected = mode()
     if (selected === 'lexical') return undefined
+    if (selected === 'builtin-local') return resolveBuiltinLocal()
     if (selected === 'bailian') {
       const settings = bailian()
       if (settings === undefined || !allowedWorkspace(settings.workspaceIds, workspaceRoot, workspaceId)) {
@@ -229,7 +277,7 @@ export function configuredKnowledgeServices(
       localProvider = pair === undefined ? undefined : createLocalEmbeddingProvider(pair)
       lastLocal = current
     }
-    return localProvider
+    return localProvider ?? resolveBuiltinLocal()
   }
 
   const currentRerankMode = () => typeof config.rerankMode === 'object' ? config.rerankMode.get() : config.rerankMode

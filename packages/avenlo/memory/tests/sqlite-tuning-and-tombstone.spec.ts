@@ -4,7 +4,7 @@
  * - `runIdleMaintenance()` 空闲维护（`optimize` + `wal_checkpoint(PASSIVE)` + `mmap_size=0` + `incremental_vacuum`）零文件锁残留；
  * - 淘汰只写表 `card_tokens` 后 `syncRecords` 零写入且 `needsRebuild()` 精确感知水位线与空库；
  * - `memory_tombstones.content_hash` 索引命中（`EXPLAIN QUERY PLAN` 零全表 `SCAN`）、旧库懒回填与 `entityKeyHashes` 零明文；
- * - `ripple_alerts` 跨重启持久化与作用域清理；
+ * - `ripple_alerts` / `memory_ripple_dismissals` 死表已在建表与旧库升级迁移中幂等清理；
  * - 二分图 PPR 度数阻尼（低度特异实体优于高度枢纽实体）。
  */
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -112,7 +112,7 @@ describe('Opt R4: SQLite pragmas, idle maintenance, and Windows NTFS mmap safety
   })
 })
 
-describe('Opt R4: card_tokens drop, needsRebuild accuracy, PPR hub damping, and ripple_alerts persistence', () => {
+describe('Opt R4: card_tokens and ripple table drops, needsRebuild accuracy, and PPR hub damping', () => {
   it('genuinely drops card_tokens on fresh & upgraded DBs while needsRebuild accurately tracks commit_seq', async () => {
     const dir = await makeTempDir()
     const runtimeDb = new MemoryRuntimeDb(dir)
@@ -148,6 +148,44 @@ describe('Opt R4: card_tokens drop, needsRebuild accuracy, PPR hub damping, and 
     initAvenloCoreSchema(legacyDb)
     expect(legacyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'card_tokens'").get()).toBeUndefined()
     expect(legacyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_card_tokens_token'").get()).toBeUndefined()
+    legacyDb.close()
+  })
+
+  it('idempotently drops dead ripple_alerts and memory_ripple_dismissals on fresh and upgraded DBs', async () => {
+    const freshDir = await makeTempDir('avenlo-fresh-no-ripple-')
+    const freshDb = new DatabaseSync(resolveCoreDbPath(freshDir))
+    initAvenloCoreSchema(freshDb)
+    expect(freshDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ripple_alerts'").get()).toBeUndefined()
+    expect(
+      freshDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_ripple_dismissals'").get(),
+    ).toBeUndefined()
+    expect(
+      freshDb.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ripple_alerts_scope_created'").get(),
+    ).toBeUndefined()
+    freshDb.close()
+
+    const legacyDir = await makeTempDir('avenlo-legacy-drop-ripple-')
+    const legacyDb = new DatabaseSync(resolveCoreDbPath(legacyDir))
+    legacyDb.exec(`
+      CREATE TABLE ripple_alerts (
+        id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, source_memory_id TEXT NOT NULL,
+        target_memory_id TEXT NOT NULL, severity TEXT NOT NULL, confidence REAL NOT NULL,
+        payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_ripple_alerts_scope_created ON ripple_alerts(scope_key, created_at DESC);
+      CREATE TABLE memory_ripple_dismissals (dismiss_key TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at TEXT NOT NULL);
+      INSERT INTO ripple_alerts VALUES ('r1', 'global', 'm1', 'm2', 'high', 0.9, '{}', '2026-01-01T00:00:00.000Z');
+      INSERT INTO memory_ripple_dismissals VALUES ('d1', 'ignore', '2026-01-01T00:00:00.000Z');
+    `)
+    initAvenloCoreSchema(legacyDb)
+    initAvenloCoreSchema(legacyDb)
+    expect(legacyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ripple_alerts'").get()).toBeUndefined()
+    expect(
+      legacyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_ripple_dismissals'").get(),
+    ).toBeUndefined()
+    expect(
+      legacyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ripple_alerts_scope_created'").get(),
+    ).toBeUndefined()
     legacyDb.close()
   })
 

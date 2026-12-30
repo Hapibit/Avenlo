@@ -42,8 +42,9 @@ import {
 import { isMaskPlaceholder, maskIdentifier } from './qq-shared-utils.ts'
 import { buildStickerPreviewDataUrl } from './sticker-upload.ts'
 import { isArchivedOwnerPrivateSticker, parseStickerTagsJson, type QqStickerVault, type StickerRow } from './stickers-store.ts'
-import { PUBLIC_COMMENT_DISABLED, type CompanionSurfLedger, type SurfLedgerEntry } from './video-surf.ts'
 import { DEFAULT_VOICE, isNativeSilkAvailable } from './voice-queue.ts'
+
+const PUBLIC_COMMENT_DISABLED = true as const
 
 export { isMaskPlaceholder, maskIdentifier, SECRET_MASK } from './qq-shared-utils.ts'
 
@@ -649,41 +650,11 @@ export function toStickerView(
   }
 }
 
-/** Map a stored SQLite surf entry into the browser-safe `QqSurfItem` projection. */
-export function toSurfItemView(entry: SurfLedgerEntry): QqSurfItem {
-  const fallbackUrl = entry.platform === 'bilibili' && entry.videoId
-    ? `https://www.bilibili.com/video/${entry.videoId}`
-    : (entry.platform === 'douyin' && /^\d+$/u.test(entry.videoId)
-      ? `https://www.douyin.com/video/${entry.videoId}`
-      : undefined)
-  const resolvedUrl = entry.url?.trim() || fallbackUrl
-  return {
-    id: `${entry.id}`,
-    platform: entry.platform,
-    title: entry.title,
-    summary: entry.digest,
-    moodTag: entry.moodTag,
-    createdAtMs: entry.createdAtMs,
-    tokensUsed: entry.tokensUsed,
-    simulatedSurf: true,
-    publicCommentSent: false,
-    ...(entry.videoId ? { videoId: entry.videoId } : {}),
-    ...(resolvedUrl ? { url: resolvedUrl } : {}),
-    ...(entry.author ? { author: entry.author } : {}),
-    durationSec: entry.durationSec ?? 0,
-    watchMode: entry.watchMode ?? 'metadata_only',
-    framesSampled: entry.framesSampled ?? 0,
-    frameTimestampsSec: entry.frameTimestampsSec ?? [],
-    sharedToOwner: Boolean(entry.sharedToOwner),
-  }
-}
-
 /** Build the masked `QqCompanionUiOverview` projection from live config and SQLite stores. */
 export function buildQqOverviewSnapshot(params: {
   readonly config: QqRemoteConfigState
   readonly memory: QqMemoryAdapter
   readonly stickers: QqStickerVault
-  readonly surf: CompanionSurfLedger
   readonly runtimeSurf?: {
     readonly running: boolean
     readonly lastSurfAt: number | null
@@ -694,7 +665,7 @@ export function buildQqOverviewSnapshot(params: {
   readonly availableAgentSessions?: readonly QqAgentSessionOption[] | undefined
   readonly nowMs: number
 }): QqCompanionUiOverview {
-  const { config: s, memory, stickers, surf, runtimeSurf, nowMs: t } = params
+  const { config: s, memory, stickers, runtimeSurf, nowMs: t } = params
   const proactiveEnabled = s.proactiveReachoutEnabled ?? DEFAULT_PROACTIVE_REACHOUT_CONFIG.enabled
   const proactiveMinInterval = s.proactiveMinIntervalMinutes ?? DEFAULT_PROACTIVE_REACHOUT_CONFIG.minIntervalMinutes
   const proactiveQuietStart = s.proactiveQuietStartHour ?? DEFAULT_PROACTIVE_REACHOUT_CONFIG.quietStartHour
@@ -713,22 +684,13 @@ export function buildQqOverviewSnapshot(params: {
     lastSentAtMs: null,
     lastReason: null,
   }
-  const rawPausedUntilMs = surf.getPausedUntilMs('bilibili')
-  const activePausedUntilMs = rawPausedUntilMs !== null && rawPausedUntilMs > t ? rawPausedUntilMs : null
-  const rawDouyinPausedUntilMs = surf.getPausedUntilMs('douyin')
-  const activeDouyinPausedUntilMs = rawDouyinPausedUntilMs !== null && rawDouyinPausedUntilMs > t ? rawDouyinPausedUntilMs : null
-  const recentSurf = surf.listRecentEntries(50)
-  const persistedLastSurfAt = recentSurf[0]?.createdAtMs ?? null
-  const lastSurfAt = runtimeSurf?.lastSurfAt !== undefined && runtimeSurf.lastSurfAt !== null
-    ? (persistedLastSurfAt !== null ? Math.max(runtimeSurf.lastSurfAt, persistedLastSurfAt) : runtimeSurf.lastSurfAt)
-    : persistedLastSurfAt
   const surfStatus: QqSurfRuntimeStatus = {
-    enabled: s.surfEnabled,
-    pausedUntilMs: activePausedUntilMs,
-    douyinPausedUntilMs: activeDouyinPausedUntilMs,
-    lastSurfAt,
-    lastReason: runtimeSurf?.lastReason ?? null,
-    running: runtimeSurf?.running === true,
+    enabled: false,
+    pausedUntilMs: null,
+    douyinPausedUntilMs: null,
+    lastSurfAt: runtimeSurf?.lastSurfAt ?? null,
+    lastReason: runtimeSurf?.lastReason ?? 'surf_retired',
+    running: false,
   }
   return {
     availability: s.availability,
@@ -749,19 +711,19 @@ export function buildQqOverviewSnapshot(params: {
       nativeSilkAvailable: s.nativeSilkAvailable ?? isNativeSilkAvailable(),
     },
     surfConfig: {
-      enabled: s.surfEnabled,
+      enabled: false,
       publicCommentLockedOff: PUBLIC_COMMENT_DISABLED,
-      biliPausedUntilMs: rawPausedUntilMs,
-      douyinPausedUntilMs: rawDouyinPausedUntilMs,
-      dailyTokensUsed: surf.tokensUsedSince(t - 86_400_000),
+      biliPausedUntilMs: null,
+      douyinPausedUntilMs: null,
+      dailyTokensUsed: 0,
       dailyTokensCap: DAILY_SURF_TOKENS_CAP,
-      frameCount: isValidSurfFrameCount(s.surfFrameCount) ? s.surfFrameCount : DEFAULT_SURF_FRAME_COUNT,
+      frameCount: 0,
     },
     surfStatus,
     counts: {
       stickersTotal: stickers.listAll().filter(row => !isArchivedOwnerPrivateSticker(row)).length,
       peersTotal: memory.listIsolatedPeerProfiles().length,
-      surfLogsToday: recentSurf.filter(e => e.createdAtMs >= t - 86_400_000).length,
+      surfLogsToday: 0,
     },
     autoReplyEnabled: s.autoReplyEnabled ?? true,
     groupReplyMode: s.groupReplyMode ?? 'smart',
@@ -784,13 +746,12 @@ export function buildQqOverviewSnapshot(params: {
   }
 }
 
-/** Build the masked surf-diary and isolated-social-peer ledger projection. */
+/** Build the isolated-social-peer ledger projection (video surfing crawler retired). */
 export function buildSurfAndSocialLedgerView(
-  surf: CompanionSurfLedger,
   memory: QqMemoryAdapter,
 ): { surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] } {
   return {
-    surfItems: surf.listRecentEntries(30).map(toSurfItemView),
+    surfItems: [],
     peerProfiles: memory.listIsolatedPeerProfiles().map(p => ({
       scopeKey: p.scopeKey,
       scopeType: p.surface === 'group' ? 'social_group' : 'social_dm',

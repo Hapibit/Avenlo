@@ -22,27 +22,28 @@ import { verifyRagliteSearch } from './raglite/citations.ts'
 import {
   importLocalFileIntoSession,
   normalizeSearchFilter,
-  openOriginalRequest,
   probeEmbeddingEndpointForOwner,
+  registerKnowledgeFetchRoutes,
   resolveRegisteredStoreAccess,
   resolveSessionTargetAccess,
   revisionPairSchema,
   sameSessionTarget,
   syncPathsSchema,
-  uploadRegisteredWorkspaceFile,
   validateQuery,
   type ResolvedTargetStore,
   type SessionTarget,
   type StoreTargetSpec,
 } from './remote-helpers.ts'
+import type { CitationSpanCheckResult } from './raglite/citation-span-check.ts'
 import { pickDefined } from './shared/utils.ts'
+import type { KbTurnCoordinator } from './turn-coordination.ts'
 import type {
   CitationPreviewRequest, CitationPreviewResult, EmbeddingProbeRequest, EmbeddingProbeResult, KnowledgeFilePage,
   KnowledgeLibrarySummary, KnowledgeLocalPdfOcrStatus, KnowledgeOcrInspectionResult, KnowledgeSearchFilter,
   KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadResult, LocalEmbeddingProbeOutcome,
   RagflowConnectionState, RagflowRuntimeStatus, WorkspaceLibraryBinding,
 } from './types.ts'
-import { handleKnowledgeUpload, KNOWLEDGE_ORIGINAL_PATH, KNOWLEDGE_UPLOAD_PATH, KnowledgeUploadError } from './upload.ts'
+import { KnowledgeUploadError } from './upload.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -87,23 +88,29 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     private readonly ragflow?: RagflowSettingsAccess,
     private readonly getLocalPdfOcrStatus?: () => KnowledgeLocalPdfOcrStatus,
     private readonly onStoreMutated?: () => void,
+    private readonly coordinator?: KbTurnCoordinator,
   ) {
     super(ctx, 'avenloKnowledgeUi', { namespace: 'avenloKnowledge' })
-    const deps = { ctx, manager, lifetime, onStoreMutated }
-    ctx.inject(['connection'], (scope) => {
-      scope.effect(() => scope.connection.fetch.register({
-        path: KNOWLEDGE_UPLOAD_PATH,
-        methods: ['POST'],
-        requestBody: 'streaming',
-        fetch: request => handleKnowledgeUpload(request, (...args) => uploadRegisteredWorkspaceFile(deps, ...args)),
-      }), 'avenlo-knowledge: original upload route')
-      scope.effect(() => scope.connection.fetch.register({
-        path: KNOWLEDGE_ORIGINAL_PATH,
-        methods: ['GET'],
-        requestBody: 'buffered',
-        fetch: request => openOriginalRequest(deps, request),
-      }), 'avenlo-knowledge: verified original route')
-    })
+    registerKnowledgeFetchRoutes({ ctx, manager, lifetime, onStoreMutated, coordinator })
+  }
+
+  /**
+   * Verify a settled assistant reply against retained KB excerpts for an authorized owner Session.
+   * @param sessionId - Owning root Session identifier.
+   * @param answerText - Settled assistant plain-text answer to check against turn evidence.
+   * @param turn - Optional turn index scoping evidence strictly to that turn.
+   * @param signal - Cancellation signal for the RPC invocation.
+   * @returns Grounding verification summary, or `null` when no unexpired KB evidence exists.
+   */
+  async verifyAnswerCitations(
+    sessionId: string,
+    answerText: string,
+    turn: number | undefined,
+    signal: AbortSignal,
+  ): Promise<CitationSpanCheckResult | null> {
+    const combined = this.control(signal)
+    await this.resolveSessionTarget(sessionId, combined)
+    return this.coordinator?.verifyAnswerCitations(sessionId, answerText, turn) ?? null
   }
 
   private assertOwner(): void {

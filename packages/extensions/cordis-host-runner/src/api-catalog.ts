@@ -600,6 +600,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a disposer that restores the task\'s declared defaults.',
         throws: ['If another row already supplies preferences for the same task.'],
       },
+      {
+        signature: 'registerBudgetHook(hook: AuxiliaryBudgetHook): () => void',
+        description: 'Register the single shared budget reservation hook enforced before returning auxiliary routes.',
+        parameters: [{ name: 'hook', description: 'Reservation callback returning `{ allowed: false }` when budget is exhausted.' }],
+        returns: 'Idempotent disposer removing this hook if still active.',
+      },
+      {
+        signature: 'async reserveBudget( request: { readonly taskId: string readonly route: Route readonly estimatedTokens?: number readonly creditId?: string }, signal?: AbortSignal, ): Promise<AuxiliaryBudgetReservation>',
+        description: 'Reserve background budget for a resolved auxiliary (or explicit summarization) route via the single shared hook.',
+        parameters: [{ name: 'request', description: 'Task identifier, target route, optional token estimate and idempotency key.' }, { name: 'signal', description: 'Optional cancellation signal; releases any granted reservation if aborted concurrently.' }],
+        returns: 'Reservation result including optional idempotent `release` callback.',
+      },
+      {
+        signature: 'async resolveForTask( task: Pick<AuxiliarySlotDescriptor, \'id\' | \'defaultModel\' | \'defaultEffort\'>, primary?: PrimaryModel, signal?: AbortSignal, options?: AuxiliaryResolveOptions, ): Promise<AuxiliarySelection>',
+        description: 'Resolve an auxiliary route directly via the live service for callers that do not hold a bound slot handle.',
+        parameters: [{ name: 'task', description: 'Task identifier and default model/effort policy.' }, { name: 'primary', description: 'Optional current conversation primary route or lazy resolver.' }, { name: 'signal', description: 'Optional cancellation signal.' }, { name: 'options', description: 'Optional fallback control (`allowPrimaryFallback`) and budget reservation metadata.' }],
+        returns: 'Resolved route and effort configuration callback.',
+      },
     ],
   },
   {
@@ -1237,6 +1255,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Host Remote endpoints allowing the owner UI to inspect status and sync workspace knowledge bases.',
     methods: [
       {
+        signature: 'async verifyAnswerCitations( sessionId: string, answerText: string, turn: number | undefined, signal: AbortSignal, ): Promise<CitationSpanCheckResult | null>',
+        description: 'Verify a settled assistant reply against retained KB excerpts for an authorized owner Session.',
+        parameters: [{ name: 'sessionId', description: 'Owning root Session identifier.' }, { name: 'answerText', description: 'Settled assistant plain-text answer to check against turn evidence.' }, { name: 'turn', description: 'Optional turn index scoping evidence strictly to that turn.' }, { name: 'signal', description: 'Cancellation signal for the RPC invocation.' }],
+        returns: 'Grounding verification summary, or `null` when no unexpired KB evidence exists.',
+      },
+      {
         signature: '@Remote async ragflowConnection(signal: AbortSignal): Promise<RagflowConnectionState>',
         description: 'Inspect whether the external RAGFlow connection is configured, reachable, and authenticated.',
         parameters: [{ name: 'signal', description: 'Abort signal cancelling the RPC.' }],
@@ -1454,6 +1478,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Read a verified citation excerpt with exact quote highlight offsets and live SHA-256 staleness state.',
         parameters: [{ name: 'request', description: 'Citation lookup target, path, revision, and quote excerpt parameters.' }, { name: 'signal', description: 'Abort signal cancelling the preview read.' }],
         returns: 'Verified citation preview with highlight span and staleness status.',
+      },
+    ],
+  },
+  {
+    key: 'avenloLocalEmbedding',
+    summary: 'Cordis service contract exposed at `ctx.avenloLocalEmbedding`.',
+    description: 'Cordis service contract exposed at `ctx.avenloLocalEmbedding`.',
+    methods: [
+      {
+        signature: 'readonly fingerprint: string',
+        description: 'Stable cache fingerprint identifying the built-in ONNX model space.',
+        parameters: [],
+      },
+      {
+        signature: 'isAvailable(): boolean',
+        description: 'Check whether the isolated worker script, runtime directory, model, and vocab are all present on disk.',
+        parameters: [],
+        returns: '`true` when local ONNX inference can run without errors.',
+      },
+      {
+        signature: 'embedTexts(texts: readonly string[], signal?: AbortSignal): Promise<LocalOnnxEmbedResult>',
+        description: 'Compute L2-normalized local embeddings in batches of up to 16 texts without falling back to cloud APIs.',
+        parameters: [{ name: 'texts', description: 'Non-empty texts to embed.' }, { name: 'signal', description: 'Optional cancellation signal; aborts propagate cleanly.' }],
+        returns: 'Vectors aligned with `texts`, or `{ vectors: null, reason }` when unavailable or timed out.',
       },
     ],
   },
@@ -10562,6 +10610,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type AutoMergeRequest = {\n    readonly enabled: true;\n    readonly method: MergeMethod;\n    readonly headSha: string;\n} | {\n    readonly enabled: false;\n};',
   },
   {
+    name: 'AuxiliaryBudgetHook',
+    declaration: 'export type AuxiliaryBudgetHook = (request: {\n    readonly taskId: string;\n    readonly route: Route;\n    readonly estimatedTokens?: number;\n    readonly creditId?: string;\n}) => AuxiliaryBudgetReservation | Promise<AuxiliaryBudgetReservation>;',
+  },
+  {
+    name: 'AuxiliaryBudgetReservation',
+    declaration: 'export interface AuxiliaryBudgetReservation {\n    readonly allowed: boolean;\n    readonly reason?: string;\n    readonly release?: () => void | Promise<void>;\n}',
+  },
+  {
+    name: 'AuxiliaryResolveOptions',
+    declaration: 'export interface AuxiliaryResolveOptions {\n    readonly allowPrimaryFallback?: boolean;\n    readonly reserveBudget?: boolean;\n    readonly estimatedTokens?: number;\n    readonly creditId?: string;\n}',
+  },
+  {
+    name: 'AuxiliarySelection',
+    declaration: 'export interface AuxiliarySelection {\n    readonly route: Route;\n    readonly requestedEffort?: string;\n    readonly configure: ConfigureCall;\n    readonly release?: () => void | Promise<void>;\n}',
+  },
+  {
     name: 'AuxiliarySlotDescriptor',
     declaration: 'export interface AuxiliarySlotDescriptor {\n    readonly rowId?: string;\n    readonly settingsNs: string;\n    readonly notice?: \'history\' | \'fullAccess\' | \'sessionLog\';\n    readonly id: string;\n    readonly label: LocalizedText;\n    readonly defaultModel: \'primary\' | \'auxiliary\';\n    readonly defaultEffort: \'lowest\' | \'inherit\';\n}',
   },
@@ -10860,6 +10924,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CitationPreviewResult',
     declaration: 'export interface CitationPreviewResult {\n    readonly found: boolean;\n    readonly path: string;\n    readonly page?: number;\n    readonly startLine?: number;\n    readonly endLine?: number;\n    readonly excerpt: string;\n    readonly highlightStart: number;\n    readonly highlightEnd: number;\n    readonly stale: boolean;\n    readonly currentSha256?: string;\n}',
+  },
+  {
+    name: 'CitationSpanCheckResult',
+    declaration: 'export interface CitationSpanCheckResult {\n    readonly verified: boolean;\n    readonly matchedTokens: readonly string[];\n    readonly unsupportedTokens: readonly string[];\n    readonly truncated?: boolean;\n}',
   },
   {
     name: 'ClaimOutcome',
@@ -13724,6 +13792,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'LocalObservationBackendOptions',
     declaration: 'export interface LocalObservationBackendOptions {\n    readonly platform?: NodeJS.Platform;\n    readonly enableControl?: boolean | (() => boolean);\n    readonly windowListLimit?: number;\n    readonly commandTimeoutMs?: number;\n    readonly screenshotTimeoutMs?: number;\n    readonly maxScreenshotDimension?: number;\n    readonly delegate?: ObservationBackend;\n    readonly idleTimeoutMs?: number;\n    readonly loadCuaDriver?: () => Promise<CuaDriverModule>;\n    readonly groundingEndpoint?: string;\n    readonly mouseSpeed?: MouseSpeedProfile | (() => MouseSpeedProfile);\n    readonly cornerFailSafe?: boolean | (() => boolean);\n}',
+  },
+  {
+    name: 'LocalOnnxEmbedResult',
+    declaration: 'export interface LocalOnnxEmbedResult {\n    readonly vectors: number[][] | null;\n    readonly reason: string | null;\n}',
   },
   {
     name: 'LogExporterOptions',

@@ -1047,6 +1047,31 @@ previewAutomatic( catalog: ReadonlyMap<string, readonly { id: string }[] | null>
  * @throws If another row already supplies preferences for the same task.
  */
 registerPreference(task: string, read: () => AuxiliaryTaskPreference): () => void
+
+/**
+ * Register the single shared budget reservation hook enforced before returning auxiliary routes.
+ * @param hook - Reservation callback returning `{ allowed: false }` when budget is exhausted.
+ * @returns Idempotent disposer removing this hook if still active.
+ */
+registerBudgetHook(hook: AuxiliaryBudgetHook): () => void
+
+/**
+ * Reserve background budget for a resolved auxiliary (or explicit summarization) route via the single shared hook.
+ * @param request - Task identifier, target route, optional token estimate and idempotency key.
+ * @param signal - Optional cancellation signal; releases any granted reservation if aborted concurrently.
+ * @returns Reservation result including optional idempotent `release` callback.
+ */
+async reserveBudget( request: { readonly taskId: string readonly route: Route readonly estimatedTokens?: number readonly creditId?: string }, signal?: AbortSignal, ): Promise<AuxiliaryBudgetReservation>
+
+/**
+ * Resolve an auxiliary route directly via the live service for callers that do not hold a bound slot handle.
+ * @param task - Task identifier and default model/effort policy.
+ * @param primary - Optional current conversation primary route or lazy resolver.
+ * @param signal - Optional cancellation signal.
+ * @param options - Optional fallback control (`allowPrimaryFallback`) and budget reservation metadata.
+ * @returns Resolved route and effort configuration callback.
+ */
+async resolveForTask( task: Pick<AuxiliarySlotDescriptor, 'id' | 'defaultModel' | 'defaultEffort'>, primary?: PrimaryModel, signal?: AbortSignal, options?: AuxiliaryResolveOptions, ): Promise<AuxiliarySelection>
 ```
 
 Source: [`packages/llm/auxiliary-model/src/index.ts`](../../packages/llm/auxiliary-model/src/index.ts)

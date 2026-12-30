@@ -60,11 +60,11 @@ export interface MainShellChrome {
 }
 
 /**
- * Whether this Electron process has an explicitly enabled packaged update source.
- * @returns true when auto-update is enabled, the app is packaged, and `app-update.yml` exists.
+ * Whether this Electron process has a packaged update source enabled (default on unless `AVENLO_DESKTOP_AUTO_UPDATE=0`).
+ * @returns true when `AVENLO_DESKTOP_AUTO_UPDATE` is not `'0'`, the app is packaged, and `app-update.yml` exists.
  */
 export function hasPackagedUpdateSource(): boolean {
-  return process.env.AVENLO_DESKTOP_AUTO_UPDATE === '1'
+  return process.env.AVENLO_DESKTOP_AUTO_UPDATE !== '0'
     && app.isPackaged
     && existsSync(join(process.resourcesPath, 'app-update.yml'))
 }

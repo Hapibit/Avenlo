@@ -133,13 +133,58 @@ export interface ConsolidationLeaseReceipt {
   readonly expiresAtMs: number
 }
 
+const SQ8_MAGIC = [0x53, 0x51, 0x38, 0x00] as const
+const SQ8_HEADER_BYTES = 8
+
 function hashString(value: string): string { return createHash('sha256').update(value, 'utf8').digest('hex') }
-function encodeFloat32(vector: readonly number[]): Uint8Array {
-  const arr = new Float32Array(vector)
-  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
+
+/**
+ * 将有限浮点向量编码为紧凑 SQ8 量化 BLOB（`'SQ8\0'` 魔数 + Float32 LE 缩放系数 + `Int8Array`）。
+ * @param vector - 待缓存的原始向量。
+ * @returns 体积约为原始 Float32 25% 的 SQ8 量化字节数组。
+ */
+export function encodeSq8Vector(vector: readonly number[]): Uint8Array {
+  let absMax = 0
+  for (const val of vector) {
+    const abs = Math.abs(val)
+    if (Number.isFinite(abs) && abs > absMax) absMax = abs
+  }
+  const out = new Uint8Array(SQ8_HEADER_BYTES + vector.length)
+  out[0] = SQ8_MAGIC[0]; out[1] = SQ8_MAGIC[1]; out[2] = SQ8_MAGIC[2]; out[3] = SQ8_MAGIC[3]
+  const rawScale = absMax > 0 ? absMax / 127 : 0
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  view.setFloat32(4, rawScale, true)
+  const scale = view.getFloat32(4, true)
+  if (scale > 0 && Number.isFinite(scale)) {
+    const quantized = new Int8Array(out.buffer, out.byteOffset + SQ8_HEADER_BYTES, vector.length)
+    for (let i = 0; i < vector.length; i += 1) {
+      quantized[i] = Math.max(-127, Math.min(127, Math.round((vector[i] ?? 0) / scale)))
+    }
+  }
+  return out
 }
-function decodeFloat32(blob: unknown, expectedDims: number): number[] | undefined {
-  if (!(blob instanceof Uint8Array) || expectedDims <= 0 || blob.byteLength !== expectedDims * 4) return undefined
+
+/**
+ * 解码 `node_vectors` BLOB：优先识别 `'SQ8\0'` 量化格式，并向后兼容旧版无魔数 Float32 原始字节。
+ * @param blob - 从 SQLite 读取的二进制向量字段。
+ * @param expectedDims - 预期向量维度。
+ * @returns 有限且非全零的浮点向量；格式异常或维度不匹配时返回 `undefined`。
+ */
+export function decodeVectorBlob(blob: unknown, expectedDims: number): number[] | undefined {
+  if (!(blob instanceof Uint8Array) || expectedDims <= 0) return undefined
+  if (
+    blob.byteLength === SQ8_HEADER_BYTES + expectedDims
+    && blob[0] === SQ8_MAGIC[0] && blob[1] === SQ8_MAGIC[1]
+    && blob[2] === SQ8_MAGIC[2] && blob[3] === SQ8_MAGIC[3]
+  ) {
+    const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength)
+    const scale = view.getFloat32(4, true)
+    if (!Number.isFinite(scale) || scale <= 0) return undefined
+    const quantized = new Int8Array(blob.buffer, blob.byteOffset + SQ8_HEADER_BYTES, expectedDims)
+    const values = Array.from(quantized, q => q * scale)
+    return values.some(value => value !== 0) ? values : undefined
+  }
+  if (blob.byteLength !== expectedDims * 4) return undefined
   const copy = new Uint8Array(blob.byteLength)
   copy.set(blob)
   const values = Array.from(new Float32Array(copy.buffer))
@@ -737,7 +782,7 @@ export class MemoryRuntimeDb {
     return runBipartitePPR(filteredSeedWeights, this.graphCache.cardToEntities, this.graphCache.entityToCards, { isCardValid: isValidCard })
   }
 
-  /** 批量保存复合主键 `(card_id, model_fingerprint)` Float32 向量，并在同事务维护模型维度校验。 */
+  /** 批量保存复合主键 `(card_id, model_fingerprint)` SQ8 量化向量，并在同事务维护模型维度校验。 */
   saveVectors(entries: readonly { id: string; revision: string; vector: readonly number[] }[], fingerprint: string): boolean {
     if (entries.length === 0) return true
     const first = entries[0]
@@ -752,7 +797,7 @@ export class MemoryRuntimeDb {
         'INSERT OR REPLACE INTO node_vectors (card_id, revision_hash, model_fingerprint, dimensions, vector, updated_at) '
         + 'VALUES (?, ?, ?, ?, ?, ?)',
       )
-      for (const item of entries) stmt.run(item.id, hashString(item.revision), modelKey, dimensions, encodeFloat32(item.vector), now)
+      for (const item of entries) stmt.run(item.id, hashString(item.revision), modelKey, dimensions, encodeSq8Vector(item.vector), now)
       return { result: true }
     }) ?? false
   }
@@ -778,7 +823,7 @@ export class MemoryRuntimeDb {
           for (const row of rows as NodeVecRow[]) {
             if (row.revision_hash !== revHashById.get(row.card_id) && row.revision_hash !== revRawById.get(row.card_id)) continue
             if (expectedMetaDim !== undefined && Number.isInteger(expectedMetaDim) && row.dimensions !== expectedMetaDim) continue
-            const vec = decodeFloat32(row.vector, row.dimensions)
+            const vec = decodeVectorBlob(row.vector, row.dimensions)
             if (vec !== undefined) out.set(row.card_id, vec)
           }
         }, [modelKey, fingerprint],

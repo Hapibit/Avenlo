@@ -23,7 +23,6 @@ import {
   findClosestParameterName,
   ToolCallReliabilityTracker,
 } from '../src/tool-call-diagnostics.ts'
-import { searchDeferredTools } from '../src/tool-deferral-search.ts'
 import { createPresetRootAgent, executeToolCall, markReadonlyTool } from './_helpers.ts'
 
 class MockAdapter extends LlmAdapter {
@@ -516,20 +515,6 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
       })
       expect(zeroHopRes.isError).toBe(false)
 
-      const selectHits = searchDeferredTools([
-        {
-          name: 'avenlo_bench_deferred',
-          category: 'knowledge',
-          description: 'Deferred benchmark tool.',
-          keywords: ['benchmark'],
-          parametersSummary: '(query, top_k?)',
-          activated: false,
-        },
-      ], 'select:avenlo_bench_deferred')
-      expect(selectHits.map(h => h.name)).toEqual(['avenlo_bench_deferred'])
-      diagnosedCount += 1
-      recoveredCount += 1
-
       expect(diagnoseMalformedJsonArgs('```json\n{"action":"list","path":"a.md"}\n```').length).toBeGreaterThan(0)
       diagnosedCount += 1
       recoveredCount += 1
@@ -537,8 +522,8 @@ describe('live stateless tools/post-execute diagnostics and telemetry', () => {
       diagnosedCount += 1
       recoveredCount += 1
 
-      expect(diagnosedCount).toBe(15)
-      expect(recoveredCount).toBe(15)
+      expect(diagnosedCount).toBe(14)
+      expect(recoveredCount).toBe(14)
       await handle.dispose()
     } finally {
       await ctx.fiber.dispose()

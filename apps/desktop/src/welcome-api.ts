@@ -7,6 +7,7 @@ import type { DesktopLocale } from './locale.ts'
 /** Private native welcome channels, installed only while its window exists. */
 export const WELCOME_IPC = {
   saveApiKey: 'dsh-welcome:save-api-key',
+  saveProvider: 'dsh-welcome:save-provider',
   analytics: 'dsh-welcome:analytics',
   analyticsEnabled: 'dsh-welcome:analytics-enabled',
   skip: 'dsh-welcome:skip',
@@ -19,6 +20,16 @@ export const WELCOME_IPC = {
 
 /** Credential writes return a safe outcome without exposing Host diagnostics. */
 export type WelcomeSaveResult = { readonly ok: true } | { readonly ok: false }
+
+/** Structured vendor-neutral provider configuration submitted during desktop first run. */
+export interface WelcomeProviderSavePayload {
+  readonly provider: string
+  readonly apiKey?: string
+  readonly baseUrl?: string
+  readonly model?: string
+  readonly apiKeyEnv?: string
+  readonly api?: string
+}
 
 /**
  * One-time notification retained by the main process until Welcome receives it:
@@ -49,6 +60,12 @@ export interface WelcomeOperations {
    * @returns whether the write completed, without private error details.
    */
   saveApiKey(value: string): Promise<WelcomeSaveResult>
+  /**
+   * Store a vendor-neutral provider configuration before entering the workspace.
+   * @param input - structured provider configuration (API key, optional base URL and model).
+   * @returns whether the write completed, without private error details.
+   */
+  saveProvider?(input: WelcomeProviderSavePayload): Promise<WelcomeSaveResult>
   /**
    * Enter the workspace without writing an onboarding-completion setting.
    * @returns completion after the workspace opens.

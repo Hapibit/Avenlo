@@ -22,6 +22,22 @@ export type BookTab = keyof typeof TAB_LABELS
 export const OWNER_TAB_ORDER: readonly BookTab[] = ['companion', 'lifestyle', 'qq', 'current', 'history', 'todo']
 export const SESSION_TAB_ORDER: readonly BookTab[] = ['current', 'history', 'companion']
 
+/** Return visible book tabs gated by installed companion service, persona availability, and QQ pane. */
+export function visibleBookTabs(
+  owner: boolean,
+  hasCompanionPersona: boolean,
+  hasQq: boolean,
+  hasCompanionService = hasCompanionPersona,
+): readonly BookTab[] {
+  if (owner) {
+    return OWNER_TAB_ORDER.filter(key =>
+      (key !== 'companion' || hasCompanionPersona)
+      && ((key !== 'lifestyle' && key !== 'todo') || hasCompanionService)
+      && (key !== 'qq' || hasQq))
+  }
+  return SESSION_TAB_ORDER.filter(key => hasCompanionPersona || key !== 'companion')
+}
+
 /** Keep everyday navigation and the explicit settings entry on one toolbar. */
 export function CompanionNavigation({
   t, title, owner, tab, tabId, hasCompanion, hasQq = false, settingsOpen, dirty, onSettings, onDiary, onSelect,
@@ -66,8 +82,7 @@ export function CompanionNavigation({
           label={t('title')}
           value={tab}
           onChange={onSelect}
-          items={(owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER)
-            .filter(key => (hasCompanion || key !== 'companion') && (hasQq || key !== 'qq'))
+          items={visibleBookTabs(owner, hasCompanion, hasQq)
             .map(key => ({
               value: key,
               label: t(TAB_LABELS[key]),

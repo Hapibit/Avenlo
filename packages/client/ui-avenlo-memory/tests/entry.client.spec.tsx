@@ -1375,7 +1375,6 @@ it('toggles global silent mode from hero vibe control on CompanionPage without r
   f.props.companionActions.setSilent = setSilent
   render(<CompanionPage {...f.props} />)
   expect(screen.queryByRole('checkbox', { name: '全局静默免打扰' })).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: zh.heroPreferences }))
   const focusSilentBtn = within(screen.getByRole('group', { name: zh.capsuleVibeGroup })).getByRole('button', { name: zh.capsuleVibeFocusSilent })
   await act(async () => { fireEvent.click(focusSilentBtn) })
   expect(setSilent).toHaveBeenCalledWith(true, expect.any(AbortSignal))
@@ -1610,7 +1609,6 @@ it('keeps watchLifestyle address stable across background subscribeChanges and r
   f.props.companionActions.generateSilently = generateSilently
 
   render(<CompanionPage {...f.props} />)
-  fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: zh.heroWriteDiaryBtn }))
   })
@@ -1640,7 +1638,6 @@ it('omits onOpenLifestyle in non-owner MemoryEntry page view so quick tasks cann
   const f = fixture(data(false))
   const generateSilently = vi.fn(async () => {})
   render(<MemoryEntry {...f.props} companionActions={{ generateSilently }} presentation="page" />)
-  fireEvent.click(screen.getByRole('button', { name: zh.heroDiaryLabel }))
 
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: zh.heroWriteDiaryBtn }))
@@ -2356,4 +2353,22 @@ it('keeps the owner lifestyle tab and QQ pane reachable when no companion person
   const qqStub = await screen.findByTestId('qq-pane-stub')
   expect(qqStub.getAttribute('data-active')).toBe('true')
   expect(qqStub.textContent).toContain('QQ 配置已就绪')
+})
+
+it('shows only Memory navigation and core memory tabs when companion service is not mounted', () => {
+  const coreOnlyData: MemoryPageView = { ...data(false) }
+  delete (coreOnlyData as { persona?: unknown }).persona
+  delete (coreOnlyData as { current?: unknown }).current
+  const f = ownerFixture(coreOnlyData as MemoryPageView & CompanionPageView)
+  const props: CompanionPageProps = { ...f.props }
+  delete (props as { companionActions?: unknown }).companionActions
+  render(<CompanionPage {...props} />)
+
+  expect(screen.getByRole('heading', { name: zh.memoryNavigation, level: 1 })).toBeTruthy()
+  expect(screen.getByRole('tab', { name: zh.currentTab }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByRole('tab', { name: zh.historyTab })).toBeTruthy()
+  expect(screen.queryByRole('tab', { name: zh.companionTab })).toBeNull()
+  expect(screen.queryByRole('tab', { name: zh.lifeLifestyleTab })).toBeNull()
+  expect(screen.queryByRole('tab', { name: zh.todoTab })).toBeNull()
+  expect(screen.queryByRole('tab', { name: zh.lifeQqCompanion })).toBeNull()
 })

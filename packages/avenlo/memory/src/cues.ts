@@ -5,12 +5,13 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { z } from 'zod'
 import { extractAssertionSnippet, isKnowledgeBaseDuplicateText, refuseDeniedWrite } from './authority.ts'
-import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
+import { isExplicitPromiseText, isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
 import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import { isSkydiveCueSession } from './sources.ts'
+import { isSycophanticFiller } from './surprise-fade.ts'
 import type { MemoryCue, MemoryCueKind, MemoryCueStatus } from './types.ts'
 
 /** 环形缓冲最大保留条数硬顶。 */
@@ -141,93 +142,67 @@ function trimCueRing(cues: readonly MemoryCue[]): MemoryCue[] {
   return next
 }
 
-const CUE_PROMISE_RE = new RegExp(
-  '约定|答应|下次一起|明天继续|周末一起|回头我们|下次接着|待续|明天再聊|下次再看|'
-  + String.raw`\b(?:promise|let's continue|continue tomorrow|next time together|talk tomorrow|to be continued)\b`,
-  'iu',
-)
-const CUE_PREFERENCE_RE = new RegExp(
-  '喜欢|讨厌|偏好|习惯|忌口|过敏|不吃|不喝|常用|惯用|爱喝|爱吃|以后叫我|称呼我|我住在|搬到|搬去|定居|我在做|'
-  + '我叫|我是(?!说|问)|本名|英文名|'
-  + '这个项目|本项目|我们项目|统一用|改用|换用|架构|数据库是|后端用|前端用|严禁|禁止|不要用|别用|必须用|'
-  + '(?:我|本人)(?:的|患有|得了|目前|平时|生日|老家|收入|工作)|'
-  + '没学过|没接触过|不太熟|不熟悉|(?<![a-z])不熟|零基础|初学|刚入门|'
-  + '熟悉[^，。；;\r\n]{1,20}(?:但|不过|就是|不太|不熟|没学过)|'
-  + '讲得?(?:再)?通俗(?:一点|点|些)|通俗(?:一点|点|些)讲|'
-  + '少(?:贴|写|讲|放)(?:点|一些)?公式|多(?:举|给|讲|看)(?:点|些|几个)?例子|'
-  + '先看(?:代码|例子)再看公式|先讲原理再看代码|别(?:讲|写)太抽象|用类比(?:讲|解释)|'
-  + String.raw`\b(?:i\s+(?:prefer|like|love|hate|dislike|usually|always\s+use|am\s+allergic\s+to|live\s+in|work\s+as|work\s+in|haven't\s+learned)|`
-  + String.raw`my\s+name\s+is|i\s+am\s+a|`
-  + String.raw`this\s+project|we\s+use|switched\s+from|migrated\s+to|never\s+use|always\s+use|database\s+is|`
-  + String.raw`i(?:'m|\s+am)\s+(?:new\s+to|not\s+familiar\s+with)|`
-  + String.raw`more\s+examples|less\s+(?:math|formulas?)|explain\s+(?:simply|intuitively)|`
-  + String.raw`my\s+(?:favorite|preference|habit|allergy|birthday|hometown|editor|ide|timezone)|call\s+me)\b`,
-  'iu',
-)
-const CUE_BLOCKER_RE = new RegExp(
-  '卡住|卡在|一直报错|没跑通|死锁|搞不定|踩坑|没想通|总是失败|排查不出|'
-  + String.raw`\b(?:stuck\s+(?:on|at)|keeps?\s+failing|erroring|deadlock|can't\s+figure\s+out|blocked\s+by|hit\s+a\s+snag|failing\s+to)\b`,
-  'iu',
-)
-const CUE_EXPERIENCE_RE = new RegExp(
-  '一起做|终于跑通|终于修好|搞定了|上线了|我们完成了|搭好了|重构完|'
-  + '终于(?:搞懂|弄懂|明白|理解|想通|理顺)了?|豁然开朗|理顺了|想通了|搞懂了|弄懂了|彻底懂了|原来是这样|'
-  + '(?<!没|还没|未)跑通了|调通了|打通了|'
-  + String.raw`\b(?:finally\s+(?:worked|fixed|passing|shipped|understood|got\s+it|clicked|makes\s+sense)|`
-  + String.raw`we\s+(?:finished|built|shipped|completed|refactored)|`
-  + String.raw`it\s+(?:finally\s+)?clicked|makes\s+sense\s+now|figured\s+it\s+out|got\s+it\s+working)\b`,
-  'iu',
-)
-const CUE_AFFECT_RE = new RegExp(
-  '好累|困死|又熬夜|太开心|太棒了|崩溃|焦虑|松了口气|顿悟了|'
-  + String.raw`\b(?:exhausted|so\s+tired|sleepy|stayed\s+up\s+late|so\s+happy|awesome|overwhelmed|anxious|relieved|aha\s+moment)\b`,
-  'iu',
-)
+const KB_DIRECT_ECHO_RE = /\bavenlo_kb_(?:read|search)\b/iu
+const STUDY_BREAKTHROUGH_HINT_RE = /(?:搞懂了|弄懂了|想通了|豁然开朗|理顺了|彻底懂了|原来是这样|aha\s+moment)/iu
+const MIN_SEMANTIC_GATE_CHARS = 6
 
-const CUE_AFFECT_STRIP_RE = new RegExp(
-  `(?:${CUE_AFFECT_RE.source}|\\b(?:i\\s+am|i'm|feeling|feel|so|very|really|just|today)\\b|`
-  + String.raw`(?:今天|我现在|我|真|好|太|很|超|非常|简直|有点|真的|了|啊|呀|哦|呢|吧|哈)|[\s，,。；;！!？?.~…])+`,
-  'giu',
-)
-
-function hasSubstantiveAffectContext(snippet: string): boolean {
-  const residual = snippet.replace(CUE_AFFECT_STRIP_RE, '')
-  return residual.length >= 4
+/** 安全与噪声门控判定结果：通过后即可交由回合后辅助模型做语义抽取。 */
+export interface SemanticSafetyGateResult {
+  readonly ok: boolean
+  readonly snippet?: string
+  readonly reason?: string
 }
 
 /**
- * 0-Token 判定单条用户文本是否携带值得入缓冲的情境线索，并校验密钥与假言阻断。
+ * 轻量化安全与噪声门控：仅拦截密钥、拒写指令、知识库回声、提示词注入/纯问句与寒暄应答噪声；
+ * 通过后允许任意自然语言表达进入回合后辅助模型语义判断，不再依赖硬编码中文关键词词表。
  * @param rawText - 用户原始输入或已核实 ASR 文本。
- * @returns 命中时返回分类、显著度与脱敏短片段，否则返回 undefined。
+ * @returns 校验结果、脱敏短片段及被拦原因。
  */
-export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salience: number; snippet: string } | undefined {
+export function passesSemanticSafetyGate(rawText: string): SemanticSafetyGateResult {
   try {
     refuseSecrets(rawText)
     refuseDeniedWrite(rawText)
   } catch (blocked) {
-    // 含密钥或明确“别记/取消记忆”的输入不进入线索缓冲。
-    reportMemoryUnexpectedFallback('classifyUserCue input rejected', blocked, 'policy')
-    return undefined
+    // 含密钥或明确“别记/取消记忆”的输入不进入线索缓冲与辅助模型抽取。
+    reportMemoryUnexpectedFallback('passesSemanticSafetyGate input rejected', blocked, 'policy')
+    const msg = blocked instanceof Error ? blocked.message : ''
+    return { ok: false, reason: msg.includes('取消') || msg.includes('不要记') ? 'denied-write' : 'secret' }
   }
-  if (isKnowledgeBaseDuplicateText(rawText) || /\bavenlo_kb_(?:read|search)\b/iu.test(rawText)) return undefined
+  if (isKnowledgeBaseDuplicateText(rawText) || KB_DIRECT_ECHO_RE.test(rawText)) {
+    return { ok: false, reason: 'kb-echo' }
+  }
   const snippet = extractAssertionSnippet(rawText)
-  if (snippet.length < 3) return undefined
+  if (snippet.length < 3) return { ok: false, reason: 'no-assertion' }
   try {
     refuseSecrets(snippet)
   } catch (secretInSnippet) {
-    // 二次校验短片段，确保绝不落盘任何敏感凭据。
-    reportMemoryUnexpectedFallback('classifyUserCue snippet rejected', secretInSnippet, 'policy')
-    return undefined
+    // 二次校验短片段，确保绝不落盘或外发任何敏感凭据。
+    reportMemoryUnexpectedFallback('passesSemanticSafetyGate snippet rejected', secretInSnippet, 'policy')
+    return { ok: false, reason: 'secret' }
   }
+  if (isSycophanticFiller(snippet)) return { ok: false, reason: 'noise' }
+  const nonWsLen = snippet.replace(/\s+/gu, '').length
+  if (nonWsLen < MIN_SEMANTIC_GATE_CHARS && !isUserCorrectionOrDissatisfaction(snippet)) {
+    return { ok: false, reason: 'too-short' }
+  }
+  return { ok: true, snippet }
+}
 
+/**
+ * 向后兼容的线索分类入口：先经 {@link passesSemanticSafetyGate} 安全与噪声门控，
+ * 再给出极简高信号分类提示（用户纠错、明确约定、学习突破或一般自然线索 `'experience'`）。
+ * @param rawText - 用户原始输入或已核实 ASR 文本。
+ * @returns 通过安全门控时返回分类提示、显著度与脱敏短片段，否则返回 undefined。
+ */
+export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salience: number; snippet: string } | undefined {
+  const gate = passesSemanticSafetyGate(rawText)
+  if (!gate.ok || gate.snippet === undefined) return undefined
+  const { snippet } = gate
   if (isUserCorrectionOrDissatisfaction(snippet)) return { kind: 'preference', salience: 0.90, snippet }
-  if (snippet.length < 4) return undefined
-  if (CUE_PROMISE_RE.test(snippet)) return { kind: 'promise', salience: 0.88, snippet }
-  if (CUE_PREFERENCE_RE.test(snippet)) return { kind: 'preference', salience: 0.85, snippet }
-  if (CUE_BLOCKER_RE.test(snippet)) return { kind: 'blocker', salience: 0.78, snippet }
-  if (CUE_EXPERIENCE_RE.test(snippet)) return { kind: 'experience', salience: 0.80, snippet }
-  if (CUE_AFFECT_RE.test(snippet) && hasSubstantiveAffectContext(snippet)) return { kind: 'affect', salience: 0.70, snippet }
-  return undefined
+  if (isExplicitPromiseText(snippet)) return { kind: 'promise', salience: 0.88, snippet }
+  if (STUDY_BREAKTHROUGH_HINT_RE.test(snippet)) return { kind: 'experience', salience: 0.80, snippet }
+  return { kind: 'experience', salience: 0.65, snippet }
 }
 
 function extractSemanticFileStem(rawPath: unknown): string | undefined {

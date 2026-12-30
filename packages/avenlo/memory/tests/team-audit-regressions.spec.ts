@@ -131,8 +131,20 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
         }],
       },
     }
+    const expectedRecalled = [
+      { id: 'recall:1:0', summary: 'a', kind: 'recalled' },
+      { id: 'recall:1:1', summary: 'b', kind: 'recalled' },
+      { id: 'recall:1:2', summary: 'c', kind: 'recalled' },
+      { id: 'recall:1:3', summary: 'd', kind: 'recalled' },
+      { id: 'recall:1:4', summary: 'e', kind: 'recalled' },
+    ]
+    const expectedCaptured = [{ id: 'm1', summary: 'pref', kind: 'captured' }]
     state = applyMemoryActivityProjection(state, recalled)
-    expect(memoryActivityProjection.wire.view(state)).toEqual({ recalledCount: 5, writtenCount: 0 })
+    expect(memoryActivityProjection.wire.view(state)).toEqual({
+      recalledCount: 5,
+      writtenCount: 0,
+      recentRecalled: expectedRecalled,
+    })
     const afterRecallView = memoryActivityProjection.wire.view(state)
 
     // Native tool/call updates pendingCalls ONLY and MUST keep exact view reference (Object.is).
@@ -159,13 +171,18 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
           id: 'tr-1' as MessageId,
           toolCallId: 'call-w1' as ToolCallId,
           source: { kind: 'tool', callId: 'call-w1' as ToolCallId },
-          content: [{ type: 'text', text: '{"state":"active","id":"m1"}（提示：study 域已记录为 reviewing。）' }],
+          content: [{ type: 'text', text: '{"state":"active","id":"m1","text":"pref"}（提示：study 域已记录为 reviewing。）' }],
           isError: false,
         },
       },
     }
     state = applyMemoryActivityProjection(state, writeResult)
-    expect(memoryActivityProjection.wire.view(state)).toEqual({ recalledCount: 5, writtenCount: 1 })
+    expect(memoryActivityProjection.wire.view(state)).toEqual({
+      recalledCount: 5,
+      writtenCount: 1,
+      recentRecalled: expectedRecalled,
+      recentCaptured: expectedCaptured,
+    })
     expect(Object.keys(state.pendingCalls)).toHaveLength(0)
 
     // PTC dispatch (avenlo_memory_search + avenlo_memory_remember + ignored list/duplicate/error).
@@ -184,7 +201,12 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
       },
     }
     state = applyMemoryActivityProjection(state, ptcSearch)
-    expect(memoryActivityProjection.wire.view(state)).toEqual({ recalledCount: 7, writtenCount: 1 })
+    expect(memoryActivityProjection.wire.view(state)).toEqual({
+      recalledCount: 7,
+      writtenCount: 1,
+      recentRecalled: expectedRecalled,
+      recentCaptured: expectedCaptured,
+    })
 
     const ptcListExperience: SessionEvent<'tool/ptc-dispatch'> = {
       type: 'tool/ptc-dispatch',
@@ -223,6 +245,8 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
     expect(memoryActivityProjection.wire.viewSchema.parse(memoryActivityProjection.wire.view(roundTripped))).toEqual({
       recalledCount: 7,
       writtenCount: 1,
+      recentRecalled: expectedRecalled,
+      recentCaptured: expectedCaptured,
     })
 
     // Optional registration succeeds via ctx.inject(['sessionProjections'], ...).

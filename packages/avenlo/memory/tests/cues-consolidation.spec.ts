@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -382,29 +383,29 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     expect(explainSecret).toBeUndefined()
   })
 
-  it('classifies learning background preferences and comprehension breakthroughs without matching noisy short phrases', () => {
-    // Learning background & style preferences
-    expect(classifyUserCue('我以前没学过线性代数')?.kind).toBe('preference')
-    expect(classifyUserCue('我对 Rust 异步运行时不熟')?.kind).toBe('preference')
-    expect(classifyUserCue('我熟悉 Python 但不熟 C++ 模板')?.kind).toBe('preference')
-    expect(classifyUserCue('我习惯先看代码再看公式')?.kind).toBe('preference')
-    expect(classifyUserCue('这部分讲得再通俗点吧')?.kind).toBe('preference')
-    expect(classifyUserCue('少贴公式，多举例子会更好理解')?.kind).toBe('preference')
-    expect(classifyUserCue('我是零基础刚入门编译原理')?.kind).toBe('preference')
+  it('passes natural learning statements through the semantic safety gate while blocking filler and short noise', () => {
+    // Natural statements pass into post-turn auxiliary extraction without fixed keyword cages
+    expect(classifyUserCue('我以前没学过线性代数')?.snippet).toBe('我以前没学过线性代数')
+    expect(classifyUserCue('我对 Rust 异步运行时不熟')?.snippet).toBe('我对 Rust 异步运行时不熟')
+    expect(classifyUserCue('我熟悉 Python 但不熟 C++ 模板')?.snippet).toBe('我熟悉 Python 但不熟 C++ 模板')
+    expect(classifyUserCue('我习惯先看代码再看公式')?.snippet).toBe('我习惯先看代码再看公式')
+    expect(classifyUserCue('这部分讲得再通俗点吧')?.snippet).toBe('这部分讲得再通俗点吧')
+    expect(classifyUserCue('少贴公式，多举例子会更好理解')?.snippet).toBe('少贴公式，多举例子会更好理解')
+    expect(classifyUserCue('我是零基础刚入门编译原理')?.snippet).toBe('我是零基础刚入门编译原理')
 
-    // Comprehension breakthroughs
+    // Comprehension breakthroughs carry higher salience hint
     expect(classifyUserCue('这个闭包作用域链终于搞懂了')?.kind).toBe('experience')
-    expect(classifyUserCue('听完这个类比瞬间豁然开朗了')?.kind).toBe('experience')
+    expect(classifyUserCue('听完这个类比瞬间豁然开朗了')?.salience).toBeGreaterThanOrEqual(0.8)
     expect(classifyUserCue('把状态机流转逻辑理顺了')?.kind).toBe('experience')
     expect(classifyUserCue('原来是这样调度任务的呀')?.kind).toBe('experience')
     expect(classifyUserCue('改完边界条件之后测试跑通了')?.kind).toBe('experience')
 
-    // Negative / noisy short phrases must not be misclassified as experience or preference
+    // Greeting/acknowledgment filler and ultra-short strings stay blocked
     expect(classifyUserCue('好的')).toBeUndefined()
     expect(classifyUserCue('谢谢')).toBeUndefined()
     expect(classifyUserCue('继续下一步')).toBeUndefined()
-    expect(classifyUserCue('先帮我熟悉一下这个仓库结构')).toBeUndefined()
-    expect(classifyUserCue('这里一直还没跑通了')?.kind).toBe('blocker')
+    expect(classifyUserCue('先帮我熟悉一下这个仓库结构')?.kind).toBe('experience')
+    expect(classifyUserCue('这里一直还没跑通了')?.kind).toBe('experience')
   })
 
   it('consolidates avenlo-pet:<petId> virtual session cues via any live idle root agent without calling observeSession while enforcing safety and draft gates', async () => {
@@ -414,6 +415,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const ctx = new Context()
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
       await ctx.plugin(UserQuestions)
       await ctx.plugin(memory, { recallStrategy: 'lexical' })
       const loop = await mountAgentLoopTestHarness(ctx)
@@ -535,6 +537,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const ctx = new Context()
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
       await ctx.plugin(UserQuestions)
       await ctx.plugin(memory)
       const loop = await mountAgentLoopTestHarness(ctx)
@@ -730,6 +733,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const ctx = new Context()
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'stub' } })
       await ctx.plugin(UserQuestions)
       await ctx.plugin(memory)
       const loop = await mountAgentLoopTestHarness(ctx)
@@ -772,11 +776,13 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       expect(petCue).toBeDefined()
       expect(ctx.avenloMemoryConsolidate.listPendingPetSessionIds?.()).toContain('avenlo-pet:dafeiyu')
 
-      spyEphemeralLlm(ctx).mockResolvedValueOnce(
-        JSON.stringify([
-          { category: 'user_fact', text: '平时习惯晚上散步半小时', scope: 'global', seqs: [petCue!.seq] },
-        ]),
-      )
+      spyEphemeralLlm(ctx).mockImplementation(async ({ prompt }) => (
+        prompt.includes('散步')
+          ? JSON.stringify([
+            { category: 'user_fact', text: '平时习惯晚上散步半小时', scope: 'global', seqs: [petCue!.seq] },
+          ])
+          : '[]'
+      ))
       const invocation: import('@deepseek-ai/dsh-typert-protocol').RemoteInvocation = {
         request: { namespace: 'avenloMemory', method: 'consolidateNow', args: {} },
         service: 'avenloMemoryUi',
@@ -811,6 +817,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const ctx = new Context()
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'stub' } })
       await ctx.plugin(UserQuestions)
       await ctx.plugin(memory, { recallStrategy: 'lexical' })
       const loop = await mountAgentLoopTestHarness(ctx)
@@ -862,6 +869,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     let releaseGenerate: (() => void) | undefined
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'stub' } })
       await ctx.plugin(UserQuestions)
       await ctx.plugin(memory)
       const loop = await mountAgentLoopTestHarness(ctx)
@@ -937,6 +945,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const storeB = await MemoryStore.open(dirB)
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'stub' } })
       const loop = await mountAgentLoopTestHarness(ctx)
       const root = await loop.create(SessionId('shared-backoff-sess'), { provider: 'mock', model: 'stub' })
       const msgEvent = root.session.append('user/message', createUserMessage({

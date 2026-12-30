@@ -4,8 +4,8 @@
  */
 
 import { DatabaseSync } from 'node:sqlite'
+import { computeTombstoneContentHash, MEMORY_TOMBSTONES_TABLE_SQL } from '@deepseek-ai/dsh-avenlo-contracts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createQqSurfOrchestrator } from '../src/bili-frame-watcher.ts'
 import { formatCoalescedTurnForPrompt, QqMemoryAdapter } from '../src/memory-lens.ts'
 import { resolveQqTurnPrincipal } from '../src/memory-lens-policy.ts'
 import { recordCoreTombstonesInTx } from '../src/memory-tombstone-guard.ts'
@@ -37,7 +37,6 @@ import {
   type InboundQqMessage,
   type QqChatMessageItem,
 } from '../src/types.ts'
-import { CompanionSurfLedger } from '../src/video-surf.ts'
 import { createQqVoiceQueue } from '../src/voice-queue.ts'
 
 function localMs(year: number, month1: number, day: number, hour: number, minute: number): number {
@@ -190,7 +189,6 @@ describe('Carbon-Fix Worker D regressions', () => {
     initCoreTables(db)
     const memory = new QqMemoryAdapter(db)
     const stickers = new QqStickerVault(db)
-    const surf = new CompanionSurfLedger(db)
     const ownerId = asQqUserId('10001')
     memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
 
@@ -251,7 +249,7 @@ describe('Carbon-Fix Worker D regressions', () => {
     // 2. turn-pipeline filters tombstoned qq_chat_messages from LLM context while keeping UI chat logs intact
     const turnCaptured: string[] = []
     const pipeline = createQqTurnPipeline({
-      memory, stickers, surf, chat,
+      memory, stickers, chat,
       voiceQueue: createQqVoiceQueue({ synthesizeSegmentToPcm24k: async () => Buffer.alloc(4) }),
       getClient: () => fake.client,
       getLlm: () => ({
@@ -443,92 +441,6 @@ describe('Carbon-Fix Worker D regressions', () => {
     db.close()
   })
 
-  it('Life P1-2: suppresses non-manual Bilibili auto-shares during 03:00 quiet hours and adapts share tone to persona playfulness', async () => {
-    const db = new DatabaseSync(':memory:')
-    const memory = new QqMemoryAdapter(db)
-    const surf = new CompanionSurfLedger(db)
-    const ownerId = asQqUserId('10001')
-    memory.bindVerifiedOwner(ownerId, 'Owner', 1_000)
-    const sentTexts: string[] = []
-    const fake = makeFakeClient(sentTexts)
-    await fake.client.connect()
-
-    let clockMs = localMs(2026, 6, 1, 3, 0)
-    let playfulness = 20
-    let cute = 0
-    const rateLimiter = new QqOutboundRateLimiter({ minGapMs: 0, maxPerMinute: 100, maxPerHour: 1000, nowMs: () => clockMs })
-    const chat = new QqChatService({
-      sql: db, memory, rateLimiter, getClient: () => fake.client, getBotQq: () => '123456', isSilent: () => false, nowMs: () => clockMs,
-    })
-
-    let seq = 0
-    const orch = createQqSurfOrchestrator({
-      surf, memory, chat, rateLimiter,
-      autoShareMinIntervalMs: 0,
-      maxAutoSharesPerDay: 10,
-      runBiliTick: async ({ shareToOwner, nowMs }) => {
-        seq += 1
-        const entryId = surf.recordSurfEntry({
-          platform: 'bilibili', videoId: `BV1Quiet${seq}`, title: `测试视频${seq}`,
-          digest: `简短摘要${seq}`, url: `https://www.bilibili.com/video/BV1Quiet${seq}`,
-          focusState: 'L2_IDLE_TRANSITION', tokensUsed: 30, nowMs,
-        })
-        const shared = await shareToOwner({
-          entryId, videoId: `BV1Quiet${seq}`, title: `测试视频${seq}`,
-          digest: `简短摘要${seq}`, url: `https://www.bilibili.com/video/BV1Quiet${seq}`,
-        })
-        return { surfed: true, reason: 'surfed_popular_bilibili', entryId, sharedToOwner: shared }
-      },
-      getClient: () => fake.client,
-      idlePlatforms: ['bilibili'],
-      getFocusState: () => 'L2_IDLE_TRANSITION',
-      getBotQq: () => '123456',
-      getSelfName: () => '小满',
-      getCompanionContext: () => ({
-        name: '小满', description: '', styleSummary: '', playfulness, cute,
-        moodLabel: '', vitalsHint: '', ambientActivity: '', ambientLocation: '',
-        growthTraits: [], duePromises: [], ownerAddresses: [],
-      }),
-      isSurfEnabled: () => true,
-      isShareToOwnerEnabled: () => true,
-      isSilent: () => false,
-      isDisposed: () => false,
-      nowMs: () => clockMs,
-    })
-
-    // 1. 03:00 AM background auto-share is gated by quiet hours (23..8)
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 20))
-    expect(sentTexts).toHaveLength(0)
-
-    // 2. Manual trigger at 03:00 AM bypasses quiet hours; calm persona omits [旺柴] (face 319)
-    const manualQuiet = await orch.triggerNow({ platform: 'bilibili' })
-    expect(manualQuiet.sharedToOwner).toBe(true)
-    expect(sentTexts[0]).toContain('刚在 B 站看到一个还不错的视频')
-    expect(sentTexts[0]).not.toContain('"face"')
-
-    // 3. 14:00 PM neutral persona omits [旺柴] (face 319)
-    clockMs = localMs(2026, 6, 1, 14, 0)
-    playfulness = 50
-    cute = 1
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 20))
-    expect(sentTexts).toHaveLength(2)
-    expect(sentTexts[1]).toContain('刚逛 B 站刷到一个有意思的视频')
-    expect(sentTexts[1]).not.toContain('"face"')
-
-    // 4. 14:00 PM playful persona encodes [旺柴] as OneBot face segment 319
-    playfulness = 80
-    cute = 2
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 20))
-    expect(sentTexts).toHaveLength(3)
-    expect(sentTexts[2]).toContain('"type":"face","data":{"id":"319"}')
-
-    fake.dispose()
-    db.close()
-  })
-
   it('Life P0-2/P1-3/P2-3: injects relationshipSummary into owner_main only, captures promises in bridged DMs, and pairs calm poke turns', async () => {
     const ownerId = asQqUserId('10001')
     const peerId = asQqUserId('20002')
@@ -642,5 +554,49 @@ describe('Carbon-Fix Worker D regressions', () => {
 
     fake.dispose()
     db.close()
+  })
+
+  it('P1-4: populates content_hash for MEMORY_TOMBSTONES_TABLE_SQL and upgrades after ALTER TABLE', () => {
+    const stdDb = new DatabaseSync(':memory:')
+    stdDb.exec(MEMORY_TOMBSTONES_TABLE_SQL)
+    const created = recordCoreTombstonesInTx(
+      sql => stdDb.prepare(sql),
+      [{ id: 'core_hash_1', text: 'Owner: 我对海鲜过敏', scopeKey: 'global', category: 'user_fact' }],
+      'user_forget',
+      '2026-06-01T00:00:00Z',
+      stdDb,
+    )
+    expect(created).toBe(1)
+    const expectedHash = computeTombstoneContentHash('我对海鲜过敏')
+    const stdRow = stdDb.prepare(
+      "SELECT content_hash, payload_json FROM memory_tombstones WHERE memory_id = 'core_hash_1'",
+    ).get() as { content_hash: string | null; payload_json: string } | undefined
+    expect(stdRow?.content_hash).toBe(expectedHash)
+    expect((JSON.parse(stdRow?.payload_json ?? '{}') as { contentHash?: string }).contentHash).toBe(expectedHash)
+    stdDb.close()
+
+    // Legacy 6-column table falls back cleanly and does not latch a stale false cache across ALTER TABLE
+    const legacyDb = new DatabaseSync(':memory:')
+    initCoreTables(legacyDb)
+    expect(recordCoreTombstonesInTx(
+      sql => legacyDb.prepare(sql),
+      [{ id: 'legacy_1', text: '旧表墓碑测试', scopeKey: 'global', category: 'user_fact' }],
+      'user_forget',
+      '2026-06-01T00:00:00Z',
+      legacyDb,
+    )).toBe(1)
+    legacyDb.exec('ALTER TABLE memory_tombstones ADD COLUMN content_hash TEXT;')
+    expect(recordCoreTombstonesInTx(
+      sql => legacyDb.prepare(sql),
+      [{ id: 'upgraded_1', text: '升级后墓碑测试', scopeKey: 'global', category: 'user_fact' }],
+      'user_forget',
+      '2026-06-01T00:01:00Z',
+      legacyDb,
+    )).toBe(1)
+    const upgradedRow = legacyDb.prepare(
+      "SELECT content_hash FROM memory_tombstones WHERE memory_id = 'upgraded_1'",
+    ).get() as { content_hash: string | null } | undefined
+    expect(upgradedRow?.content_hash).toBe(computeTombstoneContentHash('升级后墓碑测试'))
+    legacyDb.close()
   })
 })

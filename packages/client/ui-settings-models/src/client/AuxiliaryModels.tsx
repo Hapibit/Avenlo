@@ -277,7 +277,9 @@ export function AuxiliaryModels({ tasks, data, readOnly, loading, t, reload, slo
     <section className={`${css.rowCard} ${css.auxiliary}`} data-plugin-models={tasks ? true : undefined} aria-label={heading} aria-busy={busy || loading}>
       <div className={css.sectionHeader}>
         <h3 className={css.rowName}>{heading}</h3>
-        <p className={css.advancedHint}>{tasks ? t('taskModelHint') : t('auxiliaryHint')}</p>
+        <p className={css.advancedHint} data-auxiliary-budget-notice={tasks ? undefined : ''}>
+          {tasks ? t('taskModelHint') : t('auxiliaryHint')}
+        </p>
       </div>
       {rows.map(row => <PreferenceRow key={row.setting.ns} {...row} shared={shared} catalog={catalog}
         routes={routes} groups={groups} t={t} write={write} />)}

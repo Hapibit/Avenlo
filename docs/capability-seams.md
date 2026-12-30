@@ -402,6 +402,7 @@ flowchart LR
   svc_avenloKnowledge["ctx.avenloKnowledge<br/>Avenlo knowledge turn-coordination service"]
   pkg_avenlo_memory["avenlo-memory"]
   svc_avenloKnowledgeUi["ctx.avenloKnowledgeUi<br/>Avenlo knowledge UI remote"]
+  svc_avenloLocalEmbedding["ctx.avenloLocalEmbedding<br/>Avenlo local ONNX embedding service"]
   svc_avenloMemoryConsolidate["ctx.avenloMemoryConsolidate<br/>Avenlo memory consolidation service"]
   pkg_avenlo_voice["avenlo-voice"]
   svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
@@ -452,6 +453,7 @@ flowchart LR
   pkg_avenlo_companion --> svc_avenloTokenUsageUi
   pkg_avenlo_knowledge --> svc_avenloKnowledge
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloLocalEmbedding
   pkg_avenlo_memory --> svc_avenloMemoryConsolidate
   pkg_avenlo_memory --> svc_avenloMemoryDigest
   pkg_avenlo_memory --> svc_avenloMemoryUi
@@ -676,6 +678,7 @@ flowchart LR
   svc_avenloDesktopPulse --> pkg_avenlo_pet
   svc_avenloDesktopPulse --> pkg_avenlo_voice
   svc_avenloKnowledge --> pkg_avenlo_memory
+  svc_avenloLocalEmbedding --> pkg_avenlo_knowledge
   svc_avenloMemoryConsolidate --> pkg_avenlo_companion
   svc_avenloMemoryConsolidate --> pkg_avenlo_pet
   svc_avenloMemoryConsolidate --> pkg_avenlo_voice
@@ -1034,6 +1037,7 @@ flowchart LR
 | `ctx.avenloTokenUsageUi` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | - | - | Owner-only Host UI Remote serving 90/180/365-day token heatmaps, day drill-downs, and coalesced revision updates; the package README owns the contract. |
 | `ctx.avenloKnowledge` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | [`avenlo-memory`](../packages/avenlo/memory) | - | Read-only per-session KB retrieval turn coordination and zero-LLM anti-echo service for sibling Host plugins. |
 | `ctx.avenloKnowledgeUi` | `core` | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | - | - | Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract. |
+| `ctx.avenloLocalEmbedding` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-knowledge`](../packages/avenlo/knowledge) | - | Shared lightweight child-process local ONNX embedding service reused by memory and knowledge with zero-error lexical degradation. |
 | `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation. |
 | `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI. |
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract. |

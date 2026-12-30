@@ -1,7 +1,13 @@
 /** 后台记忆整理与巩固专用的有界临时模型调用封装。 */
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { estimateMemoryTokenCount, reserveBackgroundExtraCall, type BudgetLedger } from './budget-ledger.ts'
+import {
+  estimateMemoryTokenCount,
+  refundBackgroundExtraCall,
+  reserveBackgroundExtraCall,
+  type BudgetLedger,
+} from './budget-ledger.ts'
 import {
   pickLowReasoningEffort,
   runBoundedEphemeralLlmCall,
@@ -28,6 +34,9 @@ async function backgroundTextInternal(
     readonly system?: string
     readonly purpose?: MemoryBackgroundCallPurpose
     readonly reserveFallback?: () => boolean
+    readonly onDispatched?: () => void
+    readonly budgetEstimatedTokens?: number
+    readonly budgetCreditId?: string
   },
 ): Promise<string | undefined> {
   const outcome = await runBoundedEphemeralLlmCall({
@@ -45,17 +54,21 @@ async function backgroundTextInternal(
     throwOnUnavailable: !softStreamFailure,
     throwOnStreamError: !softStreamFailure,
     checkBudgetBeforeAvailability: true,
+    allowPrimaryFallback: !softStreamFailure,
     overflowBehavior: 'throw',
     ...pickDefined({
       system: options?.system,
       purpose: options?.purpose,
       onBeforeFallback: options?.reserveFallback,
+      onDispatched: options?.onDispatched,
+      budgetEstimatedTokens: options?.budgetEstimatedTokens,
+      budgetCreditId: options?.budgetCreditId,
     }),
   })
   return outcome.status === 'ok' ? outcome.text : undefined
 }
 
-/** 严格后台文本生成（空返回或超时抛出可读错误）。 */
+/** 严格后台文本生成（空返回或超时抛出可读错误；仅用户显式触发允许 `allowPrimaryFallback: true`）。 */
 export async function backgroundText(
   ctx: Context,
   agent: Agent,
@@ -64,6 +77,9 @@ export async function backgroundText(
   options?: {
     readonly system?: string
     readonly purpose?: MemoryBackgroundCallPurpose
+    readonly onDispatched?: () => void
+    readonly budgetEstimatedTokens?: number
+    readonly budgetCreditId?: string
   },
 ): Promise<string> {
   const result = await backgroundTextInternal(ctx, agent, prompt, signal, false, options)
@@ -110,14 +126,46 @@ export async function tryBackgroundText(
       creditId,
     }),
   })
-  const reservation = reserveAttempt(budgetOptions?.creditId)
+  const effectiveCreditId = budgetOptions?.creditId ?? `bg-text:${randomUUID()}`
+  const reservation = reserveAttempt(effectiveCreditId)
   if (!reservation.allowed) return undefined
-  const fallbackCreditId = budgetOptions?.creditId === undefined ? undefined : `${budgetOptions.creditId}:fallback`
-  return backgroundTextInternal(ctx, agent, prompt, signal, true, {
-    ...pickDefined({
-      system: budgetOptions?.system,
-      purpose: budgetOptions?.purpose,
-    }),
-    reserveFallback: () => reserveAttempt(fallbackCreditId).allowed,
-  })
+  const dispatchState = { dispatched: false }
+  try {
+    // 后台静默调用始终保持 softStreamFailure=true（即 allowPrimaryFallback: false）；
+    // NO_ADAPTER 回落复用同一 creditId，依赖 BudgetLedger 幂等去重避免单次调用双倍扣费。
+    return await backgroundTextInternal(ctx, agent, prompt, signal, true, {
+      ...pickDefined({
+        system: budgetOptions?.system,
+        purpose: budgetOptions?.purpose,
+      }),
+      budgetEstimatedTokens: estimatedCost,
+      budgetCreditId: effectiveCreditId,
+      onDispatched: () => { dispatchState.dispatched = true },
+      reserveFallback: () => reserveBackgroundExtraCall({
+        ctx,
+        estimatedCost,
+        window: reservation.window,
+        creditId: effectiveCreditId,
+        ...pickDefined({
+          ledger: budgetOptions?.ledger,
+          storeDirectory: budgetOptions?.storeDirectory,
+          store: budgetOptions?.store,
+        }),
+      }).allowed,
+    })
+  } finally {
+    if (!dispatchState.dispatched && !reservation.deduplicated) {
+      refundBackgroundExtraCall({
+        ctx,
+        window: reservation.window,
+        amount: estimatedCost,
+        creditId: `${effectiveCreditId}:refund`,
+        ...pickDefined({
+          ledger: budgetOptions?.ledger,
+          storeDirectory: budgetOptions?.storeDirectory,
+          store: budgetOptions?.store,
+        }),
+      })
+    }
+  }
 }

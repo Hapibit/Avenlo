@@ -274,13 +274,12 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       'tool-ask-user',
       'tool-todo',
       'tool-web',
-      'tool-cordis',
-      'present',
-      'tool-document',
-      'tool-plugin-manager',
       'tool-plugin-market',
     ]) {
       expect(byPluginId.has(requiredId), `preset-super-agent missing plugin "${requiredId}"`).toBe(true)
+    }
+    for (const prunedId of ['tool-cordis', 'present', 'tool-document', 'tool-plugin-manager']) {
+      expect(byPluginId.has(prunedId), `preset-super-agent should prune non-essential plugin "${prunedId}"`).toBe(false)
     }
 
     const serializedSuperAgent = JSON.stringify(presetSuperAgent)
@@ -346,21 +345,29 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       expect('retainRatio' in policy).toBe(false)
     }
     expect(resolvedCompaction.modelPolicies.length).toBe(6)
-    for (const [provider, model, contextWindow, reservedMaxTokens, cappedThreshold, cappedMask] of [
-      ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768, 160_000, 128_000],
-      ['aliyun-bailian', 'qwen-plus', 1_000_000, 32_768, 160_000, 128_000],
-      ['aliyun-bailian', 'qwen-flash', 1_000_000, 32_768, 160_000, 128_000],
-      ['aliyun-bailian', 'qwen-vl-max', 131_072, 8_192, undefined, undefined],
-      ['deepseek-official', 'deepseek-flash', 128_000, 32_768, undefined, undefined],
-      ['deepseek-official', 'deepseek-v4-flash', 128_000, 32_768, undefined, undefined],
+    for (const [provider, model, contextWindow, reservedMaxTokens, capThreshold, capMask, expectExactCap] of [
+      ['aliyun-bailian', 'qwen3.8-omni-flash', 1_000_000, 32_768, 160_000, 128_000, true],
+      ['aliyun-bailian', 'qwen-plus', 1_000_000, 32_768, 160_000, 128_000, true],
+      ['aliyun-bailian', 'qwen-flash', 1_000_000, 32_768, 160_000, 128_000, true],
+      ['aliyun-bailian', 'qwen-vl-max', 131_072, 8_192, 112_000, 92_000, false],
+      ['deepseek-official', 'deepseek-flash', 128_000, 32_768, 112_000, 92_000, false],
+      ['deepseek-official', 'deepseek-v4-flash', 128_000, 32_768, 112_000, 92_000, false],
     ] as const) {
       const targetPolicy = resolveTargetPolicy(resolvedCompaction, { provider, model })
       const spec = resolveCompactSpec(targetPolicy, contextWindow, reservedMaxTokens)
       expect(spec.thresholdTokens).toBeGreaterThan(0)
       expect(spec.progressiveMaskTokens).toBeGreaterThan(0)
       expect(spec.progressiveMaskTokens).toBeLessThan(spec.thresholdTokens)
-      if (cappedThreshold !== undefined) expect(spec.thresholdTokens).toBe(cappedThreshold)
-      if (cappedMask !== undefined) expect(spec.progressiveMaskTokens).toBe(cappedMask)
+      if (expectExactCap) {
+        expect(spec.thresholdTokens).toBe(capThreshold)
+        expect(spec.progressiveMaskTokens).toBe(capMask)
+      } else {
+        expect(spec.thresholdTokens).toBeLessThanOrEqual(capThreshold)
+        expect(spec.progressiveMaskTokens).toBeLessThanOrEqual(capMask)
+        const cappedSpec = resolveCompactSpec(targetPolicy, 256_000, reservedMaxTokens)
+        expect(cappedSpec.thresholdTokens).toBe(capThreshold)
+        expect(cappedSpec.progressiveMaskTokens).toBe(capMask)
+      }
     }
 
     const prunerCfg = compactionChildren.find(child => child['id'] === 'tool-result-pruner')?.['config']

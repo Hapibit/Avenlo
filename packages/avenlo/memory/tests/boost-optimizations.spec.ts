@@ -84,6 +84,23 @@ function extractCoreBlock(req: GenerateOptions): string | undefined {
   return undefined
 }
 
+function expectSq8VectorClose(actual: readonly number[] | undefined, expected: readonly number[]): void {
+  expect(actual).toBeDefined()
+  expect(actual).toHaveLength(expected.length)
+  let dot = 0
+  let normA = 0
+  let normB = 0
+  for (let i = 0; i < expected.length; i += 1) {
+    const x = actual![i]!
+    const y = expected[i]!
+    expect(x).toBeCloseTo(y, 2)
+    dot += x * y
+    normA += x * x
+    normB += y * y
+  }
+  expect(dot / (Math.sqrt(normA) * Math.sqrt(normB))).toBeGreaterThanOrEqual(0.999)
+}
+
 describe('memory boost optimizations', () => {
   it('consolidates vectors into avenlo-core.sqlite without creating memory-vectors.sqlite or memory-index.sqlite', async () => {
     const dir = await makeTempDir('avenlo-vec-unify-')
@@ -91,13 +108,17 @@ describe('memory boost optimizations', () => {
 
     const db1 = new MemoryRuntimeDb(dir)
     const cache1 = createRuntimeVectorCache(db1)
-    expect(cache1.saveEmbedding('card-1', 'rev-a', 'model-v1', vec1)).toBe(true)
-    expect(cache1.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1')).toEqual(vec1)
-    // Revision / model mismatch returns empty
-    expect(cache1.load([{ id: 'card-1', revision: 'rev-b' }], 'model-v1').size).toBe(0)
-    expect(cache1.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v2').size).toBe(0)
-    cache1.close()
-    db1.close()
+    try {
+      expect(cache1.saveEmbedding('card-1', 'rev-a', 'model-v1', vec1)).toBe(true)
+      expectSq8VectorClose(cache1.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1'), vec1)
+      // Revision / model mismatch returns empty
+      expect(cache1.load([{ id: 'card-1', revision: 'rev-b' }], 'model-v1').size).toBe(0)
+      expect(cache1.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v2').size).toBe(0)
+    } finally {
+      cache1.close()
+      db1.close()
+      closeCoreDb(dir)
+    }
 
     // Single authoritative avenlo-core.sqlite MUST exist and legacy secondary SQLite files MUST NOT be created
     expect((await stat(resolveCoreDbPath(dir))).isFile()).toBe(true)
@@ -107,11 +128,15 @@ describe('memory boost optimizations', () => {
     // Reopen avenlo-core.sqlite -> vector persists
     const db2 = new MemoryRuntimeDb(dir)
     const cache2 = createRuntimeVectorCache(db2)
-    expect(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1')).toEqual(vec1)
-    cache2.resetModel('model-v1')
-    expect(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').size).toBe(0)
-    cache2.close()
-    db2.close()
+    try {
+      expectSq8VectorClose(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1'), vec1)
+      cache2.resetModel('model-v1')
+      expect(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').size).toBe(0)
+    } finally {
+      cache2.close()
+      db2.close()
+      closeCoreDb(dir)
+    }
   })
 
   it('keeps recall free of full-ledger writes, preserves Plan-mode zero-disk-write, and flushes dirty usage into avenlo-core.sqlite on teardown', async () => {
@@ -630,8 +655,8 @@ describe('memory boost optimizations', () => {
         [{ id: 'vec-a', revision: 'rev-a' }, { id: 'vec-b', revision: 'rev-b' }],
         'model-core',
       )
-      expect(hits.get('vec-a')).toEqual([1, 0, 0])
-      expect(hits.get('vec-b')).toEqual([0, 1, 0])
+      expectSq8VectorClose(hits.get('vec-a'), [1, 0, 0])
+      expectSq8VectorClose(hits.get('vec-b'), [0, 1, 0])
 
       cache.deleteEmbedding('vec-a')
       const afterDelete = cache.load(
@@ -639,7 +664,7 @@ describe('memory boost optimizations', () => {
         'model-core',
       )
       expect(afterDelete.has('vec-a')).toBe(false)
-      expect(afterDelete.get('vec-b')).toEqual([0, 1, 0])
+      expectSq8VectorClose(afterDelete.get('vec-b'), [0, 1, 0])
 
       cache.resetModel('model-core')
       expect(cache.load([{ id: 'vec-b', revision: 'rev-b' }], 'model-core').size).toBe(0)

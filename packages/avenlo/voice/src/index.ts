@@ -587,7 +587,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       prepareDial: async ({ voice: requestedVoice, signal, skydive }) => {
         const stored = await readStoredProviderConfig()
         if (stored.provider === 'openai-compatible') {
-          if (skydive) throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
           const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
           const issue = openAiCompatibleConfigError(resolved)
           if (issue !== undefined) throw issue
@@ -674,6 +673,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // session creation (never in standard, never mutating tools mid-session on dial/hangup).
   const installedHangupTools = new Map<Agent, () => void>()
   const installStaticHangupTool = (agent: Agent): void => {
+    if (disposed) return
     if (agent.session.header.origin === 'subagent') return
     const agentPreset = agent.session.header.agentPreset ?? 'standard'
     if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return

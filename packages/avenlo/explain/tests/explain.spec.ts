@@ -252,27 +252,22 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
       html: '<script src="&#104;ttps://evil.example/entity.js"></script><div>hi</div>',
     })).toThrow('离线沙箱')
 
-    // 3. onload / onerror attributes (including after `>` inside quotes or inside <body>) and javascript: URIs are neutralized/rejected.
-    const xssCleaned = prepareExplainWidgetMeta({
+    // 3. onload / onerror attributes fail loudly with actionable addEventListener guidance;
+    //    javascript: URIs remain rejected.
+    expect(() => prepareExplainWidgetMeta({
       title: 'Event Handler XSS',
       html: '<body data-x=">" onload="alert(1)"><svg title=">" onload="alert(2)"><circle cx="5" cy="5" r="4" /></svg><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(3)"></body>',
-    })
-    expect(xssCleaned.html).not.toMatch(/\bonload\b/iu)
-    expect(xssCleaned.html).not.toMatch(/\bonerror\b/iu)
-    expect(xssCleaned.html).not.toContain('<body')
-    expect(xssCleaned.html).toContain('<circle cx="5" cy="5" r="4" />')
+    })).toThrow(/禁止使用内联事件处理器属性.*onload.*onerror.*addEventListener/su)
 
     expect(() => prepareExplainWidgetMeta({
       title: 'Javascript Href XSS',
       html: '<a data-x=">" href="&#106;avascript:alert(1)">click</a>',
     })).toThrow('javascript:')
 
-    const slashCleaned = prepareExplainWidgetMeta({
+    expect(() => prepareExplainWidgetMeta({
       title: 'Slash Separator Attribute XSS',
       html: '<svg/onload="alert(9)"><circle cx="5" cy="5" r="4" /></svg>',
-    })
-    expect(slashCleaned.html).not.toMatch(/\bonload\b/iu)
-    expect(slashCleaned.html).toContain('<circle cx="5" cy="5" r="4" />')
+    })).toThrow(/禁止使用内联事件处理器属性.*onload.*addEventListener/su)
 
     expect(() => prepareExplainWidgetMeta({
       title: 'Slash Separator Javascript URI',
@@ -295,59 +290,48 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
     expect(clampedTall.preferredHeight).toBe(960)
   })
 
-  it('strips all on* event handlers including case variants while preserving safe attributes', () => {
-    const cleaned = prepareExplainWidgetMeta({
-      title: 'Inline Event Handler Strip',
+  it('rejects all on* event handlers (including case variants and <marker>) with addEventListener guidance while preserving safe attributes', () => {
+    expect(() => prepareExplainWidgetMeta({
+      title: 'Inline Event Handler Reject',
       html: [
         '<div id="card" data-online="true" onclick="alert(1)" ONMOUSEOVER="alert(2)" onFocus="alert(3)" oNaNiMaTiOnStArT="alert(4)">',
         '<button/onClick="alert(5)" type="button">Step</button>',
-        '<svg viewBox="0 0 10 10"><defs><marker id="arrow" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker></defs><rect width="10" height="10" onpointerdown="alert(6)"/></svg>',
+        '<svg viewBox="0 0 10 10"><defs><marker id="arrow" orient="auto" onclick="alert(7)"><path d="M0,0 L10,5 L0,10 z"/></marker></defs><rect width="10" height="10" onpointerdown="alert(6)"/></svg>',
         '</div>',
       ].join(''),
+    })).toThrow(/禁止使用内联事件处理器属性.*onclick.*addEventListener/su)
+
+    const safeOnly = prepareExplainWidgetMeta({
+      title: 'Safe Non-Handler Attributes',
+      html: '<div id="card" data-online="true"><button type="button">Step</button><svg viewBox="0 0 10 10"><defs><marker id="arrow" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker></defs><rect width="10" height="10"/></svg></div>',
     })
+    expect(safeOnly.html).toContain('id="card"')
+    expect(safeOnly.html).toContain('data-online="true"')
+    expect(safeOnly.html).toContain('orient="auto"')
 
-    expect(cleaned.html).not.toMatch(/(?:^|[\s/])on[a-z]+=/iu)
-    expect(cleaned.html).toContain('id="card"')
-    expect(cleaned.html).toContain('data-online="true"')
-    expect(cleaned.html).toContain('orient="auto"')
-    expect(cleaned.html).toContain('<button type="button">Step</button>')
-    expect(cleaned.html).toContain('<rect width="10" height="10"/>')
-
-    const attrBypassCleaned = prepareExplainWidgetMeta({
-      title: 'Quoted Raw Tag Bypass Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'Quoted Raw Tag Bypass Reject',
       html: '<div onclick="alert(1)" data-note="<script></script>">Safe</div>',
-    })
-    expect(attrBypassCleaned.html).not.toMatch(/(?:^|[\s/])on[a-z]+=/iu)
-    expect(attrBypassCleaned.html).toContain('data-note="<script></script>"')
+    })).toThrow(/禁止使用内联事件处理器属性.*onclick.*addEventListener/su)
 
-    const rawEndTagBypassCleaned = prepareExplainWidgetMeta({
-      title: 'HTML5 Raw End Tag Bypass Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'HTML5 Raw End Tag Bypass Reject',
       html: [
         '<script>const ok = 1;</script/x><div onclick="alert(1)">A</div>',
         '<style>.a{color:red}</style foo=bar><span onmouseover="alert(2)">B</span>',
         '<script>const b = 2;</script title=">"><button onfocus="alert(3)">C</button>',
       ].join(''),
-    })
-    expect(rawEndTagBypassCleaned.html).not.toMatch(/(?:^|[\s/])on[a-z]+=/iu)
-    expect(rawEndTagBypassCleaned.html).toContain('const ok = 1;')
-    expect(rawEndTagBypassCleaned.html).toContain('const b = 2;')
-    expect(rawEndTagBypassCleaned.html).toContain('<div>A</div>')
-    expect(rawEndTagBypassCleaned.html).toContain('<span>B</span>')
-    expect(rawEndTagBypassCleaned.html).toContain('<button>C</button>')
+    })).toThrow(/禁止使用内联事件处理器属性.*onclick.*addEventListener/su)
 
-    const unquotedQuoteEndTagCleaned = prepareExplainWidgetMeta({
-      title: 'HTML5 Unquoted Quote End Tag Bypass Strip',
+    expect(() => prepareExplainWidgetMeta({
+      title: 'HTML5 Unquoted Quote End Tag Bypass Reject',
       html: [
         '<script>const u = 1;</script x=a"b><img src=data:image/png;base64,iVBOR onerror=alert(1)>',
         '<style>.u{color:blue}</style x=a"b><div onclick=alert(2)>D</div>',
         '<script>const q = 1;</script "><div onclick=alert(3)>E</div>',
         '<div x=a"b onclick=alert(4)>F</div>',
       ].join(''),
-    })
-    expect(unquotedQuoteEndTagCleaned.html).not.toMatch(/(?:^|[\s/])on[a-z]+=/iu)
-    expect(unquotedQuoteEndTagCleaned.html).toContain('<div>D</div>')
-    expect(unquotedQuoteEndTagCleaned.html).toContain('<div>E</div>')
-    expect(unquotedQuoteEndTagCleaned.html).toContain('<div x=a"b>F</div>')
+    })).toThrow(/禁止使用内联事件处理器属性.*onerror.*addEventListener/su)
   })
 
   it.each([

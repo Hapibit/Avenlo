@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import {
   createDetachedSession,
   mountAgentLoopTestDependencies,
@@ -70,6 +71,7 @@ async function createMemoryHost(prefix: string, options?: {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+  await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
   await ctx.plugin(TokenMeter)
   await ctx.plugin(UserQuestions)
   options?.beforeMemoryPlugin?.(ctx)

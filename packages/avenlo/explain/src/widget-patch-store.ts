@@ -11,7 +11,7 @@
 import { randomBytes } from 'node:crypto'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { ToolArgsError } from '@deepseek-ai/dsh-tools'
-import { isPlainRecord } from './tool-deferral-search.ts'
+import { isPlainRecord } from './shared-utils.ts'
 import { EXPLAIN_META_KIND, EXPLAIN_TOOL_NAME } from './types.ts'
 
 /** Maximum sanitized widgets retained per root session (LRU eviction beyond this bound). */
@@ -33,6 +33,7 @@ export type ExplainFailureCategory =
   | 'patch_not_found'
   | 'patch_ambiguous'
   | 'sanitize_size'
+  | 'sanitize_inline_handler'
   | 'sanitize_offline'
   | 'sanitize_security'
   | 'sanitize_other'
@@ -127,6 +128,7 @@ export function classifyExplainFailure(error: unknown): ExplainFailureCategory {
   if (message.includes('命中了') && message.includes('必须唯一命中 1 处')) return 'patch_ambiguous'
   if (message.includes('未找到 widget_id') || message.includes('尚未渲染过微件')) return 'widget_not_found'
   if (message.includes('超出上限') || message.includes('128 KiB')) return 'sanitize_size'
+  if (message.includes('禁止使用内联事件处理器属性')) return 'sanitize_inline_handler'
   if (message.includes('离线沙箱')) return 'sanitize_offline'
   if (
     message.includes('iframe')

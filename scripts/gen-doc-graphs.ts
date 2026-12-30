@@ -1274,6 +1274,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Host UI service for workspace-folder knowledge base status and manual incremental synchronization; the package README owns the contract.',
   },
   {
+    key: 'avenloLocalEmbedding',
+    pkg: 'avenlo-memory',
+    title: 'Avenlo local ONNX embedding service',
+    mode: 'core',
+    consumers: ['avenlo-knowledge'],
+    note: 'Shared lightweight child-process local ONNX embedding service reused by memory and knowledge with zero-error lexical degradation.',
+  },
+  {
     key: 'avenloMemoryConsolidate',
     pkg: 'avenlo-memory',
     title: 'Avenlo memory consolidation service',

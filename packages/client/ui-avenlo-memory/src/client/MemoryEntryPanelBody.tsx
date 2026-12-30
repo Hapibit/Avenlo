@@ -41,7 +41,7 @@ import type {
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionCapsuleRuntime, CompanionPendingCounts } from './CompanionCapsule.tsx'
 import { ConversationPendingStrip } from './ConversationPendingStrip.tsx'
-import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
+import { visibleBookTabs, type BookTab } from './CompanionNavigation.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import {
   CATEGORY_FILTERS,
@@ -165,6 +165,7 @@ export interface MemoryEntryPanelBodyProps {
   readonly tabNavDir: 'none' | 'forward' | 'backward'
   readonly visitedTabs: ReadonlySet<BookTab>
   readonly hasCompanion: boolean
+  readonly hasCompanionService?: boolean | undefined
   readonly hasQq: boolean
   readonly settingsOpen: boolean
   readonly memoryOnlyPopover: boolean
@@ -218,7 +219,7 @@ export interface MemoryEntryPanelBodyProps {
 export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JSX.Element {
   const {
     t, activeLocale, useResource, page, owner, ready, tab, tabId, tabNavDir, visitedTabs,
-    hasCompanion, hasQq, settingsOpen, memoryOnlyPopover, heading, revision, resourceStatus,
+    hasCompanion, hasCompanionService = hasCompanion, hasQq, settingsOpen, memoryOnlyPopover, heading, revision, resourceStatus,
     data, emptyLibrary, reviewSessionId, currentSessionId, actionSessionId,
     actionWorkspaceId, sessionOptions, companionActions, mergedHeroActions, todoActions,
     subscribeChanges, capsuleRuntime, conversationPending, heroMilestones, companionDrafts, setCompanionDrafts,
@@ -258,7 +259,8 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
         ? (data.bailianAuthorized === false ? { label: t('memoryBadgeBailianNoScope'), warning: true } : { label: t('memoryBadgeBailian') })
         : data.embeddingMode === 'remote'
           ? (data.remoteAuthorized === false ? { label: t('memoryBadgeRemoteNoScope'), warning: true } : { label: t('memoryBadgeRemote') })
-          : data.embeddingMode === 'local' || data.recallMode === 'hybrid-configured' ? { label: t('memoryBadgeLocal') }
+          : data.embeddingMode === 'local' || data.embeddingMode === 'builtin-local' || data.recallMode === 'hybrid-configured'
+            ? { label: t('memoryBadgeLocal') }
             : data.embeddingMode === 'lexical' || data.recallMode === 'keyword' ? { label: t('memoryBadgeLexical') } : null
   const recallStatus = recallBadge !== null && (
     <span className={css.recallStatusGroup} data-tone={recallBadge.warning ? 'warning' : undefined}>
@@ -285,10 +287,13 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
 
   const companionDirty = companionDrafts.identity !== null || companionDrafts.style !== null
     || companionDrafts.trait !== '' || companionDrafts.traitEdit !== null
-  const pageTitle = owner ? t('companionNavigation') : (tab === 'current' && data !== undefined ? t('title') : heading)
-  const navTabLabel = owner ? t('companionNavigation') : t('title')
-  const pageTabItems = (owner ? OWNER_TAB_ORDER : SESSION_TAB_ORDER)
-    .filter(key => (hasCompanion || key !== 'companion') && (hasQq || key !== 'qq'))
+  const pageTitle = owner
+    ? (hasCompanionService ? t('companionNavigation') : t('memoryNavigation'))
+    : (tab === 'current' && data !== undefined ? t('title') : heading)
+  const navTabLabel = owner
+    ? (hasCompanionService ? t('companionNavigation') : t('memoryNavigation'))
+    : t('title')
+  const pageTabItems = visibleBookTabs(owner, hasCompanion, hasQq, hasCompanionService)
     .map(key => ({
       value: key,
       label: t(PAGE_TAB_LABELS[key]),
@@ -693,7 +698,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             )}
           </div>
         )}
-        {page && owner && (
+        {page && owner && hasCompanionService && (
           <div hidden={tab !== 'lifestyle'} role="tabpanel" id={`${tabId}-lifestyle-panel`}
             aria-labelledby={`${tabId}-lifestyle`} data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}>
             {(tab === 'lifestyle' || visitedTabs.has('lifestyle')) && (
@@ -720,7 +725,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             )}
           </div>
         )}
-        {page && owner && (
+        {page && owner && hasCompanionService && (
           <div hidden={tab !== 'todo'} role="tabpanel" id={`${tabId}-todo-panel`}
             aria-labelledby={`${tabId}-todo`} data-nav-dir={tab === 'todo' ? tabNavDir : undefined}>
             {(tab === 'todo' || visitedTabs.has('todo')) && (

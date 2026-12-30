@@ -7,26 +7,21 @@ import {
   asQqUserId,
   askVisionModel,
   clearVisionRouteCache,
-  CompanionSurfLedger,
   createAvenloQqRuntime,
   createQqCompanionUiRemote,
   createQqVoiceQueue,
   encodePcm16LeToWavBase64,
-  extractDouyinRouterData,
   filterToolsForQqPrincipal,
   formatCoalescedTurnForPrompt,
   isAllowedMediaHost,
   isPrivateOrLoopbackIp,
-  locateBiliVideoshotTile,
   normalizeOneBotEvent,
   QqCompanionUiService,
   QqMemoryAdapter,
   QqOneBotClient,
   QqStickerVault,
-  resolveDouyinViaOffscreenDriver,
   resolveQqTurnPrincipal,
   safeFetchMediaBuffer,
-  signBiliWbiParams,
   SILENT_CHANGED_EVENT,
   sliceUtf16Safe,
   splitSpeakableReply,
@@ -192,7 +187,8 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
       { preferred: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, content: [] },
     )
     expect(vis.route.fellBackFromTextOnly).toBe(true)
-    expect(vis.text).toBe('deepseek-official/deepseek-flash')
+    expect(vis.route.supportsImage).toBe(false)
+    expect(vis.text).toBe('')
 
     expect(isAllowedMediaHost('upos-sz-mirrorcos.bilivideo.com')).toBe(true)
     expect(isPrivateOrLoopbackIp('::ffff:127.0.0.1')).toBe(true)
@@ -208,29 +204,9 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
       }),
     ).rejects.toThrow(/Blocked/)
 
-    expect(
-      signBiliWbiParams({ foo: "114!'()*", bar: '514', zab: 1919810 }, '7cd084941338484aae1ad9425b84077c', '4932caff0ff746eab6f01bf08b70ac45', 1702204169).w_rid,
-    ).toBe('8f6f2b5b3d485fe1886cec6a0be8c5d4')
-    const protoRel = ['', '', 'i0.hdslb.com', 'a.jpg'].join('/')
-    const badShot = { img_x_len: 10, img_y_len: 10, img_x_size: 0, img_y_size: 90, image: [protoRel], index: [0] }
-    expect(locateBiliVideoshotTile(badShot, 0)).toBeNull()
-    expect(extractDouyinRouterData('window._ROUTER_DATA = {"a":"{b}"};')?.a).toBe('{b}')
-
-    const dyShare = ['https:', '', 'www.douyin.com', 'video', '1'].join('/')
-    const dyVod = ['https:', '', 'www.douyinvod.com', 'clip.mp4'].join('/')
-    const dyOff = await resolveDouyinViaOffscreenDriver(dyShare, {
-      openIsolated: async () => ({
-        readHtml: async () => '<script>_ROUTER_DATA = {"ok":1}</script>',
-        captureVideoUrl: async () => dyVod,
-        dispose: async () => undefined,
-      }),
-    })
-    expect(dyOff.routerData?.ok).toBe(1)
-
     const port = wrapAsCoreDbPort(new DatabaseSync(':memory:'))
     const mem = new QqMemoryAdapter(port)
     const stickers = new QqStickerVault(port)
-    const surf = new CompanionSurfLedger(port)
 
     const wideJpeg = Buffer.from('ffd8ffc00011080001271003011100021101031101ffd9', 'hex')
     expect(() => stickers.admitSticker({ bytes: wideJpeg, sourceKind: 'harvested', caption: 'banner', tags: [] })).toThrow(/aspect ratio/)
@@ -303,7 +279,6 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
       },
       memory: mem,
       stickers,
-      surf,
     })
     principalKind = 'guest'
     const cordisCtx = new Context()

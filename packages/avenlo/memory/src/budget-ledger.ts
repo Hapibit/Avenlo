@@ -1,6 +1,11 @@
 /** Hard token & extra-call budget ledger plus SQLite-backed policy epoch tracking (`avenlo-core.sqlite`). */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import { AM_BUDGET_SCHEMA_SQL } from './core-db-schema.ts'
+import {
+  AM_BUDGET_SCHEMA_SQL,
+  SHARED_AUX_BUDGET_WINDOW_PREFIX,
+  SHARED_AUX_DEFAULT_TOKEN_GRANT,
+  utcDay,
+} from '@deepseek-ai/dsh-avenlo-contracts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
@@ -11,21 +16,32 @@ import {
   estimateMemoryTokenCount,
 } from './prestep-token-budget.ts'
 
-/** 后台额外模型调用（巩固、索引扩写等）默认共享预算窗口前缀（按 UTC 日期滚动）。 */
-export const DEFAULT_BACKGROUND_BUDGET_WINDOW = 'bg:extra-calls'
+/** 全站共享后台辅助模型日度预算窗口前缀（按 UTC 日期滚动：`bg:aux:YYYY-MM-DD`）。 */
+export const DEFAULT_AUX_BUDGET_WINDOW_PREFIX = SHARED_AUX_BUDGET_WINDOW_PREFIX
+
+/** 后台额外模型调用（巩固、索引扩写、陪伴/预压缩等）默认共享预算窗口前缀（按 UTC 日期滚动）。 */
+export const DEFAULT_BACKGROUND_BUDGET_WINDOW = DEFAULT_AUX_BUDGET_WINDOW_PREFIX
 
 /**
- * 解析按 UTC 日期滚动的后台额外调用默认预算窗口名（`bg:extra-calls:YYYY-MM-DD`）。
+ * 解析按 UTC 日期滚动的全站共享后台辅助模型预算窗口名（`bg:aux:YYYY-MM-DD`）。
+ * @param now - 可选参考时间（`Date` 或毫秒时间戳），默认取当前系统时间。
+ * @returns 当日滚动共享预算窗口标识。
+ */
+export function resolveDailyAuxBudgetWindow(now: Date | number = Date.now()): string {
+  return `${DEFAULT_AUX_BUDGET_WINDOW_PREFIX}:${utcDay(now instanceof Date ? now.getTime() : now)}`
+}
+
+/**
+ * 解析按 UTC 日期滚动的后台额外调用默认预算窗口名（统一收敛至 `bg:aux:YYYY-MM-DD`）。
  * @param now - 可选参考时间（`Date` 或毫秒时间戳），默认取当前系统时间。
  * @returns 当日滚动预算窗口标识。
  */
 export function resolveDailyBackgroundBudgetWindow(now: Date | number = Date.now()): string {
-  const date = now instanceof Date ? now : new Date(now)
-  return `${DEFAULT_BACKGROUND_BUDGET_WINDOW}:${date.toISOString().slice(0, 10)}`
+  return resolveDailyAuxBudgetWindow(now)
 }
 
 /** 后台额外模型调用默认日度预算上限（150k Token，防止失控消耗）。 */
-export const DEFAULT_BACKGROUND_TOKEN_BUDGET = 150_000
+export const DEFAULT_BACKGROUND_TOKEN_BUDGET = SHARED_AUX_DEFAULT_TOKEN_GRANT
 
 export {
   budgetDynamicPreStepBlocks,
@@ -98,6 +114,26 @@ function normalizePositiveInt(value: number): number | undefined {
 function normalizeNonNegativeInt(value: number): number | undefined {
   if (!Number.isSafeInteger(value) || value < 0) return undefined
   return value
+}
+
+function makeWindowSnapshot(window: string, granted: number, used: number): BudgetWindowSnapshot {
+  return { window, granted, used, remaining: Math.max(0, granted - used) }
+}
+
+function makeGrantResult(applied: boolean, window: string, granted: number, used: number): BudgetGrantResult {
+  return { applied, ...makeWindowSnapshot(window, granted, used) }
+}
+
+function makeReserveResult(
+  window: string,
+  allowed: boolean,
+  deduplicated: boolean,
+  granted: number,
+  used: number,
+  backend?: 'sqlite' | 'memory',
+  reason?: string,
+): BudgetReserveResult {
+  return { allowed, deduplicated, ...makeWindowSnapshot(window, granted, used), ...pickDefined({ backend, reason }) }
 }
 
 function isTransientSqliteContentionError(error: unknown): boolean {
@@ -281,13 +317,7 @@ export class BudgetLedger {
    * @returns 当前单调非负整数策略代次。
    */
   getPolicyEpoch(): number {
-    return this.withDb(false, () => this.memEpoch, (db) => {
-      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
-      return this.syncEffectiveEpochState(
-        typeof row?.epoch === 'number' ? row.epoch : undefined,
-        typeof row?.generation === 'number' ? row.generation : undefined,
-      ).policyEpoch
-    })
+    return this.snapshotEpoch().policyEpoch
   }
 
   /**
@@ -295,13 +325,7 @@ export class BudgetLedger {
    * @returns 当前代次整数。
    */
   getGeneration(): number {
-    return this.withDb(false, () => this.memGeneration, (db) => {
-      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
-      return this.syncEffectiveEpochState(
-        typeof row?.epoch === 'number' ? row.epoch : undefined,
-        typeof row?.generation === 'number' ? row.generation : undefined,
-      ).generation
-    })
+    return this.snapshotEpoch().generation
   }
 
   /**
@@ -363,7 +387,7 @@ export class BudgetLedger {
 
   /**
    * 按窗口与封顶上限原子授予预算；传入已存在 `creditId` 时幂等跳过重复加额。
-   * @param window - 预算窗口标识（如 `bg:extra-calls` 或日期窗口）。
+   * @param window - 预算窗口标识（如 `bg:aux` 或日期窗口）。
    * @param amount - 本次请求新增额度（非负整数）。
    * @param cap - 窗口累计授信硬封顶（非负整数）。
    * @param creditId - 可选幂等授信键，用于防止重试刷爆额度。
@@ -376,25 +400,11 @@ export class BudgetLedger {
       throw new RangeError('memory: invalid budget grant parameters')
     }
     const outcome = this.withDb<{ readonly result: BudgetGrantResult; readonly committedSqlite: boolean }>(true, () => {
-      if (!this.inMemoryOnly) {
-        return {
-          result: { applied: false, window, granted: 0, used: 0, remaining: 0 },
-          committedSqlite: false,
-        }
-      }
+      if (!this.inMemoryOnly) return { result: makeGrantResult(false, window, 0, 0), committedSqlite: false }
       const creditKey = creditId === undefined ? undefined : `grant:${creditId}`
       if (creditKey !== undefined && this.memCredits.has(creditKey)) {
         const cur = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
-        return {
-          result: {
-            applied: false,
-            window,
-            granted: cur.granted,
-            used: cur.used,
-            remaining: Math.max(0, cur.granted - cur.used),
-          },
-          committedSqlite: false,
-        }
+        return { result: makeGrantResult(false, window, cur.granted, cur.used), committedSqlite: false }
       }
       if (creditKey !== undefined) { this.memCredits.add(creditKey); this.dirtyMemCredits.add(creditKey) }
       const prev = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
@@ -402,16 +412,7 @@ export class BudgetLedger {
       this.memBudgets.set(window, { granted: nextGranted, used: prev.used })
       this.dirtyMemBudgets.add(window)
       this.explicitGrantedWindows.add(window)
-      return {
-        result: {
-          applied: true,
-          window,
-          granted: nextGranted,
-          used: prev.used,
-          remaining: Math.max(0, nextGranted - prev.used),
-        },
-        committedSqlite: false,
-      }
+      return { result: makeGrantResult(true, window, nextGranted, prev.used), committedSqlite: false }
     }, db => this.runInTx(db, true, () => {
       if (creditId !== undefined) {
         const inserted = db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
@@ -420,10 +421,7 @@ export class BudgetLedger {
           const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
           const g = typeof existing?.granted === 'number' ? existing.granted : 0
           const u = typeof existing?.used === 'number' ? existing.used : 0
-          return {
-            result: { applied: false, window, granted: g, used: u, remaining: Math.max(0, g - u) },
-            committedSqlite: true,
-          }
+          return { result: makeGrantResult(false, window, g, u), committedSqlite: true }
         }
       }
       const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
@@ -434,16 +432,7 @@ export class BudgetLedger {
         'INSERT INTO am_budget (window, granted, used) VALUES (?, ?, 0) '
         + 'ON CONFLICT(window) DO UPDATE SET granted = excluded.granted',
       ).run(window, nextGranted)
-      return {
-        result: {
-          applied: true,
-          window,
-          granted: nextGranted,
-          used: curUsed,
-          remaining: Math.max(0, nextGranted - curUsed),
-        },
-        committedSqlite: true,
-      }
+      return { result: makeGrantResult(true, window, nextGranted, curUsed), committedSqlite: true }
     }))
     if (outcome.committedSqlite) {
       this.explicitGrantedWindows.add(window)
@@ -464,112 +453,102 @@ export class BudgetLedger {
   reserve(window: string, cost: number, creditId?: string): BudgetReserveResult {
     const safeCost = normalizePositiveInt(cost)
     if (window.trim().length === 0 || safeCost === undefined) {
-      return { allowed: false, deduplicated: false, window, granted: 0, used: 0, remaining: 0 }
+      return makeReserveResult(window, false, false, 0, 0)
     }
-    const unavailable = (): BudgetReserveResult => ({
-      allowed: false,
-      deduplicated: false,
-      window,
-      granted: 0,
-      used: 0,
-      remaining: 0,
-      backend: 'memory',
-      reason: 'ledger-unavailable',
-    })
-    if (this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) {
-      return unavailable()
-    }
+    const unavailable = (): BudgetReserveResult => makeReserveResult(window, false, false, 0, 0, 'memory', 'ledger-unavailable')
+    if (this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) return unavailable()
     const res = this.withDb(true, () => {
       if (!this.inMemoryOnly) return unavailable()
       const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
       const entry = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
       if (creditKey !== undefined && this.memCredits.has(creditKey)) {
-        return {
-          allowed: true,
-          deduplicated: true,
-          window,
-          granted: entry.granted,
-          used: entry.used,
-          remaining: Math.max(0, entry.granted - entry.used),
-          backend: 'memory' as const,
-        }
+        return makeReserveResult(window, true, true, entry.granted, entry.used, 'memory')
       }
       if (entry.granted - entry.used < safeCost) {
-        return {
-          allowed: false,
-          deduplicated: false,
-          window,
-          granted: entry.granted,
-          used: entry.used,
-          remaining: Math.max(0, entry.granted - entry.used),
-          backend: 'memory' as const,
-        }
+        return makeReserveResult(window, false, false, entry.granted, entry.used, 'memory')
       }
       const nextUsed = entry.used + safeCost
       this.memBudgets.set(window, { granted: entry.granted, used: nextUsed })
       this.dirtyMemBudgets.add(window)
       if (creditKey !== undefined) { this.memCredits.add(creditKey); this.dirtyMemCredits.add(creditKey) }
-      return {
-        allowed: true,
-        deduplicated: false,
-        window,
-        granted: entry.granted,
-        used: nextUsed,
-        remaining: Math.max(0, entry.granted - nextUsed),
-        backend: 'memory' as const,
-      }
+      return makeReserveResult(window, true, false, entry.granted, nextUsed, 'memory')
     }, db => this.runInTx(db, true, () => {
       const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
       const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
       const granted = typeof existing?.granted === 'number' ? existing.granted : 0
       const used = typeof existing?.used === 'number' ? existing.used : 0
-      if (creditKey !== undefined) {
-        const seen = db.prepare('SELECT id FROM am_credit WHERE id = ?').get(creditKey)
-        if (seen !== undefined) {
-          return {
-            allowed: true,
-            deduplicated: true,
-            window,
-            granted,
-            used,
-            remaining: Math.max(0, granted - used),
-            backend: 'sqlite' as const,
-          }
-        }
+      if (creditKey !== undefined && db.prepare('SELECT id FROM am_credit WHERE id = ?').get(creditKey) !== undefined) {
+        return makeReserveResult(window, true, true, granted, used, 'sqlite')
       }
       const updated = db.prepare(
         'UPDATE am_budget SET used = used + ? WHERE window = ? AND granted - used >= ?',
       ).run(safeCost, window, safeCost)
-      if (Number(updated.changes) !== 1) {
-        return {
-          allowed: false,
-          deduplicated: false,
-          window,
-          granted,
-          used,
-          remaining: Math.max(0, granted - used),
-          backend: 'sqlite' as const,
-        }
-      }
+      if (Number(updated.changes) !== 1) return makeReserveResult(window, false, false, granted, used, 'sqlite')
       if (creditKey !== undefined) {
-        db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
-          .run(creditKey, new Date().toISOString())
+        db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)').run(creditKey, new Date().toISOString())
       }
-      const nextUsed = used + safeCost
-      return {
-        allowed: true,
-        deduplicated: false,
-        window,
-        granted,
-        used: nextUsed,
-        remaining: Math.max(0, granted - nextUsed),
-        backend: 'sqlite' as const,
-      }
+      return makeReserveResult(window, true, false, granted, used + safeCost, 'sqlite')
     }))
     if (res.backend === 'sqlite' && res.allowed && !res.deduplicated) {
       this.memBudgets.set(window, { granted: res.granted, used: res.used })
     }
     return res
+  }
+
+  /**
+   * 原子退还指定窗口内先前预占但未实际消耗的额度；传入已存在 `creditId` 时幂等跳过重复退还。
+   * @param window - 预算窗口标识。
+   * @param amount - 待退还的正整数额度。
+   * @param creditId - 可选幂等退还键，防止重复退还造成超发额度。
+   * @returns 若实际减少了窗口已用额度则返回 `true`，否则返回 `false`。
+   */
+  refund(window: string, amount: number, creditId?: string): boolean {
+    const safeAmount = normalizePositiveInt(amount)
+    if (window.trim().length === 0 || safeAmount === undefined) return false
+    if (this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) return false
+    const res = this.withDb<{
+      readonly applied: boolean
+      readonly backend: 'sqlite' | 'memory'
+      readonly granted?: number
+      readonly nextUsed?: number
+    }>(true, () => {
+      if (!this.inMemoryOnly) return { applied: false, backend: 'memory' }
+      const creditKey = creditId === undefined ? undefined : `refund:${creditId}`
+      if (creditKey !== undefined && this.memCredits.has(creditKey)) {
+        return { applied: false, backend: 'memory' }
+      }
+      const entry = this.memBudgets.get(window)
+      if (entry === undefined) return { applied: false, backend: 'memory' }
+      const nextUsed = Math.max(0, entry.used - safeAmount)
+      if (creditKey !== undefined) {
+        this.memCredits.add(creditKey)
+        this.dirtyMemCredits.add(creditKey)
+      }
+      this.memBudgets.set(window, { granted: entry.granted, used: nextUsed })
+      this.dirtyMemBudgets.add(window)
+      return { applied: nextUsed < entry.used, backend: 'memory' }
+    }, db => this.runInTx(db, true, () => {
+      const creditKey = creditId === undefined ? undefined : `refund:${creditId}`
+      if (creditKey !== undefined) {
+        const seen = db.prepare('SELECT id FROM am_credit WHERE id = ?').get(creditKey)
+        if (seen !== undefined) return { applied: false, backend: 'sqlite' as const }
+      }
+      const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
+      if (existing === undefined) return { applied: false, backend: 'sqlite' as const }
+      const granted = typeof existing.granted === 'number' ? existing.granted : 0
+      const used = typeof existing.used === 'number' ? existing.used : 0
+      const nextUsed = Math.max(0, used - safeAmount)
+      if (creditKey !== undefined) {
+        db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
+          .run(creditKey, new Date().toISOString())
+      }
+      db.prepare('UPDATE am_budget SET used = MAX(0, used - ?) WHERE window = ?').run(safeAmount, window)
+      return { applied: nextUsed < used, backend: 'sqlite' as const, granted, nextUsed }
+    }))
+    if (res.backend === 'sqlite' && res.granted !== undefined && res.nextUsed !== undefined) {
+      this.memBudgets.set(window, { granted: res.granted, used: res.nextUsed })
+    }
+    return res.applied
   }
 
   /**
@@ -619,12 +598,7 @@ export class BudgetLedger {
         policyEpoch: this.memEpoch,
         generation: this.memGeneration,
         backend: 'memory',
-        windows: entries.map(([win, item]) => ({
-          window: win,
-          granted: item.granted,
-          used: item.used,
-          remaining: Math.max(0, item.granted - item.used),
-        })),
+        windows: entries.map(([win, item]) => makeWindowSnapshot(win, item.granted, item.used)),
       }
     }, (db) => {
       const stateRow = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
@@ -638,12 +612,7 @@ export class BudgetLedger {
       const windows: BudgetWindowSnapshot[] = []
       for (const row of rows) {
         if (typeof row.window !== 'string' || typeof row.granted !== 'number' || typeof row.used !== 'number') continue
-        windows.push({
-          window: row.window,
-          granted: row.granted,
-          used: row.used,
-          remaining: Math.max(0, row.granted - row.used),
-        })
+        windows.push(makeWindowSnapshot(row.window, row.granted, row.used))
       }
       return { policyEpoch, generation, backend: 'sqlite', windows }
     })
@@ -691,6 +660,7 @@ export function getOrCreateStoreBudgetLedger(directoryOrDbPath: string): BudgetL
   while (storeLedgerPool.size >= MAX_STORE_LEDGER_POOL) {
     const oldestKey = storeLedgerPool.keys().next().value
     if (oldestKey === undefined) break
+    storeLedgerPool.get(oldestKey)?.close()
     storeLedgerPool.delete(oldestKey)
   }
   const ledger = new BudgetLedger({ directory: key })
@@ -758,6 +728,15 @@ export function resolveActiveBackgroundBudgetLedger(options?: {
   return defaultBackgroundLedger
 }
 
+function resolveEffectiveBackgroundWindow(ledger: BudgetLedger, explicitWindow: string | undefined): string {
+  if (explicitWindow !== undefined) return explicitWindow
+  const dailyWindow = resolveDailyBackgroundBudgetWindow()
+  const hasDailyWindow = ledger.getBudgetSnapshot(dailyWindow).windows.length > 0
+  return !hasDailyWindow && ledger.hasExplicitWindowGrant(DEFAULT_BACKGROUND_BUDGET_WINDOW)
+    ? DEFAULT_BACKGROUND_BUDGET_WINDOW
+    : dailyWindow
+}
+
 /**
  * 在后台额外模型调用（`tryBackgroundText` / `enrichMemoryCardsWithModel`）前执行原子预算预占。
  * @param options - 账本来源、窗口名、消费估值及可选幂等键配置。
@@ -781,15 +760,35 @@ export function reserveBackgroundExtraCall(options: {
       ctx: options.ctx,
     }),
   })
-  let window = options.window
-  if (window === undefined) {
-    const dailyWindow = resolveDailyBackgroundBudgetWindow()
-    const hasDailyWindow = ledger.getBudgetSnapshot(dailyWindow).windows.length > 0
-    window = !hasDailyWindow && ledger.hasExplicitWindowGrant(DEFAULT_BACKGROUND_BUDGET_WINDOW)
-      ? DEFAULT_BACKGROUND_BUDGET_WINDOW
-      : dailyWindow
-  }
+  const window = resolveEffectiveBackgroundWindow(ledger, options.window)
   const defaultGrant = options.defaultGrant ?? DEFAULT_BACKGROUND_TOKEN_BUDGET
   ledger.ensureDefaultWindowGrant(window, defaultGrant)
   return ledger.reserve(window, Math.max(1, Math.ceil(options.estimatedCost)), options.creditId)
+}
+
+/**
+ * 退还先前预占但未实际消耗的后台额外模型调用额度（支持 `creditId` 幂等防重复退还）。
+ * @param options - 账本来源、窗口名、退还额度及可选幂等键配置。
+ * @returns 若实际减少了已用额度则返回 `true`，否则返回 `false`。
+ */
+export function refundBackgroundExtraCall(options: {
+  readonly ledger?: BudgetLedger
+  readonly storeDirectory?: string
+  readonly store?: object
+  readonly ctx?: object
+  readonly window?: string
+  readonly amount: number
+  readonly creditId?: string
+}): boolean {
+  if (!Number.isFinite(options.amount) || options.amount <= 0) return false
+  const ledger = resolveActiveBackgroundBudgetLedger({
+    ...pickDefined({
+      ledger: options.ledger,
+      storeDirectory: options.storeDirectory,
+      store: options.store,
+      ctx: options.ctx,
+    }),
+  })
+  const window = resolveEffectiveBackgroundWindow(ledger, options.window)
+  return ledger.refund(window, Math.ceil(options.amount), options.creditId)
 }

@@ -295,6 +295,11 @@ function readMemoryDigestSnapshot(ctx: Context, nowMs: number = Date.now()): Pet
  * @returns 已打开Store、状态域和真实根工具。
  */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
+  if (config.enabled === false) {
+    ctx.logger.debug('avenlo-pet: disabled by config; skipping store, watchers, timers, and tool registration')
+    return
+  }
+  const { enabled: _enabled, ...petLimitsConfig } = config
   // 同一effect中的资源逆序串行释放；独立fiber effects会并发卸载，不能承担提交收口顺序。
   await ctx.effect(async () => {
     const lifetime = new AbortController()
@@ -317,7 +322,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         dbScope.effect(() => () => { coreDb.detachExternalPort(port) })
       }
     })
-    const store = await PetStore.open(coreDb, config, dshHomePath('avenlo', 'pet', 'assets')); cleanupRefs.store = store
+    const store = await PetStore.open(coreDb, petLimitsConfig, dshHomePath('avenlo', 'pet', 'assets')); cleanupRefs.store = store
     const todos = new TodoStore(coreDb); cleanupRefs.todos = todos
     const domain = ctx.pluginState.register('avenlo-pet', { scope: { kind: 'global' }, maxBytes: store.limits.maxSnapshotBytes, rootsOnly: true })
     let lastJson: string | undefined

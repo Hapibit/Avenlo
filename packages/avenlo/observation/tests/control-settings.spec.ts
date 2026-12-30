@@ -359,9 +359,11 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       activeControlSessions: 0,
     })
     expect(ctx.get('avenloDesktopPulse')?.isEnabled()).toBe(true)
-    // Under KV-Cache Static Tool Freeze, `avenlo_observe_act` stays statically registered on chat agents
-    // while persisted `enableControl: false` blocks mutating execution at runtime until hot-enabled.
-    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)?.name).toBe('avenlo_observe_act')
+    // Under static startup tool freezing, sessions started while persisted `enableControl: false`
+    // MUST NOT register `avenlo_observe_act` or `avenlo_observe_ptc`.
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeUndefined()
+    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)).toBeUndefined()
+    expect(agent1.ctx.tools.get('avenlo_observe_ptc', agent1)).toBeUndefined()
     const deniedBeforeEnable = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s1-disabled-boot'),
@@ -371,11 +373,15 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     })
     expect(deniedBeforeEnable.isError).toBe(true)
 
-    // 2. Hot-enable Tier-2 control via Remote -> live root agents immediately permit `avenlo_observe_act` without restart or tool mutation.
+    // 2. Hot-enable Tier-2 control via Remote -> existing sessions remain frozen without mutating tools[],
+    //    while a newly created session (`agent3`) registers `avenlo_observe_act` from the startup snapshot.
     const enabledView = await remote.setControlEnabled(true, sig)
     expect(enabledView.enableControl).toBe(true)
-    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)?.name).toBe('avenlo_observe_act')
-    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)?.name).toBe('avenlo_observe_act')
+    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)).toBeUndefined()
+    expect(agent2.ctx.tools.get('avenlo_observe_act', agent2)).toBeUndefined()
+    const s3 = SessionId('ctrl-settings-s3')
+    const agent3 = await loop.create(s3, { provider: 'mock', model: 'mock' })
+    expect(agent3.ctx.tools.get('avenlo_observe_act', agent3)?.name).toBe('avenlo_observe_act')
 
     // Grant Tier-1 observe on both sessions + Tier-2 control on both sessions.
     nextChoice = observation.OBSERVE_ALLOW_SESSION_LABEL
@@ -404,14 +410,14 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s1'),
       arguments: { target: 'Code', action: 'press_key', key: 'Enter' },
-      agent: agent1,
+      agent: agent3,
       signal: sig,
     })
     const act2 = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s2'),
       arguments: { target: 'screen', action: 'click', x: 80, y: 90 },
-      agent: agent2,
+      agent: agent3,
       signal: sig,
     })
     expect(act1.isError).toBe(false)
@@ -424,7 +430,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       enableControl: true,
       ambientEnabled: true,
       activeObserveSessions: 2,
-      activeControlSessions: 2,
+      activeControlSessions: 1,
     })
 
     // Verify `watchSettings` stream pushes initial view + live update on revocation, and `normalizeWindowsSendKey` handles space cleanly.
@@ -439,23 +445,22 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     })().catch(() => {})
     await new Promise<void>((resolveDelay) => { setTimeout(resolveDelay, 20) })
 
-    // 3. Turning `setControlEnabled(false)` SYNCHRONOUSLY revokes all Tier-2 control grants across s1 & s2
+    // 3. Turning `setControlEnabled(false)` SYNCHRONOUSLY revokes all Tier-2 control grants across sessions
     //    (even before awaiting the returned Promise!), keeps static tool registration frozen while blocking execution,
     //    preserves Tier-1 observe, and persists `enableControl: false`!
-    const ctrlSigS1 = remote.status(s1, sig).controlTargets
-    expect(ctrlSigS1).toEqual(['Code'])
+    const ctrlSigS3 = remote.status(s3, sig).controlTargets
+    expect(ctrlSigS3).toEqual(['Code', 'screen'])
     const pendingDisable = remote.setControlEnabled(false, sig)
     // Synchronous check BEFORE awaiting `pendingDisable`:
-    expect(remote.status(s1, sig).controlTargets).toEqual([])
-    expect(remote.status(s2, sig).controlTargets).toEqual([])
+    expect(remote.status(s3, sig).controlTargets).toEqual([])
     expect(remote.status(s1, sig).observeTargets).toEqual(['Code'])
     expect(remote.status(s2, sig).observeTargets).toEqual(['screen'])
-    expect(agent1.ctx.tools.get('avenlo_observe_act', agent1)?.name).toBe('avenlo_observe_act')
+    expect(agent3.ctx.tools.get('avenlo_observe_act', agent3)?.name).toBe('avenlo_observe_act')
     const deniedAfterDisable = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s1-disabled-sync'),
       arguments: { target: 'Code', action: 'press_key', key: 'Enter' },
-      agent: agent1,
+      agent: agent3,
       signal: sig,
     })
     expect(deniedAfterDisable.isError).toBe(true)
@@ -481,7 +486,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s1-reprompt'),
       arguments: { target: 'Code', action: 'press_key', key: 'Space' },
-      agent: agent1,
+      agent: agent3,
       signal: sig,
     })
     expect(afterReenable.isError).toBe(false)
@@ -505,10 +510,10 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s2-again'),
       arguments: { target: 'screen', action: 'press_key', key: 'Tab' },
-      agent: agent2,
+      agent: agent3,
       signal: sig,
     })
-    expect((await remote.getSettings(sig)).activeControlSessions).toBe(2)
+    expect((await remote.getSettings(sig)).activeControlSessions).toBe(1)
 
     const afterPanic = await remote.revokeAllGlobal(sig)
     expect(afterPanic).toMatchObject({

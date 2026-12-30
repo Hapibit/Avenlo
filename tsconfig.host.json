@@ -287,6 +287,7 @@
     { "path": "./packages/identity/anonymous-user-id" },
     { "path": "./packages/session/session-telemetry-otel" },
     { "path": "./packages/core/system-prompt" },
+    { "path": "./packages/avenlo/contracts" },
     { "path": "./packages/avenlo/plugin-state" },
     { "path": "./packages/avenlo/explain" },
     { "path": "./packages/avenlo/knowledge" },

@@ -8,15 +8,6 @@ export * from './voice-queue.ts'
 export * from './vision-router.ts'
 export * from './stickers-store.ts'
 export * from './media-guard.ts'
-export * from './video-surf.ts'
-export {
-  createQqSurfOrchestrator,
-  runDouyinIdleSurfTick,
-  watchBiliVideoFrames,
-  type BiliFrameWatchResult,
-  type QqSurfOrchestrator,
-  type SurfTickResult,
-} from './bili-frame-watcher.ts'
 export * from './onebot-client.ts'
 export * from './qq-onebot-codec.ts'
 export * from './qq-humanize.ts'
@@ -32,18 +23,15 @@ export * from './napcat-webui.ts'
 export * from './napcat-digest.ts'
 export * from './napcat-provisioner.ts'
 export * from './napcat-local-import.ts'
-export * from './bili-qr-login.ts'
 export * from './login-coordinator.ts'
 export * from './remote.ts'
 export * from './turn-pipeline.ts'
 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { BiliQrLoginService } from './bili-qr-login.ts'
 import { QqLoginCoordinator } from './login-coordinator.ts'
 import {
   asQqUserId,
-  DAILY_SURF_TOKENS_CAP,
   PANIC_SILENT_EVENT,
   SILENT_CHANGED_EVENT,
   type AttentionFocusState,
@@ -58,11 +46,9 @@ import {
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
-import { createQqSurfOrchestrator, isDouyinOffscreenDriver } from './bili-frame-watcher.ts'
 import { QqConfigStore } from './config-store.ts'
 import { GroupBatchCoalescer, QqMemoryAdapter, resolveQqTurnPrincipal } from './memory-lens.ts'
 import { QqStickerVault } from './stickers-store.ts'
-import { CompanionSurfLedger, runIdleSurfTick } from './video-surf.ts'
 import { QqOneBotClient, type WebSocketLike } from './onebot-client.ts'
 import { QqChatService } from './qq-chat-service.ts'
 import { readDesktopOwnerMemories } from './qq-history.ts'
@@ -83,7 +69,7 @@ import {
 import { createQqOwnerAgentBridge, type QqOwnerAgentBridge } from './qq-agent-bridge.ts'
 import { createQqProactiveDeliveryController } from './proactive-delivery.ts'
 import { createQqTurnPipeline, type QqTurnPipeline } from './turn-pipeline.ts'
-import { selectConfiguredModelPreference } from './vision-router.ts'
+import { selectConfiguredModelPreference, type AuxiliaryModelLike } from './vision-router.ts'
 import {
   createQqVoiceQueue,
   encodePcm16LeToWavBase64,
@@ -103,10 +89,6 @@ import {
   subscribeGlobalEvent,
   toPersistedSettingsInput,
 } from './remote-helpers.ts'
-
-const DEFAULT_MODEL_PROVIDER = 'deepseek-official'
-const DEFAULT_MODEL_NAME = 'deepseek-flash'
-const IDLE_SURF_INTERVAL_MS = 15 * 60_000
 
 /** Deployment configuration accepted by `@deepseek-ai/dsh-avenlo-qq`. */
 export interface AvenloQqPluginConfig {
@@ -128,7 +110,7 @@ export interface AvenloQqPluginConfig {
   readonly defaultVoice?: string
   /** Speech rate multiplier clamped to `[0.75, 1.50]`. */
   readonly speechRate?: number
-  /** Whether `L2/L3` idle Bilibili and Douyin read-only surfing is enabled. */
+  /** Deprecated legacy flag retained for config compatibility; video surfing crawler is retired. */
   readonly surfEnabled?: boolean
 }
 
@@ -141,8 +123,6 @@ export interface AvenloQqRuntimeOptions {
   readonly nowMs?: (() => number) | undefined
   readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined
   readonly createSocket?: ((url: string, headers: Record<string, string>) => Promise<WebSocketLike>) | undefined
-  readonly surfFetchImpl?: typeof fetch | undefined
-  readonly surfResolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
   readonly deferArbiterAttach?: boolean | undefined
   readonly agentSlowNoticeMs?: number | undefined
   readonly agentTaskTimeoutMs?: number | undefined
@@ -153,13 +133,11 @@ export interface AvenloQqRuntimeOptions {
 export interface AvenloQqRuntime {
   readonly memory: QqMemoryAdapter
   readonly stickers: QqStickerVault
-  readonly surf: CompanionSurfLedger
   readonly chat: QqChatService
   readonly rateLimiter: QqOutboundRateLimiter
   readonly coalescer: GroupBatchCoalescer
   readonly voiceQueue: QqVoiceQueue
   readonly login: QqLoginCoordinator
-  readonly biliLogin: BiliQrLoginService
   readonly agentBridge: QqOwnerAgentBridge
   readonly remote: QqCompanionUiRemote
   getGatewayStatus(): QqGatewayStatus
@@ -216,7 +194,6 @@ export function createAvenloQqRuntime(
     ctx.avenloCoreDb,
     hasDurableStateRoot ? { blobDir: join(stateDir, 'stickers') } : undefined,
   )
-  const surf = new CompanionSurfLedger(ctx.avenloCoreDb)
   const coalescer = new GroupBatchCoalescer({
     ...(runtimeOpts.groupQuietMs !== undefined ? { minQuietMs: runtimeOpts.groupQuietMs } : {}),
     ...(runtimeOpts.groupMaxWaitMs !== undefined ? { maxWaitMs: runtimeOpts.groupMaxWaitMs } : {}),
@@ -231,12 +208,12 @@ export function createAvenloQqRuntime(
     avenloAttentionArbiter: NonNullable<DshHostContextLike['avenloAttentionArbiter']>
     avenloVoicePresence: NonNullable<DshHostContextLike['avenloVoicePresence']>
     llm: DshLlmServiceLike
+    auxiliaryModel: AuxiliaryModelLike
     attachments: DshAttachmentsServiceLike
     avenloVoiceAsr: VoiceAsrServiceLike
     avenloMemoryDigest: NonNullable<DshHostContextLike['avenloMemoryDigest']>
     agentDefaultModel: NonNullable<DshHostContextLike['agentDefaultModel']>
     avenloCompanion: CompanionSilentHost
-    avenloDouyinOffscreen: unknown
   }
   const readService = <K extends keyof OptionalServiceMap>(key: K): OptionalServiceMap[K] | undefined => {
     const val = readHostServiceProp(ctx, key)
@@ -519,8 +496,8 @@ export function createAvenloQqRuntime(
   const getModelSelection = () => selectConfiguredModelPreference(
     readService('agentDefaultModel')?.currentSelection(),
     readService('llm'),
-    DEFAULT_MODEL_PROVIDER,
-    DEFAULT_MODEL_NAME,
+    '',
+    '',
     log,
   )
 
@@ -528,7 +505,6 @@ export function createAvenloQqRuntime(
   turnPipeline = createQqTurnPipeline({
     memory,
     stickers,
-    surf,
     voiceQueue,
     chat,
     rateLimiter,
@@ -542,11 +518,6 @@ export function createAvenloQqRuntime(
     getLlm: () => readService('llm'),
     getAttachments: () => readService('attachments'),
     getVoiceAsr: () => readService('avenloVoiceAsr'),
-    getBiliCookie: () => biliLogin.getCookieHeader(),
-    getDouyinOffscreenDriver: () => {
-      const drv = readService('avenloDouyinOffscreen')
-      return isDouyinOffscreenDriver(drv) ? drv : undefined
-    },
     getFocusState,
     stateDir,
     getModelSelection,
@@ -563,11 +534,9 @@ export function createAvenloQqRuntime(
     log,
   })
 
-  const biliLogin = new BiliQrLoginService(ctx.avenloCoreDb, { nowMs: nowFn, log })
   const login = new QqLoginCoordinator({
     stateDir,
     sql: ctx.avenloCoreDb,
-    bili: biliLogin,
     nowMs: nowFn,
     log,
     getConfig: () => ({
@@ -604,46 +573,6 @@ export function createAvenloQqRuntime(
     isGatewayConnected: () => client?.status === 'connected',
   })
 
-  const surfOrchestrator = createQqSurfOrchestrator({
-    surf,
-    memory,
-    chat,
-    rateLimiter,
-    runBiliTick: opts => runIdleSurfTick({
-      surf,
-      focusState: opts.focusState,
-      manualTrigger: opts.manualTrigger,
-      dailyTokensCap: DAILY_SURF_TOKENS_CAP,
-      frameCount: configState.surfFrameCount ?? 4,
-      llm: readService('llm'),
-      attachments: readService('attachments'),
-      preferredSelection: getModelSelection(),
-      nowMs: opts.nowMs,
-      fetchImpl: runtimeOpts.surfFetchImpl,
-      resolveHostIps: runtimeOpts.surfResolveHostIps,
-      getBiliCookie: () => biliLogin.getCookieHeader(),
-      shareToOwner: opts.shareToOwner,
-      log,
-    }),
-    getClient: () => client,
-    getFocusState,
-    getBotQq: () => configState.botQq,
-    getSelfName: () => readCompanionContext()?.name || 'Avenlo',
-    getOwnerAddress: getPrimaryOwnerAddress,
-    getCompanionContext: readCompanionContext,
-    getQuietHours: () => readProactiveReachoutConfig(configState),
-    isSurfEnabled: () => configState.surfEnabled,
-    isShareToOwnerEnabled: () => configState.biliShareToOwnerEnabled ?? true,
-    isSilent: () => configState.silentLatchActive,
-    isDisposed: () => disposed,
-    fetchImpl: runtimeOpts.surfFetchImpl,
-    resolveHostIps: runtimeOpts.surfResolveHostIps,
-    nowMs: nowFn,
-    log,
-  })
-  const idleSurfTimer = setInterval(() => { surfOrchestrator.runIdleTickIfEligible() }, IDLE_SURF_INTERVAL_MS)
-  idleSurfTimer.unref()
-
   const pendingCompanionSyncs = new Set<{ readonly target: boolean; echoSeen: boolean }>()
 
   const emitSilentEvent = (eventName: string, silent: boolean): void => {
@@ -679,11 +608,11 @@ export function createAvenloQqRuntime(
     sql: ctx.avenloCoreDb,
     memory,
     chat,
-    surf,
     rateLimiter,
     getConfig: () => readProactiveReachoutConfig(configState),
     getClient: () => client,
     getLlm: () => readService('llm'),
+    getAuxiliaryModel: () => readService('auxiliaryModel'),
     getModelSelection,
     getCompanionContext: readCompanionContext,
     recallDesktopOwnerMemories: (query, limit) => readDesktopOwnerMemories(readService('avenloMemoryDigest'), query, limit, log),
@@ -699,6 +628,7 @@ export function createAvenloQqRuntime(
     memory,
     chat,
     getLlm: () => readService('llm'),
+    getAuxiliaryModel: () => readService('auxiliaryModel'),
     getModelSelection,
     getOwnerAddress: getPrimaryOwnerAddress,
     nowMs: nowFn,
@@ -728,7 +658,6 @@ export function createAvenloQqRuntime(
     config: configState,
     memory,
     stickers,
-    surf,
     chat,
     login,
     proactiveReachout,
@@ -736,8 +665,6 @@ export function createAvenloQqRuntime(
     getOwnerAgentTaskStatus: () => liveAgentBridge.getTaskStatus(),
     listAvailableAgentSessions: () => liveAgentBridge.listAvailableSessions(),
     cancelOwnerAgentTask: () => liveAgentBridge.cancelOwnerAgentTask(),
-    getSurfRuntimeStatus: () => surfOrchestrator.getRuntimeStatus(),
-    triggerSurfNow: input => surfOrchestrator.triggerNow(input),
     nowMs: nowFn,
     emitSilentChanged: (silent) => {
       emitSilentEvent(SILENT_CHANGED_EVENT, silent)
@@ -756,13 +683,11 @@ export function createAvenloQqRuntime(
   return {
     memory,
     stickers,
-    surf,
     chat,
     rateLimiter,
     coalescer,
     voiceQueue,
     login,
-    biliLogin,
     agentBridge: liveAgentBridge,
     remote,
     getGatewayStatus: () => (client ? client.status : 'disconnected'),
@@ -797,7 +722,6 @@ export function createAvenloQqRuntime(
       proactive.dispose()
       proactiveReachout.dispose()
       memoryCurator.dispose()
-      clearInterval(idleSurfTimer)
       clearGroupTimers()
       liveAgentBridge.dispose()
       turnPipeline.dispose()

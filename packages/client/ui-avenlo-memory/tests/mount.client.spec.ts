@@ -899,3 +899,114 @@ it('stops subscribeChanges immediately on deterministic auth/permission errors a
     await f.ctx.fiber.dispose()
   }
 })
+
+it('gates optional companion and QQ remote mounts using pluginInventory exact root module names', async () => {
+  // Mirror createTypertRemoteInfo() whose package/descriptors live on prototype getters.
+  class PrototypeRemoteInfo implements TypertRemoteContribution {
+    constructor(
+      private readonly pkg: string,
+      private readonly list: TypertRemoteContribution['descriptors'],
+    ) {}
+    get package(): string { return this.pkg }
+    get descriptors(): TypertRemoteContribution['descriptors'] { return this.list }
+  }
+  const allContributions: TypertRemoteContribution[] = [
+    contributions[0]!,
+    new PrototypeRemoteInfo('@deepseek-ai/dsh-avenlo-companion', [
+      { id: 'c1', service: 'avenloCompanionUi', namespace: 'avenloCompanion', method: 'globalCurrent', parameters: [], result: { mode: 'none' } },
+      { id: 'u1', service: 'avenloTokenUsageUi', namespace: 'avenloTokenUsage', method: 'getOverview', parameters: [], result: { mode: 'none' } },
+    ] as never),
+    new PrototypeRemoteInfo('@deepseek-ai/dsh-avenlo-qq', []),
+  ]
+  const mountedNamespaces: string[] = []
+  const mountCalls: string[] = []
+  const makeCtx = (entries: readonly { entryId: string; moduleName: string; enabled: boolean; fiberPhase: string }[]) => {
+    const ctx = new Context()
+    ctx.provide('sessions', { binding: vi.fn(), subagentAddress: vi.fn() } as never)
+    ctx.provide('remote:pluginInventory' as never, {
+      list: vi.fn(async () => ({ ok: true as const, value: { entries } })),
+    } as never)
+    class Remote extends Service {
+      constructor() { super(ctx, 'remote') }
+      async $mount(contribution: TypertRemoteContribution) {
+        if (typeof contribution.package !== 'string' || contribution.package.length === 0) {
+          throw new Error('typert: Remote package name must be a non-empty string')
+        }
+        mountCalls.push(contribution.package)
+        for (const desc of contribution.descriptors) mountedNamespaces.push(desc.namespace)
+        return async () => {}
+      }
+    }
+    new Remote()
+    ctx.provide('remote:avenloMemory', { review: vi.fn(), overview: vi.fn(), ownerOverview: vi.fn(), prepareOwner: vi.fn(), commitOwner: vi.fn(), cancelOwner: vi.fn() })
+    ctx.provide('locale', new LocaleRuntime(ctx))
+    class Resources extends Service {
+      constructor() { super(ctx, 'resources') }
+      register = vi.fn(() => () => {})
+    }
+    new Resources()
+    return ctx
+  }
+
+  // Slim core: only companion subpaths (/adaptive-routing and /token-usage) are active on Host
+  const coreCtx = makeCtx([
+    { entryId: 'memory', moduleName: '@deepseek-ai/dsh-avenlo-memory', enabled: true, fiberPhase: 'active' },
+    { entryId: 'adaptive', moduleName: '@deepseek-ai/dsh-avenlo-companion/adaptive-routing', enabled: true, fiberPhase: 'active' },
+    { entryId: 'usage', moduleName: '@deepseek-ai/dsh-avenlo-companion/token-usage', enabled: true, fiberPhase: 'active' },
+  ])
+  try {
+    await coreCtx.plugin(SlotRegistry)
+    coreCtx.slots.register({ name: 'root', children: {
+      'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+      main: { kind: 'keyed', scope: 'root' }, 'sidebar.panellist': { kind: 'list', scope: 'root' },
+      'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+    } } as never, () => null)
+    const fiber = coreCtx.plugin({
+      inject: [...inject],
+      apply: ctx => mountMemoryUi(ctx, allContributions, { createQqRemoteBridge, QqCompanionPane }),
+    })
+    await fiber
+    expect(mountCalls).toEqual(['@deepseek-ai/dsh-avenlo-memory', '@deepseek-ai/dsh-avenlo-companion'])
+    expect(mountedNamespaces).toEqual(['avenloTokenUsage'])
+    const page = coreCtx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, [])
+    expect(injected.companionActions).toBeUndefined()
+    const nav = coreCtx.slots.entriesOfSlot('sidebar.panellist').find(entry => entry.options.id === 'avenlo-companion')!
+    const label = nav.options.label
+    assert(typeof label === 'function')
+    expect(label()).toBe(coreCtx.locale.getSnapshot().active === 'zh' ? '记忆本' : 'Memory')
+    await fiber.dispose()
+  } finally { await coreCtx.fiber.dispose() }
+
+  // Full extension profile: root companion and QQ packages enabled -> both mount cleanly
+  mountCalls.length = 0
+  const fullCtx = makeCtx([
+    { entryId: 'memory', moduleName: '@deepseek-ai/dsh-avenlo-memory', enabled: true, fiberPhase: 'active' },
+    { entryId: 'companion', moduleName: '@deepseek-ai/dsh-avenlo-companion', enabled: true, fiberPhase: 'active' },
+    { entryId: 'qq', moduleName: '@deepseek-ai/dsh-avenlo-qq', enabled: true, fiberPhase: 'active' },
+  ])
+  fullCtx.provide('remote:avenloCompanion', { persona: vi.fn() } as never)
+  try {
+    await fullCtx.plugin(SlotRegistry)
+    fullCtx.slots.register({ name: 'root', children: {
+      'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+      main: { kind: 'keyed', scope: 'root' }, 'sidebar.panellist': { kind: 'list', scope: 'root' },
+      'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+    } } as never, () => null)
+    const fiber = fullCtx.plugin({
+      inject: [...inject],
+      apply: ctx => mountMemoryUi(ctx, allContributions, { createQqRemoteBridge, QqCompanionPane }),
+    })
+    await fiber
+    expect(mountCalls).toEqual([
+      '@deepseek-ai/dsh-avenlo-memory',
+      '@deepseek-ai/dsh-avenlo-companion',
+      '@deepseek-ai/dsh-avenlo-qq',
+    ])
+    const page = fullCtx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, [])
+    const actions = injected.companionActions as { readonly qqPane?: unknown } | undefined
+    expect(actions?.qqPane).toBe(QqCompanionPane)
+    await fiber.dispose()
+  } finally { await fullCtx.fiber.dispose() }
+})

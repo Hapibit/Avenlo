@@ -211,7 +211,7 @@ describe('F1-C UI review fix: screen grant, enableControl default, and R2 consen
     ).rejects.toMatchObject({ code: 'CONSENT_UNAVAILABLE' })
   })
 
-  it('keeps Skydive live voice turns (source.skydive === true) free of R2 confirmation modals per observation/AGENTS.md', async () => {
+  it('enforces R2 confirmation modals even during verified Skydive live voice turns', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, {
@@ -220,7 +220,7 @@ describe('F1-C UI review fix: screen grant, enableControl default, and R2 consen
     await ctx.plugin(UserQuestions)
     installSkydivePolicy(ctx, () => true)
     const loop = await mountChatAgentLoopTestHarness(ctx)
-    const agent = await loop.create(SessionId('f1c-r2-skydive-bypass'), { provider: 'mock', model: 'mock' })
+    const agent = await loop.create(SessionId('f1c-r2-skydive-confirm'), { provider: 'mock', model: 'mock' })
 
     const asked: AskUserQuestionItem[] = []
     ctx.on('user-questions/request', async (req) => {
@@ -243,11 +243,11 @@ describe('F1-C UI review fix: screen grant, enableControl default, and R2 consen
     } as never)
     ctx.emit('agent/inbox/claimed', { agent, message: skydiveMsg } as never)
 
-    await consent.authorize(agent, 'control', 'screen', new AbortController().signal, {
+    await expect(consent.authorize(agent, 'control', 'screen', new AbortController().signal, {
       riskInput: { actionKind: 'click', elementName: '发送' },
       actionSummary: '发送',
-    })
-    expect(asked).toHaveLength(0)
+    })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+    expect(asked).toHaveLength(1)
   })
 
   it('keeps R2 confirmation modal enforced for forged user/sourceless/unverified voice-final skydive: true messages', async () => {

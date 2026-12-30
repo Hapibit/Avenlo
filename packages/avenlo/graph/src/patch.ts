@@ -450,13 +450,39 @@ function requireNonEmptyId(value: unknown, where: string): string {
   return value
 }
 
+const EDGE_ENDPOINT_ALIASES = [
+  ['from', 'source'],
+  ['to', 'target'],
+] as const
+
+function normalizeEdgeEndpointAliases(record: Record<string, unknown>, where: string): void {
+  for (const [alias, canonical] of EDGE_ENDPOINT_ALIASES) {
+    if (!Object.hasOwn(record, alias)) continue
+    const aliasValue = record[alias]
+    if (aliasValue === undefined) {
+      Reflect.deleteProperty(record, alias)
+      continue
+    }
+    const hasCanonical = Object.hasOwn(record, canonical) && record[canonical] !== undefined
+    if (hasCanonical && record[canonical] !== aliasValue) {
+      throw new ToolArgsError([
+        `graph_patch: ${where} 同时传入了冲突的 "${alias}" 与 "${canonical}"，请统一使用 "${canonical}"。`,
+      ])
+    }
+    if (!hasCanonical) record[canonical] = aliasValue
+    Reflect.deleteProperty(record, alias)
+  }
+}
+
 function buildPatchedRecord(
   target: Record<string, unknown>,
   rawPatch: unknown,
   where: string,
   preserveCoordinates: boolean,
+  normalizePatch?: (patch: Record<string, unknown>) => void,
 ): Record<string, unknown> {
   const patch = cloneRecord(rawPatch, `${where} 的 patch`)
+  normalizePatch?.(patch)
   const merged = new Map<string, unknown>(Object.entries(target))
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'id' && value !== target.id) {
@@ -567,6 +593,7 @@ function applySingleOp(state: GraphPatchState, rawOp: unknown, index: number): n
     }
     case 'add_edge': {
       const edge = cloneRecord(rawOp.edge, `${at}.edge`)
+      normalizeEdgeEndpointAliases(edge, `${at}.edge`)
       const id = requireNonEmptyId(edge.id, `${at}.edge`)
       if (edgeIndexById.has(id)) throw new Error(`graph_patch: ${at} 边 "${id}" 已存在。`)
       const source = requireNonEmptyId(edge.source, `${at}.edge source`)
@@ -584,7 +611,9 @@ function applySingleOp(state: GraphPatchState, rawOp: unknown, index: number): n
         throw new Error(`graph_patch: ${at} 包含顶层未包装字段 ${extraKeys.join(', ')}；请将要修改的连线属性放入 patch 对象内。`)
       }
       const { id, idx, item } = requireItem(edges, edgeIndexById, rawOp.id, at, '边')
-      const updated = buildPatchedRecord(item, rawOp.patch, `${at} 边 "${id}"`, false)
+      const updated = buildPatchedRecord(item, rawOp.patch, `${at} 边 "${id}"`, false, (patch) => {
+        normalizeEdgeEndpointAliases(patch, `${at} 边 "${id}" 的 patch`)
+      })
       if (updated.source !== item.source || updated.target !== item.target) {
         syncEdgeEndpoints(state, id, item.source, item.target, false)
         syncEdgeEndpoints(state, id, updated.source, updated.target, true)

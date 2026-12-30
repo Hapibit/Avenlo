@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -143,6 +144,7 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     await ctx.plugin(memory)
     const loop = await mountAgentLoopTestHarness(ctx)
@@ -254,6 +256,7 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     await ctx.plugin(memory)
     const loop = await mountAgentLoopTestHarness(ctx)

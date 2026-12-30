@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
-import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
+import { WELCOME_IPC, type WelcomeOperations, type WelcomeProviderSavePayload } from './welcome-api.ts'
 
 /**
  * Resolve the fixed-size welcome window's native material and controls.
@@ -48,6 +48,45 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
   }
 }
 
+const VALID_KEY_PATTERN = /^[\x21-\x7e]+$/
+const VALID_API_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+const VALID_API_KEY_ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/
+
+function parseProviderSavePayload(payload: unknown): WelcomeProviderSavePayload | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
+  const rec = payload as Record<string, unknown>
+  const rawProvider = rec['provider']
+  if (typeof rawProvider !== 'string' || rawProvider.length > 64) return null
+  const provider = rawProvider.trim()
+  if (provider.length === 0) return null
+
+  const apiKey = rec['apiKey']
+  if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.length > 2048
+    || (apiKey.length > 0 && !VALID_KEY_PATTERN.test(apiKey)))) {
+    return null
+  }
+  const baseUrl = rec['baseUrl']
+  if (baseUrl !== undefined && (typeof baseUrl !== 'string' || baseUrl.length > 1024)) return null
+  const model = rec['model']
+  if (model !== undefined && (typeof model !== 'string' || model.length > 256)) return null
+  const api = rec['api']
+  if (api !== undefined && (typeof api !== 'string' || api.length > 64 || !VALID_API_PATTERN.test(api))) return null
+  const apiKeyEnv = rec['apiKeyEnv']
+  if (apiKeyEnv !== undefined && (typeof apiKeyEnv !== 'string' || apiKeyEnv.length > 128
+    || !VALID_API_KEY_ENV_PATTERN.test(apiKeyEnv))) {
+    return null
+  }
+
+  return {
+    provider,
+    ...(apiKey === undefined ? {} : { apiKey }),
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+    ...(model === undefined ? {} : { model }),
+    ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
+    ...(api === undefined ? {} : { api }),
+  }
+}
+
 let disposeActiveHandlers: (() => void) | undefined
 
 /**
@@ -67,7 +106,8 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
     if (!active) return
     active = false
     for (const channel of [
-      WELCOME_IPC.analyticsEnabled, WELCOME_IPC.analytics, WELCOME_IPC.takeNotice, WELCOME_IPC.saveApiKey,
+      WELCOME_IPC.analyticsEnabled, WELCOME_IPC.analytics, WELCOME_IPC.takeNotice,
+      WELCOME_IPC.saveApiKey, WELCOME_IPC.saveProvider,
       WELCOME_IPC.skip, WELCOME_IPC.start, WELCOME_IPC.cancel, WELCOME_IPC.copyLink,
     ]) {
       ipcMain.removeHandler(channel)
@@ -97,8 +137,19 @@ export async function openWelcomeWindow(locale: DesktopLocale, operations: Welco
   ipcMain.handle(WELCOME_IPC.takeNotice, async (event) => { assertSender(event); return operations.takeNotice() })
   ipcMain.handle(WELCOME_IPC.saveApiKey, async (event, value: unknown) => {
     assertSender(event)
-    if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value)) return { ok: false }
+    if (typeof value !== 'string' || !VALID_KEY_PATTERN.test(value)) return { ok: false }
     return operations.saveApiKey(value)
+  })
+  ipcMain.handle(WELCOME_IPC.saveProvider, async (event, payload: unknown) => {
+    assertSender(event)
+    const input = parseProviderSavePayload(payload)
+    if (input === null) return { ok: false }
+    if (operations.saveProvider !== undefined) return operations.saveProvider(input)
+    if ((input.provider === 'deepseek' || input.provider === 'deepseek-official')
+      && input.apiKey !== undefined && input.apiKey.length > 0) {
+      return operations.saveApiKey(input.apiKey)
+    }
+    return { ok: false }
   })
   ipcMain.handle(WELCOME_IPC.skip, async (event) => {
     assertSender(event)

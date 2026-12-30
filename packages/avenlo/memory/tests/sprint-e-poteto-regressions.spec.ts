@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -261,6 +262,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     await ctx.plugin(memory)
     const loop = await mountAgentLoopTestHarness(ctx)
@@ -320,6 +322,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
     await ctx.plugin(UserQuestions)
     const loop = await mountAgentLoopTestHarness(ctx)
     const rootA = await loop.create(SessionId('sess-voice-a'), { provider: 'mock', model: 'mock' })

@@ -7,17 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   asQqGroupId,
   asQqUserId,
-  clearBiliWbiKeyCache,
   clearVisionRouteCache,
-  CompanionSurfLedger,
-  createAvenloQqRuntime,
   createBoundedBase64Cache,
   createQqOwnerAgentBridge,
   createQqProactiveReachoutController,
-  createQqSurfOrchestrator,
   createQqTurnPipeline,
   extractOwnerQqPromise,
-  fetchDouyinShareDigest,
   inferOwnerQqPromiseDueAt,
   preprocessBatchMedia,
   QqChatService,
@@ -26,8 +21,6 @@ import {
   QqOutboundRateLimiter,
   QqStickerVault,
   resolveQqTurnPrincipal,
-  runIdleSurfTick,
-  watchBiliVideoFrames,
   type DshHostContextLike,
   type DshLlmServiceLike,
   type InboundQqMessage,
@@ -35,8 +28,6 @@ import {
   type WebSocketLike,
 } from '../src/runtime.ts'
 import type { StructuralSessionEvent } from '../src/qq-agent-bridge-helpers.ts'
-import { cropPngTile } from '../src/bili-sprite-crop.ts'
-import { extractDouyinOgMetaDigest, extractDouyinRenderData } from '../src/douyin-surf.ts'
 import { captureOwnerQqPromises, type OwnerQqPromiseInput } from '../src/qq-promise-capture.ts'
 import {
   classifyLlmErrorKind,
@@ -56,13 +47,6 @@ function makeRecordMessage(id: string, file: string, senderId: ReturnType<typeof
     text: '', isMentionBot: true, isReplyToBot: false, receivedAtMs: 1_000,
     segments: [{ type: 'record', data: { file } }],
   }
-}
-
-function jsonResp(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json' },
-  })
 }
 
 function makeSolidPng(width: number, height: number, rgba: readonly [number, number, number, number]): Buffer {
@@ -108,8 +92,6 @@ function makeSolidPng(width: number, height: number, rgba: readonly [number, num
   return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))])
 }
 
-const TINY_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9])
-
 function makeOwnerMsg(id: string, text: string, ownerId = asQqUserId('10001'), nowMs = 1_000_000): InboundQqMessage {
   return {
     messageId: id,
@@ -123,10 +105,6 @@ function makeOwnerMsg(id: string, text: string, ownerId = asQqUserId('10001'), n
     segments: [{ type: 'text', data: { text } }],
   }
 }
-
-const urlOf = (input: string | URL | Request): string => (
-  typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url)
-)
 
 function makeFakeClient(sent: string[]): QqOneBotClient {
   const socket: WebSocketLike = {
@@ -165,7 +143,6 @@ function makeFakeClient(sent: string[]): QqOneBotClient {
 
 afterEach(() => {
   clearVisionRouteCache()
-  clearBiliWbiKeyCache()
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -248,7 +225,6 @@ describe('Track A Req 1: cross-provider LLM fallback, honest owner error reply &
     const pipeline = createQqTurnPipeline({
       memory,
       stickers: new QqStickerVault(raw),
-      surf: new CompanionSurfLedger(raw),
       voiceQueue: { synthesizeReply: async () => ({ ok: false, reason: 'empty-speakable', message: '', textOnlyBlocks: [], stickerQueries: [] }) },
       getClient: () => client,
       getLlm: () => failingLlm,
@@ -475,7 +451,6 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
       }
 
       const raw = new DatabaseSync(':memory:')
-      const surf = new CompanionSurfLedger(raw)
       const stickers = new QqStickerVault(raw)
       const ownerId = asQqUserId('10001')
       const transcribe = vi.fn(async () => '听到了本地语音')
@@ -512,7 +487,7 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
         principal: resolveQqTurnPrincipal({ messages: [mkRecMsg('v1', 'r1.silk')], verifiedOwnerQqId: ownerId }),
         client: localClient, llm: undefined, attachments: undefined, voiceAsr: { transcribe },
         allowedLocalAudioRoots: [dir],
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 1_000,
         withTimeout: async (_ms, fn) => fn(AbortSignal.timeout(5_000)), isCancelled: () => false,
       })
@@ -526,7 +501,7 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
         batch: [mkRecMsg('v2', 'r2.silk')],
         principal: resolveQqTurnPrincipal({ messages: [mkRecMsg('v2', 'r2.silk')], verifiedOwnerQqId: ownerId }),
         client: ntClient, llm: undefined, attachments: undefined, voiceAsr: { transcribe },
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 1_000,
         withTimeout: async (_ms, fn) => fn(AbortSignal.timeout(5_000)), isCancelled: () => false,
       })
@@ -540,7 +515,7 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
         batch: [mkRecMsg('v3', 'r3.silk')],
         principal: resolveQqTurnPrincipal({ messages: [mkRecMsg('v3', 'r3.silk')], verifiedOwnerQqId: ownerId }),
         client: urlClient, llm: undefined, attachments: undefined, voiceAsr: { transcribe: async () => '远端语音转文字' },
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 1_000,
         fetchImpl: async () => new Response(wavBuf, { status: 200 }),
         resolveHostIps: resolvePublic,
@@ -549,28 +524,6 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
       expect(rUrl.notes).toContain('[语音转文字: 远端语音转文字]')
       urlClient.dispose()
 
-      // Bilibili chat link forwards owner cookie header
-      const seenHeaders: string[] = []
-      const biliMsg = makeOwnerMsg('b1', '看看 https://www.bilibili.com/video/BV1CookieTst', ownerId)
-      const rBili = await preprocessBatchMedia({
-        batch: [biliMsg],
-        principal: resolveQqTurnPrincipal({ messages: [biliMsg], verifiedOwnerQqId: ownerId }),
-        client: null, llm: undefined, attachments: undefined, voiceAsr: undefined,
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
-        harvestedBase64BySha: createBoundedBase64Cache(), now: () => 2_000,
-        getBiliCookie: () => 'SESSDATA=secret_cookie_123',
-        fetchImpl: async (input, init) => {
-          const u = urlOf(input)
-          const hdrs = new Headers(init?.headers)
-          if (hdrs.get('cookie')) seenHeaders.push(hdrs.get('cookie') ?? '')
-          if (u.includes('/x/web-interface/nav')) return jsonResp({ code: 0, data: { wbi_img: { img_url: 'https://i0.hdslb.com/a.png', sub_url: 'https://i0.hdslb.com/b.png' } } })
-          return jsonResp({ code: 0, data: { bvid: 'BV1CookieTst', title: '带Cookie测试视频', desc: '简介', owner: { name: 'UP' }, duration: 90 } })
-        },
-        resolveHostIps: resolvePublic,
-        withTimeout: async (_ms, fn) => fn(AbortSignal.timeout(5_000)), isCancelled: () => false,
-      })
-      expect(rBili.notes.some(n => n.includes('带Cookie测试视频'))).toBe(true)
-      expect(seenHeaders.some(c => c.includes('SESSDATA=secret_cookie_123'))).toBe(true)
       raw.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -578,144 +531,6 @@ describe('Track A Req 3: inbound voice file/url fallback & Bilibili cookie forwa
   })
 })
 
-describe('Track A Req 4: real PNG sprite cropping, honest fallback prompt, WBI popular, alternating idle surf & Douyin HTML parsers', () => {
-  it('crops PNG tiles accurately, falls back honestly on JPEG, and signs Bilibili popular with WBI params', async () => {
-    const sheet = makeSolidPng(8, 4, [10, 20, 30, 255])
-    const cropped = cropPngTile(sheet, { tileX: 0, tileY: 0, width: 4, height: 4 })
-    expect(cropped).not.toBeNull()
-    expect(cropPngTile(sheet, { tileX: 6, tileY: 0, width: 4, height: 4 })).toBeNull() // out of bounds
-
-    const seenPrompts: string[] = []
-    const llm: DshLlmServiceLike = {
-      listProviders: () => [{ id: 'bailian' }],
-      listModels: async () => [{ id: 'qwen-vl' }],
-      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
-      generate: async (req) => {
-        const first = req.content[0] as { text?: string }
-        seenPrompts.push(first.text ?? '')
-        return { text: '画面清晰' }
-      },
-    }
-
-    // PNG -> cropped tile prompt mentions 逐帧裁切
-    await watchBiliVideoFrames({
-      bvid: 'BV1CropPng01', title: 'PNG裁剪测试', author: 'UP', desc: '', durationSec: 120, frameCount: 2,
-      llm, attachments: { admitPromptContent: async c => c }, preferredSelection: { provider: 'bailian', model: 'qwen-vl' },
-      resolveHostIps: resolvePublic,
-      fetchImpl: async (input) => {
-        const u = urlOf(input)
-        if (u.includes('videoshot')) {
-          return jsonResp({ code: 0, data: { img_x_len: 2, img_y_len: 1, img_x_size: 4, img_y_size: 4, image: ['//i0.hdslb.com/sheet.png'], index: [0, 60] } })
-        }
-        return new Response(new Uint8Array(sheet), { status: 200, headers: { 'content-type': 'image/png' } })
-      },
-    })
-    expect(seenPrompts[0]).toContain('逐帧裁切')
-
-    // JPEG without cropImageTile -> honest uncropped sprite grid prompt
-    await watchBiliVideoFrames({
-      bvid: 'BV1CropJpg01', title: 'JPEG降级测试', author: 'UP', desc: '', durationSec: 120, frameCount: 2,
-      llm, attachments: { admitPromptContent: async c => c }, preferredSelection: { provider: 'bailian', model: 'qwen-vl' },
-      resolveHostIps: resolvePublic,
-      fetchImpl: async (input) => {
-        const u = urlOf(input)
-        if (u.includes('videoshot')) {
-          return jsonResp({ code: 0, data: { img_x_len: 2, img_y_len: 1, img_x_size: 4, img_y_size: 4, image: ['//i0.hdslb.com/sheet.jpg'], index: [0, 60] } })
-        }
-        return new Response(new Uint8Array(TINY_JPEG), { status: 200, headers: { 'content-type': 'image/jpeg' } })
-      },
-    })
-    expect(seenPrompts[1]).toContain('未逐帧裁切')
-
-    // WBI-signed Bilibili popular API
-    const raw = new DatabaseSync(':memory:')
-    const surf = new CompanionSurfLedger(raw)
-    const popUrls: string[] = []
-    await runIdleSurfTick({
-      surf,
-      focusState: 'L2_IDLE_TRANSITION',
-      frameCount: 0,
-      resolveHostIps: resolvePublic,
-      nowMs: 1_700_000_000_000,
-      fetchImpl: async (input) => {
-        const u = urlOf(input)
-        if (u.includes('/x/web-interface/nav')) {
-          return jsonResp({ code: 0, data: { wbi_img: { img_url: 'https://i0.hdslb.com/7cd084941338484aae1ad9425b84077c.png', sub_url: 'https://i0.hdslb.com/4932caff0ff746eab6f01bf08b70ac45.png' } } })
-        }
-        if (u.includes('/x/web-interface/popular')) {
-          popUrls.push(u)
-          return jsonResp({ code: 0, data: { list: [{ bvid: 'BV1WbiPop001', title: 'WBI热门', desc: '测试', duration: 60, owner: { name: 'UP' } }] } })
-        }
-        return jsonResp({ code: -404 }, 404)
-      },
-    })
-    expect(popUrls[0]).toContain('wts=')
-    expect(popUrls[0]).toContain('w_rid=')
-    raw.close()
-  })
-
-  it('alternates Bilibili and Douyin idle surf with cooldown failover, parses RENDER_DATA/og:meta, and exposes douyinPausedUntilMs', async () => {
-    const raw = new DatabaseSync(':memory:')
-    const surf = new CompanionSurfLedger(raw)
-    const memory = new QqMemoryAdapter(raw)
-    const chat = new QqChatService({
-      sql: raw, memory, rateLimiter: new QqOutboundRateLimiter(),
-      getClient: () => null, getBotQq: () => '123456', getOwnerQqFallback: () => '',
-      getSelfName: () => 'Avenlo', isSilent: () => false,
-    })
-    const ran: string[] = []
-    const orch = createQqSurfOrchestrator({
-      surf, memory, chat, rateLimiter: new QqOutboundRateLimiter(),
-      runBiliTick: async () => { ran.push('bilibili'); return { surfed: true, reason: 'surfed_popular_bilibili' } },
-      runDouyinTick: async () => { ran.push('douyin'); return { surfed: true, reason: 'surfed_trending_douyin' } },
-      getClient: () => null, getFocusState: () => 'L2_IDLE_TRANSITION',
-      getBotQq: () => '123456', getSelfName: () => 'Avenlo',
-      isSurfEnabled: () => true, isShareToOwnerEnabled: () => false,
-      isSilent: () => false, isDisposed: () => false, nowMs: () => 5_000_000,
-    })
-
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 15))
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 15))
-    expect(ran).toEqual(['bilibili', 'douyin'])
-
-    // Put Douyin into cooldown -> next tick skips Douyin and falls over to Bilibili
-    surf.recordRiskCode('douyin', -412, 5_000_000)
-    orch.runIdleTickIfEligible()
-    await new Promise(r => setTimeout(r, 15))
-    expect(ran).toEqual(['bilibili', 'douyin', 'bilibili'])
-
-    // Overview surfaces douyinPausedUntilMs
-    const rt = createAvenloQqRuntime({ avenloCoreDb: raw }, { botQqId: '123456', ownerQqId: '10001' }, { nowMs: () => 5_000_000 })
-    const ov = await rt.remote.getOverview()
-    expect(ov.ok).toBe(true)
-    if (ov.ok) {
-      expect(ov.value.surfConfig.douyinPausedUntilMs).toBeGreaterThan(5_000_000)
-      expect(ov.value.surfStatus.douyinPausedUntilMs).toBeGreaterThan(5_000_000)
-    }
-    await rt.dispose()
-
-    // Douyin RENDER_DATA (URL-encoded) + og:meta parsers
-    const encoded = encodeURIComponent(JSON.stringify({ app: { aweme_detail: { aweme_id: '79990001', desc: '渲染数据视频', author: { nickname: '作者A' }, video: { duration: 15000 } } } }))
-    const renderHtml = `<script id="RENDER_DATA" type="application/json">${encoded}</script>`
-    expect(extractDouyinRenderData(renderHtml)).toBeTruthy()
-    const d1 = await fetchDouyinShareDigest('https://www.iesdouyin.com/share/video/79990001', {
-      resolveHostIps: resolvePublic,
-      fetchImpl: async () => new Response(renderHtml, { status: 200 }),
-    })
-    expect(d1).toMatchObject({ platform: 'douyin', videoId: '79990001', desc: '渲染数据视频', author: '作者A', durationSec: 15 })
-
-    const ogHtml = '<meta content="抖音&amp;分享标题" property="og:title"><meta property="og:description" content="有趣的描述">'
-    expect(extractDouyinOgMetaDigest(ogHtml, 'https://www.iesdouyin.com/share/video/79990002')).toMatchObject({
-      platform: 'douyin',
-      videoId: '79990002',
-      title: '抖音&分享标题',
-      desc: '有趣的描述',
-    })
-    raw.close()
-  })
-})
 
 describe('Track A Req 5 & 6: promise extractor parity & WS exponential backoff / auth-failure pause', () => {
   it('captures colloquial promises, applies clause-scoped negation, and maps bare 这周/本周/这礼拜/本礼拜 to Sunday 21:00', () => {
@@ -968,7 +783,6 @@ describe('Wave 2 QQ fallback, error sanitization, owner label & local WAV harden
       writeFileSync(goodWav, wavBuf)
 
       const raw = new DatabaseSync(':memory:')
-      const surf = new CompanionSurfLedger(raw)
       const stickers = new QqStickerVault(raw)
       const memory = new QqMemoryAdapter(raw)
       const ownerId = asQqUserId('10001')
@@ -1014,7 +828,7 @@ describe('Wave 2 QQ fallback, error sanitization, owner label & local WAV harden
         principal: resolveQqTurnPrincipal({ messages: [mkRecMsg('bw1', 'b.silk')], verifiedOwnerQqId: ownerId }),
         client: badClient, llm: undefined, attachments: undefined, voiceAsr: { transcribe },
         allowedLocalAudioRoots: [dir],
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 1_000,
         withTimeout: async (_ms, fn) => fn(AbortSignal.timeout(5_000)), isCancelled: () => false,
       })
@@ -1029,7 +843,7 @@ describe('Wave 2 QQ fallback, error sanitization, owner label & local WAV harden
         principal: resolveQqTurnPrincipal({ messages: [mkRecMsg('ow1', 'o.silk')], verifiedOwnerQqId: ownerId }),
         client: outsideClient, llm: undefined, attachments: undefined, voiceAsr: { transcribe },
         allowedLocalAudioRoots: [allowedDir],
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 1_000,
         withTimeout: async (_ms, fn) => fn(AbortSignal.timeout(5_000)), isCancelled: () => false,
       })
@@ -1052,7 +866,7 @@ describe('Wave 2 QQ fallback, error sanitization, owner label & local WAV harden
         batch: [imgMsg],
         principal: resolveQqTurnPrincipal({ messages: [imgMsg], verifiedOwnerQqId: ownerId }),
         client: null, llm: undefined, attachments: undefined, voiceAsr: undefined,
-        stickers, surf, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
+        stickers, selection: { provider: 'p', model: 'm' }, recentHarvestMs: [],
         harvestedBase64BySha: createBoundedBase64Cache(), now: () => 2_000,
         fetchImpl: async (_input, init) => {
           seenFetchSignals.push(init?.signal ?? undefined)

@@ -6,7 +6,6 @@
  * @module packages/avenlo/qq/src/login-coordinator.ts
  */
 
-import { BiliQrLoginService } from './bili-qr-login.ts'
 import {
   buildLoginStateSnapshot,
   classifyStartFailureCode,
@@ -57,12 +56,20 @@ export {
   type QqLoginCoordinatorOptions,
 } from './login-coordinator-helpers.ts'
 
-/** Orchestrates managed/external QQ NapCat login and Bilibili Passport QR login. */
+const RETIRED_BILI_LOGIN_SNAPSHOT: QqLoginStateSnapshot['bili'] = {
+  loggedIn: false,
+  maskedUid: '',
+  uname: '',
+  phase: 'idle',
+  qrDataUrl: '',
+  qrKey: '',
+  error: '',
+}
+
+/** Orchestrates managed/external QQ NapCat login. */
 export class QqLoginCoordinator implements QqLoginController {
   /** Managed NapCat installer and process provisioner. */
   readonly provisioner: NapCatProvisioner
-  /** Bilibili Passport QR login service backed by SQLite `companion_kv`. */
-  readonly bili: BiliQrLoginService
 
   private readonly getConfig: () => QqLoginConfigView
   private readonly updateConfig: (patch: QqLoginConfigPatch) => void
@@ -118,7 +125,6 @@ export class QqLoginCoordinator implements QqLoginController {
       now: this.nowMs,
       log: this.log,
     })
-    this.bili = options.bili ?? new BiliQrLoginService(options.sql, { nowMs: this.nowMs, log: this.log })
     this.createWebui = options.createWebui ?? (opts => new NapCatWebUI({ ...opts, log: this.log, now: this.nowMs }))
   }
 
@@ -153,7 +159,7 @@ export class QqLoginCoordinator implements QqLoginController {
       installJob: this.installJob,
       napcatLastError: this.napcatLastError || this.provisioner.lastError,
       napcatLastErrorCode: this.napcatLastErrorCode,
-      bili: this.bili.getSnapshot(),
+      bili: RETIRED_BILI_LOGIN_SNAPSHOT,
     })
   }
 
@@ -209,17 +215,9 @@ export class QqLoginCoordinator implements QqLoginController {
         return { ok: true, value: await this.getLoginState() }
       case 'qq_quick_login': return this.handleQuickLogin(input)
       case 'bili_qr_start':
-        await this.bili.generateQr()
-        return { ok: true, value: await this.getLoginState() }
-      case 'bili_qr_poll': {
-        const key = (input.qrKey ?? this.bili.activeQrKey).trim()
-        if (!key) return { ok: false, code: 'VALIDATION_ERROR', message: '缺少 B 站二维码 key，请先点击生成二维码' }
-        await this.bili.pollQr(key)
-        return { ok: true, value: await this.getLoginState() }
-      }
+      case 'bili_qr_poll':
       case 'bili_logout':
-        this.bili.logout()
-        return { ok: true, value: await this.getLoginState() }
+        return { ok: false, code: 'UNAVAILABLE', message: 'B 站扫码登录已下线' }
     }
   }
 

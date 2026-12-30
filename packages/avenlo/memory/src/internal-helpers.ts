@@ -4,9 +4,12 @@
  * 错误归一化与修订指纹计算。
  */
 import { createHash } from 'node:crypto'
+import { isPlainRecord, sliceUtf16Safe } from '@deepseek-ai/dsh-avenlo-contracts'
 import type {
   MemoryDomain, MemoryId, MemoryIndexEntry, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier,
 } from './types.ts'
+
+export { isPlainRecord, sliceUtf16Safe as sliceSafeUtf16 }
 
 /** 记忆信任等级排序表（数字越大信任度越高）。 */
 const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
@@ -14,15 +17,6 @@ const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
   T1_CONFIRMED: 2,
   T2_CONSOLIDATED: 1,
   T3_UNTRUSTED: 0,
-}
-
-/**
- * 判断未知值是否为非数组非空纯对象。
- * @param value - 待检测的未知值。
- * @returns 若为普通键值对象则返回 `true`。
- */
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -198,23 +192,6 @@ export function truncateUtf8Bytes(value: string, maxBytes: number): string {
 
 const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu
 const DEL_AND_C1_CONTROL_CHAR_RE = /[\u007f-\u009f]/gu
-
-/**
- * 按 UTF-16 码元上限截断字符串，避免在代理对中间切分产生孤立高代理码元。
- * @param value - 原始字符串。
- * @param maxUnits - 允许的最大 UTF-16 码元数。
- * @returns 截断后的合法 UTF-16 字符串。
- */
-export function sliceSafeUtf16(value: string, maxUnits: number): string {
-  if (Number.isNaN(maxUnits) || maxUnits <= 0) return ''
-  if (value.length <= maxUnits) return value
-  let end = Math.trunc(maxUnits)
-  const lastCode = value.charCodeAt(end - 1)
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-    end -= 1
-  }
-  return value.slice(0, end)
-}
 
 /**
  * 剥离非空白 C0、DEL 与 C1 控制字符（保留 `\t`、`\n`、`\r`）并修复孤立 UTF-16 代理码元，防止不可见控制字节或非法代理污染上下文。

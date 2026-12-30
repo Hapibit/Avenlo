@@ -2,6 +2,7 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-auxiliary-model'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -14,7 +15,10 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryHost } from './approval.ts'
-import { bindBudgetLedgerOwner, getOrCreateStoreBudgetLedger } from './budget-ledger.ts'
+import {
+  bindBudgetLedgerOwner, DEFAULT_BACKGROUND_TOKEN_BUDGET, getOrCreateStoreBudgetLedger, refundBackgroundExtraCall,
+  reserveBackgroundExtraCall,
+} from './budget-ledger.ts'
 import { AvenloCoreDbService, openCoreDb } from './core-db.ts'
 import { isPetEphemeralSession } from './cues.ts'
 import {
@@ -29,7 +33,8 @@ import {
   type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { registerMemoryTurnLifecycle } from './index-turn-lifecycle.ts'
-import { touchLruMap, touchLruSet } from './internal-helpers.ts'
+import { pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
+import { LocalOnnxEmbeddingClient } from './local-onnx-embedding.ts'
 import { attachMemoryDomainSync, type MemoryDomainChangeKind } from './owner-global-recall.ts'
 import { MemoryUiRemote } from './remote.ts'
 import { registerMemoryActivityProjection } from './session-activity-projection.ts'
@@ -115,6 +120,16 @@ export type {
 } from './slot-firewall.ts'
 export type { WeightedToken } from './bm25.ts'
 export type { MemoryLiveEmbeddingOptions, ResolvedMemoryEmbedding } from './embedding.ts'
+export {
+  buildCleanOnnxSubprocessEnv, LOCAL_ONNX_BATCH_LIMIT, LOCAL_ONNX_DEFAULT_IDLE_MS, LOCAL_ONNX_DEFAULT_TIMEOUT_MS,
+  LOCAL_ONNX_FINGERPRINT, LOCAL_ONNX_MODEL_FILENAME, LOCAL_ONNX_MODEL_ID, LOCAL_ONNX_VOCAB_FILENAME,
+  LocalOnnxEmbeddingClient, resolveLocalOnnxEmbeddingPaths,
+} from './local-onnx-embedding.ts'
+export type {
+  LocalOnnxEmbeddingClientOptions, LocalOnnxEmbeddingPaths, LocalOnnxEmbeddingService, LocalOnnxEmbedResult,
+} from './local-onnx-embedding.ts'
+export { DEFAULT_WORDPIECE_MAX_LENGTH, WordPieceTokenizer } from './wordpiece-tokenizer.ts'
+export type { WordPieceTokenized, WordPieceTokenizerOptions } from './wordpiece-tokenizer.ts'
 export { MemoryUiRemote } from './remote.ts'
 export type { BipartitePprTemporalFilter, RuntimeDbPoolStats } from './runtime-db.ts'
 export type { BM25CacheStats } from './store-recall.ts'
@@ -158,7 +173,7 @@ const recallStrategySchema = z.union([...MEMORY_RECALL_STRATEGIES]).default('mod
 
 /** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
-  /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
+  /** 记忆检索模式（缺省优先 `'builtin-local'`，不可用时透明降级为 `'lexical'`；支持运行期热切换）。 */
   readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
   /** 本机环回嵌入配置（仅限 `127.0.0.1` / `localhost` / `[::1]`，禁内嵌凭据）。 */
   readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
@@ -184,6 +199,8 @@ export const Config = z.object({
 })
 export const name = 'avenlo-memory'
 export const inject = ['systemPrompt']
+
+const DEFAULT_AUX_CALL_RESERVE_TOKENS = 1_024
 
 interface VolatileValueGetter {
   get(): unknown
@@ -215,6 +232,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const lifecycle: {
     coreDb?: AvenloCoreDbService
     store?: MemoryStore
+    localOnnx?: LocalOnnxEmbeddingClient
     disposeWarmups?: () => void
     abortSessionControllers?: () => void
     clearPluginState?: () => void
@@ -224,7 +242,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const runOrderedTeardown = (): Promise<void> => {
     if (teardownPromise !== undefined) return teardownPromise
     teardownPromise = (async () => {
-      // ① abort lifetime/timers -> ② 排空 inFlightTasks -> ③ 刷盘与队列空闲 -> ④ close Store 与 RuntimeDb
+      // ① abort lifetime/timers -> ② 排空 inFlightTasks -> ③ 刷盘与队列空闲 -> ④ close Store、ONNX worker 与 RuntimeDb
       if (deferredAnchorTimer !== undefined) { clearTimeout(deferredAnchorTimer); deferredAnchorTimer = undefined }
       lifecycle.disposeWarmups?.()
       lifecycle.abortSessionControllers?.()
@@ -241,18 +259,22 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         await lifecycle.store.idle()
         lifecycle.store.close()
       }
+      await lifecycle.localOnnx?.dispose()
       lifecycle.coreDb?.close()
     })()
     return teardownPromise
   }
   ctx.effect(() => () => runOrderedTeardown())
 
+  const localOnnx = new LocalOnnxEmbeddingClient()
+  lifecycle.localOnnx = localOnnx
   const readBailianKey = () => readMemoryBailianKey(ctx.get('credentials'), process.env, n => readLaunchEnv(ctx, n))
   const getRecallStrategy = () => resolveRecallStrategy(config)
   const resolveEmbedding = createMemoryEmbeddingResolver(config, {
     isWorkspaceRegistered: wsId => ctx.get('workspaceRegistry')?.get(WorkspaceId(wsId)) !== undefined,
     readBailianKey,
     readRemoteKey: settings => readRemoteEmbeddingKey(settings, ctx.get('credentials'), process.env, n => readLaunchEnv(ctx, n)),
+    localOnnx,
   })
 
   const subagentProjections = new Map<Agent, SubagentProjection>()
@@ -368,6 +390,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ).catch((error: unknown) => { ctx.logger.error('avenlo-memory: startup failed (%s): %s', coreDbPath, error); throw error })
   lifecycle.store = store
   ctx.provide('avenloCoreDb', coreDb)
+  ctx.provide('avenloLocalEmbedding', localOnnx)
 
   const unsubDigestRevisions = store.subscribeRevisions(() => { if (!lifetime.signal.aborted) digestManager.refreshDigest() })
   lifetime.signal.addEventListener('abort', unsubDigestRevisions, { once: true })
@@ -420,6 +443,44 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     return questions.ask(request)
   })
   bindBudgetLedgerOwner(ctx, getOrCreateStoreBudgetLedger(coreDbPath))
+  ctx.inject(['auxiliaryModel'], (child) => {
+    child.effect(() => child.auxiliaryModel.registerBudgetHook((request) => {
+      const estimatedCost = request.estimatedTokens !== undefined
+        && Number.isFinite(request.estimatedTokens)
+        && request.estimatedTokens > 0
+        ? Math.ceil(request.estimatedTokens)
+        : DEFAULT_AUX_CALL_RESERVE_TOKENS
+      const reservation = reserveBackgroundExtraCall({
+        storeDirectory: coreDbPath,
+        estimatedCost,
+        defaultGrant: DEFAULT_BACKGROUND_TOKEN_BUDGET,
+        ...pickDefined({ creditId: request.creditId }),
+      })
+      if (!reservation.allowed) {
+        return {
+          allowed: false,
+          reason: reservation.reason
+            ?? `Auxiliary model daily budget exhausted (${reservation.window}: ${String(reservation.used)}/${String(reservation.granted)})`,
+        }
+      }
+      if (reservation.deduplicated) return { allowed: true }
+      let released = false
+      const releaseCreditId = request.creditId === undefined ? undefined : `release:${request.creditId}`
+      return {
+        allowed: true,
+        release: () => {
+          if (released) return
+          released = true
+          refundBackgroundExtraCall({
+            storeDirectory: coreDbPath,
+            window: reservation.window,
+            amount: estimatedCost,
+            ...pickDefined({ creditId: releaseCreditId }),
+          })
+        },
+      }
+    }))
+  })
   const getVisibleSeqs = createVisibleSeqsReader()
   const observe = createSessionObserver({ ctx, lifetimeSignal: lifetime.signal, liveObservedEvents, overflowedObservedSessions })
   const maxRecentBytes = config.maxRecentBytes ?? 4096

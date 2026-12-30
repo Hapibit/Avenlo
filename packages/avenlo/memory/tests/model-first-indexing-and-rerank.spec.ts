@@ -2,6 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
@@ -11,12 +13,14 @@ import {
   readRemoteEmbeddingKey,
   resolveRemoteMemoryEmbedding,
 } from '../src/embedding.ts'
+import { runBoundedEphemeralLlmCall } from '../src/ephemeral-llm-call.ts'
 import { enrichMemoryCardsWithModel, rerankRecallCandidates } from '../src/llm-index.ts'
 import { registerMemoryTools } from '../src/tools.ts'
 import { MemoryHost } from '../src/approval.ts'
 import type { MemoryView } from '../src/types.ts'
 
 const tempDirs: string[] = []
+const activeContexts: Context[] = []
 
 async function makeTempDir(prefix = 'avenlo-mem-p2-'): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -26,6 +30,9 @@ async function makeTempDir(prefix = 'avenlo-mem-p2-'): Promise<string> {
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  while (activeContexts.length > 0) {
+    await activeContexts.pop()?.fiber.dispose()
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) await rm(dir, { recursive: true, force: true })
@@ -153,33 +160,34 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
       session: { id: view.sessionId },
       options: { provider: 'mock', model: 'mock' },
     } as never
-    const fakeCtx = {
-      get: (key: string) => (key === 'llm' ? {
-        stream: (req: {
-          system?: string
-          sessionId?: string
-          messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }>
-        }) => {
-          expect(req.sessionId).not.toBe(view.sessionId)
-          const text = req.system?.includes('离线记忆索引构建器') === true
-            ? JSON.stringify([
-              {
-                id: rec1.id,
-                summary: '支付接口超时与连接池耗尽排查',
-                aliases: ['latency spike', 'payment timeout', 'connection pool exhausted', 'sk-1234567890abcdef'],
-                tags: ['payment', 'timeout'],
-              },
-            ])
-            : '[2, 99, 1]'
-          return (async function * () {
-            yield { type: 'block-start', index: 0, blockType: 'text' }
-            yield { type: 'text-delta', index: 0, text }
-            yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-            yield { type: 'finish', reason: { kind: 'stop' } }
-          })()
-        },
-      } : undefined),
-    } as never
+    const fakeCtx = new Context()
+    activeContexts.push(fakeCtx)
+    fakeCtx.provide('llm' as never, {
+      stream: (req: {
+        system?: string
+        sessionId?: string
+        messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }>
+      }) => {
+        expect(req.sessionId).not.toBe(view.sessionId)
+        const text = req.system?.includes('离线记忆索引构建器') === true
+          ? JSON.stringify([
+            {
+              id: rec1.id,
+              summary: '支付接口超时与连接池耗尽排查',
+              aliases: ['latency spike', 'payment timeout', 'connection pool exhausted', 'sk-1234567890abcdef'],
+              tags: ['payment', 'timeout'],
+            },
+          ])
+          : '[2, 99, 1]'
+        return (async function * () {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    } as never)
+    await fakeCtx.plugin(AuxiliaryModel, { model: { provider: 'mock', model: 'mock' } })
 
     const enriched = await enrichMemoryCardsWithModel({
       ctx: fakeCtx,
@@ -225,6 +233,213 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
     expect(mfRes.rerankedBy).toBe('llm-listwise')
     expect(mfRes.records[0]?.id).toBe(rec2.id)
     expect(mfRes.records).toHaveLength(2)
+
+    // Rerank: authorized Bailian mode defaults to gte-rerank-v2; non-Bailian modes never trigger Bailian rerank.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
+      output: { results: [{ index: 1, relevance_score: 0.9 }, { index: 0, relevance_score: 0.2 }] },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    const defaultBailianRes = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      agent: fakeAgent,
+      query: 'dark chart theme',
+      records: [rec1, rec2],
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'bailian',
+      readBailianKey: async () => 'sk-bailian-default',
+      isScopeAuthorized: () => true,
+      signal: new AbortController().signal,
+    })
+    expect(defaultBailianRes.rerankedBy).toBe('bailian-rerank')
+    const defaultBody = JSON.parse(typeof fetchSpy.mock.calls[0]?.[1]?.body === 'string' ? fetchSpy.mock.calls[0][1].body : '{}') as { model?: string }
+    expect(defaultBody.model).toBe('gte-rerank-v2')
+
+    // Non-Bailian embedding modes and unauthorized Bailian scope never call Bailian rerank.
+    fetchSpy.mockClear()
+    const remoteModeRes = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      agent: fakeAgent,
+      query: 'dark chart theme',
+      records: [rec1, rec2],
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'remote',
+      readBailianKey: async () => 'sk-bailian-should-not-fire',
+      isScopeAuthorized: () => true,
+      signal: new AbortController().signal,
+    })
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(remoteModeRes.rerankedBy).toBe('llm-listwise')
+    expect(remoteModeRes.records[0]?.id).toBe(rec2.id)
+
+    const unauthBailianRes = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      agent: fakeAgent,
+      query: 'dark chart theme',
+      records: [rec1, rec2],
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'bailian',
+      readBailianKey: async () => 'sk-bailian-should-not-fire',
+      isScopeAuthorized: () => false,
+      signal: new AbortController().signal,
+    })
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(unauthBailianRes.rerankedBy).toBe('llm-listwise')
+
+    // SSRF guard: reject HTTP, loopback, private/metadata IPs, embedded credentials, and non-official DashScope hosts.
+    for (const unsafeUrl of [
+      'http://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+      'https://127.0.0.1/api/v1/services/rerank/text-rerank/text-rerank',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/rerank',
+      'https://[::1]/rerank',
+      'https://[fe80::1]/rerank',
+      'https://user:pass@dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+      'https://evil.example.com/api/v1/services/rerank/text-rerank/text-rerank',
+    ]) {
+      const blocked = await rerankRecallCandidates({
+        ctx: fakeCtx,
+        query: 'dark chart theme',
+        records: [rec1, rec2],
+        limit: 2,
+        recallStrategy: 'model-first',
+        embeddingMode: 'bailian',
+        rerankEndpoint: unsafeUrl,
+        readBailianKey: async () => 'sk-bailian-ssrf-check',
+        isScopeAuthorized: () => true,
+        signal: new AbortController().signal,
+      })
+      expect(blocked.rerankedBy).toBe('none')
+      expect(blocked.diagnosticReason).toBe('error')
+    }
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // Rerank: explicit rerankModel sends that exact model.
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
+      output: { results: [{ index: 1, relevance_score: 0.9 }, { index: 0, relevance_score: 0.2 }] },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    const explicitCloudRes = await rerankRecallCandidates({
+      ctx: fakeCtx,
+      agent: fakeAgent,
+      query: 'dark chart theme',
+      records: [rec1, rec2],
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'bailian',
+      rerankModel: 'custom-rerank-model',
+      readBailianKey: async () => 'sk-bailian-explicit',
+      isScopeAuthorized: () => true,
+      signal: new AbortController().signal,
+    })
+    expect(explicitCloudRes.rerankedBy).toBe('bailian-rerank')
+    const rawSentBody = fetchSpy.mock.calls[0]?.[1]?.body
+    const sentBody = JSON.parse(typeof rawSentBody === 'string' ? rawSentBody : '{}') as { model?: string }
+    expect(sentBody.model).toBe('custom-rerank-model')
+    store.close()
+  })
+
+  it('never falls back to the primary model when candidates and sameProviderSiblings are empty and allowPrimaryFallback is false', async () => {
+    const dir = await makeTempDir('avenlo-no-primary-fb-')
+    const store = await MemoryStore.open(dir)
+    const view: MemoryView = { sessionId: SessionId('s-no-fb') }
+    const r1 = (await store.remember({
+      category: 'user_fact',
+      text: '默认使用 pnpm 运行校验命令',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [1], detail: 'r1', nature: 'reported' },
+    }, view)).record!
+    const r2 = (await store.remember({
+      category: 'user_fact',
+      text: '后端错误统一使用结构化错误码',
+      scope: { kind: 'global' },
+      source: { sessionId: view.sessionId, seqs: [2], detail: 'r2', nature: 'reported' },
+    }, view)).record!
+
+    const primaryPrepare = vi.fn()
+    const primaryStream = vi.fn()
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    ctx.provide('llm' as never, {
+      isModelInCatalog: vi.fn().mockResolvedValue(false),
+      prepareCall: primaryPrepare,
+      stream: primaryStream,
+    } as never)
+    await ctx.plugin(AuxiliaryModel, {
+      model: 'automatic',
+      candidates: [],
+      sameProviderSiblings: {},
+    })
+
+    const agent = {
+      status: 'idle',
+      session: { id: view.sessionId },
+      inbox: { nextTurn: [], nextStep: [] },
+      options: { provider: 'primary-provider', model: 'expensive-primary-model' },
+    } as never
+
+    const directRes = await runBoundedEphemeralLlmCall({
+      ctx,
+      agent,
+      prompt: 'background task',
+      maxOutputTokens: 128,
+      maxResponseChars: 512,
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+    })
+    expect(directRes).toEqual({ status: 'unavailable' })
+
+    const enrichRes = await enrichMemoryCardsWithModel({
+      ctx,
+      agent,
+      store,
+      view,
+      signal: new AbortController().signal,
+    })
+    expect(enrichRes).toEqual({ enriched: 0 })
+
+    const rerankRes = await rerankRecallCandidates({
+      ctx,
+      agent,
+      query: '校验命令',
+      records: [r1, r2],
+      limit: 2,
+      recallStrategy: 'model-first',
+      embeddingMode: 'lexical',
+      signal: new AbortController().signal,
+    })
+    expect(rerankRes.rerankedBy).toBe('none')
+    expect(rerankRes.diagnosticReason).toBe('unavailable')
+    expect(primaryPrepare).not.toHaveBeenCalled()
+    expect(primaryStream).not.toHaveBeenCalled()
+
+    // Bare context without fiber/slot also refuses primary fallback when allowPrimaryFallback is false.
+    const bareCtx = {
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      get: (key: string) => (key === 'llm' ? { prepareCall: primaryPrepare, stream: primaryStream } : undefined),
+    } as never
+    expect(await runBoundedEphemeralLlmCall({
+      ctx: bareCtx,
+      agent,
+      prompt: 'bare context task',
+      maxOutputTokens: 128,
+      maxResponseChars: 512,
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+    })).toEqual({ status: 'unavailable' })
+    await expect(runBoundedEphemeralLlmCall({
+      ctx: bareCtx,
+      agent,
+      prompt: 'bare context task',
+      maxOutputTokens: 128,
+      maxResponseChars: 512,
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+      throwOnUnavailable: true,
+    })).rejects.toThrow(/辅助模型不可用/u)
+    expect(primaryPrepare).not.toHaveBeenCalled()
+    expect(primaryStream).not.toHaveBeenCalled()
     store.close()
   })
 

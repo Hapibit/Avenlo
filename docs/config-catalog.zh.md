@@ -510,7 +510,10 @@ type Route = Pick<LlmCallConfig, 'provider' | 'model'>
 
 ```ts config-catalog
 /** Companion部署可配置的状态和成长上限。 */
-export type Config = CompanionLimits
+export type Config = CompanionLimits & {
+  /** 是否在会话启动前启用伴侣运行时（默认 `true`；设为 `false` 时零存储、零定时器、零工具注册）。 */
+  readonly enabled?: boolean
+}
 
 /** 只作用于本包完整结果的部署上限。 */
 export type CompanionLimits = {
@@ -560,7 +563,7 @@ export interface ExplainLimits {
 ```ts config-catalog
 /** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
-  /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
+  /** 记忆检索模式（缺省优先 `'builtin-local'`，不可用时透明降级为 `'lexical'`；支持运行期热切换）。 */
   readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
   /** 本机环回嵌入配置（仅限 `127.0.0.1` / `localhost` / `[::1]`，禁内嵌凭据）。 */
   readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
@@ -705,6 +708,8 @@ export interface ObservationLimits {
 ```ts config-catalog
 /** Host部署配置；可缩小字节预算，也可在首次空目录启动时自动预置内置大肥鱼形象。 */
 export interface Config extends Partial<PetLimits> {
+  /** 是否在会话启动前启用桌宠运行时（默认 `true`；设为 `false` 时零存储、零定时器、零工具注册）。 */
+  enabled?: boolean
   /** 首次初始化未修改过的空 `pet.json` 时，自动安装并启用内置大肥鱼形象。 */
   autoProvisionBuiltin?: boolean
 }
@@ -766,7 +771,7 @@ export interface AvenloQqPluginConfig {
   readonly defaultVoice?: string
   /** Speech rate multiplier clamped to `[0.75, 1.50]`. */
   readonly speechRate?: number
-  /** Whether `L2/L3` idle Bilibili and Douyin read-only surfing is enabled. */
+  /** Deprecated legacy flag retained for config compatibility; video surfing crawler is retired. */
   readonly surfEnabled?: boolean
 }
 ```
@@ -7294,6 +7299,7 @@ export interface Config {
 | `@deepseek-ai/dsh-anonymous-user-id` | — | [`packages/identity/anonymous-user-id/src/index.ts`](../packages/identity/anonymous-user-id/src/index.ts) |
 | `@deepseek-ai/dsh-app-boot` | — | [`packages/boot/app-boot/src/index.ts`](../packages/boot/app-boot/src/index.ts) |
 | `@deepseek-ai/dsh-atomic-write` | — | [`packages/util/atomic-write/src/index.ts`](../packages/util/atomic-write/src/index.ts) |
+| `@deepseek-ai/dsh-avenlo-contracts` | — | [`packages/avenlo/contracts/src/index.ts`](../packages/avenlo/contracts/src/index.ts) |
 | `@deepseek-ai/dsh-avenlo-knowledge` | — | [`packages/avenlo/knowledge/src/index.ts`](../packages/avenlo/knowledge/src/index.ts) |
 | `@deepseek-ai/dsh-base` | — | [`packages/bundle/base/src/index.ts`](../packages/bundle/base/src/index.ts) |
 | `@deepseek-ai/dsh-brand` | — | [`packages/util/brand/src/index.ts`](../packages/util/brand/src/index.ts) |

@@ -895,8 +895,8 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
   })
 
   it('never evicts an unrelated active reservation when recordBackgroundLlmUsage omits reservationId, and enforces monotonic day transitions', () => {
-    const day1Late = new Date(2026, 7, 15, 23, 59, 50).getTime()
-    const day2Early = new Date(2026, 7, 16, 0, 0, 10).getTime()
+    const day1Late = Date.UTC(2026, 7, 15, 23, 59, 50)
+    const day2Early = Date.UTC(2026, 7, 16, 0, 0, 10)
     let clock = day2Early
     const arbiter = new AttentionArbiter({
       now: () => clock,
@@ -944,7 +944,7 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     })
 
     // Advancing strictly forward to Day 3 resets counters as expected
-    clock = new Date(2026, 7, 17, 0, 1, 0).getTime()
+    clock = Date.UTC(2026, 7, 17, 0, 1, 0)
     expect(arbiter.ambientDailyCount(clock)).toBe(0)
     expect(arbiter.getBackgroundLlmBudget(clock)).toMatchObject({
       day: '2026-08-17',
@@ -954,8 +954,8 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
   })
 
   it('13. settles and releases midnight-crossing AttentionArbiter reservations against their creation day without eating next-day budget', () => {
-    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
-    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
+    const day1Late = Date.UTC(2026, 7, 20, 23, 59, 50)
+    const day2Early = Date.UTC(2026, 7, 21, 0, 0, 10)
     let clock = day1Late
     const arbiter = new AttentionArbiter({
       now: () => clock,
@@ -1058,10 +1058,10 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
   })
 
   it('15. enforces AttentionArbiter reservation idempotency & embedded creation-day guards (1a double-settle, 1b settle-after-release, 1c midnight double-settle, 1d 49h stale-settle)', () => {
-    const day1 = new Date(2026, 7, 20, 10, 0, 0).getTime()
-    const day1Late = new Date(2026, 7, 20, 23, 59, 50).getTime()
-    const day2Early = new Date(2026, 7, 21, 0, 0, 10).getTime()
-    const day2Mid = new Date(2026, 7, 21, 10, 0, 0).getTime()
+    const day1 = Date.UTC(2026, 7, 20, 10, 0, 0)
+    const day1Late = Date.UTC(2026, 7, 20, 23, 59, 50)
+    const day2Early = Date.UTC(2026, 7, 21, 0, 0, 10)
+    const day2Mid = Date.UTC(2026, 7, 21, 10, 0, 0)
     const day4After49h = day2Mid + 49 * 60 * 60_000
     let clock = day1
     const arbiter = new AttentionArbiter({
@@ -1144,9 +1144,9 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
   it('14. persists AttentionArbiter daily background LLM budget in companion_kv across app restarts and rolls over cleanly on next day', async () => {
     const dir = await makeTempDir('persisted-bg-budget')
     const dbPath = join(dir, 'avenlo-core.sqlite')
-    const day1 = new Date(2026, 7, 25, 10, 0, 0).getTime()
-    const day1Later = new Date(2026, 7, 25, 18, 0, 0).getTime()
-    const day2 = new Date(2026, 7, 26, 9, 0, 0).getTime()
+    const day1 = Date.UTC(2026, 7, 25, 10, 0, 0)
+    const day1Later = Date.UTC(2026, 7, 25, 18, 0, 0)
+    const day2 = Date.UTC(2026, 7, 26, 9, 0, 0)
 
     // Process 1: consumes 2 calls & 2500 tokens, hitting daily cap = 2 calls
     const db1 = openCompanionCoreDb(dbPath)
@@ -1215,5 +1215,158 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       estimatedTokens: 500,
       nowMs: day2,
     })).toMatchObject({ allowed: true })
+
+    // Verify single SQLite `am_budget` windows (`bg:aux:YYYY-MM-DD` & `bg:aux-companion:YYYY-MM-DD`) and zero `companion_kv` split counter
+    const kvRow = db2.readKvRaw('attention_arbiter_bg_budget')
+    expect(kvRow).toBeUndefined()
+    const auxWindow = `bg:aux:${new Date(day1).toISOString().slice(0, 10)}`
+    const companionWindow = `bg:aux-companion:${new Date(day1).toISOString().slice(0, 10)}`
+    const sharedRow = db2.withRead(
+      (_raw, prepare) => prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(auxWindow) as
+        | { granted: number; used: number }
+        | undefined,
+      undefined,
+    )
+    const companionRow = db2.withRead(
+      (_raw, prepare) => prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(companionWindow) as
+        | { granted: number; used: number }
+        | undefined,
+      undefined,
+    )
+    expect(sharedRow).toEqual({ granted: 150_000, used: 2_500 })
+    expect(companionRow).toEqual({ granted: 4_000, used: 2_500 })
+  })
+
+  it('16. atomically separates companion 24k sub-quota from shared 150k bg:aux pool and aligns budget day keys to UTC', async () => {
+    const dir = await makeTempDir('shared-pool-utc-atomic')
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const db = openCompanionCoreDb(dbPath)
+    cleanupFns.push(() => { db.close() })
+
+    // (c) 2026-12-17T16:30:00.000Z is 2026-12-18 00:30:00 in UTC+8; UTC day & window keys MUST align to 2026-12-17.
+    const beijingAfterMidnight = Date.parse('2026-12-17T16:30:00.000Z')
+    const expectedDay = '2026-12-17'
+    const auxWindow = `bg:aux:${expectedDay}`
+    const companionWindow = `bg:aux-companion:${expectedDay}`
+    const callsWindow = `bg:aux-calls:${expectedDay}`
+
+    const readWindow = (window: string) => db.withRead(
+      (_raw, prepare) => prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window) as
+        | { granted: number; used: number }
+        | undefined,
+      undefined,
+    )
+
+    // Seed am_budget as memory module would after consuming 30,000 tokens from the shared 150k pool
+    db.withImmediateTx((rawDb, prepare) => {
+      rawDb.exec(
+        'CREATE TABLE IF NOT EXISTS am_budget (window TEXT PRIMARY KEY, granted INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);',
+      )
+      prepare('INSERT INTO am_budget (window, granted, used) VALUES (?, 150000, 30000)').run(auxWindow)
+    })
+
+    // Wrap db to verify CREATE TABLE DDL is never re-executed on repeated reserve/reconcile calls
+    const ddlExecCount = { value: 0 }
+    const trackedDb = {
+      readKvRaw: (key: string) => db.readKvRaw(key),
+      writeKvRaw: (key: string, valueJson: string, now?: number) => { db.writeKvRaw(key, valueJson, now) },
+      withRead: <T>(fn: (rawDb: DatabaseSync, prepare: (sql: string) => ReturnType<DatabaseSync['prepare']>) => T, fallback: T): T => (
+        db.withRead(fn, fallback)
+      ),
+      withImmediateTx: <T>(fn: (rawDb: DatabaseSync, prepare: (sql: string) => ReturnType<DatabaseSync['prepare']>) => T): T => (
+        db.withImmediateTx((rawDb, prepare) => {
+          const origExec = rawDb.exec.bind(rawDb)
+          rawDb.exec = (sql: string) => {
+            if (/CREATE\s+TABLE/iu.test(sql)) ddlExecCount.value += 1
+            origExec(sql)
+          }
+          try {
+            return fn(rawDb, prepare)
+          } finally {
+            rawDb.exec = origExec
+          }
+        })
+      ),
+    }
+
+    const arbiter = new AttentionArbiter({
+      now: () => beijingAfterMidnight,
+      maxDailyBackgroundCalls: 12,
+      maxDailyBackgroundTokens: 24_000,
+      backgroundBudgetStorage: createCompanionKvBackgroundBudgetStorage(trackedDb),
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // (a) Memory spent 30,000 in bg:aux (> 24k companion sub-quota), yet companion MUST still reserve & accumulate into bg:aux
+    expect(arbiter.getBackgroundLlmBudget(beijingAfterMidnight)).toEqual({
+      day: expectedDay,
+      usedCalls: 0,
+      maxCalls: 12,
+      usedTokens: 0,
+      maxTokens: 24_000,
+    })
+    const p1 = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 2_000,
+      nowMs: beijingAfterMidnight,
+    })
+    expect(p1.allowed).toBe(true)
+    expect(p1.reservationId).toMatch(/^bg-2026-12-17-/u)
+    expect(p1.remainingCalls).toBe(11)
+    expect(p1.remainingTokens).toBe(22_000)
+    expect(readWindow(auxWindow)).toEqual({ granted: 150_000, used: 32_000 })
+    expect(readWindow(companionWindow)).toEqual({ granted: 24_000, used: 2_000 })
+    expect(readWindow(callsWindow)).toEqual({ granted: 12, used: 1 })
+
+    // Reconcile lower actual usage (800) atomically across both companion and shared windows
+    arbiter.recordBackgroundLlmUsage(800, beijingAfterMidnight, p1.reservationId)
+    expect(readWindow(auxWindow)).toEqual({ granted: 150_000, used: 30_800 })
+    expect(readWindow(companionWindow)).toEqual({ granted: 24_000, used: 800 })
+    expect(readWindow(callsWindow)).toEqual({ granted: 12, used: 1 })
+
+    // Refund path restores companion, shared, and call windows atomically
+    const pRefund = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 1_000,
+      nowMs: beijingAfterMidnight,
+    })
+    expect(pRefund.allowed).toBe(true)
+    expect(readWindow(callsWindow)).toEqual({ granted: 12, used: 2 })
+    expect(arbiter.releaseBackgroundLlmPermit(pRefund.reservationId!, beijingAfterMidnight)).toBe(true)
+    expect(readWindow(auxWindow)).toEqual({ granted: 150_000, used: 30_800 })
+    expect(readWindow(companionWindow)).toEqual({ granted: 24_000, used: 800 })
+    expect(readWindow(callsWindow)).toEqual({ granted: 12, used: 1 })
+
+    // (b) Global 150k hard cap exhausted -> atomic rejection without charging bg:aux-calls or bg:aux-companion
+    db.withImmediateTx((_rawDb, prepare) => {
+      prepare('UPDATE am_budget SET used = 150000 WHERE window = ?').run(auxWindow)
+    })
+    expect(arbiter.getBackgroundLlmBudget(beijingAfterMidnight)).toEqual({
+      day: expectedDay,
+      usedCalls: 1,
+      maxCalls: 12,
+      usedTokens: 800,
+      maxTokens: 800,
+    })
+    const denied = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 100,
+      nowMs: beijingAfterMidnight,
+    })
+    expect(denied).toMatchObject({
+      allowed: false,
+      reason: 'daily_token_budget_exceeded',
+      remainingCalls: 11,
+      remainingTokens: 0,
+    })
+    expect(readWindow(callsWindow)).toEqual({ granted: 12, used: 1 })
+    expect(readWindow(companionWindow)).toEqual({ granted: 24_000, used: 800 })
+    expect(readWindow(auxWindow)).toEqual({ granted: 150_000, used: 150_000 })
+
+    // Since am_budget already existed when readWindow checked sqlite_master, zero CREATE TABLE DDL ran
+    expect(ddlExecCount.value).toBe(0)
   })
 })

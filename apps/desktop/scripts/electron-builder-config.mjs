@@ -39,6 +39,35 @@ import {
   writeMacOSAppUpdateConfig,
 } from './macos-app-update-config.mjs'
 
+/** Default GitHub Releases generic update feed URL for packaged Avenlo builds. */
+export const DEFAULT_GITHUB_RELEASE_UPDATE_URL = 'https://github.com/Hapibit/Avenlo/releases/latest/download'
+
+/** Electron locale PAKs retained to match desktop `CFBundleLocalizations` plus Traditional Chinese. */
+export const DESKTOP_ELECTRON_LANGUAGES = ['en-US', 'zh-CN', 'zh-TW', 'ja', 'es', 'fr', 'de', 'ru', 'pt-BR']
+
+function resolveElectronBuilderUpdateFeed(env, platform, arch, unsigned) {
+  const explicitUrl = env.DSH_DESKTOP_UPDATE_URL?.trim()
+  if (explicitUrl) {
+    let parsed
+    try { parsed = new URL(explicitUrl) } catch {
+      throw new Error(`desktop package: DSH_DESKTOP_UPDATE_URL must be a valid HTTPS URL, got ${explicitUrl}`)
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`desktop package: DSH_DESKTOP_UPDATE_URL must use https:, got ${explicitUrl}`)
+    }
+    return { publicUrl: explicitUrl, channel: resolveDesktopUpdateChannel(env) }
+  }
+  if (unsigned) return undefined
+  const autoUpdateEnv = env.DSH_DESKTOP_AUTO_UPDATE_ENV?.trim()
+  const hasCustomOrigin = autoUpdateEnv === 'production'
+    ? Boolean(env.DOWNLOAD_PROD_ORIGIN?.trim())
+    : autoUpdateEnv === 'test' || Boolean(env.DOWNLOAD_TEST_ORIGIN?.trim())
+  if (hasCustomOrigin) {
+    return resolveDesktopAutoUpdateConfig(env, platform, arch)
+  }
+  return { publicUrl: DEFAULT_GITHUB_RELEASE_UPDATE_URL, channel: resolveDesktopUpdateChannel(env) }
+}
+
 /**
  * Create electron-builder configuration from one release environment.
  * @param {NodeJS.ProcessEnv} env - Packaging environment.
@@ -89,6 +118,7 @@ export function createElectronBuilderConfig(
   const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run', '**/@vscode/ripgrep-*/bin/rg',
     '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
     '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
+    '**/node_modules/@deepseek-ai/dsh-avenlo-memory/assets/local-onnx-embed-worker.mjs',
     '**/node_modules/@trycua/cua-driver/**/*',
     '**/node_modules/@trycua/cua-driver-*/**/*',
     '**/node_modules/@ubjs/**/*',
@@ -120,7 +150,7 @@ export function createElectronBuilderConfig(
   if (windowsSigner !== undefined) {
     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
   }
-  const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
+  const update = resolveElectronBuilderUpdateFeed(env, resolvedPlatform, resolvedArch, unsigned)
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
@@ -147,6 +177,7 @@ export function createElectronBuilderConfig(
     directories: { output: output.directory },
     asar: true,
     electronDist: buildPaths.electron,
+    electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     electronFuses: { runAsNode: true },
     beforeBuild: async () => {
       if (resolvedPlatform !== 'win32' || winTarget !== 'nsis') return true

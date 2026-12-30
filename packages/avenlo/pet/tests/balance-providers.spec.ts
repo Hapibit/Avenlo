@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest'
+import { createProviderBalanceRegistry } from '../src/balance-providers.ts'
 import { queryPetBalance } from '../src/balance.ts'
 
 const signal = () => new AbortController().signal
@@ -146,4 +147,26 @@ it('rejects excessive wallet counts and oversized display strings', async () => 
   expect(await queryPetBalance('opencode-go', undefined, signal(), {
     resolveKey: async () => 'synthetic', fetch: transport([{ usage: { rolling: usage, weekly: usage, monthly: usage } }]),
   })).toMatchObject({ ok: false, reason: 'invalid-response' })
+})
+
+it('dispatches custom registered balance adapters symmetrically without vendor special cases', async () => {
+  const registry = createProviderBalanceRegistry()
+  registry.register({
+    id: 'acme-cloud',
+    kind: 'api-key',
+    credentialRef: 'ACME_API_KEY',
+    async query(context) {
+      const key = await context.resolveKey?.('ACME_API_KEY')
+      if (!key) return { ok: false, provider: context.provider, reason: 'credential-missing' }
+      return { ok: true, provider: context.provider, wallets: [{ currency: 'USD', recharge: '10.00', bonus: '2.00', total: '12.00' }] }
+    },
+  })
+  expect(registry.credentialRefs()).toMatchObject({ 'acme-cloud': 'ACME_API_KEY' })
+  expect(await queryPetBalance('acme-cloud', undefined, signal(), {
+    registry, resolveKey: async ref => ref === 'ACME_API_KEY' ? 'acme-key' : undefined,
+  })).toEqual({
+    ok: true,
+    provider: 'acme-cloud',
+    wallets: [{ currency: 'USD', recharge: '10.00', bonus: '2.00', total: '12.00' }],
+  })
 })

@@ -159,6 +159,23 @@ export const PET_DOCUMENT_URL = `${SCHEME}://pet/index.html`
 /** Supported display locale pushed from Electron main to Desktop Pet windows. */
 export type DesktopPetLocaleId = 'zh' | 'en'
 
+/**
+ * Determine whether optional companion, desktop pet, and Skydive surfaces should mount in Electron main.
+ * Defaults to `true` for backward compatibility; returns `false` when explicitly disabled via env flags.
+ */
+export function resolveDesktopCompanionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const disableFlag = env.AVENLO_DESKTOP_DISABLE_COMPANION?.trim().toLowerCase()
+  if (disableFlag === '1' || disableFlag === 'true' || disableFlag === 'yes') return false
+  const enableFlag = env.AVENLO_DESKTOP_COMPANION?.trim().toLowerCase()
+  if (enableFlag === '0' || enableFlag === 'false' || enableFlag === 'off' || enableFlag === 'no') return false
+  return true
+}
+
+/** Availability probe result returned by disabled optional companion/pet/Skydive IPC slots. */
+export interface DesktopCompanionSlotAvailability {
+  readonly available: boolean
+}
+
 /** Locale sync payload routed from Electron main to Desktop Pet windows over `PET_IPC.message`. */
 export interface DesktopPetLocaleMessage {
   readonly type: 'locale'

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, expect, it } from 'vitest'
+import { ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { resolveClientBuildEnvironment, writeClientBuildRecord } from '../../../scripts/client-build-environment.ts'
 import { runGate } from '../../../scripts/run-gates.ts'
 import { COVERAGE_TEST_TIMEOUT_ENV, coverageTestTimeoutOptions } from '../../../scripts/coverage-partitions.ts'
@@ -107,9 +108,10 @@ it('validates local tarball contents before reporting success', async () => {
   write(root, 'apps/cli/package.json', JSON.stringify({ name: '@deepseek-ai/dsh', version: '1.2.3', files: ['lib', 'src'] }))
   write(root, 'apps/cli/lib/index.js', 'export const cli = true\n')
   write(root, 'apps/cli/src/bin.ts', 'export const bin = true\n')
-  for (const name of ['subagent-claude-code', 'subagent-codex']) {
-    write(root, `packages/subagent/${name}/package.json`, JSON.stringify({ name: `@deepseek-ai/dsh-${name}`, version: '1.2.3', files: ['lib'] }))
-    write(root, `packages/subagent/${name}/lib/index.js`, 'export const bundle = true\n')
+  for (const pkgName of ON_DEMAND_BUNDLES) {
+    const slug = pkgName.replace(/^@deepseek-ai\/dsh-/u, '')
+    write(root, `packages/bundle/${slug}/package.json`, JSON.stringify({ name: pkgName, version: '1.2.3', files: ['lib'] }))
+    write(root, `packages/bundle/${slug}/lib/index.js`, 'export const bundle = true\n')
   }
   const result = await pack(root)
   expect(result.code).not.toBe(0)
