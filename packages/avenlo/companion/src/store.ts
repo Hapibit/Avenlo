@@ -926,7 +926,7 @@ export class CompanionStore {
     }, signal)
   }
 
-  /** 处理允许的模拟互动：安抚、惹怒和平复同步更新独立身体递质与条件式全局心情，重抽更新模拟周期症状。
+  /** 处理允许的模拟互动：安抚、惹怒和平复同步更新独立身体递质与条件式全局心情，喂食/喝水/小憩更新规范生理与递质，重抽更新周期症状。
    * @param action - 拟执行的模拟动作。
    * @param day - 用于读取当前模拟状态的本地日期。
    * @param signal - 写入前的取消信号。
@@ -940,6 +940,9 @@ export class CompanionStore {
       isSessionAttached: target => this.postures.has(target), snapshot: now => this.snapshot(undefined, now),
       assertSnapshot: (record, mood) => { this.assertSnapshot(record, mood) },
       commitMood: (src, change, sig) => commitStoreMood(this.moodVitalsHost(), src, change, sig),
+      commitVitals: (src, change, sig) => commitStoreVitals(this.moodVitalsHost(), src, change, sig),
+      captureVitals: () => ({ vitals: structuredClone(this.vitals), eventNo: this.eventNo }),
+      restoreVitals: (snap) => { this.vitals = snap.vitals; this.eventNo = snap.eventNo },
       recordRecentMoment: (kind, at, summary) => { this.recordRecentMoment(kind, at, summary) },
       markLifeChanged: () => { this.markLifeMutated() },
     }, action, day, signal, session), signal)

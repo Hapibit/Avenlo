@@ -1,7 +1,8 @@
 /** 模拟身体互动动作的动力学过渡、防刷冷却、氛围预设与持久化、指标差值计算与桌宠瞬态互动映射。 */
 import type { StatementSync } from 'node:sqlite'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { BodyAction, BodyCueSummary, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
+import type { BodyAction, BodyCueSummary, BodyMetric, BodyOverview, CanonicalVitals, HomeBodyState, VitalsCareBodyAction } from './body-state.ts'
+import { vitalReservePercent } from './body-state.ts'
 import type { CompanionCoreDb } from './core-db-client.ts'
 import { classifyMoodLevel, summarizeBodyCue } from './kv-cache-shield.ts'
 import { hasAsciiControlChar, isRecord, pickDefined } from './shared.ts'
@@ -16,8 +17,100 @@ import type {
   VitalsEvent,
 } from './types.ts'
 
-/** 会引起模拟情绪与身体递质联动的显式身体动作类型（排除仅重抽症状的 `reroll`）。 */
-export type AffectBodyAction = Exclude<BodyAction, 'reroll'>
+/** 会引起模拟情绪与身体递质联动的显式心情互动动作类型（安抚、惹怒、平复）。 */
+export type AffectBodyAction = 'comfort' | 'annoy' | 'calm'
+
+/** 三维生理照料动作对应的规范生理事件、指标键、余韵类型与中文反馈规格。 */
+export interface VitalsCareActionSpec {
+  readonly axis: keyof CanonicalVitals
+  readonly metricKey: 'satiety' | 'hydration' | 'sleepiness'
+  readonly metricLabel: '饱腹度' | '水分' | '精力'
+  readonly vitalsChange: { readonly event: VitalsEvent; readonly delta?: Partial<CanonicalVitals> }
+  readonly momentKind: CompanionExtendedPetAction
+  readonly reactionLine: (saturated: boolean) => string
+}
+
+/** `feed` / `drink` / `rest` 面板生理照料动作的统一规格查表。 */
+export const VITALS_CARE_ACTION_SPECS: Readonly<Record<VitalsCareBodyAction, VitalsCareActionSpec>> = {
+  feed: {
+    axis: 'hunger',
+    metricKey: 'satiety',
+    metricLabel: '饱腹度',
+    vitalsChange: { event: 'ate', delta: { hunger: -0.08 } },
+    momentKind: 'feed',
+    reactionLine: saturated => saturated
+      ? '已经吃得饱饱的啦，先慢慢消化一下吧~'
+      : '吃饱喝足啦，精神恢复了不少~',
+  },
+  drink: {
+    axis: 'thirst',
+    metricKey: 'hydration',
+    metricLabel: '水分',
+    vitalsChange: { event: 'drank', delta: { thirst: 0.25 } },
+    momentKind: 'drink',
+    reactionLine: saturated => saturated
+      ? '刚刚喝得挺够啦，现在嗓子润润的~'
+      : '喝了温水舒服多了，状态清爽了不少~',
+  },
+  rest: {
+    axis: 'sleepiness',
+    metricKey: 'sleepiness',
+    metricLabel: '精力',
+    vitalsChange: { event: 'slept' },
+    momentKind: 'sleep',
+    reactionLine: saturated => saturated
+      ? '现在精力已经很足啦，先活动活动吧~'
+      : '小睡了一会儿，精力充沛啦~',
+  },
+}
+
+/**
+ * 判断身体动作是否为三维生理照料动作（`feed` / `drink` / `rest`）。
+ * @param action - 待判定的身体动作。
+ * @returns 若属于生理照料动作则返回 `true`。
+ */
+export function isVitalsCareBodyAction(action: BodyAction): action is VitalsCareBodyAction {
+  return action === 'feed' || action === 'drink' || action === 'rest'
+}
+
+/**
+ * 构造三维生理照料动作（喂食、喝水、小憩）执行前后的结构化反馈结果。
+ * 将主生理储备百分比差值（`before` / `after` / `delta`）置于 `deltas` 首位，并附带衍生指标变化。
+ * @param input - 照料动作、动作前后规范生理值与身体总览及当前心情标签。
+ * @returns 面向界面与调用方的完整 `BodyActionOutcome`。
+ */
+export function buildVitalsCareOutcome(input: {
+  readonly action: VitalsCareBodyAction
+  readonly beforeVitals: CanonicalVitals
+  readonly afterVitals: CanonicalVitals
+  readonly beforeBodyOverview: BodyOverview
+  readonly afterBodyOverview: BodyOverview
+  readonly moodLabel: string
+  readonly includeDerivedDeltas?: boolean
+}): BodyActionOutcome {
+  const { action, beforeVitals, afterVitals, beforeBodyOverview, afterBodyOverview, moodLabel, includeDerivedDeltas = true } = input
+  const spec = VITALS_CARE_ACTION_SPECS[action]
+  const beforeReserve = vitalReservePercent(beforeVitals[spec.axis])
+  const afterReserve = vitalReservePercent(afterVitals[spec.axis])
+  const saturated = beforeReserve >= 98
+  const primaryDelta = {
+    key: spec.metricKey,
+    label: spec.metricLabel,
+    before: beforeReserve,
+    after: afterReserve,
+    delta: afterReserve - beforeReserve,
+  }
+  const derivedDeltas = includeDerivedDeltas ? collectBodyMetricDeltas(beforeBodyOverview, afterBodyOverview) : []
+  return {
+    action,
+    moodLabelBefore: moodLabel,
+    moodLabelAfter: moodLabel,
+    deltas: [primaryDelta, ...derivedDeltas],
+    intimacyDelta: Math.max(0, afterBodyOverview.config.intimacy - beforeBodyOverview.config.intimacy),
+    saturated,
+    reactionLine: spec.reactionLine(saturated),
+  }
+}
 
 const BODY_ACTION_COMBO_WINDOW_MS = 45_000
 const BODY_ACTION_RESET_WINDOW_MS = 90_000
@@ -387,13 +480,19 @@ export function collectBodyMetricDeltas(
   for (const metric of [...before.derived, ...before.state]) {
     beforeMap.set(metric.key, metric.value)
   }
-  const deltas: { readonly key: string; readonly label: string; readonly delta: number }[] = []
+  const deltas: {
+    readonly key: string
+    readonly label: string
+    readonly delta: number
+    readonly before: number
+    readonly after: number
+  }[] = []
   for (const metric of [...after.derived, ...after.state]) {
     const previous = beforeMap.get(metric.key)
     if (previous === undefined) continue
     const delta = metric.value - previous
     if (Math.abs(delta) >= 1) {
-      deltas.push({ key: metric.key, label: metric.label, delta })
+      deltas.push({ key: metric.key, label: metric.label, delta, before: previous, after: metric.value })
     }
   }
   return deltas

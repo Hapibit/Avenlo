@@ -379,7 +379,7 @@ changed(): void
 @Remote async updateBody(update: BodyUpdate, signal: AbortSignal): Promise<void>
 
 /** 用户显式调整模拟状态；不推断用户情绪或健康。
- * @param action - 用户显式选择的模拟动作：安抚、惹怒、平复或重抽。
+ * @param action - 用户显式选择的模拟动作：安抚、惹怒、平复、重抽或喂食/喝水/小憩。
  * @param day - 动作归属的本地日历日，格式 YYYY-MM-DD。
  * @param signal - 排队及原子提交前的请求取消信号，已提交不回滚。
  * @returns 动作前后的模拟心情变化、衍生指标差值、亲密增量与拟人反馈短句。
@@ -425,7 +425,7 @@ changed(): void
 @Remote async setSilent(silent: boolean, signal: AbortSignal): Promise<{ silent: boolean }>
 
 /**
- * 拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `'avenlo/panic-silent'`。
+ * 拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `'avenlo/panic-silent'` 与 `'avenlo/silent-changed'`。
  * @param signal - 排队及原子提交前的请求取消信号，已提交不回滚。
  * @returns 已成功落盘并生效的全局静默状态。
  */

@@ -62,6 +62,26 @@ export {
 export const inject = ['remote', 'slots', 'locale', 'resources', 'sessions']
 
 const PROACTIVE_SYNC_EVENT = 'avenlo:proactive-settings-sync'
+const SUBSCRIBE_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const
+
+function isSignalActive(signal: AbortSignal): boolean {
+  return !signal.aborted
+}
+
+function waitRetryDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(!signal.aborted)
+    }, delayMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 type MemoryRemoteWithRevert = Omit<Context['remote']['avenloMemory'], 'revertWrite'> & {
   revertWrite: (
@@ -111,7 +131,9 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   const read = { avenloMemory: ctx.remote.avenloMemory, get avenloCompanion() { return optionalCompanion(ctx) } }
   ctx.effect(() => ctx.resources.register(memoryResourceProvider(read)))
   ctx.effect(() => ctx.resources.register(ownerMemoryResourceProvider(read)))
+  const companionReadyListeners = new Set<() => void>()
   ctx.inject(['remote:avenloCompanion'], (service) => {
+    for (const listener of companionReadyListeners) listener()
     service.effect(() => service.resources.register(lifestyleResourceProvider(service.remote.avenloCompanion)))
   })
   const t = ctx.locale.bind(NS)
@@ -175,32 +197,63 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
 
   const subscribeChanges: MemoryChangeSubscription = (refresh, signal) => {
     let attempt: AbortController | undefined
+    let attemptSignal: AbortSignal | undefined
+    let companionStarted = false
+    const lastRevisions: Partial<Record<'memory' | 'companion', number>> = {}
     const watch = async (
-      stream: (attemptSignal: AbortSignal) => AsyncIterable<number>,
-      attemptSignal: AbortSignal,
+      stream: (currentSignal: AbortSignal) => AsyncIterable<number>,
+      currentSignal: AbortSignal,
       scope: 'memory' | 'companion',
     ): Promise<void> => {
-      try {
-        for await (const _revision of stream(attemptSignal)) {
-          if (attemptSignal.aborted) return
-          refresh(scope)
+      let retryIndex = 0
+      while (isSignalActive(currentSignal)) {
+        let firstFrame = true
+        try {
+          for await (const revision of stream(currentSignal)) {
+            if (!isSignalActive(currentSignal)) return
+            retryIndex = 0
+            const prev = lastRevisions[scope]
+            lastRevisions[scope] = revision
+            if (firstFrame) {
+              firstFrame = false
+              if (prev === undefined || prev === revision) continue
+            }
+            refresh(scope)
+          }
+        } catch {
+          if (isSignalActive(currentSignal)) ctx.logger.warn('Avenlo memory or companion live updates were interrupted')
         }
-      } catch {
-        if (!attemptSignal.aborted) ctx.logger.warn('Avenlo memory or companion live updates were interrupted')
+        if (!isSignalActive(currentSignal)) return
+        const delayMs = SUBSCRIBE_RETRY_DELAYS_MS[Math.min(retryIndex, SUBSCRIBE_RETRY_DELAYS_MS.length - 1)] ?? 15_000
+        retryIndex = Math.min(retryIndex + 1, SUBSCRIBE_RETRY_DELAYS_MS.length - 1)
+        if (!await waitRetryDelay(delayMs, currentSignal)) return
       }
+    }
+    const startCompanionIfAvailable = (): void => {
+      if (companionStarted || signal.aborted || attemptSignal === undefined || attemptSignal.aborted) return
+      const companion = optionalCompanion(ctx)
+      if (companion === undefined) return
+      companionStarted = true
+      void watch(current => companion.watchSettingsChanges(current), attemptSignal, 'companion')
     }
     const connect = (): void => {
       attempt?.abort()
       if (signal.aborted) return
       attempt = new AbortController()
-      const attemptSignal = AbortSignal.any([signal, attempt.signal])
+      attemptSignal = AbortSignal.any([signal, attempt.signal])
+      companionStarted = false
       void watch(current => ctx.remote.avenloMemory.watchChanges(current), attemptSignal, 'memory')
-      const companion = optionalCompanion(ctx)
-      if (companion !== undefined) void watch(current => companion.watchSettingsChanges(current), attemptSignal, 'companion')
+      startCompanionIfAvailable()
     }
+    companionReadyListeners.add(startCompanionIfAvailable)
     const unsubscribe = ctx.on('connection/reset', connect)
-    if (signal.aborted) { unsubscribe(); return }
-    signal.addEventListener('abort', () => { unsubscribe(); attempt?.abort() }, { once: true })
+    const cleanup = (): void => {
+      companionReadyListeners.delete(startCompanionIfAvailable)
+      unsubscribe()
+      attempt?.abort()
+    }
+    if (signal.aborted) { cleanup(); return }
+    signal.addEventListener('abort', cleanup, { once: true })
     connect()
   }
   ctx.slots.inject('main', () => ctx.slots.register({

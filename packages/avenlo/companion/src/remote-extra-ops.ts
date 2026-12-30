@@ -1,4 +1,5 @@
 /** `CompanionUiRemote` 抽取出的纯流式与校验辅助函数（不绕过调用方拥有者鉴权）。 */
+import { vitalReservePercent } from './body-state.ts'
 import type { CompanionAmbientNow, CompanionLifestyleView } from './types.ts'
 
 /**
@@ -30,7 +31,7 @@ export function waitForObserverChange(
   })
 }
 
-const PASSIVE_STREAM_TICK_MS = 60_000
+const PASSIVE_STREAM_TICK_MS = 30_000
 
 async function waitForChangeOrTick(
   waitForChange: (version: number, raceSignal: AbortSignal) => Promise<void>,
@@ -60,7 +61,15 @@ async function waitForChangeOrTick(
   }
 }
 
-function lifestyleVisualFingerprint(view: CompanionLifestyleView): string {
+const clamp01 = (value: number): number => (Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0)
+
+/**
+ * 计算生活页与身体面板整合视图的展示指纹，供定时流去重使用。
+ * 三维生理储备（饱腹度/水分/精力）采用与界面一致的 `vitalReservePercent` 舍入，避免 `.xx5` 漂移。
+ * @param view - 当前生活与身体整合视图。
+ * @returns 序列化后的稳定展示指纹。
+ */
+export function lifestyleVisualFingerprint(view: CompanionLifestyleView): string {
   const { body, life } = view
   return JSON.stringify({
     day: body.day,
@@ -73,11 +82,20 @@ function lifestyleVisualFingerprint(view: CompanionLifestyleView): string {
     dream: body.dream,
     symptoms: body.symptoms,
     emotionCandidates: body.emotionCandidates,
+    config: {
+      enabled: body.config.enabled,
+      extraPrompt: body.config.extraPrompt,
+      intimacy: body.config.intimacy,
+      petCount: body.config.petCount ?? 0,
+      sootheCount: body.config.sootheCount ?? 0,
+      treatCount: body.config.treatCount ?? 0,
+      tailSlapCount: body.config.tailSlapCount ?? 0,
+    },
     physical: {
-      hunger: Math.round(body.physical.hunger * 100),
-      thirst: Math.round(body.physical.thirst * 100),
-      sleepiness: Math.round(body.physical.sleepiness * 100),
-      glucose: Math.round(body.physical.glucose * 100),
+      satiety: vitalReservePercent(body.physical.hunger),
+      hydration: vitalReservePercent(body.physical.thirst),
+      energyVital: vitalReservePercent(body.physical.sleepiness),
+      glucose: Math.round(clamp01(body.physical.glucose) * 100),
       coreTemp: body.physical.coreTemp,
       sleeping: body.physical.sleeping,
       sleepMode: body.physical.sleepMode,
@@ -90,7 +108,7 @@ function lifestyleVisualFingerprint(view: CompanionLifestyleView): string {
 }
 
 /**
- * 推送搭子快层模拟日常状态并在修订号变更或每 60 秒时段跨界检查时去重输出。
+ * 推送搭子快层模拟日常状态并在修订号变更或每 30 秒时段跨界检查时去重输出。
  * @param input - 状态读取、修订号等待、取消信号与调试错误回调。
  * @returns 去重后的模拟此刻日常状态异步流。
  */
@@ -125,7 +143,7 @@ export async function* streamAmbientChanges(input: {
 }
 
 /**
- * 推送桌宠表达需要的去重静默判定与模拟心情标签流；除修订号变更外，每 60 秒复查时间衰减并在标签变化时推送。
+ * 推送桌宠表达需要的去重静默判定与模拟心情标签流；除修订号变更外，每 30 秒复查时间衰减并在标签变化时推送。
  * @param input - 表达读取、修订号等待与组合取消信号。
  * @returns 去重后的表达状态异步流。
  */
@@ -174,7 +192,7 @@ export async function* streamSettingsRevisions(input: {
 }
 
 /**
- * 推送指定日与指定月的生活页与身体面板整合视图流；除显式修订号变更外，每 60 秒重算结算值并在展示数值变化时去重推送。
+ * 推送指定日与指定月的生活页与身体面板整合视图流；除显式修订号变更外，每 30 秒重算结算值并在展示数值变化时去重推送。
  * @param input - 视图读取、修订号等待与组合取消信号。
  * @returns 生活与身体概览异步流。
  */

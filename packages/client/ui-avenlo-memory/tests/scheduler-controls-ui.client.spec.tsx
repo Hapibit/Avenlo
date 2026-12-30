@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /** 生活面板显式自主调度开关、主会话绑定、RPC 接线与既有控件兼容回归。 */
+import { useEffect, useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -40,8 +41,15 @@ afterEach(() => {
 function makeMockUseResource(
   data: CompanionLifestyleView,
   addresses: string[],
+  listeners: Set<() => void>,
 ): Parameters<typeof CompanionLifestyle>[0]['useResource'] {
   return ((address: string) => {
+    const [, setTick] = useState(0)
+    useEffect(() => {
+      const bump = () => { setTick(value => value + 1) }
+      listeners.add(bump)
+      return () => { listeners.delete(bump) }
+    }, [])
     addresses.push(address)
     const parts = address.split('/')
     const month = parts[4] ?? '2026-11'
@@ -64,6 +72,7 @@ function createUiFixture(initialSettings?: Partial<CompanionLifestyleView['life'
     { id: 'd-existing', date: '2026-11-12', text: '已有模拟日记记录', moodLabel: '平静', source: 'owner-ui', createdAt: 1 },
   ]
   const addresses: string[] = []
+  const listeners = new Set<() => void>()
   const applyLife = vi.fn(async (_command: LifeCommand, _signal: AbortSignal) => {})
   const updateBody = vi.fn(async (_patch: BodyUpdate, _signal: AbortSignal) => {})
   const actBody = vi.fn(async (_action: BodyAction, _day: string, _signal: AbortSignal) => {})
@@ -75,10 +84,11 @@ function createUiFixture(initialSettings?: Partial<CompanionLifestyleView['life'
         autoScheduleEnabled: enabled,
         autoScheduleSessionId: sessionId,
       }
+      for (const notify of listeners) notify()
       return { autoScheduleEnabled: enabled, autoScheduleSessionId: sessionId }
     },
   )
-  const useResource = makeMockUseResource(data, addresses)
+  const useResource = makeMockUseResource(data, addresses, listeners)
 
   return {
     data,
@@ -211,7 +221,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     })
     expect(f.configureAutoSchedule).toHaveBeenCalledWith(false, null, expect.any(AbortSignal))
     expect(screen.getByRole('status').textContent).toContain(zh.lifeSaved)
-    expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
+    expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
 
     expect(within(settingsRegion).getByText(zh.lifeManualOnly)).toBeTruthy()
 
@@ -225,7 +235,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
       fireEvent.click(within(settingsRegion).getByRole('button', { name: zh.lifeSaveSettings }))
     })
     expect(f.configureAutoSchedule).toHaveBeenLastCalledWith(true, 'root-session-b', expect.any(AbortSignal))
-    expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/2')
+    expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
     expect(within(settingsRegion).getByText(zh.lifeAutoScheduleActiveBadge)).toBeTruthy()
     expect(within(settingsRegion).queryByText(zh.lifeManualOnly)).toBeNull()
     expect(within(settingsRegion).queryByText('按设定时间自动生成')).toBeNull()
@@ -246,7 +256,6 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     // 身体页签既有控件
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort }))
     })

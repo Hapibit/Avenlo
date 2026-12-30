@@ -7,7 +7,13 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isBodyAction(value: unknown): value is BodyAction {
-  return value === 'comfort' || value === 'annoy' || value === 'calm' || value === 'reroll'
+  return value === 'comfort'
+    || value === 'annoy'
+    || value === 'calm'
+    || value === 'reroll'
+    || value === 'feed'
+    || value === 'drink'
+    || value === 'rest'
 }
 
 /**

@@ -174,6 +174,8 @@ export function buildLifeHeroSnapshot(params: {
     vibePreset: params.vibePreset ?? 'normal-buddy',
     teachingStyle,
     diaryCount,
+    bodyEnabled: params.body.enabled(),
+    moodEnabled: settings.moodEnabled,
     ...pickDefined({
       recentPetMoment,
       recentLearningHighlights: highlights.length > 0 ? highlights : undefined,

@@ -1,8 +1,8 @@
 /** 搭子学习探索微轨迹/高亮防抖持久化与桌宠/身体交互状态执行辅助。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
-  buildBodyActionTransition, bodyMetricValue, canPersistSootheIntimacy, collectBodyMetricDeltas,
-  createRerollOutcome, evaluateBodyActionCooldown, PET_INTERACTION_SPECS,
+  buildBodyActionTransition, buildVitalsCareOutcome, bodyMetricValue, canPersistSootheIntimacy, collectBodyMetricDeltas,
+  createRerollOutcome, evaluateBodyActionCooldown, isVitalsCareBodyAction, PET_INTERACTION_SPECS, VITALS_CARE_ACTION_SPECS,
   type AffectBodyAction,
 } from './body-action-transition.ts'
 import type { BodyAction, BodyOverview, CanonicalVitals } from './body-state.ts'
@@ -345,7 +345,6 @@ export async function executePetInteraction(
   signal: AbortSignal,
 ): Promise<boolean> {
   if (!live()) return false
-  if (session !== null && !host.isSessionAttached(session)) return false
   if (!Object.hasOwn(PET_INTERACTION_SPECS, action)) return false
   const spec = PET_INTERACTION_SPECS[action]
   if (spec.kind === 'mood' && !host.moodEnabled()) return false
@@ -356,7 +355,7 @@ export async function executePetInteraction(
   const checkLive = () => {
     if (!live()) throw new Error('companion: root Session changed during the Pet action')
   }
-  const sourceSession = session ?? undefined
+  const sourceSession = session !== null && host.isSessionAttached(session) ? session : undefined
   const beforeDiscrete = host.discretePetState(now)
   const memBefore = host.captureSnapshot()
   const prevSootheAt = host.state.lastEffectiveSootheIntimacyAt
@@ -416,12 +415,15 @@ export interface ActBodyHost {
   readonly snapshot: (now: number) => SettledSnapshot
   readonly assertSnapshot: (record: PersonaRecord, mood: MoodState) => void
   readonly commitMood: (session: SessionId | undefined, change: MoodChange, signal: AbortSignal) => Promise<void>
+  readonly commitVitals: (session: SessionId | undefined, change: VitalsChange, signal: AbortSignal) => Promise<void>
+  readonly captureVitals: () => { readonly vitals: VitalsState; readonly eventNo: number }
+  readonly restoreVitals: (snap: { readonly vitals: VitalsState; readonly eventNo: number }) => void
   readonly recordRecentMoment: (kind: CompanionExtendedPetAction, at: number, summary: string) => void
   readonly markLifeChanged: () => void
 }
 
 /**
- * 在串行队列内原子执行模拟身体互动（安抚、惹怒、平复或重抽），提交失败时回滚 KV 与身体镜像。
+ * 在串行队列内原子执行模拟身体互动（安抚、惹怒、平复、重抽或喂食/喝水/小憩），提交失败时回滚 KV 与内存镜像。
  * @param host - 宿主存储回调与状态句柄。
  * @param action - 拟执行的模拟身体动作。
  * @param day - 目标本地公历日期键 `YYYY-MM-DD`。
@@ -442,11 +444,51 @@ export async function executeActBody(
   const beforeSnapshot = host.snapshot(now)
   const month = day.slice(0, 7)
   const beforeBodyOverview = host.body.overview(month, day, beforeSnapshot.vitals.current, schedule, now)
-  if (!settings.moodEnabled || !host.moodEnabled() || !beforeBodyOverview.config.enabled || !host.body.enabled()) {
-    throw new Error('companion: simulated body or mood is disabled')
-  }
   if (session !== undefined && !host.isSessionAttached(session)) {
     throw new Error('companion: root Session is not attached')
+  }
+  if (isVitalsCareBodyAction(action)) {
+    if (!beforeBodyOverview.config.enabled || !host.body.enabled()) {
+      throw new Error('companion: simulated body is disabled')
+    }
+    const spec = VITALS_CARE_ACTION_SPECS[action]
+    const vitalsBefore = host.captureVitals()
+    const snapshotBefore = host.db.withRead((_db, prepare) => ({
+      vitals: prepare("SELECT value_json FROM companion_kv WHERE key = 'vitals'").get() as { value_json?: string } | undefined,
+      body: prepare("SELECT value_json FROM companion_kv WHERE key = 'body'").get() as { value_json?: string } | undefined,
+      physiology: prepare("SELECT value_json FROM companion_kv WHERE key = 'physiology'").get() as { value_json?: string } | undefined,
+    }), { vitals: undefined, body: undefined, physiology: undefined })
+    try {
+      await host.commitVitals(session, spec.vitalsChange, signal)
+      const afterCommitNow = Math.max(now, Date.now())
+      const afterCommitVitals = host.snapshot(afterCommitNow).vitals.current
+      await host.body.act(action, signal, afterCommitVitals, schedule)
+    } catch (error) {
+      restoreCompanionKvSnapshot(host.db, snapshotBefore)
+      host.body.resyncFromDb()
+      host.restoreVitals(vitalsBefore)
+      throw error
+    }
+    const afterBodyState = host.body.snapshot()
+    const afterNow = Math.max(now, afterBodyState.physiology.lastUpdate)
+    const afterVitals = host.snapshot(afterNow).vitals.current
+    const afterBodyOverview = host.body.overview(month, day, afterVitals, schedule, afterNow)
+    const moodOn = settings.moodEnabled && host.moodEnabled()
+    const outcome = buildVitalsCareOutcome({
+      action,
+      beforeVitals: beforeSnapshot.vitals.current,
+      afterVitals,
+      beforeBodyOverview,
+      afterBodyOverview,
+      moodLabel: moodOn ? beforeSnapshot.mood.label : '',
+      includeDerivedDeltas: moodOn,
+    })
+    host.recordRecentMoment(spec.momentKind, afterNow, outcome.reactionLine)
+    host.markLifeChanged()
+    return outcome
+  }
+  if (!settings.moodEnabled || !host.moodEnabled() || !beforeBodyOverview.config.enabled || !host.body.enabled()) {
+    throw new Error('companion: simulated body or mood is disabled')
   }
   if (action === 'reroll') {
     await host.body.act(action, signal, beforeSnapshot.vitals.current, schedule)

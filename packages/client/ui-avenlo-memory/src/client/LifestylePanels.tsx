@@ -70,7 +70,7 @@ export function LifestylePanels({
     void (async () => {
       try {
         await operation(request.signal)
-        if (!request.signal.aborted) { done?.(); if (!quiet) { setFeedback(queued ? 'lifeQueued' : 'lifeSaved'); if (!queued) onRefresh() } }
+        if (!request.signal.aborted) { done?.(); if (!quiet) { setFeedback(queued ? 'lifeQueued' : 'lifeSaved') } }
       } catch (cause) {
         if (!request.signal.aborted) setFailure(formatFriendlyMemoryError(cause, t('lifeActionFailed')))
       } finally {
@@ -78,7 +78,7 @@ export function LifestylePanels({
         if (!request.signal.aborted) setBusy(false)
       }
     })()
-  }, [active, onRefresh, ready, t])
+  }, [active, ready, t])
   const disabled = !active || !ready || busy
   return <div className={css.root}>
     {loading && <p role="status" className={css.statusText}>{t('lifeLoading')}</p>}

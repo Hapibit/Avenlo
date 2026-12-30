@@ -2,7 +2,7 @@
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 export type { LifeSettings, DiaryEntry, Review, LifeHistoryTarget, PromiseItem, HomeSchedule, DayPlanItem, DayPlan, LifeCommand, LifeOverview } from './life.ts'
-export type { HomeBodyConfig, BodyUpdate, BodyAction, BodyMetric, BodyOverview } from './body-state.ts'
+export type { HomeBodyConfig, BodyUpdate, BodyAction, VitalsCareBodyAction, BodyMetric, BodyOverview } from './body-state.ts'
 export type { PersonaTreeNode, PersonaTreeView, PersonaTreeQueryResult } from './persona-tree.ts'
 
 /** 跨桌宠与搭子页面共享的规范个人待办记录。 */
@@ -52,7 +52,13 @@ export interface BodyActionOutcome {
   readonly action: import('./body-state.ts').BodyAction
   readonly moodLabelBefore: string
   readonly moodLabelAfter: string
-  readonly deltas: readonly { readonly key: string; readonly label: string; readonly delta: number }[]
+  readonly deltas: readonly {
+    readonly key: string
+    readonly label: string
+    readonly delta: number
+    readonly before?: number
+    readonly after?: number
+  }[]
   readonly intimacyDelta: number
   readonly saturated: boolean
   readonly reactionLine: string
@@ -379,6 +385,8 @@ export interface CompanionLifeHeroSnapshot {
   readonly latestDiary?: CompanionHeroLatestDiary
   readonly diaryCount: number
   readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus
+  readonly bodyEnabled?: boolean
+  readonly moodEnabled?: boolean
 }
 /** 搭子快层 24h 时间轴单条实时推演条目。 */
 export interface CompanionAmbientTimelineItem {

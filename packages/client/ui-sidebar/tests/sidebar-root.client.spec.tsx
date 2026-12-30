@@ -454,12 +454,11 @@ describe('SidebarRoot shell', () => {
     expect(screen.getByText('Avenlo')).toBeTruthy()
   })
 
-  it('hands the region and settings seats their wide flag and clamps expandSidebar to the collapsed state', () => {
+  it('hands the region its wide flag and clamps expandSidebar to the collapsed state', () => {
     const b = mountShell()
     expect(b.regionOwner().wide).toBe(true)
-    // Settings receives the expanded wide flag so connection, update, and notice surfaces render when open.
-    expect(b.settingsOwner().wide).toBe(true)
-    // Footer actions stay icon-only inside the persistent 56px rail.
+    // Footer seats stay icon-only inside the persistent 56px rail in both states.
+    expect(b.settingsOwner().wide).toBe(false)
     expect(b.footerActionOwner().wide).toBe(false)
     expect(b.sessionActionOwner().wide).toBe(true)
     // The HOC layer receives the New-session row content as its children.
@@ -472,13 +471,12 @@ describe('SidebarRoot shell', () => {
     expect(b.toggleSidebar).not.toHaveBeenCalled()
   })
 
-  it('unmounts the wide region and switches sidebar.settings to compact after collapse settles', () => {
+  it('unmounts the wide region after collapse settles without appending extra rail controls', () => {
     vi.useFakeTimers()
     const b = mountShell()
     b.rerender({ collapsed: true })
     // Wide content survives the crossfade window, then unmounts cleanly leaving the slim rail.
     expect(b.regionOwner().wide).toBe(true)
-    expect(b.settingsOwner().wide).toBe(true)
     act(() => { vi.advanceTimersByTime(200) })
     b.rerender({})
     expect(b.settingsOwner().wide).toBe(false)
@@ -486,48 +484,6 @@ describe('SidebarRoot shell', () => {
     expect(screen.queryByTestId('region')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
     expect(b.toggleSidebar).toHaveBeenCalledOnce()
-  })
-
-  it('surfaces wide-gated settings status controls when expanded and hides them when collapsed', () => {
-    vi.useFakeTimers()
-    const renderWithSettings = (collapsed: boolean) => (
-      <SidebarRoot
-        drawer={false} animating={false} collapsed={collapsed} width={collapsed ? 56 : 300}
-        useSessions={neverHook} useSessionStatus={useSessionStatus} useSessionRetainInfo={neverHook}
-        usePanelInfo={usePanelInfo} selectPanel={() => {}} usePanels={selector => selector([])}
-        useEntryPins={selector => selector([])} useEntryActions={selector => selector(false)} setPinned={vi.fn()}
-        useShortcuts={selector => selector([])} useContextMenu={contextMenuHook()} {...responsiveHooks()} {...themeHooks()}
-        useResource={useResource} useWorkspaces={neverHook} {...allowAllAccess}
-        startSession={vi.fn()} toggleSidebar={vi.fn()} trackEntryClick={vi.fn()} t={t}
-        renderFactorySlot={() => null}
-        renderSlot={((key: string, owner: SidebarSettingsOwnerProps) => {
-          if (key !== 'sidebar.settings') return null
-          return (
-            <div>
-              <div data-testid="settings-notice" hidden={!owner.wide}>Account notice</div>
-              {owner.wide && <button type="button">Disconnected</button>}
-              {owner.wide && <button type="button">Update</button>}
-            </div>
-          )
-        }) as SidebarRootComponentProps['renderSlot']}
-      />
-    )
-    const view = render(renderWithSettings(false))
-    expect(screen.getByTestId('settings-notice').hidden).toBe(false)
-    expect(screen.getByRole('button', { name: 'Disconnected' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Update' })).toBeTruthy()
-
-    view.rerender(renderWithSettings(true))
-    act(() => { vi.advanceTimersByTime(200) })
-    expect(screen.getByTestId('settings-notice').hidden).toBe(true)
-    expect(screen.queryByRole('button', { name: 'Disconnected' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull()
-
-    view.unmount()
-    render(renderWithSettings(true))
-    expect(screen.getByTestId('settings-notice').hidden).toBe(true)
-    expect(screen.queryByRole('button', { name: 'Disconnected' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull()
   })
 
   it('renders statically collapsed on a cold start (no crossfade classes)', () => {

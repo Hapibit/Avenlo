@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import type { CompanionAmbientNow, CompanionGenerationKind } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { CompanionAmbientNow, CompanionGenerationKind, CompanionLifestyleView } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import { LifestylePanels } from './LifestylePanels.tsx'
@@ -86,14 +86,17 @@ export function CompanionLifestyle({
   )
   const [day, setDay] = useState(localDay)
   const [month, setMonth] = useState(() => day.slice(0, 7))
-  const [revision, setRevision] = useState(0)
+  const [retryNonce, setRetryNonce] = useState(0)
   const [ambient, setAmbient] = useState<CompanionAmbientNow | undefined>(undefined)
   const [timelineOpen, setTimelineOpen] = useState(false)
   const [lateBusy, setLateBusy] = useState(false)
   const [lateNotice, setLateNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
   const mountedRef = useRef(true)
   const lateControllerRef = useRef<AbortController | null>(null)
-  const lastBodyUpdateAtRef = useRef(Date.now())
+  const lastLiveRef = useRef<{
+    readonly address: string
+    readonly value: CompanionLifestyleView
+  } | null>(null)
   const tabId = useId()
   useEffect(() => {
     setLateNotice(null)
@@ -106,41 +109,20 @@ export function CompanionLifestyle({
     }
     setTab(requestedTab.tab)
   }, [onOpenQq, requestedTab?.token, requestedTab?.tab])
-  const resource = useResource<'avenlolifestyle'>(
-    active ? lifestyleAddress(day, month, revision + refreshKey) : '',
-  )
+  const address = active ? lifestyleAddress(day, month, retryNonce + refreshKey) : ''
+  const resource = useResource<'avenlolifestyle'>(address)
+  if (!active) {
+    lastLiveRef.current = null
+  } else if (resource.value !== undefined) {
+    lastLiveRef.current = { address, value: resource.value }
+  } else if (
+    resource.status === 'failed'
+    || (lastLiveRef.current !== null && lastLiveRef.current.address === address)
+  ) {
+    lastLiveRef.current = null
+  }
+  const snapshot = resource.value ?? (active && (resource.status === 'loading' || resource.status === 'none') ? lastLiveRef.current?.value : undefined)
   const ready = active && resource.status === 'live' && resource.value !== undefined
-  const liveBody = resource.value?.body
-  useEffect(() => {
-    if (liveBody !== undefined) lastBodyUpdateAtRef.current = Date.now()
-  }, [liveBody])
-  useEffect(() => {
-    if (!active || tab !== 'body') return
-    const BODY_FALLBACK_REFRESH_MS = 60_000
-    let timer: number | undefined
-    const refreshIfStale = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (Date.now() - lastBodyUpdateAtRef.current < BODY_FALLBACK_REFRESH_MS) return
-      lastBodyUpdateAtRef.current = Date.now()
-      setRevision(value => value + 1)
-    }
-    const schedule = () => {
-      if (timer !== undefined) window.clearTimeout(timer)
-      timer = window.setTimeout(() => {
-        refreshIfStale()
-        schedule()
-      }, BODY_FALLBACK_REFRESH_MS)
-    }
-    const onVisible = () => {
-      if (document.visibilityState !== 'hidden') refreshIfStale()
-    }
-    schedule()
-    document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisible)
-    }
-  }, [active, tab])
   const error = resource.status === 'failed' ? formatFriendlyMemoryError(resource.failure, t('lifeActionFailed')) : undefined
   const generate = companionActions?.generate
   const generateSilently = companionActions?.generateSilently
@@ -163,7 +145,7 @@ export function CompanionLifestyle({
         if (!mountedRef.current || controller.signal.aborted) return
         setLateBusy(false)
         setLateNotice({ kind: 'done', text: t('lifeQueued') })
-        setRevision(value => value + 1)
+        setRetryNonce(value => value + 1)
       },
       (cause: unknown) => {
         if (lateControllerRef.current === controller) lateControllerRef.current = null
@@ -200,7 +182,7 @@ export function CompanionLifestyle({
   const handleBodyAction = useCallback((action: Parameters<NonNullable<NonNullable<CompanionLifestyleProps['companionActions']>['actBody']>>[0], signal: AbortSignal): Promise<CompanionBodyActionOutcome | void> => (
     companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
   ), [companionActions, day, t])
-  const handleRefresh = useCallback(() => { setRevision(value => value + 1) }, [])
+  const handleRefresh = useCallback(() => { setRetryNonce(value => value + 1) }, [])
   const handleOpenQqTab = useCallback(() => {
     if (onOpenQq !== undefined) onOpenQq()
     else setTab('qq')
@@ -264,10 +246,10 @@ export function CompanionLifestyle({
     return () => { window.clearTimeout(timer); window.removeEventListener('focus', refreshDay); document.removeEventListener('visibilitychange', visible) }
   }, [day, active])
 
-  const life = resource.value?.life
+  const life = snapshot?.life
   const lifestyleDataMissing = active
     && resource.status === 'live'
-    && (tab === 'body' ? resource.value?.body === undefined : resource.value?.life === undefined)
+    && (tab === 'body' ? snapshot?.body === undefined : snapshot?.life === undefined)
   const nowSummary = ambient && formatNowSummary(
     ambient,
     ambient.location ? t('lifeNowLocation', { location: ambient.location }) : undefined,
@@ -367,11 +349,11 @@ export function CompanionLifestyle({
       <LifestylePanels
         active={active}
         tab={tab}
-        life={resource.value?.life}
-        body={resource.value?.body}
+        life={snapshot?.life}
+        body={snapshot?.body}
         {...milestones === undefined ? {} : { milestones }}
         currentDay={day}
-        loading={resource.status === 'loading' || resource.status === 'none'}
+        loading={snapshot === undefined && (resource.status === 'loading' || resource.status === 'none')}
         error={error}
         t={t}
         {...locale === undefined ? {} : { locale }}

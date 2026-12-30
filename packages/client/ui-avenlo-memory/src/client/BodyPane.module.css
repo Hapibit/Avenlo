@@ -27,6 +27,13 @@
   align-items: start;
 }
 
+.bodyRoot .vitalsCareRow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 24px;
+  margin-top: 10px;
+}
+
 /* Balanced 2x3 derived mood & interaction grid */
 .derivedGrid {
   display: grid;
@@ -207,6 +214,11 @@
   .physicalVitalsGrid {
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
+  }
+
+  .bodyRoot .vitalsCareRow {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
   }
 }
 

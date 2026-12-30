@@ -4,7 +4,7 @@
  * Copyright (c) 2026 xingzhu, MIT. 状态输入和持久化由 Avenlo 提供。
  */
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
-import { follow, localDecimalHour, nightLevel, toReferenceCircadianHour } from './model.ts'
+import { follow, localDecimalHour, toReferenceCircadianHour } from './model.ts'
 import { pickDefined } from './record-guard.ts'
 import type { CyclePhase } from './body.ts'
 
@@ -38,7 +38,9 @@ export interface BodyInteractionCounts {
 /** 可部分更新的身体设置。 */
 export type BodyUpdate = Partial<HomeBodyConfig>
 /** 面板明确发起的模拟动作。 */
-export type BodyAction = 'comfort' | 'annoy' | 'calm' | 'reroll'
+export type BodyAction = 'comfort' | 'annoy' | 'calm' | 'reroll' | 'feed' | 'drink' | 'rest'
+/** 面向三维生理储备照料（喂食、喝水、小憩）的模拟动作子集。 */
+export type VitalsCareBodyAction = 'feed' | 'drink' | 'rest'
 /** 面板上的模拟百分比值。 */
 export interface BodyMetric { key: string; label: string; value: number }
 /** 由 CompanionStore 唯一拥有的三项模拟生理值，范围为 0 到 1。 */
@@ -130,9 +132,19 @@ export interface BodyPhysiology {
 /** 身体文件和独立模拟递质文件合成的只读计算输入。 */
 export interface HomeBodyState { config: HomeBodyConfig; daily: DailyBody; physiology: BodyPhysiology }
 
-const clamp = (value: number) => Math.max(0, Math.min(1, value))
+const clamp = (value: number) => (Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0)
 const percent = (value: number) => Math.round(clamp(value) * 100)
 const defaultSchedule: BodySchedule = { wakeHour: 9, sleepHour: 1 }
+
+/**
+ * 将 `0..1` 生理消耗值（饥饿/口渴/困倦）换算为 `0..100` 整数储备百分比（饱腹度/水分/精力）。
+ * 与前端展示口径及流式去重指纹完全一致，避免 `.xx5` 反向舍入漂移。
+ * @param value - `0..1` 范围的消耗值。
+ * @returns `0..100` 整数储备百分比。
+ */
+export function vitalReservePercent(value: number): number {
+  return Math.round((1 - clamp(value)) * 100)
+}
 
 /**
  * 创建原件的模拟基线；起点保持空，不创建文件。
@@ -269,8 +281,49 @@ export function validateBodyInputs(
       typeof sleep !== 'number' || !Number.isFinite(sleep) || sleep < 0 || sleep > 24) throw new Error('companion: invalid body schedule')
 }
 
-function noradrenalineBase(hour: number): number {
-  return hour < 6 ? 0.22 : hour < 9 ? 0.45 : hour < 12 ? 0.72 : hour < 14 ? 0.55 : hour < 18 ? 0.70 : hour < 22 ? 0.60 : 0.35
+const NORADRENALINE_ANCHORS: readonly (readonly [number, number])[] = [
+  [0, 0.24], [3, 0.16], [6, 0.28], [8, 0.50], [9, 0.60], [10.5, 0.74],
+  [12, 0.64], [13.5, 0.50], [16, 0.72], [18.5, 0.62], [21, 0.48], [22.5, 0.34], [24, 0.24],
+]
+const MELATONIN_ANCHORS: readonly (readonly [number, number])[] = [
+  [0, 0.82], [2.5, 0.98], [5, 0.88], [7, 0.42], [8.5, 0.12], [10, 0.02],
+  [13.5, 0.08], [16, 0.03], [19, 0.10], [21, 0.48], [22.5, 0.68], [24, 0.82],
+]
+const DOPAMINE_ANCHORS: readonly (readonly [number, number])[] = [
+  [0, 0.36], [4, 0.33], [8, 0.46], [10.5, 0.56], [13.5, 0.48], [16.5, 0.55], [20, 0.49], [22, 0.42], [24, 0.36],
+]
+const SEROTONIN_ANCHORS: readonly (readonly [number, number])[] = [
+  [0, 0.55], [4, 0.52], [8.5, 0.62], [11, 0.69], [14, 0.63], [17, 0.67], [20.5, 0.61], [24, 0.55],
+]
+
+function interpolateCircadian(refHour: number, anchors: readonly (readonly [number, number])[]): number {
+  const hour = ((refHour % 24) + 24) % 24
+  const first = anchors[0]
+  if (first === undefined) return 0
+  if (hour <= first[0]) return first[1]
+  for (let idx = 1; idx < anchors.length; idx++) {
+    const prev = anchors[idx - 1]
+    const curr = anchors[idx]
+    if (prev === undefined || curr === undefined) continue
+    if (hour <= curr[0]) {
+      const span = curr[0] - prev[0]
+      return span <= 0 ? curr[1] : prev[1] + (curr[1] - prev[1]) * ((hour - prev[0]) / span)
+    }
+  }
+  return anchors[anchors.length - 1]?.[1] ?? first[1]
+}
+
+function noradrenalineBase(refHour: number): number {
+  return interpolateCircadian(refHour, NORADRENALINE_ANCHORS)
+}
+function melatoninBase(refHour: number): number {
+  return interpolateCircadian(refHour, MELATONIN_ANCHORS)
+}
+function dopamineBase(refHour: number): number {
+  return interpolateCircadian(refHour, DOPAMINE_ANCHORS)
+}
+function serotoninBase(refHour: number): number {
+  return interpolateCircadian(refHour, SEROTONIN_ANCHORS)
 }
 function sleepState(p: BodyPhysiology, sleepiness: number, now: number, schedule: BodySchedule): void {
   const hour = localDecimalHour(now)
@@ -306,8 +359,8 @@ export function settlePhysiology(
   const rawHours = Math.max(0, (now - p.lastUpdate) / 3_600_000)
   const circadianHours = Math.min(24, rawHours)
   const decayHours = Math.min(24 * 30, Math.max(0, rawHours))
-  const hour = Math.floor(toReferenceCircadianHour(localDecimalHour(now), schedule))
-  const night = nightLevel(hour)
+  const refHour = toReferenceCircadianHour(localDecimalHour(now), schedule)
+  const night = melatoninBase(refHour)
   if (decayHours > 0.001) {
     const ghrelinTarget = clamp(0.05 + 0.90 * canonical.hunger)
     p.ghrelin = clamp(follow(p.ghrelin, ghrelinTarget, circadianHours, 1.5))
@@ -316,10 +369,10 @@ export function settlePhysiology(
     const glucoseTarget = clamp(0.78 - 0.80 * canonical.hunger)
     p.glucose = clamp(follow(p.glucose, glucoseTarget, circadianHours, 2.0))
     const half = night >= 0.6 ? 0.45 : 0.75
-    p.dopamine = clamp(follow(p.dopamine, 0.50 - 0.16 * night, circadianHours, half))
+    p.dopamine = clamp(follow(p.dopamine, dopamineBase(refHour), circadianHours, half))
     p.oxytocin = clamp(follow(p.oxytocin, 0.45 + 0.04 * night, circadianHours, half))
-    p.serotonin = clamp(follow(p.serotonin, 0.65 - 0.12 * night, circadianHours, half))
-    p.noradrenaline = clamp(follow(p.noradrenaline, noradrenalineBase(hour) - 0.10 * night, circadianHours, half))
+    p.serotonin = clamp(follow(p.serotonin, serotoninBase(refHour), circadianHours, half))
+    p.noradrenaline = clamp(follow(p.noradrenaline, clamp(noradrenalineBase(refHour) - 0.10 * night), circadianHours, half))
     const lowGlucose = clamp((0.42 - p.glucose) / 0.42)
     const highHunger = clamp((canonical.hunger - 0.5) / 0.5)
     const buffer = 1 - 0.35 * clamp((p.oxytocin - 0.40) / 0.60)
@@ -338,7 +391,8 @@ export function settlePhysiology(
       settleHpaStep(step)
       remainingHpaHours -= step
     }
-    const paraTarget = clamp(0.22 + 0.35 * (1 - p.adrenaline) + 0.22 * p.leptin + 0.18 * night)
+    const paraWave = 0.03 * Math.cos(((refHour - 14) / 24) * Math.PI * 2)
+    const paraTarget = clamp(0.22 + 0.35 * (1 - p.adrenaline) + 0.22 * p.leptin + 0.18 * night + paraWave)
     p.acetylcholine = clamp(follow(p.acetylcholine, paraTarget, circadianHours, 0.55))
     const want = clamp(0.70 * p.dopamine + 0.30 * p.oxytocin - 0.25 * p.cortisol)
     p.endorphin = clamp(follow(p.endorphin, clamp(0.20 + 0.65 * want), circadianHours, 0.8))
@@ -378,14 +432,14 @@ export function circadianBodyPhysiology(
     lastUpdate: Math.max(0, now - 6 * 3_600_000),
   }
   if (now === 0) {
-    const hour = Math.floor(toReferenceCircadianHour(localDecimalHour(0), schedule))
-    const night = nightLevel(hour)
+    const refHour = toReferenceCircadianHour(localDecimalHour(0), schedule)
+    const night = melatoninBase(refHour)
     const zeroState: BodyPhysiology = {
       ...seed,
-      dopamine: clamp(0.50 - 0.16 * night),
+      dopamine: clamp(dopamineBase(refHour)),
       oxytocin: clamp(0.45 + 0.04 * night),
-      serotonin: clamp(0.65 - 0.12 * night),
-      noradrenaline: clamp(noradrenalineBase(hour) - 0.10 * night),
+      serotonin: clamp(serotoninBase(refHour)),
+      noradrenaline: clamp(noradrenalineBase(refHour) - 0.10 * night),
       melatonin: clamp(night),
       lastUpdate: 0,
     }
@@ -405,18 +459,27 @@ function affect(p: BodyPhysiology, v: CanonicalVitals): { derived: BodyMetric[];
   const { dopamine: da, oxytocin: ot, cortisol: c, serotonin: s, noradrenaline: na, adrenaline: adr,
     acetylcholine: ach, endorphin: end, vasopressin: avp, melatonin: mel, anger, resentment, soothe, fear, worry, dread, glucose } = p
   const ade = v.sleepiness, { hunger, thirst } = v
+  const dHunger = hunger - 0.35
+  const dThirst = thirst - 0.25
+  const dSleep = ade - 0.20
   const energy = clamp(0.38 + 0.42 * na + 0.22 * adr + 0.10 * da + 0.08 * ach - 0.14 * c - 0.45 * mel
-    - 0.10 * Math.max(0, thirst - 0.40) - 0.22 * Math.max(0, ade - 0.45) - 0.10 * Math.max(0, hunger - 0.5))
+    - 0.08 * dHunger - 0.08 * dThirst - 0.14 * dSleep
+    - 0.06 * Math.max(0, hunger - 0.50) - 0.06 * Math.max(0, thirst - 0.40) - 0.14 * Math.max(0, ade - 0.45))
   const valence = clamp(0.50 + 0.30 * (da - 0.5) + 0.22 * (s - 0.65) - 0.28 * (c - 0.2) + 0.12 * (end - 0.4)
-    - 0.10 * Math.max(0, adr - 0.2) - 0.18 * dread - 0.08 * worry - 0.06 * Math.max(0, thirst - 0.60) - 0.15 * anger
-    + 0.12 * soothe)
+    - 0.10 * Math.max(0, adr - 0.2) - 0.18 * dread - 0.08 * worry
+    - 0.06 * dHunger - 0.05 * dThirst - 0.07 * dSleep
+    - 0.06 * Math.max(0, hunger - 0.60) - 0.06 * Math.max(0, thirst - 0.60) - 0.06 * Math.max(0, ade - 0.65)
+    - 0.15 * anger + 0.12 * soothe)
   const irritability = clamp(0.08 + 0.9 * (c - 0.2) - 0.2 * (s - 0.65) + 0.30 * Math.max(0, (0.35 - glucose) / 0.35)
-    + 0.15 * Math.max(0, avp - 0.50) + 0.18 * Math.max(0, adr - 0.35) + 0.30 * Math.max(0, thirst - 0.55)
-    + 0.45 * anger + 0.32 * Math.max(0, ade - 0.55) - 0.10 * soothe)
+    + 0.15 * Math.max(0, avp - 0.50) + 0.18 * Math.max(0, adr - 0.35)
+    + 0.08 * dHunger + 0.08 * dThirst + 0.10 * dSleep
+    + 0.18 * Math.max(0, hunger - 0.55) + 0.24 * Math.max(0, thirst - 0.55) + 0.24 * Math.max(0, ade - 0.55)
+    + 0.45 * anger - 0.10 * soothe)
   const clinginess = clamp(0.2 + 0.75 * (ot - 0.3) + 0.15 * (end - 0.4) + 0.10 * soothe)
   const loneliness = clamp(0.15 + 0.7 * (ot - 0.35) + 0.2 * (c - 0.2) + 0.15 * Math.max(0, avp - 0.40)
     - 0.10 * Math.max(0, end - 0.55) + 0.10 * resentment)
-  const dominance = Math.max(-1, Math.min(1, 0.5 + 0.35 * (da - 0.5) - 0.3 * (c - 0.2) + 0.2 * (s - 0.65)))
+  const dominance = Math.max(-1, Math.min(1, 0.5 + 0.35 * (da - 0.5) - 0.3 * (c - 0.2) + 0.2 * (s - 0.65)
+    + 0.12 * (na - 0.45) - 0.06 * dHunger - 0.05 * dThirst - 0.10 * dSleep))
   const hotPos = Math.max(0, valence - 0.5) * 2, hotNeg = Math.max(0, 0.5 - valence) * 2
   const score = {
     幸福: 0.32 * da + 0.25 * ot + 0.22 * s + 0.16 * end - 0.28 * c - 0.15 * adr + 0.10 * hotPos,
@@ -651,6 +714,27 @@ export function applyBodyStateAction(
     ] as const) {
       p[key] = stepRatio(p[key], ratio)
     }
+  } else if (action === 'feed') {
+    p.glucose = stepRise(p.glucose, 0.10)
+    p.leptin = stepRise(p.leptin, 0.08)
+    p.ghrelin = stepRatio(p.ghrelin, 0.82)
+    p.endorphin = stepRise(p.endorphin, 0.08 * (1 - p.endorphin))
+    p.soothe = stepRise(p.soothe, 0.04 * (1 - p.soothe))
+    if (options.persistSoothe !== false) {
+      result.config = applyBodyInteractionCount(result.config, 'treat', now)
+    }
+  } else if (action === 'drink') {
+    p.noradrenaline = stepRise(p.noradrenaline, 0.05 * (1 - p.noradrenaline))
+    p.soothe = stepRise(p.soothe, 0.06 * (1 - p.soothe))
+    p.vasopressin = stepRatio(p.vasopressin, 0.85)
+    p.cortisol = stepRatio(p.cortisol, 0.96)
+  } else if (action === 'rest') {
+    p.cortisol = stepRatio(p.cortisol, 0.82)
+    p.adrenaline = stepRatio(p.adrenaline, 0.80)
+    p.acetylcholine = stepRise(p.acetylcholine, 0.07 * (1 - p.acetylcholine))
+    p.endorphin = stepRise(p.endorphin, 0.05 * (1 - p.endorphin))
+    p.soothe = stepRise(p.soothe, 0.08 * (1 - p.soothe))
+    p.melatonin = stepRatio(p.melatonin, 0.88)
   } else throw new Error('companion: invalid body action')
   p.lastUpdate = now
   result.physiology = p

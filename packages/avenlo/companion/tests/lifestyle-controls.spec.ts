@@ -246,3 +246,65 @@ it('transitions lingering negative mood labels out on comfort/calm when anger is
   expect(resyncSpy).toHaveBeenCalledTimes(1)
   expect(store.currentAnger(now)).toBeCloseTo(angerBeforeFailure, 6)
 })
+
+it('executes feed/drink/rest care actions via actBody, returns primary vital deltas, and works even when moodEnabled is false', async () => {
+  let now = new Date(2026, 10, 14, 12, 0, 0).getTime()
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const store = await fixture(), signal = new AbortController().signal
+  const day = '2026-11-14', month = '2026-11'
+  const session = SessionId('vitals-care-root')
+  await store.attachSession(session)
+
+  // Raise hunger, thirst, sleepiness so all 3 care actions produce measurable reserve gains
+  await store.setVitals(session, { event: 'stayed_up', delta: { hunger: 0.2, thirst: 0.2, sleepiness: 0.2 } }, signal)
+  await store.setVitals(session, { event: 'stayed_up', delta: { hunger: 0.1, thirst: 0.1, sleepiness: 0.1 } }, signal)
+
+  // Disable mood simulation: feed/drink/rest must still succeed without leaking mood deltas!
+  await store.applyLife({ kind: 'settings', settings: { moodEnabled: false } }, { human: true }, signal)
+  expect(store.lifeHeroSnapshot(undefined, now)).toMatchObject({ bodyEnabled: true, moodEnabled: false })
+
+  const beforeFeed = store.snapshot(undefined, now).vitals.current.hunger
+  const feedOutcome = await store.actBody('feed', day, signal)
+  const afterFeed = store.snapshot(undefined, now).vitals.current.hunger
+  expect(afterFeed).toBeCloseTo(Math.max(0, beforeFeed - 0.30), 2)
+  expect(feedOutcome.action).toBe('feed')
+  expect(feedOutcome.moodLabelBefore).toBe('')
+  expect(feedOutcome.moodLabelAfter).toBe('')
+  expect(feedOutcome.saturated).toBe(false)
+  expect(feedOutcome.deltas).toHaveLength(1)
+  expect(feedOutcome.deltas[0]).toMatchObject({ key: 'satiety', label: '饱腹度' })
+  expect(feedOutcome.deltas[0]!.after! - feedOutcome.deltas[0]!.before!).toBe(feedOutcome.deltas[0]!.delta)
+  expect(feedOutcome.deltas[0]!.delta).toBeGreaterThan(0)
+  expect(store.bodyOverview(month, day, now).config.treatCount).toBe(1)
+
+  const beforeDrink = store.snapshot(undefined, now).vitals.current.thirst
+  const drinkOutcome = await store.actBody('drink', day, signal)
+  const afterDrink = store.snapshot(undefined, now).vitals.current.thirst
+  expect(afterDrink).toBeCloseTo(Math.max(0, beforeDrink - 0.30), 2)
+  expect(drinkOutcome.action).toBe('drink')
+  expect(drinkOutcome.deltas[0]).toMatchObject({ key: 'hydration', label: '水分' })
+  expect(drinkOutcome.deltas[0]!.delta).toBeGreaterThan(0)
+
+  const beforeRest = store.snapshot(undefined, now).vitals.current.sleepiness
+  const restOutcome = await store.actBody('rest', day, signal)
+  const afterRest = store.snapshot(undefined, now).vitals.current.sleepiness
+  expect(afterRest).toBeCloseTo(Math.max(0, beforeRest - 0.35), 2)
+  expect(restOutcome.action).toBe('rest')
+  expect(restOutcome.deltas[0]).toMatchObject({ key: 'sleepiness', label: '精力' })
+  expect(restOutcome.deltas[0]!.delta).toBeGreaterThan(0)
+
+  // Feeding until full triggers saturated feedback cleanly
+  now += 1_000
+  await store.actBody('feed', day, signal)
+  await store.actBody('feed', day, signal)
+  const fullOutcome = await store.actBody('feed', day, signal)
+  expect(fullOutcome.saturated).toBe(true)
+  expect(fullOutcome.reactionLine).toContain('饱')
+
+  // Disabling body simulation blocks feed/drink/rest consistently with BodyPane and exposes bodyEnabled: false
+  await store.updateBody({ enabled: false }, signal)
+  expect(store.lifeHeroSnapshot(undefined, now)).toMatchObject({ bodyEnabled: false, moodEnabled: false })
+  await expect(store.actBody('feed', day, signal)).rejects.toThrow(/disabled/u)
+  await expect(store.actBody('drink', day, signal)).rejects.toThrow(/disabled/u)
+  await expect(store.actBody('rest', day, signal)).rejects.toThrow(/disabled/u)
+})

@@ -79,7 +79,6 @@ it('offers animated optional cycle setup without inventing a cycle or requiring 
   expect(view.container.querySelector('details')).toBeNull()
   const trigger = screen.getByRole('button', { name: /生理周期设定/ })
   expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) }))
   expect(screen.getByRole('button', { name: '哄一哄' })).toHaveProperty('disabled', false)
   fireEvent.click(trigger)
   expect(trigger.getAttribute('aria-expanded')).toBe('true')
@@ -166,7 +165,6 @@ it('shows simulated physiology and the selected cycle month; edits and actions r
   fireEvent.change(screen.getByRole('textbox', { name: '今天的额外状态' }), { target: { value: '模拟疲惫' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存身体设置' })) })
   expect(props.onBody).toHaveBeenCalledWith(expect.objectContaining({ cycleDays: 30, note: '模拟疲惫' }), expect.any(AbortSignal))
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) }))
   for (const [name, action] of [['哄一哄', 'comfort'], ['惹一惹', 'annoy'], ['平静一下', 'calm'], ['重新感觉一次', 'reroll']] as const) {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name })) })
     expect(props.onBodyAction).toHaveBeenLastCalledWith(action, expect.any(AbortSignal))
@@ -195,7 +193,6 @@ it('renders inline CompanionBodyActionOutcome feedback below BodyPane actions an
   const props = { ...fixture('body'), onBodyAction }
   const view = render(<LifestylePanels {...props} />)
 
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeComfort })) })
   const outcomeBar = view.container.querySelector('[data-body-feedback="comfort"]')
   expect(outcomeBar?.getAttribute('aria-live')).toBe('polite')
@@ -732,7 +729,6 @@ it('sanitizes legacy persisted 模拟周期 note prose and removes visible 模�
   expect(screen.getByText('平时状态平稳，精神和身体感受随休息、活动与作息节律自然变化。')).toBeTruthy()
   expect(screen.getByRole('textbox', { name: lifeZh.lifeBodyNote })).toHaveProperty('value', '')
   expect(screen.getByRole('switch', { name: '启用身体状态' })).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) }))
   expect(screen.getByRole('group', { name: '调整当前状态' })).toBeTruthy()
   expect(screen.getByText('暂无身体不适感受。')).toBeTruthy()
 })

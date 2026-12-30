@@ -802,3 +802,60 @@ it('wires both muteMemoryForSession and unmuteMemoryForSession on MemoryToolChip
     await fiber.dispose()
   } finally { await f.ctx.fiber.dispose() }
 })
+
+it('skips initial frame 0 in subscribeChanges, reconnects with backoff after stream drop, and attaches late companion remote', async () => {
+  vi.useFakeTimers()
+  const f = await fixture(true)
+  try {
+    let memoryAttempt = 0
+    const watchChanges = vi.fn((sig: AbortSignal) => (async function* () {
+      memoryAttempt += 1
+      if (memoryAttempt === 1) {
+        yield 0
+        throw new Error('memory stream interrupted')
+      }
+      yield 1
+      await new Promise<void>((resolve) => { sig.addEventListener('abort', () => { resolve() }, { once: true }) })
+    })())
+    const watchSettingsChanges = vi.fn((sig: AbortSignal) => (async function* () {
+      yield 0
+      yield 2
+      await new Promise<void>((resolve) => { sig.addEventListener('abort', () => { resolve() }, { once: true }) })
+    })())
+    Object.assign(f.ctx.get('remote:avenloMemory') as object, { watchChanges })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    const page = f.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'subscribeChanges'>
+    const scopes: (string | undefined)[] = []
+    const controller = new AbortController()
+    injected.subscribeChanges!((scope) => { scopes.push(scope) }, controller.signal)
+
+    // Initial frame 0 from memory does NOT trigger a redundant refresh
+    await vi.advanceTimersByTimeAsync(0)
+    expect(scopes).toEqual([])
+
+    // Backoff reconnect after drop emits revision 1 -> triggers memory refresh
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(watchChanges).toHaveBeenCalledTimes(2)
+    expect(scopes).toEqual(['memory'])
+
+    // Late-mounted remote:avenloCompanion attaches automatically, skips initial 0, fires on 2
+    f.ctx.provide('remote:avenloCompanion', {
+      persona: vi.fn(),
+      watchSettingsChanges,
+      watchLifestyle: vi.fn(async function* () {}),
+    } as never)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(watchSettingsChanges).toHaveBeenCalledTimes(1)
+    expect(scopes).toEqual(['memory', 'companion'])
+
+    controller.abort()
+    await fiber.dispose()
+  } finally {
+    vi.useRealTimers()
+    await f.ctx.fiber.dispose()
+  }
+})

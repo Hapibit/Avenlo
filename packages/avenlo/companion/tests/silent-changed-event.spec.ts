@@ -196,12 +196,20 @@ describe('avenlo/silent-changed event contract', () => {
       { kind: 'growth' },
     ])
 
-    // 3. UI body comfort -> kind: 'mood', while reroll (after configuring cycleStart) does NOT emit mood update
+    // 3. UI body comfort -> kind: 'mood', feed/drink/rest -> kind: 'vitals', reroll does NOT emit
     await owner.updateBody({ cycleStart: '2026-11-15' }, sig)
     const countBeforeBody = updatedEvents.length
     await owner.actBody('comfort', '2026-11-27', sig)
+    await owner.actBody('feed', '2026-11-27', sig)
+    await owner.actBody('drink', '2026-11-27', sig)
+    await owner.actBody('rest', '2026-11-27', sig)
     await owner.actBody('reroll', '2026-11-27', sig)
-    expect(updatedEvents.slice(countBeforeBody)).toEqual([{ kind: 'mood' }])
+    expect(updatedEvents.slice(countBeforeBody)).toEqual([
+      { kind: 'mood' },
+      { kind: 'vitals' },
+      { kind: 'vitals' },
+      { kind: 'vitals' },
+    ])
 
     // 4. Pet interaction mood commit -> kind: 'mood', cooldown skip does NOT emit
     const countBeforePet = updatedEvents.length
@@ -460,7 +468,7 @@ describe('avenlo/silent-changed event contract', () => {
 
     await owner.setSilent(false, sig)
     expect(panicEvents).toEqual([true, false])
-    expect(silentEvents).toEqual([false])
+    expect(silentEvents).toEqual([true, false])
     expect(arbiter.getFocusLevel()).not.toBe('DND_OR_CALL')
     expect(arbiter.listEscalations('panic-esc-root').every(item => !item.suspended)).toBe(true)
 

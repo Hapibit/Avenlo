@@ -62,7 +62,24 @@ function parsePages(captures: readonly string[]): { pages: [number, number, numb
   return { pages: [pending, approved, history, evolution], revision }
 }
 
+const LIFESTYLE_RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const
+
 function isActive(signal: AbortSignal): boolean { return !signal.aborted }
+
+function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(!signal.aborted)
+    }, delayMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException && error.name === 'AbortError')
     || (error instanceof Error && error.name === 'AbortError')
@@ -220,13 +237,28 @@ export function lifestyleResourceProvider(remote: Pick<Context['remote']['avenlo
     const match = /^dsh-resource:\/\/avenlolifestyle\/(\d{4}-\d{2}-\d{2})\/(\d{4}-\d{2})\/\d+$/u.exec(address)
     const [, day, month] = match ?? []
     if (day === undefined || month === undefined) { yield { ok: false, error: new RemoteError('avenlo-companion/invalid-address', 'Invalid lifestyle address.', {}) }; return }
-    try {
-      for await (const frame of remote.watchLifestyle(day, month, signal)) {
+    let hasReceivedFrame = false
+    let consecutiveFailures = 0
+    while (isActive(signal)) {
+      try {
+        for await (const frame of remote.watchLifestyle(day, month, signal)) {
+          if (!isActive(signal)) return
+          hasReceivedFrame = true
+          consecutiveFailures = 0
+          yield { ok: true, value: frame }
+        }
+        return
+      } catch (error) {
         if (!isActive(signal)) return
-        yield { ok: true, value: frame }
+        const remoteError = remoteErrorOf(error) ?? new RemoteError('avenlo-companion/read-failed', 'Lifestyle could not be read.', {})
+        if (!hasReceivedFrame || consecutiveFailures >= LIFESTYLE_RECONNECT_DELAYS_MS.length) {
+          yield { ok: false, error: remoteError }
+          return
+        }
+        const delayMs = LIFESTYLE_RECONNECT_DELAYS_MS[consecutiveFailures] ?? 15_000
+        consecutiveFailures += 1
+        if (!await waitWithAbort(delayMs, signal)) return
       }
-    } catch (error) {
-      if (isActive(signal)) yield { ok: false, error: remoteErrorOf(error) ?? new RemoteError('avenlo-companion/read-failed', 'Lifestyle could not be read.', {}) }
     }
   } }
 }

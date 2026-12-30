@@ -242,4 +242,68 @@ describe('ported home body projection', () => {
     expect(state.config.alwaysPrompt).toContain('当前角色')
     expect(state.config.alwaysPrompt).not.toContain('大肥鱼')
   })
+
+  it('progresses continuously across daytime hours (09:00-12:00) without flat circadian plateaus', () => {
+    const at = (hour: number, minute: number) => new Date(2026, 10, 13, hour, minute).getTime()
+    const samples = [
+      at(9, 0),
+      at(9, 45),
+      at(10, 30),
+      at(11, 15),
+      at(12, 0),
+      at(13, 30),
+      at(16, 0),
+    ].map((ts) => {
+      const eq = circadianBodyPhysiology(canonical, ts)
+      const view = projectBodyState({ ...initialBodyState(ts), physiology: eq }, '2026-11', '2026-11-13', canonical, ts)
+      return {
+        na: eq.noradrenaline,
+        da: eq.dopamine,
+        ser: eq.serotonin,
+        energy: metric(view.derived, 'energy')!,
+        dominance: metric(view.derived, 'dominance')!,
+      }
+    })
+    // 09:00 -> 09:45 -> 10:30 rises to mid-morning peak; 10:30 -> 11:15 -> 12:00 -> 13:30 dips post-lunch; 16:00 recovers
+    expect(samples[1]!.na).toBeGreaterThan(samples[0]!.na)
+    expect(samples[2]!.na).toBeGreaterThan(samples[1]!.na)
+    expect(samples[3]!.na).toBeLessThan(samples[2]!.na)
+    expect(samples[4]!.na).toBeLessThan(samples[3]!.na)
+    expect(samples[5]!.na).toBeLessThan(samples[4]!.na)
+    expect(samples[6]!.na).toBeGreaterThan(samples[5]!.na)
+    expect(samples[2]!.energy).toBeGreaterThan(samples[0]!.energy)
+    expect(samples[5]!.energy).toBeLessThan(samples[2]!.energy)
+    expect(samples[2]!.dominance).toBeGreaterThan(samples[0]!.dominance)
+  })
+
+  it('couples normal daytime vitals continuously into derived affect without deadband cliffs', () => {
+    const now = local(13, 10)
+    const state = initialBodyState(now)
+    const normalDaytime = projectBodyState(state, '2026-11', '2026-11-13', { hunger: 0.46, thirst: 0.27, sleepiness: 0.29 }, now)
+    const caredFor = projectBodyState(state, '2026-11', '2026-11-13', { hunger: 0.16, thirst: 0.05, sleepiness: 0.05 }, now)
+    expect(metric(caredFor.derived, 'energy')).toBeGreaterThan(metric(normalDaytime.derived, 'energy')!)
+    expect(metric(caredFor.derived, 'valence')).toBeGreaterThan(metric(normalDaytime.derived, 'valence')!)
+    expect(metric(caredFor.derived, 'dominance')).toBeGreaterThan(metric(normalDaytime.derived, 'dominance')!)
+    expect(metric(caredFor.derived, 'irritability')).toBeLessThan(metric(normalDaytime.derived, 'irritability')!)
+  })
+
+  it('applies feed, drink, and rest body state actions with bounded physiology effects and treatCount increment', () => {
+    const now = local(13, 10)
+    const base = initialBodyState(now)
+    const fed = applyBodyStateAction(base, 'feed', { hunger: 0.15, thirst: 0.25, sleepiness: 0.20 }, now)
+    expect(fed.physiology.glucose).toBeGreaterThan(base.physiology.glucose)
+    expect(fed.physiology.leptin).toBeGreaterThan(base.physiology.leptin)
+    expect(fed.physiology.endorphin).toBeGreaterThan(base.physiology.endorphin)
+    expect(fed.config.treatCount).toBe(1)
+
+    const drunk = applyBodyStateAction(base, 'drink', { hunger: 0.35, thirst: 0.05, sleepiness: 0.20 }, now)
+    expect(drunk.physiology.noradrenaline).toBeGreaterThan(base.physiology.noradrenaline)
+    expect(drunk.physiology.soothe).toBeGreaterThan(base.physiology.soothe)
+    expect(drunk.physiology.vasopressin).toBeLessThan(base.physiology.vasopressin)
+
+    const rested = applyBodyStateAction(base, 'rest', { hunger: 0.35, thirst: 0.25, sleepiness: 0.05 }, now)
+    expect(rested.physiology.cortisol).toBeLessThan(base.physiology.cortisol)
+    expect(rested.physiology.acetylcholine).toBeGreaterThan(base.physiology.acetylcholine)
+    expect(rested.physiology.soothe).toBeGreaterThan(base.physiology.soothe)
+  })
 })

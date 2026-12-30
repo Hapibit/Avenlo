@@ -27,6 +27,7 @@ import {
   type CompanionHeroSnapshotWithDiary,
 } from './CompanionLatestDiaryCard.tsx'
 import { resolveDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { detectLocaleFromCopy, tp } from './companion-persona-locales.ts'
 import { resolveMindDigest } from './companion-hero-helpers.ts'
 import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
 import { formatConsolidationSkippedReason, type MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
@@ -540,9 +541,17 @@ export function CompanionLifeHero({
     }, true)
   }
 
+  const heroBodyDisabled = snapshot?.bodyEnabled === false
+  const heroMoodDisabled = snapshot?.moodEnabled !== undefined ? !snapshot.moodEnabled : current?.moodEnabled === false
+  const heroBodyActionsDisabled = busy || heroBodyDisabled || heroMoodDisabled
+  const heroBodyDisabledTitle = heroBodyDisabled
+    ? tp(detectLocaleFromCopy(t('lifeBodyActions')), 'bodyActionsNeedEnabled')
+    : heroMoodDisabled
+      ? tp(detectLocaleFromCopy(t('lifeBodyActions')), 'bodyMoodActionsNeedEnabled')
+      : undefined
   const triggerBodyAction = useCallback((action: BodyAction): void => {
     const actBody = actions?.actBody
-    if (actBody === undefined) return
+    if (actBody === undefined || heroBodyDisabled || heroMoodDisabled) return
     void runHeroOp(async (signal) => {
       setActiveBodyAction(action)
       setBodyFeedback(null)
@@ -556,7 +565,7 @@ export function CompanionLifeHero({
         if (mountedRef.current) setActiveBodyAction(null)
       }
     })
-  }, [actions?.actBody, onDataMutated, runHeroOp])
+  }, [actions?.actBody, heroBodyDisabled, heroMoodDisabled, onDataMutated, runHeroOp])
 
   const handleBodyActionClick = useCallback((event: React.MouseEvent<HTMLButtonElement>): void => {
     const action = event.currentTarget.dataset.action as BodyAction | undefined
@@ -867,7 +876,8 @@ export function CompanionLifeHero({
               {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm']] as const).map(([action, labelKey]) => (
                 <Button key={action} variant="ghost" className={css.heroActionBtn} data-action={action}
                   aria-busy={activeBodyAction === action || undefined}
-                  disabled={busy} onClick={handleBodyActionClick}>
+                  title={heroBodyDisabledTitle}
+                  disabled={heroBodyActionsDisabled} onClick={handleBodyActionClick}>
                   {renderActionGlyph(action)}
                   {t(labelKey)}
                 </Button>

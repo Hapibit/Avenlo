@@ -112,6 +112,8 @@ export interface CompanionLifeHeroSnapshot {
   readonly name: string
   readonly silent: boolean
   readonly moodLabel: string
+  readonly bodyEnabled?: boolean | undefined
+  readonly moodEnabled?: boolean | undefined
   readonly vitals: {
     readonly hunger: number
     readonly thirst: number

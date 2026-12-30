@@ -2692,3 +2692,101 @@ it('gates global pet digest and recordOptionalEphemeralMemoryCue strictly on len
   expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
   expect(capturedPrompts.at(-1)).toContain('主人周末去杭州出差')
 })
+
+it('falls back to sessionless null when only a standard preset root exists and prefers chat or super-agent roots for pet interactions', async () => {
+  const { ctx, owner, store } = await routingFixture()
+  const signal = new AbortController().signal
+  const recordPetInteraction = vi.fn((_session: SessionId | null, _action: string, _signal: AbortSignal) => Promise.resolve(true))
+  ctx.reflect.provide('avenloCompanion', { recordPetInteraction })
+
+  const declaration = JSON.stringify({
+    id: 'pet-preset-fallback', version: '1', actions: [
+      { name: 'idle', file: 'idle.webm', role: 'idle' },
+      { name: 'meal', file: 'meal.webm', role: 'action', pool: 'baifan' },
+    ],
+  })
+  const pending = await store.importAppearance(
+    declaration, ['idle.webm', 'meal.webm'].map(path => ({ path, dataBase64: 'YQ==' })), 0, signal,
+  )
+  if (!pending.pendingAppearance) throw new Error('missing candidate')
+  await store.confirmAppearance(pending.pendingAppearance.requestId, true, '', signal)
+  await store.configure({ enabled: true }, store.view().revision, signal)
+  const generation = store.view().renderer.generation
+  const pet = 'avenlo-pet'
+  owner.rendererPetReady(pet, null, generation, signal)
+
+  const standardId = SessionId('pet-preset-standard-root')
+  const standardHandle = await ctx.agents.create({
+    sessionId: standardId,
+    meta: { agentPreset: 'standard' },
+    agentOptions: { provider: 'pet-route-test', model: 'pet-route-test' },
+  })
+  cleanups.push(() => standardHandle.dispose())
+
+  // A subagent with chat preset must never be selected as a root companion target.
+  const chatSubagentHandle = await ctx.agents.create({
+    sessionId: SessionId('pet-preset-chat-subagent'),
+    meta: { parentSession: standardId, origin: 'subagent', agentPreset: 'chat' },
+    agentOptions: { provider: 'pet-route-test', model: 'pet-route-test' },
+  })
+  cleanups.push(() => chatSubagentHandle.dispose())
+
+  // 1. Only standard root agent exists -> feed/drink/sleep/gesture all fall back to sessionless null.
+  await expect(owner.recordPetFeeding({ petId: pet, treat: 'meal' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordPetFeeding({ petId: pet, treat: 'drink' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordPetFeeding({ petId: pet, sessionId: standardId, treat: 'drink' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordGesture({ petId: pet, gesture: 'petting' }, signal)).resolves.toBe(true)
+  await expect(owner.recordPetSleep(pet, standardId, generation, 1, true, signal)).resolves.toBe(true)
+  await expect(owner.recordPetGesture(pet, standardId, generation, 1, 'poke', signal)).resolves.toBe(true)
+  expect(recordPetInteraction.mock.calls.map(call => call.slice(0, 2))).toEqual([
+    [null, 'feed'],
+    [null, 'drink'],
+    [null, 'drink'],
+    [null, 'petting'],
+    [null, 'sleep'],
+    [null, 'poke'],
+  ])
+
+  // 2. When a live chat root exists alongside standard (with standard listed first), prefer chat root.
+  recordPetInteraction.mockClear()
+  const chatId = SessionId('pet-preset-chat-root')
+  const chatHandle = await ctx.agents.create({
+    sessionId: chatId,
+    meta: { agentPreset: 'chat' },
+    agentOptions: { provider: 'pet-route-test', model: 'pet-route-test' },
+  })
+  cleanups.push(() => chatHandle.dispose())
+
+  await expect(owner.recordPetFeeding({ petId: pet, treat: 'meal' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordPetFeeding({ petId: pet, treat: 'drink' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordGesture({ petId: pet, gesture: 'soothe' }, signal)).resolves.toBe(true)
+  await expect(owner.recordPetSleep(pet, standardId, generation, 2, false, signal)).resolves.toBe(true)
+  await expect(owner.recordPetGesture(pet, standardId, generation, 2, 'tickle', signal)).resolves.toBe(true)
+  expect(recordPetInteraction.mock.calls.map(call => call.slice(0, 2))).toEqual([
+    [chatId, 'feed'],
+    [chatId, 'drink'],
+    [chatId, 'soothe'],
+    [chatId, 'wake'],
+    [chatId, 'tickle'],
+  ])
+
+  // 3. After chat root is disposed, prefer a live super-agent root over standard.
+  await chatHandle.dispose()
+  recordPetInteraction.mockClear()
+  const superId = SessionId('pet-preset-super-root')
+  const superHandle = await ctx.agents.create({
+    sessionId: superId,
+    meta: { agentPreset: 'super-agent' },
+    agentOptions: { provider: 'pet-route-test', model: 'pet-route-test' },
+  })
+  cleanups.push(() => superHandle.dispose())
+
+  await expect(owner.recordPetFeeding({ petId: pet, treat: 'meal' }, undefined, undefined, undefined, signal)).resolves.toBe(true)
+  await expect(owner.recordGesture({ petId: pet, gesture: 'petting' }, signal)).resolves.toBe(true)
+  await expect(owner.recordPetSleep(pet, standardId, generation, 3, true, signal)).resolves.toBe(true)
+  expect(recordPetInteraction.mock.calls.map(call => call.slice(0, 2))).toEqual([
+    [superId, 'feed'],
+    [superId, 'petting'],
+    [superId, 'sleep'],
+  ])
+})

@@ -17,6 +17,15 @@ const ACTION_LABELS: Readonly<Record<BodyAction, LifeKey>> = {
   annoy: 'lifeAnnoy',
   calm: 'lifeCalm',
   reroll: 'lifeReroll',
+  feed: 'lifeFeed',
+  drink: 'lifeDrink',
+  rest: 'lifeRest',
+}
+
+const VITAL_DELTA_LABELS: Readonly<Record<string, LifeKey>> = {
+  satiety: 'lifeHunger',
+  hydration: 'lifeThirst',
+  sleepiness: 'lifeSleepiness',
 }
 
 /** Props accepted by {@link BodyActionFeedback}. */
@@ -61,15 +70,19 @@ export function BodyActionFeedback({ feedback, t, className }: BodyActionFeedbac
       {hasCapsules && (
         <div className={css.deltaRow}>
           {outcome.deltas.map((item) => {
-            const labelKey = stateLabels[item.key]
+            const vitalLabelKey = VITAL_DELTA_LABELS[item.key]
+            const labelKey = vitalLabelKey ?? stateLabels[item.key]
             const displayLabel = labelKey === undefined ? item.label : t(labelKey)
+            const formattedDelta = vitalLabelKey !== undefined
+              ? `${formatSignedBodyDelta(item.delta)}%`
+              : formatSignedBodyDelta(item.delta)
             return (
               <span
                 key={item.key}
                 className={css.deltaPill}
                 data-sign={item.delta > 0 ? 'up' : item.delta < 0 ? 'down' : 'flat'}
               >
-                {displayLabel} {formatSignedBodyDelta(item.delta)}
+                {displayLabel} {formattedDelta}
               </span>
             )
           })}

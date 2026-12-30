@@ -16,7 +16,7 @@ import { checkNoCredentialRetention } from '../src/growth-retention.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule } from '../src/life.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
-import { streamLifestyleChanges, waitForObserverChange } from '../src/remote-extra-ops.ts'
+import { lifestyleVisualFingerprint, streamLifestyleChanges, waitForObserverChange } from '../src/remote-extra-ops.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class IdleAdapter extends LlmAdapter {
@@ -344,6 +344,28 @@ it('pushes passive 60_000ms timer updates on watchLifestyle and watchExpression 
     unitAbort.abort(new Error('unit lifestyle closed'))
     await expect(unitAborted).rejects.toThrow('unit lifestyle closed')
     expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers + 1)
+
+    // lifestyleVisualFingerprint must match vitalReservePercent rounding (including .xx5 edges) and track config/stats
+    const fpBase = structuredClone(firstLife.value)
+    fpBase.body.physical.hunger = 0.255
+    const fpSameReserve = structuredClone(fpBase)
+    fpSameReserve.body.physical.hunger = 0.254
+    const fpNextReserve = structuredClone(fpBase)
+    fpNextReserve.body.physical.hunger = 0.256
+    expect(lifestyleVisualFingerprint(fpSameReserve)).toBe(lifestyleVisualFingerprint(fpBase))
+    expect(lifestyleVisualFingerprint(fpNextReserve)).not.toBe(lifestyleVisualFingerprint(fpBase))
+
+    const fpTreatChanged = structuredClone(fpBase)
+    fpTreatChanged.body.config.treatCount = (fpTreatChanged.body.config.treatCount ?? 0) + 1
+    expect(lifestyleVisualFingerprint(fpTreatChanged)).not.toBe(lifestyleVisualFingerprint(fpBase))
+
+    const fpExtraPromptChanged = structuredClone(fpBase)
+    fpExtraPromptChanged.body.config.extraPrompt = '今天特别开心'
+    expect(lifestyleVisualFingerprint(fpExtraPromptChanged)).not.toBe(lifestyleVisualFingerprint(fpBase))
+
+    const fpDisabled = structuredClone(fpBase)
+    fpDisabled.body.config.enabled = false
+    expect(lifestyleVisualFingerprint(fpDisabled)).not.toBe(lifestyleVisualFingerprint(fpBase))
   } finally {
     vi.useRealTimers()
   }

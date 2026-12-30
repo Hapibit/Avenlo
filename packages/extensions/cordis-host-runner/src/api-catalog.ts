@@ -890,7 +890,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: '@Remote async actBody(action: BodyAction, day: string, signal: AbortSignal): Promise<BodyActionOutcome>',
         description: '用户显式调整模拟状态；不推断用户情绪或健康。',
-        parameters: [{ name: 'action', description: '用户显式选择的模拟动作：安抚、惹怒、平复或重抽。' }, { name: 'day', description: '动作归属的本地日历日，格式 YYYY-MM-DD。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
+        parameters: [{ name: 'action', description: '用户显式选择的模拟动作：安抚、惹怒、平复、重抽或喂食/喝水/小憩。' }, { name: 'day', description: '动作归属的本地日历日，格式 YYYY-MM-DD。' }, { name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
         returns: '动作前后的模拟心情变化、衍生指标差值、亲密增量与拟人反馈短句。',
       },
       {
@@ -930,7 +930,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote async panicSilence(signal: AbortSignal): Promise<{ silent: boolean }>',
-        description: '拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `\'avenlo/panic-silent\'`。',
+        description: '拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `\'avenlo/panic-silent\'` 与 `\'avenlo/silent-changed\'`。',
         parameters: [{ name: 'signal', description: '排队及原子提交前的请求取消信号，已提交不回滚。' }],
         returns: '已成功落盘并生效的全局静默状态。',
       },
@@ -10659,11 +10659,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'BodyAction',
-    declaration: 'export type BodyAction = \'comfort\' | \'annoy\' | \'calm\' | \'reroll\';',
+    declaration: 'export type BodyAction = \'comfort\' | \'annoy\' | \'calm\' | \'reroll\' | \'feed\' | \'drink\' | \'rest\';',
   },
   {
     name: 'BodyActionOutcome',
-    declaration: 'export interface BodyActionOutcome {\n    readonly action: import(\'./body-state.ts\').BodyAction;\n    readonly moodLabelBefore: string;\n    readonly moodLabelAfter: string;\n    readonly deltas: readonly {\n        readonly key: string;\n        readonly label: string;\n        readonly delta: number;\n    }[];\n    readonly intimacyDelta: number;\n    readonly saturated: boolean;\n    readonly reactionLine: string;\n}',
+    declaration: 'export interface BodyActionOutcome {\n    readonly action: import(\'./body-state.ts\').BodyAction;\n    readonly moodLabelBefore: string;\n    readonly moodLabelAfter: string;\n    readonly deltas: readonly {\n        readonly key: string;\n        readonly label: string;\n        readonly delta: number;\n        readonly before?: number;\n        readonly after?: number;\n    }[];\n    readonly intimacyDelta: number;\n    readonly saturated: boolean;\n    readonly reactionLine: string;\n}',
   },
   {
     name: 'BodyMetric',
@@ -11087,7 +11087,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CompanionLifeHeroSnapshot',
-    declaration: 'export interface CompanionLifeHeroSnapshot {\n    readonly name: string;\n    readonly silent: boolean;\n    readonly moodLabel: string;\n    readonly vitals: {\n        readonly hunger: number;\n        readonly thirst: number;\n        readonly sleepiness: number;\n        readonly label: string;\n    };\n    readonly ambientNow: CompanionAmbientNow;\n    readonly recentPetMoment?: CompanionRecentPetMoment;\n    readonly relationship: CompanionRelationshipSummary;\n    readonly autoScheduleEnabled: boolean;\n    readonly diaryHour: number;\n    readonly vibePreset: CompanionVibePreset;\n    readonly teachingStyle: CompanionTeachingStyle;\n    readonly recentLearningHighlights?: readonly CompanionLearningHighlight[];\n    readonly latestDiary?: CompanionHeroLatestDiary;\n    readonly diaryCount: number;\n    readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus;\n}',
+    declaration: 'export interface CompanionLifeHeroSnapshot {\n    readonly name: string;\n    readonly silent: boolean;\n    readonly moodLabel: string;\n    readonly vitals: {\n        readonly hunger: number;\n        readonly thirst: number;\n        readonly sleepiness: number;\n        readonly label: string;\n    };\n    readonly ambientNow: CompanionAmbientNow;\n    readonly recentPetMoment?: CompanionRecentPetMoment;\n    readonly relationship: CompanionRelationshipSummary;\n    readonly autoScheduleEnabled: boolean;\n    readonly diaryHour: number;\n    readonly vibePreset: CompanionVibePreset;\n    readonly teachingStyle: CompanionTeachingStyle;\n    readonly recentLearningHighlights?: readonly CompanionLearningHighlight[];\n    readonly latestDiary?: CompanionHeroLatestDiary;\n    readonly diaryCount: number;\n    readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus;\n    readonly bodyEnabled?: boolean;\n    readonly moodEnabled?: boolean;\n}',
   },
   {
     name: 'CompanionLifeSchedulerReason',

@@ -262,7 +262,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .meter[data-tone="green"] { --meter-fill: var(--avenlo-hue-jade); }
 .meter[data-tone="orange"] { --meter-fill: var(--avenlo-hue-tangerine); }
 .meter[data-tone="pink"] { --meter-fill: var(--avenlo-hue-blush); }
-.meter[data-tone="slate"] { --meter-fill: var(--avenlo-hue-iris); }
 .meter[data-tone="violet"] { --meter-fill: var(--avenlo-hue-violet); }
 .meter[data-tone="blue"] { --meter-fill: var(--avenlo-hue-sky); }
 .meter[data-metric="valence"] { --meter-fill: var(--avenlo-hue-tangerine); }
@@ -271,6 +270,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .meter[data-metric="dopamine"],
 .meter[data-vital="hydration"] { --meter-fill: var(--dsw-alias-state-business-primary); }
 .meter[data-vital="energy"] { --meter-fill: var(--avenlo-hue-violet); }
+.meter[data-tone="slate"] { --meter-fill: var(--avenlo-hue-iris); }
 .meter[data-tone="amber"] { --meter-fill: var(--avenlo-hue-amber); }
 .meter[data-tone="rose"] { --meter-fill: var(--dsw-alias-state-error-primary); }
 

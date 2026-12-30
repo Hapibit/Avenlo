@@ -239,12 +239,14 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
   } = props
 
   const [refreshSpin, setRefreshSpin] = useState(false)
+  const [manualRefreshKey, setManualRefreshKey] = useState(0)
   const refreshTimer = useRef<number | null>(null)
   useEffect(() => () => {
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
   }, [])
   const triggerRefresh = useCallback((): void => {
     onBumpRevision()
+    setManualRefreshKey(value => value + 1)
     setRefreshSpin(true)
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
     refreshTimer.current = window.setTimeout(() => { setRefreshSpin(false); refreshTimer.current = null }, 540)
@@ -738,7 +740,8 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             aria-labelledby={`${tabId}-lifestyle`} data-nav-dir={tab === 'lifestyle' ? tabNavDir : undefined}>
             {(tab === 'lifestyle' || visitedTabs.has('lifestyle')) && (
               <LazyCompanionLifestyle active={tab === 'lifestyle' && data !== undefined} useResource={useResource} t={t} locale={activeLocale}
-                refreshKey={revision} requestedTab={lifestyleRequest}
+                refreshKey={manualRefreshKey}
+                requestedTab={lifestyleRequest}
                 {...hasQq ? { onOpenQq: onOpenQqTab } : {}}
                 {...heroMilestones === undefined ? {} : { milestones: heroMilestones }}
                 {...actionSessionId !== undefined ? { actionSessionId } : {}}

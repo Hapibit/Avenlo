@@ -112,7 +112,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const [cycleOpen, setCycleOpen] = useState(false)
   const [notesOpen, setNotesOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [careOpen, setCareOpen] = useState(false)
+  const [careOpen, setCareOpen] = useState(true)
   const [intimacyDragging, setIntimacyDragging] = useState(false)
   const [bodyFeedback, setBodyFeedback] = useState<BodyActionFeedbackState | null>(null)
   const edit = useCallback(<K extends keyof BodyUpdate>(key: K, value: BodyUpdate[K]) => {
@@ -134,7 +134,15 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   }, [body, onMonthChange])
   const handleBodyActionClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const action = event.currentTarget.dataset.bodyAction
-    if (action !== 'comfort' && action !== 'annoy' && action !== 'calm' && action !== 'reroll') return
+    if (
+      action !== 'comfort'
+      && action !== 'annoy'
+      && action !== 'calm'
+      && action !== 'reroll'
+      && action !== 'feed'
+      && action !== 'drink'
+      && action !== 'rest'
+    ) return
     run(async (signal) => {
       const raw: unknown = await onBodyAction(action, signal)
       if (signal.aborted) return
@@ -154,11 +162,11 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const config = { ...body.config, ...draft }
   const dirtyCount = Object.keys(effectiveDraft).length
   const isDirty = dirtyCount > 0
-  const moodCardVisible = body.moodEnabled !== false
+  const moodEnabled = body.moodEnabled !== false
   const hasCycleStart = body.config.cycleStart.trim().length > 0
   const interactionStats = formatBodyInteractionStats(body.config, locale)
   const calendarOffset = new Date(`${body.month}-01T00:00:00Z`).getUTCDay()
-  const detailMetricCount = body.neurotransmitters.length + body.state.length + (body.hormones ? 3 : 0)
+  const detailMetricCount = (moodEnabled ? body.neurotransmitters.length + body.state.length : 0) + (body.hormones ? 3 : 0)
   const cycleFields = <div className={css.fields}>
     <TextField label={t('lifeCycleStart')} type="date" value={config.cycleStart} disabled={disabled} onChange={handleCycleStartChange} />
     <NumberField label={t('lifeCycleDays')} min={20} max={45} value={config.cycleDays} disabled={disabled} onChange={handleCycleDaysChange} />
@@ -193,17 +201,18 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const hydrationPercent = vitalReservePercent(body.physical.thirst)
   const vitalEnergyPercent = vitalReservePercent(body.physical.sleepiness)
   const vitalMeterClass = `${bodyCss.meterRow ?? ''} ${bodyCss.vitalMeter ?? ''}`.trim()
+  const bodyActionsPaused = !body.config.enabled
   return <div className={`${css.stack ?? ''} ${bodyCss.bodyRoot ?? ''}`.trim()}>
-    {moodCardVisible && <HomeCard title={t('lifeBodyCardTitle')}>
+    <HomeCard title={t('lifeBodyCardTitle')}>
       <div className={css.currentState}>
-        <div className={css.emotionTags}>{(
+        {moodEnabled && <div className={css.emotionTags}>{(
           body.moodLabel === undefined
             ? body.emotionCandidates
             : [...new Set([body.moodLabel, ...body.emotionCandidates].map(item => item.trim()).filter(Boolean))].slice(0, 3)
         ).map((label) => {
           const { tone, mood } = emotionTone(label)
           return <Tag key={label} className={css[mood]} tone={tone}>{label}</Tag>
-        })}</div>
+        })}</div>}
         <div className={css.bodyMetaStrip}>
           <span className={css.statusPill} data-sleeping={body.physical.sleeping ? 'true' : 'false'}>
             <time dateTime={body.day}>{body.day}</time>
@@ -216,7 +225,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         </div>
       </div>
       {displayNote && <p className={css.stateNote}>{displayNote}</p>}
-      {!body.config.enabled && <p className={insights.bodyPauseBanner}>{tp(locale, 'bodyCycleDisabledNotice')}</p>}
+      {bodyActionsPaused && <p className={insights.bodyPauseBanner}>{tp(locale, 'bodyCycleDisabledNotice')}</p>}
       {interactionStats.length > 0 && (
         <div className={insights.interactionStatsStrip} data-body-interaction-stats="true">
           <span className={insights.interactionStatsTitle}>{tp(locale, 'bodyInteractionStatsLabel')}</span>
@@ -253,8 +262,23 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
             className={vitalMeterClass}
           />
         </div>
+        <fieldset className={`${css.bodyCareGrid ?? ''} ${bodyCss.vitalsCareRow ?? ''}`.trim()} aria-label={t('lifePhysicalGroup')}>
+          {([['feed', 'lifeFeed'], ['drink', 'lifeDrink'], ['rest', 'lifeRest']] as const).map(([action, label]) => (
+            <Button
+              key={action}
+              variant="outline"
+              className={css.careBtn}
+              disabled={disabled || bodyActionsPaused}
+              title={bodyActionsPaused ? tp(locale, 'bodyActionsNeedEnabled') : undefined}
+              data-body-action={action}
+              onClick={handleBodyActionClick}
+            >
+              {t(label)}
+            </Button>
+          ))}
+        </fieldset>
       </div>
-      {body.derived.length > 0 && (
+      {moodEnabled && body.derived.length > 0 && (
         <div className={bodyCss.sectionZone}>
           <h3 className={bodyCss.sectionHeading}>{t('lifeDerivedGroup')}</h3>
           <div className={bodyCss.derivedGrid}>
@@ -291,7 +315,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </div>
         </div>
       )}
-      <div className={bodyCss.actionsZone}>
+      {moodEnabled && <div className={bodyCss.actionsZone}>
         <AnimatedDisclosure
           label={t('lifeBodyActions')}
           summaryClassName={bodyCss.disclosureTrigger ?? ''}
@@ -301,7 +325,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         >
           <fieldset className={`${css.bodyCareGrid ?? ''} ${bodyCss.careGrid ?? ''}`.trim()} aria-label={t('lifeBodyActions')}>
             {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => {
-              const bodyActionsPaused = !body.config.enabled
               const rerollNeedsCycle = action === 'reroll' && !hasCycleStart
               const actionDisabled = disabled || bodyActionsPaused || rerollNeedsCycle
               const actionTitle = bodyActionsPaused
@@ -325,7 +348,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
             })}
           </fieldset>
         </AnimatedDisclosure>
-      </div>
+      </div>}
       <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.bodyActionFeedback} />
       {detailMetricCount > 0 && (
         <section className={bodyCss.detailsFooter} aria-label={t('lifeStateDetails')}>
@@ -338,35 +361,39 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
             contentClassName={bodyCss.detailsContent ?? ''}
           >
             <div className={bodyCss.detailsGrid}>
-              <div className={bodyCss.detailsCol}>
-                <div>
-                  <h3 className={bodyCss.detailsGroupTitle}>{t('lifeNeuroGroup')}</h3>
-                  {body.neurotransmitters.map(metric => (
-                    <Meter
-                      key={metric.key}
-                      metricKey={metric.key}
-                      label={metric.label}
-                      value={metric.value}
-                      tone={metricTones[metric.key]}
-                      className={bodyCss.meterRow}
-                    />
-                  ))}
+              {moodEnabled && body.neurotransmitters.length > 0 && (
+                <div className={bodyCss.detailsCol}>
+                  <div>
+                    <h3 className={bodyCss.detailsGroupTitle}>{t('lifeNeuroGroup')}</h3>
+                    {body.neurotransmitters.map(metric => (
+                      <Meter
+                        key={metric.key}
+                        metricKey={metric.key}
+                        label={metric.label}
+                        value={metric.value}
+                        tone={metricTones[metric.key]}
+                        className={bodyCss.meterRow}
+                      />
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
               <div className={bodyCss.detailsCol}>
-                <div>
-                  <h3 className={bodyCss.detailsGroupTitle}>{t('lifeEmotionDetails')}</h3>
-                  {body.state.map(metric => (
-                    <Meter
-                      key={metric.key}
-                      metricKey={metric.key}
-                      label={metric.label}
-                      value={metric.value}
-                      tone={metricTones[metric.key]}
-                      className={bodyCss.meterRow}
-                    />
-                  ))}
-                </div>
+                {moodEnabled && body.state.length > 0 && (
+                  <div>
+                    <h3 className={bodyCss.detailsGroupTitle}>{t('lifeEmotionDetails')}</h3>
+                    {body.state.map(metric => (
+                      <Meter
+                        key={metric.key}
+                        metricKey={metric.key}
+                        label={metric.label}
+                        value={metric.value}
+                        tone={metricTones[metric.key]}
+                        className={bodyCss.meterRow}
+                      />
+                    ))}
+                  </div>
+                )}
                 {body.hormones && (
                   <div className={bodyCss.hormoneSubGroup}>
                     <h3 className={bodyCss.detailsGroupTitle}>{t('lifeHormones')}</h3>
@@ -380,7 +407,7 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </AnimatedDisclosure>
         </section>
       )}
-    </HomeCard>}
+    </HomeCard>
     <HomeCard
       title={t('lifeBodySettings')}
       extra={isDirty ? <span className={homeCss.unsavedMark} role="img" aria-label={t('lifeUnsavedChanges')} /> : undefined}

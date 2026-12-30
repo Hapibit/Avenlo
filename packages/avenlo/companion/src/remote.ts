@@ -356,7 +356,7 @@ export class CompanionUiRemote extends TypertRemoteService {
   }
 
   /** 用户显式调整模拟状态；不推断用户情绪或健康。
-   * @param action - 用户显式选择的模拟动作：安抚、惹怒、平复或重抽。
+   * @param action - 用户显式选择的模拟动作：安抚、惹怒、平复、重抽或喂食/喝水/小憩。
    * @param day - 动作归属的本地日历日，格式 YYYY-MM-DD。
    * @param signal - 排队及原子提交前的请求取消信号，已提交不回滚。
    * @returns 动作前后的模拟心情变化、衍生指标差值、亲密增量与拟人反馈短句。
@@ -367,7 +367,9 @@ export class CompanionUiRemote extends TypertRemoteService {
     const combined = this.globalControl(signal)
     const outcome = await this.store.actBody(action, day, combined)
     this.publish()
-    if (action !== 'reroll') {
+    if (action === 'feed' || action === 'drink' || action === 'rest') {
+      emitCompanionUpdated(this.ctx, 'vitals')
+    } else if (action !== 'reroll') {
       emitCompanionUpdated(this.ctx, 'mood')
     }
     return outcome
@@ -466,7 +468,7 @@ export class CompanionUiRemote extends TypertRemoteService {
   }
 
   /**
-   * 拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `'avenlo/panic-silent'`。
+   * 拥有者触发全局防社死总闸：原子落盘静默状态、刷新搭子投影并同步广播 `'avenlo/panic-silent'` 与 `'avenlo/silent-changed'`。
    * @param signal - 排队及原子提交前的请求取消信号，已提交不回滚。
    * @returns 已成功落盘并生效的全局静默状态。
    */
@@ -476,8 +478,10 @@ export class CompanionUiRemote extends TypertRemoteService {
     const combined = this.globalControl(signal)
     await this.store.setSilent(true, combined)
     this.publish()
-    this.ctx.emit('avenlo/panic-silent', true)
-    return { silent: this.store.silent() }
+    const committed = this.store.silent()
+    this.ctx.emit('avenlo/panic-silent', committed)
+    this.ctx.emit('avenlo/silent-changed', committed)
+    return { silent: committed }
   }
 
   private async commitGrowthEnabled(enabled: boolean, combined: AbortSignal): Promise<{ enabled: boolean }> {

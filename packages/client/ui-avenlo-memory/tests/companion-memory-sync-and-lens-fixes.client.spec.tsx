@@ -7,6 +7,7 @@ import type { MemoryId, MemoryOwnerCommand, MemoryRecord, MemoryScope } from '@d
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { BodyActionFeedback } from '../src/client/BodyActionFeedback.tsx'
+import { CompanionLifeHero } from '../src/client/CompanionLifeHero.tsx'
 import { CompanionPage, type CompanionPageProps } from '../src/client/CompanionPage.tsx'
 import { CompanionPromises } from '../src/client/CompanionPromises.tsx'
 import { CompanionSummary } from '../src/client/CompanionSummary.tsx'
@@ -15,9 +16,10 @@ import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.ts
 import { MemoryRecordRow } from '../src/client/MemoryRecordRow.tsx'
 import { MemoryToolChip } from '../src/client/MemoryToolChip.tsx'
 import { NS, zh } from '../src/client/locales.ts'
+import { personaUiZh } from '../src/client/companion-persona-locales.ts'
 import { lifeEn, lifeZh, type LifeKey } from '../src/client/lifestyle-locales.ts'
 import { createLiveExpressionTracker } from '../src/client/mount-helpers.ts'
-import { useCompanionVitalsPoll } from '../src/client/useCompanionVitalsPoll.ts'
+import { mergeLiveHeroTelemetry, useCompanionVitalsPoll } from '../src/client/useCompanionVitalsPoll.ts'
 import { bindOwnerCorrectWithIntent } from '../src/client/v4-actions.ts'
 import type { CompanionLifeHeroSnapshot, CompanionPageView, MemoryPageView } from '../src/client/types.ts'
 import { lifestyleFixture } from './lifestyle-fixture.ts'
@@ -197,6 +199,157 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
     expect(enView.container.textContent).toContain(`${lifeEn.lifeEnergy} +6`)
     expect(enView.container.textContent).toContain(`${lifeEn.lifeValence} +8`)
     expect(enView.container.textContent).toContain('自定义 -2')
+    enView.unmount()
+
+    const vitalFeedback = {
+      kind: 'outcome' as const,
+      outcome: {
+        action: 'feed' as const,
+        moodLabelBefore: '微饿',
+        moodLabelAfter: '满足',
+        deltas: [
+          { key: 'satiety', label: 'satiety', delta: 35 },
+          { key: 'hydration', label: 'hydration', delta: 20 },
+          { key: 'sleepiness', label: 'sleepiness', delta: 15 },
+          { key: 'energy', label: 'energy', delta: 5 },
+        ],
+        intimacyDelta: 1,
+        saturated: false,
+        reactionLine: '吃得好开心！',
+      },
+    }
+    const vitalZhView = render(<BodyActionFeedback feedback={vitalFeedback} t={tLifeZh} />)
+    expect(vitalZhView.container.textContent).toContain(`${lifeZh.lifeHunger} +35%`)
+    expect(vitalZhView.container.textContent).toContain(`${lifeZh.lifeThirst} +20%`)
+    expect(vitalZhView.container.textContent).toContain(`${lifeZh.lifeSleepiness} +15%`)
+    expect(vitalZhView.container.textContent).toContain(`${lifeZh.lifeEnergy} +5`)
+    vitalZhView.unmount()
+
+    const vitalEnView = render(<BodyActionFeedback feedback={vitalFeedback} t={tLifeEn} />)
+    expect(vitalEnView.container.textContent).toContain(`${lifeEn.lifeHunger} +35%`)
+    expect(vitalEnView.container.textContent).toContain(`${lifeEn.lifeThirst} +20%`)
+    expect(vitalEnView.container.textContent).toContain(`${lifeEn.lifeSleepiness} +15%`)
+    expect(vitalEnView.container.textContent).toContain(`${lifeEn.lifeEnergy} +5`)
+    vitalEnView.unmount()
+
+    const voidRestView = render(<BodyActionFeedback feedback={{ kind: 'void', action: 'rest' }} t={tLifeZh} />)
+    expect(voidRestView.container.textContent).toContain(lifeZh.lifeRest)
+    expect(voidRestView.container.textContent).toContain(lifeZh.lifeSaved)
+  })
+
+  it('propagates recentPetMoment, ambientNow, recentLearningHighlights, name, diaryHour, and milestone achieved transitions in mergeLiveHeroTelemetry', () => {
+    const base = makeHeroSnapshot({
+      name: '小满',
+      diaryHour: 22,
+      relationship: {
+        stageId: 'partner',
+        stageLabel: '并肩搭子',
+        toneHint: '自然',
+        score: 0.6,
+        progressPercent: 60,
+        companionDays: 10,
+        promisesKept: 2,
+        milestones: [
+          { id: 'm-1', title: '第一次约定', detail: '兑现承诺', achieved: false },
+        ],
+      },
+    })
+
+    // Identical telemetry returns previous reference unchanged
+    expect(mergeLiveHeroTelemetry(base, structuredClone(base))).toBe(base)
+
+    const updated = makeHeroSnapshot({
+      name: '小满·新名',
+      diaryHour: 23,
+      ambientNow: {
+        simulated: true,
+        activity: '窗边小憩',
+        location: '阳台',
+        start: '14:00',
+        end: '15:00',
+        resting: 'nap',
+        summary: '窗边小憩 · 阳台',
+        duePromises: [],
+        timeline: [{ title: '窗边小憩', start: '14:00', end: '15:00', kind: 'rest', active: true }],
+      },
+      recentPetMoment: {
+        kind: 'feed',
+        at: 1000,
+        expiresAt: 601_000,
+        summary: '刚吃过小零食，心情很满足',
+      },
+      recentLearningHighlights: [
+        { topic: '快速排序', kind: 'aha', at: 2000 },
+      ],
+      relationship: {
+        ...base.relationship,
+        milestones: [
+          { id: 'm-1', title: '第一次约定', detail: '兑现承诺', achieved: true, achievedAt: 3000 },
+        ],
+      },
+      // Local preference edits in base should stay preserved
+      vibePreset: 'chatty-clingy',
+      autoScheduleEnabled: false,
+    })
+
+    const merged = mergeLiveHeroTelemetry(base, updated)
+    expect(merged).not.toBe(base)
+    expect(merged.name).toBe('小满·新名')
+    expect(merged.diaryHour).toBe(23)
+    expect(merged.ambientNow.activity).toBe('窗边小憩')
+    expect(merged.recentPetMoment?.summary).toBe('刚吃过小零食，心情很满足')
+    expect(merged.recentLearningHighlights?.[0]?.topic).toBe('快速排序')
+    expect(merged.relationship.milestones[0]?.achieved).toBe(true)
+    expect(merged.relationship.milestones[0]?.achievedAt).toBe(3000)
+    // Preserves local preference fields from base
+    expect(merged.vibePreset).toBe(base.vibePreset)
+    expect(merged.autoScheduleEnabled).toBe(base.autoScheduleEnabled)
+
+    // Deleting the last diary (diaryCount -> 0, latestDiary omitted) clears previous latestDiary
+    const withDiary = makeHeroSnapshot({
+      diaryCount: 1,
+      latestDiary: { id: 'd-1', date: '2026-11-12', snippet: '旧日记', moodLabel: '平静', createdAt: 1000 },
+    })
+    const afterDelete = mergeLiveHeroTelemetry(withDiary, makeHeroSnapshot({ diaryCount: 0 }))
+    expect(afterDelete.diaryCount).toBe(0)
+    expect(afterDelete.latestDiary).toBeUndefined()
+  })
+
+  it('disables Hero comfort/annoy/calm buttons when bodyEnabled or moodEnabled is false', async () => {
+    const actBody = vi.fn(async () => {})
+    const view = render(
+      <CompanionLifeHero
+        t={tZh}
+        persona={basePersona}
+        current={makeCurrentSnapshot()}
+        initialSnapshot={makeHeroSnapshot({ bodyEnabled: false, moodEnabled: true })}
+        actions={{ actBody }}
+      />,
+    )
+    const group = screen.getByRole('group', { name: zh.lifeBodyActions })
+    for (const label of [zh.lifeComfort, zh.lifeAnnoy, zh.lifeCalm] as const) {
+      const btn = within(group).getByRole('button', { name: label })
+      expect(btn).toHaveProperty('disabled', true)
+      expect(btn.getAttribute('title')).toBe(personaUiZh.bodyActionsNeedEnabled)
+      await act(async () => { fireEvent.click(btn) })
+    }
+    expect(actBody).not.toHaveBeenCalled()
+
+    view.rerender(
+      <CompanionLifeHero
+        t={tZh}
+        persona={basePersona}
+        current={{ ...makeCurrentSnapshot(), moodEnabled: false }}
+        initialSnapshot={makeHeroSnapshot({ bodyEnabled: true, moodEnabled: false })}
+        actions={{ actBody }}
+      />,
+    )
+    for (const label of [zh.lifeComfort, zh.lifeAnnoy, zh.lifeCalm] as const) {
+      const btn = within(screen.getByRole('group', { name: zh.lifeBodyActions })).getByRole('button', { name: label })
+      expect(btn).toHaveProperty('disabled', true)
+      expect(btn.getAttribute('title')).toBe(personaUiZh.bodyMoodActionsNeedEnabled)
+    }
+    expect(actBody).not.toHaveBeenCalled()
   })
 
   it('recovers from null snapshot in useCompanionVitalsPoll and merges diary/relationship/scheduler updates', async () => {

@@ -55,6 +55,59 @@ it('closes the upstream lifestyle iterator on abort without publishing an error 
   expect(closed).toBe(true)
 })
 
+it('reconnects lifestyleResourceProvider cleanly on transient stream drop without changing address and stops on abort', async () => {
+  vi.useFakeTimers()
+  try {
+    const first = lifestyleFixture()
+    const second = lifestyleFixture()
+    second.body.physical.hunger = 0.1
+    let attempt = 0
+    const watchLifestyle = vi.fn((_day: string, _month: string, _signal?: AbortSignal) => {
+      attempt += 1
+      if (attempt === 1) {
+        return lifestyleStream((async function* () {
+          yield first
+          throw new Error('transient ws drop')
+        })())
+      }
+      return lifestyleStream((async function* () {
+        yield second
+      })())
+    })
+    const controller = new AbortController()
+    const frames: unknown[] = []
+    const consuming = (async () => {
+      for await (const frame of lifestyleResourceProvider({ watchLifestyle }).open(
+        lifestyleAddress('2026-11-13', '2026-11', 0),
+        { signal: controller.signal },
+      )) {
+        frames.push(frame)
+      }
+    })()
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    await consuming
+    expect(watchLifestyle).toHaveBeenCalledTimes(2)
+    expect(frames).toEqual([{ ok: true, value: first }, { ok: true, value: second }])
+
+    // Initial open failure yields failure immediately without looping
+    const initialFail = vi.fn(() => lifestyleStream((async function* () {
+      throw new Error('initial open failed')
+    })()))
+    const failedFrames: unknown[] = []
+    for await (const frame of lifestyleResourceProvider({ watchLifestyle: initialFail }).open(
+      lifestyleAddress('2026-11-13', '2026-11', 0),
+      { signal: new AbortController().signal },
+    )) {
+      failedFrames.push(frame)
+    }
+    expect(initialFail).toHaveBeenCalledTimes(1)
+    expect(failedFrames).toMatchObject([{ ok: false }])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('preserves authoritative undo metadata in the Client resource frame', async () => {
   const f = fixture()
   f.page.evolutions = [{ id: 'change-on-older-page', kind: 'replace', at: '2026-11-12T00:00:00Z', oldIds: [], newIds: [], before: [], guards: [], summary: '已撤销记录', undone: true }]

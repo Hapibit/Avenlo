@@ -140,7 +140,6 @@ it('forwards body edits, body actions and life commands with the original abort 
   fireEvent.change(screen.getByRole('spinbutton', { name: '周期天数' }), { target: { value: '30' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存身体设置' })) })
   expect(f.updateBody).toHaveBeenCalledWith({ cycleDays: 30 }, expect.any(AbortSignal))
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   expect(f.actBody).toHaveBeenCalledWith('comfort', '2026-11-13', expect.any(AbortSignal))
   fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
@@ -162,7 +161,6 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
     expect(screen.getByRole('spinbutton', { name: '周期天数' })).toHaveProperty('value', '30')
   } else if (kind === 'action') {
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   } else {
     fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
@@ -176,7 +174,7 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
 })
 
-it('changes month and refreshes by revising the resource address', async () => {
+it('changes month via resource address while keeping the live stream stable across body actions', async () => {
   const f = fixture()
   render(<CompanionLifestyle {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
@@ -184,10 +182,11 @@ it('changes month and refreshes by revising the resource address', async () => {
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/0')
   expect(screen.getByText('2026-10')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
+  const meterBefore = screen.getByRole('meter', { name: zh.lifeHunger })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '平静一下' })) })
   expect(f.actBody).toHaveBeenCalledWith('calm', '2026-11-13', expect.any(AbortSignal))
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/1')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/0')
+  expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBe(meterBefore)
 })
 
 it('releases old resource streams on month change and unmount using a cancellable framework-hook fixture', async () => {
@@ -309,7 +308,6 @@ it('forwards CompanionBodyActionOutcome inline in CompanionLifestyle and degrade
 
   const view = render(<CompanionLifestyle {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort })) })
   const outcomeBar = view.container.querySelector('[data-body-feedback="comfort"]')
   expect(outcomeBar?.getAttribute('aria-live')).toBe('polite')
@@ -388,7 +386,7 @@ it('preserves free-form NumberField drafts during partial typing and enables hal
   expect(screen.getByRole('button', { name: zh.lifeSaveSchedule })).toHaveProperty('disabled', true)
 })
 
-it('reloads lifestyle resource when refreshKey changes and focuses requestedTab on token increments', async () => {
+it('keeps lifestyle stream address stable across refreshKey and actBody while focusing requestedTab on token increments', async () => {
   const f = fixture()
   const view = render(
     <CompanionLifestyle
@@ -401,7 +399,7 @@ it('reloads lifestyle resource when refreshKey changes and focuses requestedTab 
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
 
-  // Switch manually to body sub-tab, then bump refreshKey without changing requestedTab token -> keeps body sub-tab
+  // Switch manually to body sub-tab, then bump refreshKey without changing requestedTab token -> keeps body sub-tab and stream address
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow }).getAttribute('aria-selected')).toBe('true')
 
@@ -412,15 +410,14 @@ it('reloads lifestyle resource when refreshKey changes and focuses requestedTab 
       requestedTab={{ tab: 'life', token: 1 }}
     />,
   )
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow }).getAttribute('aria-selected')).toBe('true')
 
-  // Internal refresh adds on top of refreshKey
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.lifeBodyActions) }))
+  // Body quick actions keep the watchLifestyle stream alive without address churn
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '平静一下' })) })
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/2')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
 
-  // Bumping requestedTab.token re-focuses the requested 'life' sub-tab
+  // Bumping requestedTab.token re-focuses the requested 'life' sub-tab without tearing down the stream
   view.rerender(
     <CompanionLifestyle
       {...f.props}
@@ -428,8 +425,56 @@ it('reloads lifestyle resource when refreshKey changes and focuses requestedTab 
       requestedTab={{ tab: 'life', token: 2 }}
     />,
   )
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/3')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
+})
+
+it('triggers feed/drink/rest vitals care, keeps Meter DOM mounted across actBody, 60s wait, and month loading transitions', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date(2026, 10, 13, 12, 0, 0))
+  const value = lifestyleFixture()
+  const addresses: string[] = []
+  let monthLoading = false
+  const actBody = vi.fn(async (_action: BodyAction, _day: string, _signal: AbortSignal) => {})
+  const useResource = ((address: string) => {
+    addresses.push(address)
+    if (monthLoading) return { status: 'loading', value: undefined, failure: undefined }
+    const month = address.split('/')[4] ?? '2026-11'
+    return { status: 'live', value: { ...value, body: { ...value.body, month } }, failure: undefined }
+  }) as Props['useResource']
+
+  const view = render(
+    <CompanionLifestyle
+      t={translate}
+      useResource={useResource}
+      companionActions={{ actBody }}
+    />,
+  )
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
+  const satietyMeter = screen.getByRole('meter', { name: zh.lifeHunger })
+
+  for (const [label, action] of [
+    [zh.lifeFeed, 'feed'],
+    [zh.lifeDrink, 'drink'],
+    [zh.lifeRest, 'rest'],
+  ] as const) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })) })
+    expect(actBody).toHaveBeenLastCalledWith(action, '2026-11-13', expect.any(AbortSignal))
+    expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBe(satietyMeter)
+  }
+
+  // No 60s fallback timer tears down the lifestyle stream or remounts meters
+  await act(async () => { await vi.advanceTimersByTimeAsync(125_000) })
+  expect(addresses.every(addr => addr === 'dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')).toBe(true)
+  expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBe(satietyMeter)
+
+  // Stale-while-revalidate keeps meters mounted without blank flash during month switch loading
+  fireEvent.click(screen.getByText(zh.lifeCycleDetails))
+  monthLoading = true
+  fireEvent.click(screen.getByRole('button', { name: '上一月' }))
+  expect(addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/0')
+  expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBe(satietyMeter)
+  view.unmount()
 })
 
 it('reports hasScheduler=false to LifePane and SchedulePane when configureAutoSchedule is undefined', () => {

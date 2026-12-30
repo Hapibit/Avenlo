@@ -148,6 +148,9 @@ it('denies explicit Pet actions from a child or absent Session and honors cancel
   const child = await h.ctx.agents.create({
     sessionId: SessionId('body-pet-child'), agentOptions: { provider: 'mock', model: 'mock' }, meta: { origin: 'subagent', parentSession: h.a.session.id },
   })
+  const standardRoot = await h.ctx.agents.create({
+    sessionId: SessionId('body-pet-standard-root'), agentOptions: { provider: 'mock', model: 'mock' }, meta: { agentPreset: 'standard' },
+  })
   const before = await h.files()
   try {
     await expect(service.recordPetInteraction(child.agent.session.id, 'feed', signal)).resolves.toBe(false)
@@ -156,7 +159,12 @@ it('denies explicit Pet actions from a child or absent Session and honors cancel
     control.abort(new Error('cancelled Pet action'))
     await expect(service.recordPetInteraction(h.a.session.id, 'feed', control.signal)).rejects.toThrow('cancelled Pet action')
     expect(await h.files()).toEqual(before)
+    // Live standard (unattached) root session must still commit desktop pet feed/drink/sleep cleanly
+    const beforeHunger = service.snapshot().vitals!.current.hunger
+    await expect(service.recordPetInteraction(standardRoot.agent.session.id, 'feed', signal)).resolves.toBe(true)
+    expect(service.snapshot().vitals!.current.hunger).toBeLessThan(beforeHunger)
   } finally {
+    await standardRoot.dispose()
     await child.dispose()
   }
 })

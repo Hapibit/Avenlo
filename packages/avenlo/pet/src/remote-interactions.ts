@@ -1,5 +1,6 @@
 /** Companion posture lookup, tactile/feeding interactions, and proactive settings helpers for `PetUiRemote`. */
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import { asRecord as record, debugPetOptionalError, readOptionalService } from './ephemeral-chat.ts'
@@ -114,12 +115,44 @@ function recordRecentInteraction(
   recentInteractions.set(String(petId), { kind, summary, at: Date.now() })
 }
 
-function resolveValidatedRootSession(ctx: Context, sessionId: SessionId | null): boolean {
-  if (sessionId === null) return true
+const COMPANION_ATTACHED_PRESETS: ReadonlySet<string> = new Set(['chat', 'super-agent'])
+
+function readAgentPreset(agent: Agent): string | undefined {
+  const header = (agent.session as { header?: { agentPreset?: unknown } } | undefined)?.header
+  return typeof header?.agentPreset === 'string' ? header.agentPreset : undefined
+}
+
+/**
+ * Resolve the preferred companion-attached live root session ID for pet interactions.
+ * Matches `avenloCompanion`'s session attachment rule (`agentPreset === 'chat' || agentPreset === 'super-agent'`),
+ * returning `null` (sessionless) instead of picking an unattached preset such as `standard`.
+ *
+ * @param agents - Optional live agent registry from the Host context.
+ * @returns First live root session ID using a companion-attached preset, or `null` for sessionless delivery.
+ */
+export function resolveCompanionPetSessionId(agents: Parameters<typeof listLiveRootAgents>[0]): SessionId | null {
+  const companionRoot = listLiveRootAgents(agents).find((agent) => {
+    const preset = readAgentPreset(agent)
+    return preset !== undefined && COMPANION_ATTACHED_PRESETS.has(preset)
+  })
+  return companionRoot?.session.id ?? null
+}
+
+type ValidatedInteractionSession =
+  | { readonly valid: true; readonly sessionId: SessionId | null }
+  | { readonly valid: false }
+
+function resolveValidatedInteractionSession(ctx: Context, sessionId: SessionId | null): ValidatedInteractionSession {
+  if (sessionId === null) return { valid: true, sessionId: null }
   const agents = ctx.get('agents')
-  if (agents === undefined) return false
+  if (agents === undefined) return { valid: false }
   const agent = agents.get(sessionId)
-  return isLiveRootAgent(agents, agent)
+  if (!isLiveRootAgent(agents, agent)) return { valid: false }
+  const preset = readAgentPreset(agent)
+  if (preset !== undefined && !COMPANION_ATTACHED_PRESETS.has(preset)) {
+    return { valid: true, sessionId: resolveCompanionPetSessionId(agents) }
+  }
+  return { valid: true, sessionId }
 }
 
 async function dispatchCompanionInteraction(
@@ -148,10 +181,11 @@ async function commitDirectInteraction(
   storeKind: PetLocalStoreInteractionKind,
   signal: AbortSignal,
 ): Promise<boolean> {
-  if (!resolveValidatedRootSession(deps.ctx, sessionId)) return false
+  const resolved = resolveValidatedInteractionSession(deps.ctx, sessionId)
+  if (!resolved.valid) return false
   const companion = readOptionalService(deps.ctx, 'avenloCompanion')
   if (hasServiceMethod<PetInteractionService>(companion, 'recordPetInteraction')) {
-    return dispatchCompanionInteraction(deps, companion, petId, sessionId, companionKind, storeKind, signal)
+    return dispatchCompanionInteraction(deps, companion, petId, resolved.sessionId, companionKind, storeKind, signal)
   }
   const localAccepted = deps.store.recordPetInteraction(petId, storeKind)
   if (localAccepted) {
@@ -161,7 +195,18 @@ async function commitDirectInteraction(
   return localAccepted
 }
 
-/** Deduplicate and forward a renderer-originated interaction to `avenloCompanion` and local store memory. */
+/**
+ * Deduplicate and forward a renderer-originated interaction to `avenloCompanion` and local store memory.
+ *
+ * @param deps - Shared pet interaction dependencies.
+ * @param petId - Target pet identifier.
+ * @param sessionId - Selected live root session ID, or `null` for sessionless delivery.
+ * @param generation - Active renderer generation used for deduplication.
+ * @param combined - Combined cancellation signal.
+ * @param kind - Companion interaction kind to record.
+ * @param marker - Monotonic deduplication marker for sleep, gesture, or feeding playback.
+ * @returns `true` when `avenloCompanion` accepted and committed the interaction.
+ */
 export async function projectPetInteraction(
   deps: PetInteractionDeps,
   petId: string,
@@ -171,16 +216,28 @@ export async function projectPetInteraction(
   kind: PetCompanionInteractionKind,
   marker: { sleepOrdinal: number } | { gestureOrdinal: number } | { feedingPlayback: string },
 ): Promise<boolean> {
-  if (sessionId !== null && !resolveValidatedRootSession(deps.ctx, sessionId)) return false
+  const resolved = resolveValidatedInteractionSession(deps.ctx, sessionId)
+  if (!resolved.valid) return false
   const id = parsePetId(petId)
   const companion = readOptionalService(deps.ctx, 'avenloCompanion')
   if (!hasServiceMethod<PetInteractionService>(companion, 'recordPetInteraction') || !deps.store.claimUserInteraction(id, generation, marker)) {
     return false
   }
-  return dispatchCompanionInteraction(deps, companion, id, sessionId, kind, toLocalStoreInteractionKind(kind), combined)
+  return dispatchCompanionInteraction(deps, companion, id, resolved.sessionId, kind, toLocalStoreInteractionKind(kind), combined)
 }
 
-/** Validate and forward a monotonic per-renderer tactile gesture. */
+/**
+ * Validate and forward a monotonic per-renderer tactile gesture.
+ *
+ * @param deps - Shared pet interaction dependencies.
+ * @param petId - Target pet identifier.
+ * @param sessionId - Selected live root session ID, or `null` for sessionless delivery.
+ * @param generation - Active renderer generation.
+ * @param gestureId - Positive monotonic per-renderer gesture ordinal.
+ * @param kind - Tactile gesture kind.
+ * @param combined - Combined cancellation signal.
+ * @returns `true` when the gesture was accepted and recorded.
+ */
 export async function executeRecordPetGesture(
   deps: PetInteractionDeps,
   petId: string,
@@ -194,7 +251,14 @@ export async function executeRecordPetGesture(
   return projectPetInteraction(deps, petId, sessionId, generation, combined, kind, { gestureOrdinal: gestureId })
 }
 
-/** Validate and record an owner UI tactile gesture. */
+/**
+ * Validate and record an owner UI tactile gesture.
+ *
+ * @param deps - Shared pet interaction dependencies.
+ * @param request - Optional pet/session target and explicit gesture kind.
+ * @param combined - Combined cancellation signal.
+ * @returns `true` when the gesture was accepted by `avenloCompanion` or persisted locally.
+ */
 export async function executeRecordGesture(
   deps: PetInteractionDeps,
   request: {
@@ -207,14 +271,24 @@ export async function executeRecordGesture(
   const gesture: unknown = request.gesture
   if (!isValidGestureKind(gesture)) throw new Error('pet: unsupported gesture kind')
   const id = deps.defaultPetId(request.petId)
-  const agents = deps.ctx.get('agents')
   const resolvedSession: SessionId | null = request.sessionId !== undefined
     ? request.sessionId
-    : (listLiveRootAgents(agents)[0]?.session.id ?? null)
+    : resolveCompanionPetSessionId(deps.ctx.get('agents'))
   return commitDirectInteraction(deps, id, resolvedSession, gesture, toLocalStoreInteractionKind(gesture), combined)
 }
 
-/** Forward a completed feeding playback or immediate meal/drink/token treat interaction. */
+/**
+ * Forward a completed feeding playback or immediate meal/drink/token treat interaction.
+ *
+ * @param deps - Shared pet interaction dependencies.
+ * @param petId - Target pet identifier (legacy positional form) or structured treat/playback request.
+ * @param sessionId - Optional live root session ID (legacy positional form).
+ * @param directSecondSignal - Optional cancellation signal passed in the second argument position.
+ * @param generation - Optional renderer generation (legacy positional form).
+ * @param playbackId - Optional completed feeding playback identifier (legacy positional form).
+ * @param combined - Combined cancellation signal.
+ * @returns `true` when the feeding or hydration treat was accepted.
+ */
 export async function executeRecordPetFeeding(
   deps: PetInteractionDeps,
   petId:
@@ -253,10 +327,9 @@ export async function executeRecordPetFeeding(
   }
   const targetId = deps.defaultPetId(petId.petId)
   const companionAction: PetCompanionInteractionKind = treat === 'drink' ? 'drink' : 'feed'
-  const agents = deps.ctx.get('agents')
   const targetSession: SessionId | null = petId.sessionId !== undefined
     ? petId.sessionId
-    : (listLiveRootAgents(agents)[0]?.session.id ?? null)
+    : resolveCompanionPetSessionId(deps.ctx.get('agents'))
   const ok = await commitDirectInteraction(deps, targetId, targetSession, companionAction, companionAction, combined)
   if (ok && treat === 'token') recordRecentInteraction(deps.recentInteractions, targetId, 'token')
   return ok

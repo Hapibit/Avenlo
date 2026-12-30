@@ -1596,7 +1596,7 @@ it('opens the owner diary from the memory workspace without requesting generatio
   expect(generate).not.toHaveBeenCalled()
 })
 
-it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when opening lifestyle from Hero', async () => {
+it('keeps watchLifestyle address stable across background subscribeChanges and reloads on explicit header Refresh', async () => {
   const f = ownerFixture(data(false))
   const lifestyle = lifestyleFixture()
   const addresses: string[] = []
@@ -1620,14 +1620,20 @@ it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when 
   expect(screen.getByRole('tab', { name: zh.lifeLifestyleTab }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   const firstLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
-  expect(firstLifeAddr).toMatch(/\/1$/u)
+  expect(firstLifeAddr).toMatch(/\/0$/u)
 
+  // Background subscribeChanges must NOT tear down the live watchLifestyle stream
   await act(async () => {
     notifyChange?.()
     await Promise.resolve()
   })
-  const refreshedLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
-  expect(refreshedLifeAddr).toMatch(/\/2$/u)
+  const afterBackgroundLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
+  expect(afterBackgroundLifeAddr).toBe(firstLifeAddr)
+
+  // Explicit manual Refresh button click reloads CompanionLifestyle cleanly
+  fireEvent.click(screen.getByRole('button', { name: zh.refresh }))
+  const manuallyRefreshedLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
+  expect(manuallyRefreshedLifeAddr).toMatch(/\/1$/u)
 })
 
 it('omits onOpenLifestyle in non-owner MemoryEntry page view so quick tasks cannot open an unmounted lifestyle panel', async () => {

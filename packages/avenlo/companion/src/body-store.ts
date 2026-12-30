@@ -321,7 +321,7 @@ export class HomeBodyStore {
     const input = canonical === undefined ? undefined : { ...canonical }
     const sleepSchedule = schedule === undefined ? undefined : { ...schedule }
     return this.serialize(async () => {
-      if (!['comfort', 'annoy', 'calm', 'reroll'].includes(action)) throw new Error('companion: invalid body action')
+      if (!['comfort', 'annoy', 'calm', 'reroll', 'feed', 'drink', 'rest'].includes(action)) throw new Error('companion: invalid body action')
       if (!Number.isFinite(fatigue) || fatigue <= 0 || fatigue > 1) throw new Error('companion: invalid body action fatigue')
       if (action !== 'reroll') {
         if (!this.state.config.enabled) throw new Error('companion: simulated body is disabled')
@@ -363,9 +363,11 @@ export class HomeBodyStore {
         signal.throwIfAborted()
         writeKvJson(prepare, PHYSIOLOGY_KV_KEY, { version: 1, ...next.physiology }, actionNow)
         let nextBody: { config: HomeBodyConfig; daily: DailyBody } | undefined
-        if (action === 'comfort' && persistSoothe) {
+        if ((action === 'comfort' || action === 'feed') && persistSoothe) {
           const { current, config: baseConfig, daily } = this.readBodySlotInTx(prepare)
-          const nextConfig = applyComfortConfigDelta(baseConfig, actionNow)
+          const nextConfig = action === 'comfort'
+            ? applyComfortConfigDelta(baseConfig, actionNow)
+            : applyBodyInteractionCount(baseConfig, 'treat', actionNow)
           signal.throwIfAborted()
           writeKvJson(prepare, BODY_KV_KEY, { ...current, ...nextConfig, ...daily }, actionNow)
           nextBody = { config: nextConfig, daily }

@@ -446,6 +446,8 @@ export function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLi
     name: typeof raw.name === 'string' ? raw.name : '',
     silent: raw.silent === true,
     moodLabel: typeof raw.moodLabel === 'string' ? raw.moodLabel : '',
+    bodyEnabled: typeof raw.bodyEnabled === 'boolean' ? raw.bodyEnabled : undefined,
+    moodEnabled: typeof raw.moodEnabled === 'boolean' ? raw.moodEnabled : undefined,
     vitals: {
       hunger: finiteNum(vitalsObj.hunger) ?? 0,
       thirst: finiteNum(vitalsObj.thirst) ?? 0,

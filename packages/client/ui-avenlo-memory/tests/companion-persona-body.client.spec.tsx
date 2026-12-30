@@ -517,9 +517,16 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
 
     // Regression (#112): when body.config.enabled is false, all quick action buttons stay honestly disabled with tooltip
     const careToggle = within(moodCard).getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) })
-    expect(careToggle.getAttribute('aria-expanded')).toBe('false')
-    fireEvent.click(careToggle)
-    for (const label of [lifeZh.lifeComfort, lifeZh.lifeAnnoy, lifeZh.lifeCalm, lifeZh.lifeReroll] as const) {
+    expect(careToggle.getAttribute('aria-expanded')).toBe('true')
+    for (const label of [
+      lifeZh.lifeFeed,
+      lifeZh.lifeDrink,
+      lifeZh.lifeRest,
+      lifeZh.lifeComfort,
+      lifeZh.lifeAnnoy,
+      lifeZh.lifeCalm,
+      lifeZh.lifeReroll,
+    ] as const) {
       const btn = within(moodCard).getByRole('button', { name: label })
       expect(btn).toHaveProperty('disabled', true)
       expect(btn.getAttribute('title')).toBe(personaUiZh.bodyActionsNeedEnabled)
@@ -527,7 +534,7 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     }
     expect(onBodyAction).not.toHaveBeenCalled()
 
-    // Re-enabling body.config.enabled (still without cycleStart) unlocks comfort/annoy/calm while keeping reroll gated on cycleStart
+    // Re-enabling body.config.enabled unlocks vitals & mood care while keeping reroll gated on cycleStart
     view.rerender(
       <BodyPane
         body={{ ...disabledBody, config: { ...disabledBody.config, enabled: true } }}
@@ -540,7 +547,14 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
       />,
     )
     const enabledMoodCard = screen.getByRole('region', { name: lifeZh.lifeBodyCardTitle })
-    for (const [label, action] of [[lifeZh.lifeComfort, 'comfort'], [lifeZh.lifeAnnoy, 'annoy'], [lifeZh.lifeCalm, 'calm']] as const) {
+    for (const [label, action] of [
+      [lifeZh.lifeFeed, 'feed'],
+      [lifeZh.lifeDrink, 'drink'],
+      [lifeZh.lifeRest, 'rest'],
+      [lifeZh.lifeComfort, 'comfort'],
+      [lifeZh.lifeAnnoy, 'annoy'],
+      [lifeZh.lifeCalm, 'calm'],
+    ] as const) {
       const btn = within(enabledMoodCard).getByRole('button', { name: label })
       expect(btn).toHaveProperty('disabled', false)
       await act(async () => { fireEvent.click(btn) })
@@ -558,19 +572,32 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(screen.queryByText(lifeZh.lifePredicted)).toBeNull()
     expect(view.container.textContent).not.toContain('模拟')
 
-    // When moodEnabled is explicitly false, general mood card hides cleanly
+    // When moodEnabled is explicitly false, physical vitals & feed/drink/rest remain visible while mood tags & mood actions hide cleanly
+    onBodyAction.mockClear()
     view.rerender(
       <BodyPane
-        body={{ ...disabledBody, moodEnabled: false }}
+        body={{ ...disabledBody, moodEnabled: false, config: { ...disabledBody.config, enabled: true } }}
         t={lifeZhT}
         disabled={false}
-        run={vi.fn()}
+        run={(op) => { void op(new AbortController().signal) }}
         onBody={vi.fn(async () => {})}
         onBodyAction={onBodyAction}
         onMonthChange={vi.fn()}
       />,
     )
-    expect(screen.queryByRole('region', { name: lifeZh.lifeBodyCardTitle })).toBeNull()
+    const physicalOnlyCard = screen.getByRole('region', { name: lifeZh.lifeBodyCardTitle })
+    expect(within(physicalOnlyCard).getByRole('meter', { name: lifeZh.lifeHunger })).toBeTruthy()
+    expect(within(physicalOnlyCard).getByRole('meter', { name: lifeZh.lifeThirst })).toBeTruthy()
+    expect(within(physicalOnlyCard).getByRole('meter', { name: lifeZh.lifeSleepiness })).toBeTruthy()
+    expect(within(physicalOnlyCard).getByRole('button', { name: lifeZh.lifeFeed })).toHaveProperty('disabled', false)
+    expect(within(physicalOnlyCard).getByRole('button', { name: lifeZh.lifeDrink })).toHaveProperty('disabled', false)
+    expect(within(physicalOnlyCard).getByRole('button', { name: lifeZh.lifeRest })).toHaveProperty('disabled', false)
+    expect(within(physicalOnlyCard).queryByText('安心')).toBeNull()
+    expect(within(physicalOnlyCard).queryByRole('button', { name: lifeZh.lifeComfort })).toBeNull()
+    expect(within(physicalOnlyCard).queryByRole('button', { name: lifeZh.lifeAnnoy })).toBeNull()
+    expect(within(physicalOnlyCard).queryByRole('button', { name: lifeZh.lifeCalm })).toBeNull()
+    await act(async () => { fireEvent.click(within(physicalOnlyCard).getByRole('button', { name: lifeZh.lifeFeed })) })
+    expect(onBodyAction).toHaveBeenCalledWith('feed', expect.any(AbortSignal))
   })
 
   it('collapses advanced prompts with daily-reset extraPrompt hint and supports dirty-state indicator & discard', () => {
