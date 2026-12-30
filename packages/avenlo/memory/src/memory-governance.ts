@@ -33,8 +33,9 @@ import type {
 export { classifyReusableKind }
 
 const TEMPORAL_EVOLVE_RE = new RegExp([
-  String.raw`(?:现在改(?:用|为|成)|已经?搬(?:去|到)|已迁(?:移)?(?:到|往)|不再.+改|从.+换(?:成|到|用)|`,
-  String.raw`previously|used\s+to|switched\s+from|moved\s+from|migrated\s+from|now\s+using)`,
+  String.raw`(?:(?:现在|目前|已经?|最近)?(?:改(?:用|为|成)|搬(?:去|到)|迁(?:移)?(?:到|往)|换(?:成|用|到))|`,
+  String.raw`不再.+改|改(?:用|为|成).+不再|从.+(?:换(?:成|到|用)|迁(?:移)?(?:到|往)|搬(?:去|到)|改(?:用|为|成))|`,
+  String.raw`previously|used\s+to|switched\s+(?:from|to)|moved\s+(?:from|to)|migrated\s+(?:from|to)|now\s+(?:using|live|living|in))`,
 ].join(''), 'iu')
 const NEGATION_POLARITY_RE = /(?:不(?:喜欢|用|要|喝|吃|住|再|去|支持)|讨厌|忌口|过敏|禁用|避免|戒掉|never|hate|avoid|no\s+longer|allergic|don't)/iu
 
@@ -56,6 +57,7 @@ export interface MemoryValueCandidateInput {
   readonly replaces?: MemoryId
   readonly merge?: readonly MemoryId[]
   readonly proceduralSkill?: MemoryProposal['proceduralSkill']
+  readonly sourceKind?: string
 }
 
 /** 4 级冲突仲裁输出。 */
@@ -311,7 +313,11 @@ export function shareScopeLineage(a: MemoryScope, b: MemoryScope): boolean {
 export function resolveMemoryConflict(
   incoming: Pick<MemoryRecord, 'text' | 'scope' | 'source' | 'trustTier' | 'slotKey' | 'domain' | 'kind' | 'occurredFrom' | 'createdAt' | 'topic'>,
   existing: MemoryRecord,
-  context: { readonly hasExplicitTemporalEvolution?: boolean; readonly ownerConfirmed?: boolean } = {},
+  context: {
+    readonly hasExplicitTemporalEvolution?: boolean
+    readonly ownerConfirmed?: boolean
+    readonly verifiedOwnerUtterance?: boolean
+  } = {},
 ): ConflictArbitrationResult {
   const incomingText = incoming.text
   const existingText = existing.text
@@ -331,6 +337,31 @@ export function resolveMemoryConflict(
     ...pickDefined({ kind: existing.kind, slotKey: existing.slotKey }),
   })
   const sameSlot = incomingSlot !== undefined && existingSlot !== undefined && incomingSlot === existingSlot
+  const temporalCue = context.hasExplicitTemporalEvolution === true || TEMPORAL_EVOLVE_RE.test(incomingText)
+
+  // Verified direct owner-utterance L1 exemption: when background consolidation extracts an explicit
+  // temporal slot shift directly from a verified session user/message seq (non-T3_UNTRUSTED), allow
+  // L1 temporal evolution on the same slot instead of trapping T2_CONSOLIDATED < T0_OWNER in pending drafts.
+  const isVerifiedSessionReported = (incoming.source.kind === undefined || incoming.source.kind === 'session')
+    && incoming.source.nature === 'reported'
+    && incoming.source.seqs.length > 0
+  if (
+    context.verifiedOwnerUtterance === true
+    && incoming.trustTier !== 'T3_UNTRUSTED'
+    && isVerifiedSessionReported
+    && sameExactScope(incoming.scope, existing.scope)
+    && sameSlot
+    && temporalCue
+    && canonicalFact(incomingText) !== canonicalFact(existingText)
+  ) {
+    return {
+      level: 1,
+      decision: 'auto_supersede_evolve',
+      reason: '同域时间演进冲突：已核验用户直说原话触发同槽状态演进，自动闭合旧事实时间轴并将新版推进为现状',
+      evolutionPrimitive: 'evolve',
+      triggerRipple: true,
+    }
+  }
 
   // Hard authority guard: lower-trust sources (e.g. T2_CONSOLIDATED / T3_UNTRUSTED) cannot silently supersede
   // higher-trust confirmed/owner records (T1_CONFIRMED / T0_OWNER), even when carrying a temporal cue.
@@ -347,7 +378,6 @@ export function resolveMemoryConflict(
   }
 
   // Level 1: Temporal Evolution Conflict (requires incoming authority >= existing authority)
-  const temporalCue = context.hasExplicitTemporalEvolution === true || TEMPORAL_EVOLVE_RE.test(incomingText)
   const incomingTimeMs = Date.parse(incoming.occurredFrom ?? incoming.createdAt)
   const existingTimeMs = Date.parse(existing.occurredFrom ?? existing.createdAt)
   const explicitNewerSlotShift = sameSlot

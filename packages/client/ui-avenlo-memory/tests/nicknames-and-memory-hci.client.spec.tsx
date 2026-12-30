@@ -187,33 +187,28 @@ describe('Companion multi-nickname pool and Memory HCI upgrades', () => {
     expect(openFn).toHaveBeenCalledWith('sess-1')
   })
 
-  it('switches session memory lens immediately inside CompanionCapsuleDeck and shows quiet tag on trigger', async () => {
-    const setLens = vi.fn(async () => {})
-    const incognitoSnapshot = { silent: false, moodLabel: '平静', sessionLens: 'incognito' as const }
-    render(
+  it('keeps CompanionCapsuleTrigger and CompanionCapsuleDeck free of 3-mode memory lens chrome', () => {
+    const snapshot = { silent: false, moodLabel: '平静' }
+    const view = render(
       <>
         <CompanionCapsuleTrigger
           t={t}
           open={false}
           companionName="大肥鱼"
-          runtime={{ getLiveExpression: () => incognitoSnapshot }}
+          runtime={{ getLiveExpression: () => snapshot }}
           onToggle={vi.fn()}
         />
         <CompanionCapsuleDeck
           t={t}
           sessionId={'sess-2' as SessionId}
           companionName="大肥鱼"
-          runtime={{ setSessionLens: setLens }}
+          runtime={{}}
         />
       </>,
     )
     const trigger = screen.getByRole('button', { name: zh.trigger })
-    expect(trigger.getAttribute('data-memory-lens')).toBe('incognito')
-    expect(trigger.querySelector('[data-lens="incognito"]')?.textContent).toBe(zh.capsuleLensTagIncognito)
-    fireEvent.click(screen.getByRole('button', { name: zh.capsuleMemoryLensWorkspace }))
-    await waitFor(() => {
-      expect(setLens).toHaveBeenCalledWith('sess-2', 'workspace', expect.any(AbortSignal))
-    })
+    expect(trigger.hasAttribute('data-memory-lens')).toBe(false)
+    expect(view.container.querySelector('[data-avenlo-capsule-memory-lens]')).toBeNull()
   })
 
   it('commits cross-section drafts atomically via floating bar, keeps tab names exact, and wires tryStyle save shortcut', async () => {

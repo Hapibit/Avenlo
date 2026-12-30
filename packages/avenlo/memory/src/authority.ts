@@ -1,6 +1,7 @@
 /** 原始消息证据与极性/实体锚定规则；防止无依据改写或极性反转写错长期记忆。 */
 import type { MemoryRecord } from './types.ts'
 import { includesPlan, literal, refuseSecrets, sameFact } from './evolution.ts'
+import { sliceSafeUtf16 } from './internal-helpers.ts'
 import {
   GENERIC_REPLACEMENT_STOP_UNITS, hasMeaningfulUnslottedOverlap, inferReplacementSlots,
   PROTECTED_HEALTH_SAFETY_GLOBAL_RE, PROTECTED_HEALTH_SAFETY_RE,
@@ -311,16 +312,33 @@ export function matchesMerge(original: string, proposed: string, records: readon
 export function extractAssertionSnippet(text: string): string {
   if (hasForeignInstructionWords(text)) return ''
   const withoutFences = text.replace(/```[\s\S]*?```/gu, '\n')
-  const segments = withoutFences.split(/[。；;\r\n]+/u).map(item => item.trim()).filter(Boolean)
+  const segments = withoutFences.split(/[。；;!！\r\n]+|(?<=[?？])\s*/u).map(item => item.trim()).filter(Boolean)
   const kept: string[] = []
+  const leadingHypoRe = /^(?:如果|假如|假设|万一|难道|\bif\b)/iu
+  const trailingQuestionParticleRe = /[吗呢么嘛]$/u
   for (const segment of segments) {
-    if (isHypotheticalOrQuestionClause(segment)) continue
-    const stripped = stripNonAssertionFormatting(segment).replace(/\s+/gu, ' ').trim()
-    if (stripped.length < 3 || isHypotheticalOrQuestionClause(stripped)) continue
-    kept.push(stripped)
-    if (kept.length >= 2) break
+    if (!isHypotheticalOrQuestionClause(segment)) {
+      const stripped = stripNonAssertionFormatting(segment).replace(/\s+/gu, ' ').trim()
+      if (stripped.length >= 3 && !isHypotheticalOrQuestionClause(stripped)) {
+        kept.push(stripped)
+      }
+    } else if (/[?？]/u.test(segment) && !leadingHypoRe.test(segment)) {
+      const subClauses = segment.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+      if (subClauses.length > 1 && !QUOTED_SPEECH_RE.test(subClauses[0] ?? '')) {
+        const declarativeParts: string[] = []
+        for (const sub of subClauses) {
+          if (isHypotheticalOrQuestionClause(sub) || trailingQuestionParticleRe.test(sub)) continue
+          const stripped = stripNonAssertionFormatting(sub).replace(/\s+/gu, ' ').trim()
+          if (stripped.length >= 3 && !isHypotheticalOrQuestionClause(stripped) && !trailingQuestionParticleRe.test(stripped)) {
+            declarativeParts.push(stripped)
+          }
+        }
+        if (declarativeParts.length > 0) kept.push(declarativeParts.join('，'))
+      }
+    }
+    if (kept.length >= 3) break
   }
-  return kept.join('；').slice(0, 180)
+  return sliceSafeUtf16(kept.join('；'), 240)
 }
 
 /**

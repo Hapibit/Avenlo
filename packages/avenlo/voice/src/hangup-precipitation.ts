@@ -1,5 +1,4 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { isSessionIncognito } from './companion-context.js'
 import type { TranscriptLine } from './handoff.js'
 import { addBoundedSetEntry, asPlainRecord, pickDefined } from './host-utils.js'
 
@@ -85,7 +84,7 @@ export interface VoiceHangupPrecipitationResult {
   readonly attempted: number
   readonly submittedToMemory: number
   readonly submittedToCompanion: number
-  readonly skippedReason?: 'no-meaningful-transcript' | 'no-target-service' | 'incognito-session'
+  readonly skippedReason?: 'no-meaningful-transcript' | 'no-target-service'
 }
 
 function cleanLine(raw: string, maxChars: number): string {
@@ -260,42 +259,29 @@ export async function precipitateVoiceCallOnHangup(options: {
       skippedReason: 'no-meaningful-transcript',
     }
   }
-  if (isSessionIncognito(options.ctx, payload.sessionId)) {
-    return {
-      attempted: 0,
-      submittedToMemory: 0,
-      submittedToCompanion: 0,
-      skippedReason: 'incognito-session',
-    }
-  }
 
   let submittedToMemory = 0
   let submittedToCompanion = 0
   let foundAnyTarget = false
 
-  // 1. Forward each meaningful voice turn to mounted memory cue pipeline (safe skip when unmounted).
-  let memoryTarget: { readonly service: Record<string, unknown>; readonly fn: (...args: unknown[]) => unknown } | undefined
-  for (const serviceName of ['avenloMemoryConsolidate', 'avenloMemory'] as const) {
-    const svc = safeReadService(options.ctx, serviceName)
-    if (svc === undefined) continue
-    for (const methodName of ['recordEphemeralCue', 'recordCue', 'addCue', 'noteCue'] as const) {
-      const fn = svc[methodName]
-      if (typeof fn === 'function') {
-        memoryTarget = { service: svc, fn: fn as (...args: unknown[]) => unknown }
-        break
-      }
-    }
-    if (memoryTarget !== undefined) break
-  }
-
-  if (memoryTarget !== undefined) {
+  // 1. Forward each meaningful voice turn to mounted `avenloMemoryConsolidate.recordEphemeralCue` (safe skip when unmounted).
+  const consolidateSvc = safeReadService(options.ctx, 'avenloMemoryConsolidate')
+  const recordEphemeralCue = consolidateSvc?.recordEphemeralCue
+  if (consolidateSvc !== undefined && typeof recordEphemeralCue === 'function') {
     foundAnyTarget = true
+    const invokeCue = recordEphemeralCue as (cue: {
+      readonly petId: string
+      readonly userText: string
+      readonly replyText?: string
+      readonly sessionId?: string
+      readonly at?: number
+    }) => unknown
     for (const exchange of payload.exchanges) {
       const dedupeKeys = getPendingExchangeDedupeKeys(payload.callId, exchange)
       if (dedupeKeys === undefined) continue
       try {
         await Promise.resolve(
-          memoryTarget.fn.call(memoryTarget.service, {
+          invokeCue.call(consolidateSvc, {
             petId: 'voice',
             userText: exchange.userText,
             ...pickDefined({ replyText: exchange.replyText }),

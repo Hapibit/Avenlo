@@ -33,8 +33,7 @@ import {
 } from './store-recall-bm25.ts'
 import type { HybridRecallEvidenceCapture } from './store-recall-vector-cache.ts'
 import type { MemoryUsageTracker } from './store-usage.ts'
-import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
-import type { MemoryId, MemoryPreference, MemoryRecallOutcome, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
+import type { MemoryId, MemoryPreference, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
 
 const EMPTY_SEQ_SET: ReadonlySet<number> = new Set()
 
@@ -51,7 +50,8 @@ export interface StableContextCacheParams {
   readonly slotProfileKey?: string | undefined
   readonly codeDriftKey?: string | undefined
   readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
-  readonly renderRecent: (budget: number) => string
+  readonly coreExcludeTextsOf?: (core: { readonly text: string; readonly ids: ReadonlySet<MemoryId> }) => ReadonlySet<string> | undefined
+  readonly renderRecent: (budget: number, excludeTexts?: ReadonlySet<string>) => string
 }
 
 interface StableContextCacheEntry extends StableContextParts {
@@ -92,6 +92,7 @@ export interface RenderRecalledAsyncBase {
   readonly excludeTexts?: ReadonlySet<string>
   readonly coreIds: ReadonlySet<MemoryId>
   readonly embeddingMode: ResolvedMemoryEmbedding['mode']
+  readonly recallStrategy?: MemoryRecallStrategy
   readonly preferences: readonly MemoryPreference[]
   readonly usageTracker: MemoryUsageTracker
   readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
@@ -132,7 +133,7 @@ export class StableContextRenderCache {
   private getOrComputeStableContextEntry(params: StableContextCacheParams): StableContextCacheEntry {
     const {
       memories, recent, stableContextGeneration, prefsGeneration, sessionId,
-      visible, resolvedView, maxBytes, slotProfileKey, codeDriftKey, renderCore, renderRecent,
+      visible, resolvedView, maxBytes, slotProfileKey, codeDriftKey, renderCore, coreExcludeTextsOf, renderRecent,
     } = params
     const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
@@ -157,7 +158,12 @@ export class StableContextRenderCache {
       lastCoreResult = res
       return res
     }
-    const parts = computeStableContextParts({ maxBytes, renderCore: memoizedRenderCore, renderRecent })
+    const parts = computeStableContextParts({
+      maxBytes,
+      renderCore: memoizedRenderCore,
+      renderRecent,
+      ...pickDefined({ coreExcludeTextsOf }),
+    })
     const entry = {
       stableContextGeneration, prefsGeneration, recentRef: recent, minExpiresAt: computeMinExpiresAt(memories, now),
       text: parts.text, recentText: parts.recentText, coreText: parts.coreText, coreIds: parts.coreIds,
@@ -221,7 +227,7 @@ export class StableContextRenderCache {
       memories, recent, stableContextGeneration, prefsGeneration, sessionId, visible,
       resolvedView, frozenCoreText, maxBytes, renderRecent, renderFallbackStable,
     } = params
-    if (maxBytes <= 0 || resolvedView.lens === 'incognito') return ''
+    if (maxBytes <= 0) return ''
     const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
       notes: recent.notes, records: memories.records, sessionId, resolvedView, visible, maxBytes, referencedSeqs,
@@ -237,7 +243,7 @@ export class StableContextRenderCache {
       return cached.text
     }
     const text = renderStableWithFrozenCoreText({
-      frozenCoreText, maxBytes, lens: resolvedView.lens, renderRecent, renderFallbackStable,
+      frozenCoreText, maxBytes, renderRecent, renderFallbackStable,
     })
     touchLruMap(this.frozenStableContextCache, cacheKey, {
       stableContextGeneration, prefsGeneration, recentRef: recent, frozenCoreText,
@@ -352,9 +358,8 @@ export function executeRenderRelevantContextDetailed(params: {
       : (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
         seedWeights, visibleSet, cardId => effectiveById.has(memoryId(cardId)),
       ),
-    effectiveEbbinghausScore: (record, pinned, ts) =>
-      usageTracker.effectiveEbbinghausScore(record, pinned, ts) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, ts)),
-    utilityMultiplierOf: (id) => {
+    effectiveEbbinghausScore: (record, pinned, ts) => usageTracker.effectiveEbbinghausScore(record, pinned, ts),
+    beliefMultiplierOf: (id) => {
       const rec = effectiveById.get(id)
       return rec === undefined ? 1 : usageTracker.beliefMultiplierOf(rec)
     },
@@ -384,7 +389,8 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
 }): Promise<RecalledContextResult> {
   const {
     sessionId, visible, query, maxBytes, maxBytesCap, limit, signal, excludeTexts, coreIds, embeddingMode,
-    preferences, usageTracker, isCodeDrifted, activeSlotProfile, turnCompartment, renderLexicalFallback, recallReadOnly,
+    preferences, usageTracker, isCodeDrifted, activeSlotProfile, turnCompartment, renderLexicalFallback,
+    recallReadOnly,
   } = params
   const empty: RecalledContextResult = { text: '', ids: [] }
   const cleaned = sanitizeRecallQuery(query)
@@ -407,25 +413,27 @@ export async function executeRenderRecalledContextAsyncDetailed(params: RenderRe
     const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
     const directEvidence = params.getDirectHybridEvidence?.()
     const directPreBelief = directEvidence?.preBeliefScores
-    const cachedScores = directPreBelief !== undefined && outcome.records.every(r => directPreBelief.has(r.id))
+    const hasDirectPreBelief = directPreBelief !== undefined && outcome.records.some(r => directPreBelief.has(r.id))
+    const cachedScores = hasDirectPreBelief
       ? directPreBelief
       : params.getCachedHybridScores(`${viewCacheKey(params.view)}\0${cleaned}`)
-    const matchedHybridScores = cachedScores !== undefined && outcome.records.every(r => cachedScores.has(r.id))
+    const matchedHybridScores = cachedScores !== undefined && outcome.records.some(r => cachedScores.has(r.id))
       ? cachedScores : undefined
+    const alreadyMemrlRanked = directPreBelief !== undefined || matchedHybridScores !== undefined
     const rawLexicalScores = directEvidence?.rawLexicalScores
     const semanticScores = directEvidence?.semanticScores
     const formatted = rankAndFormatAsyncRecalledContextDetailed({
       records: outcome.records, preferences, sessionId, visible, coreIds,
-      effectiveEbbinghausScore: (record, pinned, ts) =>
-        usageTracker.effectiveEbbinghausScore(record, pinned, ts) * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, ts)),
-      utilityMultiplierOf: (id) => {
+      effectiveEbbinghausScore: (record, pinned, ts) => usageTracker.effectiveEbbinghausScore(record, pinned, ts),
+      beliefMultiplierOf: (id) => {
         const rec = recordById.get(id)
         return rec === undefined ? 1 : usageTracker.beliefMultiplierOf(rec)
       },
       utilityScoreOf: id => usageTracker.utilityScoreOf(id, nowMs),
       relativeNoiseRatio, maxHits, budget, now: nowMs,
-      ...(matchedHybridScores !== undefined
-        ? { recordScores: matchedHybridScores }
+      ...(matchedHybridScores !== undefined ? { recordScores: matchedHybridScores } : {}),
+      ...(alreadyMemrlRanked
+        ? {}
         : {
           rerankCandidates: candidates => rerankCandidatesWithMemrl(
             candidates.map(c => ({

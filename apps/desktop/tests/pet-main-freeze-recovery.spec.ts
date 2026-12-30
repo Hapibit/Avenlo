@@ -246,7 +246,8 @@ describe('Desktop Pet main-process freeze recovery', () => {
       title: 'Overlapping App',
     }))
 
-    const pet = createPetWindow({ ...petWindowOptions(), windowSupervisor: true })
+    const onDragCancel = vi.fn()
+    const pet = createPetWindow({ ...petWindowOptions(), windowSupervisor: true, onDragCancel })
     const win = windows[0]!
     try {
       win.resolveLoad()
@@ -264,11 +265,13 @@ describe('Desktop Pet main-process freeze recovery', () => {
       vi.advanceTimersByTime(150)
       expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
 
-      // 2 consecutive false ticks (300ms) unlock dragging, restore click-through (cursor at -5000,-5000), and yield topmost.
+      // 2 consecutive false ticks (300ms) unlock dragging, invoke onDragCancel, restore click-through, and yield topmost.
       buttonDown = false
       vi.advanceTimersByTime(150)
       expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+      expect(onDragCancel).not.toHaveBeenCalled()
       vi.advanceTimersByTime(150)
+      expect(onDragCancel).toHaveBeenCalledTimes(1)
       expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
       expect(win.topmostFlag).toBe(false)
 
@@ -571,5 +574,32 @@ describe('Desktop Pet main-process freeze recovery', () => {
     } finally {
       hygiene.dispose()
     }
+  })
+
+  it('sends drag-cancel IPC to renderer when startDragWatchdog unlocks stuck drag, and reflects panic-hide in isVisible() + onVisibilityChange', async () => {
+    setExternalDragButtonProbeForTest(() => false)
+    const onVisibilityChange = vi.fn()
+    const broker = installBroker(onVisibilityChange)
+    const win = await openReadyPet(1)
+
+    // 1. Renderer enters dragging state -> watchdog detects 2 released ticks -> broker sends { type: 'drag-cancel', generation: 1 }
+    await invoke(PET_IPC.rendererInput, win, {
+      generation: 1,
+      state: { interactive: true, dragging: true, menuOpen: false },
+    })
+    win.webContents.send.mockClear()
+    vi.advanceTimersByTime(300)
+    expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, { type: 'drag-cancel', generation: 1 })
+
+    // 2. panic-hide(true) makes broker.isVisible() false and fires onVisibilityChange; panic-hide(false) restores visibility.
+    onVisibilityChange.mockClear()
+    expect(broker.isVisible()).toBe(true)
+    await invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 1, hidden: true })
+    expect(broker.isVisible()).toBe(false)
+    expect(onVisibilityChange).toHaveBeenCalledTimes(1)
+
+    await invoke(PET_IPC.command, primary, { kind: 'panic-hide', generation: 1, hidden: false })
+    expect(broker.isVisible()).toBe(true)
+    expect(onVisibilityChange).toHaveBeenCalledTimes(2)
   })
 })

@@ -2,7 +2,6 @@
 
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { refuseDeniedWrite } from './authority.ts'
-import type { CausalRippleAlert } from './causal-belief-ripple.ts'
 import { openCoreDb } from './core-db.ts'
 import { loadCoreMemoryState } from './core-memory-dao.ts'
 import { runDreamHygieneStaging } from './dream-hygiene.ts'
@@ -85,7 +84,6 @@ export function inspectStoreHealth(params: {
   readonly recordVisible: (record: MemoryRecord, view?: MemoryView) => boolean
   readonly resolvedView?: MemoryView
   readonly nowMs: number
-  readonly rippleAlerts?: readonly CausalRippleAlert[]
 }): MemoryHealthReport {
   const { memories, preferences, maxBytes, recallEngine, usageTracker, liveness, recordVisible, resolvedView, nowMs } = params
   const liveIndex = recallEngine.getLiveIndex(memories)
@@ -111,18 +109,14 @@ export function inspectStoreHealth(params: {
     records: scopedRecords, preferences, isValid: liveIndex.isValid, coreIds, topicBuckets, nowMs, findCodeDriftedPaths,
   })
   const flakyProcedures = usageTracker.listLowReliabilityProceduralItems(activeRecords)
-  const rippleAlerts = params.rippleAlerts ?? []
-  if (flakyProcedures.length === 0 && rippleAlerts.length === 0) return baseReport
+  if (flakyProcedures.length === 0) return baseReport
   return {
     ...baseReport,
     summary: {
       ...baseReport.summary,
-      ...pickDefined({ flakyProceduralCount: flakyProcedures.length > 0 ? flakyProcedures.length : undefined }),
+      flakyProceduralCount: flakyProcedures.length,
     },
-    ...pickDefined({
-      flakyProcedures: flakyProcedures.length > 0 ? flakyProcedures : undefined,
-      rippleAlerts: rippleAlerts.length > 0 ? rippleAlerts : undefined,
-    }),
+    flakyProcedures,
   }
 }
 
@@ -227,6 +221,85 @@ export function flagExpiredShortTermRecordsInDocument(
     flagged.push(row.id)
   }
   return flagged
+}
+
+/** `stale_suspect` 记录无人复核超过该天数后归档为冷层 `'expired'`。 */
+export const DEFAULT_STALE_SUSPECT_ARCHIVE_DAYS = 30
+/** 单次 L1 空闲切片最多归档的废弃 `stale_suspect` 条目上限。 */
+export const DEFAULT_STALE_SUSPECT_ARCHIVE_LIMIT = 64
+
+/**
+ * 选取非置顶、非 `T0_OWNER` 且处于 `stale_suspect` 状态无人触达超过 `maxStaleDays`（默认 `30` 天）的待归档条目，
+ * 按最低 `valueScore` 与最低复用次数优先排序并受 `maxBatch` 有界限制。
+ * @param records - 当前热层或完整记忆记录列表。
+ * @param nowMs - 判定基准时间戳（毫秒）。
+ * @param options - 可选超时天数、批次上限与置顶判断回调。
+ * @returns 待归档为 `'expired'` 的记忆 ID 列表。
+ */
+export function selectAbandonedStaleSuspectIds(
+  records: readonly MemoryRecord[],
+  nowMs: number = Date.now(),
+  options: {
+    readonly maxStaleDays?: number
+    readonly maxBatch?: number
+    readonly isFactPinned?: (factId: MemoryId) => boolean
+  } = {},
+): readonly MemoryId[] {
+  const maxStaleDays = Math.max(1, options.maxStaleDays ?? DEFAULT_STALE_SUSPECT_ARCHIVE_DAYS)
+  const maxBatch = Math.max(1, Math.trunc(options.maxBatch ?? DEFAULT_STALE_SUSPECT_ARCHIVE_LIMIT))
+  const isFactPinned = options.isFactPinned ?? (() => false)
+  const candidates: { readonly id: MemoryId; readonly valueScore: number; readonly useCount: number; readonly anchorMs: number }[] = []
+  for (const row of records) {
+    if (row.status !== 'stale_suspect' || row.trustTier === 'T0_OWNER') continue
+    if (isFactPinned(row.factId)) continue
+    const anchorMs = Date.parse(row.lastUsedAt || row.createdAt)
+    if (!Number.isFinite(anchorMs)) continue
+    if ((nowMs - anchorMs) / 86_400_000 <= maxStaleDays) continue
+    candidates.push({
+      id: row.id,
+      valueScore: row.valueScore ?? 50,
+      useCount: Math.max(row.reuseCount ?? 0, row.useCount),
+      anchorMs,
+    })
+  }
+  candidates.sort((a, b) =>
+    a.valueScore - b.valueScore
+    || a.useCount - b.useCount
+    || a.anchorMs - b.anchorMs
+    || a.id.localeCompare(b.id))
+  return candidates.slice(0, maxBatch).map(item => item.id)
+}
+
+/**
+ * 在持锁文档中将超时未复核的非置顶、非 `T0_OWNER` `stale_suspect` 条目归档为冷层 `'expired'`，
+ * 使其干净退出热层 `HOT_MEMORY_STATUSES` 与常驻内存水合。
+ * @param document - 持锁记忆文档。
+ * @param ids - 待归档候选记忆 ID 列表。
+ * @param isFactPinned - 事实置顶判断回调。
+ * @param nowMs - 判定基准时间戳（毫秒）。
+ * @param maxStaleDays - 触发归档的最小静置天数（默认 `30` 天）。
+ * @returns 实际归档为 `'expired'` 的记忆 ID 列表。
+ */
+export function archiveAbandonedStaleSuspectRecordsInDocument(
+  document: MemoryDocument,
+  ids: readonly MemoryId[],
+  isFactPinned: (factId: MemoryId) => boolean,
+  nowMs: number = Date.now(),
+  maxStaleDays = DEFAULT_STALE_SUSPECT_ARCHIVE_DAYS,
+): MemoryId[] {
+  if (ids.length === 0) return []
+  const thresholdDays = Math.max(1, maxStaleDays)
+  const idSet = new Set(ids)
+  const archived: MemoryId[] = []
+  for (const row of document.records) {
+    if (!idSet.has(row.id) || row.status !== 'stale_suspect' || row.trustTier === 'T0_OWNER') continue
+    if (isFactPinned(row.factId)) continue
+    const anchorMs = Date.parse(row.lastUsedAt || row.createdAt)
+    if (!Number.isFinite(anchorMs) || (nowMs - anchorMs) / 86_400_000 <= thresholdDays) continue
+    row.status = 'expired'
+    archived.push(row.id)
+  }
+  return archived
 }
 
 /** 在持锁文档中将持续低可靠性的程序性技能安全标为 `stale_suspect`（豁免 `T0_OWNER` 与置顶条目，绝不静默删除）。 */

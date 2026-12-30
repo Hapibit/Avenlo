@@ -376,10 +376,6 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
       allowed: false,
       reason: 'reasoning_model_blocked',
     })
-    expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', lens: 'incognito', nowMs })).toMatchObject({
-      allowed: false,
-      reason: 'incognito_lens',
-    })
 
     // C. Daily token & call budget caps
     const firstPermit = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs })

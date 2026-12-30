@@ -14,7 +14,6 @@ import { readBailianEmbeddingKey } from './bailian-embedding.ts'
 import { createDiskFileStream } from './disk-file-stream.ts'
 import { normalizeEmbeddingProbeEndpoint, testEmbeddingConnection as probeEmbeddingConnection } from './embedding-probe.ts'
 import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
-import { EMPTY_ISOLATED_KNOWLEDGE_STORE, readSessionMemoryLens, type SessionMemoryLens } from './memory-lens.ts'
 import { isMissing, UnavailableOriginalError } from './raglite/originals.ts'
 import { isPlainRecord, pickDefined } from './shared/utils.ts'
 import type {
@@ -62,7 +61,6 @@ export interface ResolvedTargetStore {
 
 interface SessionTargetBase {
   readonly workspaceId: string | undefined
-  readonly lens: SessionMemoryLens
 }
 
 /** Resolved session-bound knowledge access target. */
@@ -203,7 +201,6 @@ export async function resolveRegisteredStoreAccess(
   manager: WorkspaceKnowledgeAccessManager,
   workspaceId: string,
   signal: AbortSignal,
-  lens?: SessionMemoryLens,
 ): Promise<RegisteredStoreResolution> {
   const registry = ctx.get('workspaceRegistry')
   if (registry === undefined) throw new Error('knowledge: 工作区注册表尚未就绪。')
@@ -233,7 +230,7 @@ export async function resolveRegisteredStoreAccess(
   }
   const directory = await readDirectory()
   const hash = computeWorkspaceHash(registeredPath)
-  const store = manager.forCanonicalWorkspace(registeredPath, hash, id, entry?.title, lens === undefined ? undefined : { lens })
+  const store = manager.forCanonicalWorkspace(registeredPath, hash, id, entry?.title)
   return {
     store,
     path: registeredPath,
@@ -260,49 +257,44 @@ export async function resolveSessionTargetAccess(
   if (trimmed.length === 0) throw new Error('knowledge: sessionId 不能为空。')
   const agents = ctx.get('agents')
   if (agents === undefined) throw new Error('knowledge: 当前运行环境缺少 Agent 注册表。')
-  const lens = readSessionMemoryLens(ctx, trimmed)
-  const empty = EMPTY_ISOLATED_KNOWLEDGE_STORE
 
   const liveAgent = agents.list().find(agent => agent.session.id === trimmed && agents.get(agent.id) === agent)
   if (liveAgent !== undefined) {
     if (!isLiveRootAgent(agents, liveAgent)) throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
-    if (lens === 'incognito') return { kind: 'agent', agent: liveAgent, store: empty, workspaceId: undefined, lens }
     const workspace = await resolveOptionalAgentWorkspaceRoot(liveAgent)
     if (workspace !== null && workspace.workspaceId !== undefined) {
       const store = manager.forCanonicalWorkspace(
-        workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId, undefined, { lens },
+        workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId,
       )
-      return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace.workspaceId, lens }
+      return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace.workspaceId }
     }
     if (manager.forGlobal !== undefined) {
-      return { kind: 'agent', agent: liveAgent, store: lens === 'full' ? manager.forGlobal() : empty, workspaceId: undefined, lens }
+      return { kind: 'agent', agent: liveAgent, store: manager.forGlobal(), workspaceId: undefined }
     }
     const store = workspace === null
       ? null
       : manager.forCanonicalWorkspace(
-        workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId, undefined, { lens },
+        workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId,
       )
-    return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace?.workspaceId, lens }
+    return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace?.workspaceId }
   }
 
   if (manager.forGlobal === undefined || !await isAuthenticatedRootSession(ctx, trimmed, signal)) {
     throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
   }
-  if (lens === 'incognito') return { kind: 'session', sessionId: trimmed, store: empty, workspaceId: undefined, lens }
   const matches = ctx.get('workspaceRegistry')?.list().filter(ws => ws.sessionIds.some(s => s === trimmed)) ?? []
   if (matches.length > 1) throw new Error('knowledge: 当前会话具有多个官方工作区成员关系，拒绝歧义检索。')
   const ws = matches[0]
   if (ws !== undefined) {
-    const resolved = await resolveRegisteredStoreAccess(ctx, manager, ws.id, signal ?? lifetime, lens)
-    return { kind: 'session', sessionId: trimmed, store: resolved.store, workspaceId: ws.id, lens }
+    const resolved = await resolveRegisteredStoreAccess(ctx, manager, ws.id, signal ?? lifetime)
+    return { kind: 'session', sessionId: trimmed, store: resolved.store, workspaceId: ws.id }
   }
-  return { kind: 'session', sessionId: trimmed, store: lens === 'full' ? manager.forGlobal() : empty, workspaceId: undefined, lens }
+  return { kind: 'session', sessionId: trimmed, store: manager.forGlobal(), workspaceId: undefined }
 }
 
-/** Check whether two session targets still point at the same agent, workspace, lens, and store instance. */
+/** Check whether two session targets still point at the same agent, workspace, and store instance. */
 export function sameSessionTarget(left: SessionTarget, right: SessionTarget): boolean {
   return left.kind === right.kind
-    && left.lens === right.lens
     && left.workspaceId === right.workspaceId
     && left.store === right.store
     && (left.kind !== 'agent' || right.kind !== 'agent' || left.agent === right.agent)
@@ -389,7 +381,7 @@ export async function uploadRegisteredWorkspaceFile(
   }
 }
 
-/** Serve a verified original document download guarded by workspace/library/session lens checks. */
+/** Serve a verified original document download guarded by workspace/library/session checks. */
 export async function openOriginalRequest(
   deps: {
     readonly ctx: Context
@@ -404,22 +396,19 @@ export async function openOriginalRequest(
   if (parsed === null) return new Response(null, { status: 400, headers })
   const { workspaceId: id, libraryId, path, sha256, revisionId, sessionId } = parsed
   const signal = AbortSignal.any([lifetime, request.signal])
-  const readLens = (): SessionMemoryLens | undefined => (sessionId === null ? undefined : readSessionMemoryLens(ctx, sessionId))
 
-  const resolveSessionWorkspace = async (lens: SessionMemoryLens | undefined): Promise<boolean> => {
+  const resolveSessionWorkspace = async (): Promise<boolean> => {
     if (sessionId === null) return true
-    if (lens === 'incognito') return false
-    const allowGlobalAutoAttach = lens === undefined || lens === 'full'
     const registry = ctx.get('workspaceRegistry')
     const matches = registry?.list().filter(ws => ws.sessionIds.some(s => s === sessionId))
     if (!id) {
-      if (!allowGlobalAutoAttach || libraryId === null || !manager.forGlobal || !manager.libraries) return false
+      if (libraryId === null || !manager.forGlobal || !manager.libraries) return false
       if ((matches?.length ?? 0) > 1) return false
       const ws = matches?.length === 1 ? matches[0] : undefined
       if (ws !== undefined && registry !== undefined) {
         const wsPath = getWorkspaceDirectoryPath(registry, ws)
         if (wsPath === undefined) return false
-        return manager.libraries.isLibraryAttached(ws.id, wsPath, ws.title, libraryId, signal, { lens })
+        return manager.libraries.isLibraryAttached(ws.id, wsPath, ws.title, libraryId, signal)
       }
       return isAuthenticatedRootSession(ctx, sessionId, signal)
     }
@@ -428,14 +417,13 @@ export async function openOriginalRequest(
     if (libraryId !== null && manager.libraries !== undefined && registry !== undefined) {
       const wsPath = getWorkspaceDirectoryPath(registry, ws)
       if (wsPath === undefined) return false
-      return manager.libraries.isLibraryAttached(ws.id, wsPath, ws.title, libraryId, signal, { lens, allowGlobalAutoAttach })
+      return manager.libraries.isLibraryAttached(ws.id, wsPath, ws.title, libraryId, signal)
     }
     return true
   }
 
   try {
-    const initialLens = readLens()
-    if (!await resolveSessionWorkspace(initialLens)) return new Response(null, { status: 403, headers })
+    if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
     let original: { bytes: Uint8Array; format: string }
     if (id === null && libraryId !== null) {
       if (manager.libraries === undefined) return new Response(null, { status: 404, headers })
@@ -444,12 +432,12 @@ export async function openOriginalRequest(
       original = await store.original(path, sha256, signal, revisionId)
     } else {
       if (id === null) return new Response(null, { status: 400, headers })
-      const { store, validate } = await resolveRegisteredStoreAccess(ctx, manager, id, signal, initialLens)
+      const { store, validate } = await resolveRegisteredStoreAccess(ctx, manager, id, signal)
       if (!store.original) return new Response(null, { status: 404, headers })
       original = await store.original(path, sha256, signal, revisionId, libraryId ?? undefined)
       await validate()
     }
-    if (!await resolveSessionWorkspace(readLens())) return new Response(null, { status: 403, headers })
+    if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
     return new Response(Uint8Array.from(original.bytes).buffer, {
       headers: { ...headers, 'content-type': original.format === 'pdf' ? 'application/pdf' : 'application/octet-stream' },
     })

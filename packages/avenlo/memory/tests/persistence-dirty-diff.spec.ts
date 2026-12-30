@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, unlink } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -24,11 +24,10 @@ import {
 } from '../src/core-memory-dao.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { MAX_INDEX_BUCKETS, renderMemoryIndexBlock } from '../src/memory-index-dir.ts'
-import { emptyPreferences } from '../src/preferences.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { planSubagentSettlement } from '../src/store-lifecycle.ts'
 import { StorePersistenceEngine } from '../src/store-persistence.ts'
-import { emptyRecent, RevisionObserverHub, WorkspaceLivenessCoordinator } from '../src/store-policy.ts'
+import { RevisionObserverHub, WorkspaceLivenessCoordinator } from '../src/store-policy.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { MemoryRecord, MemoryView } from '../src/types.ts'
 import { buildTargetScopedWriteGate, captureWriteGateSnapshot, computeSlotRevs, validateWriteGateSnapshot } from '../src/write-gate.ts'
@@ -154,17 +153,15 @@ describe('Opt R4 explicit dirty-ID SQLite diffing, audit pruning, cold lookups, 
     const addedId = written.record?.id
     expect(addedId).toBeDefined()
     if (written.record?.bodyRef !== undefined) {
+      // No automatic write-path Markdown card write-amplification on remember()
       const cardAbs = join(dir, 'files', written.record.bodyRef)
-      expect(existsSync(cardAbs)).toBe(true)
-      // Removing exported markdown card leaves authoritative SQLite rows untouched
-      await unlink(cardAbs)
       expect(existsSync(cardAbs)).toBe(false)
-      const persistedCheck = openCoreDb(dbPath)
-      const reloaded = loadCoreMemoryState(persistedCheck)
-      expect(reloaded.memories.records).toHaveLength(501)
-      expect(reloaded.memories.records.find(r => r.id === addedId)?.text).toContain('#501')
-      expect(reloaded.memories.records.find(r => r.id === partialTarget.id)?.text).toBe(partialTarget.text)
     }
+    const persistedCheck = openCoreDb(dbPath)
+    const reloaded = loadCoreMemoryState(persistedCheck)
+    expect(reloaded.memories.records).toHaveLength(501)
+    expect(reloaded.memories.records.find(r => r.id === addedId)?.text).toContain('#501')
+    expect(reloaded.memories.records.find(r => r.id === partialTarget.id)?.text).toBe(partialTarget.text)
     store.close()
   })
 
@@ -365,58 +362,6 @@ describe('Opt R4 explicit dirty-ID SQLite diffing, audit pruning, cold lookups, 
       expect(persistedA?.text).toBe('Updated text on existing fact A after cross-process advance.')
       expect(persistedA?.serialNo).toBe(10)
       expect(persistedA?.txId).toBe('tx_original_a')
-    } finally {
-      engine.close()
-    }
-  })
-
-  it('wires runtimeDb and usageTracker as beliefRecorder into MemoryV3Companion so 1-hop ripple refutations update in-memory overlay and survive flush', async () => {
-    const dir = await makeTempDir('avenlo-ripple-belief-wire-')
-    const dbPath = resolveCoreDbPath(dir)
-    const coreDb = openCoreDb(dbPath)
-    const engine = new StorePersistenceEngine({
-      dbPath,
-      cardsExportDir: dir,
-      coreDb,
-      memories: { format: 2, cautious: false, drafts: [], records: [], approvals: [], evolutions: [] },
-      recent: emptyRecent(),
-      preferences: emptyPreferences(),
-      docRev: 1,
-      commitSeq: 1,
-      limits: { maxRecentItems: 8, maxRecentBytes: 4096 },
-      liveness: new WorkspaceLivenessCoordinator(),
-      revisionHub: new RevisionObserverHub(),
-    })
-    try {
-      const oldAnchor = makeRecord(1, {
-        id: memoryId('rec_ripple_old'),
-        status: 'superseded',
-        text: '平时爱吃花生日料和坚果甜点',
-      })
-      const newFact = makeRecord(2, {
-        id: memoryId('rec_ripple_new'),
-        replaces: oldAnchor.id,
-        status: 'active',
-        text: '新查出对花生严重过敏',
-      })
-      const dependent: MemoryRecord = {
-        ...makeRecord(3, {
-          id: memoryId('rec_ripple_dep'),
-          status: 'active',
-          text: '每周五常点招牌花生酱拌面',
-        }),
-        derivedFrom: [oldAnchor.id],
-      }
-      engine.v3.onRecordsCommitted([newFact], [oldAnchor], [newFact, dependent])
-      const inMemoryBelief = engine.usageTracker.effectiveBeliefOf(dependent)
-      expect(inMemoryBelief).toBeDefined()
-      expect(inMemoryBelief?.refutingEvidence).toBeGreaterThan(0)
-      expect(inMemoryBelief?.confidence).toBeLessThan(0.5)
-      expect(engine.usageTracker.beliefMultiplierOf(dependent)).toBeLessThan(1)
-      await engine.flushDirtyUsageStats()
-      const persistedBelief = engine.runtimeDb.loadBeliefStates([dependent.id]).get(dependent.id)
-      expect(persistedBelief?.refutingEvidence).toBeGreaterThan(0)
-      expect(engine.usageTracker.effectiveBeliefOf(dependent)?.refutingEvidence).toBeGreaterThan(0)
     } finally {
       engine.close()
     }

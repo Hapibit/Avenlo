@@ -262,7 +262,6 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const desiredControlsTop = baseControlsTop ?? (dom.body.style.height !== '' ? bottom - originY + 8 : undefined)
 
     // Pass 1 (batched DOM reads before any style mutations).
-    const pillRect = !dom.statusPill.hidden ? dom.statusPill.getBoundingClientRect() : undefined
     const measureControlHeight = (control: HTMLElement, fallback: number): number => {
       const direct = control.getBoundingClientRect().height || control.offsetHeight
       if (Number.isFinite(direct) && direct > 0) return direct
@@ -369,12 +368,14 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const maxBubbleWidth = hasImg ? (dom.status.classList.contains('has-actions') ? 290 : 210) : 410
     const skydiveChip = dom.skydiveChip
     const chipVisible = skydiveChip !== undefined && !skydiveChip.hidden
+    const pillVisible = !dom.statusPill.hidden
     const workRailVisible = !dom.workRail.hidden
     const railMaxHeight = workRailVisible ? Math.max(48, Math.floor(bottomFloor - minY)) : 0
 
     dom.status.style.left = ''
     dom.status.style.maxWidth = `${Math.max(0, Math.min(maxBubbleWidth, maxX - minX))}px`
     dom.status.style.maxHeight = `${Math.max(0, floorEdge - minY)}px`
+    if (pillVisible) dom.statusPill.style.maxWidth = `${Math.max(0, Math.min(260, maxX - minX))}px`
     if (chipVisible) skydiveChip.style.maxWidth = `${Math.max(0, maxX - minX)}px`
     if (workRailVisible) dom.workRail.style.maxHeight = `${String(railMaxHeight)}px`
 
@@ -382,6 +383,8 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const width = dom.status.offsetWidth
     const height = dom.status.offsetHeight
     const statusScrollable = dom.status.scrollHeight > dom.status.clientHeight
+    const pillW = pillVisible ? (dom.statusPill.offsetWidth || dom.statusPill.getBoundingClientRect().width) : 0
+    const pillH = pillVisible ? (dom.statusPill.offsetHeight || dom.statusPill.getBoundingClientRect().height || 22) : 0
     const chipW = chipVisible ? (skydiveChip.offsetWidth || skydiveChip.getBoundingClientRect().width) : 0
     const chipH = chipVisible ? (skydiveChip.offsetHeight || skydiveChip.getBoundingClientRect().height || 22) : 0
     const railW = workRailVisible ? (dom.workRail.offsetWidth || 176) : 0
@@ -410,9 +413,19 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     dom.status.classList.toggle('is-obscured', isObscured)
     dom.status.classList.toggle('is-scrollable', statusScrollable)
     const bubbleActive = dom.status.classList.contains('is-on') && !isObscured
-    if (bubbleActive && pillRect && pillRect.width > 0 && pillRect.height > 0
-      && x < pillRect.right && x + width > pillRect.left && y < pillRect.bottom && y + height > pillRect.top) {
-      dom.statusPill.hidden = true
+    if (pillVisible) {
+      const clampedPillCenter = pillW > 0
+        ? (pillW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + pillW / 2, maxX - pillW / 2))
+        : clamp(centerAnchorX, minX, maxX)
+      const pillLeft = pillW > 0 ? clampedPillCenter - pillW / 2 : clampedPillCenter
+      const pillTop = clamp(top - STATUS_GAP - pillH, minY, Math.max(minY, workBottom - pillH))
+      if (bubbleActive && pillW > 0 && pillH > 0
+        && x < pillLeft + pillW && x + width > pillLeft && y < pillTop + pillH && y + height > pillTop) {
+        dom.statusPill.hidden = true
+      } else {
+        dom.statusPill.style.left = `${clampedPillCenter - originX}px`
+        dom.statusPill.style.top = `${pillTop - originY}px`
+      }
     }
 
     if (chipVisible) {
@@ -420,7 +433,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
         ? (chipW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + chipW / 2, maxX - chipW / 2))
         : clamp(centerAnchorX, minX, maxX)
       const chipLeft = chipW > 0 ? clampedChipCenter - chipW / 2 : clampedChipCenter
-      let chipTop = clamp(originY + 6, minY, Math.max(minY, workBottom - chipH))
+      let chipTop = clamp(top - STATUS_GAP - chipH, minY, Math.max(minY, workBottom - chipH))
       if (bubbleActive && chipLeft < x + width && chipLeft + chipW > x && chipTop < y + height && chipTop + chipH > y) {
         const aboveBubble = y - STATUS_GAP - chipH
         const belowBubble = y + height + STATUS_GAP

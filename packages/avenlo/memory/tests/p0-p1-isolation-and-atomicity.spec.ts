@@ -11,7 +11,6 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import * as memoryPlugin from '../src/index.ts'
-import { getOwnerMemoryUi } from './memory-test-helpers.ts'
 import { closeEpisodicTimelineDb } from '../src/episodic-timeline.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { closeStoreBudgetLedger } from '../src/budget-ledger.ts'
@@ -19,7 +18,6 @@ import { openCoreDb } from '../src/core-db.ts'
 import { bumpMemoryDocRevInTx, upsertMemoryRecordInTx } from '../src/core-memory-dao.ts'
 import { MemoryStore } from '../src/store.ts'
 import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
-import { renderStableWithFrozenCoreText } from '../src/store-context.ts'
 import { detectScopedHitContradictions } from '../src/store-health.ts'
 import type { MemoryView } from '../src/types.ts'
 
@@ -32,25 +30,6 @@ class RecordingAdapter extends LlmAdapter {
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
-}
-
-function extractLatestRuntimeContextText(req: GenerateOptions): string | undefined {
-  for (let i = req.messages.length - 1; i >= 0; i -= 1) {
-    const msg = req.messages[i]
-    if (msg?.source?.kind !== 'runtime-context') continue
-    return msg.content
-      .filter((block): block is { readonly type: 'text'; readonly text: string } => block.type === 'text')
-      .map(block => block.text)
-      .join('\n')
-  }
-  return undefined
-}
-
-function extractLatestCoreBlock(req: GenerateOptions): string | undefined {
-  const latestRuntimeCtx = extractLatestRuntimeContextText(req)
-  if (latestRuntimeCtx === undefined) return undefined
-  const match = /<core_memory>[\s\S]*?<\/core_memory>/u.exec(latestRuntimeCtx)
-  return match?.[0]
 }
 
 const cleanups: (() => Promise<void> | void)[] = []
@@ -80,101 +59,7 @@ async function makeTempDir(prefix = 'avenlo-p0p1-'): Promise<string> {
 }
 
 describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradiction regressions', () => {
-  it('[P0-2] immediately stops injecting frozen <core_memory> when an already-committed session switches to incognito', async () => {
-    const home = await makeTempDir('avenlo-p0-2-')
-    vi.stubEnv('DSH_HOME', home)
-    const ctx = new Context()
-    cleanups.push(() => ctx.fiber.dispose())
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
-    await ctx.plugin(UserQuestions)
-    await ctx.plugin(memoryPlugin)
-    const adapter = new RecordingAdapter()
-    ctx.llm.registerAdapter(['mock'], adapter)
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const rootSessionId = SessionId('sess-p0-2-incognito')
-    const agent = await loop.create(rootSessionId, { provider: 'mock', model: 'mock' })
-    const ui = getOwnerMemoryUi(ctx)
-    const sig = new AbortController().signal
-
-    const sendTurn = async (text: string): Promise<GenerateOptions> => {
-      agent.followup(createUserMessage({
-        content: [{ type: 'text', text }],
-        source: { kind: 'user', rpcId: `inc-${agent.session.seq}` },
-      }))
-      await agent.whenIdle()
-      return adapter.requests.at(-1)!
-    }
-
-    const savedA = await ui.remember(agent, '叫我阿林', 'user_fact', 'global', undefined, sig)
-    const savedB = await ui.remember(agent, '写代码默认用双空格缩进', 'user_fact', 'global', undefined, sig)
-    if ('cancelled' in savedA || savedA.record === undefined || 'cancelled' in savedB || savedB.record === undefined) {
-      throw new Error('expected saved core records')
-    }
-
-    // Turn 1: commits baseline frozen <core_memory>
-    const req1 = await sendTurn('你好，准备开始')
-    const frozenCore = extractLatestCoreBlock(req1)
-    expect(frozenCore).toBeDefined()
-    if (frozenCore === undefined) throw new Error('expected frozen core')
-    expect(frozenCore).toContain('叫我阿林')
-    expect(frozenCore).toContain('双空格缩进')
-
-    // Direct store-level and pure-helper frozen-core renderers MUST also refuse incognito
-    const directStore = await MemoryStore.open(join(home, 'avenlo'))
-    cleanups.push(() => { directStore.close() })
-    const incognitoDirect = directStore.renderStableWithFrozenCore(
-      rootSessionId,
-      new Set(),
-      { sessionId: rootSessionId, lens: 'incognito' },
-      frozenCore,
-      4096,
-    )
-    expect(incognitoDirect).toBe('')
-    const pureHelperResult = renderStableWithFrozenCoreText({
-      frozenCoreText: frozenCore,
-      maxBytes: 4096,
-      lens: 'incognito',
-      renderRecent: () => '<recent_memory>should not appear</recent_memory>',
-      renderFallbackStable: () => frozenCore,
-    })
-    expect(pureHelperResult).toBe('')
-
-    // Switch committed session to incognito before Turn 2
-    const beforeTurn2Nodes = agent.session.surface.nodes.length
-    await ui.setSessionLens(agent, 'incognito', sig)
-    const req2 = await sendTurn('继续聊聊刚才的项目')
-    expect(extractLatestCoreBlock(req2)).toBeUndefined()
-    expect(extractLatestRuntimeContextText(req2)).toContain('Current runtime context: none')
-    const newTurn2Events = JSON.stringify(
-      agent.session.surface.nodes.slice(beforeTurn2Nodes).map(seq => agent.session.eventAt(seq)),
-    )
-    expect(newTurn2Events).not.toContain('<core_memory>')
-    expect(newTurn2Events).not.toContain('叫我阿林')
-    expect(newTurn2Events).not.toContain('双空格缩进')
-    expect(newTurn2Events).not.toContain('<memory_invalidation>')
-    expect(newTurn2Events).toContain('<memory_policy>')
-
-    // Turn 3 while still incognito: still zero <core_memory> and no duplicate policy spam
-    const beforeTurn3Nodes = agent.session.surface.nodes.length
-    const req3 = await sendTurn('再帮我看一眼接口设计')
-    expect(extractLatestCoreBlock(req3)).toBeUndefined()
-    const newTurn3Events = JSON.stringify(
-      agent.session.surface.nodes.slice(beforeTurn3Nodes).map(seq => agent.session.eventAt(seq)),
-    )
-    expect(newTurn3Events).not.toContain('<core_memory>')
-    expect(newTurn3Events).not.toContain('<memory_policy>')
-
-    // Forget savedA while in incognito, then return to full -> Turn 4 cleanly rebuilds without savedA
-    await ui.forget(agent, [savedA.record.id], sig)
-    await ui.setSessionLens(agent, 'full', sig)
-    const req4 = await sendTurn('继续')
-    const rebuiltCore = extractLatestCoreBlock(req4)
-    expect(rebuiltCore).toBeDefined()
-    expect(rebuiltCore).not.toContain('叫我阿林')
-    expect(rebuiltCore).toContain('双空格缩进')
-  })
-
-  it('[P0-3] enforces session isolation, workspace lens, incognito lens, and mutedIds in queryHistoricalContext', async () => {
+  it('[P0-3] enforces session isolation, workspace isolation, and mutedIds in queryHistoricalContext', async () => {
     const dir = await makeTempDir('avenlo-p0-3-')
     const store = await MemoryStore.open(dir)
     cleanups.push(() => { store.close() })
@@ -221,7 +106,6 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     const sessBHistory = store.v3.queryHistoricalContext('我以前在新宿住过哪里吃过什么？', {
       sessionId: sessB,
       workspaceId: ws1,
-      lens: 'full',
     })
     expect(sessBHistory.some(ep => ep.summary.includes('京王广场'))).toBe(false)
     expect(sessBHistory.some(ep => ep.summary.includes('新宿站南口'))).toBe(false)
@@ -231,7 +115,6 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     const sessBWsHistory = store.v3.queryHistoricalContext('我以前打包工具用过什么？', {
       sessionId: sessB,
       workspaceId: ws1,
-      lens: 'full',
     })
     expect(sessBWsHistory.some(ep => ep.memoryIds.includes(wsRec.id))).toBe(true)
 
@@ -239,47 +122,27 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     const sessAHistory = store.v3.queryHistoricalContext('我以前在新宿住过哪里？', {
       sessionId: sessA,
       workspaceId: ws1,
-      lens: 'full',
     })
     expect(sessAHistory.some(ep => ep.memoryIds.includes(sessionOnlyRec.id))).toBe(true)
 
-    // 2. Workspace-only lens: excludes global episodes (workspaceId === '' && sessionId === '')
-    const wsLensHistory = store.v3.queryHistoricalContext('我以前喝什么咖啡？', {
-      sessionId: sessA,
-      workspaceId: ws1,
-      lens: 'workspace',
-    })
-    expect(wsLensHistory.some(ep => ep.memoryIds.includes(globalRec.id))).toBe(false)
-    expect(wsLensHistory.some(ep => ep.summary.includes('耶加雪菲'))).toBe(false)
-
-    // Full lens from another workspace ws2 still sees global episode, NOT ws1 episode
+    // 2. Another workspace ws2 still sees global episode, NOT ws1 episode
     const ws2FullHistory = store.v3.queryHistoricalContext('我以前喝什么咖啡？', {
       sessionId: sessB,
       workspaceId: ws2,
-      lens: 'full',
     })
     expect(ws2FullHistory.some(ep => ep.memoryIds.includes(globalRec.id))).toBe(true)
     expect(ws2FullHistory.some(ep => ep.memoryIds.includes(wsRec.id))).toBe(false)
 
-    // 3. Incognito lens: returns empty unconditionally
-    const incognitoHistory = store.v3.queryHistoricalContext('我以前打包工具用过什么？', {
-      sessionId: sessA,
-      workspaceId: ws1,
-      lens: 'incognito',
-    })
-    expect(incognitoHistory).toEqual([])
-
-    // 4. mutedIds: excludes muted memory IDs
+    // 3. mutedIds: excludes muted memory IDs
     const mutedHistory = store.v3.queryHistoricalContext('以前团队周五做什么复盘？', {
       sessionId: sessA,
       workspaceId: ws1,
-      lens: 'full',
       mutedIds: new Set([mutedWsRec.id]),
     })
     expect(mutedHistory.some(ep => ep.memoryIds.includes(mutedWsRec.id))).toBe(false)
     expect(mutedHistory.some(ep => ep.summary.includes('慢查询复盘'))).toBe(false)
 
-    // 5. buildPreStepEnrichment forwards sessionId even when params.view is omitted
+    // 4. buildPreStepEnrichment forwards sessionId even when params.view is omitted
     const enrichmentOtherSession = await store.v3.buildPreStepEnrichment({
       userText: '我以前在新宿住过哪里？',
       hits: [],

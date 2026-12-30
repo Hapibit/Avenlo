@@ -222,18 +222,6 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
     const promoteToGlobal = vi.fn(async () => ({}))
     const recordStudyReview = vi.fn(async () => ({ promotedToMastered: true }))
     const rollbackCausalClosure = vi.fn(async () => ({}))
-    const scanLocalCardEdits = vi.fn(async () => ({
-      scannedFiles: 0,
-      bulkDeleteTripped: true,
-      deletedRatio: 1,
-      diffs: [{
-        id: studyRecord.id,
-        cardPath: studyRecord.bodyRef!,
-        kind: 'deleted' as const,
-        oldText: studyRecord.text,
-        blockedReason: '检测到超过 50% 卡片被批量删除，已触发防误删熔断',
-      }],
-    }))
     const observedAddresses: string[] = []
 
     render(
@@ -255,7 +243,6 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
         promoteToGlobal={promoteToGlobal}
         recordStudyReview={recordStudyReview}
         rollbackCausalClosure={rollbackCausalClosure}
-        scanLocalCardEdits={scanLocalCardEdits}
       />,
     )
 
@@ -288,7 +275,6 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
     expect((await screen.findByRole('tab', { name: `${zh.evolutionTab} 1` })).getAttribute('aria-selected')).toBe('true')
     expect(screen.queryByRole('button', { name: '检查本地导出' })).toBeNull()
-    expect(scanLocalCardEdits).not.toHaveBeenCalled()
     const causalBtn = screen.getByRole('button', { name: zh.causalRollbackAction })
     expect((causalBtn as HTMLButtonElement).disabled).toBe(false)
     // Causal rollback requires explicit 2-step confirmation

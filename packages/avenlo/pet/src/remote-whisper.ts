@@ -92,7 +92,7 @@ const WHISPER_SYSTEM_PROMPT = [
   '如果不适合打扰请只回复 [SKIP]。不要调用工具。',
 ].join('')
 
-/** Build the explicit `system` prompt for 0.4 whisper calls, appending companion persona only when non-incognito. */
+/** Build the explicit `system` prompt for 0.4 whisper calls, appending companion persona when available. */
 export function buildWhisperSystemPrompt(personaContext?: string): string {
   const trimmedPersona = personaContext?.trim()
   if (trimmedPersona === undefined || trimmedPersona.length === 0) return WHISPER_SYSTEM_PROMPT

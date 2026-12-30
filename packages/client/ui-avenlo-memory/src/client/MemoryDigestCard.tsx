@@ -70,6 +70,8 @@ const SKIPPED_REASON_KEYS: ReadonlyMap<string, MemoryKey> = new Map<string, Memo
   ['no-verified-user-sources', 'digestSkipNoVerifiedSources'],
   ['session-query-unavailable', 'digestSkipSessionQueryUnavailable'],
   ['already-dreamed-today', 'digestSkipAlreadyDreamed'],
+  ['stale-write-gate', 'digestSkipStaleWriteGate'],
+  ['parse-failed-backoff', 'digestSkipParseFailedBackoff'],
 ])
 
 /**

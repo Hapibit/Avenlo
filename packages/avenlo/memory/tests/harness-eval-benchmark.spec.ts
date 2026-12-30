@@ -10,6 +10,7 @@ import {
   applyRetrievalFeedback,
   computeAdoptedMemoryIds,
   computeBayesianReliabilityMultiplier,
+  DEFAULT_MEMO_HARNESS_KNOBS,
   defaultMemoHarnessState,
   resolveHarnessKnobsForDomain,
 } from '../src/retrieval-harness.ts'
@@ -123,7 +124,7 @@ describe('Avenlo Offline Harness Evaluation & Ablation Benchmark (Mini Meta-Harn
       expect(attribution.adoptedIds).toEqual([provenRec.id])
       expect(attribution.unadoptedIds).toEqual([distractorRec.id])
 
-      // 2. Per-domain isolated calibration: noisy daily feedback tightens `daily` without hurting `project`!
+      // 2. Per-domain isolated feedback stats: noisy daily feedback does not pollute project stats, while knobs stay stable!
       let harnessState = defaultMemoHarnessState('2026-12-09T00:00:00.000Z')
       for (let i = 0; i < 4; i += 1) {
         harnessState = applyRetrievalFeedback(harnessState, { kind: 'noise_dismissed', domain: 'daily' })
@@ -133,9 +134,12 @@ describe('Avenlo Offline Harness Evaluation & Ablation Benchmark (Mini Meta-Harn
       }
       const dailyKnobs = resolveHarnessKnobsForDomain(harnessState, 'daily')
       const projectKnobs = resolveHarnessKnobsForDomain(harnessState, 'project')
-      expect(dailyKnobs.lexicalNoiseRatio).toBeGreaterThan(projectKnobs.lexicalNoiseRatio)
-      expect(dailyKnobs.lexicalNoiseRatio).toBeGreaterThan(0.38)
-      expect(projectKnobs.lexicalNoiseRatio).toBeLessThan(0.25)
+      expect(dailyKnobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
+      expect(projectKnobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
+      expect(harnessState.domainStats?.daily?.noise).toBe(4)
+      expect(harnessState.domainStats?.daily?.misses).toBe(0)
+      expect(harnessState.domainStats?.project?.misses).toBe(4)
+      expect(harnessState.domainStats?.project?.noise).toBe(0)
 
       // 3. Bayesian reliability multiplier centers at exact 1.0, lifts proven skills, and demotes flaky ones
       const neutralMult = computeBayesianReliabilityMultiplier({ helpful: 0, noise: 0, corrections: 0 })
@@ -165,12 +169,12 @@ describe('Avenlo Offline Harness Evaluation & Ablation Benchmark (Mini Meta-Harn
       const scorecard = {
         benchmark: 'avenlo-harness-eval-v1',
         adoptionPrecision: attribution.adoptedIds.length === 1 && attribution.unadoptedIds.length === 1 ? 1.0 : 0.0,
-        domainIsolationDelta: Number((dailyKnobs.lexicalNoiseRatio - projectKnobs.lexicalNoiseRatio).toFixed(4)),
+        domainStatsIsolated: harnessState.domainStats?.daily?.noise === 4 && harnessState.domainStats?.project?.misses === 4,
         bayesianSpread: Number((provenMult - flakyMult).toFixed(4)),
         flakyProceduralDetected: dream.flakyProceduralIds?.length ?? 0,
       }
       expect(scorecard.adoptionPrecision).toBe(1)
-      expect(scorecard.domainIsolationDelta).toBeGreaterThan(0.15)
+      expect(scorecard.domainStatsIsolated).toBe(true)
       expect(scorecard.bayesianSpread).toBeGreaterThan(0.35)
       expect(scorecard.flakyProceduralDetected).toBe(1)
       store.close()

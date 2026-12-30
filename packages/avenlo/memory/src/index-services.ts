@@ -15,12 +15,11 @@ import { enrichMemoryCardsWithModel, type ModelIndexRetryState } from './llm-ind
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
 import { recallOwnerGlobalMemories } from './owner-global-recall.ts'
 import { consolidateCues } from './remote.ts'
-import { createScopedMemoryRead } from './scoped-read.ts'
 import { isSkydiveCueSession } from './sources.ts'
 import type { MemoryStore } from './store.ts'
 import { isLiveNonSubagentRoot, listLiveRootAgents } from './subagent-bridge.ts'
 import type {
-  MemoryId, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryRecallStrategy, SessionMemoryLens,
+  MemoryId, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryRecallStrategy,
 } from './types.ts'
 import { memoryView } from './workspace.ts'
 
@@ -159,21 +158,6 @@ export function resolveWorkspaceMainDirectory(
   }
   const legacyPath: unknown = Reflect.get(ws, 'path')
   return typeof legacyPath === 'string' && legacyPath.trim().length > 0 ? legacyPath : undefined
-}
-
-/**
- * 从根 Agent 待处理首轮收件箱提取查询文本，用于首次核心上下文渲染对齐。
- * @param agent - 根会话 Agent 实例。
- * @returns 拼接后的首轮查询文本。
- */
-function extractFirstTurnPendingQuery(agent: Agent): string {
-  const parts: string[] = []
-  for (const message of agent.inbox.nextTurn) {
-    for (const block of message.content) {
-      if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text.trim())
-    }
-  }
-  return parts.join('\n').trim()
 }
 
 /**
@@ -321,12 +305,18 @@ export function createWarmupScheduler(params: {
   const failedModelIndexAttempts = new Map<string, ModelIndexRetryState>()
 
   const scheduleVectorWarmup = (): void => {
-    if (params.lifetimeSignal.aborted || params.getStore().getResolvedEmbedding().mode === 'lexical') return
+    if (
+      params.lifetimeSignal.aborted
+      || params.getStore().getResolvedEmbedding().mode === 'lexical'
+    ) return
     if (vectorWarmupTimer !== undefined) clearTimeout(vectorWarmupTimer)
     vectorWarmupTimer = setTimeout(() => {
       vectorWarmupTimer = undefined
       const store = params.getStore()
-      if (params.lifetimeSignal.aborted || store.getResolvedEmbedding().mode === 'lexical') return
+      if (
+        params.lifetimeSignal.aborted
+        || store.getResolvedEmbedding().mode === 'lexical'
+      ) return
       void params.trackInFlight(store.warmVectorsAsync(params.lifetimeSignal, 32).catch((error: unknown) => {
         if (!params.lifetimeSignal.aborted) params.ctx.logger.debug('avenlo-memory: vector warmup deferred: %s', error)
       }))
@@ -436,7 +426,7 @@ export function createSessionObserver(params: {
 }
 
 /**
- * 注册 `avenloMemoryRead`、`avenloMemoryContext`、`avenloMemoryDigest`、`avenloMemoryConsolidate` 四个 Cordis 服务
+ * 注册 `avenloMemoryContext`、`avenloMemoryDigest`、`avenloMemoryConsolidate` 三个 Cordis 服务
  * 以及 `avenlo-memory:recent` 系统提示上下文提供器。
  * @param params - 服务注册所需依赖集合。
  */
@@ -460,23 +450,11 @@ export function registerMemoryServicesAndPrompt(params: {
     getRecallStrategy, trackInFlight, digestManager, syncWorkspaceAnchors, rootCoreProjections, pendingRootDeltaCommits,
   } = params
 
-  ctx.provide('avenloMemoryRead', createScopedMemoryRead(ctx, store, lifetimeSignal))
   ctx.provide('avenloMemoryContext', {
     renderForSession: (sessionId: string): string => {
       if (lifetimeSignal.aborted) return ''
       const agent = ctx.get('agents')?.list().find(candidate => candidate.session.id === sessionId)
       return agent === undefined ? '' : renderVoiceAndRecentForSession(ctx, store, sessionId, getVisibleSeqs(agent.session))
-    },
-    getSessionLens: (sessionId: string): SessionMemoryLens => {
-      const trimmed = sessionId.trim()
-      if (lifetimeSignal.aborted || trimmed.length === 0) return 'full'
-      const sid = SessionId(trimmed)
-      try {
-        return store.applySessionPolicyToView(memoryView(ctx, sid)).lens ?? 'full'
-      } catch (error) {
-        ctx.logger.debug('avenlo-memory: getSessionLens fallback (%s): %s', trimmed, error)
-        return store.getSessionPolicy(sid).lens
-      }
     },
     hasLiveMemory: (memoryId: string): boolean => !lifetimeSignal.aborted && store.hasLiveMemory(memoryId),
     isTombstoned: (text, scope, options) => !lifetimeSignal.aborted && store.v3.isTombstoned(text, scope, options),
@@ -536,36 +514,18 @@ export function registerMemoryServicesAndPrompt(params: {
       syncWorkspaceAnchors()
       const visibleSeqs = getVisibleSeqs(agent.session)
       const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
-      const currentLens: SessionMemoryLens = view.lens ?? 'full'
       const replaceGeneration = agent.session.surface.replaceGeneration
       const workspaceKey = view.workspaceId === undefined ? undefined : String(view.workspaceId)
       const existing = rootCoreProjections.get(agent.session.id)
-      if (currentLens === 'incognito') {
-        pendingRootDeltaCommits.delete(agent.session.id)
-        if (existing !== undefined) {
-          existing.lens = 'incognito'
-          existing.frozenCoreText = ''
-          existing.frozenBaselineText = ''
-          existing.deliveredCoreIds.clear()
-          existing.truncatedCoreIds.clear()
-          existing.pendingInvalidations.clear()
-        }
-        return ''
-      }
       const structuralReset = existing === undefined || !existing.baselineCommitted
-        || existing.lens === 'incognito'
         || existing.replaceGeneration !== replaceGeneration || existing.workspaceId !== workspaceKey
         || existing.maxRecentBytes !== maxRecentBytes
       if (structuralReset) {
         pendingRootDeltaCommits.delete(agent.session.id)
-        const firstTurnQuery = extractFirstTurnPendingQuery(agent)
-        const snap = store.renderStableContextSnapshot(
-          agent.session.id, visibleSeqs, view, maxRecentBytes,
-          firstTurnQuery.length > 0 ? { query: firstTurnQuery } : undefined,
-        )
+        const snap = store.renderStableContextSnapshot(agent.session.id, visibleSeqs, view, maxRecentBytes)
         rootCoreProjections.set(agent.session.id, buildNextRootCoreProjection({
           existing, replaceGeneration, workspaceKey,
-          maxRecentBytes, currentLens, snap, session: agent.session, pluginName,
+          maxRecentBytes, snap, session: agent.session, pluginName,
         }))
         return snap.text
       }

@@ -9,7 +9,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { openPetCoreDb } from './core-db-client.ts'
 import {
-  debugPetOptionalError, isIncognitoPetSession, readCompanionPersonaContext, readPetSessionMemoryLens,
+  debugPetOptionalError, readCompanionPersonaContext,
 } from './ephemeral-chat.ts'
 import { hasActiveVoiceCall } from './remote-whisper.ts'
 import {
@@ -451,10 +451,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       hasActiveCall: () => hasActiveVoiceCall(ctx),
       readProactivity: () => readCompanionProactivity(ctx),
       readDesktopPulse: () => readDesktopPulseSnapshot(ctx),
-      readSessionLens: sessionId => readPetSessionMemoryLens(ctx, sessionId),
-      readPersonaContext: (sid, nowMs) => (isIncognitoPetSession(ctx, sid) ? undefined : readCompanionPersonaContext(ctx, sid, nowMs)),
+      readPersonaContext: (sid, nowMs) => readCompanionPersonaContext(ctx, sid, nowMs),
       readCompanionSnapshot: () => readCompanionAngerSnapshot(ctx, store),
-      readMemoryDigest: sid => (isIncognitoPetSession(ctx, sid) ? undefined : readMemoryDigestSnapshot(ctx)),
+      readMemoryDigest: () => readMemoryDigestSnapshot(ctx),
       readSurfacedDigestIds: () => store.readSurfacedDigestIds(),
       markDigestSurfaced: (id, atMs) => {
         void store.recordSurfacedDigest(id, atMs).catch((error: unknown) => {
@@ -463,7 +462,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       },
       readAmbientNow: readAmbientNowView,
       readUpcomingTodos: () => todos.cachedUpcoming(4),
-      readLearningHighlights: (sid, nowMs) => (isIncognitoPetSession(ctx, sid) ? [] : readCompanionLearningHighlights(ctx, sid, nowMs)),
+      readLearningHighlights: (sid, nowMs) => readCompanionLearningHighlights(ctx, sid, nowMs),
       pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
       deliverNotice: deliverProactiveNotice,
       clearNotices: () => { store.clearSilentNotices() },

@@ -96,7 +96,7 @@ function shingleDigestHex(key: string): string {
 }
 
 describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relationship-changed event', () => {
-  it('activates PersonaTree drilldown on topic-matched turns inside dynamic tail <companion_expression>, stays KV-prefix-safe, dedups subjectiveInsights, and silences on super-agent coding & incognito sessions', async () => {
+  it('activates PersonaTree drilldown on topic-matched turns inside dynamic tail <companion_expression>, stays KV-prefix-safe, dedups subjectiveInsights, and silences on super-agent coding turns', async () => {
     const home = await makeTempDir('avenlo-pt-drilldown-')
     vi.stubEnv('DSH_HOME', home)
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
@@ -147,14 +147,8 @@ describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relat
     await ctx.plugin(TestSessionQueryEngine)
     await ctx.plugin(PluginState)
 
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([
-      ['chat-drill-root', 'full'],
-      ['super-drill-root', 'full'],
-      ['incognito-drill-root', 'incognito'],
-    ])
     ctx.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: (sessionId: string) => lenses.get(sessionId) ?? 'full',
       hasLiveMemory: () => true,
       classifyMemoryIds: (ids: readonly string[]) => ({ liveIds: new Set(ids), missingIds: new Set<string>() }),
     })
@@ -208,34 +202,22 @@ describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relat
     const engReq = adapter.requests.at(-1)!
     expect(runtimeContextText(engReq)).not.toContain('<companion_expression>')
     expect(runtimeContextText(engReq)).not.toContain('personaDrilldown')
-
-    // 3. Incognito session silences personaDrilldown completely even on exact topic match
-    const incognitoAgent = await createChatRootAgent(ctx, SessionId('incognito-drill-root'), { provider: 'mock', model: 'mock' })
-    incognitoAgent.followup(createUserMessage({
-      content: [{ type: 'text', text: '讲讲奇异值分解的拉伸椭圆' }],
-      source: { kind: 'user', rpcId: 'pt-inc-1' },
-    }))
-    await incognitoAgent.whenIdle()
-    const incReq = adapter.requests.at(-1)!
-    expect(runtimeContextText(incReq)).not.toContain('personaDrilldown')
-    expect(runtimeContextText(incReq)).not.toContain('拉伸椭圆')
   })
 
-  it('feeds up to 4 settled diaries into cross-surface growth material & prompt while filtering tombstones, secrets, builtin seeds, and incognito diaries', async () => {
+  it('feeds up to 4 settled diaries into cross-surface growth material & prompt while filtering tombstones, secrets, and builtin seeds', async () => {
     const home = await makeTempDir('avenlo-diary-funnel-')
     vi.stubEnv('DSH_HOME', home)
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
     const store = await CompanionStore.open(dbPath)
     const sig = makeSignal()
 
-    // Seed 5 settled diaries + 1 secret diary + 1 tombstoned diary + 1 incognito diary + 1 builtin seed
+    // Seed 5 settled diaries + 1 secret diary + 1 tombstoned diary + 1 builtin seed
     await store.applyLife({ kind: 'diary', date: '2026-12-01', text: '第一篇老日记，应该因超过4条上限被裁剪', moodLabel: '平静' }, { human: true }, sig)
     await store.applyLife({ kind: 'diary', date: '2026-12-02', text: '今晚陪着改完一个难缠的状态机，节奏挺顺', moodLabel: '充实' }, { human: true }, sig)
     await store.applyLife({ kind: 'diary', date: '2026-12-03', text: '午后一起散步聊了摄影构图，心情轻快', moodLabel: '开心' }, { human: true }, sig)
     await store.applyLife({ kind: 'diary', date: '2026-12-04', text: '发现把结论放在第一句大家沟通更省力', moodLabel: '专注' }, { human: true }, sig)
     await store.applyLife({ kind: 'diary', date: '2026-12-05', text: '晚饭后听雨写小记，慢慢养成早睡默契', moodLabel: '安稳' }, { human: true }, sig)
     await store.applyLife({ kind: 'diary', date: '2026-12-07', text: '今晚提到了被遗忘的紫薯芋泥蛋糕秘密', moodLabel: '回忆' }, { human: true }, sig)
-    await store.applyLife({ kind: 'diary', date: '2026-12-08', text: '无痕会话里写的私密随笔绝不跨面泄露', moodLabel: '私密' }, { human: false, sessionId: 'incognito-diary-root' }, sig)
 
     // Inject a legacy secret-bearing diary, a builtin seed diary, and a tombstone matching "紫薯芋泥蛋糕"
     const coreDb = openCompanionCoreDb(dbPath)
@@ -289,7 +271,6 @@ describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relat
     cleanups.push(() => ctx.fiber.dispose())
     ctx.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: (sessionId: string) => (sessionId === 'incognito-diary-root' ? 'incognito' : 'full'),
       hasLiveMemory: () => true,
       classifyMemoryIds: (ids: readonly string[]) => ({ liveIds: new Set(ids), missingIds: new Set<string>() }),
     })
@@ -304,7 +285,6 @@ describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relat
     expect(joined).not.toContain('第一篇老日记')
     expect(joined).not.toContain('sk-proj-')
     expect(joined).not.toContain('紫薯芋泥蛋糕')
-    expect(joined).not.toContain('无痕会话里写的私密随笔')
     expect(joined).not.toContain('内置示例日记')
 
     const prompt = buildCrossSurfaceGrowthPrompt(store, material)

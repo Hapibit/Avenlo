@@ -1,15 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { ReasoningEffortId, type LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi } from 'vitest'
-import { LEGACY_PET_ID } from '../src/collection.ts'
-import { closeAllPetCoreDbs } from '../src/core-db-client.ts'
 import { EphemeralChatFlightCoordinator } from '../src/ephemeral-chat-flight.ts'
-import { PetStore } from '../src/store.ts'
-import { TodoStore } from '../src/todo-store.ts'
 import type { PetId } from '../src/types.ts'
 import {
   buildEphemeralChatSystemPrompt,
@@ -407,133 +400,6 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
       await coordinator.execute({ petId: 'pet-a', text: '销毁后首句', requestId: 'a-3' }, sig, callCtx)
       expect(calls[3]?.messages).toHaveLength(1)
       expect(JSON.stringify(calls[3]?.messages)).not.toContain('宠物A第一句')
-    } finally {
-      await ctx.fiber.dispose()
-    }
-  })
-
-  it('enforces full / workspace / incognito MemoryLens gating at source in context readers and EphemeralChatFlightCoordinator', async () => {
-    const ctx = new Context()
-    try {
-      let currentLens: 'full' | 'workspace' | 'incognito' | 'throw' = 'workspace'
-      const relationshipSummary = vi.fn(() => ({ stageLabel: '铁杆老友', toneHint: '私密熟稔打趣' }))
-      const recentPetMoment = vi.fn(() => ({ kind: 'soothe', at: 100_000, summary: '刚刚被摸头哄好了' }))
-      const ambientNow = vi.fn(() => ({
-        activity: '整理书桌',
-        resting: 'awake',
-        summary: '此刻安排: 整理书桌',
-        duePromises: ['今晚十一点前早睡'],
-      }))
-      const getPetDigest = vi.fn(() => [{ summary: '跨会话私人记忆摘要' }])
-      const recordEphemeralCue = vi.fn(async () => undefined)
-
-      ctx.reflect.provide('avenloMemoryContext', {
-        getSessionLens: () => {
-          if (currentLens === 'throw') throw new Error('lens fault')
-          return currentLens
-        },
-      })
-      ctx.reflect.provide('avenloMemoryDigest', { getPetDigest })
-      ctx.reflect.provide('avenloMemoryConsolidate', { recordEphemeralCue })
-      ctx.reflect.provide('avenloCompanion', {
-        snapshotFor: () => ({
-          persona: { name: '阿橘', description: '代码搭子', style: { cute: 1, custom: '私密昵称风格' } },
-          growth: [{ id: 'g1', text: '记住主人私密作息' }],
-          mood: { label: '专注' },
-        }),
-        relationshipSummary,
-        recentPetMoment,
-        ambientNow,
-      })
-
-      // 1. workspace lens strips relationship/growth/promises/digest/cue writes while keeping neutral persona & ambient.
-      const wsPersona = readCompanionPersonaContext(ctx, 'ws-sid', 105_000, 'workspace')
-      expect(wsPersona).toContain('搭子名:阿橘')
-      expect(wsPersona).toContain('此刻心情:专注')
-      expect(wsPersona).not.toContain('成长习惯:')
-      expect(wsPersona).not.toContain('记住主人私密作息')
-      expect(wsPersona).not.toContain('关系阶段:')
-      expect(wsPersona).not.toContain('铁杆老友')
-      expect(relationshipSummary).not.toHaveBeenCalled()
-
-      const wsAmbient = readCompanionAmbient(ctx, 'ws-sid', 'workspace')
-      expect(wsAmbient?.activity).toBe('整理书桌')
-      expect(wsAmbient?.duePromises).toBeUndefined()
-
-      expect(readMemoryDigestSummary(ctx, 105_000, 'workspace', 'ws-sid')).toBeUndefined()
-      expect(getPetDigest).not.toHaveBeenCalled()
-      recordOptionalEphemeralMemoryCue(ctx, { petId: 'pet-a', userText: '工作区对话', sessionId: 'ws-sid' }, 'workspace')
-      expect(recordEphemeralCue).not.toHaveBeenCalled()
-
-      // 2. incognito lens strips all persona/relationship/growth/recentPetMoment/ambient/digest/cue data at source.
-      expect(readCompanionPersonaContext(ctx, 'incog-sid', 105_000, 'incognito')).toBeUndefined()
-      expect(readCompanionAmbient(ctx, 'incog-sid', 'incognito')).toBeUndefined()
-      expect(recentPetMoment).toHaveBeenCalledTimes(1)
-      expect(ambientNow).toHaveBeenCalledTimes(1)
-
-      // 3. Throwing getSessionLens fails closed to incognito when explicit lens is omitted.
-      currentLens = 'throw'
-      expect(readCompanionPersonaContext(ctx, 'ws-sid', 105_000)).toBeUndefined()
-      expect(readCompanionAmbient(ctx, 'ws-sid')).toBeUndefined()
-      expect(readMemoryDigestSummary(ctx, 105_000, undefined, 'ws-sid')).toBeUndefined()
-
-      // 4. EphemeralChatFlightCoordinator under workspace lens passes real lens and suppresses personal data/history.
-      currentLens = 'workspace'
-      type Msg = { readonly role: string; readonly content: ReadonlyArray<{ readonly text?: string }> }
-      const calls: Array<{ readonly system?: string | undefined; readonly messages: readonly Msg[] }> = []
-      ctx.reflect.provide('agents', { roots: () => [], get: () => undefined })
-      ctx.reflect.provide('agentDefaultModel', {
-        currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
-      })
-      ctx.reflect.provide('llm', {
-        prepareCall: vi.fn(async () => ({
-          config: {},
-          async *stream(input: { system?: string; messages: readonly Msg[] }) {
-            calls.push({ system: input.system, messages: input.messages })
-            yield { type: 'text-delta', text: '工作区收到啦～' }
-            yield { type: 'finish', reason: { kind: 'stop' } }
-          },
-        })),
-      })
-
-      const dirPrefix = 'avenlo-ephemeral-chat-'
-      const dir = await mkdtemp(join(tmpdir(), dirPrefix))
-      const dbPath = join(dir, 'avenlo-core.sqlite')
-      let store: PetStore | undefined
-      let todos: TodoStore | undefined
-      try {
-        store = await PetStore.open(dbPath)
-        todos = new TodoStore(dbPath)
-        const sig = new AbortController().signal
-        await store.configure({ profile: { name: '阿橘' } }, store.view().revision, sig)
-        await todos.create({ text: '主人私人待办', dueAt: null }, sig)
-
-        const coordinator = new EphemeralChatFlightCoordinator({
-          store,
-          todos,
-          resolvePetId: () => LEGACY_PET_ID,
-          readRecentInteraction: () => undefined,
-        })
-        const callCtx = { ctx, readPosture: () => ({ silent: false }), combineWithLifetime: (s: AbortSignal) => s }
-        await coordinator.execute({ petId: 'pet-a', text: '帮我看一下这个报错', requestId: 'ws-req-1', sessionId: 'ws-sid' }, sig, callCtx)
-        const combinedPrompt = `${calls[0]?.system ?? ''}\n${JSON.stringify(calls[0]?.messages ?? [])}`
-        expect(combinedPrompt).toContain('搭子名:阿橘')
-        expect(combinedPrompt).toContain('整理书桌')
-        expect(combinedPrompt).not.toContain('铁杆老友')
-        expect(combinedPrompt).not.toContain('记住主人私密作息')
-        expect(combinedPrompt).not.toContain('今晚十一点前早睡')
-        expect(combinedPrompt).not.toContain('跨会话私人记忆摘要')
-        expect(combinedPrompt).not.toContain('主人私人待办')
-        expect(recordEphemeralCue).not.toHaveBeenCalled()
-      } finally {
-        todos?.dispose()
-        if (store !== undefined) await store.close()
-        closeAllPetCoreDbs()
-        if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + dirPrefix)) {
-          throw new Error('unexpected cleanup dir')
-        }
-        await rm(dir, { recursive: true, force: true })
-      }
     } finally {
       await ctx.fiber.dispose()
     }

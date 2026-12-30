@@ -1,22 +1,10 @@
-/** Localized Chinese/English UI copy for transparent cross-device growth evolution hub and controls. */
+/** Localized Chinese/English UI copy for cross-device growth auto-evolution controls and memory log headers. */
 
-/** Chinese copy for the Evolution Hub bar and Growth auto-evolution controls. */
+/** Chinese copy for Growth auto-evolution controls and memory evolution log section headers. */
 export const growthEvoZh = {
-  growthHubRegionAria: '搭子人格成长演化',
-  growthHubTitle: '人格成长演化',
-  growthHubSubtitle: '从电脑与 QQ 的日常相处中，慢慢记住你的习惯与表达方式。',
-  growthHubCountStat: '已整理 {count} 条印象',
-  growthHubDisabledBadge: '日常成长记录已关闭',
-  growthHubAutoStatusOn: '自动演化已开启 · 每聊 {every} 轮评估 · 当前 {turns} / {every}',
-  growthHubAutoStatusOff: '自动演化已暂停 · 当前累计 {turns} / {every} 轮',
   growthHubLastRun: '上次整理：{at}',
   growthHubLastRunNever: '尚未整理过印象',
-  growthHubEvolveGlobalBtn: '立即整理印象',
   growthHubEvolvingBtn: '正在整理…',
-  growthHubManageBtn: '演化设置',
-  growthHubPreviewHeading: '已记住的印象与习惯',
-  growthHubPreviewMore: '另有 {count} 条，前往「演化设置」查看全部',
-  growthHubPreviewEmpty: '还没有整理出成长印象。多在 QQ 或电脑聊几句会自动总结，也可以点上方「立即整理印象」马上整理。',
   growthHubLogDividerHeading: '记忆整理日志',
   growthHubLogDividerHint: '记录记忆合并、更正与撤销变动',
   growthHubMaintenanceSummary: '高级维护',
@@ -51,21 +39,9 @@ export type GrowthEvoKey = keyof typeof growthEvoZh
 
 /** English copy paired 1:1 with {@link growthEvoZh}. */
 export const growthEvoEn: Readonly<Record<GrowthEvoKey, string>> = {
-  growthHubRegionAria: 'Companion growth evolution',
-  growthHubTitle: 'Persona growth evolution',
-  growthHubSubtitle: 'Gradually learns your habits and conversation style from desktop and QQ chats.',
-  growthHubCountStat: '{count} impression(s)',
-  growthHubDisabledBadge: 'Daily growth recording is off',
-  growthHubAutoStatusOn: 'Auto-evolution on · evaluates every {every} turns · {turns} / {every}',
-  growthHubAutoStatusOff: 'Auto-evolution paused · {turns} / {every} turns since last check',
   growthHubLastRun: 'Last updated: {at}',
   growthHubLastRunNever: 'Not organized yet',
-  growthHubEvolveGlobalBtn: 'Refresh impressions',
   growthHubEvolvingBtn: 'Refreshing…',
-  growthHubManageBtn: 'Evolution settings',
-  growthHubPreviewHeading: 'Learned impressions & habits',
-  growthHubPreviewMore: '+{count} more · open Evolution settings to view all',
-  growthHubPreviewEmpty: 'No impressions yet. Chat naturally on QQ or desktop to learn automatically, or click "Refresh impressions" above.',
   growthHubLogDividerHeading: 'Memory log',
   growthHubLogDividerHint: 'Records memory merges, corrections, and undos',
   growthHubMaintenanceSummary: 'Advanced maintenance',

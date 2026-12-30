@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CompanionStyle, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
-import type { MemoryId, MemoryOwnerCommand, MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, MemoryOwnerCommand, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { BodyActionFeedback } from '../src/client/BodyActionFeedback.tsx'
@@ -11,7 +11,6 @@ import { CompanionLifeHero } from '../src/client/CompanionLifeHero.tsx'
 import { CompanionPage, type CompanionPageProps } from '../src/client/CompanionPage.tsx'
 import { CompanionPromises } from '../src/client/CompanionPromises.tsx'
 import { CompanionSummary } from '../src/client/CompanionSummary.tsx'
-import { HeroMemoryLensOption } from '../src/client/HeroMemoryLensOption.tsx'
 import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.tsx'
 import { MemoryRecordRow } from '../src/client/MemoryRecordRow.tsx'
 import { MemoryToolChip } from '../src/client/MemoryToolChip.tsx'
@@ -493,8 +492,7 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
     }
   })
 
-  it('always shows SessionMemoryLensBar in normal header popover and exposes inline 立即整理 button', async () => {
-    const setSessionLens = vi.fn(async () => {})
+  it('omits 3-mode memory lens switcher in header popover and exposes inline 立即整理 button without contradictory hint', async () => {
     const consolidateNow = vi.fn(async () => ({
       committed: [{ id: 'c1', text: '偏好 pnpm', sourceRefs: [] }],
       drafts: [],
@@ -521,7 +519,6 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
             cueStatus: { count: 2, shouldPrompt: true },
             pendingDraftsCount: 0,
           }),
-          setSessionLens,
           consolidateNow,
         }}
       />,
@@ -531,8 +528,10 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
 
     const dialog = screen.getByRole('dialog', { name: zh.title })
-    // SessionMemoryLensBar is visible in normal header popover without needing memoryOnlyPopover
-    expect(dialog.querySelector('[data-avenlo-capsule-memory-lens]')).not.toBeNull()
+    // 3-mode lens bar is completely removed
+    expect(dialog.querySelector('[data-avenlo-capsule-memory-lens]')).toBeNull()
+    expect(within(dialog).getByText(zh.conversationPendingCueInlineHint)).toBeTruthy()
+    expect(within(dialog).queryByText(zh.conversationPendingCueHint)).toBeNull()
 
     // Inline 立即整理 button triggers consolidateNow and renders feedback
     const consolidateBtn = within(dialog).getByRole('button', { name: zh.popoverConsolidateNowBtn })
@@ -656,11 +655,8 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
     )
   })
 
-  it('shows session-paused and session-muted indicators with one-click unmute in MemoryRecordRow', async () => {
+  it('shows session-muted indicator with one-click unmute in MemoryRecordRow without lens-paused badges', async () => {
     const globalRec = makeRecord('rec-g', '全局偏好：喜欢深色主题', { scope: { kind: 'global' } })
-    const wsRec = makeRecord('rec-w', '本项目使用 Vitest', {
-      scope: { kind: 'workspace', workspaceId: 'ws-1' as Extract<MemoryScope, { kind: 'workspace' }>['workspaceId'] },
-    })
     const onUnmute = vi.fn(async () => {})
     const commonRowProps = {
       ready: true,
@@ -672,74 +668,21 @@ describe('Companion energy localization, live polling, and memory lens/mute/inte
       perform: async (op: (signal: AbortSignal) => Promise<{ cancelled?: boolean }>) => op(new AbortController().signal),
     }
 
-    // 1. Muted record shows muted badge + one-click unmute button
     const mutedView = render(
       <ul>
         <MemoryRecordRow
           {...commonRowProps}
           record={globalRec}
-          sessionPolicy={{ lens: 'full', mutedIds: ['rec-g' as MemoryId] }}
+          sessionPolicy={{ mutedIds: ['rec-g' as MemoryId] }}
           onUnmuteFromSession={onUnmute}
         />
       </ul>,
     )
     expect(screen.getByText(zh.memoryRowMutedInSession)).toBeTruthy()
+    expect(mutedView.container.querySelector('[data-avenlo-record-paused]')).toBeNull()
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: tZh('memoryAttributionUnmuteAria', { text: globalRec.text }) }))
     })
     expect(onUnmute).toHaveBeenCalledWith('rec-g', expect.any(AbortSignal))
-    mutedView.unmount()
-
-    // 2. Incognito lens pauses all rows
-    const incogView = render(
-      <ul>
-        <MemoryRecordRow
-          {...commonRowProps}
-          record={wsRec}
-          sessionPolicy={{ lens: 'incognito', mutedIds: [] }}
-        />
-      </ul>,
-    )
-    expect(screen.getByText(zh.memoryRowPausedIncognito)).toBeTruthy()
-    incogView.unmount()
-
-    // 3. Workspace lens pauses global rows but leaves workspace rows active
-    render(
-      <ul>
-        <MemoryRecordRow
-          {...commonRowProps}
-          record={globalRec}
-          sessionPolicy={{ lens: 'workspace', mutedIds: [] }}
-        />
-        <MemoryRecordRow
-          {...commonRowProps}
-          record={wsRec}
-          sessionPolicy={{ lens: 'workspace', mutedIds: [] }}
-        />
-      </ul>,
-    )
-    expect(screen.getAllByText(zh.memoryRowPausedWorkspace)).toHaveLength(1)
-  })
-
-  it('switches pre-Turn-1 memory lens cleanly in HeroMemoryLensOption', async () => {
-    const tracker = createLiveExpressionTracker()
-    const sid = 'sess-hero-lens' as SessionId
-    const setSessionLens = vi.fn(async (_id: SessionId, lens: 'full' | 'workspace' | 'incognito') => {
-      tracker.update({ sessionLens: lens }, sid)
-    })
-    render(
-      <HeroMemoryLensOption
-        t={tZh}
-        sessionId={sid}
-        getLens={() => tracker.getSnapshot(sid).sessionLens ?? 'full'}
-        subscribeLens={listener => tracker.subscribe(listener)}
-        setSessionLens={setSessionLens}
-      />,
-    )
-    const incognitoBtn = screen.getByRole('button', { name: zh.capsuleMemoryLensIncognito })
-    expect(incognitoBtn.getAttribute('aria-pressed')).toBe('false')
-    await act(async () => { fireEvent.click(incognitoBtn) })
-    expect(setSessionLens).toHaveBeenCalledWith(sid, 'incognito', expect.any(AbortSignal))
-    expect(incognitoBtn.getAttribute('aria-pressed')).toBe('true')
   })
 })

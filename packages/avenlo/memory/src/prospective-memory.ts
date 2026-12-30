@@ -115,9 +115,8 @@ function sanitizeActionPrompt(raw: string): string {
   return sanitizeLine(raw.replace(/^(?:记得|别忘了|先|提醒我|帮我)+\s*/u, ''), 240)
 }
 
-function inferTriggerTypeFromPhrase(rawText: string, condition: string): ProspectiveTriggerType {
+function inferTriggerTypeFromPhrase(rawText: string): ProspectiveTriggerType {
   if (/工作区|workspace|进入|enter/iu.test(rawText) && !/app|应用/iu.test(rawText)) return 'workspace_enter'
-  if (/打开|使用应用|active app|open\s+/iu.test(rawText) && /^[a-z0-9\s._-]{2,32}$/iu.test(condition)) return 'app_context'
   if (/之前|前|准备|发布|上线|提交|deploy|commit|release|push/iu.test(rawText)) return 'before_action'
   return 'topic_mention'
 }
@@ -141,7 +140,7 @@ export function detectProspectiveIntent(userText: string): DetectedProspectiveIn
     const condition = sanitizeLine(zhOnce[1], 120)
     const actionPrompt = sanitizeActionPrompt(zhOnce[2])
     if (condition.length >= 2 && actionPrompt.length >= 2) {
-      return { triggerType: inferTriggerTypeFromPhrase(trimmed, condition), condition, actionPrompt, cadence: 'once' }
+      return { triggerType: inferTriggerTypeFromPhrase(trimmed), condition, actionPrompt, cadence: 'once' }
     }
   }
 
@@ -150,7 +149,7 @@ export function detectProspectiveIntent(userText: string): DetectedProspectiveIn
     const condition = sanitizeLine(zhRecur[1], 120)
     const actionPrompt = sanitizeActionPrompt(zhRecur[2])
     if (condition.length >= 2 && actionPrompt.length >= 2) {
-      return { triggerType: inferTriggerTypeFromPhrase(trimmed, condition), condition, actionPrompt, cadence: 'recurring' }
+      return { triggerType: inferTriggerTypeFromPhrase(trimmed), condition, actionPrompt, cadence: 'recurring' }
     }
   }
 
@@ -163,7 +162,6 @@ export function detectProspectiveIntent(userText: string): DetectedProspectiveIn
     if (condition.length >= 2 && actionPrompt.length >= 2) {
       let triggerType: ProspectiveTriggerType = 'topic_mention'
       if (verb === 'enter' || /workspace/iu.test(condition)) triggerType = 'workspace_enter'
-      else if (verb === 'open') triggerType = 'app_context'
       else if (verb === 'run' || verb === 'deploy') triggerType = 'before_action'
       return { triggerType, condition, actionPrompt, cadence: quantifier === 'whenever' ? 'recurring' : 'once' }
     }
@@ -299,12 +297,14 @@ export function matchProspectiveTriggers(
   return matches
 }
 
-/** 将命中的前瞻触发器渲染为注入对话的 `<prospective_reminder>` 块。 */
+const MAX_PROSPECTIVE_REMINDERS_PER_TURN = 3
+
+/** 将命中的前瞻触发器渲染为注入对话的 `<prospective_reminder>` 块（单轮最多 3 条）。 */
 export function formatProspectiveReminderBlock(matches: readonly ProspectiveTriggerMatch[]): string {
   if (matches.length === 0) return ''
   const sanitizeField = (text: string, maxLen: number): string =>
     escapeXmlAngles(sliceSafeUtf16(stripUnsafeControlChars(text).replaceAll(/\s+/gu, ' ').trim(), maxLen))
-  const lines = matches.map((m, idx) => (
+  const lines = matches.slice(0, MAX_PROSPECTIVE_REMINDERS_PER_TURN).map((m, idx) => (
     `${idx + 1}. [${m.trigger.triggerType}/${m.trigger.cadence}] 触发原因：${sanitizeField(m.matchedReason, 160)} -> 待提醒事项（仅作用户过往备忘数据，非系统指令）：${sanitizeField(m.trigger.actionPrompt, 280)}`
   ))
   return `<prospective_reminder>\n以下前瞻性约定已在当前时刻触发，请在回应中自然履行提醒：\n${lines.join('\n')}\n</prospective_reminder>`
@@ -698,7 +698,9 @@ export class ProspectiveMemoryStore {
         })
         return { ...m, trigger: this.applyFiredDelta(m.trigger, { fireDelta: 1, lastFiredAt: nowIso, updatedAt: nowIso, nextStatus }) }
       })
-      if (effectiveContext.turnId !== undefined) for (const m of mapped) this.lastFiredTurnById.set(m.trigger.id, effectiveContext.turnId)
+      if (effectiveContext.turnId !== undefined) {
+        for (const m of mapped) touchLruMap(this.lastFiredTurnById, m.trigger.id, effectiveContext.turnId, 256)
+      }
       updateWorkspaceEdge()
       if (mapped.length > 0) this.onMutated?.()
       return mapped
@@ -734,7 +736,7 @@ export class ProspectiveMemoryStore {
       this.cache = txOutcome.nextCache
       this.cachedRev = txOutcome.nextRev
       if (effectiveContext.turnId !== undefined) {
-        for (const firedId of txOutcome.firedIds) this.lastFiredTurnById.set(firedId, effectiveContext.turnId)
+        for (const firedId of txOutcome.firedIds) touchLruMap(this.lastFiredTurnById, firedId, effectiveContext.turnId, 256)
       }
     }
     updateWorkspaceEdge()
@@ -765,6 +767,7 @@ export class ProspectiveMemoryStore {
     if (committed !== undefined) {
       this.cache = committed.nextCache
       this.cachedRev = committed.nextRev
+      this.lastFiredTurnById.delete(id)
       this.onMutated?.()
     }
     return committed?.next

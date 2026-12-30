@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
-  CausalRippleAlert, MemoryContradictionPair, MemoryHealthReport, MemoryId, MemoryOverview, MemoryRecord,
+  MemoryContradictionPair, MemoryHealthReport, MemoryId, MemoryOverview, MemoryRecord,
 } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.tsx'
@@ -126,23 +126,6 @@ describe('Memory 4.0 UI adversarial review fixes (P1-7 & P1-8)', () => {
       reason: 'polarity-conflict',
       signal: '咖啡偏好冲突',
     }
-    const rippleAlert: CausalRippleAlert = {
-      id: 'ripple-1',
-      createdAt: '2026-10-05T00:00:00Z',
-      triggerRecordId: 'c-new' as MemoryId,
-      triggerText: '触发波纹：搬去上海定居',
-      proposals: [{
-        targetRecordId: 'c-target' as MemoryId,
-        targetText: '每周订购咖啡豆',
-        causedByRecordId: 'c-new' as MemoryId,
-        newFactText: '触发波纹：搬去上海定居',
-        classification: 'contradicted_consequence',
-        suggestedAction: 'invalidate',
-        reason: '居住地迁移导致本地自取失效',
-        hopDistance: 1,
-        sharedEntities: ['上海'],
-      }],
-    }
     const healthReport: MemoryHealthReport = {
       generatedAt: '2026-10-05T00:00:00Z',
       score: 76,
@@ -162,7 +145,6 @@ describe('Memory 4.0 UI adversarial review fixes (P1-7 & P1-8)', () => {
       needsAttention: [],
       rotCandidates: [],
       topicBuckets: [],
-      rippleAlerts: [rippleAlert],
     }
 
     const pageView: MemoryPageView = { ...makeOverview([rec], 1, 0, 1) }
@@ -190,7 +172,6 @@ describe('Memory 4.0 UI adversarial review fixes (P1-7 & P1-8)', () => {
     })
     expect(screen.getAllByText('新偏好：彻底戒掉咖啡')).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: zh.conflictKeepNewerBtn })).toHaveLength(1)
-    expect(screen.getByText('每周订购咖啡豆')).toBeTruthy()
   })
 
   it('rejects resolveConflictPair instead of returning fake success when remote method is unavailable', async () => {

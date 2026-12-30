@@ -3,7 +3,6 @@ import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-tools'
 import { refuseDeniedWrite } from './authority.ts'
-import { distillContrastiveStrategy } from './ace-curator.ts'
 import { createInitialBeliefState } from './belief-engine.ts'
 import { PROCEDURAL_SKILL_FIELD_MAX_BYTES } from './durable.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
@@ -363,7 +362,7 @@ export function distillProceduralSkill(
       if (steps.length >= 6) break
     }
     steps.push(`调整策略并改用工具 ${toolName} 执行替代操作`)
-    steps.push(`核验工具 ${toolName} 返回执行成功状态后再继续后续任务`)
+    steps.push(`独立验证工具 ${toolName} 返回执行成功状态后再继续后续任务`)
   } else if (sequenceTools.length > 1) {
     for (const seqTool of sequenceTools) {
       steps.push(`调用工具 ${seqTool} 推进对应执行步骤`)
@@ -457,24 +456,15 @@ export function buildAutonomousRecoveryProposal(params: {
   const scope: MemoryScope = view.workspaceId !== undefined
     ? { kind: 'workspace', workspaceId: view.workspaceId }
     : { kind: 'session', sessionId: view.sessionId }
-  const scopeHint = scope.kind === 'workspace' ? `workspace:${scope.workspaceId}` : `session:${scope.sessionId}`
   if (!isSafeRecoveryText(candidate.text)) return undefined
-  const failureSummary = sanitizeFailureSummary(candidate.failureSummary)
-
-  const contrastive = distillContrastiveStrategy({
-    failedTools,
-    succeededTool: toolName,
-    ...pickDefined({ failedReason: failureSummary }),
-    winningApproach: candidate.text,
-    scopeHint,
-    verificationPassed: false,
-  })
-  const proceduralSkill = contrastive?.proceduralSkill ?? distillProceduralSkill(candidate)
+  const proceduralSkill = distillProceduralSkill(candidate)
   if (proceduralSkill === undefined || proceduralSkill.outcome !== 'failure_recovery') return undefined
 
   const failedLabel = failedTools.join(' / ')
-  const fallbackSummary = `工具恢复避坑（${failedLabel} -> ${toolName}）：当 ${failedLabel} 报错后应先修正前置条件或参数，再改用 ${toolName} 恢复并独立核验结果。`
-  const rawSummary = contrastive?.summaryText ?? fallbackSummary
+  const failureSummary = sanitizeFailureSummary(candidate.failureSummary)
+  const rawSummary = failureSummary !== undefined
+    ? `对比避坑（${failedLabel} -> ${toolName}，失败签名：${failureSummary}）：先修正前置条件或参数，再改用 ${toolName} 恢复并独立验证结果。`
+    : `对比避坑（${failedLabel} -> ${toolName}）：当 ${failedLabel} 报错后应先修正前置条件或参数，再改用 ${toolName} 恢复并独立验证结果。`
   if (!isSafeRecoveryText(rawSummary)) return undefined
   const text = rawSummary.length > 240 ? `${sliceSafeUtf16(rawSummary, 239)}…` : rawSummary
   const detail = sanitizeSkillText(`自动恢复轨迹（${failedLabel} -> ${toolName}）`, 200) ?? '自动恢复轨迹'
@@ -524,9 +514,10 @@ export function buildAutonomousRecoveryProposal(params: {
       tags,
       facets: ['project/pitfall'],
       proceduralSkill,
-      beliefState: contrastive?.beliefState ?? createInitialBeliefState({
+      beliefState: createInitialBeliefState({
         trustTier: 'T2_CONSOLIDATED',
         kind: 'pitfall',
+        conditions: [scopeKey],
       }),
       source: {
         sessionId: view.sessionId,

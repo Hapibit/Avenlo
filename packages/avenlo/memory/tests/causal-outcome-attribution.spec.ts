@@ -140,7 +140,7 @@ describe('Causal Outcome Attribution Engine & Utility Protection', () => {
     expect(isVerificationToolCall('bash', '{"command":"cat vitest.config.ts"}')).toBe(false)
   })
 
-  it('calibrates MemoHarness knobs for causal_verified_pass and causal_regression while preserving 0-count snapshot compat', () => {
+  it('tracks MemoHarness stats for causal_verified_pass and causal_regression without unstable threshold nudging while preserving 0-count snapshot compat', () => {
     const clean = defaultMemoHarnessState('2026-12-10T00:00:00.000Z')
     expect(clean.stats).toEqual({ helpful: 0, misses: 0, noise: 0, corrections: 0 })
     expect('causalVerifiedPasses' in clean.stats).toBe(false)
@@ -149,7 +149,7 @@ describe('Causal Outcome Attribution Engine & Utility Protection', () => {
     const reparsedEmpty = parseMemoHarnessState(JSON.stringify(clean))
     expect(reparsedEmpty.stats).toEqual({ helpful: 0, misses: 0, noise: 0, corrections: 0 })
 
-    // Regression raises lexicalNoiseRatio (+0.035) and pprMinScore (+0.005), tightens recommendedLimit at noise >= helpful + 2
+    // Regression increments noise & causalRegressions while keeping retrieval knobs stable at defaults
     let state = applyRetrievalFeedback(clean, {
       kind: 'causal_regression',
       domain: 'project',
@@ -158,9 +158,7 @@ describe('Causal Outcome Attribution Engine & Utility Protection', () => {
     expect(state.stats.noise).toBe(1)
     expect(state.stats.causalRegressions).toBe(1)
     expect(state.stats.causalVerifiedPasses).toBeUndefined()
-    expect(state.knobs.lexicalNoiseRatio).toBe(0.335)
-    expect(state.knobs.pprMinScore).toBe(0.035)
-    expect(state.knobs.recommendedLimit).toBe(5)
+    expect(state.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     state = applyRetrievalFeedback(state, {
       kind: 'causal_regression',
@@ -169,10 +167,10 @@ describe('Causal Outcome Attribution Engine & Utility Protection', () => {
     })
     expect(state.stats.noise).toBe(2)
     expect(state.stats.causalRegressions).toBe(2)
-    expect(state.knobs.recommendedLimit).toBe(4)
+    expect(state.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
     expect(state.domainStats?.project?.causalRegressions).toBe(2)
 
-    // Verified pass increments helpful & causalVerifiedPasses, nudges lexicalNoiseRatio toward default by 0.015 and pprMinScore by 0.002
+    // Verified pass increments helpful & causalVerifiedPasses without drifting retrieval thresholds
     const afterPass = applyRetrievalFeedback(state, {
       kind: 'causal_verified_pass',
       domain: 'project',
@@ -181,25 +179,22 @@ describe('Causal Outcome Attribution Engine & Utility Protection', () => {
     expect(afterPass.stats.helpful).toBe(1)
     expect(afterPass.stats.causalVerifiedPasses).toBe(1)
     expect(afterPass.stats.causalRegressions).toBe(2)
-    expect(afterPass.knobs.lexicalNoiseRatio).toBe(0.355) // 0.37 - 0.015
-    expect(afterPass.knobs.pprMinScore).toBe(0.038) // 0.04 - 0.002
+    expect(afterPass.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
-    // Bounds hold even under extreme repetition
+    // Knobs stay stable even under extreme repetition
     let extreme = clean
     for (let i = 0; i < 30; i += 1) {
       extreme = applyRetrievalFeedback(extreme, { kind: 'causal_regression' })
     }
-    expect(extreme.knobs.lexicalNoiseRatio).toBeLessThanOrEqual(0.48)
-    expect(extreme.knobs.pprMinScore).toBeLessThanOrEqual(0.06)
-    expect(extreme.knobs.recommendedLimit).toBe(3)
+    expect(extreme.stats.causalRegressions).toBe(30)
+    expect(extreme.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     let recovered = extreme
     for (let i = 0; i < 40; i += 1) {
       recovered = applyRetrievalFeedback(recovered, { kind: 'causal_verified_pass' })
     }
-    expect(recovered.knobs.lexicalNoiseRatio).toBe(DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio)
-    expect(recovered.knobs.pprMinScore).toBe(DEFAULT_MEMO_HARNESS_KNOBS.pprMinScore)
-    expect(recovered.knobs.recommendedLimit).toBe(5)
+    expect(recovered.stats.causalVerifiedPasses).toBe(40)
+    expect(recovered.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     // Round-trip serialization preserves causal counters
     expect(parseMemoHarnessState(JSON.stringify(afterPass))).toEqual(afterPass)

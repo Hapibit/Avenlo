@@ -3,11 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-settings-general/README.md
 /:
-  en: cb3f91d54eee30e5
-  zh: cb3f91d54eee30e5
-/description-settings-shell-ownerless-copy-and-durable-product-onboarding-namespace-for-the-dsh-web-client-the-general-section-trigger-chrome-and-onboarding-ledger-projection-kind-package-reference:
-  en: a222c69abff3c595
-  zh: 17e51e231ad994c3
+  en: b12def981d836df5
+  zh: 9d813c1937f22c61
 /deepseek-ai-dsh-client-ui-settings-general:
   en: 1017c980d55e1945
   zh: d3febd2062fce20f
@@ -15,8 +12,8 @@
   en: cd94b4a8dae32670
   zh: 333b8603e77f92d7
 /deepseek-ai-dsh-client-ui-settings-general/table-of-contents:
-  en: 9b23e98583d96317
-  zh: 3ad6ae7e5142d235
+  en: ea7c8e7864957d23
+  zh: 6c802b3a7510b310
 /deepseek-ai-dsh-client-ui-settings-general/use-this-package:
   en: 924e2aca09cd7867
   zh: 78402e6fe1c38cad
@@ -30,8 +27,8 @@
   en: ed89dd007e755f96
   zh: 386305c37dff89ed
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation:
-  en: 747aeec7b2abf68b
-  zh: cf1150dd9ec54261
+  en: 26719a1cfe367616
+  zh: 7d428282289446e8
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/ledger-projections:
   en: c00a4178eca75a9e
   zh: 4a9fc3727e4c46a3
@@ -48,8 +45,8 @@
   en: 5d722d055516f905
   zh: e7a236f0ff84f7ff
 /deepseek-ai-dsh-client-ui-settings-general/further-exploration:
-  en: b077d75204244707
-  zh: 191c452ef129ddea
+  en: ccaecaba9c52d6d8
+  zh: 71ac2f672fa95d72
 /deepseek-ai-dsh-client-ui-settings-general/model-experience:
   en: 3120df665299c634
   zh: 1d9f365d091d0d2a
@@ -57,8 +54,8 @@
   en: ca75c51c89c2c9b0
   zh: de54f3467ef3b9be
 /deepseek-ai-dsh-client-ui-settings-general/known-limitations-and-deferred-work:
-  en: 4df1371a08ace955
-  zh: 2108ab683a3dd993
+  en: b04b2de0ec3624b9
+  zh: d9b295d415937274
 /deepseek-ai-dsh-client-ui-settings-general/known-limitations-and-deferred-work/dev-note:
-  en: 34651d247c0d1bba
-  zh: b8b78bf26d28e4d6
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

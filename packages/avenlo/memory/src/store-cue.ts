@@ -9,6 +9,7 @@ import type { MemoryPreferencesDocument } from './preferences.ts'
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { ActiveSlotProfile } from './slot-firewall.ts'
 import {
+  extractCoreMemoryTexts,
   findActiveReplacementInRecords,
   renderCoreContextFromRecords,
   renderRecentContext,
@@ -23,12 +24,20 @@ import type {
   MemoryDomain,
   MemoryId,
   MemoryRecallOutcome,
+  MemoryRecallStrategy,
   MemoryRecord,
   MemoryScope,
   MemoryView,
   RecentNote,
 } from './types.ts'
 import { isRecordValidAtTime } from './validity.ts'
+
+/** `renderRecalledContextAsyncDetailed` 可选控制项。 */
+export interface RenderRecalledAsyncOptions {
+  readonly skipSyncProbe?: boolean
+  readonly recallStrategy?: MemoryRecallStrategy
+  readonly latestUserText?: string
+}
 
 /** 上下文投影与预算编排共享依赖切片。 */
 export interface StoreContextDeps {
@@ -46,6 +55,7 @@ export interface StoreContextDeps {
   readonly liveness: WorkspaceLivenessCoordinator
   readonly resolveView: (view: MemoryView) => MemoryView
   readonly resolveEmbedding: () => ResolvedMemoryEmbedding
+  readonly getRecallStrategy?: () => MemoryRecallStrategy
   readonly onDebugLog?: ((message: string, ...args: unknown[]) => void) | undefined
   readonly recallReadOnly: (
     query: string,
@@ -53,15 +63,8 @@ export interface StoreContextDeps {
     limit: number,
     signal: AbortSignal,
     skipSyncProbe?: boolean,
+    recallStrategy?: MemoryRecallStrategy,
   ) => Promise<MemoryRecallOutcome>
-}
-
-interface PreparedSlotState {
-  readonly approvedRecords: readonly MemoryRecord[]
-  readonly isCodeDrifted: (record: MemoryRecord) => boolean
-  readonly activeSlotProfile: ActiveSlotProfile
-  readonly slotProfileKey: string
-  readonly codeDriftKey: string
 }
 
 /** 统一编排 `<recent_memory>`、`<core_memory>`、稳定态快照与 `<recalled_memory>` 预召回上下文的内部协调器。 */
@@ -102,6 +105,7 @@ export class StoreContextCoordinator {
       sessionId,
       visible,
       utilityScoreOf: id => deps.usageTracker.utilityScoreOf(id),
+      beliefOf: record => deps.usageTracker.effectiveBeliefOf(record),
       ...pickDefined({
         isCodeDrifted: precomputed?.isCodeDrifted,
         activeSlotProfile: precomputed?.activeSlotProfile,
@@ -116,16 +120,14 @@ export class StoreContextCoordinator {
     visible: ReadonlySet<number>,
     view: MemoryView,
     maxBytes: number,
-    query?: string,
-    precomputed?: PreparedSlotState,
   ) {
     const resolvedView = deps.resolveView(view)
-    const approvedRecords = precomputed?.approvedRecords ?? deps.recallEngine.getEffectiveViewSnapshot(deps.memories, resolvedView).records
-    const slotAndDrift = precomputed ?? deps.liveness.computeViewSlotAndDriftState({
+    const approvedRecords = deps.recallEngine.getEffectiveViewSnapshot(deps.memories, resolvedView).records
+    const slotAndDrift = deps.liveness.computeViewSlotAndDriftState({
       resolvedView,
       approved: approvedRecords,
-      ...pickDefined({ query }),
     })
+    const approvedById = new Map(approvedRecords.map(record => [record.id, record]))
     return {
       memories: deps.memories,
       recent: deps.recent,
@@ -142,7 +144,16 @@ export class StoreContextCoordinator {
         isCodeDrifted: slotAndDrift.isCodeDrifted,
         activeSlotProfile: slotAndDrift.activeSlotProfile,
       }),
-      renderRecent: (budget?: number) => this.renderRecent(sessionId, visible, resolvedView, budget),
+      coreExcludeTextsOf: (core: { readonly text: string; readonly ids: ReadonlySet<MemoryId> }): ReadonlySet<string> | undefined => {
+        const texts = extractCoreMemoryTexts(core.text)
+        for (const id of core.ids) {
+          const row = approvedById.get(id)
+          if (row !== undefined && row.text.trim().length > 0) texts.add(row.text.trim())
+        }
+        return texts.size > 0 ? texts : undefined
+      },
+      renderRecent: (budget?: number, excludeTexts?: ReadonlySet<string>) =>
+        this.renderRecent(sessionId, visible, resolvedView, budget, undefined, excludeTexts),
     }
   }
 
@@ -164,8 +175,12 @@ export class StoreContextCoordinator {
       readonly nowMs: number
       readonly isCodeDrifted: (record: MemoryRecord) => boolean
       readonly activeSlotProfile: ActiveSlotProfile
+      readonly compartmentQuery?: string
     },
   ) {
+    const compartmentText = params.compartmentQuery !== undefined && params.compartmentQuery.trim().length > 0
+      ? params.compartmentQuery
+      : params.query
     return {
       memories: deps.memories,
       preferencesDoc: deps.preferences,
@@ -182,7 +197,7 @@ export class StoreContextCoordinator {
       runtimeDb: deps.runtimeDb,
       isCodeDrifted: params.isCodeDrifted,
       activeSlotProfile: params.activeSlotProfile,
-      turnCompartment: classifyTurnCompartment(params.query, { hasWorkspace: params.resolvedView.workspaceId !== undefined }),
+      turnCompartment: classifyTurnCompartment(compartmentText, { hasWorkspace: params.resolvedView.workspaceId !== undefined }),
       effective: params.effective,
       nowMs: params.nowMs,
       ...pickDefined({
@@ -200,6 +215,7 @@ export class StoreContextCoordinator {
     view: MemoryView,
     maxBytes?: number,
     excludeDomains?: readonly MemoryDomain[],
+    excludeTexts?: ReadonlySet<string>,
   ): string {
     const deps = this.getDeps()
     const { byId, isValid } = deps.recallEngine.getLiveIndex(deps.memories)
@@ -212,13 +228,13 @@ export class StoreContextCoordinator {
       sessionId,
       visible,
       view,
-      ...pickDefined({ maxBytes, excludeDomains }),
+      ...pickDefined({ maxBytes, excludeDomains, excludeTexts }),
     })
   }
 
-  renderCore(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes?: number, query?: string): string {
+  renderCore(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes?: number, _query?: string): string {
     const deps = this.getDeps()
-    const { resolvedView, effective, slotAndDrift } = this.prepareViewState(deps, view, query, false)
+    const { resolvedView, effective, slotAndDrift } = this.prepareViewState(deps, view, undefined, false)
     return this.renderCoreWith(deps, sessionId, visible, resolvedView, maxBytes, {
       approvedRecords: effective,
       isCodeDrifted: slotAndDrift.isCodeDrifted,
@@ -247,17 +263,17 @@ export class StoreContextCoordinator {
     }))
   }
 
-  renderStable(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes: number, query?: string) {
+  renderStable(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes: number, _query?: string) {
     const deps = this.getDeps()
-    return deps.recallEngine.renderStableContextCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes, query))
+    return deps.recallEngine.renderStableContextCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes))
   }
 
-  renderStableSnapshot(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes: number, query?: string) {
+  renderStableSnapshot(sessionId: SessionId, visible: ReadonlySet<number>, view: MemoryView, maxBytes: number, _query?: string) {
     if (maxBytes <= 0) {
       return { text: '', recentText: '', coreText: '', coreIds: new Set<MemoryId>(), coreSnippets: new Map<MemoryId, string>() }
     }
     const deps = this.getDeps()
-    return deps.recallEngine.renderStableContextSnapshotCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes, query))
+    return deps.recallEngine.renderStableContextSnapshotCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes))
   }
 
   renderStableWithFrozenCore(
@@ -270,7 +286,6 @@ export class StoreContextCoordinator {
     if (maxBytes <= 0) return ''
     const deps = this.getDeps()
     const resolvedView = deps.resolveView(view)
-    if (resolvedView.lens === 'incognito') return ''
     return deps.recallEngine.renderStableWithFrozenCoreCached({
       memories: deps.memories,
       recent: deps.recent,
@@ -281,7 +296,7 @@ export class StoreContextCoordinator {
       resolvedView,
       frozenCoreText,
       maxBytes,
-      renderRecent: budget => this.renderRecent(sessionId, visible, resolvedView, budget),
+      renderRecent: (budget, excludeTexts) => this.renderRecent(sessionId, visible, resolvedView, budget, undefined, excludeTexts),
       renderFallbackStable: budget => this.renderStable(sessionId, visible, resolvedView, budget).text,
     })
   }
@@ -304,7 +319,7 @@ export class StoreContextCoordinator {
     visible: ReadonlySet<number>,
     view: MemoryView,
     maxBytes: number,
-    query?: string,
+    _query?: string,
   ): readonly {
     readonly id: MemoryId
     readonly category: MemoryCategory
@@ -314,7 +329,7 @@ export class StoreContextCoordinator {
   }[] {
     if (maxBytes <= 0) return []
     const deps = this.getDeps()
-    return deps.recallEngine.listActiveCoreCandidatesCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes, query))
+    return deps.recallEngine.listActiveCoreCandidatesCached(this.buildStableCacheArgs(deps, sessionId, visible, view, maxBytes))
   }
 
   renderRecalled(
@@ -330,9 +345,9 @@ export class StoreContextCoordinator {
     const deps = this.getDeps()
     const nowMs = Date.now()
     const { resolvedView, snap, effective, slotAndDrift } = this.prepareViewState(deps, view, query, true, nowMs)
-    const { coreIds } = deps.recallEngine.renderStableContextCached(this.buildStableCacheArgs(
-      deps, sessionId, visible, resolvedView, stableMaxBytes, query, { approvedRecords: snap.records, ...slotAndDrift },
-    ))
+    const { coreIds } = deps.recallEngine.renderStableContextCached(
+      this.buildStableCacheArgs(deps, sessionId, visible, resolvedView, stableMaxBytes),
+    )
     return deps.recallEngine.renderRelevantContext(this.buildRelevantArgs(deps, {
       sessionId, visible, query, resolvedView, excludeIds: coreIds, limit, effective, nowMs,
       hasTemporalBounds: snap.hasTemporalBounds, byId: snap.byId, visibleIdSet: snap.visibleIdSet,
@@ -353,17 +368,21 @@ export class StoreContextCoordinator {
     readonly excludeTexts?: ReadonlySet<string>
     readonly overrideExcludeIds?: ReadonlySet<MemoryId>
     readonly skipSyncProbe?: boolean
+    readonly recallStrategy?: MemoryRecallStrategy
+    readonly latestUserText?: string
   }): Promise<RecalledContextResult> {
     const {
       sessionId, visible, query, view, maxBytes, limit, stableMaxBytes,
-      signal, excludeTexts, overrideExcludeIds, skipSyncProbe,
+      signal, excludeTexts, overrideExcludeIds, skipSyncProbe, recallStrategy: explicitRecallStrategy, latestUserText,
     } = params
     const deps = this.getDeps()
+    const recallStrategy = explicitRecallStrategy ?? deps.getRecallStrategy?.()
     const nowMs = Date.now()
     const { resolvedView, snap, effective, slotAndDrift } = this.prepareViewState(deps, view, query, true, nowMs)
-    const coreIds = overrideExcludeIds ?? deps.recallEngine.renderStableContextCached(this.buildStableCacheArgs(
-      deps, sessionId, visible, resolvedView, stableMaxBytes, query, { approvedRecords: snap.records, ...slotAndDrift },
-    )).coreIds
+    const coreIds = overrideExcludeIds ?? deps.recallEngine.renderStableContextCached(
+      this.buildStableCacheArgs(deps, sessionId, visible, resolvedView, stableMaxBytes),
+    ).coreIds
+    const compartmentText = latestUserText !== undefined && latestUserText.trim().length > 0 ? latestUserText : query
     return deps.recallEngine.renderRecalledContextAsyncDetailed({
       sessionId,
       visible,
@@ -377,7 +396,7 @@ export class StoreContextCoordinator {
       usageTracker: deps.usageTracker,
       isCodeDrifted: slotAndDrift.isCodeDrifted,
       activeSlotProfile: slotAndDrift.activeSlotProfile,
-      turnCompartment: classifyTurnCompartment(query, { hasWorkspace: resolvedView.workspaceId !== undefined }),
+      turnCompartment: classifyTurnCompartment(compartmentText, { hasWorkspace: resolvedView.workspaceId !== undefined }),
       onFallbackError: (error) => {
         deps.onDebugLog?.('avenlo-memory: async recall fallback to lexical: %s', error)
       },
@@ -385,11 +404,12 @@ export class StoreContextCoordinator {
         sessionId, visible, query: cleaned, resolvedView, excludeIds: excluded, limit, effective, nowMs,
         hasTemporalBounds: snap.hasTemporalBounds, byId: snap.byId, visibleIdSet: snap.visibleIdSet,
         isCodeDrifted: slotAndDrift.isCodeDrifted, activeSlotProfile: slotAndDrift.activeSlotProfile,
+        compartmentQuery: compartmentText,
         ...pickDefined({ maxBytes, excludeTexts }),
       })),
       recallReadOnly: (cleaned, candidateLimit, combinedSignal) =>
-        deps.recallReadOnly(cleaned, resolvedView, candidateLimit, combinedSignal, skipSyncProbe),
-      ...pickDefined({ maxBytes, signal, excludeTexts }),
+        deps.recallReadOnly(cleaned, resolvedView, candidateLimit, combinedSignal, skipSyncProbe, recallStrategy),
+      ...pickDefined({ maxBytes, signal, excludeTexts, recallStrategy }),
     })
   }
 
@@ -399,7 +419,7 @@ export class StoreContextCoordinator {
       query,
       maxBytes,
       renderStable: budget => this.renderStable(sessionId, visible, view, budget),
-      renderRecent: budget => this.renderRecent(sessionId, visible, view, budget),
+      renderRecent: (budget, excludeTexts) => this.renderRecent(sessionId, visible, view, budget, undefined, excludeTexts),
       renderCore: budget => this.renderCoreWith(deps, sessionId, visible, deps.resolveView(view), budget),
       renderRelevant: (excludeIds, budget, limit) => this.renderRelevant(sessionId, visible, query, view, excludeIds, budget, limit),
     })

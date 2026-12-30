@@ -321,7 +321,7 @@ describe('OPT-R10-P3: Hybrid LOW_EVIDENCE_ABSTAIN, Filler Pre-Recall Guard & Act
       'ok',
     ]
     for (const filler of fillers) {
-      expect(shouldRunPreStepRecall('full', filler), `expected filler "${filler}" to skip pre-step recall`).toBe(false)
+      expect(shouldRunPreStepRecall(filler), `expected filler "${filler}" to skip pre-step recall`).toBe(false)
     }
 
     const realQueries = [
@@ -333,11 +333,10 @@ describe('OPT-R10-P3: Hybrid LOW_EVIDENCE_ABSTAIN, Filler Pre-Recall Guard & Act
       '明白，现在请排查一下 Redis 分布式锁续期失败的问题',
     ]
     for (const query of realQueries) {
-      expect(shouldRunPreStepRecall('full', query), `expected real query "${query}" to run pre-step recall`).toBe(true)
+      expect(shouldRunPreStepRecall(query), `expected real query "${query}" to run pre-step recall`).toBe(true)
     }
 
-    expect(shouldRunPreStepRecall('incognito', '请帮我检查部署脚本配置')).toBe(false)
-    expect(shouldRunPreStepRecall('full', '')).toBe(false)
+    expect(shouldRunPreStepRecall('')).toBe(false)
   })
 
   it('demotes refuted belief records below unrefuted peers in active store.recall() and store.search() (lexical & hybrid)', async () => {

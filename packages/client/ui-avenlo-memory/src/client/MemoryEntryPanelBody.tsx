@@ -34,19 +34,15 @@ import type {
   CompanionLifestyleTabRequest,
   CompanionRelationshipMilestone,
   CompanionRootSessionOption,
-  CompanionSettingsSectionRequest,
   MemoryChangeSubscription,
   MemoryPageView,
   PersonalTodoActions,
 } from './types.ts'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionCapsuleRuntime, CompanionPendingCounts } from './CompanionCapsule.tsx'
-import { SessionMemoryLensBar } from './CompanionCapsule.tsx'
 import { ConversationPendingStrip } from './ConversationPendingStrip.tsx'
 import { OWNER_TAB_ORDER, SESSION_TAB_ORDER, type BookTab } from './CompanionNavigation.tsx'
 import { HomeTabs } from './HomeCard.tsx'
-import { MemoryHygieneNotice, MemoryScenesBar } from './MemoryScenesBar.tsx'
-import { CausalRippleAlertPanel } from './CausalRippleAlertPanel.tsx'
 import {
   CATEGORY_FILTERS,
   DOMAIN_FILTER_LABELS,
@@ -137,7 +133,6 @@ export interface MemoryEntryFilterSlice {
   readonly sourceFilter: MemoryOwnerQuery['source']
   readonly categoryFilter: NonNullable<MemoryOwnerQuery['category']>
   readonly domainFilter: NonNullable<MemoryOwnerQuery['domain']>
-  readonly sceneFilter: string
   readonly scopeFilter: MemoryOwnerFilter
   readonly historyStatusFilter: NonNullable<MemoryOwnerQuery['historyStatus']>
   readonly historySection: 'changes' | 'evolutions'
@@ -152,7 +147,6 @@ export interface MemoryEntryFilterSlice {
   readonly onDomainFilterSelect: (domain: NonNullable<MemoryOwnerQuery['domain']>) => void
   readonly onCategoryFilterSelect: (category: NonNullable<MemoryOwnerQuery['category']>) => void
   readonly onScopeFilterSelect: (scope: MemoryOwnerFilter) => void
-  readonly onSelectScene: (nextScene: string) => void
   readonly onClearFilters: () => void
   readonly onJumpToSearch: (queryText: string) => void
   readonly onSelectHistoryStatus: (status: NonNullable<MemoryOwnerQuery['historyStatus']>) => void
@@ -195,7 +189,6 @@ export interface MemoryEntryPanelBodyProps {
   readonly companionDrafts: CompanionEditDrafts
   readonly setCompanionDrafts: React.Dispatch<React.SetStateAction<CompanionEditDrafts>>
   readonly lifestyleRequest: CompanionLifestyleTabRequest | undefined
-  readonly companionSectionRequest: CompanionSettingsSectionRequest | undefined
   readonly showPending: boolean
   readonly canRejectDraft: boolean
   readonly preferenceByFactId: ReadonlyMap<MemoryId, NonNullable<MemoryPageView['preferences']>[number]>
@@ -214,7 +207,6 @@ export interface MemoryEntryPanelBodyProps {
   readonly onOpenDiary: () => void
   readonly onOpenLifestyleTab: (targetTab: CompanionLifestyleTab) => void
   readonly onOpenQqTab: () => void
-  readonly onOpenCompanionGrowth: () => void
   readonly onNavigateWithScrollTop: (nextTab: BookTab) => void
   readonly onClosePopover: () => void
   readonly onCompactTabChange: (value: BookTab) => void
@@ -230,11 +222,11 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     data, emptyLibrary, reviewSessionId, currentSessionId, actionSessionId,
     actionWorkspaceId, sessionOptions, companionActions, mergedHeroActions, todoActions,
     subscribeChanges, capsuleRuntime, conversationPending, heroMilestones, companionDrafts, setCompanionDrafts,
-    lifestyleRequest, companionSectionRequest, showPending, canRejectDraft,
+    lifestyleRequest, showPending, canRejectDraft,
     preferenceByFactId, evolutionRecordById, exportableRecords, confirmContextKey,
     actions, backup, filters, manual, pagination, capabilities,
     onClearActionFailed, onBumpRevision, onToggleSettings, onOpenDiary,
-    onOpenLifestyleTab, onOpenQqTab, onOpenCompanionGrowth, onNavigateWithScrollTop, onClosePopover,
+    onOpenLifestyleTab, onOpenQqTab, onNavigateWithScrollTop, onClosePopover,
     onCompactTabChange, onTogglePendingUpdates, onOpenMemoryTab, onOpenTodosTab,
   } = props
 
@@ -288,7 +280,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     ? t(subtitleFiltered ? 'summaryLineFiltered' : 'summaryLine', { approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal })
     : null
   const activeFilterCount = [
-    filters.sourceFilter, filters.domainFilter, filters.categoryFilter, filters.scopeFilter, filters.sceneFilter,
+    filters.sourceFilter, filters.domainFilter, filters.categoryFilter, filters.scopeFilter,
   ].filter(item => item !== 'all').length
 
   const companionDirty = companionDrafts.identity !== null || companionDrafts.style !== null
@@ -410,10 +402,6 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             <button type="button" className={css.inlineActionButton} onClick={onClearActionFailed}>{t('close')}</button>
           </div>
         )}
-        {!page && !owner && tab === 'current'
-          && reviewSessionId !== undefined && capsuleRuntime?.setSessionLens !== undefined && (
-          <SessionMemoryLensBar t={t} sessionId={reviewSessionId} runtime={capsuleRuntime} compact onDataMutated={onBumpRevision} />
-        )}
         {tab === 'current' && !emptyLibrary && (
           <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`} data-filters-open={filters.filtersOpen ? 'true' : undefined}>
             <div className={css.homeSearch}>
@@ -467,7 +455,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
               </Tooltip>
             </div>
             <div className={css.filterMetaInline}>
-              {data?.epistemicStatus !== undefined && data.epistemicStatus !== 'GROUNDED_HIGH' && (
+              {page && data?.epistemicStatus !== undefined && data.epistemicStatus !== 'GROUNDED_HIGH' && (
                 <Tag tone={data.epistemicStatus === 'CONFLICTING_EVIDENCE' ? 'warning' : 'info'}>
                   {t(data.epistemicStatus === 'CONFLICTING_EVIDENCE'
                     ? 'epistemicConflicting'
@@ -500,36 +488,11 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     ))}
                   </fieldset>
                 </div>
-                {data !== undefined && (
-                  <MemoryScenesBar
-                    t={t}
-                    scenes={data.emergentScenes ?? []}
-                    selectedScene={filters.sceneFilter}
-                    onSelectScene={filters.onSelectScene}
-                  />
-                )}
               </div>
             </div>
           </div>
         )}
 
-        {tab === 'current' && data !== undefined && (
-          <>
-            <MemoryHygieneNotice t={t}
-              duplicatesCount={actions.healthReport?.summary.duplicateClusterCount ?? 0}
-              conflictsCount={actions.healthReport?.summary.contradictionCount ?? 0}
-              rippleAlerts={actions.healthReport?.rippleAlerts ?? data.rippleAlerts ?? []}
-              {...(capabilities.hasRunDreamHygiene ? { onInspectHygiene: actions.handleStageHygiene } : {})}
-              onJumpToText={filters.onJumpToSearch} />
-            <CausalRippleAlertPanel t={t} busy={!ready}
-              rippleAlerts={actions.healthReport?.rippleAlerts ?? data.rippleAlerts ?? []}
-              contradictions={page && capabilities.hasInspectHealth ? [] : (actions.healthReport?.contradictions ?? [])}
-              onDeactivateTarget={actions.handleDeactivateRippleTarget}
-              {...(capabilities.hasDismissRippleAlert ? { onDismissAlert: actions.handleDismissRippleAlert } : {})}
-              onLocateText={filters.onJumpToSearch}
-              {...(capabilities.hasResolveConflictPair ? { onResolveConflict: actions.handleResolveConflict } : {})} />
-          </>
-        )}
         {page && tab === 'current' && data !== undefined && capabilities.hasInspectHealth && (!emptyLibrary || actions.healthError !== null) && (
           <LazyMemoryHealthPanel t={t} report={actions.healthReport} loading={actions.healthLoading}
             staging={actions.healthStaging} busy={actions.busy}
@@ -667,8 +630,6 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                 confirmContextKey={confirmContextKey}
                 evolutionRecordById={evolutionRecordById}
                 hasRollbackCausalClosure={capabilities.hasRollbackCausalClosure}
-                {...(companionActions === undefined ? {} : { companionActions })}
-                canManageGrowth={hasCompanion && !memoryOnlyPopover}
                 onSearchInputChange={filters.onSearchInputChange}
                 onRequestReviewClick={actions.handleRequestReviewClick}
                 onVerifyLedgerClick={actions.handleVerifyLedgerClick}
@@ -685,8 +646,6 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                 onRequestObsoleteClick={actions.handleRequestObsoleteClick}
                 onUndoEvolution={actions.handleUndoEvolution}
                 onRollbackCausalClosure={actions.handleRollbackCausalClosure}
-                onEvolved={onBumpRevision}
-                onManageGrowth={onOpenCompanionGrowth}
               />
             )}
             {tab === 'companion' && data.persona !== undefined && data.current !== undefined && (
@@ -723,7 +682,6 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                   <LazyCompanionSettings persona={data.persona} current={data.current} t={t} ready={ready}
                     trialSessionId={reviewSessionId}
                     evolutionSessionId={reviewSessionId}
-                    {...(companionSectionRequest === undefined ? {} : { requestedSection: companionSectionRequest })}
                     hideSilentCard={page} hideMood={page} hideVitals={page}
                     {...(!page ? { onRefreshTelemetry: onBumpRevision } : {})}
                     drafts={companionDrafts} setDrafts={setCompanionDrafts}

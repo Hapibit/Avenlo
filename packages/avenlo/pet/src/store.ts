@@ -25,7 +25,7 @@ import {
   claimRuntimeUserInteraction, createPetRuntime, dispatchRuntimePlayback, isRuntimeUserSleeping,
   prepareExternalReconcile, projectCachedCollectionView, projectCachedDesktopInteraction,
   projectCandidateView, projectCatalogForRuntime, recordRuntimePetInteraction, replacePending,
-  reportRuntimePlayback, resolveOptionalRuntimePetId, type PetRuntime,
+  reportRuntimePlayback, resetRuntimePlaybackState, resolveOptionalRuntimePetId, type PetRuntime,
 } from './store-runtime-views.ts'
 import {
   assertPetCollectionBudget, buildCollectionSummary, type PetSilentNoticeOptions, type ProactiveSettingsPatch,
@@ -280,14 +280,7 @@ export class PetStore {
   }
   private invalidate(runtime: PetRuntime): void {
     this.viewNotifier.clearStaged(runtime)
-    if (runtime.command) {
-      runtime.playback.invalidate(runtime.command, 'renderer-invalidated')
-      runtime.command = null
-    }
-    this.whispers.clearWhisper(runtime, 'deferred')
-    runtime.userSleeping = false
-    runtime.generation++
-    runtime.ready = false
+    resetRuntimePlaybackState(runtime, (rt, removal) => { this.whispers.clearWhisper(rt, removal) })
   }
   private persistCollection(serialized: string, state: PetCollectionState): Promise<void> {
     const payload = serialized.trimEnd()

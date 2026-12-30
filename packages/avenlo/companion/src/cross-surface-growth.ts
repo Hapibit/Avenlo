@@ -1,7 +1,7 @@
 /**
  * 跨端自动成长演化协调器与无会话全局成长演化引擎：
  * - 不依赖任何已选中的桌面会话，直接整合 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话执行真实演化；
- * - 监听桌面非无痕根会话 `turn/end`、`'avenlo/memory-updated'` 与 QQ 主人私聊新增消息累计轮数，
+ * - 监听桌面根会话 `turn/end`、`'avenlo/memory-updated'` 与 QQ 主人私聊新增消息累计轮数，
  *   达到阈值且满足静默/免打扰/专注/并发锁守卫时在后台非阻塞自动演化并归零计数。
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -36,11 +36,9 @@ import { isDesktopDndActive, isVoiceCallActive, probeAuxiliaryModelCapabilities 
 import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
   findIdleRootAgent,
-  isPersonalHistoryIsolatedLens,
   isRecord,
   pickDefined,
   raceAbortSignal,
-  readMemorySessionLens,
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 import type { CompanionStore } from './store.ts'
@@ -147,14 +145,12 @@ export class CrossSurfaceGrowthCoordinator {
         if (event.type === 'user/message') {
           if (isGenuineDesktopHumanUserSource(event.data.source)) {
             this.humanTurnSessions.add(session.id)
-            if (!isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) {
-              const clean = sanitizeCrossSurfaceSnippet(
-                extractSessionBlockText(event.data.content),
-                MAX_CROSS_SURFACE_ITEM_CHARS - 6,
-                true,
-              )
-              if (clean !== undefined) this.appendDesktopSnippet(session.id, `主人: ${clean}`, event.time)
-            }
+            const clean = sanitizeCrossSurfaceSnippet(
+              extractSessionBlockText(event.data.content),
+              MAX_CROSS_SURFACE_ITEM_CHARS - 6,
+              true,
+            )
+            if (clean !== undefined) this.appendDesktopSnippet(session.id, `主人: ${clean}`, event.time)
           } else if (!isAuxiliaryContextUserSource(event.data.source)) {
             this.humanTurnSessions.delete(session.id)
           }
@@ -162,20 +158,17 @@ export class CrossSurfaceGrowthCoordinator {
         }
         if (event.type === 'assistant/message') {
           if (!this.humanTurnSessions.has(session.id)) return
-          if (!isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) {
-            const clean = sanitizeCrossSurfaceSnippet(
-              extractSessionBlockText(event.data.message.content),
-              MAX_CROSS_SURFACE_ITEM_CHARS - 4,
-              false,
-            )
-            if (clean !== undefined) this.appendDesktopSnippet(session.id, `我: ${clean}`, event.time)
-          }
+          const clean = sanitizeCrossSurfaceSnippet(
+            extractSessionBlockText(event.data.message.content),
+            MAX_CROSS_SURFACE_ITEM_CHARS - 4,
+            false,
+          )
+          if (clean !== undefined) this.appendDesktopSnippet(session.id, `我: ${clean}`, event.time)
           return
         }
         if (event.type !== 'turn/end') return
         const hadHumanTurn = this.humanTurnSessions.delete(session.id)
         if (!hadHumanTurn || event.data.reason.kind !== 'completed') return
-        if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
         void this.enqueueTurnSync({ desktopDelta: 1 })
       }, { global: true }),
     )
@@ -419,14 +412,12 @@ export class CrossSurfaceGrowthCoordinator {
           : 'companion: 无法校验跨端自动成长演化模型推理能力，已拒绝执行。'
       throw new CompanionGenerationFailure(detail, 'BACKGROUND_PERMIT_DENIED')
     }
-    const lens = preferredAgent !== undefined ? readMemorySessionLens(this.ctx, preferredAgent.session.id) : 'full'
     const permit = arbiter.acquireBackgroundLlmPermit({
       kind: 'companion-growth',
       allowReasoningModels: false,
       modelId: probed.modelId,
       hasReasoningCapability: probed.hasReasoningCapability,
       reasoningEfforts: probed.reasoningEfforts,
-      lens,
       estimatedTokens,
       nowMs: Date.now(),
     })

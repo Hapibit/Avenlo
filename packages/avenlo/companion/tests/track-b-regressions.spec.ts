@@ -303,9 +303,6 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
       ins.run('v-tb', 'avenlo-pet:voice:root-full', new Date(now).toISOString(), JSON.stringify({
         id: 'v-tb', sessionId: 'avenlo-pet:voice:root-full', snippet: '已遗忘的语音隐私', at: now,
       }))
-      ins.run('v-incog', 'avenlo-pet:voice:root-incog', new Date(now).toISOString(), JSON.stringify({
-        id: 'v-incog', sessionId: 'avenlo-pet:voice:root-incog', snippet: '无痕语音绝不可进入成长', at: now,
-      }))
       ins.run('v-sky', 'avenlo-pet:voice:avenlo-skydive-1', new Date(now).toISOString(), JSON.stringify({
         id: 'v-sky', sessionId: 'avenlo-pet:voice:avenlo-skydive-1', snippet: '帮我点右上角关闭按钮', at: now,
       }))
@@ -316,7 +313,6 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     ctx.llm.registerAdapter(['mock'], new StubAdapter())
     ctx.reflect.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'mock', model: 'mock' }) })
-    ctx.reflect.provide('avenloMemoryContext', { getSessionLens: (sid: string) => (sid === 'root-incog' ? 'incognito' : 'full') })
 
     const sig = new AbortController().signal
     const material = await collectCrossSurfaceGrowthMaterial(ctx, store, new Map(), sig, now)

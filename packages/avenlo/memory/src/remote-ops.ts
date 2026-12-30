@@ -18,8 +18,10 @@ import {
 } from './write-gate.ts'
 import { tryBackgroundText } from './remote-background-text.ts'
 import type { ConsolidationLeaseReceipt } from './runtime-db.ts'
+import { createInitialBeliefState } from './belief-engine.ts'
 import { readVerifiedUserEventText } from './tools.ts'
 import type { MemoryStore } from './store.ts'
+import { sameExactScope } from './memory-governance.ts'
 import { planConsolidationCandidateGate, requiresConsolidationConflictDraft } from './memory-governance-ops.ts'
 import type {
   MemoryConsolidateResult, MemoryConsolidateTrigger, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryId,
@@ -278,12 +280,6 @@ function resolveConsolidationScope(
   view: MemoryView,
   isPetSession: boolean,
 ): MemoryScope {
-  if (view.lens === 'workspace') {
-    if (isTemporaryMemory(combinedSource) || candidateScope === 'session' || view.workspaceId === undefined) {
-      return { kind: 'session', sessionId: view.sessionId }
-    }
-    return { kind: 'workspace', workspaceId: view.workspaceId }
-  }
   if (isPetSession) return { kind: 'global' }
   if (candidateScope === 'global') return { kind: 'global' }
   if (isTemporaryMemory(combinedSource) || candidateScope === 'session') return { kind: 'session', sessionId: view.sessionId }
@@ -350,10 +346,6 @@ export async function consolidateCues(options: {
 
   const targetSessionId = isPetSession ? SessionId(trimmedSessionId) : agent.session.id
   const voiceOrigin = voiceOriginSessionId(trimmedSessionId)
-  const policySessionId = voiceOrigin ?? targetSessionId
-  if (store.getSessionPolicy(policySessionId).lens === 'incognito') {
-    return { committed: [], drafts: [], skippedReason: 'incognito' }
-  }
   const unconsolidated = store.listUnconsolidatedCues(targetSessionId)
   if (trigger === 'manual') consolidation.clearParseFailure(targetSessionId)
   else if (unconsolidated.length > 0 && consolidation.isParseBackedOff(targetSessionId, Date.now())) {
@@ -461,7 +453,6 @@ export async function consolidateCues(options: {
     if (runtimeDb.isClosed() || !runtimeDb.isConsolidationLeaseValid(lease)) return { committed: [], drafts: [], skippedReason: 'in-flight' }
     const preCommitGate = verifyStoreWriteGateBeforeAsyncCommit(store, batchGate)
     if (!preCommitGate.ok) return { committed: [], drafts: [], skippedReason: 'stale-write-gate' }
-    if (store.getSessionPolicy(policySessionId).lens === 'incognito') return { committed: [], drafts: [], skippedReason: 'incognito' }
     ;({ activeSnapshot, batchGate } = refreshBatchSnapshotAfterAsyncStep({ store, view, batchGate, preStepSnapshot: activeSnapshot }))
     let slotBaselineSnapshot = activeSnapshot
     const allowedTargetIds = new Set(keptExistingRecords.slice(0, keptExistingLines.length).map(row => String(row.id)))
@@ -568,6 +559,7 @@ export async function consolidateCues(options: {
         })
         if (toolDerivedCandidate && (inferredMeta.kind === 'feedback' || targetScope.kind === 'global')) continue
         const toolOnlyRequiresDraft = toolDerivedCandidate && candidate.category !== 'shared_experience'
+        const isVerifiedOwnerUtterance = !toolDerivedCandidate && userOnlyTexts.length > 0 && validSeqs.length > 0
         const sensitive = needsSensitiveConfirmation(candidate.text, detailLabel)
         const gate = planConsolidationCandidateGate({
           candidateText: candidate.text, category: candidate.category, scope: targetScope,
@@ -575,6 +567,7 @@ export async function consolidateCues(options: {
           domain: inferredMeta.domain, kind: inferredMeta.kind,
           hasExplicitTargets: explicitReplaces !== undefined || explicitMerge !== undefined || hasInvalidRef,
           sensitive, activeRecords: activeSnapshot,
+          verifiedOwnerUtterance: isVerifiedOwnerUtterance, sourceKind: 'session',
           ...pickDefined({ topic: safeTopic ?? inferredMeta.topic, explicitReplacesId: explicitReplaces }),
         })
         if (gate.action === 'discard_noise') continue
@@ -587,33 +580,53 @@ export async function consolidateCues(options: {
         })
         if (gate.action === 'reinforce_existing' && gate.matchedRecordId !== undefined) {
           const matchedRecord = activeSnapshot.find(r => r.id === gate.matchedRecordId)
-          const reinforceSlotKeys = matchedRecord?.slotKey !== undefined
-            ? [...new Set([...candidateSlotKeys, matchedRecord.slotKey])] : candidateSlotKeys
-          const targetGate = buildTargetScopedWriteGate(batchGate, slotBaselineSnapshot, [gate.matchedRecordId], reinforceSlotKeys)
-          const reinforceGate = verifyStoreWriteGateBeforeAsyncCommit(store, targetGate)
-          if (!reinforceGate.ok) throw new WriteGateStaleError(reinforceGate.stale)
-          const reinforced = await store.reinforceExisting(gate.matchedRecordId, signal, targetGate)
-          if (reinforced !== undefined) {
-            reinforcedCount += 1
-            for (const seq of validSeqs) handledSeqs.add(seq)
-            batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())
-            activeSnapshot = store.listApproved(view)
-            slotBaselineSnapshot = activeSnapshot
-          } else {
-            for (const seq of validSeqs) failedCandidateSeqs.add(seq)
+          if (
+            matchedRecord !== undefined
+            && matchedRecord.category === candidate.category
+            && sameExactScope(matchedRecord.scope, targetScope)
+          ) {
+            const reinforceSlotKeys = matchedRecord.slotKey !== undefined
+              ? [...new Set([...candidateSlotKeys, matchedRecord.slotKey])] : candidateSlotKeys
+            const targetGate = buildTargetScopedWriteGate(batchGate, slotBaselineSnapshot, [gate.matchedRecordId], reinforceSlotKeys)
+            const reinforceGate = verifyStoreWriteGateBeforeAsyncCommit(store, targetGate)
+            if (!reinforceGate.ok) throw new WriteGateStaleError(reinforceGate.stale)
+            const reinforced = await store.reinforceExisting(gate.matchedRecordId, signal, targetGate)
+            if (reinforced !== undefined) {
+              reinforcedCount += 1
+              for (const seq of validSeqs) handledSeqs.add(seq)
+              batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())
+              activeSnapshot = store.listApproved(view)
+              slotBaselineSnapshot = activeSnapshot
+            } else {
+              for (const seq of validSeqs) failedCandidateSeqs.add(seq)
+            }
+            continue
           }
-          continue
         }
+        const candidateTrustTier = toolOnlyRequiresDraft ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED'
+        const candidateCondition = candidate.condition?.trim()
+        const builtBeliefState = candidateCondition !== undefined && candidateCondition.length > 0
+          ? createInitialBeliefState({
+            trustTier: candidateTrustTier,
+            kind: inferredMeta.kind,
+            conditions: [candidateCondition],
+            nowIso: new Date().toISOString(),
+          })
+          : undefined
+        const beliefState = builtBeliefState !== undefined && (builtBeliefState.conditions?.length ?? 0) > 0
+          ? builtBeliefState
+          : undefined
         const proposal: MemoryProposal = {
           category: candidate.category, text: candidate.text, scope: targetScope,
-          source: { sessionId: targetSessionId, seqs: validSeqs, detail: detailLabel, nature: 'reported' },
+          source: { kind: 'session', sessionId: targetSessionId, seqs: validSeqs, detail: detailLabel, nature: 'reported' },
           domain: inferredMeta.domain, kind: inferredMeta.kind, mastery: inferredMeta.mastery, facets: inferredMeta.facets,
-          trustTier: toolOnlyRequiresDraft ? 'T3_UNTRUSTED' : 'T2_CONSOLIDATED',
+          trustTier: candidateTrustTier,
           tier: gate.assessment.tier, reusableKind: gate.assessment.reusableKind, valueScore: gate.assessment.score,
           ...pickDefined({
             topic: safeTopic ?? inferredMeta.topic, contextCondition: inferredMeta.contextCondition,
             expiresAt: defaultPromiseExpiry, replaces: explicitReplaces ?? gate.replacesId, merge: explicitMerge,
             occurredFrom: gate.occurredFrom, conflictGroupId: gate.conflictGroupId, evolutionIntent: candidate.evolutionIntent,
+            beliefState,
           }),
         }
         const prepared = store.prepareWrite(proposal, view)
@@ -656,7 +669,8 @@ export async function consolidateCues(options: {
         } else {
           try {
             const written = await store.remember(proposal, view, signal, {
-              approval: `consolidate:${trigger}`, verifiedSourceText: combinedSource, baseCommitSeq, writeGate: targetGate,
+              approval: isVerifiedOwnerUtterance ? `consolidate:${trigger}` : `consolidate-indirect:${trigger}`,
+              verifiedSourceText: combinedSource, baseCommitSeq, writeGate: targetGate,
               ...pickDefined({ allowCoexistIds: gate.scopedCoexistPeerIds }), beforeCommit: assertLeaseValid,
             })
             batchGate = advanceWriteGateSnapshotRev(batchGate, store.getCommitSeq())

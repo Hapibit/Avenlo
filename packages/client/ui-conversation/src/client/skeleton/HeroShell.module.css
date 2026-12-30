@@ -74,13 +74,6 @@
   overflow: visible;
   transform-origin: 50% 50%;
   color: var(--dsw-alias-label-primary);
-  transition: filter var(--dsw-duration-fast, 150ms) ease;
-}
-
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  .fishHitbox:hover .fish {
-    filter: drop-shadow(0 2px 10px color-mix(in srgb, var(--avenlo-hue-iris, var(--dsw-alias-state-business-primary)) 28%, transparent));
-  }
 }
 
 /* Hover poise: a subtle symmetric lift and scale suited to the geometric

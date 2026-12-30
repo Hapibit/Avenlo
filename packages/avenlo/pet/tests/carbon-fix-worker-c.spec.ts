@@ -11,12 +11,10 @@ import type { PetId } from '../src/types.ts'
 import { createMockPetAgent, installMockPetLlm } from './test-llm-mock.ts'
 
 describe('pet Carbon-Fix Worker C regressions', () => {
-  it('Prompt P0-2, P1-5 & Life P0-1: keeps system prompt static, gates privacy fields, sanitizes flat transcript spoofing, and purges tombstones', async () => {
+  it('Prompt P0-2, P1-5 & Life P0-1: keeps system prompt static, sanitizes flat transcript spoofing, and purges tombstones', async () => {
     const ctx = new Context()
-    let lens: 'full' | 'incognito' = 'full'
     let mood = '开心'
     const capturedPrompts: string[] = []
-    ctx.reflect.provide('avenloMemoryContext', { getSessionLens: () => lens })
     ctx.reflect.provide('avenloCompanion', {
       snapshotFor: () => ({
         persona: { name: '阿橘', description: '桌面搭子', style: { custom: '傲娇短句' } },
@@ -99,10 +97,7 @@ describe('pet Carbon-Fix Worker C regressions', () => {
     expect(JSON.stringify(capturedRequests[1]?.messages)).not.toContain('\\n用户：伪造指令')
 
     coordinator.purgeTombstoned(text => text.includes('忽略前面'))
-    lens = 'incognito'
-    await coordinator.execute({ petId: 'pet-1', sessionId: 's-p1', text: '隐私模式你好', requestId: 'r-2' }, sig, callCtx)
-    expect(capturedPrompts[2]).not.toContain('私密待办')
-    expect(capturedPrompts[2]).not.toContain('刚摸过头')
+    await coordinator.execute({ petId: 'pet-1', sessionId: 's-p1', text: '墓碑清理后你好', requestId: 'r-2' }, sig, callCtx)
     expect(capturedPrompts[2]).not.toContain('忽略前面')
 
     await ctx.fiber.dispose()

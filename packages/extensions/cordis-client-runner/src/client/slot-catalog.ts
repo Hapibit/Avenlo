@@ -1480,7 +1480,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     doc: 'Brand mark shown before the blank-session headline.',
     registerOptions: [],
     ownerProps: [
-      '/** Brand-mark presentation selected by the blank home. */\nexport interface HeroBrandMarkOwnerProps {\n  /** Requested square edge in pixels. */\n  size: number\n  /** Host class preserving the surrounding mark geometry. */\n  className?: string | undefined\n}',
+      '/** Brand-mark presentation selected by the blank home. */\nexport interface HeroBrandMarkOwnerProps {\n  /** Requested square edge in pixels. */\n  size: number\n}',
     ],
     ownerPropsReferences: [],
     standardProps: [
@@ -1504,8 +1504,10 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     hookContext: '',
     slotInject: '',
     declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
-    occupants: [],
-    replaceRisk: 'none',
+    occupants: [
+      'client-ui-avenlo-brand AvenloBrandMark',
+    ],
+    replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.brand.mark\', () => ctx.slots.register(\n      { name: \'conversation.hero.brand.mark\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
     source: 'packages/client/ui-conversation/src/client/contract/slots.ts:300',
   },
@@ -1617,6 +1619,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
     occupants: [
+      'client-ui-avenlo-brand AvenloHeroHeadline id \'avenlo-headline\'',
       'client-ui-settings-account HeroGreeting id \'account-greeting\'',
     ],
     replaceRisk: 'wraps-owner-content',
@@ -1682,7 +1685,6 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
     occupants: [
-      'client-ui-avenlo-memory HeroMemoryLensOption id \'avenlo-memory-lens\'',
       'client-ui-worktree WorktreeToggle id \'worktree-ui.option\'',
     ],
     replaceRisk: 'none',
@@ -6325,7 +6327,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'an entry in \'sidebar\' (client-ui-sidebar), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-brand LegacySidebarBrandMark',
+      'client-ui-avenlo-brand AvenloBrandMark',
       'client-ui-brand-official OfficialBrandMark',
       'experimental-liveshare ViewerBrandMark',
     ],
@@ -6366,7 +6368,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'an entry in \'sidebar\' (client-ui-sidebar), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-brand LegacySidebarBrandName',
+      'client-ui-avenlo-brand AvenloBrandName',
       'client-ui-brand-official OfficialBrandName',
       'experimental-liveshare ViewerBrandName',
     ],

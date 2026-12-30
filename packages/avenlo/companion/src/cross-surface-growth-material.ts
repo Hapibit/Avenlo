@@ -1,6 +1,6 @@
 /**
  * 跨端成长演化的只读素材采集、提示词构造、QQ 主人私聊轮数统计与候选解析辅助：
- * - 严格执行 `im_identities.is_owner = 1` 的 QQ 主人身份墙与无痕会话隔离；
+ * - 严格执行 `im_identities.is_owner = 1` 的 QQ 主人身份墙；
  * - 保留活跃全局主人记忆（含 `qq-owner:*`）的真实 `memoryId` 供 `evidenceMemoryIds` 溯源核验。
  */
 import type { StatementSync } from 'node:sqlite'
@@ -18,7 +18,7 @@ import { checkGrowthRetention, checkNoCredentialRetention, growthCandidate } fro
 import { builtinLifeSource } from './life.ts'
 import { isValidGrowthLayer, isValidGrowthStream, sanitizeEvidenceMemoryIds } from './persona-tree.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
-import { isPersonalHistoryIsolatedLens, isRecord, isSafeRoleText, listLiveRootAgents, pickDefined, readMemorySessionLens } from './shared.ts'
+import { isRecord, isSafeRoleText, listLiveRootAgents, pickDefined } from './shared.ts'
 import type { CompanionStore } from './store.ts'
 import type { GrowthNodeLayer, GrowthStreamKind } from './types.ts'
 
@@ -162,16 +162,14 @@ function parseTimestampMs(value: unknown): number | undefined {
   return undefined
 }
 
-function isAllowedVoiceCueSession(ctx: Context, rawSessionId: string): boolean {
+function isAllowedVoiceCueSession(rawSessionId: string): boolean {
   const trimmed = rawSessionId.trim()
   if (!trimmed.startsWith(VOICE_CUE_SESSION_PREFIX)) return false
   const origin = trimmed.slice(VOICE_CUE_SESSION_PREFIX.length).trim()
-  if (origin.startsWith(SKYDIVE_SESSION_PREFIX)) return false
-  return origin.length === 0 || !isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, origin))
+  return !origin.startsWith(SKYDIVE_SESSION_PREFIX)
 }
 
 function readVerifiedVoiceCues(
-  ctx: Context,
   prepare: (sql: string) => StatementSync,
   tables: ReadonlySet<string>,
   tombstones: CoreTombstoneMatcher,
@@ -197,8 +195,8 @@ function readVerifiedVoiceCues(
     if (payload['sharing'] === 'session' || payload['scopeKind'] === 'session' || payload['shared'] === false) continue
     const rawSessionId = typeof row['session_id'] === 'string' ? row['session_id'] : ''
     const payloadSessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : ''
-    if (!isAllowedVoiceCueSession(ctx, rawSessionId)) continue
-    if (payloadSessionId.length > 0 && !isAllowedVoiceCueSession(ctx, payloadSessionId)) continue
+    if (!isAllowedVoiceCueSession(rawSessionId)) continue
+    if (payloadSessionId.length > 0 && !isAllowedVoiceCueSession(payloadSessionId)) continue
     const createdAtMs = parseTimestampMs(row['created_at']) ?? parseTimestampMs(payload['at'])
     if (createdAtMs === undefined) continue
     if (tombstones.matches(payload['snippet'])) continue
@@ -215,7 +213,6 @@ function readVerifiedVoiceCues(
 }
 
 function readSettledDiaryDigests(
-  ctx: Context,
   prepare: (sql: string) => StatementSync,
   tables: ReadonlySet<string>,
   tombstones: CoreTombstoneMatcher,
@@ -240,16 +237,6 @@ function readSettledDiaryDigests(
     if (!isRecord(payload)) continue
     const source = typeof payload['source'] === 'string' ? payload['source'].trim() : ''
     if (source === builtinLifeSource) continue
-    const visibility = payload['visibility']
-    if (
-      source.length > 0
-      && source !== 'owner-ui'
-      && source !== 'companion-role'
-      && visibility !== 'companion-role'
-      && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, source))
-    ) {
-      continue
-    }
     const rawText = payload['text']
     if (typeof rawText !== 'string' || rawText.trim().length === 0) continue
     if (tombstones.matches(rawText)) continue
@@ -400,9 +387,7 @@ async function readLiveDesktopRootSnippets(
   tombstones: CoreTombstoneMatcher,
   signal: AbortSignal,
 ): Promise<readonly string[]> {
-  const liveRoots = listLiveRootAgents(ctx).filter(
-    root => !isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, root.session.id)),
-  )
+  const liveRoots = listLiveRootAgents(ctx)
   if (liveRoots.length === 0) return []
   const ranked = liveRoots
     .map(root => ({
@@ -435,7 +420,7 @@ async function readLiveDesktopRootSnippets(
   return snippets
 }
 
-/** 只读采集 QQ 主人私聊、全局活跃主人记忆与非隔离活体桌面根会话的跨端成长素材。 */
+/** 只读采集 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话的跨端成长素材。 */
 export async function collectCrossSurfaceGrowthMaterial(
   ctx: Context,
   store: CompanionStore,
@@ -463,8 +448,8 @@ export async function collectCrossSurfaceGrowthMaterial(
     const tables = inspectCoreTables(prepare, GROWTH_CORE_TABLES)
     const tombstones = loadCoreTombstoneMatcher(prepare, tables, logDebug)
     const qq = readVerifiedQqMessages(prepare, tables, tombstones)
-    const voiceCues = readVerifiedVoiceCues(ctx, prepare, tables, tombstones, logDebug)
-    const diaryDigests = readSettledDiaryDigests(ctx, prepare, tables, tombstones, logDebug)
+    const voiceCues = readVerifiedVoiceCues(prepare, tables, tombstones, logDebug)
+    const diaryDigests = readSettledDiaryDigests(prepare, tables, tombstones, logDebug)
     const memories = readGlobalActiveMemories(prepare, tables, nowMs, logDebug)
     return {
       qqMessages: qq.messages,

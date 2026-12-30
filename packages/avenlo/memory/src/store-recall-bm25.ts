@@ -3,6 +3,7 @@
  * Strictly acyclic: never imports `store.ts` or `store-recall.ts`.
  */
 import { isDeepStrictEqual } from 'node:util'
+import { STOP_EN_WORDS, STOP_HAN_CHARS } from './bm25.ts'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding } from './embedding.ts'
 import { recordVisible } from './evolution.ts'
@@ -132,12 +133,16 @@ const BILINGUAL_RECALL_GLOSSARY: readonly (readonly [RegExp, readonly string[]])
   [/延迟|性能/u, ['latency', 'performance']], [/\b(?:latency|performance)\b/iu, ['延迟', '性能']],
 ]
 
-const RECALL_EXACT_IDENT_RE = new RegExp([
+/** 词法与语义双通道共享的精确标识符匹配正则（错误码、版本号、源码文件名、反引号标识与中文条款号）。 */
+export const RECALL_EXACT_IDENT_RE = new RegExp([
   String.raw`(?:[A-Z]{2,}[_-][A-Z0-9_-]{1,24}`,
   String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
   String.raw`|[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)`,
+  String.raw`|` + '`[^`]{2,40}`',
   String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
 ].join(''), 'gu')
+
+const EXACT_IDENT_BACKTICK_TRIM_RE = /^`|`$/gu
 
 const FULLWIDTH_OR_COMPAT_RECALL_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
 const HAS_HAN_RECALL_RE = /[\u4E00-\u9FFF]/u
@@ -194,6 +199,44 @@ export function expandRecallQuery(query: string): string | undefined {
 /** Stage-1 精确标识符词法重排加分上限，确保精确符号仅打破近似并列而不碾压高置信语义首项。 */
 export const MAX_STAGE1_EXACT_IDENT_BOOST = 0.35
 
+/** Stage-1 主题/标签词法重排加分上限，避免多词堆叠压过基础相关性排序。 */
+export const MAX_STAGE1_TOPIC_BOOST = 0.3
+
+const STOP_HAN_TOPIC_BIGRAMS: ReadonlySet<string> = new Set([
+  '什么', '怎么', '哪里', '哪些', '这个', '那个', '我的', '一下', '可以', '为什么',
+  '是否', '关于', '如何', '现在', '之前', '以后', '请问', '帮我', '记得', '还有', '有没有', '是不是',
+])
+
+function extractAsciiTopicTokens(lowerText: string, exclude?: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>()
+  for (const raw of lowerText.match(/[a-z0-9][a-z0-9_.-]*/gu) ?? []) {
+    const clean = raw.replace(/^[._-]+|[._-]+$/gu, '')
+    if (clean.length >= 2 && !STOP_EN_WORDS.has(clean) && exclude?.has(clean) !== true) out.add(clean)
+    if (clean.includes('_') || clean.includes('-') || clean.includes('.')) {
+      for (const part of clean.split(/[._-]+/u)) {
+        if (part.length >= 2 && !STOP_EN_WORDS.has(part) && exclude?.has(part) !== true) out.add(part)
+      }
+    }
+  }
+  return out
+}
+
+function extractHanTopicBigrams(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const run of text.match(/\p{Script_Extensions=Han}{2,}/gu) ?? []) {
+    const chars = Array.from(run)
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      const a = chars[i]
+      const b = chars[i + 1]
+      if (a === undefined || b === undefined) continue
+      if (STOP_HAN_CHARS.has(a) && STOP_HAN_CHARS.has(b)) continue
+      const bg = `${a}${b}`
+      if (!STOP_HAN_TOPIC_BIGRAMS.has(bg)) out.add(bg)
+    }
+  }
+  return out
+}
+
 /**
  * 结合精确标识符/主题词命中与 MemRL 效用分执行单阶段重排。
  * @param candidates - 含基础分数的候选记忆记录列表。
@@ -210,9 +253,17 @@ export function rerankWithExactTopicAndMemrl(
 ): { readonly record: MemoryRecord; readonly score: number }[] {
   if (candidates.length <= 1) return candidates.map(item => ({ record: item.record, score: item.baseScore }))
   const normQuery = query.normalize('NFKC')
-  const exactIdents = [...new Set((normQuery.match(RECALL_EXACT_IDENT_RE) ?? []).map(s => s.toLowerCase()))]
+  const normQueryLower = normQuery.toLocaleLowerCase()
+  const exactIdents = [
+    ...new Set(
+      (normQuery.match(RECALL_EXACT_IDENT_RE) ?? [])
+        .map(s => s.replace(EXACT_IDENT_BACKTICK_TRIM_RE, '').trim().toLowerCase())
+        .filter(s => s.length >= 2),
+    ),
+  ]
   const exactIdentSet = new Set(exactIdents)
-  const queryTerms = normQuery.toLocaleLowerCase().split(/\s+/u).filter(t => t.length >= 2 && !exactIdentSet.has(t))
+  const asciiQueryTerms = [...extractAsciiTopicTokens(normQueryLower, exactIdentSet)]
+  const hanQueryBigrams = [...extractHanTopicBigrams(normQuery)]
   const identRegexes = exactIdents.map(ident => ({
     ident,
     re: /^[a-z0-9_.-]+$/u.test(ident)
@@ -223,19 +274,30 @@ export function rerankWithExactTopicAndMemrl(
   const perText = MAX_STAGE1_EXACT_IDENT_BOOST / denom, perMeta = (MAX_STAGE1_EXACT_IDENT_BOOST * 0.8) / denom
   let topBase = 0
   for (const item of candidates) if (item.baseScore > topBase) topBase = item.baseScore
-  const scale = topBase > 0 ? topBase : 1, hasSignals = identRegexes.length > 0 || queryTerms.length > 0
+  const scale = topBase > 0 ? topBase : 1
+  const hasSignals = identRegexes.length > 0 || asciiQueryTerms.length > 0 || hanQueryBigrams.length > 0
   const stage1 = candidates.map((item) => {
     let boost = 0
     if (hasSignals) {
       const textLower = item.record.text.normalize('NFKC').toLocaleLowerCase()
-      const metaLower = [item.record.topic ?? '', ...(item.record.tags ?? [])].join(' ').normalize('NFKC').toLocaleLowerCase()
+      const metaNorm = [item.record.topic ?? '', ...(item.record.tags ?? [])].join(' ').normalize('NFKC')
+      const metaLower = metaNorm.toLocaleLowerCase()
       let exactBoost = 0, topicBoost = 0
       for (const { ident, re } of identRegexes) {
         if (re !== undefined ? re.test(textLower) : textLower.includes(ident)) exactBoost += perText
         else if (metaLower.length > 0 && (re !== undefined ? re.test(metaLower) : metaLower.includes(ident))) exactBoost += perMeta
       }
-      if (metaLower.length > 0) for (const term of queryTerms) if (metaLower.includes(term)) topicBoost += 0.25
-      boost = scale * (Math.min(MAX_STAGE1_EXACT_IDENT_BOOST, exactBoost) + topicBoost)
+      if (metaLower.length > 0) {
+        if (asciiQueryTerms.length > 0) {
+          const metaAscii = extractAsciiTopicTokens(metaLower)
+          for (const term of asciiQueryTerms) if (metaAscii.has(term)) topicBoost += 0.15
+        }
+        if (hanQueryBigrams.length > 0) {
+          const metaHan = extractHanTopicBigrams(metaNorm)
+          for (const bg of hanQueryBigrams) if (metaHan.has(bg)) topicBoost += 0.12
+        }
+      }
+      boost = scale * (Math.min(MAX_STAGE1_EXACT_IDENT_BOOST, exactBoost) + Math.min(MAX_STAGE1_TOPIC_BOOST, topicBoost))
     }
     return { record: item.record, baseScore: item.baseScore + boost, utilityScore: usageTracker.utilityScoreOf(item.record.id, nowMs) }
   })
@@ -372,16 +434,15 @@ export interface ResolvedStoreRuntimeConfig {
 }
 
 /**
- * 计算视图级缓存键（包含会话、工作区、可选分类、视角 lens 与静默条目集合）。
+ * 计算视图级缓存键（包含会话、工作区、可选分类与静默条目集合）。
  * @param resolvedView - 已解析的记忆视图。
  * @param categoryTag - 可选分类标签。
  * @returns 唯一视图缓存键字符串。
  */
 export function viewCacheKey(resolvedView: MemoryView, categoryTag?: string): string {
-  const lens = resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''
   const muted = resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0
     ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}` : ''
-  return `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}${categoryTag === undefined ? '' : `|${categoryTag}`}${lens}${muted}`
+  return `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}${categoryTag === undefined ? '' : `|${categoryTag}`}${muted}`
 }
 
 /**

@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { estimateMemoryTokenCount, reserveBackgroundExtraCall } from './budget-ledger.ts'
 import type { EvolutionIntentKind } from './decision-decoder.ts'
 import { pickDefined } from './internal-helpers.ts'
 import {
@@ -14,18 +15,17 @@ import {
 import {
   MEMORY_REVIEW_INSTRUCTION, type ObserveSessionEvents,
 } from './remote-ops.ts'
-import { verifyLocalCardEditDiffs } from './store-policy.ts'
 import { inheritRecordMetadata, normalizeMemoryExpiryInput } from './store-lifecycle.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
 import type { CreateProspectiveTriggerInput, ProspectiveTrigger } from './prospective-memory.ts'
 import type {
-  ConflictArbitrationAction, MemoryBackupImportInput, MemoryCardEditDiff, MemoryCardScanReport, MemoryCategory, MemoryDecision,
+  ConflictArbitrationAction, MemoryBackupImportInput, MemoryCategory, MemoryDecision,
   MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryKind,
   MemoryLedgerReport, MemoryMastery, MemoryOverview, MemoryOwnerBackupImportInput, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan,
   MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal,
   MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryScope, MemoryView, MemoryWriteResult,
-  ResolveConflictResult, SessionMemoryLens, SessionMemoryPolicy,
+  ResolveConflictResult, SessionMemoryPolicy,
 } from './types.ts'
 import { memoryView } from './workspace.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
@@ -334,11 +334,25 @@ export class MemoryUiRemote extends TypertRemoteService {
     const { combined, view } = this.control(agent, signal)
     const listing = this.store.listApproved(view).slice(0, 80)
       .map((record, index) => `${index + 1}. [${record.category}] ${record.text}`).join('\n').slice(0, 6000)
+    const prompt = `当前可见的长期记忆：\n${listing || '（空）'}`
+    const estimatedCost =
+      estimateMemoryTokenCount(MEMORY_REVIEW_INSTRUCTION)
+      + estimateMemoryTokenCount(prompt)
+      + 1_024
+    const reservation = reserveBackgroundExtraCall({
+      ctx: this.ctx,
+      store: this.store,
+      storeDirectory: this.store.getCoreDb().dbPath,
+      estimatedCost,
+    })
+    if (!reservation.allowed) {
+      throw new Error('memory: 今日后台记忆整理配额已用尽，请明日再试。')
+    }
     return {
       text: await backgroundText(
         this.ctx,
         agent,
-        `当前可见的长期记忆：\n${listing || '（空）'}`,
+        prompt,
         combined,
         { system: MEMORY_REVIEW_INSTRUCTION, purpose: 'review' },
       ),
@@ -810,31 +824,6 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   /**
-   * 扫描本地 `files/cards/*.md` 的外部编辑器修改。
-   * @param signal - 取消调用的中止信号。
-   * @returns 本地卡片外部修改扫描报告。
-   */
-  @Remote scanLocalCardEdits(signal: AbortSignal): Promise<MemoryCardScanReport> {
-    this.ownerControl(signal); return this.store.scanLocalCardEdits()
-  }
-
-  /**
-   * 提交用户确认后的本地 Markdown 卡片修改。
-   * @param diffs - 用户审阅确认的卡片差异列表。
-   * @param signal - 取消调用的中止信号。
-   * @returns 更新、删除与跳过条目计数。
-   */
-  @Remote async commitLocalCardEdits(
-    diffs: MemoryCardEditDiff[], signal: AbortSignal,
-  ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }> {
-    this.requireOwner()
-    const combined = this.ownerControl(signal), scanned = await this.store.scanLocalCardEdits()
-    const verified = verifyLocalCardEditDiffs(diffs, scanned.diffs)
-    const result = await this.store.commitLocalCardEdits(verified, combined, (first, second) => this.ownerOverlap(first, second))
-    return { ...result, skipped: result.skipped + (diffs.length - verified.length) }
-  }
-
-  /**
    * 读取当前根会话待确认的子代理建议数量与脱敏预览。
    * @param agent - 当前操作所属的主会话 Agent。
    * @param signal - 取消调用的中止信号。
@@ -961,19 +950,6 @@ export class MemoryUiRemote extends TypertRemoteService {
   }
 
   /**
-   * 切换当前根会话临时记忆滤镜模式。
-   * @param agent - 当前操作所属的主会话 Agent。
-   * @param lens - 目标临时记忆滤镜模式。
-   * @param signal - 取消调用的中止信号。
-   * @returns 更新后的会话临时记忆策略。
-   */
-  @Remote async setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy> {
-    this.requireOwner()
-    await Promise.resolve()
-    return this.store.setSessionLens(this.control(agent, signal).view.sessionId, lens)
-  }
-
-  /**
    * 在当前会话临时忽略指定记忆条目。
    * @param agent - 当前操作所属的主会话 Agent。
    * @param id - 需临时屏蔽的记忆 ID。
@@ -1079,24 +1055,6 @@ export class MemoryUiRemote extends TypertRemoteService {
   ): Promise<boolean> {
     this.ownerControl(signal)
     return this.store.v3.removeProspectiveTrigger(id)
-  }
-
-  /**
-   * 忽略指定的信念波及提醒并持久化忽略状态。
-   * @param alertId - 波及提醒 ID。
-   * @param targetRecordId - 可选关联目标记忆 ID。
-   * @param signal - 取消调用的中止信号。
-   * @returns 是否成功记录忽略状态。
-   */
-  @Remote async dismissRippleAlert(
-    alertId: string,
-    targetRecordId: MemoryId | undefined,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    this.ownerControl(signal)
-    const ok = this.store.v3.dismissRippleAlert(alertId, targetRecordId)
-    await this.store.v3.flushDismissals()
-    return ok
   }
 
   /**

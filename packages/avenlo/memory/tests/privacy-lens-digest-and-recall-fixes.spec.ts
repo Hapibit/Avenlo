@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -72,8 +72,8 @@ class RecordingAdapter extends LlmAdapter {
   }
 }
 
-describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard, and recall utility protections', () => {
-  it('exposes getSessionLens, hasLiveMemory, classifyMemoryIds, and caches getPetDigest across option keys', async () => {
+describe('memory context API, option-keyed pet digest cache, pre-step guard, and recall utility protections', () => {
+  it('exposes hasLiveMemory, classifyMemoryIds, and caches getPetDigest across option keys', async () => {
     const home = await makeTempDir('avenlo-mem-lens-digest-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -96,17 +96,7 @@ describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard
     if (ui === undefined) throw new Error('missing avenloMemoryUi')
     const sig = new AbortController().signal
 
-    // 1. getSessionLens tracks live policy transitions and falls back cleanly
-    expect(ctx.avenloMemoryContext.getSessionLens(sid)).toBe('full')
-    expect(ctx.avenloMemoryContext.getSessionLens('')).toBe('full')
-    await ui.setSessionLens(agent, 'workspace', sig)
-    expect(ctx.avenloMemoryContext.getSessionLens(sid)).toBe('workspace')
-    await ui.setSessionLens(agent, 'incognito', sig)
-    expect(ctx.avenloMemoryContext.getSessionLens(sid)).toBe('incognito')
-    await ui.setSessionLens(agent, 'full', sig)
-    expect(ctx.avenloMemoryContext.getSessionLens(sid)).toBe('full')
-
-    // 2. hasLiveMemory & classifyMemoryIds distinguish active vs forgotten/absent IDs
+    // 1. hasLiveMemory & classifyMemoryIds distinguish active vs forgotten/absent IDs
     const savedIds: memory.MemoryId[] = []
     const samples = [
       '周末喜欢在阳台冲泡桂花乌龙茶休息',
@@ -157,23 +147,21 @@ describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard
     expect(digest12Refreshed).toHaveLength(5)
     expect(snapshotSpy).toHaveBeenCalledTimes(1)
 
-    // 4. After plugin disposal, classifyMemoryIds returns empty missingIds so teardown never triggers false wipes
+    // 3. After plugin disposal, classifyMemoryIds returns empty missingIds so teardown never triggers false wipes
     const memContextHandle = ctx.avenloMemoryContext
     await ctx.fiber.dispose()
     disposed = true
-    expect(memContextHandle.getSessionLens(sid)).toBe('full')
     const afterDispose = memContextHandle.classifyMemoryIds([liveId, deletedId])
     expect(afterDispose.liveIds.size).toBe(0)
     expect(afterDispose.missingIds.size).toBe(0)
   })
 
   it('guards both pre-step recall and v3 enrichment on trivial utterances via shouldRunPreStepRecall', async () => {
-    expect(shouldRunPreStepRecall('full', '继续')).toBe(false)
-    expect(shouldRunPreStepRecall('full', '好的！')).toBe(false)
-    expect(shouldRunPreStepRecall('full', 'ok')).toBe(false)
-    expect(shouldRunPreStepRecall('full', '嗯')).toBe(false)
-    expect(shouldRunPreStepRecall('incognito', '请帮我检查部署脚本配置')).toBe(false)
-    expect(shouldRunPreStepRecall('full', '请帮我检查部署脚本配置')).toBe(true)
+    expect(shouldRunPreStepRecall('继续')).toBe(false)
+    expect(shouldRunPreStepRecall('好的！')).toBe(false)
+    expect(shouldRunPreStepRecall('ok')).toBe(false)
+    expect(shouldRunPreStepRecall('嗯')).toBe(false)
+    expect(shouldRunPreStepRecall('请帮我检查部署脚本配置')).toBe(true)
 
     const home = await makeTempDir('avenlo-mem-prestep-guard-')
     vi.stubEnv('DSH_HOME', home)
@@ -476,26 +464,5 @@ describe('memory privacy lens API, option-keyed pet digest cache, pre-step guard
     })
     const revAfterPropose = standaloneStore.getPetDigestRevision()
     expect(revAfterPropose).not.toBe(revAfterCue)
-
-    // Read-only / blocked ripple-dismissals.json write produces ZERO unhandled promise rejections
-    const v3Dir = await makeTempDir('avenlo-mem-v3-readonly-')
-    await mkdir(join(v3Dir, 'ripple-dismissals.json'), { recursive: true })
-    const v3 = new MemoryV3Companion(v3Dir)
-    cleanups.push(async () => { v3.close() })
-
-    const unhandled: unknown[] = []
-    const onUnhandled = (reason: unknown): void => {
-      unhandled.push(reason)
-    }
-    process.on('unhandledRejection', onUnhandled)
-    try {
-      expect(v3.dismissRippleAlert('alert-readonly-1')).toBe(true)
-      expect(v3.dismissRippleAlert('alert-readonly-2')).toBe(true)
-      await new Promise(r => setTimeout(r, 40))
-      await expect(v3.flushDismissals()).resolves.toBeUndefined()
-      expect(unhandled).toEqual([])
-    } finally {
-      process.off('unhandledRejection', onUnhandled)
-    }
   })
 })

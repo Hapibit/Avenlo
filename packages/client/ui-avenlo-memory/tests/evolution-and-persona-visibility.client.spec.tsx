@@ -495,13 +495,8 @@ describe('CompanionPersonaTreePanel streamlined health & review without duplicat
   })
 })
 
-describe('History & Evolution -> Evolution Hub Bar (cross-device evolution without actionSessionId)', () => {
-  it('shows evolved impression previews (filtering legacy presets), auto-evolution progress, works without actionSessionId, and jumps to Growth Appendix', async () => {
-    const legacyPreset = makeTrait({
-      id: 'g-legacy',
-      text: '遇到复杂话题，习惯先给简短结论，再按对方的兴趣逐步展开。',
-      source: '插件内置初始模拟设定',
-    })
+describe('History & Evolution -> pure Memory Evolution log (decoupled from Companion persona growth)', () => {
+  it('renders Memory Evolution log cleanly in owner page mode without mixing Companion persona growth chrome', async () => {
     const realEvolved = makeTrait({
       id: 'g-real-1',
       text: '排错时偏好先给最小复现命令再解释原因',
@@ -512,26 +507,12 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
       evidenceStatus: 'grounded',
       updatedAt: Date.UTC(2026, 11, 24, 10, 0, 0),
     })
-    const manualTrait = makeTrait({
-      id: 'g-manual-1',
-      text: '深夜聊天语气放轻一点',
-      source: 'manual',
-      layer: 'trait',
-      updatedAt: Date.UTC(2026, 11, 23, 22, 0, 0),
-    })
-    const persona = makePersonaWithMeta([legacyPreset, realEvolved, manualTrait], {
+    const persona = makePersonaWithMeta([realEvolved], {
       growthAutoEvolveEnabled: true,
       growthAutoEvolveEvery: 30,
       growthTurnsSinceLastEvolve: 12,
-      growthLastEvolvedAt: new Date(2026, 11, 24, 9, 30).getTime(),
-      growthLastEvolveSummary: '已综合 QQ 与电脑端 12 轮对话整理出 1 条规律',
     })
     const pageView = makePageView({ persona, current: makeSnapshot(persona) })
-    const evolveGrowthGlobal = vi.fn(async () => ({
-      added: 1,
-      traits: ['新增跨端规律'],
-      scope: 'all' as const,
-    }))
 
     const props: MemoryEntryProps = {
       presentation: 'page',
@@ -544,7 +525,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
         addGrowth: vi.fn(async () => ({ id: 'g-add' as GrowthId, retained: true, evicted: [] })),
         editGrowth: vi.fn(async () => persona),
         removeGrowth: vi.fn(async () => persona),
-        evolveGrowthGlobal,
+        evolveGrowthGlobal: vi.fn(async () => ({ added: 1, traits: ['新增跨端规律'], scope: 'all' as const })),
         setGrowthAutoEvolution: vi.fn(async () => {}),
       },
       review: vi.fn(async () => ({})),
@@ -560,44 +541,20 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
     fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
     expect((await screen.findByRole('tab', { name: zh.evolutionTab })).getAttribute('aria-selected')).toBe('true')
 
-    const hub = screen.getByRole('region', { name: growthEvoZh.growthHubRegionAria })
-    // Excludes legacy ungrounded preset -> shows 2 real impressions, never renders legacy text or noisy turn counter
-    expect(hub.textContent).toContain('已整理 2 条印象')
-    expect(hub.textContent).not.toContain('每聊 30 轮评估')
-    expect(hub.textContent).not.toContain('与下方的记忆整理日志分开记录')
-    expect(hub.textContent).toContain('2026-12-24 09:30')
-    expect(hub.textContent).toContain('已综合 QQ 与电脑端 12 轮对话整理出 1 条规律')
-    expect(within(hub).getByText(realEvolved.text)).toBeTruthy()
-    expect(within(hub).getByText(growthEvoZh.growthOriginEvolved)).toBeTruthy()
-    expect(within(hub).getByText(growthEvoZh.growthOriginManual)).toBeTruthy()
-    expect(within(hub).getByText('基于 2 条记忆证据')).toBeTruthy()
-    expect(within(hub).getByText(growthEvoZh.growthEvidenceGroundedBadge)).toBeTruthy()
-    expect(within(hub).queryByText(legacyPreset.text)).toBeNull()
+    // Companion persona growth hub is decoupled from Memory History
+    expect(document.querySelector('[data-growth-evolution-hub]')).toBeNull()
+    expect(screen.queryByText(realEvolved.text)).toBeNull()
 
-    // With 0 memory maintenance logs, no empty audit card is shown; raw maintenance tools stay collapsed inside details
-    expect(screen.queryByRole('region', { name: growthEvoZh.growthHubLogDividerHeading })).toBeNull()
-    expect(screen.queryByText(zh.evolutionsEmpty)).toBeNull()
+    // Pure Memory Evolution log section renders with honest empty state and collapsed maintenance fold
+    const logSection = screen.getByRole('region', { name: growthEvoZh.growthHubLogDividerHeading })
+    expect(within(logSection).getByText(zh.evolutionsEmpty)).toBeTruthy()
     expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
     const maintenanceFold = document.querySelector('[data-avenlo-evolution-maintenance]') as HTMLDetailsElement | null
     expect(maintenanceFold).not.toBeNull()
     expect(maintenanceFold?.open).toBe(false)
-
-    // Clicking global evolve succeeds WITHOUT actionSessionId!
-    const evolveBtn = within(hub).getByRole('button', { name: growthEvoZh.growthHubEvolveGlobalBtn })
-    expect(evolveBtn).toHaveProperty('disabled', false)
-    await act(async () => { fireEvent.click(evolveBtn) })
-    expect(evolveGrowthGlobal).toHaveBeenCalledTimes(1)
-    expect(evolveGrowthGlobal).toHaveBeenCalledWith(expect.any(AbortSignal))
-    expect(within(hub).getByRole('status').textContent).toContain(zh.growthEvolved.replace('{count}', '1'))
-
-    // Clicking "演化设置" navigates straight to Companion -> Growth Appendix
-    fireEvent.click(within(hub).getByRole('button', { name: growthEvoZh.growthHubManageBtn }))
-    const growthTab = await screen.findByRole('tab', { name: zh.companionSectionGrowth })
-    expect(growthTab.getAttribute('aria-selected')).toBe('true')
-    expect(screen.getByRole('region', { name: growthEvoZh.growthAutoSectionAria })).toBeTruthy()
   })
 
-  it('renders compact popover Evolution Hub bar in English and dark theme even with 0 memory logs', async () => {
+  it('shows honest empty history state in compact session popover when memory logs are empty even when persona exists', () => {
     document.documentElement.style.colorScheme = 'dark'
     const persona = makePersonaWithMeta([], {
       growthAutoEvolveEnabled: false,
@@ -605,7 +562,6 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
       growthTurnsSinceLastEvolve: 7,
     })
     const pageView = makePageView({ persona, current: makeSnapshot(persona) })
-    const evolveGrowthGlobal = vi.fn(async () => ({ added: 0, traits: [], scope: 'all' as const }))
 
     render(
       <MemoryEntry
@@ -614,7 +570,7 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
         sessionId={'sess-pop' as SessionId}
         t={enT}
         useResource={(() => ({ status: 'live', value: pageView, failure: undefined })) as MemoryEntryProps['useResource']}
-        companionActions={{ evolveGrowthGlobal }}
+        companionActions={{ evolveGrowthGlobal: vi.fn(async () => ({ added: 0, traits: [], scope: 'all' as const })) }}
         review={vi.fn(async () => ({}))}
         remember={vi.fn(async () => ({}))}
         correct={vi.fn(async () => ({}))}
@@ -627,17 +583,8 @@ describe('History & Evolution -> Evolution Hub Bar (cross-device evolution witho
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.trigger) }))
     fireEvent.click(screen.getByRole('tab', { name: en.historyTab }))
-    expect((await screen.findByRole('tab', { name: en.evolutionTab })).getAttribute('aria-selected')).toBe('true')
-
-    const hub = screen.getByRole('region', { name: growthEvoEn.growthHubRegionAria })
-    expect(hub.getAttribute('data-compact')).toBe('true')
-    expect(hub.textContent).not.toContain('7 / 40')
-    expect(hub.textContent).toContain(growthEvoEn.growthHubPreviewEmpty)
-    await act(async () => {
-      fireEvent.click(within(hub).getByRole('button', { name: growthEvoEn.growthHubEvolveGlobalBtn }))
-    })
-    expect(evolveGrowthGlobal).toHaveBeenCalledTimes(1)
-    expect(within(hub).getByRole('status').textContent).toContain(en.growthEvolveNoChange)
+    expect(document.querySelector('[data-growth-evolution-hub]')).toBeNull()
+    expect(screen.getByText(en.emptyHistory)).toBeTruthy()
   })
 })
 

@@ -55,23 +55,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.lensTag {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
-  color: var(--dsw-alias-state-business-primary);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.lensTag[data-lens="incognito"] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent); color: var(--dsw-alias-state-warn-primary); }
-
 .popover {
   position: fixed;
   z-index: 1100;
@@ -102,7 +85,6 @@
 .deck,
 .toggleStack,
 .toggleCopy,
-.lensSection,
 .studyDisclosureBody {
   display: flex;
   flex-direction: column;
@@ -133,10 +115,10 @@
   transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 110ms ease-out;
 }
 
-.vibeRow,
-.lensRow {
+.vibeRow {
   position: relative;
   display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   margin: 0;
   padding: 3px;
@@ -145,9 +127,6 @@
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-settings-well-fill);
 }
-
-.vibeRow { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.lensRow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .slidingPill {
   position: absolute;
@@ -190,8 +169,7 @@
   box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent), 0 0 0 0.5px var(--dsw-alias-border-l1);
 }
 
-.vibeRow[data-has-sliding-pill="true"] .vibePill[aria-pressed="true"],
-.lensRow[data-has-sliding-pill="true"] .vibePill[aria-pressed="true"] { background: transparent; box-shadow: none; }
+.vibeRow[data-has-sliding-pill="true"] .vibePill[aria-pressed="true"] { background: transparent; box-shadow: none; }
 
 .vibeDesc { margin: -4px 2px 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; }
 .toggleStack { gap: 8px; }
@@ -324,22 +302,6 @@
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
-}
-
-.compactLens {
-  padding-block: 0 8px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-}
-.compactLens .lensRow { margin-top: 6px; }
-.compactLens .vibeDesc { margin: 6px 0 2px; }
-
-.lensSection {
-  gap: 5px;
-  padding: 7px 0 9px;
-  margin-bottom: 8px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
 }
 
 .studyDisclosure { padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l1); }

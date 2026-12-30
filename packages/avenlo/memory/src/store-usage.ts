@@ -17,7 +17,7 @@ import {
 import type { MemoryDocument, RecentDocument } from './durable.ts'
 import { contentRevision } from './evolution.ts'
 import { newerIsoTimestamp, pickDefined } from './internal-helpers.ts'
-import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
+import { computeCardRelativePath } from './memory-cards.ts'
 import { computeDecayedUtilityScore } from './memrl-rerank.ts'
 import {
   reportMemoryUnexpectedFallback,
@@ -90,7 +90,7 @@ export class MemoryUsageTracker {
   private readonly beliefOverlayCache = new Map<MemoryId, MemoryBeliefState>()
   private readonly dirtyUsageIds = new Set<MemoryId>()
   private readonly dirtyBeliefIds = new Set<MemoryId>()
-  private readonly dirtyUtilityDeltas = new Map<MemoryId, { readonly delta: number; readonly floor: number }>()
+  private readonly dirtyUtilityDeltas = new Map<MemoryId, { readonly delta: number; readonly floor: number; readonly updatedAt?: string }>()
   private dirtyMemoHarnessState = false
   private memoHarnessState: MemoHarnessState = defaultMemoHarnessState()
   private usageOverlayRev = 0
@@ -99,7 +99,9 @@ export class MemoryUsageTracker {
     id: MemoryId, count: number, lastRetrievedAt: string, utilityScore?: number, lastUtilityUpdateAt?: string,
   ): void {
     const prev = this.retrievalStatsCache.get(id)
-    const nextUtilityAt = lastUtilityUpdateAt ?? prev?.lastUtilityUpdateAt
+    const nextUtilityAt = prev?.lastUtilityUpdateAt !== undefined && lastUtilityUpdateAt !== undefined
+      ? newerIsoTimestamp(prev.lastUtilityUpdateAt, lastUtilityUpdateAt)
+      : (lastUtilityUpdateAt ?? prev?.lastUtilityUpdateAt)
     this.retrievalStatsCache.set(id, {
       count: Math.max(prev?.count ?? 0, count),
       lastRetrievedAt: prev === undefined ? lastRetrievedAt : newerIsoTimestamp(prev.lastRetrievedAt, lastRetrievedAt),
@@ -175,19 +177,12 @@ export class MemoryUsageTracker {
     return computeDecayedUtilityScore(stat.utilityScore, decayTs, nowMs)
   }
 
-  /**
-   * Compute the Laplace-smoothed Bayesian reliability multiplier with 30-day exponential utility
-   * decay and smooth chronic demotion down to `0.55` at `-5.0`.
-   * @param id - Memory record ID.
-   * @param nowMs - Current Unix timestamp in milliseconds for utility decay (defaults to `Date.now()`).
-   * @returns Bounded utility ranking multiplier.
-   */
+  /** Compute Laplace-smoothed Bayesian reliability multiplier with 30-day utility decay down to `0.55` at `-5.0`. */
   utilityMultiplierOf(id: MemoryId, nowMs: number = Date.now()): number {
     const score = this.utilityScoreOf(id, nowMs)
     if (score === 0) return 1
     if (score > 0) {
-      const cap = Math.min(UTILITY_MAX_SCORE, score)
-      return computeBayesianReliabilityMultiplier({ helpful: cap * 2, noise: 0, corrections: 0 })
+      return computeBayesianReliabilityMultiplier({ helpful: Math.min(UTILITY_MAX_SCORE, score) * 2, noise: 0, corrections: 0 })
     }
     if (score > -1.5) return computeBayesianReliabilityMultiplier({ helpful: 0, noise: Math.abs(score) * 2, corrections: 0 })
     const clamped = Math.max(UTILITY_MIN_SCORE, score)
@@ -196,22 +191,12 @@ export class MemoryUsageTracker {
     return Math.round((baseAtThreshold - t * (baseAtThreshold - 0.55)) * 10_000) / 10_000
   }
 
-  /**
-   * Resolve the effective Hindsight belief state for `record`, preferring runtime Bayesian overlay
-   * when updated during this session and falling back to the persisted `record.beliefState`.
-   * @param record - Candidate memory record.
-   * @returns Effective belief state, or `undefined` when neutral/absent.
-   */
+  /** Resolve effective Hindsight belief state, preferring runtime overlay over persisted `record.beliefState`. */
   effectiveBeliefOf(record: Pick<MemoryRecord, 'id' | 'beliefState'>): MemoryBeliefState | undefined {
     return this.beliefOverlayCache.get(record.id) ?? record.beliefState
   }
 
-  /**
-   * Compute the bounded `[0.65, 1.25]` recall multiplier from a record's effective belief state
-   * (returns `1.0` when neutral or absent for zero cold-start regression).
-   * @param record - Candidate memory record.
-   * @returns Bounded belief recall multiplier.
-   */
+  /** Compute bounded `[0.65, 1.25]` recall multiplier from a record's effective belief state (`1.0` when neutral). */
   beliefMultiplierOf(record: Pick<MemoryRecord, 'id' | 'beliefState'>): number {
     return computeBeliefRecallMultiplier(this.effectiveBeliefOf(record))
   }
@@ -383,7 +368,7 @@ export class MemoryUsageTracker {
     }
     const clearedUtilityIds = new Set<MemoryId>()
     for (const [id, pending] of [...this.dirtyUtilityDeltas.entries()]) {
-      if (runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor) === 'ok') {
+      if (runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor, pending.updatedAt) === 'ok') {
         clearedUtilityIds.add(id)
         commit(() => { this.dirtyUtilityDeltas.delete(id) })
       }
@@ -407,8 +392,11 @@ export class MemoryUsageTracker {
       const score = clearedUtilityIds.has(id)
         ? (Number.isFinite(stat.utilityScore) ? stat.utilityScore : 0)
         : this.effectiveDiskUtilityScore(id, stat.utilityScore)
-      diskStats.set(id, { count: stat.count, lastRetrievedAt: stat.lastRetrievedAt, utilityScore: score })
-      commit(() => { this.mergeStatCache(id, stat.count, stat.lastRetrievedAt, score) })
+      diskStats.set(id, {
+        count: stat.count, lastRetrievedAt: stat.lastRetrievedAt, utilityScore: score,
+        ...pickDefined({ lastUtilityUpdateAt: stat.lastUtilityUpdateAt }),
+      })
+      commit(() => { this.mergeStatCache(id, stat.count, stat.lastRetrievedAt, score, stat.lastUtilityUpdateAt) })
     }
     const flushedSnapshots = new Map<MemoryId, FlushedUsageSnapshot>(), presentIds = new Set<MemoryId>()
     let flushed = 0
@@ -493,22 +481,23 @@ export class MemoryUsageTracker {
           if (group === undefined) { group = { delta: item.delta, floor: item.floor, ids: [] }; grouped.set(gKey, group) }
           group.ids.push(item.id)
         }
+        const updateTs = event.at ?? new Date().toISOString()
         const persistedGroups = new Set<string>()
         for (const [gKey, group] of grouped.entries()) {
-          if (runtimeDb.updateRetrievalUtility(group.ids, group.delta, group.floor) === 'ok') persistedGroups.add(gKey)
+          if (runtimeDb.updateRetrievalUtility(group.ids, group.delta, group.floor, updateTs) === 'ok') persistedGroups.add(gKey)
         }
         const updatedBeliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
         let beliefDirection: 'support' | 'refute' | undefined
         if (event.kind === 'causal_verified_pass') beliefDirection = 'support'
         else if (event.kind === 'causal_regression') beliefDirection = 'refute'
-        const updateTs = event.at ?? new Date().toISOString()
         for (const item of updates) {
           const prev = this.retrievalStatsCache.get(item.id)
           const prevScore = prev !== undefined && Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
-          const nextScore = item.delta < 0 && prevScore <= item.floor
+          const atFloorNoOp = item.delta < 0 && prevScore <= item.floor
+          const nextScore = atFloorNoOp
             ? prevScore
             : Math.max(item.floor, Math.min(UTILITY_MAX_SCORE, Math.round((prevScore + item.delta) * 10_000) / 10_000))
-          if (prev !== undefined) { prev.utilityScore = nextScore; prev.lastUtilityUpdateAt = updateTs }
+          if (prev !== undefined) { prev.utilityScore = nextScore; if (!atFloorNoOp) prev.lastUtilityUpdateAt = updateTs }
           else this.retrievalStatsCache.set(item.id, { count: 0, lastRetrievedAt: '', utilityScore: nextScore, lastUtilityUpdateAt: updateTs })
           this.usageOverlayRev += 1
           if (!persistedGroups.has(`${item.delta}:${item.floor}`)) {
@@ -516,6 +505,7 @@ export class MemoryUsageTracker {
             this.dirtyUtilityDeltas.set(item.id, {
               delta: Math.round(((prevPending?.delta ?? 0) + item.delta) * 10_000) / 10_000,
               floor: prevPending === undefined ? item.floor : Math.min(prevPending.floor, item.floor),
+              updatedAt: updateTs,
             })
           }
           if (beliefDirection !== undefined) {
@@ -591,7 +581,9 @@ export class MemoryUsageTracker {
     }
     for (const [cardId, stat] of freshStats.entries()) {
       if (activeFreshIds.has(cardId)) {
-        this.mergeStatCache(cardId, stat.count, stat.lastRetrievedAt, this.effectiveDiskUtilityScore(cardId, stat.utilityScore))
+        this.mergeStatCache(
+          cardId, stat.count, stat.lastRetrievedAt, this.effectiveDiskUtilityScore(cardId, stat.utilityScore), stat.lastUtilityUpdateAt,
+        )
       }
     }
     for (const [cardId, belief] of freshBeliefs.entries()) {
@@ -799,22 +791,6 @@ export function prepareMutationCommitDelta(params: {
     flushedSnapshots.set(row.id, { count: row.useCount, lastUsedAt: row.lastUsedAt })
   }
   return { beforeById, changedRecords, newActiveRecords, replacedOldIds, derivedIds, nextCommitSeq, txId, flushedSnapshots }
-}
-
-/**
- * Export read-only materialized markdown cards after a committed SQLite transaction.
- * Failure never affects the authoritative `avenlo-core.sqlite` commit.
- */
-export async function exportMaterializedCardsBestEffort(params: {
-  readonly exportDir: string
-  readonly records: readonly MemoryRecord[]
-  readonly changedCardIds: ReadonlySet<MemoryId>
-  readonly workspaceAnchors: ReadonlyMap<string, WorkspaceAnchorIdentity>
-}): Promise<void> {
-  if (params.changedCardIds.size === 0) return
-  await syncMaterializedCards(params.exportDir, params.records, params.changedCardIds, params.workspaceAnchors).catch((error: unknown) => {
-    reportMemoryUnexpectedFallback('exportMaterializedCardsBestEffort fallback', error, 'fs')
-  })
 }
 
 /**

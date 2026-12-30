@@ -3,14 +3,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
-import { readSessionMemoryLens, type SessionMemoryLens } from './memory-lens.ts'
 import { KnowledgeUiRemote, type RagflowSettingsAccess } from './remote.ts'
 import { isLiveRootAgent, registerKnowledgeTools, resolveRootAgent } from './tools.ts'
 import { KbTurnCoordinator, type KbTurnCoordinationService } from './turn-coordination.ts'
 import type { KnowledgeFileDetail, KnowledgeLocalPdfOcrStatus } from './types.ts'
 import { resolveOptionalAgentWorkspaceRoot } from './workspace.ts'
-
-export { readSessionMemoryLens, type SessionMemoryLens }
 
 const MAX_MANIFEST_SCAN = 30
 const MAX_MANIFEST_ITEMS = 15
@@ -21,7 +18,6 @@ const MANIFEST_PREFETCH_TIMEOUT_MS = 250
 interface ManifestEntry {
   dirty: boolean
   text: string
-  lens?: SessionMemoryLens
   cacheKey?: string
   store?: WorkspaceKnowledgeAccess
   stopWatch?: () => void
@@ -158,10 +154,7 @@ export async function registerWorkspaceKnowledge(
     const readManifestText = (agent: Agent | undefined): string => {
       const agents = scope.get('agents')
       if (agent === undefined || agents === undefined || !isLiveRootAgent(agents, agent)) return ''
-      const entry = manifestByAgent.get(agent)
-      const lens = readSessionMemoryLens(scope, agent.session.id)
-      if (lens === 'incognito' || entry === undefined || entry.lens !== lens) return ''
-      return entry.text
+      return manifestByAgent.get(agent)?.text ?? ''
     }
     scope.on('system-prompt/assemble', async (assembly, context, next) => {
       if (lifetime.aborted || isRemoteRagflow) return next()
@@ -171,7 +164,6 @@ export async function registerWorkspaceKnowledge(
       const signals: AbortSignal[] = [lifetime, AbortSignal.timeout(MANIFEST_PREFETCH_TIMEOUT_MS)]
       if (context.signal !== undefined) signals.push(context.signal)
       const signal = AbortSignal.any(signals)
-      const lens = readSessionMemoryLens(scope, agent.session.id)
       const syncManifestContext = (): void => {
         const idx = assembly.contexts.findIndex(item => item.name === 'avenlo-knowledge:manifest')
         if (idx >= 0) {
@@ -192,11 +184,6 @@ export async function registerWorkspaceKnowledge(
           manifestByAgent.delete(agent)
         }
       }
-      if (lens === 'incognito') {
-        disposeAgentManifest()
-        syncManifestContext()
-        return next()
-      }
       let activeEntry: ManifestEntry | undefined
       let trackingInFlight = false
       const releaseInFlight = (): void => {
@@ -212,23 +199,16 @@ export async function registerWorkspaceKnowledge(
           syncManifestContext()
           return await next()
         }
-        const currentLensAfterWorkspace = readSessionMemoryLens(scope, agent.session.id)
-        if (currentLensAfterWorkspace !== lens) {
-          if (currentLensAfterWorkspace === 'incognito') disposeAgentManifest()
-          syncManifestContext()
-          return await next()
-        }
-        const isUnboundRaglite = backend === 'raglite'
+        const isGlobalMode = backend === 'raglite'
           && manager.forGlobal !== undefined
           && (workspace === null || workspace.workspaceId === undefined)
-        const isGlobalMode = lens === 'full' && isUnboundRaglite
-        const cacheKey = `${lens}\0${isGlobalMode
+        const cacheKey = isGlobalMode
           ? 'global'
-          : (workspace === null || isUnboundRaglite
+          : (workspace === null
             ? 'none'
-            : `${workspace.workspaceRoot}\0${workspace.workspaceHash}\0${workspace.workspaceId ?? ''}`)}`
+            : `${workspace.workspaceRoot}\0${workspace.workspaceHash}\0${workspace.workspaceId ?? ''}`)
         const cached = manifestByAgent.get(agent)
-        if (cached !== undefined && !cached.dirty && cached.cacheKey === cacheKey && cached.lens === lens) {
+        if (cached !== undefined && !cached.dirty && cached.cacheKey === cacheKey) {
           syncManifestContext()
           return await next()
         }
@@ -236,20 +216,9 @@ export async function registerWorkspaceKnowledge(
         let store: WorkspaceKnowledgeAccess | null = null
         if (isGlobalMode && manager.forGlobal !== undefined) {
           store = manager.forGlobal()
-        } else if (workspace !== null && !isUnboundRaglite) {
+        } else if (workspace !== null) {
           const stat = await lstat(workspace.workspaceRoot, { bigint: true })
-          if (!isAgentStillLive()) {
-            disposeAgentManifest()
-            syncManifestContext()
-            return await next()
-          }
-          const currentLensAfterStat = readSessionMemoryLens(scope, agent.session.id)
-          if (currentLensAfterStat !== lens) {
-            if (currentLensAfterStat === 'incognito') disposeAgentManifest()
-            syncManifestContext()
-            return await next()
-          }
-          if (!stat.isDirectory()) {
+          if (!isAgentStillLive() || !stat.isDirectory()) {
             disposeAgentManifest()
             syncManifestContext()
             return await next()
@@ -258,8 +227,6 @@ export async function registerWorkspaceKnowledge(
             workspace.workspaceRoot,
             workspace.workspaceHash,
             workspace.workspaceId,
-            undefined,
-            { lens },
           )
         }
         if (!isAgentStillLive() || store === null) {
@@ -278,8 +245,7 @@ export async function registerWorkspaceKnowledge(
           live?.stopWatch?.()
           entry = {
             dirty: true,
-            text: live !== undefined && live.lens === lens ? live.text : '',
-            ...(live !== undefined && live.lens === lens ? { lens: live.lens } : {}),
+            text: live?.text ?? '',
             store,
             inFlight: 0,
           }
@@ -331,16 +297,8 @@ export async function registerWorkspaceKnowledge(
           syncManifestContext()
           return await next()
         }
-        const currentLensAfterFiles = readSessionMemoryLens(scope, agent.session.id)
-        if (currentLensAfterFiles !== lens) {
-          if (currentLensAfterFiles === 'incognito' || (entry.inFlight === 0 && (entry.lens !== lens || entry.text.length === 0))) {
-            disposeEntryIfCurrent(entry)
-          }
-          syncManifestContext()
-          return await next()
-        }
         if (signal.aborted) {
-          if (entry.lens === lens && entry.text.length > 0) {
+          if (entry.text.length > 0) {
             entry.dirty = true
           } else if (entry.inFlight === 0) {
             disposeEntryIfCurrent(entry)
@@ -348,7 +306,6 @@ export async function registerWorkspaceKnowledge(
           syncManifestContext()
           return await next()
         }
-        entry.lens = lens
         entry.cacheKey = cacheKey
         entry.text = formatWorkspaceKnowledgeManifest(page.items, page.total)
         entry.dirty = false
@@ -363,15 +320,15 @@ export async function registerWorkspaceKnowledge(
         } else if (activeEntry !== undefined) {
           if (manifestByAgent.get(agent) !== activeEntry) {
             activeEntry.stopWatch?.()
-          } else if (activeEntry.lens === lens && activeEntry.text.length > 0) {
-            // 预取目录失败或超时：仅在同一隐私滤镜下保留已有摘要（stale-while-revalidate）
+          } else if (activeEntry.text.length > 0) {
+            // 预取目录失败或超时：保留已有摘要（stale-while-revalidate）
             activeEntry.dirty = true
           } else if (activeEntry.inFlight === 0) {
             disposeEntryIfCurrent(activeEntry)
           }
         } else {
           const current = manifestByAgent.get(agent)
-          if (current !== undefined && current.lens === lens && current.text.length > 0) {
+          if (current !== undefined && current.text.length > 0) {
             current.dirty = true
           } else if (current !== undefined && current.inFlight === 0) {
             disposeEntryIfCurrent(current)

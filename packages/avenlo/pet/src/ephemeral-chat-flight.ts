@@ -15,7 +15,6 @@ import {
   readCompanionLearningSignal,
   readCompanionPersonaParts,
   readMemoryDigestSummary,
-  readPetSessionMemoryLens,
   recordOptionalEphemeralMemoryCue,
   stripToolCallMarkup,
   trimBounded,
@@ -229,8 +228,6 @@ export class EphemeralChatFlightCoordinator {
     validateText(request.text, 4096)
     validateText(request.requestId)
     if (callerCombined.aborted) callerCombined.throwIfAborted()
-    const lensAtEntry = readPetSessionMemoryLens(call.ctx, request.sessionId)
-    const incognitoAtEntry = lensAtEntry === 'incognito'
     const identity: EphemeralChatIdentity = {
       text: request.text,
       petId: request.petId,
@@ -280,8 +277,7 @@ export class EphemeralChatFlightCoordinator {
       const historyKey = `${petKey}\0${request.sessionId?.trim() ?? ''}`
       const view = this.deps.store.viewFor(targetId)
       const now = Date.now()
-      const canUseHistoryAtEntry = lensAtEntry === 'full'
-      if (request.synthetic !== true && userText.length > 0 && lensAtEntry === 'full') {
+      if (request.synthetic !== true && userText.length > 0) {
         recordOptionalOwnerChatPromise(call.ctx, {
           sessionId: request.sessionId || `avenlo-pet:${petKey}`,
           text: userText,
@@ -295,9 +291,8 @@ export class EphemeralChatFlightCoordinator {
         const recordedUserText = request.synthetic === true
           ? (request.displayUserText?.trim() || '（和桌宠互动了一下）')
           : userText
-        const lensAtCommit = readPetSessionMemoryLens(call.ctx, request.sessionId)
         this.deps.proactiveEngine?.recordUserActivity()
-        if (request.synthetic !== true && lensAtEntry === 'full' && lensAtCommit === 'full') {
+        if (request.synthetic !== true) {
           if (replyText.trim().length > 0) {
             recordOptionalOwnerChatPromise(call.ctx, {
               sessionId: request.sessionId || `avenlo-pet:${petKey}`,
@@ -314,9 +309,9 @@ export class EphemeralChatFlightCoordinator {
             replyText,
             ...pickDefined({ sessionId: request.sessionId || undefined }),
             at: now,
-          }, lensAtCommit)
+          })
         }
-        if (request.synthetic !== true && userText.length > 0 && canUseHistoryAtEntry && lensAtCommit === 'full') {
+        if (request.synthetic !== true && userText.length > 0) {
           this.appendHistoryTurn(historyKey, { user: userText, assistant: replyText, at: now }, now)
         }
         this.deps.store.publishChatReply({
@@ -330,18 +325,16 @@ export class EphemeralChatFlightCoordinator {
         return response
       }
 
-      const recentTurns = canUseHistoryAtEntry ? this.readFreshHistory(historyKey, now) : []
+      const recentTurns = this.readFreshHistory(historyKey, now)
       const lastTurnAt = recentTurns.at(-1)?.at
       const posture = call.readPosture(request.sessionId)
-      const personaParts = readCompanionPersonaParts(call.ctx, request.sessionId, now, lensAtEntry)
-      const ambient = readCompanionAmbient(call.ctx, request.sessionId, lensAtEntry)
-      const digest = readMemoryDigestSummary(call.ctx, now, lensAtEntry, request.sessionId)
-      const recentLearning = readCompanionLearningSignal(call.ctx, request.sessionId, now, lensAtEntry)
-      const interaction = incognitoAtEntry ? undefined : this.deps.readRecentInteraction(petKey)
+      const personaParts = readCompanionPersonaParts(call.ctx, request.sessionId, now)
+      const ambient = readCompanionAmbient(call.ctx, request.sessionId)
+      const digest = readMemoryDigestSummary(call.ctx, now)
+      const recentLearning = readCompanionLearningSignal(call.ctx, request.sessionId, now)
+      const interaction = this.deps.readRecentInteraction(petKey)
       const recentTactile = interaction !== undefined && now - interaction.at <= 10 * 60_000 ? interaction.summary : undefined
-      const upcomingTodos = lensAtEntry === 'full'
-        ? this.deps.todos.cachedUpcoming(2).map(todo => todo.text).filter(Boolean)
-        : []
+      const upcomingTodos = this.deps.todos.cachedUpcoming(2).map(todo => todo.text).filter(Boolean)
       const volatilePersona = personaParts?.volatileContext && recentTactile
         ? personaParts.volatileContext.split('；').filter(part => !part.startsWith('近期桌宠余韵:')).join('；') || undefined
         : personaParts?.volatileContext

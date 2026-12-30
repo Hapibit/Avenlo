@@ -8,6 +8,7 @@ import { memoryId } from './durable.ts'
 import { EMBEDDING_BATCH_LIMIT, embedTextsDetailed, type EmbeddingConfig } from './embedding.ts'
 import { isAbortError, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
 import type { VectorCacheLike } from './runtime-db.ts'
+import { RECALL_EXACT_IDENT_RE } from './store-recall-bm25.ts'
 import type { MemoryId } from './types.ts'
 
 /** 已由调用方筛选范围和有效性的记忆快照；revision 必须随正文变更。 */
@@ -161,14 +162,6 @@ export function dotNormalizedFloat32Vectors(a: Float32Array, b: Float32Array): n
   return dot
 }
 
-const SEMANTIC_EXACT_IDENT_RE = new RegExp([
-  String.raw`(?:[A-Z]{2,}[_-][A-Z0-9_-]{1,24}`,
-  String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
-  String.raw`|[A-Za-z0-9_.-]+\.(?:json|ts|tsx|js|jsx|yml|yaml|toml|md|sql|rs|go|py)`,
-  String.raw`|` + '`[^`]{2,40}`' + String.raw``,
-  String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
-].join(''), 'gu')
-
 const BACKTICK_TRIM_RE = /^`|`$/gu
 const REGEX_ESCAPE_RE = /[.*+?^${}()|[\]\\]/gu
 const ASCII_EXACT_IDENT_RE = /^[a-z0-9_.-]+$/u
@@ -176,7 +169,7 @@ const MAX_COMPILED_IDENT_REGEXES = 256
 const compiledIdentRegexCache = new Map<string, RegExp>()
 
 function extractSemanticExactIdents(query: string): string[] {
-  const matches = query.normalize('NFKC').match(SEMANTIC_EXACT_IDENT_RE) ?? []
+  const matches = query.normalize('NFKC').match(RECALL_EXACT_IDENT_RE) ?? []
   const out: string[] = []
   const seen = new Set<string>()
   for (const raw of matches) {

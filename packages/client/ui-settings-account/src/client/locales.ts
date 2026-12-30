@@ -76,7 +76,7 @@ export const zh: Record<AccountKey, string> = {
   quotaTopUp: '去充值',
   greetingMorning: '早上好，带着好奇心出发吧',
   greetingCreateToday: '今天想创造什么？',
-  greetingDeepDive: '开始深度求索吧',
+  greetingDeepDive: '今天想一起深入看看什么？',
   greetingWelcomeBack: '欢迎回来，有新想法了吗？',
   greetingEvening: '一起探索智能的边界',
   greetingLateNight: '夜深了，在想什么？',

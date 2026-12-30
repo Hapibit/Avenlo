@@ -91,6 +91,34 @@ function bruteForceBm25Reference<T extends { content: string; boost?: number; to
     规范: ['约定', '规则'], 接口: ['api', '路由'], 积分: ['微积分'],
   }
   const qTokens: WeightedToken[] = []
+  const pushSynTokens = (syn: string, weight: number): void => {
+    if (!/\p{Script_Extensions=Han}/u.test(syn)) {
+      qTokens.push({ term: syn, weight })
+      return
+    }
+    for (const run of syn.match(/\p{Script_Extensions=Han}+/gu) ?? []) {
+      const chars = Array.from(run)
+      if (chars.length === 1) {
+        const ch = chars[0]
+        if (ch !== undefined && !stopHan.has(ch)) qTokens.push({ term: `u:${ch}`, weight })
+        continue
+      }
+      const bigrams: string[] = []
+      for (let i = 0; i < chars.length - 1; i += 1) {
+        const a = chars[i]
+        const b = chars[i + 1]
+        if (a === undefined || b === undefined) continue
+        if (stopHan.has(a) && stopHan.has(b)) continue
+        bigrams.push(`${a}${b}`)
+      }
+      const scale = bigrams.length > 1 ? weight / Math.sqrt(bigrams.length) : weight
+      const uniWeight = scale * 0.25
+      for (const ch of chars) {
+        if (!stopHan.has(ch)) qTokens.push({ term: `u:${ch}`, weight: uniWeight })
+      }
+      for (const bg of bigrams) qTokens.push({ term: bg, weight: scale })
+    }
+  }
   for (const rawRun of qRaw.match(/[A-Za-z0-9_.+-]+/gu) ?? []) {
     const cleaned = rawRun.replace(/^[.+-]+|[.+-]+$/gu, '')
     if (!cleaned) continue
@@ -98,7 +126,7 @@ function bruteForceBm25Reference<T extends { content: string; boost?: number; to
     if (stopEn.has(lower)) continue
     qTokens.push({ term: lower, weight: 1.0 })
     const synLower = synEn[lower]
-    if (synLower !== undefined) qTokens.push({ term: synLower, weight: 0.7 })
+    if (synLower !== undefined) pushSynTokens(synLower, 0.7)
     const parts = cleaned
       .replace(/([a-z])([A-Z])/gu, '$1 $2')
       .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1 $2')
@@ -112,7 +140,7 @@ function bruteForceBm25Reference<T extends { content: string; boost?: number; to
         if (part !== lower) {
           qTokens.push({ term: part, weight: 0.85 })
           const synPart = synEn[part]
-          if (synPart !== undefined) qTokens.push({ term: synPart, weight: 0.65 })
+          if (synPart !== undefined) pushSynTokens(synPart, 0.65)
         }
       }
     }
@@ -137,7 +165,7 @@ function bruteForceBm25Reference<T extends { content: string; boost?: number; to
       if (stopHan.has(a) && stopHan.has(b)) continue
       const bg = `${a}${b}`
       qTokens.push({ term: bg, weight: 1.0 })
-      for (const s of synHan[bg] ?? []) qTokens.push({ term: s, weight: 0.7 })
+      for (const s of synHan[bg] ?? []) pushSynTokens(s, 0.7)
     }
   }
 

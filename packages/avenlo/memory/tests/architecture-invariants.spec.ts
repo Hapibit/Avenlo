@@ -10,7 +10,7 @@ import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { closeCoreDb, openCoreDb } from '../src/core-db.ts'
 import { advanceFsrsState, classifyTransferability, computeFsrsRetrievability, computeStudyReviewUrgency, createInitialFsrsState, extractDeterministicSlotKey } from '../src/fsrs.ts'
 import { appendMemoryOpInTx, computeVersionCausalClosure, readMemoryOpsSince } from '../src/ops-log.ts'
-import { resolveWorkspaceAnchors } from '../src/memory-cards.ts'
+import { resolveWorkspaceAnchors, syncMaterializedCards } from '../src/memory-cards.ts'
 import { inferMemoryMetadata } from '../src/confirmation-policy.ts'
 import { EXTERNAL_TAINT_TOOL_RE, SHELL_EXEC_TOOL_RE, isLiveNonSubagentRoot, isSubagentExternallyTainted, renderSubagentWorkspaceSnapshot, sanitizeEvidenceRefs } from '../src/subagent-bridge.ts'
 import { hasSameLanguageZeroOverlap, isRelatedReplacementTarget, matchesMultiTurnWrite, passesSemanticSafetyGate } from '../src/authority.ts'
@@ -271,7 +271,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     store.close()
   })
 
-  it('materializes atomic Markdown cards, supports controlled edit scan with >50% bulk-delete breaker, and resolves .git worktree pointers without git CLI', async () => {
+  it('supports explicit read-only Markdown card export without write-path amplification, and resolves .git worktree pointers without git CLI', async () => {
     const dir = await makeTempDir()
     const store = await MemoryStore.open(dir)
     const view: MemoryView = { sessionId: SessionId('s-cards') }
@@ -296,31 +296,23 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(rec1.bodyRef).toBeTruthy()
     const cardPath1 = join(dir, 'files', rec1.bodyRef!)
     const indexPath = join(dir, 'files', 'INDEX.md')
+    // Write path does not auto-write Markdown cards on every remember() (zero write amplification)
+    expect(existsSync(cardPath1)).toBe(false)
+
+    // Explicit syncMaterializedCards exports read-only cards and INDEX.md cleanly
+    await syncMaterializedCards(dir, store.listApproved(view))
     expect(existsSync(cardPath1)).toBe(true)
     expect(existsSync(indexPath)).toBe(true)
 
-    // Markdown cards are strictly unidirectional read-only exports: editing or deleting local cards NEVER mutates avenlo-core.sqlite
+    // Editing or deleting exported cards locally leaves authoritative SQLite untouched
     const rawMd = await readFile(cardPath1, 'utf8')
-    const editedMd = rawMd.replace('我平时喜欢喝无糖乌龙茶', '我平时喜欢喝无糖茉莉花茶')
-    await writeFile(cardPath1, editedMd, 'utf8')
-    const scan1 = await store.scanLocalCardEdits()
-    expect(scan1.readOnlyExport).toBe(true)
-    expect(scan1.bulkDeleteTripped).toBe(false)
-    expect(scan1.diffs).toHaveLength(0)
-
-    const committed = await store.commitLocalCardEdits([{
-      id: rec1.id, cardPath: rec1.bodyRef!, kind: 'modified', oldText: rec1.text, newText: '我平时喜欢喝无糖茉莉花茶',
-    }])
-    expect(committed).toEqual({ updated: 0, deleted: 0, skipped: 1 })
+    await writeFile(cardPath1, rawMd.replace('我平时喜欢喝无糖乌龙茶', '我平时喜欢喝无糖茉莉花茶'), 'utf8')
     expect(store.listApproved(view).some(r => r.text.includes('无糖乌龙茶'))).toBe(true)
 
-    // Deleting exported cards locally also leaves authoritative DB untouched
     for (const r of store.listApproved(view)) {
       if (r.bodyRef) await unlink(join(dir, 'files', r.bodyRef)).catch(() => {})
     }
-    const scanBulk = await store.scanLocalCardEdits()
-    expect(scanBulk.readOnlyExport).toBe(true)
-    expect(scanBulk.diffs).toHaveLength(0)
+    expect(store.listApproved(view)).toHaveLength(2)
     expect(rec2.id).toBeTruthy()
 
     // Test pure Node.js .git worktree anchor resolution (no git CLI)
@@ -522,7 +514,7 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     storeB.close()
   })
 
-  it('migrates forgotten/superseded cards to history/, scans workspace cards, enforces server-side >50% bulk-delete breaker, and filters domain & status in overview', async () => {
+  it('migrates forgotten/superseded cards to history/ on explicit export and filters domain & status in overview', async () => {
     const dir = await makeTempDir('avenlo-audit-cards-')
     const store = await MemoryStore.open(dir)
     const wsId = WorkspaceId('ws-card-audit')
@@ -562,28 +554,17 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       scope: { kind: 'global' },
       source: { sessionId: view.sessionId, seqs: [4], detail: 'daily2', nature: 'reported' },
     }, view)).record!
+    expect(extraRec.id).toBeTruthy()
 
-    // Read-only Markdown export: commitLocalCardEdits skips all diffs without mutating DB
-    const skippedRes = await store.commitLocalCardEdits([
-      { id: dailyRec.id, cardPath: dailyRec.bodyRef!, kind: 'deleted', oldText: dailyRec.text },
-      { id: wsRec.id, cardPath: wsRec.bodyRef!, kind: 'deleted', oldText: wsRec.text },
-      { id: extraRec.id, cardPath: extraRec.bodyRef!, kind: 'deleted', oldText: extraRec.text },
-    ])
-    expect(skippedRes).toEqual({ updated: 0, deleted: 0, skipped: 3 })
-
-    // Workspace-scoped cards are exported to files/ and local edits do not reverse-sync into SQLite
+    // Explicit syncMaterializedCards exports active cards and migrates forgotten cards to files/history/
+    await syncMaterializedCards(dir, store.history(view))
     const wsCardAbs = join(dir, 'files', wsRec.bodyRef!)
     expect(existsSync(wsCardAbs)).toBe(true)
-    const wsMd = await readFile(wsCardAbs, 'utf8')
-    await writeFile(wsCardAbs, wsMd.replace('统一返回 JSON 格式', '统一返回标准 JSON Envelope 格式'), 'utf8')
-    const scanWs = await store.scanLocalCardEdits()
-    expect(scanWs.readOnlyExport).toBe(true)
-    expect(scanWs.diffs).toHaveLength(0)
 
-    // Forgetting dailyRec MUST delete its active card under files/cards/ and materialize it under files/history/
     const activeDailyPath = join(dir, 'files', dailyRec.bodyRef!)
     expect(existsSync(activeDailyPath)).toBe(true)
     await store.forget(dailyRec.id, undefined, undefined, view)
+    await syncMaterializedCards(dir, store.history(view), new Set([dailyRec.id]))
     expect(existsSync(activeDailyPath)).toBe(false)
     const historyDir = join(dir, 'files', 'history')
     expect(existsSync(historyDir)).toBe(true)

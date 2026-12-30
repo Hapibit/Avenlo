@@ -74,6 +74,10 @@ export type DesktopPetHudMessage =
     readonly generation: number
     readonly passive: boolean
   }
+  | {
+    readonly type: 'drag-cancel'
+    readonly generation: number
+  }
 
 /**
  * Report unexpected desktop main-process fallback errors while letting benign window/socket/Win32

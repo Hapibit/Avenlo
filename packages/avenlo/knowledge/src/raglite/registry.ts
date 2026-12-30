@@ -24,12 +24,6 @@ import {
 
 export { KNOWLEDGE_LIBRARY_ID, legacyWorkspaceStorageDir, type RagliteLibraryRecord }
 
-/** Options controlling workspace library binding resolution under privacy lenses. */
-export interface EnsureWorkspaceBindingOptions {
-  /** When `false`, disables cross-workspace `mode: 'global'` auto-attachment and keeps only workspace-bound libraries. */
-  readonly allowGlobalAutoAttach?: boolean
-}
-
 /**
  * Coordinates standalone RAGLite libraries, zero-reindex legacy adoption, and multi-library workspace bindings
  * stored atomically at `$DSH_HOME/avenlo/raglite/registry.json`.
@@ -150,38 +144,16 @@ export class RagliteLibraryRegistry {
     return merged
   }
 
-  private isWorkspaceExclusiveLibrary(
-    doc: RegistryDocument,
-    workspaceId: string,
-    legacyStorageDir: string | undefined,
-    lib: RagliteLibraryRecord,
-  ): boolean {
-    if (lib.legacyWorkspaceId !== undefined && lib.legacyWorkspaceId !== workspaceId) return false
-    if (LEGACY_HASH_DIR_PATTERN.test(lib.storageDir)) {
-      const matchesOwnLegacy = legacyStorageDir !== undefined
-        ? lib.storageDir === legacyStorageDir
-        : lib.legacyWorkspaceId === workspaceId
-      if (!matchesOwnLegacy) return false
-    }
-    for (const [otherWs, otherBinding] of Object.entries(doc.workspaceBindings)) {
-      if (otherWs !== workspaceId && otherBinding.attachedLibraryIds.includes(lib.id)) {
-        return false
-      }
-    }
-    return true
-  }
-
   private resolveBindingUnlocked(
     current: RegistryDocument,
     workspaceId: string,
     workspaceRoot?: string,
     workspaceTitle?: string,
     knownTitleByWorkspace?: ReadonlyMap<string, string>,
-    allowGlobalAutoAttach = true,
   ): { readonly resolved: WorkspaceBindingRecord; readonly dirty: boolean; readonly notify: null | undefined } {
     let dirty = false
     let notify: null | undefined
-    if (allowGlobalAutoAttach && Object.keys(current.libraries).length > 0 && current.initialized !== true) {
+    if (Object.keys(current.libraries).length > 0 && current.initialized !== true) {
       current.initialized = true
       dirty = true
     }
@@ -190,41 +162,7 @@ export class RagliteLibraryRegistry {
       ? legacyWorkspaceStorageDir(workspaceId, workspaceRoot)
       : undefined
     let resolved: WorkspaceBindingRecord
-    if (!allowGlobalAutoAttach) {
-      if (currentBinding !== undefined && currentBinding.mode !== 'global') {
-        const normalized = this.normalizeBinding(current, currentBinding)
-        const isolatedIds = normalized.attachedLibraryIds.filter((id) => {
-          const lib = current.libraries[id]
-          return lib !== undefined && this.isWorkspaceExclusiveLibrary(current, workspaceId, legacyStorageDir, lib)
-        })
-        const preservedDefault = normalized.defaultLibraryId !== null && isolatedIds.includes(normalized.defaultLibraryId)
-          ? normalized.defaultLibraryId
-          : (isolatedIds[0] ?? null)
-        resolved = {
-          mode: 'custom',
-          attachedLibraryIds: isolatedIds,
-          defaultLibraryId: preservedDefault,
-        }
-      } else {
-        const isLegacyMatch = (lib: RagliteLibraryRecord) =>
-          ((legacyStorageDir !== undefined && lib.storageDir === legacyStorageDir) || lib.legacyWorkspaceId === workspaceId)
-          && this.isWorkspaceExclusiveLibrary(current, workspaceId, legacyStorageDir, lib)
-        const ownLibs = Object.values(current.libraries)
-          .filter(isLegacyMatch)
-          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-        const ownIds = ownLibs.map(item => item.id)
-        const preservedDefault = currentBinding?.defaultLibraryId !== null
-          && currentBinding?.defaultLibraryId !== undefined
-          && ownIds.includes(currentBinding.defaultLibraryId)
-          ? currentBinding.defaultLibraryId
-          : (ownIds[0] ?? null)
-        resolved = {
-          mode: 'custom',
-          attachedLibraryIds: ownIds,
-          defaultLibraryId: preservedDefault,
-        }
-      }
-    } else if (currentBinding?.mode === 'custom') {
+    if (currentBinding?.mode === 'custom') {
       resolved = this.normalizeBinding(current, currentBinding)
       if (resolved.defaultLibraryId !== currentBinding.defaultLibraryId
         || resolved.attachedLibraryIds.length !== currentBinding.attachedLibraryIds.length) {
@@ -634,14 +572,12 @@ export class RagliteLibraryRegistry {
     workspaceTitle?: string,
     signal?: AbortSignal,
     knownTitleByWorkspace?: ReadonlyMap<string, string>,
-    options?: EnsureWorkspaceBindingOptions,
   ): Promise<{
     readonly attached: readonly RagliteLibraryRecord[]
     readonly defaultLibrary: RagliteLibraryRecord | null
     readonly binding: WorkspaceBindingRecord
   }> {
     if (workspaceId.trim().length === 0) throw new Error('knowledge: 内置知识库需要已登记的工作区。')
-    const allowGlobalAutoAttach = options?.allowGlobalAutoAttach !== false
     const mergedTitles = this.mergeKnownTitles(workspaceId, workspaceTitle, knownTitleByWorkspace)
     const fastDoc = await this.tryReadOnlyDocument(signal)
     if (fastDoc !== undefined) {
@@ -651,7 +587,6 @@ export class RagliteLibraryRegistry {
         workspaceRoot,
         workspaceTitle,
         mergedTitles,
-        allowGlobalAutoAttach,
       )
       if (!resolvedState.dirty) {
         const attached = resolvedState.resolved.attachedLibraryIds
@@ -671,7 +606,6 @@ export class RagliteLibraryRegistry {
         workspaceRoot,
         workspaceTitle,
         mergedTitles,
-        allowGlobalAutoAttach,
       )
       return {
         doc: current,

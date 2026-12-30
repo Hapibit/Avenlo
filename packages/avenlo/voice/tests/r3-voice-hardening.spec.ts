@@ -3,7 +3,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  isSessionIncognito,
   renderCompanionContext,
   renderRecentConversationContext,
 } from '../src/companion-context.js'
@@ -20,7 +19,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('R3-W1 voice realtime frame, privacy lens, goal admission, and hangup args', () => {
+describe('R3-W1 voice realtime frame, companion context, goal admission, and hangup args', () => {
   it('encodes realtime screen frames via local Sharp JPEG fallback when LocalAttachmentStore lacks encodePreviewJpeg, and warns on corrupt/empty payloads', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
@@ -73,12 +72,10 @@ describe('R3-W1 voice realtime frame, privacy lens, goal admission, and hangup a
     expect(warnSpy).toHaveBeenCalled()
   })
 
-  it('never injects growth, relationship, or ambientNow.duePromises under incognito or workspace lenses, and truncates UTF-16 surrogate pairs safely', async () => {
+  it('renders growth, relationship, and ambientNow.duePromises and truncates UTF-16 surrogate pairs safely', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
-    let lens: unknown = 'full'
     const companionKey: string = 'avenloCompanion'
-    const memoryKey: string = 'avenloMemoryContext'
     ctx.provide(companionKey, {
       snapshotFor: () => ({
         persona: {
@@ -100,46 +97,14 @@ describe('R3-W1 voice realtime frame, privacy lens, goal admission, and hangup a
         duePromises: [{ id: 'p-1', text: '晚上九点提醒我买药', targetDate: '2026-12-27', dueAt: 100 }],
       }),
     })
-    ctx.provide(memoryKey, {
-      getSessionLens: () => lens,
-    })
 
-    // Full lens includes growth, relationship, and duePromises.
-    const full = renderCompanionContext(ctx, 's-lens')
+    const full = renderCompanionContext(ctx, 's-companion')
     expect(full).toContain('Growth: 私密成长印记')
     expect(full).toContain('Relationship: 亲密老友')
     expect(full).toContain('due: 晚上九点提醒我买药')
-
-    // Workspace lens isolates cross-session personal history (growth, relationship, duePromises) while not marking session incognito.
-    lens = 'workspace'
-    expect(isSessionIncognito(ctx, 's-lens')).toBe(false)
-    const workspace = renderCompanionContext(ctx, 's-lens')
-    expect(workspace).not.toContain('Growth:')
-    expect(workspace).not.toContain('私密成长印记')
-    expect(workspace).not.toContain('Relationship:')
-    expect(workspace).not.toContain('亲密老友')
-    expect(workspace).not.toContain('due:')
-    expect(workspace).not.toContain('晚上九点提醒我买药')
-    expect(workspace).toContain('Now (simulated): 喝茶 @ 书房')
-
-    // Incognito and unrecognized lenses fail closed and exclude all personal history + custom style + pet moment + learning.
-    for (const mode of ['incognito', 'corrupted-lens']) {
-      lens = mode
-      expect(isSessionIncognito(ctx, 's-lens')).toBe(true)
-      const hidden = renderCompanionContext(ctx, 's-lens')
-      expect(hidden).not.toContain('Growth:')
-      expect(hidden).not.toContain('私密成长印记')
-      expect(hidden).not.toContain('Relationship:')
-      expect(hidden).not.toContain('due:')
-      expect(hidden).not.toContain('晚上九点提醒我买药')
-      expect(hidden).not.toContain('私密口头禅')
-      expect(hidden).not.toContain('宝贝')
-      expect(hidden).not.toContain('Recent pet moment')
-      expect(hidden).not.toContain('Learning (')
-    }
+    expect(full).toContain('Now (simulated): 喝茶 @ 书房')
 
     // Surrogate-pair boundary safety across body budget (1750) and recent conversation line budget (900).
-    lens = 'full'
     const emojiCtx = new Context()
     onTestFinished(() => emojiCtx.fiber.dispose())
     emojiCtx.provide(companionKey, {

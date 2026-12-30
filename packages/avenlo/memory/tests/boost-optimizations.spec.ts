@@ -331,23 +331,21 @@ describe('memory boost optimizations', () => {
     expect(toolResultText).toContain('avenlo_kb_read')
   })
 
-  it('calibrates MemoHarness retrieval knobs boundedly, persists across reopen, and isolates Plan mode', async () => {
-    // Pure unit checks for bounds and malformed state recovery
+  it('tracks MemoHarness retrieval feedback stats deterministically, keeps knobs stable without auto-nudging, persists across reopen, and isolates Plan mode', async () => {
+    // Pure unit checks for malformed state recovery and stable default knobs
     expect(parseMemoHarnessState('not-json').knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
     let state = defaultMemoHarnessState()
     for (let i = 0; i < 25; i += 1) {
       state = applyRetrievalFeedback(state, { kind: 'miss_followup_search', at: '2026-11-06T10:00:00.000Z' })
     }
-    expect(state.knobs.lexicalNoiseRatio).toBeGreaterThanOrEqual(0.2)
-    expect(state.knobs.pprMinScore).toBeGreaterThanOrEqual(0.02)
-    expect(state.knobs.recommendedLimit).toBeLessThanOrEqual(5)
+    expect(state.stats.misses).toBe(25)
+    expect(state.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     for (let i = 0; i < 40; i += 1) {
       state = applyRetrievalFeedback(state, { kind: 'noise_dismissed', at: '2026-11-06T10:01:00.000Z' })
     }
-    expect(state.knobs.lexicalNoiseRatio).toBeLessThanOrEqual(0.48)
-    expect(state.knobs.pprMinScore).toBeLessThanOrEqual(0.06)
-    expect(state.knobs.recommendedLimit).toBeGreaterThanOrEqual(3)
+    expect(state.stats.noise).toBe(40)
+    expect(state.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     // Store persistence + readOnly isolation
     const dir = await makeTempDir('avenlo-memoharness-')
@@ -364,12 +362,12 @@ describe('memory boost optimizations', () => {
     expect(ignored.stats.misses).toBe(0)
 
     const afterMiss = store.recordRetrievalFeedback({ kind: 'miss_followup_search', at: '2026-11-06T10:02:01.000Z' })
-    expect(afterMiss.knobs.lexicalNoiseRatio).toBeLessThan(DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio)
+    expect(afterMiss.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
     expect(afterMiss.stats.misses).toBe(1)
 
     const afterCorrection = store.recordRetrievalFeedback({ kind: 'correction_after_recall', at: '2026-11-06T10:02:02.000Z' })
     expect(afterCorrection.stats.corrections).toBe(1)
-    expect(afterCorrection.knobs.listwiseTriggerCount).toBe(2)
+    expect(afterCorrection.knobs).toEqual(DEFAULT_MEMO_HARNESS_KNOBS)
 
     store.close()
     const reopened = await MemoryStore.open(dir)

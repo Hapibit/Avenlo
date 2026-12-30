@@ -2,8 +2,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { CausalRippleAlert, MemoryId, MemorySceneSummary } from '@deepseek-ai/dsh-avenlo-memory/types'
-import { MemoryScenesBar } from '../src/client/MemoryScenesBar.tsx'
 import { MemoryProspectivePanel } from '../src/client/MemoryProspectivePanel.tsx'
 import { en, NS, zh } from '../src/client/locales.ts'
 import { memoryV3En, memoryV3Zh } from '../src/client/contract/locales/memory-v3.ts'
@@ -23,7 +21,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('Memory 3.0 Consumer UI (MemScenesBar + MemoryProspectivePanel + Symmetric i18n)', () => {
+describe('Memory 3.0 Consumer UI (MemoryProspectivePanel + Symmetric i18n)', () => {
   it('maintains 100% symmetric non-empty zh/en dictionaries for Memory 3.0 keys', () => {
     const zhKeys = Object.keys(memoryV3Zh).sort()
     const enKeys = Object.keys(memoryV3En).sort()
@@ -32,64 +30,6 @@ describe('Memory 3.0 Consumer UI (MemScenesBar + MemoryProspectivePanel + Symmet
       expect(zh[key as keyof typeof zh].trim().length).toBeGreaterThan(0)
       expect(en[key as keyof typeof en].trim().length).toBeGreaterThan(0)
     }
-  })
-
-  it('renders emergent MemScenes filter pills and causal ripple / hygiene summary strip cleanly', () => {
-    const onSelectScene = vi.fn()
-    const onInspectHygiene = vi.fn()
-    const scenes: readonly MemorySceneSummary[] = [
-      {
-        id: 'scene:coffee', label: '咖啡饮食', count: 3,
-        recordIds: ['m1' as MemoryId, 'm2' as MemoryId, 'm3' as MemoryId],
-        topTags: ['美式', '咖啡'], latestUpdatedAt: '2026-06-01T00:00:00Z',
-      },
-      {
-        id: 'scene:pnpm', label: 'pnpm 工具链', count: 2,
-        recordIds: ['m4' as MemoryId, 'm5' as MemoryId],
-        topTags: ['pnpm'], latestUpdatedAt: '2026-06-02T00:00:00Z',
-      },
-    ]
-    const rippleAlerts: readonly CausalRippleAlert[] = [{
-      id: 'rip1',
-      createdAt: '2026-06-02T00:00:00Z',
-      triggerRecordId: 'm-new' as MemoryId,
-      triggerText: '项目迁移到 pnpm',
-      proposals: [{
-        targetRecordId: 'm4' as MemoryId,
-        targetText: '构建脚本执行 npm run build',
-        causedByRecordId: 'm-new' as MemoryId,
-        newFactText: '项目迁移到 pnpm',
-        classification: 'contradicted_consequence',
-        suggestedAction: 'invalidate',
-        reason: '受 npm 迁移影响',
-        hopDistance: 1,
-        sharedEntities: ['npm'],
-      }],
-    }]
-
-    render(
-      <MemoryScenesBar
-        t={t}
-        scenes={scenes}
-        selectedScene="all"
-        onSelectScene={onSelectScene}
-        duplicatesCount={2}
-        conflictsCount={1}
-        rippleAlerts={rippleAlerts}
-        onInspectHygiene={onInspectHygiene}
-      />,
-    )
-
-    expect(screen.getByText('咖啡饮食')).toBeTruthy()
-    expect(screen.getByText('pnpm 工具链')).toBeTruthy()
-    expect(screen.getByText(/待整理：2 组相似重复 · 1 处潜在冲突/u)).toBeTruthy()
-    expect(screen.getByText(/因果波纹：1 条下游记忆受近邻变更影响待核对/u)).toBeTruthy()
-
-    fireEvent.click(screen.getByRole('button', { name: /咖啡饮食/u }))
-    expect(onSelectScene).toHaveBeenCalledWith('scene:coffee')
-
-    fireEvent.click(screen.getByRole('button', { name: '整理合并' }))
-    expect(onInspectHygiene).toHaveBeenCalledTimes(1)
   })
 
   it('supports creating, resolving, and deleting prospective next-time reminders in MemoryProspectivePanel', async () => {

@@ -425,7 +425,7 @@ it('keeps automatic chatter distinct per live Session across switches and skip m
 })
 
 it('uses bounded visible history while memory injection is disabled', async () => {
-  const { ctx, owner, store, create, adapter } = await routingFixture()
+  const { owner, store, create, adapter } = await routingFixture()
   const signal = new AbortController().signal, id = SessionId('context-transient-root')
   const agent = await create(id)
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'recent visible topic' }] }))
@@ -438,20 +438,14 @@ it('uses bounded visible history while memory injection is disabled', async () =
     return new Promise<string>((resolve) => { finish = resolve })
   })
   adapter.onStream = req => generate(req)
-  let approved = true
-  const memory = { search: vi.fn(() => [{ id: 'm1', category: 'user_fact', text: 'approved fact' }]), validate: vi.fn(() => approved) }
-  ctx.reflect.provide('avenloMemoryRead', memory)
   const declaration = JSON.stringify({ id: 'whisper-fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
   const pending = await store.importAppearance(declaration, [{ path: 'idle.webm', dataBase64: 'YQ==' }], 0, signal)
   await store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', signal)
   await store.configure({ enabled: true }, store.view().revision, signal)
   store.rendererReady(null, store.view().renderer.generation)
   await owner.requestWhisper('avenlo-pet', id, 'memory-revoked', undefined, signal)
-  expect(memory.search).not.toHaveBeenCalled()
   await vi.waitFor(() => { expect(generate).toHaveBeenCalledOnce() })
   expect(capturedPrompts[0]).toContain('recent visible topic')
-  expect(capturedPrompts[0]).not.toContain('approved fact')
-  approved = false
   finish('safe recent reply')
   await vi.waitFor(() => { expect(store.whisperFor(brandString<PetId>('avenlo-pet'))).toMatchObject({ text: 'safe recent reply' }) })
   expect(agent.session.snapshotEvents()).toEqual(before)
@@ -709,13 +703,9 @@ it('excludes a legacy whisper turn and its assistant output from transient recen
   expect(await ctx.sessionQuery.listEvents(id)).toEqual(before)
 })
 
-it('explicitly constructs whisper system prompt with companion persona and enforces incognito privacy isolation', async () => {
+it('explicitly constructs whisper system prompt with companion persona and ambient context', async () => {
   const { ctx, owner, store, create, adapter } = await routingFixture()
   const signal = new AbortController().signal, id = SessionId('whisper-persona-context-root')
-  let lens: 'full' | 'workspace' | 'incognito' = 'full'
-  ctx.reflect.provide('avenloMemoryContext', {
-    getSessionLens: () => lens,
-  })
   ctx.reflect.provide('avenloCompanion', {
     silent: () => false,
     snapshotFor: () => ({
@@ -751,36 +741,6 @@ it('explicitly constructs whisper system prompt with companion persona and enfor
   expect(JSON.stringify(adapter.requests[0]?.messages[0])).toContain('在窗边晒太阳')
   expect(JSON.stringify(adapter.requests[0]?.messages[0])).toContain('今晚一起早睡')
   expect(agent.session.snapshotEvents()).toEqual([])
-
-  // Switching to workspace strips private relationship/growth/duePromises while keeping neutral persona & ambient
-  lens = 'workspace'
-  await owner.requestWhisper('avenlo-pet', id, 'persona-whisper-workspace', undefined, signal)
-  await vi.waitFor(() => {
-    expect(store.whisperFor(brandString<PetId>('avenlo-pet'))).toMatchObject({
-      requestId: 'persona-whisper-workspace',
-      text: 'synthetic pet input reply',
-    })
-  })
-  expect(adapter.requests).toHaveLength(2)
-  expect(adapter.requests[1]?.system).toContain('个性化AI搭子')
-  expect(adapter.requests[1]?.system).not.toContain('亲密老友')
-  expect(adapter.requests[1]?.system).not.toContain('记住主人深夜习惯')
-  expect(JSON.stringify(adapter.requests[1]?.messages[0])).toContain('在窗边晒太阳')
-  expect(JSON.stringify(adapter.requests[1]?.messages[0])).not.toContain('今晚一起早睡')
-
-  // Switching to incognito strips persona, ambient, and recent history from manual whispers
-  lens = 'incognito'
-  await owner.requestWhisper('avenlo-pet', id, 'persona-whisper-incognito', undefined, signal)
-  await vi.waitFor(() => {
-    expect(store.whisperFor(brandString<PetId>('avenlo-pet'))).toMatchObject({
-      requestId: 'persona-whisper-incognito',
-      text: 'synthetic pet input reply',
-    })
-  })
-  expect(adapter.requests).toHaveLength(3)
-  expect(adapter.requests[2]?.system).not.toContain('个性化AI搭子')
-  expect(adapter.requests[2]?.system).not.toContain('亲密老友')
-  expect(JSON.stringify(adapter.requests[2]?.messages[0])).not.toContain('在窗边晒太阳')
 })
 
 it('aborts an in-flight whisper generation when the session turn ends with aborted', async () => {
@@ -1972,23 +1932,19 @@ it('enforces owner auth, zero-mutation empty reads, status/category filtering, a
   expect(coldOrganizer.listEntries({ status: 'undone' }).map(e => e.entryId)).toEqual([photoEntry.entryId])
 }, 20_000)
 
-it('enforces incognito session guard in sendEphemeralChat: suppresses digest, personaContext, ambient, recentLearning, and ephemeral cue recording', async () => {
+it('injects digest, personaContext, ambient, recentLearning, and forwards ephemeral cue in sendEphemeralChat', async () => {
   const { root, store, create } = await routingFixture()
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
   const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
-  const incogSid = SessionId('pet-eph-incognito')
   const fullSid = SessionId('pet-eph-full')
-  const realAgent = await create(incogSid)
+  const realAgent = await create(fullSid)
   const capturedPrompts: string[] = []
-  let lensMode: 'incognito' | 'full' | 'throw' = 'incognito'
-  let toggleMidFlight = false
 
   installMockPetLlm(ctx, async ({ prompt, system }) => {
     capturedPrompts.push(`${system ?? ''}\n${prompt}`)
-    if (toggleMidFlight) lensMode = 'incognito'
-    return { kind: 'text', text: '收到啦，保密聊天中～' }
+    return { kind: 'text', text: '收到啦～' }
   })
 
   const getPetDigest = vi.fn(() => [{ summary: '秘密记忆：主人下周三去体检' }])
@@ -2015,12 +1971,6 @@ it('enforces incognito session guard in sendEphemeralChat: suppresses digest, pe
     list: () => [realAgent],
     get: () => realAgent,
   }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-    getSessionLens: (sid: string) => {
-      if (lensMode === 'throw') throw new Error('lens unavailable')
-      return sid === String(incogSid) ? lensMode : 'full'
-    },
-  }])
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryDigest', { getPetDigest }])
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloCompanion', {
     silent: () => false,
@@ -2036,7 +1986,7 @@ it('enforces incognito session guard in sendEphemeralChat: suppresses digest, pe
       request: { namespace: 'avenloPet', method: 'sendEphemeralChat', args: {} },
       service: 'avenloPetUi',
       peer: {
-        id: brandString<PeerId>('pet-ephemeral-incognito'),
+        id: brandString<PeerId>('pet-ephemeral-context'),
         ctx,
         principal: { kind: 'owner' },
         interactions: 'none',
@@ -2048,55 +1998,12 @@ it('enforces incognito session guard in sendEphemeralChat: suppresses digest, pe
     },
   }).avenloPetUi
 
-  // 1) Incognito session skips digest, personaContext, ambient, recentLearning, and recordOptionalEphemeralMemoryCue
-  const incogRes = await ownerCtx.sendEphemeralChat({
-    text: '我喜欢喝无痕测试手冲咖啡',
-    requestId: 'req-incog-1',
-    sessionId: String(incogSid),
-  }, life.signal)
-  expect(incogRes).toEqual({ ok: true, reply: '收到啦，保密聊天中～' })
-  expect(getPetDigest).not.toHaveBeenCalled()
-  expect(ambientNow).not.toHaveBeenCalled()
-  expect(learningSignalFor).not.toHaveBeenCalled()
-  expect(recordEphemeralCue).not.toHaveBeenCalled()
-  expect(capturedPrompts[0]).not.toContain('主人下周三去体检')
-  expect(capturedPrompts[0]).not.toContain('私密人设设定关键词')
-  expect(capturedPrompts[0]).not.toContain('小屋泡茶秘密背景')
-  expect(capturedPrompts[0]).not.toContain('秘密学习薄弱点')
-
-  // 2) Throwing getSessionLens fails closed to incognito
-  lensMode = 'throw'
-  const failClosedRes = await ownerCtx.sendEphemeralChat({
-    text: '异常时也必须走无痕',
-    requestId: 'req-incog-throw',
-    sessionId: String(incogSid),
-  }, life.signal)
-  expect(failClosedRes.ok).toBe(true)
-  expect(getPetDigest).not.toHaveBeenCalled()
-  expect(ambientNow).not.toHaveBeenCalled()
-  expect(learningSignalFor).not.toHaveBeenCalled()
-  expect(recordEphemeralCue).not.toHaveBeenCalled()
-
-  // 3) Mid-flight toggle to incognito suppresses cue recording in commitTurn
-  lensMode = 'full'
-  toggleMidFlight = true
-  const midFlightRes = await ownerCtx.sendEphemeralChat({
-    text: '生成中途切到无痕',
-    requestId: 'req-incog-midflight',
-    sessionId: String(incogSid),
-  }, life.signal)
-  expect(midFlightRes.ok).toBe(true)
-  expect(recordEphemeralCue).not.toHaveBeenCalled()
-
-  // 4) Normal full session still injects context and forwards ephemeral cue
-  toggleMidFlight = false
-  lensMode = 'full'
   const fullRes = await ownerCtx.sendEphemeralChat({
     text: '我喜欢正常聊天模式',
     requestId: 'req-full-1',
     sessionId: String(fullSid),
   }, life.signal)
-  expect(fullRes.ok).toBe(true)
+  expect(fullRes).toEqual({ ok: true, reply: '收到啦～' })
   expect(getPetDigest).toHaveBeenCalled()
   expect(ambientNow).toHaveBeenCalled()
   expect(learningSignalFor).toHaveBeenCalled()
@@ -2109,15 +2016,13 @@ it('enforces incognito session guard in sendEphemeralChat: suppresses digest, pe
   life.abort()
 })
 
-it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional avenloCompanion.recordOwnerChatPromise', async () => {
+it('forwards non-synthetic ephemeral pet chat turns to optional avenloCompanion.recordOwnerChatPromise', async () => {
   const { root, store, create } = await routingFixture()
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
   const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const fullSid = SessionId('promise-full-session')
-  const incogSid = SessionId('promise-incog-session')
-  const workspaceSid = SessionId('promise-workspace-session')
   const realAgent = await create(fullSid)
 
   const generateSpy = vi.fn<() => Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }>>(async () => ({
@@ -2139,13 +2044,6 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloCompanion', {
     snapshot: () => ({ persona: { name: '小鱼' } }),
     recordOwnerChatPromise,
-  }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-    getSessionLens: (sid: string) => {
-      if (sid === String(incogSid)) return 'incognito'
-      if (sid === String(workspaceSid)) return 'workspace'
-      return 'full'
-    },
   }])
 
   new PetUiRemote(ctx, store, life.signal, todos)
@@ -2233,25 +2131,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
   expect(res3.ok).toBe(true)
   expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
 
-  // 4) Incognito turn does NOT call recordOwnerChatPromise
-  const res4 = await ownerCtx.sendEphemeralChat({
-    text: '无痕模式下说的话不能落承诺',
-    requestId: 'req-promise-incog',
-    sessionId: String(incogSid),
-  }, life.signal)
-  expect(res4.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
-
-  // 5) Workspace-isolated lens turn does NOT leak global promises
-  const res5 = await ownerCtx.sendEphemeralChat({
-    text: '工作区隔离模式下我答应明天交付文档',
-    requestId: 'req-promise-workspace',
-    sessionId: String(workspaceSid),
-  }, life.signal)
-  expect(res5.ok).toBe(true)
-  expect(recordOwnerChatPromise).toHaveBeenCalledTimes(4)
-
-  // 6) LLM unavailable turn STILL forwards real user promise before generation fails (and emits no assistant record)
+  // 4) LLM unavailable turn STILL forwards real user promise before generation fails (and emits no assistant record)
   generateSpy.mockResolvedValueOnce({ kind: 'unavailable' })
   const res6 = await ownerCtx.sendEphemeralChat({
     text: '就算模型断线我明天也一定交报告',
@@ -2309,7 +2189,7 @@ it('forwards non-synthetic, non-incognito ephemeral pet chat turns to optional a
   life.abort()
 })
 
-it('preserves static KV-cache system prompt across minutes, maintains bounded 4-turn rolling pet memory with 15-min TTL & lastTurnAt, surfaces duePromises, and isolates incognito/workspace/dispose', async () => {
+it('preserves static KV-cache system prompt across minutes, maintains bounded 4-turn rolling pet memory with 15-min TTL & lastTurnAt, surfaces duePromises, and clears on dispose', async () => {
   const { root, store } = await routingFixture()
   const ctx = new Context()
   const life = new AbortController()
@@ -2329,19 +2209,10 @@ it('preserves static KV-cache system prompt across minutes, maintains bounded 4-
   }
   const capturedCalls: CapturedCall[] = []
   const fullSid = SessionId('pet-kv-full')
-  const workspaceSid = SessionId('pet-kv-workspace')
-  const incognitoSid = SessionId('pet-kv-incognito')
 
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agents', { list: () => [], get: () => undefined }])
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
-  }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-    getSessionLens: (sid: string) => {
-      if (sid === String(workspaceSid)) return 'workspace'
-      if (sid === String(incognitoSid)) return 'incognito'
-      return 'full'
-    },
   }])
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloCompanion', {
     silent: () => false,
@@ -2408,22 +2279,7 @@ it('preserves static KV-cache system prompt across minutes, maintains bounded 4-
   expect(msgText(c2, 2)).toContain('距上次说话约 5 分钟前')
   expect(msgText(c2, 2)).toContain('为什么呀')
 
-  // Strict isolation: incognito & workspace sessions neither read NOR write the pet's rolling buffer
-  fakeNow = baseNow + 6 * 60_000
-  await owner.sendEphemeralChat({ text: '无痕秘密消息', requestId: 'kv-incog', sessionId: String(incognitoSid) }, life.signal)
-  const cIncog = capturedCalls.at(-1)!
-  expect(cIncog.messages).toHaveLength(1)
-  expect(msgText(cIncog, 0)).toContain('本次对话刚开始')
-  expect(msgText(cIncog, 0)).not.toContain('冰美式')
-
-  fakeNow = baseNow + 7 * 60_000
-  await owner.sendEphemeralChat({ text: '工作区秘密消息', requestId: 'kv-ws', sessionId: String(workspaceSid) }, life.signal)
-  const cWs = capturedCalls.at(-1)!
-  expect(cWs.messages).toHaveLength(1)
-  expect(msgText(cWs, 0)).toContain('本次对话刚开始')
-  expect(msgText(cWs, 0)).not.toContain('冰美式')
-
-  // Turns 3, 4, 5, 6 in full session: rolling window caps cleanly at 4 prior turns (9 messages) & never leaks incognito/workspace
+  // Turns 3, 4, 5, 6 in full session: rolling window caps cleanly at 4 prior turns (9 messages)
   for (const [offsetMin, text, reqId] of [
     [8, '第三轮话题', 'kv-3'],
     [9, '第四轮话题', 'kv-4'],
@@ -2438,8 +2294,6 @@ it('preserves static KV-cache system prompt across minutes, maintains bounded 4-
   expect(c6.messages).toHaveLength(9) // 4 prior turns (8 msgs) + current user msg
   const c6Serialized = JSON.stringify(c6.messages)
   expect(c6Serialized).not.toContain('我刚买了一杯冰美式') // Turn 1 evicted past 4-turn bound
-  expect(c6Serialized).not.toContain('无痕秘密消息')
-  expect(c6Serialized).not.toContain('工作区秘密消息')
   expect(c6Serialized).toContain('为什么呀') // Turn 2 retained
   expect(c6Serialized).toContain('第五轮话题') // Turn 5 retained
 
@@ -2524,9 +2378,6 @@ it('scopes pet bubble rolling history and lastTurnAt by (petKey, sessionId) so S
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-    getSessionLens: () => 'full',
-  }])
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
     prepareCall: vi.fn(async () => ({
       config: {},
@@ -2598,99 +2449,6 @@ it('scopes pet bubble rolling history and lastTurnAt by (petKey, sessionId) so S
   expect(msgText(callNone, 0)).toContain('本次对话刚开始')
   expect(JSON.stringify(callNone.messages)).not.toContain('会话A专属秘密话题')
   expect(JSON.stringify(callNone.messages)).not.toContain('会话B开场白')
-})
-
-it('gates global pet digest and recordOptionalEphemeralMemoryCue strictly on lens === full (blocking workspace and full->workspace mid-flight)', async () => {
-  const { root, store, create } = await routingFixture()
-  const ctx = new Context()
-  const life = new AbortController()
-  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
-  cleanups.push(async () => {
-    life.abort()
-    await ctx.fiber.dispose()
-  })
-
-  const workspaceSid = SessionId('pet-eph-workspace-only')
-  const transitionSid = SessionId('pet-eph-full-to-workspace')
-  const fullSid = SessionId('pet-eph-full-lens')
-  const realAgent = await create(fullSid)
-  const capturedPrompts: string[] = []
-  let transitionLens: 'full' | 'workspace' = 'full'
-
-  installMockPetLlm(ctx, async ({ prompt }) => {
-    capturedPrompts.push(prompt)
-    if (prompt.includes('中途切到工作区隔离')) {
-      transitionLens = 'workspace'
-    }
-    return { kind: 'text', text: '收到啦～' }
-  })
-
-  const getPetDigest = vi.fn(() => [{ summary: '全局秘密摘要：主人周末去杭州出差' }])
-  const recordEphemeralCue = vi.fn(async () => undefined)
-
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agents', {
-    list: () => [realAgent],
-    get: () => realAgent,
-  }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-    getSessionLens: (sid: string) => {
-      if (sid === String(workspaceSid)) return 'workspace'
-      if (sid === String(transitionSid)) return transitionLens
-      return 'full'
-    },
-  }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryDigest', { getPetDigest }])
-  Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryConsolidate', { recordEphemeralCue }])
-
-  new PetUiRemote(ctx, store, life.signal, todos)
-  const owner = ctx.extend({
-    invocation: {
-      request: { namespace: 'avenloPet', method: 'sendEphemeralChat', args: {} },
-      service: 'avenloPetUi',
-      peer: {
-        id: brandString<PeerId>('pet-workspace-lens-gate'),
-        ctx,
-        principal: { kind: 'owner' },
-        interactions: 'none',
-        signal: life.signal,
-        dispose: async () => {},
-      },
-      signal: life.signal,
-      uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
-    },
-  }).avenloPetUi
-
-  // 1) Workspace-isolated session MUST NOT read global pet digest or emit global memory cues
-  const wsRes = await owner.sendEphemeralChat({
-    text: '工作区隔离对话内容',
-    requestId: 'req-ws-gate-1',
-    sessionId: String(workspaceSid),
-  }, life.signal)
-  expect(wsRes).toEqual({ ok: true, reply: '收到啦～' })
-  expect(getPetDigest).not.toHaveBeenCalled()
-  expect(recordEphemeralCue).not.toHaveBeenCalled()
-  expect(capturedPrompts[0]).not.toContain('主人周末去杭州出差')
-
-  // 2) Mid-flight transition full -> workspace MUST suppress global memory cue at commit
-  const midRes = await owner.sendEphemeralChat({
-    text: '中途切到工作区隔离',
-    requestId: 'req-ws-gate-mid',
-    sessionId: String(transitionSid),
-  }, life.signal)
-  expect(midRes.ok).toBe(true)
-  expect(getPetDigest).toHaveBeenCalledTimes(1)
-  expect(recordEphemeralCue).not.toHaveBeenCalled()
-
-  // 3) Full session receives global digest and emits global memory cue
-  const fullRes = await owner.sendEphemeralChat({
-    text: '正常全量会话内容',
-    requestId: 'req-ws-gate-full',
-    sessionId: String(fullSid),
-  }, life.signal)
-  expect(fullRes.ok).toBe(true)
-  expect(getPetDigest).toHaveBeenCalledTimes(2)
-  expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
-  expect(capturedPrompts.at(-1)).toContain('主人周末去杭州出差')
 })
 
 it('falls back to sessionless null when only a standard preset root exists and prefers chat or super-agent roots for pet interactions', async () => {

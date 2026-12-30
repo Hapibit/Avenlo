@@ -25,7 +25,6 @@ import type {
   CompanionLifestyleTabRequest,
   CompanionRelationshipMilestone,
   CompanionRootSessionOption,
-  CompanionSettingsSectionRequest,
   EntryActionResult,
   MemoryEntryInjected,
   MemoryLocaleHookFace,
@@ -105,7 +104,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
     removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations,
     acknowledgeEscalation, listProspectiveTriggers, addProspectiveTrigger, resolveProspectiveTrigger,
-    snoozeProspectiveTrigger, removeProspectiveTrigger, dismissRippleAlert, resolveConflictPair, loadGraphRecords,
+    snoozeProspectiveTrigger, removeProspectiveTrigger, resolveConflictPair, loadGraphRecords,
     presentation = 'popover',
   } = props
 
@@ -158,7 +157,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
 
   const [lifestyleRequest, setLifestyleRequest] = useState<CompanionLifestyleTabRequest | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [companionSectionRequest, setCompanionSectionRequest] = useState<CompanionSettingsSectionRequest | undefined>(undefined)
   const tabId = useId()
   const [newText, setNewText] = useState('')
   const [newExpiry, setNewExpiry] = useState('')
@@ -168,7 +166,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [sourceFilter, setSourceFilter] = useState<MemoryOwnerQuery['source']>('all')
   const [categoryFilter, setCategoryFilter] = useState<NonNullable<MemoryOwnerQuery['category']>>('all')
   const [domainFilter, setDomainFilter] = useState<NonNullable<MemoryOwnerQuery['domain']>>('all')
-  const [sceneFilter, setSceneFilter] = useState<string>('all')
   const [scopeFilter, setScopeFilter] = useState<MemoryOwnerFilter>('all')
   const [historyStatusFilter, setHistoryStatusFilter] = useState<NonNullable<MemoryOwnerQuery['historyStatus']>>('all')
   const [historySection, setHistorySection] = useState<'changes' | 'evolutions'>('evolutions')
@@ -201,7 +198,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const queryState: MemoryOwnerQuery = {
     text: debouncedSearchText, source: sourceFilter, category: categoryFilter,
     ...(domainFilter === 'all' ? {} : { domain: domainFilter }),
-    ...(sceneFilter === 'all' ? {} : { scene: sceneFilter }),
     historyStatus: requestedTab === 'history' ? historyStatusFilter : 'all',
   }
   const address = !open ? '' : props.view === 'owner'
@@ -274,13 +270,13 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
     rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
     removeRecent, unshareRecent, requestReview, verifyLedger, capsuleRuntime,
-    listEscalations, acknowledgeEscalation, dismissRippleAlert, resolveConflictPair,
+    listEscalations, acknowledgeEscalation, resolveConflictPair,
     loadGraphRecords, propsReject,
   })
 
   const ready = resource.status === 'live' && data !== undefined && !actions.busy
   const memoryFiltered = searchText.trim() !== '' || sourceFilter !== 'all'
-    || categoryFilter !== 'all' || domainFilter !== 'all' || sceneFilter !== 'all' || scopeFilter !== 'all'
+    || categoryFilter !== 'all' || domainFilter !== 'all' || scopeFilter !== 'all'
   const historyFiltered = memoryFiltered || historyStatusFilter !== 'all'
 
   const backup = useMemoryBackupActions({
@@ -300,7 +296,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     categoryFilter !== 'all' ? t(categoryFilter) : null,
     domainFilter !== 'all' ? t(DOMAIN_FILTER_LABELS[domainFilter]) : null,
     scopeFilter !== 'all' ? t(SCOPE_FILTER_LABELS[scopeFilter]) : null,
-    sceneFilter !== 'all' ? (data?.emergentScenes?.find(scene => scene.id === sceneFilter)?.label ?? sceneFilter) : null,
   ].filter((value): value is string => value !== null) : []
   const evolutionRecordById = useMemo(() => buildEvolutionRecordLookup(data?.approved, data?.history), [data?.approved, data?.history])
   const preferenceByFactId = useMemo(
@@ -316,11 +311,11 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   }, [resetListPages])
   const clearFilters = useCallback(() => {
     setSearchText(''); setDebouncedSearchText(''); setSourceFilter('all'); setCategoryFilter('all'); setDomainFilter('all')
-    setSceneFilter('all'); setScopeFilter('all'); setHistoryStatusFilter('all'); resetListPages()
+    setScopeFilter('all'); setHistoryStatusFilter('all'); resetListPages()
   }, [resetListPages])
   const jumpToSearch = useCallback((queryText: string) => {
     setSourceFilter('all'); setCategoryFilter('all'); setDomainFilter('all')
-    setSceneFilter('all'); setScopeFilter('all'); setHistoryStatusFilter('all')
+    setScopeFilter('all'); setHistoryStatusFilter('all')
     setSearchText(queryText); setDebouncedSearchText(queryText); resetListPages()
   }, [resetListPages])
 
@@ -463,7 +458,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const clearImportReceipt = backup.clearImportReceipt
   const navigateWithScrollTop = useCallback((nextTab: BookTab): void => {
     setSettingsOpen(false)
-    setCompanionSectionRequest(undefined)
     selectTab(nextTab); setActionFailed(null); setFeedback(null); clearImportReceipt(); scrollToTop()
   }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback])
   const openLifestyleTab = useCallback((targetTab: CompanionLifestyleTab): void => {
@@ -478,11 +472,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     if (hasQq) navigateWithScrollTop('qq')
   }, [hasQq, navigateWithScrollTop])
   const openDiary = useCallback((): void => { openLifestyleTab('life') }, [openLifestyleTab])
-  const openCompanionGrowth = useCallback((): void => {
-    selectTab('companion'); setActionFailed(null); setFeedback(null); clearImportReceipt(); scrollToTop()
-    setSettingsOpen(true)
-    setCompanionSectionRequest(previous => ({ section: 'growth', token: (previous?.token ?? 0) + 1 }))
-  }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback])
   const bumpRevision = useCallback(() => { setRevision(value => value + 1) }, [])
   const handleToggleSettings = useCallback(() => {
     if (settingsOpen) {
@@ -496,7 +485,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       }
       setSettingsOpen(true)
     }
-    setCompanionSectionRequest(undefined)
     scrollToTop()
   }, [clearImportReceipt, scrollToTop, selectTab, setActionFailed, setFeedback, settingsOpen, tab])
   const handleClosePopover = useCallback(() => {
@@ -519,9 +507,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   }, [resetListPages])
   const handleScopeFilterSelect = useCallback((scope: MemoryOwnerFilter) => {
     setScopeFilter(scope); resetListPages()
-  }, [resetListPages])
-  const handleSelectScene = useCallback((nextScene: string) => {
-    setSceneFilter(nextScene); resetListPages()
   }, [resetListPages])
   const handleTogglePendingUpdates = useCallback(() => {
     setPendingUpdatesExpanded(prev => !(prev ?? (page && data?.pendingTotal === 1)))
@@ -575,17 +560,17 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       conversationPending={hasCapsuleStatusReader ? liveCapsulePending : undefined}
       heroMilestones={heroMilestones} companionDrafts={companionDrafts}
       setCompanionDrafts={setCompanionDrafts} lifestyleRequest={lifestyleRequest}
-      companionSectionRequest={companionSectionRequest} showPending={showPending}
+      showPending={showPending}
       canRejectDraft={canRejectDraft} preferenceByFactId={preferenceByFactId}
       evolutionRecordById={evolutionRecordById} exportableRecords={exportableRecords}
       confirmContextKey={confirmContextKey} actions={actions} backup={backup}
       filters={{
-        searchText, sourceFilter, categoryFilter, domainFilter, sceneFilter, scopeFilter,
+        searchText, sourceFilter, categoryFilter, domainFilter, scopeFilter,
         historyStatusFilter, historySection, filtersOpen, setFiltersOpen, searchInputRef,
         memoryFiltered, historyFiltered, inheritedFilters,
         onSearchInputChange: handleSearchInputChange, onSourceFilterChange: handleSourceFilterChange,
         onDomainFilterSelect: handleDomainFilterSelect, onCategoryFilterSelect: handleCategoryFilterSelect,
-        onScopeFilterSelect: handleScopeFilterSelect, onSelectScene: handleSelectScene,
+        onScopeFilterSelect: handleScopeFilterSelect,
         onClearFilters: clearFilters, onJumpToSearch: jumpToSearch,
         onSelectHistoryStatus: handleSelectHistoryStatus, onHistorySectionChange: handleHistorySectionChange,
       }}
@@ -597,7 +582,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       capabilities={{
         canAcknowledgeEscalation: acknowledgeEscalation !== undefined,
         hasInspectHealth: inspectHealth !== undefined, hasRunDreamHygiene: runDreamHygiene !== undefined,
-        hasReverifyRecord: reverifyRecord !== undefined, hasDismissRippleAlert: dismissRippleAlert !== undefined,
+        hasReverifyRecord: reverifyRecord !== undefined,
         hasResolveConflictPair: resolveConflictPair !== undefined, hasRequestReview: requestReview !== undefined,
         hasVerifyLedger: verifyLedger !== undefined, hasRollbackCausalClosure: rollbackCausalClosure !== undefined,
         hasSetGrowthEnabled: setGrowthEnabled !== undefined, hasRemoveRecent: removeRecent !== undefined,
@@ -612,7 +597,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       onClearActionFailed={handleClearActionFailed}
       onBumpRevision={bumpRevision} onToggleSettings={handleToggleSettings}
       onOpenDiary={openDiary} onOpenLifestyleTab={openLifestyleTab} onOpenQqTab={handleOpenQqTab}
-      onOpenCompanionGrowth={openCompanionGrowth} onNavigateWithScrollTop={navigateWithScrollTop}
+      onNavigateWithScrollTop={navigateWithScrollTop}
       onClosePopover={handleClosePopover} onCompactTabChange={handleCompactTabChange}
       onTogglePendingUpdates={handleTogglePendingUpdates} onOpenMemoryTab={handleOpenMemoryTab}
       onOpenTodosTab={handleOpenTodosTab}

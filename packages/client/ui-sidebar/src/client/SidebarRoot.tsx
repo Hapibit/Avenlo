@@ -108,7 +108,6 @@ function PanelRow({
       css.panelEntry,
       !iconOnly && css.panelEntryWide,
       featuredCompanion && !iconOnly && css.companionEntry,
-      active && css.panelEntryActive,
     )} data-unpinnable={!iconOnly && canUnpin ? 'true' : undefined}>
       <Tooltip label={label} delayMs={500} side="right" disabled={!iconOnly}>
         <button

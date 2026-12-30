@@ -805,6 +805,7 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
       menuCtrl.layoutMenu(); host.evaluateEdgePeekAtRest(); hooks.requestInputSync()
     },
     'overlay-cancel': (m) => { hooks.cancelTransientOverlay(m.includePanel === true) },
+    'drag-cancel': (m) => { if (m.generation === state.generation) hooks.cancelDrag() },
     'cursor-gaze': (m) => {
       if (m.generation !== state.generation || !state.current || state.current.disposed || state.current.sleep !== 'awake'
         || state.current.motion !== undefined || container.hidden || doc.hidden || container.dataset.panicHidden === 'true'

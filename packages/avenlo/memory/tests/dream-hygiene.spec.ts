@@ -407,7 +407,7 @@ describe('runDreamHygieneStaging', () => {
     expect('topic' in (proposal ?? {})).toBe(false)
   })
 
-  it('constructs owner-ui source by default and session source when sessionId is provided', async () => {
+  it('always constructs non-owner session source with nature=observed and seqs=[] (never forging owner-ui)', async () => {
     const a = mid('m-a')
     const b = mid('m-b')
     const records = [
@@ -418,50 +418,36 @@ describe('runDreamHygieneStaging', () => {
       makeCluster({ key: 'c1', memberIds: [a, b], suggestedMergedText: '习惯每天早起' }),
     ]
 
-    // owner-ui 来源（使用注入的 operationIdFactory）
-    const factory = vi.fn(() => 'op-dream-fixed-01')
-    const ownerRun = createMemorySink({ records, duplicates })
+    // 缺省无 sessionId 时同样构造非 owner-ui 的 session 来源（禁止伪造 owner-ui 提权）
+    const defaultRun = createMemorySink({ records, duplicates })
     await runDreamHygieneStaging({
-      sink: ownerRun.sink,
+      sink: defaultRun.sink,
       signal: new AbortController().signal,
-      operationIdFactory: factory,
     })
-    expect(factory).toHaveBeenCalledTimes(1)
-    expect(ownerRun.stagedProposals[0]?.source).toEqual({
-      kind: 'owner-ui',
-      operationId: 'op-dream-fixed-01',
+    expect(defaultRun.stagedProposals[0]?.trustTier).toBe('T2_CONSOLIDATED')
+    expect(defaultRun.stagedProposals[0]?.source).toEqual({
+      kind: 'session',
+      sessionId: SessionId('dream-hygiene'),
+      seqs: [],
       detail: 'Auto-Dream 记忆冗余合并建议',
-      nature: 'reported',
+      nature: 'observed',
     })
 
-    // owner-ui 默认使用 randomUUID
-    const defaultOwnerRun = createMemorySink({ records, duplicates })
-    await runDreamHygieneStaging({
-      sink: defaultOwnerRun.sink,
-      signal: new AbortController().signal,
-    })
-    const defaultSource = defaultOwnerRun.stagedProposals[0]?.source
-    expect(defaultSource?.kind).toBe('owner-ui')
-    if (defaultSource?.kind === 'owner-ui') {
-      expect(defaultSource.operationId.length).toBeGreaterThan(10)
-    }
-
-    // session 来源（传入 sessionId 且不调用 operationIdFactory）
-    const sessionFactory = vi.fn(() => 'unused-op')
+    // 传入 sessionId 时绑定该会话身份且保持非 owner observed 来源
     const sessionId = SessionId('dream-session-42')
     const sessionRun = createMemorySink({ records, duplicates })
     await runDreamHygieneStaging({
       sink: sessionRun.sink,
       signal: new AbortController().signal,
       sessionId,
-      operationIdFactory: sessionFactory,
     })
-    expect(sessionFactory).not.toHaveBeenCalled()
+    expect(sessionRun.stagedProposals[0]?.trustTier).toBe('T2_CONSOLIDATED')
     expect(sessionRun.stagedProposals[0]?.source).toEqual({
+      kind: 'session',
       sessionId,
       seqs: [],
       detail: 'Auto-Dream 记忆冗余合并建议',
-      nature: 'reported',
+      nature: 'observed',
     })
   })
 

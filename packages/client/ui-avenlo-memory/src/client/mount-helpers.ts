@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { callOptionalMethod, getOptionalMethod, isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-companion/remote'
-import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { CompanionVibePreset } from './CompanionCapsule.tsx'
 import type { CompanionRootSessionOption } from './types.ts'
@@ -21,7 +21,6 @@ export interface LiveExpressionSnapshot {
   readonly silent: boolean
   readonly moodLabel: string
   readonly pendingCount?: number | undefined
-  readonly sessionLens?: SessionMemoryLens | undefined
   readonly mutedIds?: readonly MemoryId[] | undefined
 }
 
@@ -29,7 +28,6 @@ export interface LiveExpressionPatch {
   readonly silent?: boolean | undefined
   readonly moodLabel?: string | undefined
   readonly pendingCount?: number | undefined
-  readonly sessionLens?: SessionMemoryLens | undefined
   readonly mutedIds?: readonly MemoryId[] | undefined
 }
 
@@ -132,20 +130,17 @@ export function createLiveExpressionTracker(): LiveExpressionTracker {
     moodLabel: '',
   }
   const pendingBySession = new Map<string, number>()
-  const lensBySession = new Map<string, SessionMemoryLens>()
   const mutedBySession = new Map<string, readonly MemoryId[]>()
   const snapshotsBySession = new Map<string, LiveExpressionSnapshot>()
   const listeners = new Set<() => void>()
 
   const buildSnapshot = (sessionId?: string): LiveExpressionSnapshot => {
     const pendingCount = sessionId === undefined ? defaultPendingCount : pendingBySession.get(sessionId)
-    const sessionLens = sessionId === undefined ? undefined : lensBySession.get(sessionId)
     const mutedIds = sessionId === undefined ? undefined : mutedBySession.get(sessionId)
     return {
       silent,
       moodLabel,
       ...(pendingCount === undefined ? {} : { pendingCount }),
-      ...(sessionLens === undefined ? {} : { sessionLens }),
       ...(mutedIds === undefined ? {} : { mutedIds }),
     }
   }
@@ -189,17 +184,6 @@ export function createLiveExpressionTracker(): LiveExpressionTracker {
           if (pendingBySession.size > 64) {
             const oldest = pendingBySession.keys().next()
             if (!oldest.done) pendingBySession.delete(oldest.value)
-          }
-          snapshotsBySession.delete(sessionId)
-          changed = true
-        }
-      }
-      if (patch.sessionLens !== undefined && sessionId !== undefined) {
-        if (lensBySession.get(sessionId) !== patch.sessionLens) {
-          lensBySession.set(sessionId, patch.sessionLens)
-          if (lensBySession.size > 64) {
-            const oldest = lensBySession.keys().next()
-            if (!oldest.done) lensBySession.delete(oldest.value)
           }
           snapshotsBySession.delete(sessionId)
           changed = true

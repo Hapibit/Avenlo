@@ -192,8 +192,6 @@ export interface StructuralBridgeSession {
     readonly origin?: string | undefined
     readonly parentSession?: string | undefined
     readonly agentPreset?: string | undefined
-    readonly incognito?: boolean | undefined
-    readonly memoryLens?: string | undefined
   } | undefined
   readonly events?: readonly StructuralSessionEvent[] | undefined
   snapshotEvents?(): readonly StructuralSessionEvent[]
@@ -232,10 +230,6 @@ export interface StructuralBridgeAgentsRegistry {
   get?(id: string): StructuralBridgeAgent | undefined
 }
 
-interface StructuralMemoryContextLensService {
-  getSessionLens(sessionId: string): unknown
-}
-
 function isBridgeAgentsRegistry(value: unknown): value is StructuralBridgeAgentsRegistry {
   return isRecord(value) && (typeof value.list === 'function' || typeof value.roots === 'function')
 }
@@ -261,10 +255,6 @@ export function isSessionEventLike(value: unknown): value is StructuralSessionEv
   return isRecord(value) && typeof value.type === 'string'
 }
 
-function isMemoryContextLensService(value: unknown): value is StructuralMemoryContextLensService {
-  return isRecord(value) && typeof value.getSessionLens === 'function'
-}
-
 function readHostService(ctx: DshHostContextLike, key: string): unknown {
   if (typeof ctx.get === 'function') {
     const lookedUp = ctx.get(key)
@@ -279,34 +269,6 @@ function readHostService(ctx: DshHostContextLike, key: string): unknown {
 export function readAgentsRegistry(ctx: DshHostContextLike): StructuralBridgeAgentsRegistry | null {
   const raw = readHostService(ctx, 'agents')
   return isBridgeAgentsRegistry(raw) ? raw : null
-}
-
-function readSessionLensFailClosed(
-  ctx: DshHostContextLike,
-  sessionId: string,
-  log?: LoggerLike,
-): 'full' | 'workspace' | 'incognito' {
-  let service: unknown
-  try {
-    service = readHostService(ctx, 'avenloMemoryContext')
-  } catch (err) {
-    log?.warn?.(`[avenlo-qq] avenloMemoryContext lookup threw; failing closed to incognito: ${err instanceof Error ? err.message : String(err)}`)
-    return 'incognito'
-  }
-  if (service === undefined) return 'full'
-  if (!isMemoryContextLensService(service)) {
-    log?.warn?.('[avenlo-qq] avenloMemoryContext service is invalid; failing closed to incognito')
-    return 'incognito'
-  }
-  try {
-    const lens: unknown = service.getSessionLens(sessionId)
-    if (lens === 'incognito' || lens === 'workspace' || lens === 'full') return lens
-    log?.warn?.(`[avenlo-qq] unexpected session lens value (${String(lens)}); failing closed to incognito`)
-    return 'incognito'
-  } catch (err) {
-    log?.warn?.(`[avenlo-qq] getSessionLens threw; failing closed to incognito: ${err instanceof Error ? err.message : String(err)}`)
-    return 'incognito'
-  }
 }
 
 function readAgentTools(agent: StructuralBridgeAgent): StructuralBridgeAgentTools | null {
@@ -325,10 +287,8 @@ export function resolveAgentSessionId(agent: StructuralBridgeAgent): string {
 }
 
 export function isEligibleDesktopRootAgent(
-  ctx: DshHostContextLike,
   agents: StructuralBridgeAgentsRegistry,
   agent: StructuralBridgeAgent,
-  log?: LoggerLike,
 ): boolean {
   if (!isRecord(agent) || typeof agent.followup !== 'function' || typeof agent.cancel !== 'function') return false
   const sessionId = resolveAgentSessionId(agent)
@@ -336,14 +296,6 @@ export function isEligibleDesktopRootAgent(
   if (typeof agents.get === 'function' && agent.id && agents.get(agent.id) !== agent) return false
   const header = agent.session?.header
   if (header?.origin === 'subagent') return false
-  if (
-    header?.incognito === true
-    || header?.agentPreset === 'incognito'
-    || (header?.memoryLens !== undefined && header.memoryLens !== 'full' && header.memoryLens !== 'workspace')
-  ) {
-    return false
-  }
-  if (readSessionLensFailClosed(ctx, sessionId, log) === 'incognito') return false
   return true
 }
 
@@ -415,7 +367,6 @@ export interface EligibleDesktopRoot {
 
 export function listEligibleDesktopRoots(
   ctx: DshHostContextLike,
-  log?: LoggerLike,
 ): EligibleDesktopRoot[] {
   const agents = readAgentsRegistry(ctx)
   if (!agents) return []
@@ -423,7 +374,7 @@ export function listEligibleDesktopRoots(
   const eligible: EligibleDesktopRoot[] = []
   for (let i = 0; i < roots.length; i += 1) {
     const agent = roots[i]
-    if (!agent || !isEligibleDesktopRootAgent(ctx, agents, agent, log)) continue
+    if (!agent || !isEligibleDesktopRootAgent(agents, agent)) continue
     const sessionId = resolveAgentSessionId(agent)
     const activity = readSessionActivityScore(agent)
     eligible.push({

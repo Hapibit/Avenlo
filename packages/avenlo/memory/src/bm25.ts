@@ -65,6 +65,38 @@ const HAN_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
 
 const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
 const HAS_MATH_OR_CODE_SYM_RE = /[α-ωΑ-Ω∫∑∏√∞≤≥≠≈]|=>|->|::/u
+const HAS_HAN_RE = /\p{Script_Extensions=Han}/u
+
+function pushSynonymTokens(tokens: WeightedToken[], syn: string, weight: number, isQuery: boolean): void {
+  if (!HAS_HAN_RE.test(syn)) {
+    tokens.push({ term: syn, weight })
+    return
+  }
+  for (const run of syn.match(/\p{Script_Extensions=Han}+/gu) ?? []) {
+    const chars = Array.from(run)
+    if (chars.length === 1) {
+      const ch = chars[0]
+      if (ch !== undefined && !STOP_HAN_CHARS.has(ch)) {
+        tokens.push({ term: `u:${ch}`, weight: weight * (isQuery ? 1.0 : 0.35) })
+      }
+      continue
+    }
+    const bigrams: string[] = []
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      const first = chars[i]
+      const second = chars[i + 1]
+      if (first === undefined || second === undefined) continue
+      if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) continue
+      bigrams.push(`${first}${second}`)
+    }
+    const scale = bigrams.length > 1 ? weight / Math.sqrt(bigrams.length) : weight
+    const uniWeight = scale * (isQuery ? 0.25 : 0.35)
+    for (const ch of chars) {
+      if (!STOP_HAN_CHARS.has(ch)) tokens.push({ term: `u:${ch}`, weight: uniWeight })
+    }
+    for (const bigram of bigrams) tokens.push({ term: bigram, weight: scale })
+  }
+}
 
 function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
   const text = FULLWIDTH_OR_COMPAT_RE.test(rawText) ? rawText.normalize('NFKC') : rawText
@@ -84,7 +116,7 @@ function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
     if (STOP_EN_WORDS.has(lower)) continue
     tokens.push({ term: lower, weight: 1.0 })
     const syn = SYNONYMS[lower]
-    if (syn !== undefined) tokens.push({ term: syn, weight: 0.7 })
+    if (syn !== undefined) pushSynonymTokens(tokens, syn, 0.7, isQuery)
 
     const parts = cleaned
       .replace(/([a-z])([A-Z])/gu, '$1 $2')
@@ -99,7 +131,7 @@ function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
         if (part !== lower) {
           tokens.push({ term: part, weight: 0.85 })
           const partSyn = SYNONYMS[part]
-          if (partSyn !== undefined) tokens.push({ term: partSyn, weight: 0.65 })
+          if (partSyn !== undefined) pushSynonymTokens(tokens, partSyn, 0.65, isQuery)
         }
       }
     }
@@ -137,7 +169,7 @@ function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
       const hanSyns = HAN_SYNONYMS[bigram]
       if (hanSyns !== undefined) {
         for (const syn of hanSyns) {
-          tokens.push({ term: syn, weight: 0.7 })
+          pushSynonymTokens(tokens, syn, 0.7, isQuery)
         }
       }
     }

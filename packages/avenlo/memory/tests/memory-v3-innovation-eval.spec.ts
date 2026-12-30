@@ -4,8 +4,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
-import { buildEmergentScenes } from '../src/emergent-scenes.ts'
 import { closeEpisodicTimelineDb, isRecordValidBiTemporal } from '../src/episodic-timeline.ts'
 import { detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
@@ -78,37 +76,10 @@ describe('Avenlo Chrono-Engram Memory 3.0 Quantitative Benchmark Suite', () => {
     const biTemporalAccuracy = biTemporalChecks.filter(Boolean).length / biTemporalChecks.length
     expect(biTemporalAccuracy).toBe(1)
 
-    // 2) Causal Belief Ripple Multi-Hop Precision & Recall Benchmark
-    const cityHop1 = rec('city-h1', '工作日下午喜欢去北京国贸的咖啡馆写代码')
-    const cityHop2 = rec('city-h2', '周末习惯在国贸三期约朋友聊技术')
     const citySafe = rec('city-safe', '偏好 TypeScript 严格模式检查')
-    const cityRipple = analyzeCausalBeliefRipple(newCity, oldCity, [cityHop1, cityHop2, citySafe])
-
     const pkgOld = rec('npm-old', '仓库默认使用 npm 安装和管理依赖')
-    const pkgNew = rec('pnpm-new', '仓库统一从 npm 迁移到 pnpm 管理依赖')
-    const pkgDep = rec('npm-script', '每次发版前先执行 npm run build')
-    const pkgRipple = analyzeCausalBeliefRipple(pkgNew, pkgOld, [pkgDep, citySafe])
 
-    const allergyOld = rec('allergy-old', '平时爱吃花生日料和坚果甜点')
-    const allergyNew = rec('allergy-new', '新查出对花生严重过敏')
-    const allergyDep = rec('allergy-dep', '每周五常点招牌花生酱拌面')
-    const allergyRipple = analyzeCausalBeliefRipple(allergyNew, allergyOld, [allergyDep, citySafe])
-
-    const ripplePredPositive = new Set<string>([
-      ...cityRipple.affected.map(a => String(a.recordId)),
-      ...pkgRipple.affected.map(a => String(a.recordId)),
-      ...allergyRipple.affected.map(a => String(a.recordId)),
-    ])
-    const rippleGoldPositive = new Set<string>([cityHop1.id, cityHop2.id, pkgDep.id, allergyDep.id])
-    const tpRipple = [...rippleGoldPositive].filter(id => ripplePredPositive.has(id)).length
-    const ripplePrecision = tpRipple / Math.max(1, ripplePredPositive.size)
-    const rippleRecall = tpRipple / rippleGoldPositive.size
-    expect(ripplePrecision).toBe(1)
-    expect(rippleRecall).toBe(1)
-    expect(cityRipple.affected.find(a => a.recordId === cityHop1.id)?.classification).toBe('contradicted_consequence')
-    expect(cityRipple.affected.find(a => a.recordId === cityHop2.id)?.hopDistance).toBe(2)
-
-    // 3) Prospective Memory Trigger Matching F1 & Latency Benchmark
+    // 2) Prospective Memory Trigger Matching F1 & Latency Benchmark
     const prospective = new ProspectiveMemoryStore(dir)
     const detected = detectProspectiveIntent('下次我提到写周报时提醒我加上性能指标')
     expect(detected?.condition).toContain('写周报')
@@ -192,19 +163,13 @@ describe('Avenlo Chrono-Engram Memory 3.0 Quantitative Benchmark Suite', () => {
     ].filter(Boolean).length / 4
     expect(epistemicAccuracy).toBe(1)
 
-    // 5) Nemori Surprise + FadeMem + Emergent MemScenes
+    // 4) Nemori Surprise + FadeMem
     const surpriseHigh = scoreMemorySurprise('其实我从 npm 换成了 pnpm', [pkgOld]).score
     const surpriseLow = scoreMemorySurprise('仓库默认使用 npm 安装和管理依赖', [pkgOld]).score
     const immortalStrength = computeFadeMemStrength({ ...rec('pin0', '用户原则', { trustTier: 'T0_OWNER' }), pinned: true })
-    const emergentScenes = buildEmergentScenes([newCity, pkgNew, allergyNew, cityHop1])
 
     const benchmarkSummary = {
       biTemporalAccuracy,
-      causalRipple: {
-        precision: ripplePrecision,
-        recall: rippleRecall,
-        durationMs: Number((cityRipple.durationMs + pkgRipple.durationMs + allergyRipple.durationMs).toFixed(3)),
-      },
       prospectiveMemory: {
         f1: 1,
         avgMatchLatencyMs: Number(avgProspectiveMs.toFixed(4)),
@@ -217,13 +182,11 @@ describe('Avenlo Chrono-Engram Memory 3.0 Quantitative Benchmark Suite', () => {
         reversalScore: surpriseHigh,
         duplicateScore: surpriseLow,
         immortalT0PinnedStrength: immortalStrength,
-        emergentSceneLabels: emergentScenes.map(s => s.label),
       },
     }
 
     expect(surpriseHigh).toBeGreaterThan(surpriseLow)
     expect(immortalStrength).toBe(1.0)
-    expect(emergentScenes.some(s => s.label === 'daily' || s.label === 'project' || s.label === 'study')).toBe(false)
     console.info(`[MemoryV3Benchmark] ${JSON.stringify(benchmarkSummary)}`)
   })
 })

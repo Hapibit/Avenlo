@@ -205,27 +205,7 @@ export class EventDrivenWakeupController {
 
 const WAKEUP_RECHECK_INTERVAL_MS = 60_000
 
-/** Race `promise` against `signal` aborting so hung auxiliary streams cannot stall callers forever. */
-export function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    const reason: unknown = signal.reason
-    return Promise.reject(reason instanceof Error ? reason : new Error('aborted', { cause: reason }))
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      const reason: unknown = signal.reason
-      reject(reason instanceof Error ? reason : new Error('aborted', { cause: reason }))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    void promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error), { cause: error }))
-      },
-    )
-  })
-}
+export { raceWithAbort } from './shared.ts'
 
 /** 计算主动开聊引擎下次有意义的事件驱动唤醒时刻（`null` 表示无需唤醒）。 */
 export function computeProactiveWakeupAt(params: {

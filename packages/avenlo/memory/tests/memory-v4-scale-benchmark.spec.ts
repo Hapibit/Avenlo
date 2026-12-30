@@ -6,8 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { AssociativeGraphIndex, consolidateEpisodicCluster, packMemoryContextByBudget } from '../src/associative-consolidation.ts'
-import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
+import { AssociativeGraphIndex, consolidateEpisodicCluster } from '../src/associative-consolidation.ts'
 import { closeEpisodicTimelineDb, EpisodicTimelineStore, getEpisodicDbPoolStats, isRecordValidBiTemporal } from '../src/episodic-timeline.ts'
 import {
   applyReuseReinforcement,
@@ -173,15 +172,11 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
     const recAllergy = makeRecord('assoc-target', '我对花生和坚果严重过敏，外出聚餐火锅绝对忌口红油花生酱', {
       domain: 'daily', tier: 'long_term', reusableKind: 'constraint',
     })
-    const recOldCity = makeRecord('rip-old-city', '长期居住在北京朝阳区上班', {
-      status: 'superseded', supersededAt: '2026-05-15T00:00:00.000Z', validTo: '2026-05-15T00:00:00.000Z',
-    })
     const recNewCity = makeRecord('rip-new-city', '已经永久搬迁到上海徐汇工作生活')
-    const recCityHabit = makeRecord('rip-bj-cafe', '工作日下午固定去北京国贸咖啡馆开会')
     const recIsolated = makeRecord('other-ws-secret', '绝密跨工作区内部数据不要泄露', {
       scope: { kind: 'workspace', workspaceId: WorkspaceId('ws-v4-other') },
     })
-    records10k.push(recGather, recAllergy, recOldCity, recNewCity, recCityHabit, recIsolated)
+    records10k.push(recGather, recAllergy, recNewCity, recIsolated)
 
     seedCoreMemoryDoc(dir, { format: 2, drafts: [], records: records10k, approvals: [], evolutions: [], cautious: false })
     const store10k = await MemoryStore.open(dir)
@@ -199,15 +194,8 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
     const searchRes = store10k.ownerOverview('all', 0, 0, 0, 0, { text: '上海徐汇', source: 'all' })
     const cachedSearchMs = performance.now() - searchStart
     expect(searchRes.approved.some(r => r.id === recNewCity.id)).toBe(true)
-
-    analyzeCausalBeliefRipple(recNewCity, recOldCity, records10k)
-    const rippleStart = performance.now()
-    const rippleReport = analyzeCausalBeliefRipple(recNewCity, recOldCity, records10k)
-    const rippleMs = performance.now() - rippleStart
-    expect(rippleReport.proposals.some(p => p.targetRecordId === recCityHabit.id)).toBe(true)
     expect(cachedOverviewMs).toBeLessThan(5)
     expect(cachedSearchMs).toBeLessThan(5)
-    expect(rippleMs).toBeLessThan(5)
 
     // 0-LLM Spreading Activation: query "周末朋友聚会点什么菜" has 0 overlap with "花生/坚果/过敏"
     const graphIndex = new AssociativeGraphIndex()
@@ -222,19 +210,12 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
     const rescuedAllergy = spreadingHits.some(hit => hit.recordId === recAllergy.id)
     expect(rescuedAllergy).toBe(true)
 
-    // Episodic->Semantic clustering preserving sourceIds & zero-redundancy budget packing
+    // Episodic->Semantic clustering preserving sourceIds
     const ep1 = makeRecord('ep-c1', '发布前务必运行 pnpm run verify-client-ui-i18n 验证双语字典')
     const ep2 = makeRecord('ep-c2', '发布前务必运行 pnpm run verify-client-ui-i18n 验证双语字典并检查构建')
     const clusters = consolidateEpisodicCluster([ep1, ep2])
     expect(clusters).toHaveLength(1)
     expect(clusters[0]?.sourceIds).toEqual(expect.arrayContaining([ep1.id, ep2.id]))
-    const packed = packMemoryContextByBudget([
-      { record: ep1, score: 1.0 },
-      { record: ep2, score: 0.99 },
-      { record: recAllergy, score: 0.9 },
-    ], { maxChars: 130 })
-    expect(packed.some(p => p.record.id === recAllergy.id)).toBe(true)
-    expect(packed.filter(p => p.record.id === ep1.id || p.record.id === ep2.id)).toHaveLength(1)
 
     // -------------------------------------------------------------------------
     // 3) 2,000 Tombstones inverted lookup (< 1ms) + bidirectional scope guard + 0 plaintext leak
@@ -402,7 +383,6 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
       episodicSpeedupX: episodicSpeedup,
       cachedOverview10kMs: Number(cachedOverviewMs.toFixed(3)),
       cachedSearch10kMs: Number(cachedSearchMs.toFixed(3)),
-      ripple10kMs: Number(rippleMs.toFixed(3)),
       spreadingActivationRescuedAllergy: rescuedAllergy,
       tombstone2kLookupMs: Number(tombLookupMs.toFixed(4)),
       plaintextLeaks: plaintextLeak ? 1 : 0,

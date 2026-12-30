@@ -63,7 +63,6 @@ import {
   localDay,
   pickDefined,
   raceAbortSignal,
-  readMemorySessionLens,
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
@@ -332,10 +331,7 @@ export class CompanionLifeScheduler {
     if (this.isInactive()) return
     if (this.suppressedConfigError !== undefined) {
       const { autoScheduleSessionId } = normalizeAutoScheduleSettings(this.store.lifeSettings())
-      const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-        ?? (createdAgent !== undefined && readMemorySessionLens(this.ctx, createdAgent.session.id) !== 'incognito'
-          ? createdAgent
-          : undefined)
+      const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId) ?? createdAgent
       const currentBaseModelKey = readSilentModelKey(this.ctx, preferredAgent)
       if (currentBaseModelKey !== stripAuxiliaryFromSilentModelKey(this.suppressedConfigError.modelKey)) {
         this.suppressedConfigError = undefined
@@ -365,7 +361,7 @@ export class CompanionLifeScheduler {
   }
 
   private selectAutoRoot(options?: { readonly requireIdle?: boolean; readonly expectedAgent?: Agent }): Agent | undefined {
-    const roots = this.liveRoots().filter(root => readMemorySessionLens(this.ctx, root.session.id) !== 'incognito')
+    const roots = this.liveRoots()
     if (roots.length === 0) return undefined
     if (options?.expectedAgent !== undefined) {
       return roots.includes(options.expectedAgent) ? options.expectedAgent : undefined
@@ -454,7 +450,7 @@ export class CompanionLifeScheduler {
   private resolvePreferredAgent(autoScheduleSessionId: string | null): Agent | undefined {
     if (autoScheduleSessionId !== null) {
       const bound = this.findLiveRoot(autoScheduleSessionId)
-      if (bound !== undefined && readMemorySessionLens(this.ctx, bound.session.id) !== 'incognito') return bound
+      if (bound !== undefined) return bound
     }
     return this.selectAutoRoot({ requireIdle: true }) ?? this.selectAutoRoot({ requireIdle: false })
   }
@@ -729,7 +725,6 @@ export class CompanionLifeScheduler {
           modelId: probed.modelId,
           hasReasoningCapability: probed.hasReasoningCapability,
           reasoningEfforts: probed.reasoningEfforts,
-          lens: readMemorySessionLens(this.ctx, targetSessionId),
           estimatedTokens: DEFAULT_DREAM_ESTIMATED_TOKENS,
           nowMs: permitNow,
         })

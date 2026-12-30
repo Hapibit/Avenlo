@@ -1,41 +1,4 @@
-/* Editorial Hairline Studio styles for Growth Evolution Hub Bar and Growth Auto-Evolution Controls. */
-
-.hubCard {
-  box-sizing: border-box;
-  container-type: inline-size;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 18px 20px;
-  border: 0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l2));
-  border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--avenlo-card-shadow);
-  min-width: 0;
-}
-
-.hubCard[data-compact="true"] {
-  padding: 14px;
-  border-radius: var(--dsw-radius-lg);
-  gap: 12px;
-}
-
-.hubHeader {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 16px;
-  min-width: 0;
-}
-
-.hubTitleGroup {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  flex: 1 1 220px;
-  min-width: 0;
-}
+/* Editorial Hairline Studio styles for Growth Auto-Evolution Controls and Memory Evolution Log headers. */
 
 .logHeader {
   display: flex;
@@ -77,28 +40,10 @@
   line-height: 1.55;
 }
 
-.hubActions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  flex: none;
-}
-
 .hubPrimaryBtn {
   border-radius: var(--dsw-radius-md);
   box-shadow: none;
   white-space: nowrap;
-}
-
-.hubTelemetryStrip {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 10px 0;
-  border-block: 0.5px solid var(--dsw-alias-border-l1);
-  font-variant-numeric: tabular-nums;
-  min-width: 0;
 }
 
 .turnProgress {
@@ -115,15 +60,6 @@
 .turnProgress::-webkit-progress-bar { background: var(--avenlo-meter-track); }
 .turnProgress::-webkit-progress-value { background: var(--dsw-alias-state-business-primary); }
 .turnProgress::-moz-progress-bar { background: var(--dsw-alias-state-business-primary); }
-
-.hubTelemetryRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  min-width: 0;
-}
 
 .statusReadout {
   display: inline-flex;
@@ -161,70 +97,6 @@
   font-size: 12.5px;
   line-height: 1.55;
   overflow-wrap: anywhere;
-}
-
-.hubPreviewBlock {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-
-.hubPreviewHeading {
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
-}
-
-.hubPreviewList {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-.hubPreviewItem {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 9px 0;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
-  min-width: 0;
-}
-
-.hubPreviewItem:last-child {
-  padding-bottom: 0;
-  border-bottom: 0;
-}
-
-.hubPreviewItem[data-pinned="true"] {
-  padding-inline-start: 10px;
-}
-
-.hubPreviewItem[data-pinned="true"]::before {
-  content: '';
-  position: absolute;
-  inset-inline-start: 0;
-  inset-block: 11px 3px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--dsw-alias-state-business-primary);
-}
-
-.hubPreviewText {
-  margin: 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 13.5px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.hubPreviewItem[data-enabled="false"] .hubPreviewText {
-  color: var(--dsw-alias-label-tertiary);
 }
 
 .metaLine {
@@ -266,27 +138,6 @@
 .pinnedBadge {
   color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 72%, var(--dsw-alias-label-primary));
   font-weight: 500;
-}
-
-.hubMoreLink {
-  align-self: flex-start;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--dsw-alias-link);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1.45;
-  cursor: pointer;
-}
-
-.hubMoreText,
-.hubEmptyHint {
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12.5px;
-  line-height: 1.6;
 }
 
 .evolutionsStack {
@@ -456,18 +307,12 @@
   color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 74%, var(--dsw-alias-label-primary));
 }
 
-.cadenceInput:focus-visible,
-.hubMoreLink:focus-visible {
+.cadenceInput:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .hubMoreLink:hover {
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-
   .dangerGhostBtn:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover-danger);
     color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 82%, var(--dsw-alias-label-primary));
@@ -475,19 +320,16 @@
 }
 
 @media (pointer: coarse) {
-  .cadenceInput,
-  .hubMoreLink {
+  .cadenceInput {
     min-height: 36px;
   }
 }
 
 @container (max-width: 520px) {
-  .hubActions,
   .controlActionGroup {
     width: 100%;
   }
 
-  .hubTelemetryRow,
   .cadenceRow,
   .controlActionRow {
     align-items: flex-start;
@@ -585,7 +427,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hubMoreLink,
   .maintenanceFold,
   .maintenanceSummary,
   .maintenanceSummary::after {

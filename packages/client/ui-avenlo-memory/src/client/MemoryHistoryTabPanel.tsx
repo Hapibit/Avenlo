@@ -17,7 +17,7 @@ import type {
   MemoryRecord,
 } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { MemoryEvolutionsTabPanel } from './GrowthEvolutionHubBar.tsx'
+import { MemoryEvolutionCard } from './MemoryEvolutionCard.tsx'
 import type { NS } from './locales.ts'
 import { formatMemoryTime } from './MemoryRecordRow.tsx'
 import {
@@ -26,7 +26,7 @@ import {
   HISTORY_STATUS_LABELS,
   Pagination,
 } from './memory-entry-parts.tsx'
-import type { CompanionSettingsActions, MemoryPageView } from './types.ts'
+import type { MemoryPageView } from './types.ts'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 import evo from './GrowthEvolution.module.css'
@@ -60,8 +60,6 @@ export interface MemoryHistoryTabPanelProps {
   readonly confirmContextKey: string
   readonly evolutionRecordById: ReadonlyMap<MemoryId, MemoryRecord>
   readonly hasRollbackCausalClosure: boolean
-  readonly companionActions?: CompanionSettingsActions
-  readonly canManageGrowth: boolean
   readonly onSearchInputChange: React.ChangeEventHandler<HTMLInputElement>
   readonly onRequestReviewClick: () => void
   readonly onVerifyLedgerClick: () => void
@@ -78,8 +76,6 @@ export interface MemoryHistoryTabPanelProps {
   readonly onRequestObsoleteClick: (event: React.MouseEvent<HTMLButtonElement>) => void
   readonly onUndoEvolution: (id: string) => void
   readonly onRollbackCausalClosure: (targetId: string) => void
-  readonly onEvolved: () => void
-  readonly onManageGrowth: () => void
 }
 
 /** Render the Memory History tab (changes timeline + evolutions sub-panel + review/ledger tools). */
@@ -105,8 +101,6 @@ export function MemoryHistoryTabPanel({
   confirmContextKey,
   evolutionRecordById,
   hasRollbackCausalClosure,
-  companionActions,
-  canManageGrowth,
   onSearchInputChange,
   onRequestReviewClick,
   onVerifyLedgerClick,
@@ -123,10 +117,8 @@ export function MemoryHistoryTabPanel({
   onRequestObsoleteClick,
   onUndoEvolution,
   onRollbackCausalClosure,
-  onEvolved,
-  onManageGrowth,
 }: MemoryHistoryTabPanelProps): React.JSX.Element {
-  if (!owner && data.persona === undefined && data.historyTotal === 0 && data.evolutionTotal === 0 && !historyFiltered) {
+  if (!owner && data.historyTotal === 0 && data.evolutionTotal === 0 && !historyFiltered) {
     return (
       <div className={management.emptyState}>
         <p className={management.emptyTitle}>{t('emptyHistory')}</p>
@@ -354,32 +346,63 @@ export function MemoryHistoryTabPanel({
           </div>
         )
         : (
-          <MemoryEvolutionsTabPanel
-            panelId={`${tabId}-evolutions-panel`}
-            tabLabelId={`${tabId}-evolutions`}
-            page={page}
-            {...(data.persona === undefined ? {} : { persona: data.persona })}
-            evolutions={data.evolutions}
-            evolutionTotal={data.evolutionTotal}
-            evolutionPage={data.evolutionPage}
-            evolutionPages={data.evolutionPages}
-            evolutionRecordById={evolutionRecordById}
-            historyFiltered={historyFiltered}
-            ready={ready}
-            confirmContextKey={confirmContextKey}
-            t={t}
-            onClearFilters={onClearFilters}
-            onEvolutionPage={onEvolutionPage}
-            onUndo={onUndoEvolution}
-            {...(hasRollbackCausalClosure ? { onRollbackCausalClosure } : {})}
-            {...(companionActions === undefined ? {} : { companionActions })}
-            {...(reviewSessionId === undefined ? {} : { sessionId: reviewSessionId })}
-            onEvolved={onEvolved}
-            {...(canManageGrowth ? { onManageGrowth } : {})}
-            filterMeta={filterMeta}
-            maintenanceTools={evolutionMaintenanceTools}
-            maintenanceOpen={maintenanceOpen}
-          />
+          <div
+            role="tabpanel"
+            id={`${tabId}-evolutions-panel`}
+            aria-labelledby={`${tabId}-evolutions`}
+            className={evo.evolutionsStack}
+          >
+            {filterMeta}
+            <section
+              className={`${css.memorySection} ${page ? css.sheetSection : ''}`}
+              aria-label={t('growthHubLogDividerHeading')}
+            >
+              <div className={evo.logHeader}>
+                <div className={evo.hubTitleRow}>
+                  <h3 className={evo.hubTitle}>{t('growthHubLogDividerHeading')}</h3>
+                  {data.evolutionTotal > 0 && <span className={evo.hubCount}>{data.evolutionTotal}</span>}
+                </div>
+                <p className={evo.hubSubtitle}>{t('growthHubLogDividerHint')}</p>
+              </div>
+              {data.evolutions.length === 0 ? (
+                historyFiltered
+                  ? <FilteredEmpty t={t} onClear={onClearFilters} />
+                  : (
+                    <div className={css.historyEmpty}>
+                      <IconClockOutlineRegular size={26} />
+                      <p className={management.emptyTitle}>{t('evolutionsEmpty')}</p>
+                      <p className={management.emptyHint}>{t('emptyHistoryHint')}</p>
+                    </div>
+                  )
+              ) : (
+                <ul className={`${css.list} ${management.timeline}`}>
+                  {data.evolutions.map(entry => (
+                    <MemoryEvolutionCard
+                      key={entry.id}
+                      entry={entry}
+                      recordById={evolutionRecordById}
+                      t={t}
+                      ready={ready}
+                      confirmContextKey={confirmContextKey}
+                      onUndo={onUndoEvolution}
+                      {...(hasRollbackCausalClosure ? { onRollbackCausalClosure } : {})}
+                    />
+                  ))}
+                </ul>
+              )}
+              <Pagination label={t('evolutions')} page={data.evolutionPage} pages={data.evolutionPages} onPage={onEvolutionPage} t={t} />
+            </section>
+            {evolutionMaintenanceTools !== null && (
+              <details
+                className={evo.maintenanceFold}
+                open={maintenanceOpen || undefined}
+                data-avenlo-evolution-maintenance=""
+              >
+                <summary className={evo.maintenanceSummary}>{t('growthHubMaintenanceSummary')}</summary>
+                <div className={evo.maintenanceBody}>{evolutionMaintenanceTools}</div>
+              </details>
+            )}
+          </div>
         )}
     </div>
   )

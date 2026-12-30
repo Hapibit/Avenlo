@@ -101,7 +101,6 @@ function createMockDesktopAgent(opts: {
   readonly title?: string
   readonly cwd?: string
   readonly origin?: string
-  readonly incognito?: boolean
   readonly lastActiveAtMs?: number
   readonly initialStatus?: 'idle' | 'running'
   readonly withInbox?: boolean
@@ -171,7 +170,6 @@ function createMockDesktopAgent(opts: {
         createdAt: opts.lastActiveAtMs ?? 1_000,
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
         ...(opts.origin ? { origin: opts.origin } : {}),
-        ...(opts.incognito ? { incognito: true } : {}),
       },
       get seq() {
         return events.length
@@ -382,8 +380,6 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     readonly mode?: QqOwnerAgentMode
     readonly preferredSessionId?: string | null
     readonly agents?: readonly StructuralBridgeAgent[]
-    readonly incognitoSessionIds?: readonly string[]
-    readonly throwingLensSessionIds?: readonly string[]
     readonly slowNoticeMs?: number
     readonly taskTimeoutMs?: number
     readonly silent?: boolean
@@ -420,20 +416,10 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
       roots: () => liveAgents,
       get: (id: string) => liveAgents.find(a => a.id === id),
     }
-    const incognitoSet = new Set(opts.incognitoSessionIds ?? [])
-    const throwingSet = new Set(opts.throwingLensSessionIds ?? [])
     const ctx: DshHostContextLike = {
       avenloCoreDb: db,
       get(key: string) {
         if (key === 'agents') return agentsRegistry
-        if (key === 'avenloMemoryContext') {
-          return {
-            getSessionLens(sessionId: string) {
-              if (throwingSet.has(sessionId)) throw new Error('lens db locked')
-              return incognitoSet.has(sessionId) ? 'incognito' : 'full'
-            },
-          }
-        }
         return undefined
       },
     }
@@ -508,20 +494,15 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(root.followups).toHaveLength(0)
   })
 
-  it('filters out subagent, avenlo-skydive-*, and incognito (including fail-closed lens error) sessions and handles empty desktop cleanly', async () => {
+  it('filters out subagent and avenlo-skydive-* sessions and handles empty desktop cleanly', async () => {
     const subagent = createMockDesktopAgent({ id: 'sess-sub', origin: 'subagent' })
     const skydive = createMockDesktopAgent({ id: 'avenlo-skydive-1234', title: 'Skydive' })
-    const incognitoHeader = createMockDesktopAgent({ id: 'sess-incog-header', incognito: true })
-    const incognitoLens = createMockDesktopAgent({ id: 'sess-incog-lens' })
-    const brokenLens = createMockDesktopAgent({ id: 'sess-broken-lens' })
     const realOld = createMockDesktopAgent({ id: 'sess-old', title: '旧会话', lastActiveAtMs: 1_000 })
     const realNew = createMockDesktopAgent({ id: 'sess-new', cwd: 'D:\\project\\Avenlo', lastActiveAtMs: 9_000 })
 
     const h = setupHarness({
       mode: 'explicit',
-      agents: [subagent.agent, skydive.agent, incognitoHeader.agent, incognitoLens.agent, brokenLens.agent, realOld.agent, realNew.agent],
-      incognitoSessionIds: ['sess-incog-lens'],
-      throwingLensSessionIds: ['sess-broken-lens'],
+      agents: [subagent.agent, skydive.agent, realOld.agent, realNew.agent],
     })
 
     const sessions = h.bridge.listAvailableSessions()
@@ -565,7 +546,7 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     if (out2.handled) await out2.completion
 
     // No eligible desktop sessions -> honest friendly reply
-    const hEmpty = setupHarness({ mode: 'explicit', agents: [subagent.agent, skydive.agent, incognitoLens.agent], incognitoSessionIds: ['sess-incog-lens'] })
+    const hEmpty = setupHarness({ mode: 'explicit', agents: [subagent.agent, skydive.agent] })
     const emptyMsg = makeOwnerDmMsg('/do 帮我查日志')
     const emptyPrincipal = resolveQqTurnPrincipal({ messages: [emptyMsg], verifiedOwnerQqId: hEmpty.ownerQq })
     const emptyRes = await hEmpty.bridge.tryHandleOwnerBatch([emptyMsg], emptyPrincipal)

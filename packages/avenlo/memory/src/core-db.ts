@@ -353,7 +353,7 @@ function openFreshPooledHandle(
     coreDbCounters.handleMisses += 1
     coreDbCounters.totalOpens += 1
     coreDbPool.set(key, handle)
-    bumpLocalWriteSeq(key)
+    if (mode !== 'readonly') bumpLocalWriteSeq(key)
     scheduleIdleClose(handle, idleCloseMs)
     return handle
   } catch (error: unknown) {
@@ -501,7 +501,6 @@ export class AvenloCoreDbService {
     if (handle === undefined) {
       throw openError instanceof Error ? openError : new Error(`avenlo-core-db: failed to open ${this.dbPath}`)
     }
-    bumpLocalWriteSeq(handle.key)
     return handle.db
   }
 
@@ -517,7 +516,6 @@ export class AvenloCoreDbService {
     if (handle === undefined) {
       throw openError instanceof Error ? openError : new Error(`avenlo-core-db: failed to open ${this.dbPath}`)
     }
-    bumpLocalWriteSeq(handle.key)
     return prepareCached(handle, sql)
   }
 

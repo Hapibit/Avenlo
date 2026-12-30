@@ -181,7 +181,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     | { readonly kind: 'pinned_unavailable'; readonly preferredSessionId: string; readonly available: readonly EligibleDesktopRoot[] }
 
   const resolveTargetAgent = (): TargetResolution => {
-    const eligible = listEligibleDesktopRoots(deps.ctx, deps.log)
+    const eligible = listEligibleDesktopRoots(deps.ctx)
     if (eligible.length === 0) return { kind: 'none_open' }
     const preferred = deps.getPreferredSessionId()?.trim() || null
     if (preferred) {
@@ -793,7 +793,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     },
 
     listAvailableSessions(): QqAgentSessionOption[] {
-      return listEligibleDesktopRoots(deps.ctx, deps.log).map(item => ({ id: item.sessionId, label: item.label }))
+      return listEligibleDesktopRoots(deps.ctx).map(item => ({ id: item.sessionId, label: item.label }))
     },
 
     async cancelOwnerAgentTask(): Promise<QqOwnerAgentCancelReceipt> {

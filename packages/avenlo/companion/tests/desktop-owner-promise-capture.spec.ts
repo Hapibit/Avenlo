@@ -353,7 +353,7 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
     ]))
   })
 
-  it('blocks false positives, incognito & workspace lenses, silent mode, promiseEnabled=false, and non-desktop/subagent sources', async () => {
+  it('blocks false positives, silent mode, promiseEnabled=false, and non-desktop/subagent sources', async () => {
     const home = await makeTempHome('avenlo-desktop-promise-guards-')
     vi.stubEnv('DSH_HOME', home)
     const today = localDay()
@@ -364,18 +364,9 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
     await ctx.plugin(PluginState)
     await ctx.plugin(companion)
     ctx.llm.registerAdapter(['mock'], new RecordingChatAdapter())
-    ctx.reflect.provide('avenloMemoryContext', {
-      getSessionLens: (sessionId: string) => {
-        if (sessionId === 'incognito-root') return 'incognito'
-        if (sessionId === 'workspace-root') return 'workspace'
-        return 'full'
-      },
-    })
 
     await mountAgentLoopTestHarness(ctx)
     const normalRoot = await createChatRootAgent(ctx, SessionId('normal-root'), { provider: 'mock', model: 'mock' })
-    const incognitoRoot = await createChatRootAgent(ctx, SessionId('incognito-root'), { provider: 'mock', model: 'mock' })
-    const workspaceRoot = await createChatRootAgent(ctx, SessionId('workspace-root'), { provider: 'mock', model: 'mock' })
     const subHandle = await ctx.agents.create({
       sessionId: SessionId('sub-child-1'),
       agentOptions: { provider: 'mock', model: 'mock' },
@@ -400,19 +391,7 @@ describe('Desktop Honeycomb & cross-surface owner promise auto-capture (L4)', ()
     await send(normalRoot, '```ts\n// 我答应你明天重构\nconst a = 1\n```')
     await send(normalRoot, '说好了！')
 
-    // 2. Incognito & workspace-isolated sessions MUST NOT leak global cross-surface promises
-    await send(incognitoRoot, '我答应你无痕会话里明天早睡')
-    expect(await ctx.avenloCompanion.recordOwnerChatPromise?.({
-      sessionId: 'incognito-root',
-      text: '我答应你无痕直调也不应落盘',
-    })).toBe(false)
-    await send(workspaceRoot, '我答应你工作区隔离会话里明天早睡')
-    expect(await ctx.avenloCompanion.recordOwnerChatPromise?.({
-      sessionId: 'workspace-root',
-      text: '我答应你工作区隔离直调也不应落盘',
-    })).toBe(false)
-
-    // 3. Non-desktop / non-human / subagent sources
+    // 2. Non-desktop / non-human / subagent sources
     const qqBridgeSource: { readonly kind: 'user'; readonly origin: 'avenlo-qq-owner'; readonly qqMessageId: string } = {
       kind: 'user',
       origin: 'avenlo-qq-owner',

@@ -54,12 +54,35 @@ export function sameSource(first: MemorySource, second: MemorySource): boolean {
  */
 export function formatRecentContextText(notes: readonly RecentNote[]): string {
   if (notes.length === 0) return ''
-  return `<recent_memory>\n${safeXmlJson(notes.map(note => ({ at: note.at.slice(0, 16), text: note.text })))}\n</recent_memory>`
+  return `<recent_memory>\n${safeXmlJson(notes.map(note => ({ at: note.at.slice(0, 10), text: note.text })))}\n</recent_memory>`
 }
 
 /**
- * 渲染当前会话可见的 `<recent_memory>` 投影，自动剔除当前表面窗口内重复来源与被排除领域的条目。
- * @param params - 近期要点渲染参数（含已裁剪要点、活跃记录查找、会话可见序号与字节预算）。
+ * 从已渲染的 `<core_memory>` XML 块提取所有条目正文集合，供 `<recent_memory>` 去重排除。
+ * @param coreText - `<core_memory>` 渲染文本（可包含附带 `<memory_index>`）。
+ * @returns 去空白后的核心记忆正文集合。
+ */
+export function extractCoreMemoryTexts(coreText: string): Set<string> {
+  const texts = new Set<string>()
+  const jsonText = /<core_memory>\s*([\s\S]*?)\s*<\/core_memory>/u.exec(coreText)?.[1]?.trim()
+  if (jsonText === undefined || jsonText.length === 0) return texts
+  try {
+    const parsed: unknown = JSON.parse(jsonText)
+    if (!Array.isArray(parsed)) return texts
+    for (const entry of parsed) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const text = (entry as { readonly text?: unknown }).text
+      if (typeof text === 'string' && text.trim().length > 0) texts.add(text.trim())
+    }
+  } catch {
+    return texts
+  }
+  return texts
+}
+
+/**
+ * 渲染当前会话可见的 `<recent_memory>` 投影，自动剔除当前表面窗口内重复来源、已渲染核心事实与被排除领域的条目。
+ * @param params - 近期要点渲染参数（含已裁剪要点、活跃记录查找、会话可见序号、已渲染核心排除集与字节预算）。
  * @returns 有界的 `<recent_memory>` 文本块；为空时返回空字符串。
  */
 export function renderRecentContext(params: {
@@ -70,17 +93,25 @@ export function renderRecentContext(params: {
   readonly view: MemoryView
   readonly maxBytes?: number | undefined
   readonly excludeDomains?: readonly MemoryDomain[] | undefined
+  readonly excludeTexts?: ReadonlySet<string> | undefined
 }): string {
-  const { boundedNotes, getActiveRecord, sessionId, visible, view, maxBytes, excludeDomains } = params
-  if (view.lens === 'incognito') return ''
+  const { boundedNotes, getActiveRecord, sessionId, visible, view, maxBytes, excludeDomains, excludeTexts } = params
   if (maxBytes !== undefined && maxBytes <= 0) return ''
   const excludeSet = excludeDomains !== undefined && excludeDomains.length > 0
     ? new Set<MemoryDomain>(excludeDomains)
     : undefined
+  const excludeNormalized = excludeTexts !== undefined && excludeTexts.size > 0
+    ? new Set<string>([...excludeTexts].map(text => normalized(text)).filter(Boolean))
+    : undefined
   const filtered = boundedNotes.filter((note) => {
     if (note.sharing === 'session' && note.source.sessionId !== sessionId) return false
-    if (view.lens === 'workspace' && note.sharing !== 'session' && note.workspaceId === undefined) return false
     if (note.workspaceId !== undefined && note.workspaceId !== view.workspaceId) return false
+    if (excludeTexts !== undefined && excludeTexts.size > 0) {
+      const trimmedNote = note.text.trim()
+      if (excludeTexts.has(trimmedNote) || (excludeNormalized !== undefined && excludeNormalized.has(normalized(note.text)))) {
+        return false
+      }
+    }
     if (!(note.memoryIds ?? []).every((id) => {
       const row = getActiveRecord(id)
       if (row === undefined || !recordVisible(row, view)) return false
@@ -158,11 +189,10 @@ export function buildPetDigestSnapshot(params: {
   readonly memories: MemoryDocument
   readonly preferences: readonly MemoryPreference[]
   readonly unconsolidatedCues?: readonly MemoryCue[] | undefined
-  readonly isIncognitoSession?: ((sessionId: SessionId) => boolean) | undefined
   readonly now?: number | undefined
   readonly options?: MemoryPetDigestOptions | undefined
 }): { readonly items: readonly MemoryPetDigestItem[]; readonly nextStaleAt: number } {
-  const { approvedRecords, memories, preferences, unconsolidatedCues, isIncognitoSession, now = Date.now(), options } = params
+  const { approvedRecords, memories, preferences, unconsolidatedCues, now = Date.now(), options } = params
   const safeNow = Number.isFinite(now) ? now : Date.now()
   const rawMax = options?.maxItems
   const maxItems = rawMax !== undefined && Number.isFinite(rawMax)
@@ -228,7 +258,6 @@ export function buildPetDigestSnapshot(params: {
     const blockedRecords = memories.records.filter(row => row.status !== 'active' || row.scope.kind !== 'global')
     const pendingDrafts = memories.drafts
     for (const cue of unconsolidatedCues) {
-      if (isIncognitoSession?.(cue.sessionId) === true) continue
       if (cue.kind !== 'promise' && cue.kind !== 'blocker') continue
       if (cue.kind === 'blocker' && (isProjectMemoryText(cue.snippet) || isStudyMemoryText(cue.snippet))) continue
       const cueMs = Date.parse(cue.at)

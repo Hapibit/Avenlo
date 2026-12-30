@@ -29,11 +29,6 @@ import {
   type SqlDatabaseLike,
   type WebSocketLike,
 } from '../src/runtime.ts'
-import {
-  isEligibleDesktopRootAgent,
-  listEligibleDesktopRoots,
-  type StructuralBridgeAgent,
-} from '../src/qq-agent-bridge-helpers.ts'
 
 function createMemDb(): { readonly raw: DatabaseSync; readonly db: SqlDatabaseLike } {
   const raw = new DatabaseSync(':memory:')
@@ -889,70 +884,6 @@ describe('W3 P0/P1 QQ hardening regressions', () => {
     } finally {
       raw.close()
     }
-  })
-
-  it('P1 #6: readSessionLensFailClosed fails closed to incognito on unexpected lens values and unknown header.memoryLens', () => {
-    const makeAgent = (id: string, memoryLens?: string): StructuralBridgeAgent => ({
-      id,
-      session: {
-        id,
-        header: {
-          id,
-          ...(memoryLens !== undefined ? { memoryLens } : {}),
-        },
-      },
-      followup: () => {},
-      cancel: () => {},
-    })
-
-    const lensBySession = new Map<string, unknown>([
-      ['sess-full', 'full'],
-      ['sess-workspace', 'workspace'],
-      ['sess-incognito', 'incognito'],
-      ['sess-unknown-str', 'private'],
-      ['sess-null', null],
-      ['sess-undef', undefined],
-      ['sess-num', 42],
-      ['sess-empty', ''],
-      ['sess-header-bad', 'full'],
-    ])
-
-    const allAgents = [
-      makeAgent('sess-full'),
-      makeAgent('sess-workspace'),
-      makeAgent('sess-incognito'),
-      makeAgent('sess-unknown-str'),
-      makeAgent('sess-null'),
-      makeAgent('sess-undef'),
-      makeAgent('sess-num'),
-      makeAgent('sess-empty'),
-      makeAgent('sess-header-bad', 'restricted'),
-    ]
-    const agentsRegistry = {
-      roots: () => allAgents,
-      get: (id: string) => allAgents.find(a => a.id === id),
-    }
-    const warnings: string[] = []
-    const ctx: DshHostContextLike = {
-      get(key: string) {
-        if (key === 'agents') return agentsRegistry
-        if (key === 'avenloMemoryContext') {
-          return {
-            getSessionLens(sessionId: string) {
-              return lensBySession.get(sessionId)
-            },
-          }
-        }
-        return undefined
-      },
-    }
-
-    const eligible = listEligibleDesktopRoots(ctx, { warn: (msg) => { warnings.push(msg) } })
-    expect(eligible.map(e => e.sessionId).sort()).toEqual(['sess-full', 'sess-workspace'])
-    expect(isEligibleDesktopRootAgent(ctx, agentsRegistry, makeAgent('sess-unknown-str'))).toBe(false)
-    expect(isEligibleDesktopRootAgent(ctx, agentsRegistry, makeAgent('sess-null'))).toBe(false)
-    expect(isEligibleDesktopRootAgent(ctx, agentsRegistry, makeAgent('sess-header-bad', 'restricted'))).toBe(false)
-    expect(warnings.some(w => w.includes('unexpected session lens value'))).toBe(true)
   })
 
   it('P1 #7: isNapcatProcessMetadata strictly requires qq.exe/napcat* executable or exact managedDir boundary (never matches arbitrary \\qq\\ paths)', () => {

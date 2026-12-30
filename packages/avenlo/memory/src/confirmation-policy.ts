@@ -33,6 +33,7 @@ const FEEDBACK_RULE_RE = new RegExp(
 const USER_CORRECTION_DISSATISFACTION_RE = new RegExp(
   String.raw`太\s*AI\s*了|去\s*AI\s*味|太啰嗦|废话太多|别这么写|不要这么写|不要这样写|`
   + String.raw`没抓住重点|答非所问|下次别这样|记住这个教训|别直接给(?:完整)?答案|不要直接给(?:完整)?答案|`
+  + String.raw`(?:^|[，,。；;！!\s])(?:不是|不对|错了)[，,、；;：:\s]+|早就不是|我(?:现在|已经)?不(?:喝|吃|用|住)|其实我不|`
   + String.raw`不对[，,、；;：:\s]*(?:应该|不是|要|得)|不是这样的|你搞错了|搞错了|别总是|别老是|`
   + String.raw`\b(?:stop\s+doing\s+that|too\s+verbose|missed\s+the\s+point|not\s+what\s+i\s+(?:asked|meant)|don't\s+do\s+that\s+again)\b`,
   'iu',
@@ -316,6 +317,12 @@ export interface EvaluateCompartmentParams {
   readonly query: string
   /** 当前查询抽取出的规范实体键集合。 */
   readonly queryEntities: ReadonlySet<string>
+  /** 可选个人事实旁路标志：为 `true` 且非虚构来源时豁免隔间隔离。 */
+  readonly bypassPersonalFact?: boolean
+  /** 可选过敏/红线安全约束旁路标志：为 `true` 且非虚构来源时豁免隔间隔离。 */
+  readonly bypassSafetyConstraint?: boolean
+  /** 可选语义向量余弦相似度分值：`>= 0.62` 且非虚构来源时豁免隔间隔离。 */
+  readonly semanticScore?: number
 }
 
 /** 被动 `<recalled_memory>` 隔间过滤与排序乘子评估结果。 */
@@ -347,6 +354,7 @@ const COMPARTMENT_STUDY_CUES_RE = new RegExp(
 
 const COMPARTMENT_RELATIONAL_CUES_RE = new RegExp(
   '好累|很累|累了|累|难过|开心|高兴|焦虑|心情|陪伴|陪我|聊天|聊聊天|周末|咖啡|饮食|忌口|过敏|作息|生日|纪念日|约定|答应|晚安|早安|压力|安慰|生活|日常|休息|倾诉|散步|宠物|'
+  + '名字|称呼|叫什么|住哪|住在|地址|老家|聚餐|点菜|餐厅|吃什么|喝什么|喜欢吃|喜欢喝|'
   + String.raw`\b(?:tired|happy|sad|anxious|coffee|weekend|promise|chat|feel|feeling|sleep|birthday|diet|allergy)\b`,
   'giu',
 )
@@ -449,7 +457,8 @@ export function classifyTurnCompartment(
   const studyScore = countCueMatches(COMPARTMENT_STUDY_CUES_RE, norm)
   const relationalScore = countCueMatches(COMPARTMENT_RELATIONAL_CUES_RE, norm)
 
-  if (studyScore > 0 && studyScore >= technicalScore) return 'study'
+  if (studyScore > 0 && studyScore >= technicalScore && studyScore >= relationalScore) return 'study'
+  if (relationalScore > technicalScore) return 'relational'
   if (technicalScore > 0) return 'technical'
   if (relationalScore > 0) return 'relational'
   return options?.hasWorkspace === true ? 'technical' : 'relational'
@@ -467,32 +476,47 @@ export function evaluateCompartmentForPassiveRecall(
 ): CompartmentEvaluationResult {
   const { compartment, record, query, queryEntities } = params
   const directEntity = isDirectlyQueriedByEntity(record, query, queryEntities)
+  const allowBypass = record.source.nature !== 'fictional' && (
+    params.bypassPersonalFact === true
+    || params.bypassSafetyConstraint === true
+    || (typeof params.semanticScore === 'number' && Number.isFinite(params.semanticScore) && params.semanticScore >= 0.62)
+  )
 
   // Always evaluate feedback BEFORE domain === 'daily' so style/warmth anchors survive in technical/study turns.
   if (record.kind === 'feedback') {
     if (compartment === 'technical') {
       if (record.contextCondition === 'study') {
-        return directEntity ? { eligible: true, multiplier: 1.0 } : { eligible: false, multiplier: 1 }
+        return directEntity || allowBypass ? { eligible: true, multiplier: 1.0 } : { eligible: false, multiplier: 1 }
       }
       return { eligible: true, multiplier: 1.25 }
     }
     if (compartment === 'relational') {
       if (record.contextCondition === 'coding') {
         if (CODING_TOOL_FEEDBACK_RE.test(record.text)) {
-          return directEntity ? { eligible: true, multiplier: 0.75 } : { eligible: false, multiplier: 1 }
+          return directEntity
+            ? { eligible: true, multiplier: 0.75 }
+            : (allowBypass ? { eligible: true, multiplier: 1.0 } : { eligible: false, multiplier: 1 })
         }
         return { eligible: true, multiplier: 0.75 }
       }
       if (record.contextCondition === 'study') {
-        return directEntity ? { eligible: true, multiplier: 0.85 } : { eligible: false, multiplier: 1 }
+        return directEntity
+          ? { eligible: true, multiplier: 0.85 }
+          : (allowBypass ? { eligible: true, multiplier: 1.0 } : { eligible: false, multiplier: 1 })
       }
       return { eligible: true, multiplier: 1.25 }
     }
     // compartment === 'study'
     if (record.contextCondition === 'coding') {
-      return directEntity ? { eligible: true, multiplier: 0.8 } : { eligible: false, multiplier: 1 }
+      return directEntity
+        ? { eligible: true, multiplier: 0.8 }
+        : (allowBypass ? { eligible: true, multiplier: 1.0 } : { eligible: false, multiplier: 1 })
     }
     return { eligible: true, multiplier: 1.3 }
+  }
+
+  if (allowBypass) {
+    return { eligible: true, multiplier: 1.0 }
   }
 
   const combined = `${record.text}\n${record.source.detail}`

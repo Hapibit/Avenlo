@@ -1,13 +1,10 @@
-/** `avenlo-companion:expression` 动态上下文构建与隐私/口语收束辅助。 */
+/** `avenlo-companion:expression` 动态上下文构建与口语收束辅助。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { renderExpressionContext } from './context.ts'
 import {
-  isPersonalHistoryIsolatedLens,
   isSessionVoiceOrSkydiveActive,
-  readMemorySessionLens,
   readSanitizedDesktopPulse,
-  type CompanionMemoryLens,
 } from './index-runtime-helpers.ts'
 import {
   type CompanionContextCache,
@@ -24,7 +21,6 @@ interface CachedExpressionInput {
   readonly persona: number
   readonly mood: number
   readonly life: number
-  readonly lens: CompanionMemoryLens
   readonly spokenOrSkydiveActive: boolean
   readonly engineeringLeanMode: boolean
   readonly personaDrilldown: string | undefined
@@ -66,14 +62,10 @@ export function createExpressionContextRenderer(params: {
       now = Date.now(),
       options?: { readonly engineeringLeanMode?: boolean; readonly userText?: string },
     ): string {
-      const lens = readMemorySessionLens(ctx, sessionId)
-      const isIncognito = lens === 'incognito'
-      const isPersonalIsolated = isPersonalHistoryIsolatedLens(lens)
       const spokenOrSkydiveActive = isSessionVoiceOrSkydiveActive(ctx, sessionId)
       const engineeringLeanMode = options?.engineeringLeanMode === true
       const rawUserText = options?.userText?.trim() ?? ''
-      const personaDrilldown = !isPersonalIsolated
-        && !engineeringLeanMode
+      const personaDrilldown = !engineeringLeanMode
         && !store.silent()
         && rawUserText.length >= 2
         ? buildPersonaTreeDrilldown({
@@ -84,7 +76,7 @@ export function createExpressionContextRenderer(params: {
         })
         : undefined
       const revisions = store.contextRevisions(sessionId)
-      const sharedMemoryCount = isPersonalIsolated ? 0 : readSharedMemoryCount(now)
+      const sharedMemoryCount = readSharedMemoryCount(now)
       const desktopPulse = readSanitizedDesktopPulse(ctx)
       const desktopPulseKey = desktopPulse === undefined ? '' : `${desktopPulse.category}:${desktopPulse.continuousMinutes}`
       const timeBucket = Math.floor(now / 15_000)
@@ -94,7 +86,6 @@ export function createExpressionContextRenderer(params: {
         && cachedInputs.persona === revisions.persona
         && cachedInputs.mood === revisions.mood
         && cachedInputs.life === revisions.life
-        && cachedInputs.lens === lens
         && cachedInputs.spokenOrSkydiveActive === spokenOrSkydiveActive
         && cachedInputs.engineeringLeanMode === engineeringLeanMode
         && cachedInputs.personaDrilldown === personaDrilldown
@@ -123,9 +114,8 @@ export function createExpressionContextRenderer(params: {
         moodLabel,
       } = store.expressionSnapshotInputs(sessionId, now, sharedMemoryCount)
       const effectiveStyle = snapshot.persona.style
-      const { userAddresses: _rawAddresses, ...styleWithoutAddresses } = effectiveStyle
       const clampedStyle = {
-        ...(isIncognito ? { ...styleWithoutAddresses, custom: '' } : effectiveStyle),
+        ...effectiveStyle,
         ...(spokenOrSkydiveActive ? {
           proactivity: Math.min(effectiveStyle.proactivity, 57),
           length: effectiveStyle.length === 'long' ? ('short' as const) : effectiveStyle.length,
@@ -137,16 +127,10 @@ export function createExpressionContextRenderer(params: {
         proactivity: spokenOrSkydiveActive ? Math.min(snapshot.proactivity, 57) : snapshot.proactivity,
         persona: { ...snapshot.persona, style: clampedStyle },
       }
-      const effectiveAmbient = isPersonalIsolated && ambient.duePromises.length > 0
-        ? { ...ambient, duePromises: [] }
-        : ambient
-      const effectiveRelationship = isPersonalIsolated ? undefined : relationship
-      const effectivePetMoment = isIncognito ? undefined : recentPetMoment
-      const effectiveInsights = isPersonalIsolated ? [] : subjectiveInsights
       const bodyCue = summarizeBodyCue(body)
       const sharedOptional = pickDefined({
-        relationship: effectiveRelationship, recentPetMoment: effectivePetMoment, desktopPulse,
-        subjectiveInsights: effectiveInsights.length > 0 ? effectiveInsights : undefined,
+        relationship, recentPetMoment, desktopPulse,
+        subjectiveInsights: subjectiveInsights.length > 0 ? subjectiveInsights : undefined,
         personaDrilldown,
       })
       const fingerprint = buildExpressionSemanticFingerprint({
@@ -173,12 +157,12 @@ export function createExpressionContextRenderer(params: {
           engineeringLeanMode: engineeringLeanMode ? true : undefined,
         }),
         customSchedule,
-        ambient: effectiveAmbient,
+        ambient,
         ...sharedOptional,
         ambientBucketMinutes: contextCache.ambientBucketMinutes,
       })
       const render = () => renderExpressionContext(effectiveSnapshot, {
-        ambient: effectiveAmbient, body, customSchedule, compactStaticProse: true,
+        ambient, body, customSchedule, compactStaticProse: true,
         spokenOrSkydiveActive,
         engineeringLeanMode,
         ambientBucketMinutes: contextCache.ambientBucketMinutes, ...sharedOptional,
@@ -187,14 +171,13 @@ export function createExpressionContextRenderer(params: {
         persona: revisions.persona,
         mood: revisions.mood,
         life: revisions.life,
-        lens,
         spokenOrSkydiveActive,
         engineeringLeanMode,
         personaDrilldown,
         sharedMemoryCount,
         desktopPulseKey,
         timeBucket,
-        recentPetMomentExpiresAt: effectivePetMoment?.expiresAt,
+        recentPetMomentExpiresAt: recentPetMoment?.expiresAt,
         fingerprint,
         render,
       }, MAX_EXPRESSION_INPUT_CACHE_SESSIONS)

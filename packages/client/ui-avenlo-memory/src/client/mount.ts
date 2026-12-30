@@ -1,7 +1,7 @@
 /** Source-safe boundary between generated Remote contributions and the UI. */
 import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import { remoteErrorOf, type RemoteResult, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { QqUiAssembly } from './contract/qq-contract.ts'
 import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, registerAvenloToolViews, unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
@@ -14,10 +14,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
-import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embedding-settings.ts'
-import { HeroMemoryLensOption } from './HeroMemoryLensOption.tsx'
 import { MemoryEntry } from './MemoryEntry.tsx'
 import { readCompanionClip } from './companion-appearance.ts'
 import { LazyMemorySettingsPage } from './memory-lazy-panels.tsx'
@@ -25,7 +24,13 @@ import { MemoryToolChip } from './MemoryToolChip.tsx'
 import { MEMORY_TOOLVIEW_MAP } from './memory-toolviews.tsx'
 import { COMPANION_QQ_TOOLVIEW_MAP } from './companion-qq-toolviews.tsx'
 import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
-import { ownerMemoryResourceProvider, memoryResourceProvider, lifestyleResourceProvider } from './resource.ts'
+import {
+  STREAM_RECONNECT_DELAYS_MS,
+  lifestyleResourceProvider,
+  memoryResourceProvider,
+  ownerMemoryResourceProvider,
+  waitWithAbort,
+} from './resource.ts'
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
@@ -62,25 +67,31 @@ export {
 export const inject = ['remote', 'slots', 'locale', 'resources', 'sessions']
 
 const PROACTIVE_SYNC_EVENT = 'avenlo:proactive-settings-sync'
-const SUBSCRIBE_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const
+const MAX_SUBSCRIBE_RETRIES = 8
 
 function isSignalActive(signal: AbortSignal): boolean {
   return !signal.aborted
 }
 
-function waitRetryDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false)
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve(false)
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve(!signal.aborted)
-    }, delayMs)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
+function isDeterministicStreamError(error: unknown): boolean {
+  const remote = remoteErrorOf(error)
+  const code = remote?.code ?? ''
+  const message = remote?.message ?? (error instanceof Error ? error.message : String(error))
+  if (/(?:unauthorized|forbidden|permission|invalid|unauthenticated|denied|not[_-]?found|unsupported)/iu.test(code)) {
+    return true
+  }
+  return /\b(?:401|403)\b|unauthorized|forbidden|permission\s+denied|invalid\s+(?:session|token|argument|address|request)/iu.test(message)
+}
+
+function summarizeStreamError(error: unknown): string {
+  const remote = remoteErrorOf(error)
+  if (remote !== undefined) {
+    return remote.message ? `${remote.code}: ${remote.message}` : remote.code
+  }
+  if (error instanceof Error) {
+    return error.message ? `${error.name}: ${error.message}` : error.name
+  }
+  return String(error)
 }
 
 type MemoryRemoteWithRevert = Omit<Context['remote']['avenloMemory'], 'revertWrite'> & {
@@ -158,18 +169,8 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
         if (mountAbort.signal.aborted) return
         if ((policyMutationGen.get(targetSessionId) ?? 0) !== genAtStart) return
         const mutedIds = extractSessionMutedIds(rawPolicy)
-        const sessionLens = isPlainRecord(rawPolicy)
-          && (rawPolicy.lens === 'full' || rawPolicy.lens === 'workspace' || rawPolicy.lens === 'incognito')
-          ? rawPolicy.lens
-          : undefined
-        if (sessionLens !== undefined || mutedIds !== undefined) {
-          liveExpression.update(
-            {
-              ...(sessionLens === undefined ? {} : { sessionLens }),
-              ...(mutedIds === undefined ? {} : { mutedIds }),
-            },
-            targetSessionId,
-          )
+        if (mutedIds !== undefined) {
+          liveExpression.update({ mutedIds }, targetSessionId)
         }
       })
       .catch((error: unknown) => {
@@ -183,17 +184,6 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     policyHydrationInFlight.set(targetSessionId, task)
     return task
   }
-  const setSessionLensForSession = async (
-    targetSessionId: SessionId,
-    lens: SessionMemoryLens,
-    signal: AbortSignal,
-  ): Promise<void> => {
-    if (getOptionalMethod(ctx.remote.avenloMemory, 'setSessionLens') === undefined) return
-    bumpPolicyMutationGen(targetSessionId)
-    await callOptionalMethod(ctx.remote.avenloMemory, 'setSessionLens', targetSessionId, lens, signal)
-    bumpPolicyMutationGen(targetSessionId)
-    liveExpression.update({ sessionLens: lens }, targetSessionId)
-  }
 
   const subscribeChanges: MemoryChangeSubscription = (refresh, signal) => {
     let attempt: AbortController | undefined
@@ -206,12 +196,15 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       scope: 'memory' | 'companion',
     ): Promise<void> => {
       let retryIndex = 0
+      let consecutiveFailures = 0
       while (isSignalActive(currentSignal)) {
         let firstFrame = true
+        let streamFailed = false
         try {
           for await (const revision of stream(currentSignal)) {
             if (!isSignalActive(currentSignal)) return
             retryIndex = 0
+            consecutiveFailures = 0
             const prev = lastRevisions[scope]
             lastRevisions[scope] = revision
             if (firstFrame) {
@@ -220,13 +213,32 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
             }
             refresh(scope)
           }
-        } catch {
-          if (isSignalActive(currentSignal)) ctx.logger.warn('Avenlo memory or companion live updates were interrupted')
+        } catch (error: unknown) {
+          streamFailed = true
+          if (!isSignalActive(currentSignal)) return
+          const detail = summarizeStreamError(error)
+          if (isDeterministicStreamError(error)) {
+            ctx.logger.warn(`Avenlo ${scope} live updates stopped after non-retryable error (${detail})`)
+            return
+          }
+          consecutiveFailures += 1
+          ctx.logger.warn(`Avenlo ${scope} live updates were interrupted (${detail})`)
+          if (consecutiveFailures >= MAX_SUBSCRIBE_RETRIES) {
+            ctx.logger.warn(`Avenlo ${scope} live updates paused after ${MAX_SUBSCRIBE_RETRIES} consecutive failures`)
+            return
+          }
         }
         if (!isSignalActive(currentSignal)) return
-        const delayMs = SUBSCRIBE_RETRY_DELAYS_MS[Math.min(retryIndex, SUBSCRIBE_RETRY_DELAYS_MS.length - 1)] ?? 15_000
-        retryIndex = Math.min(retryIndex + 1, SUBSCRIBE_RETRY_DELAYS_MS.length - 1)
-        if (!await waitRetryDelay(delayMs, currentSignal)) return
+        if (!streamFailed) {
+          consecutiveFailures += 1
+          if (consecutiveFailures >= MAX_SUBSCRIBE_RETRIES) {
+            ctx.logger.warn(`Avenlo ${scope} live updates paused after ${MAX_SUBSCRIBE_RETRIES} consecutive stream closes`)
+            return
+          }
+        }
+        const delayMs = STREAM_RECONNECT_DELAYS_MS[Math.min(retryIndex, STREAM_RECONNECT_DELAYS_MS.length - 1)] ?? 15_000
+        retryIndex = Math.min(retryIndex + 1, STREAM_RECONNECT_DELAYS_MS.length - 1)
+        if (!await waitWithAbort(delayMs, currentSignal)) return
       }
     }
     const startCompanionIfAvailable = (): void => {
@@ -272,19 +284,6 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       ...sharedMemoryEntryActions(ctx, undefined),
       requestReview: async (sessionId, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.requestReview(sessionId, signal)),
       verifyLedger: async signal => unwrapDynamicReply(await ctx.remote.avenloMemory.verifyLedger(signal)),
-      scanLocalCardEdits: async signal =>
-        await callOptionalMethod<Awaited<ReturnType<NonNullable<MemoryOwnerInjected['scanLocalCardEdits']>>>>(
-          ctx.remote.avenloMemory,
-          'scanLocalCardEdits',
-          signal,
-        ) ?? { scannedFiles: 0, diffs: [], bulkDeleteTripped: false, deletedRatio: 0, readOnlyExport: true },
-      commitLocalCardEdits: async (diffs, signal) =>
-        await callOptionalMethod<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>(
-          ctx.remote.avenloMemory,
-          'commitLocalCardEdits',
-          [...diffs],
-          signal,
-        ) ?? { updated: 0, deleted: 0, skipped: 0 },
       setMemoryPreference: async (id, update, expected, signal) => {
         unwrapDynamicReply(await ctx.remote.avenloMemory.setOwnerPreference(id, update, expected, signal))
       },
@@ -367,19 +366,6 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     openMemoryPanel,
     sessionId,
   })
-  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
-    name: 'conversation.hero.options',
-    id: 'avenlo-memory-lens',
-    order: 20,
-    locale: NS,
-    inject: sessionId => ({
-      sessionId,
-      getLens: () => liveExpression.getSnapshot(sessionId).sessionLens ?? 'full',
-      subscribeLens: (listener: () => void) => liveExpression.subscribe(listener),
-      hydratePolicy: (signal: AbortSignal) => hydrateSessionPolicy(sessionId, signal),
-      setSessionLens: setSessionLensForSession,
-    }),
-  }, HeroMemoryLensOption))
   registerAvenloToolViews(ctx.slots, NS, [
     ...(['avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_forget'] as const).map(
       key => ({ key, component: MemoryToolChip, inject: memoryChipInject }),

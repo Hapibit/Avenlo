@@ -53,7 +53,6 @@ import {
   localDay,
   pickDefined,
   raceAbortSignal,
-  readMemorySessionLens,
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
@@ -550,14 +549,12 @@ export class CompanionGenerationBridge {
       throw new CompanionGenerationFailure(detail, 'BACKGROUND_PERMIT_DENIED')
     }
     const estimatedTokens = EPHEMERAL_MAX_TOKENS_BY_KIND[kind]
-    const lens = agent !== undefined ? readMemorySessionLens(this.ctx, agent.session.id) : 'full'
     const permit = arbiter.acquireBackgroundLlmPermit({
       kind: 'companion-life',
       allowReasoningModels: false,
       modelId: probed.modelId,
       hasReasoningCapability: probed.hasReasoningCapability,
       reasoningEfforts: probed.reasoningEfforts,
-      lens,
       estimatedTokens,
     })
     if (!permit.allowed) {
@@ -874,8 +871,7 @@ export class CompanionGenerationBridge {
     this.trials.set(agent, request)
     try {
       const { persona, growth } = this.store.snapshot(agent.session.id)
-      const isIncognito = readMemorySessionLens(this.ctx, agent.session.id) === 'incognito'
-      const preview = { ...persona, growth: isIncognito ? [] : growth.map(entry => entry.text) }
+      const preview = { ...persona, growth: growth.map(entry => entry.text) }
       let text: string
       try {
         text = await runAuxiliaryTextCall({
@@ -921,9 +917,6 @@ export class CompanionGenerationBridge {
 
   private submitGrowth(agent: Agent, scope: GrowthEvolutionScope, budget: PendingGrowth['budget'], signal: AbortSignal, completion?: PromiseWithResolvers<GrowthTurnResult>): string {
     this.checkLive(agent, signal)
-    if (readMemorySessionLens(this.ctx, agent.session.id) === 'incognito') {
-      throw new Error('companion: 当前会话处于无痕模式，暂停跨会话成长演化。')
-    }
     if (isAgentInReadOnlyPlanMode(this.ctx, agent)) throw new Error('companion: 当前会话处于计划模式，请退出后再发起成长。')
     if (!this.store.persona().growthEnabled) throw new Error('companion: growth is disabled by the user')
     const now = Date.now()
@@ -965,7 +958,7 @@ export class CompanionGenerationBridge {
     if (scope === 'current') return this.waitForGrowth(agent, scope, budget, waitSignal)
 
     const peers = listLiveRootAgents(this.ctx).filter(
-      root => root !== agent && this.isLiveRoot(root) && readMemorySessionLens(this.ctx, root.session.id) !== 'incognito',
+      root => root !== agent && this.isLiveRoot(root),
     )
     const candidates = [agent, ...peers.slice(0, PENDING_LIMIT - 1)]
     const skippedRoots = peers.length - (candidates.length - 1)
@@ -1027,7 +1020,6 @@ export class CompanionGenerationBridge {
       || this.lifetime.aborted
       || signal.aborted
       || !this.isLiveRoot(agent)
-      || readMemorySessionLens(this.ctx, agent.session.id) === 'incognito'
     ) return ''
     const now = Date.now()
     this.prune(now)

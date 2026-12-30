@@ -19,7 +19,7 @@ export interface QqAgentWorkCopy {
   taskStateLabel(state: QqOwnerAgentTaskState): string
   taskStatusReadout(state: QqOwnerAgentTaskState): string
   taskSummaryText(summary: string): string
-  missingSavedSessionOption(sessionId: string): string
+  readonly missingSavedSessionOption: string
 }
 
 /**
@@ -77,7 +77,7 @@ export function createQqAgentWorkTranslator(locale: QqLocale): QqAgentWorkCopy {
         return `Desktop task status: ${label}`
       },
       taskSummaryText: summary => `Latest task: ${summary}`,
-      missingSavedSessionOption: sessionId => `Saved session (not open: ${sessionId})`,
+      missingSavedSessionOption: 'Saved conversation (not currently open)',
     }
   }
   return {
@@ -128,6 +128,6 @@ export function createQqAgentWorkTranslator(locale: QqLocale): QqAgentWorkCopy {
       return `当前任务状态：${label}`
     },
     taskSummaryText: summary => `最近任务：${summary}`,
-    missingSavedSessionOption: sessionId => `已保存会话（当前未打开：${sessionId}）`,
+    missingSavedSessionOption: '已保存的原对话（当前未打开）',
   }
 }

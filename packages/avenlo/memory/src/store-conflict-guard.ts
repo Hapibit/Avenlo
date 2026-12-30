@@ -5,7 +5,8 @@
  * - 双窗口槽位循环震荡熔断（Oscillation Freeze）。
  */
 import type { MemoryDocument } from './durable.ts'
-import { trustRankOf } from './internal-helpers.ts'
+import { pickDefined, trustRankOf } from './internal-helpers.ts'
+import { resolveMemoryConflict } from './memory-governance.ts'
 import { scopeKeyOf } from './ops-log.ts'
 import { conflictsWith, isSessionSource, resolveComparableSlotKey } from './store-evolution.ts'
 import { appendPendingDraftRecord } from './store-governance-write.ts'
@@ -20,6 +21,8 @@ export interface RememberWriteGuardParams {
   readonly view?: MemoryView | undefined
   readonly owner: boolean
   readonly confirmed: boolean
+  /** 候选锚定到已核验真实用户直说会话原话时为 `true`，允许同槽同域显式 L1 演进豁免 L2 低权否决。 */
+  readonly verifiedOwnerUtterance?: boolean | undefined
   readonly baseCommitSeq?: number | undefined
   readonly active: (id: MemoryId) => boolean
   readonly targets: readonly MemoryId[]
@@ -38,14 +41,46 @@ export interface RememberWriteGuardParams {
  */
 export function evaluateRememberWriteGuards(params: RememberWriteGuardParams): MemoryWriteResult | undefined {
   const {
-    document, input, proposal, scope, view, owner, confirmed, baseCommitSeq,
+    document, input, proposal, scope, view, owner, confirmed, verifiedOwnerUtterance, baseCommitSeq,
     active, targets, old, overlap, checkSlotOscillation,
   } = params
 
   // 1) L2 权威层级否决（Authority Veto）：低信任提案未经显式 Owner 确认，绝不允许静默取代更高信任等级记忆。
+  // 例外：来自已核验真实用户直说会话原话（session/reported/seqs>0、非 T3_UNTRUSTED）的同槽同域显式 L1 时间演进允许自动演进。
   if (!owner && !confirmed && old.length > 0) {
     const incomingRank = trustRankOf(proposal)
-    const higherTrustPeers = old.filter(row => incomingRank < trustRankOf(row))
+    const nowIso = proposal.occurredFrom ?? new Date().toISOString()
+    const higherTrustPeers = old.filter((row) => {
+      if (incomingRank >= trustRankOf(row)) return false
+      if (
+        verifiedOwnerUtterance === true
+        && proposal.trustTier !== 'T3_UNTRUSTED'
+        && isSessionSource(proposal.source)
+        && proposal.source.nature === 'reported'
+        && proposal.source.seqs.length > 0
+      ) {
+        const arb = resolveMemoryConflict(
+          {
+            text: proposal.text,
+            scope,
+            source: proposal.source,
+            createdAt: nowIso,
+            ...pickDefined({
+              trustTier: proposal.trustTier,
+              slotKey: proposal.slotKey,
+              domain: proposal.domain,
+              kind: proposal.kind,
+              occurredFrom: proposal.occurredFrom,
+              topic: proposal.topic,
+            }),
+          },
+          row,
+          { verifiedOwnerUtterance: true },
+        )
+        if (arb.level === 1 && arb.decision === 'auto_supersede_evolve') return false
+      }
+      return true
+    })
     if (higherTrustPeers.length > 0) {
       const peerIds = higherTrustPeers.map(r => r.id)
       return {

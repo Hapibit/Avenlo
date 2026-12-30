@@ -136,49 +136,11 @@ function formatUserAddresses(raw: unknown): string {
 }
 
 const CUSTOM_STYLE_PRECEDENCE_LINE = 'Spoken format limits and zero-stage-direction rules strictly override any custom style above.'
-type SessionMemoryLens = 'full' | 'workspace' | 'incognito'
-
-function parseSessionMemoryLens(value: unknown): SessionMemoryLens | undefined {
-  if (value === 'full' || value === 'workspace' || value === 'incognito') return value
-  return undefined
-}
-
-function readSessionMemoryLens(ctx: Context | undefined, sessionId: string): SessionMemoryLens {
-  if (ctx === undefined || typeof ctx.get !== 'function') return 'full'
-  try {
-    const api = ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
-    if (api === undefined || typeof api.getSessionLens !== 'function') return 'full'
-    const lens = parseSessionMemoryLens(api.getSessionLens(sessionId))
-    if (lens === undefined) {
-      logCompanionFallback(ctx, 'getSessionLens returned unexpected lens; failed closed to incognito', 'unknown')
-      return 'incognito'
-    }
-    return lens
-  } catch (error) {
-    logCompanionFallback(ctx, 'getSessionLens failed closed to incognito', error)
-    return 'incognito'
-  }
-}
-
-function isPersonalHistoryIsolatedLens(lens: SessionMemoryLens): boolean {
-  return lens === 'incognito' || lens === 'workspace'
-}
-
-/**
- * Determine whether a session runs under the incognito memory lens via `avenloMemoryContext`.
- * Unmounted `avenloMemoryContext` defaults to non-incognito (`false`); errors or unrecognized
- * lens values fail closed to incognito (`true`).
- */
-export function isSessionIncognito(ctx: Context | undefined, sessionId: string): boolean {
-  return readSessionMemoryLens(ctx, sessionId) === 'incognito'
-}
 
 function styleLine(
   style: CompanionStyleLike | undefined,
-  options?: { readonly incognito?: boolean },
 ): { readonly line: string; readonly hasCustom: boolean } {
   if (style === undefined) return { line: '', hasCustom: false }
-  const incognito = options?.incognito === true
   const parts: string[] = []
   const length = clean(style.length, 24)
   if (length.length > 0 && length !== 'long') parts.push(`length=${length}`)
@@ -191,9 +153,9 @@ function styleLine(
   if (swearLevel.length > 0 && swearLevel !== 'off') parts.push(`swearLevel=${swearLevel}`)
   if (style.filler === true) parts.push('filler=on')
   if (style.selfMock === true) parts.push('self-mock=on')
-  const custom = incognito ? '' : clean(style.custom, 200)
+  const custom = clean(style.custom, 200)
   if (custom.length > 0) parts.push(`custom=${custom}`)
-  const userAddresses = incognito ? '' : formatUserAddresses(style.userAddresses)
+  const userAddresses = formatUserAddresses(style.userAddresses)
   if (userAddresses.length > 0) parts.push(`userAddresses=${userAddresses}`)
   return { line: parts.join('; '), hasCustom: custom.length > 0 }
 }
@@ -428,30 +390,25 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
     return ''
   }
   if (asPlainRecord(raw) === undefined) return ''
-  const lens = readSessionMemoryLens(ctx, sessionId)
-  const incognito = lens === 'incognito'
-  const personalIsolated = isPersonalHistoryIsolatedLens(lens)
   const snapshot = raw as CompanionSnapshotLike
   const lines: string[] = []
   const name = clean(snapshot.persona?.name, 80)
   if (name.length > 0) lines.push(`Name: ${name}`)
   const description = clean(snapshot.persona?.description, 400)
   if (description.length > 0) lines.push(`Persona: ${description}`)
-  const { line: style, hasCustom } = styleLine(snapshot.persona?.style, { incognito })
+  const { line: style, hasCustom } = styleLine(snapshot.persona?.style)
   if (style.length > 0) lines.push(`Tone: ${style}`)
   if (hasCustom) lines.push(CUSTOM_STYLE_PRECEDENCE_LINE)
-  const growth = personalIsolated
-    ? []
-    : (snapshot.growth ?? [])
-      .filter(trait => trait.enabled !== false)
-      .map(trait => ({ pinned: trait.pinned === true, cleaned: clean(trait.text, 120) }))
-      .filter(trait => trait.cleaned.length > 0)
-      .sort((left, right) =>
-        (Number(right.pinned) - Number(left.pinned))
-        || compareCodeUnits(left.cleaned, right.cleaned),
-      )
-      .slice(0, 6)
-      .map(trait => trait.cleaned)
+  const growth = (snapshot.growth ?? [])
+    .filter(trait => trait.enabled !== false)
+    .map(trait => ({ pinned: trait.pinned === true, cleaned: clean(trait.text, 120) }))
+    .filter(trait => trait.cleaned.length > 0)
+    .sort((left, right) =>
+      (Number(right.pinned) - Number(left.pinned))
+      || compareCodeUnits(left.cleaned, right.cleaned),
+    )
+    .slice(0, 6)
+    .map(trait => trait.cleaned)
   if (snapshot.growthEnabled !== false && growth.length > 0) {
     lines.push(`Growth: ${truncateSurrogateSafe(growth.join('; '), 500)}`)
   }
@@ -472,20 +429,14 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   }
   const posture = clean(snapshot.posture?.label, 120)
   if (posture.length > 0) lines.push(`Current posture: ${posture}`)
-  if (!personalIsolated) {
-    const relationship = renderRelationshipLine(api, ctx)
-    if (relationship.length > 0) lines.push(relationship)
-  }
-  if (!incognito) {
-    const recentPetMoment = renderRecentPetMomentLine(api, ctx)
-    if (recentPetMoment.length > 0) lines.push(recentPetMoment)
-  }
+  const relationship = renderRelationshipLine(api, ctx)
+  if (relationship.length > 0) lines.push(relationship)
+  const recentPetMoment = renderRecentPetMomentLine(api, ctx)
+  if (recentPetMoment.length > 0) lines.push(recentPetMoment)
   const teachingStyle = renderTeachingStyleLine(api, ctx)
   if (teachingStyle.length > 0) lines.push(teachingStyle)
-  if (!incognito) {
-    const learning = renderLearningLine(api, sessionId, ctx)
-    if (learning.length > 0) lines.push(learning)
-  }
+  const learning = renderLearningLine(api, sessionId, ctx)
+  if (learning.length > 0) lines.push(learning)
   tryCompanionRead(ctx, 'ambientNow projection skipped', undefined, () => {
     const ambient = asPlainRecord(typeof api?.ambientNow === 'function' ? api.ambientNow(sessionId) : undefined)
     if (ambient !== undefined && text(ambient.activity).length > 0) {
@@ -497,7 +448,7 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
         ? bucketAmbientWindow(rawStart, rawEnd)
         : { start: rawStart, end: rawEnd }
       const resting = ambient.resting === 'nap' || ambient.resting === 'sleep' ? `, ${ambient.resting}` : ''
-      const promises = !personalIsolated && Array.isArray(ambient.duePromises)
+      const promises = Array.isArray(ambient.duePromises)
         ? (ambient.duePromises as readonly unknown[])
           .map(asPlainRecord)
           .filter((item): item is Record<string, unknown> => item !== undefined)
@@ -543,14 +494,13 @@ export function renderSkydiveCompanionPersona(ctx: Context, sessionId: string): 
     return ''
   }
   if (asPlainRecord(raw) === undefined) return ''
-  const incognito = isSessionIncognito(ctx, sessionId)
   const snapshot = raw as CompanionSnapshotLike
   const lines: string[] = []
   const name = clean(snapshot.persona?.name, 80)
   if (name.length > 0) lines.push(`Name: ${name}`)
   const description = clean(snapshot.persona?.description, 240)
   if (description.length > 0) lines.push(`Persona: ${description}`)
-  const { line: style, hasCustom } = styleLine(snapshot.persona?.style, { incognito })
+  const { line: style, hasCustom } = styleLine(snapshot.persona?.style)
   if (style.length > 0) lines.push(`Tone: ${style}`)
   if (hasCustom) lines.push(CUSTOM_STYLE_PRECEDENCE_LINE)
   if (lines.length === 0) return ''
@@ -559,7 +509,6 @@ export function renderSkydiveCompanionPersona(ctx: Context, sessionId: string): 
 
 interface MemoryContextApi {
   renderForSession?(sessionId: string): string
-  getSessionLens?(sessionId: string): unknown
   isTombstoned?(text: string, scope?: string, options?: { readonly sessionId?: string; readonly workspaceId?: string }): boolean
 }
 
@@ -572,7 +521,6 @@ interface MemoryContextApi {
  */
 export function renderMemoryContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
-  if (isSessionIncognito(ctx, sessionId)) return ''
   const raw = tryCompanionRead(ctx, 'renderMemoryContext read skipped', '', () => {
     const api = ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
     return typeof api?.renderForSession === 'function' ? api.renderForSession(sessionId) : ''
@@ -639,7 +587,6 @@ function extractTurnText(message: Message): { readonly role: 'User' | 'Assistant
  */
 export function renderRecentConversationContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
-  if (isSessionIncognito(ctx, sessionId)) return ''
   const memoryApi = tryCompanionRead<MemoryContextApi | undefined>(ctx, 'memory tombstone api read skipped', undefined, () => (
     ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
   ))

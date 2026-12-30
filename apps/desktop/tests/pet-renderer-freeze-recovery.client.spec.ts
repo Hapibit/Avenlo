@@ -7,7 +7,7 @@ import type {
 import { mountPetDocument } from '../src/client/pet-document.ts'
 import { createPetLayoutController } from '../src/client/pet-document-layout.ts'
 import { createPetDomTree } from '../src/client/pet-document-dom.ts'
-import { createInitialPetDocumentState, type Shape } from '../src/client/pet-document-types.ts'
+import { createInitialPetDocumentState, type DesktopPetHudMessage, type Shape } from '../src/client/pet-document-types.ts'
 import { createPetMotionRunner } from '../src/client/pet-motion-runner.ts'
 import {
   DEFAULT_PHYSICS, nearestIndex, throwSpace, toPhysicsParams, type Rect,
@@ -77,7 +77,7 @@ interface MountedFixture {
     dispose: Mock<() => void>
   }[]
   setHidden: (hidden: boolean) => void
-  dispatch: (message: PetDesktopMessage) => void
+  dispatch: (message: PetDesktopMessage | DesktopPetHudMessage) => void
   mounted: { dispose(): void }
 }
 
@@ -86,14 +86,14 @@ async function mountActivated(loaded = makeAppearance()): Promise<MountedFixture
   document.body.append(container)
   let docHidden = false
   vi.spyOn(document, 'hidden', 'get').mockImplementation(() => docHidden)
-  let listener: ((message: PetDesktopMessage) => void) | undefined
+  let listener: ((message: PetDesktopMessage | DesktopPetHudMessage) => void) | undefined
   const api = {
     ready: vi.fn<PetRendererApi['ready']>(async () => ({ generation: 1, identity: { petId: 'alpha', ownerEpoch: 'epoch-1' } })),
     report: vi.fn<PetRendererApi['report']>(async () => {}),
     input: vi.fn<PetRendererApi['input']>(async () => {}),
     move: vi.fn<PetRendererApi['move']>(async () => {}),
     subscribe: vi.fn<PetRendererApi['subscribe']>((callback) => {
-      listener = callback
+      listener = callback as (message: PetDesktopMessage | DesktopPetHudMessage) => void
       return () => { listener = undefined }
     }),
   }
@@ -389,6 +389,30 @@ describe('P1: speaking watchdog, multi-button/uncaptured drag, flight NaN safety
     expect(container.dataset.petMotion).toBe('idle')
   })
 
+  it('clears stuck renderer drag and resumes idle playback when main sends drag-cancel IPC', async () => {
+    vi.useFakeTimers()
+    const { container, dispatch, players } = await mountActivated()
+    const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+
+    // Enter active drag with pointer capture succeeding (so renderer inactivity watchdog is NOT armed)
+    Object.defineProperty(body, 'setPointerCapture', { configurable: true, value: vi.fn() })
+    const downEv = pointer('pointerdown', 200, 200, 1)
+    Object.defineProperty(downEv, 'pointerId', { value: 11 })
+    body.dispatchEvent(downEv)
+    window.dispatchEvent(pointer('pointermove', 240, 220, 1))
+    expect(container.dataset.petMotion).toBe('drag')
+
+    // Stale generation drag-cancel must be ignored
+    dispatch({ type: 'drag-cancel', generation: 99 })
+    expect(container.dataset.petMotion).toBe('drag')
+
+    // Matching generation drag-cancel clears drag state and resumes idle loop
+    players[0]!.play.mockClear()
+    dispatch({ type: 'drag-cancel', generation: 1 })
+    expect(container.dataset.petMotion).toBe('idle')
+    expect(players[0]!.play).toHaveBeenCalledWith(expect.objectContaining({ name: 'idle' }), { local: true, loop: true })
+  })
+
   it('guards physics params, nearestIndex, and flight rAF step against NaN / RangeError without deadlocking shape.motion', () => {
     vi.useFakeTimers()
     const sanitized = toPhysicsParams({
@@ -642,6 +666,63 @@ describe('P1: speaking watchdog, multi-button/uncaptured drag, flight NaN safety
     expect(state.edgePeekWindowX).toBeDefined()
     layoutCtrl.edgePeek.setSuppressed(true)
     expect(state.edgePeekWindowX).toBeUndefined()
+    layoutCtrl.edgePeek.dispose()
+  })
+
+  it('anchors statusPill and skydiveChip right above pet body head (not pinned to overlay top=6px) and clamps horizontally', () => {
+    const container = document.createElement('main')
+    document.body.append(container)
+    const dom = createPetDomTree(document, window, () => '大肥鱼')
+    container.append(dom.anchor)
+    dom.body.style.left = '80px'
+    dom.body.style.top = '180px'
+    dom.body.style.width = '160px'
+    dom.body.style.height = '140px'
+    dom.statusPill.hidden = false
+    dom.statusPill.textContent = '傍晚买花与回家煮锅 · 心情暖洋洋'
+    Object.defineProperty(dom.statusPill, 'offsetWidth', { configurable: true, value: 180 })
+    Object.defineProperty(dom.statusPill, 'offsetHeight', { configurable: true, value: 24 })
+    dom.skydiveChip.hidden = false
+    Object.defineProperty(dom.skydiveChip, 'offsetWidth', { configurable: true, value: 150 })
+    Object.defineProperty(dom.skydiveChip, 'offsetHeight', { configurable: true, value: 24 })
+
+    const state = createInitialPetDocumentState()
+    state.displays = [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }]
+    const layoutCtrl = createPetLayoutController({
+      document, view: window, container, dom, state,
+      bodyBox: () => ({ width: 160, height: 140, offsetX: 80, offsetY: 180 }),
+      motionSpace: box => throwSpace({
+        areas: [{ x: 0, y: 0, width: 1920, height: 1040 }], size: box.width, height: box.height, sideAllow: 0,
+      }),
+      displayPanels: () => [{ x: 0, y: 0, width: 1920, height: 1080 }],
+      stopMotion: () => {},
+      moveWindow: () => {},
+      isAffectUpset: () => false,
+      syncStatusPill: () => {},
+      layoutMenu: () => {},
+      requestInputSync: () => {},
+    })
+    layoutCtrl.applyLayout({
+      bounds: { x: 200, y: 120, width: 320, height: 360 },
+      viewport: { x: 0, y: 0, width: 1920, height: 1040 },
+    })
+
+    // applyLayout recomputes updateBodyHit() for 320x360 -> bodyTop = 90 + 180*(50/360) = 115px;
+    // STATUS_GAP=8, pillH=24 -> expected 115 - 8 - 24 = 83px (directly above pet head, NOT overlay top=6px!)
+    const bodyTop = parseFloat(dom.body.style.top)
+    expect(bodyTop).toBe(115)
+    expect(parseFloat(dom.statusPill.style.top)).toBe(bodyTop - 8 - 24)
+    expect(parseFloat(dom.statusPill.style.left)).toBe(160)
+    expect(parseFloat(dom.skydiveChip.style.top)).toBe(bodyTop - 8 - 24)
+    expect(parseFloat(dom.skydiveChip.style.left)).toBe(160)
+
+    // Near right edge of 1920 workArea: statusPill clamps horizontally inside [minX, maxX] instead of clipping offscreen
+    layoutCtrl.applyLayout({
+      bounds: { x: 1740, y: 120, width: 320, height: 360 },
+      viewport: { x: 0, y: 0, width: 1920, height: 1040 },
+    })
+    const rightEdgeCenter = 1740 + parseFloat(dom.statusPill.style.left)
+    expect(rightEdgeCenter + 180 / 2).toBeLessThanOrEqual(1920 - 4)
     layoutCtrl.edgePeek.dispose()
   })
 })

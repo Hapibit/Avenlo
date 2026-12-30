@@ -14,12 +14,6 @@ import {
 import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
-import {
-  analyzeCausalBeliefRipple,
-  applyCausalRipplesToBeliefs,
-  detectCausalBeliefRipples,
-  type CausalRippleBeliefRecorder,
-} from '../src/causal-belief-ripple.ts'
 import { openCoreDb } from '../src/core-db.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import {
@@ -41,7 +35,7 @@ import { SemanticIndex } from '../src/semantic.ts'
 import { MemoryStore } from '../src/store.ts'
 import { MemoryRecallEngine, rerankProceduralCandidatesWithQValue } from '../src/store-recall.ts'
 import { MemoryUsageTracker } from '../src/store-usage.ts'
-import type { MemoryBeliefState, MemoryId, MemoryRecord } from '../src/types.ts'
+import type { MemoryRecord } from '../src/types.ts'
 import {
   evaluateBiTemporalValidity,
   hasHistoricalTimeCue,
@@ -111,7 +105,7 @@ function makeRecord(id: string, text: string, extra: Partial<MemoryRecord> = {})
   }
 }
 
-describe('Opt Round 4: Bi-Temporal Validity Gate, Consolidation OCC, Causal Ripple & Tombstone Purge', () => {
+describe('Bi-Temporal Validity Gate, Consolidation OCC, Historical Context Safety & Tombstone Purge', () => {
   it('preserves transaction-only isRecordValidAtTime (P0-5 coexist_evolved) while gating closed ghost facts bi-temporally', () => {
     const nowIso = '2026-08-01T00:00:00.000Z'
     const nowMs = Date.parse(nowIso)
@@ -367,94 +361,6 @@ describe('Opt Round 4: Bi-Temporal Validity Gate, Consolidation OCC, Causal Ripp
     expect(emptySlotDrift.ok).toBe(false)
   })
 
-  it('upgrades causal-belief-ripple to typed entities + derivedFrom lineage, loops all supersededRecords, and refutes 1-hop beliefs', () => {
-    // 1) Eliminates noisy raw CJK 2-gram false positives ("花生日料" must NOT match "我的生日是五月")
-    const allergyOld = makeRecord('al-old', '平时爱吃花生日料和坚果甜点', { status: 'superseded' })
-    const allergyNew = makeRecord('al-new', '新查出对花生严重过敏')
-    const peanutNoodle = makeRecord('al-dep', '每周五常点招牌花生酱拌面')
-    const birthdaySafe = makeRecord('bday-safe', '我的生日是五月十号')
-    const allergyReport = analyzeCausalBeliefRipple(allergyNew, allergyOld, [peanutNoodle, birthdaySafe])
-    expect(allergyReport.affected.map(a => a.recordId)).toEqual([peanutNoodle.id])
-
-    // 2) Loops ALL supersededRecords ([0..N], not dropping [1..N]) and follows explicit derivedFrom lineage
-    const sup0 = makeRecord('sup-0', '前端打包默认使用 webpack', { status: 'superseded' })
-    const sup1 = makeRecord('sup-1', '后端测试默认连接 mysql 数据库', { status: 'superseded' })
-    const newMerged = makeRecord('new-merged', '项目统一迁移至 vite 与 postgresql 技术栈')
-    const depFromSup0 = makeRecord('dep-0', '打包脚本包含 webpack 缓存清理')
-    const depFromSup1 = makeRecord('dep-1', '集成测试脚本初始化 mysql 容器')
-    const explicitDerived = makeRecord('dep-lineage', '夜间巡检任务复用旧架构基线', {
-      derivedFrom: [sup1.id],
-    })
-    const hop2Node = makeRecord('dep-hop2', '夜间巡检报告会自动归档至运维看板', {
-      derivedFrom: [explicitDerived.id],
-    })
-    const pool = [depFromSup0, depFromSup1, explicitDerived, hop2Node, birthdaySafe]
-
-    const reports = detectCausalBeliefRipples(newMerged, [sup0, sup1], pool)
-    expect(reports).toHaveLength(1)
-    const multiReport = reports[0]
-    expect(multiReport).toBeDefined()
-    if (multiReport === undefined) throw new Error('expected ripple report')
-    expect(multiReport.supersededRecordIds).toEqual([sup0.id, sup1.id])
-
-    const affectedIds = new Set(multiReport.affected.map(a => a.recordId))
-    expect(affectedIds.has(depFromSup0.id)).toBe(true)
-    expect(affectedIds.has(depFromSup1.id)).toBe(true)
-    expect(affectedIds.has(explicitDerived.id)).toBe(true)
-    expect(affectedIds.has(hop2Node.id)).toBe(true)
-    expect(affectedIds.has(birthdaySafe.id)).toBe(false)
-
-    const lineageNode = multiReport.affected.find(a => a.recordId === explicitDerived.id)
-    expect(lineageNode?.hopDistance).toBe(1)
-    expect(lineageNode?.classification).toBe('contradicted_consequence')
-    expect(lineageNode?.confidence).toBeGreaterThanOrEqual(0.85)
-
-    // 3) applyCausalRipplesToBeliefs feeds ONLY 1-hop contradicted_consequence (confidence >= 0.85)
-    //    into recordBeliefUpdate(..., 'refute', { weight: 2.0 }) without mutating input records
-    const tracker = new MemoryUsageTracker()
-    const recordedCalls: Array<{ readonly id: MemoryId; readonly outcome: string; readonly weight?: number }> = []
-    const spyRecorder: CausalRippleBeliefRecorder = {
-      recordBeliefUpdate(id, outcome, opts) {
-        recordedCalls.push({ id, outcome, ...(opts?.weight !== undefined ? { weight: opts.weight } : {}) })
-        return tracker.recordBeliefUpdate(id, outcome, opts)
-      },
-    }
-    const seedBelief: MemoryBeliefState = {
-      confidence: 0.7143,
-      supportingEvidence: 3,
-      refutingEvidence: 0,
-    }
-    const readOnlyRecords = [
-      { ...depFromSup0, beliefState: seedBelief },
-      depFromSup1,
-      explicitDerived,
-      hop2Node,
-    ]
-    const deltas = applyCausalRipplesToBeliefs(
-      multiReport,
-      readOnlyRecords,
-      '2026-08-01T12:00:00.000Z',
-      { recorder: spyRecorder },
-    )
-
-    const deltaIds = new Set(deltas.map(d => d.recordId))
-    expect(deltaIds.has(depFromSup0.id)).toBe(true)
-    expect(deltaIds.has(depFromSup1.id)).toBe(true)
-    expect(deltaIds.has(explicitDerived.id)).toBe(true)
-    // 2-hop needs_recheck must NOT be refuted
-    expect(deltaIds.has(hop2Node.id)).toBe(false)
-
-    for (const call of recordedCalls) {
-      expect(call.outcome).toBe('refute')
-      expect(call.weight).toBe(2.0)
-    }
-    const dep0Delta = deltas.find(d => d.recordId === depFromSup0.id)
-    expect(dep0Delta?.nextBelief.refutingEvidence).toBe(2)
-    expect(dep0Delta?.nextBelief.confidence).toBeLessThan(seedBelief.confidence)
-    // Input record remains completely unmutated (zero <core_memory> mutation)
-    expect(readOnlyRecords[0]?.beliefState).toEqual(seedBelief)
-  })
-
   it('links cue/turn episodes via sourceKey + entityKeyHashes and purges them atomically in-tx on forget', async () => {
     const dir = await makeTempDir()
     const timeline = new EpisodicTimelineStore(dir)
@@ -612,6 +518,45 @@ describe('Opt Round 4: Bi-Temporal Validity Gate, Consolidation OCC, Causal Ripp
     expect(view.sessionId).toBe(sid)
   })
 
+  it('suppresses <episodic_timeline_history> on zero-hit queries, forget-audit rows, and LOW_EVIDENCE_ABSTAIN / FORGOTTEN_TOMBSTONE turns', async () => {
+    const dir = await makeTempDir('avenlo-hist-safety-')
+    const store = await MemoryStore.open(dir)
+    cleanups.push(async () => { store.close() })
+    const sid = SessionId('hist-safety-sess')
+    const view = { sessionId: sid }
+    const sig = new AbortController().signal
+
+    const saved = await store.remember({
+      category: 'user_fact',
+      text: '我去年在杭州养了一只布偶猫',
+      scope: { kind: 'global' },
+      source: { sessionId: sid, seqs: [1], detail: 'seed-cat', nature: 'reported' },
+    }, view, sig)
+    if (saved.record === undefined) throw new Error('expected saved record')
+
+    // Zero-hit historical query returns [] instead of falling back to unrelated recent episodes
+    const zeroHit = store.v3.queryHistoricalContext('去年我买了哪款无人机？', view, 5, '2026-08-01T00:00:00.000Z')
+    expect(zeroHit).toEqual([])
+
+    // LOW_EVIDENCE_ABSTAIN suppresses <episodic_timeline_history> in buildPreStepEnrichment
+    const abstainEnrich = await store.v3.buildPreStepEnrichment({
+      userText: '你还记得我去年在杭州养的猫吗？',
+      hits: [],
+      sessionId: String(sid),
+      view,
+      nowIso: '2026-08-01T00:00:00.000Z',
+      readOnly: true,
+    })
+    expect(abstainEnrich.epistemic.status).toBe('LOW_EVIDENCE_ABSTAIN')
+    expect(abstainEnrich.historicalEpisodes).toEqual([])
+    expect(abstainEnrich.block).not.toContain('<episodic_timeline_history>')
+
+    // Forget-audit rows are never returned in queryHistoricalContext
+    await store.forget([saved.record.id], sig, [saved.record], view)
+    const afterForget = store.v3.queryHistoricalContext('去年我级联遗忘了什么记忆？', view, 5, '2026-08-01T00:00:00.000Z')
+    expect(afterForget.some(ep => ep.kind === 'forget')).toBe(false)
+  })
+
   it('runs single-pass MemRL preserving real baseScore gaps across findRecords, selectHybridRecallCandidates, and async formatting', async () => {
     const dir = await makeTempDir()
     const runtimeDb = new MemoryRuntimeDb(dir)
@@ -673,11 +618,7 @@ describe('Opt Round 4: Bi-Temporal Validity Gate, Consolidation OCC, Causal Ripp
     })
     expect(lexicalRanked[0]?.id).toBe(strongMatch.id)
 
-    // 2) Hybrid selectHybridRecallCandidates -> renderRecalledContextAsyncDetailed applies MemRL EXACTLY ONCE:
-    //    strongMatch hits BOTH keyword + vector (RRF ≈ 2/61 ≈ 0.0328, Q_eff = 1.0 -> 0.0328)
-    //    weakHighUtility hits ONLY keyword rank-2 (RRF ≈ 1/62 ≈ 0.0161):
-    //      single-pass 1.44^1 => 0.0232 < 0.0328 (strongMatch stays #1)
-    //      double-pass 1.44^2 => 0.0334 > 0.0328 (would wrongly flip if MemRL ran 2x!)
+    // 2) Hybrid selectHybridRecallCandidates -> renderRecalledContextAsyncDetailed applies MemRL EXACTLY ONCE
     const resolvedEmbedding = {
       mode: 'local' as const,
       fingerprint: 'fp-memrl-single',

@@ -15,6 +15,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import { isBailianScopeAuthorized, memoryBailianModels, type MemoryBailianRegion, type MemoryEmbeddingMode, type MemoryRecallStrategy } from './embedding-settings.ts'
 import type { MemoryKey, NS } from './locales.ts'
 import type { MemorySettingsInjected } from './types.ts'
+import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './MemorySettingsPage.module.css'
 
 /** Runtime workspace list, localized copy, and staged memory embedding form bindings. */
@@ -295,9 +296,7 @@ export function MemorySettingsPage({
     ? null
     : storageError.name === 'AbortError'
       ? t('memoryStorageReadAborted')
-      : storageError.message.trim().length > 0
-        ? `${t('memoryStorageReadFailed')} ${storageError.message.trim()}`
-        : t('memoryStorageReadFailed')
+      : formatFriendlyMemoryError(storageError, t('memoryStorageReadFailed'))
 
   const copyStoragePath = useCallback((): void => {
     if (storageDir === undefined || storageDir.trim().length === 0) return
@@ -654,6 +653,18 @@ export function MemorySettingsPage({
                 {t('memoryRemoteIncomplete')}
               </p>
             )}
+            {state.incomplete && (
+              <p
+                role="status"
+                className={
+                  state.endpoint.text.trim() === '' && state.model.text.trim() === ''
+                    ? css.hint
+                    : css.error
+                }
+              >
+                {t('memoryLocalIncomplete')}
+              </p>
+            )}
             <div className={css.modeBlock}>
               <h3 className={css.modeLabel}>{t('memoryRecallStrategyLabel')}</h3>
               <SegmentedControl
@@ -674,18 +685,6 @@ export function MemorySettingsPage({
                 </Button>
                 {warmStatusText !== null && <span role="status" className={css.hint}>{warmStatusText}</span>}
               </div>
-            )}
-            {state.incomplete && (
-              <p
-                role="status"
-                className={
-                  state.endpoint.text.trim() === '' && state.model.text.trim() === ''
-                    ? css.hint
-                    : css.error
-                }
-              >
-                {t('memoryLocalIncomplete')}
-              </p>
             )}
           </section>
           {(state.mode === 'bailian' || remote) && (

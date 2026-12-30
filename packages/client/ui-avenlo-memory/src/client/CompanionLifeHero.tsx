@@ -669,12 +669,14 @@ export function CompanionLifeHero({
   const companionNameVal = (snapshot?.name ?? persona?.name ?? '').trim() || t('capsuleCompanionDefault')
   const rawMood = (snapshot?.moodLabel ?? (current?.moodEnabled === false ? '' : current?.mood.label) ?? '').trim()
   const feedback = actions?.actBody ? bodyFeedback : null
-  const feedbackHasMood = feedback?.kind === 'outcome' && feedback.outcome.moodLabelAfter.trim().length > 0
+  const feedbackMood = feedback?.kind === 'outcome' ? feedback.outcome.moodLabelAfter.trim() : ''
   const moodVal = effectiveSilent
     ? t('capsuleMoodSilent')
-    : rawMood.length > 0
-      ? rawMood
-      : t('capsuleMoodFallback')
+    : feedbackMood.length > 0
+      ? feedbackMood
+      : rawMood.length > 0
+        ? rawMood
+        : t('capsuleMoodFallback')
 
   const mindItems = useMemo(
     () => resolveMindDigest(petDigest ?? remoteDigest, approvedMemories, recentNotes, snapshot),
@@ -859,12 +861,12 @@ export function CompanionLifeHero({
             data-has-moment={recentReaction ? 'true' : undefined}>
             <div className={css.nameRow}>
               <h2 className={css.companionHeading}>{companionNameVal}</h2>
-              {(effectiveSilent || !feedbackHasMood) && <span className={css.mood}>{moodVal}</span>}
+              <span className={css.mood}>{moodVal}</span>
             </div>
             <p className={css.activity}>{ambientHead}{withOccurrenceKeys(ambientTail.filter(Boolean), seg => seg).map(({ item, key }) => (
               <Fragment key={key}> <span className={css.ambientSeg}>· {item}</span></Fragment>
             ))}</p>
-            {feedback ? <BodyActionFeedback feedback={feedback} t={t} className={css.heroActionFeedback} /> : <>
+            {feedback ? <BodyActionFeedback feedback={feedback} t={t} className={css.heroActionFeedback} hideSingleMoodBadge /> : <>
               {recentReaction && recentReaction !== ambientLine && <p className={css.recentReaction}>{recentReaction}</p>}
               {!effectiveSilent && resolvedMoodReason && resolvedMoodReason !== recentReaction && resolvedMoodReason !== ambientLine && (
                 <p className={css.moodReasonLine} data-avenlo-mood-reason="">{resolvedMoodReason}</p>

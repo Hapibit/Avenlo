@@ -36,7 +36,6 @@ export interface BackgroundLlmPermitRequest {
   readonly modelId?: string
   readonly hasReasoningCapability?: boolean
   readonly reasoningEfforts?: readonly string[]
-  readonly lens?: string
   readonly estimatedTokens?: number
   readonly nowMs?: number
   readonly ignoreFocusLevel?: boolean
@@ -47,7 +46,6 @@ export type BackgroundLlmDenyReason =
   | 'l0_coding_flow'
   | 'dnd_or_call'
   | 'silent_mode'
-  | 'incognito_lens'
   | 'reasoning_model_blocked'
   | 'daily_call_budget_exceeded'
   | 'daily_token_budget_exceeded'
@@ -414,8 +412,8 @@ export interface AttentionArbiterService extends AttentionGateService {
     desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>,
   ): Promise<ProactiveDeliveryRouteResult>
   /**
-   * 申请后台静默 LLM 调用许可，强制执行专注态、静默、无痕、推理模型硬锁与当日预算门控并原子预占额度。
-   * @param request - 后台任务类别、模型推理能力元数据、会话滤镜与预估 Token 消耗。
+   * 申请后台静默 LLM 调用许可，强制执行专注态、静默、推理模型硬锁与当日预算门控并原子预占额度。
+   * @param request - 后台任务类别、模型推理能力元数据与预估 Token 消耗。
    * @returns 包含是否放行、拒绝原因、剩余额度及预占 `reservationId` 的裁决结果。
    */
   acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision

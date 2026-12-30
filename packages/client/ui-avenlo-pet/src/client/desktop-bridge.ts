@@ -18,6 +18,7 @@ import {
   sanitizeNoticeText,
   type BridgeInteractionScope,
   type BridgeProjection,
+  type LazyProjectionAssets,
   type PetBridgeHandle,
   type PetBridgeOptions,
 } from './desktop-bridge-types.ts'
@@ -85,20 +86,6 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     readonly signal: AbortSignal
     settled?: PetDesktopAsset
     bytes: number
-  }
-  interface LazyProjectionAssets {
-    readonly header: {
-      readonly generation: number
-      readonly requestId: string
-      readonly appearanceId: string
-      readonly appearanceVersion: string
-      readonly appearanceRevision: number
-    }
-    readonly catalog: Awaited<ReturnType<typeof remote.catalog>>
-    readonly actionsByName: ReadonlyMap<string, Pick<PetDesktopAsset, 'name' | 'role'>>
-    readonly loaded: Map<string, PetDesktopAsset>
-    lazySeq: number
-    syncChain: Promise<void>
   }
   const assetCache = new Map<string, CachedAssetEntry>()
   let assetCacheBytes = 0
@@ -602,68 +589,81 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       onError(error)
     })
   }
-  const ensureLazyActionLoaded = async (item: BridgeProjection, actionName: string): Promise<boolean> => {
+  const ensureLazyActionLoaded = (item: BridgeProjection, actionName: string): Promise<boolean> => {
     const lazy = lazyAssetsByProjection.get(item)
-    if (lazy === undefined) return true
-    if (lazy.loaded.has(actionName)) return true
+    if (lazy === undefined || lazy.loaded.has(actionName)) return Promise.resolve(true)
     const actionMeta = lazy.actionsByName.get(actionName)
-    if (actionMeta === undefined) return false
-    const asset = await loadAssetCached(item.id, item.version, item.revision, actionMeta, item.controller.signal)
-    if (!current(item)) return false
+    if (actionMeta === undefined) return Promise.resolve(false)
     const hydrate = async (): Promise<boolean> => {
       if (!current(item)) return false
       if (lazy.loaded.has(actionName)) return true
-      lazy.loaded.set(actionName, asset)
-      const lazyRequestId = `lazy:${String(item.revision)}:${String(++lazy.lazySeq)}`
-      let settled = false
+      let lazyRequestId: string | undefined
+      const lazyAbort = new AbortController()
+      const lazySignal = AbortSignal.any([item.controller.signal, lazyAbort.signal])
+      const lazyState = { settled: false, preparedFailed: false, presentStarted: false, presentRejected: false }
       let resolveCompletion!: (ok: boolean) => void
       const completion = new Promise<boolean>((resolve) => { resolveCompletion = resolve })
       const finish = (ok: boolean): void => {
-        if (settled) return
-        settled = true
+        if (lazyState.settled) return
+        lazyState.settled = true
         clearTimeout(lazyTimer)
+        if (!ok && !lazyAbort.signal.aborted) lazyAbort.abort(new Error('lazy action timed out or cancelled'))
         resolveCompletion(ok)
       }
       const lazyTimer = setTimeout(() => { finish(false) }, BRIDGE_HANDSHAKE_TIMEOUT_MS)
-      pendingLazyPrepare.set(lazyRequestId, {
-        generation: item.generation,
-        revision: item.revision,
-        onPrepared: (ok) => {
-          if (!ok || !current(item)) {
-            pendingLazyActivate.delete(lazyRequestId)
-            finish(false)
-            return
-          }
-          void desktop.activate({
-            generation: item.generation,
-            requestId: lazyRequestId,
-            appearanceRevision: item.revision,
-          }).catch((error: unknown) => {
-            pendingLazyActivate.delete(lazyRequestId)
-            finish(false)
-            if (current(item)) onError(error)
-          })
-        },
-      })
-      pendingLazyActivate.set(lazyRequestId, {
-        generation: item.generation,
-        revision: item.revision,
-        onActivated: (ok) => { finish(ok && current(item)) },
-      })
       let ok = false
       try {
-        await desktop.present({
-          ...lazy.header,
-          requestId: lazyRequestId,
-          assets: [...lazy.loaded.values()],
-          catalog: { actions: lazy.catalog.actions, scheduler: lazy.catalog.scheduler },
+        let asset: PetDesktopAsset | undefined
+        try {
+          asset = await Promise.race([
+            loadAssetCached(item.id, item.version, item.revision, actionMeta, lazySignal),
+            completion.then(() => undefined),
+          ])
+        } catch (error: unknown) {
+          reportOptionalBridgeFailure('lazy asset load failed', error, lazySignal); return false
+        }
+        if (asset === undefined || lazyState.settled || !current(item)) return false
+        lazy.loaded.set(actionName, asset)
+        const requestId = `lazy:${String(item.revision)}:${String(++lazy.lazySeq)}`
+        lazyRequestId = requestId
+        pendingLazyPrepare.set(requestId, {
+          generation: item.generation, revision: item.revision,
+          onPrepared: (preparedOk) => {
+            if (!preparedOk || !current(item)) {
+              if (!preparedOk) lazyState.preparedFailed = true
+              pendingLazyActivate.delete(requestId); finish(false); return
+            }
+            void desktop.activate({ generation: item.generation, requestId, appearanceRevision: item.revision })
+              .catch((error: unknown) => {
+                pendingLazyActivate.delete(requestId); finish(false)
+                if (current(item)) onError(error)
+              })
+          },
         })
-        ok = current(item) ? await completion : false
+        pendingLazyActivate.set(requestId, {
+          generation: item.generation, revision: item.revision,
+          onActivated: (activatedOk) => { finish(activatedOk && current(item)) },
+        })
+        lazyState.presentStarted = true
+        void desktop.present({
+          ...lazy.header, requestId, assets: [...lazy.loaded.values()],
+          catalog: { actions: lazy.catalog.actions, scheduler: lazy.catalog.scheduler },
+        }).catch((error: unknown) => {
+          lazyState.presentRejected = true
+          reportOptionalBridgeFailure('lazy present failed', error, lazySignal)
+          finish(false)
+        })
+        ok = await completion
         return ok
       } finally {
         finish(false)
-        pendingLazyPrepare.delete(lazyRequestId)
-        pendingLazyActivate.delete(lazyRequestId)
+        if (lazyRequestId !== undefined) {
+          pendingLazyPrepare.delete(lazyRequestId); pendingLazyActivate.delete(lazyRequestId)
+          if (!ok && lazyState.presentStarted && !lazyState.presentRejected && !lazyState.preparedFailed) {
+            void desktop.discard({ generation: item.generation, requestId: lazyRequestId, appearanceRevision: item.revision })
+              .catch((error: unknown) => { reportOptionalBridgeFailure('lazy discard failed', error, item.controller.signal) })
+          }
+        }
         if (!ok) lazy.loaded.delete(actionName)
       }
     }
@@ -711,7 +711,10 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if (!current(item) || !item.nativeReady || item.packet === undefined || item.sent) return
     item.sent = true
     armHandshakeWatchdog(item)
-    void desktop.present(item.packet).then(() => { delete item.packet }).catch(async (error: unknown) => {
+    void desktop.present(item.packet).then(() => {
+      delete item.packet
+      if (current(item) && !item.prepared && !item.confirming && !item.activated && !item.rejected) armHandshakeWatchdog(item)
+    }).catch(async (error: unknown) => {
       delete item.packet
       if (!current(item)) return
       if (item.candidate) {
@@ -914,7 +917,13 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
           break
       }
     }
-    if (event.type === 'asset-ack') return
+    if (event.type === 'asset-ack') {
+      if (item !== undefined && current(item) && !item.activated && !item.rejected
+        && event.requestId === item.requestId && event.appearanceRevision === item.revision) {
+        armHandshakeWatchdog(item)
+      }
+      return
+    }
     if (event.type === 'panic-toggle') {
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('avenlo:panic-toggle'))
       return
@@ -969,6 +978,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       }
       if (item === undefined || !current(item) || !item.sent || item.confirming || item.prepared || item.rejected
         || event.requestId !== item.requestId || event.appearanceRevision !== item.revision) return
+      clearTimeout(item.handshakeTimer); item.handshakeTimer = undefined
       item.confirming = true
       item.prepared = event.ok
       if (!event.ok) {

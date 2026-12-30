@@ -25,6 +25,8 @@ export interface ReviewContext {
   verifiedSourceText?: string
   /** 针对更正目标的原子 `BEGIN IMMEDIATE` 修订 CAS 校验条件。 */
   readonly expectedRecordRev?: ExpectedRecordRevCheck | undefined
+  /** L3 作用域共存允许并存的跨层级冲突对端 ID 列表（如 workspace 规则覆盖 global 默认规则）。 */
+  readonly allowCoexistIds?: readonly MemoryId[] | undefined
 }
 /** 官方问答的受信回调，答案不能由模型工具参数提供。 */
 export type AskMemoryApproval = (request: AskUserQuestionRequest) => Promise<AskUserQuestionAnswer>
@@ -71,6 +73,7 @@ export class MemoryHost {
         approval,
         expectedTargets,
         expectedRecordRev: context.expectedRecordRev,
+        allowCoexistIds: context.allowCoexistIds,
       }),
       ...(approval === undefined ? {} : { confirmed: true }),
     })

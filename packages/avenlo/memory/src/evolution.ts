@@ -12,12 +12,6 @@ import type { MemoryScope, MemoryView, MemoryRecord, MemoryEvolution } from './t
  * @returns 当前视图是否可用此范围。
  */
 export function visible(scope: MemoryScope, view?: MemoryView): boolean {
-  if (view?.lens === 'incognito') return false
-  if (view?.lens === 'workspace') {
-    return scope.kind === 'session'
-      ? scope.sessionId === view.sessionId
-      : scope.kind === 'workspace' && scope.workspaceId === view.workspaceId
-  }
   return scope.kind === 'global' || (view !== undefined && (scope.kind === 'session' ? scope.sessionId === view.sessionId : scope.workspaceId === view.workspaceId))
 }
 /**

@@ -2,7 +2,6 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_MAX_FILE_BYTES, type WorkspaceKnowledgeAccessManager } from './access.ts'
 import { ignoreKnowledgeFallbackError } from './events.ts'
-import { EMPTY_ISOLATED_KNOWLEDGE_STORE } from './memory-lens.ts'
 import { registerWorkspaceKnowledge } from './mount.ts'
 import { normalizeRagflowEndpoint, RagflowApi } from './ragflow/api.ts'
 import {
@@ -100,8 +99,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     isWorkspaceStillRegistered(ctx, workspaceId, workspaceRoot)
 
   const manager: WorkspaceKnowledgeAccessManager = {
-    forCanonicalWorkspace(root: string, hash: string, workspaceId?: string, _workspaceTitle?: string, options?) {
-      if (options?.lens === 'incognito') return EMPTY_ISOLATED_KNOWLEDGE_STORE
+    forCanonicalWorkspace(root: string, hash: string, workspaceId?: string) {
       stores.pruneUnregistered(isRegistered)
       const key = `${workspaceId ?? ''}\n${root}`
       return stores.getOrCreate(

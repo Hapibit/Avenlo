@@ -17,9 +17,8 @@ import {
 import {
   readCoreDbReadOnlyPort,
   type AvenloCoreDbReadOnlyPort,
-  type OptionalServiceReader,
 } from './service-contracts.ts'
-import { isRecord, readMemorySessionLens } from './shared.ts'
+import { isRecord } from './shared.ts'
 
 /** 当日跨面真实互动脱敏摘要。 */
 export interface DailyCrossSurfaceDigest {
@@ -134,24 +133,20 @@ function pushUniqueBounded(items: string[], seen: Set<string>, limit: number, te
 }
 
 const VOICE_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:voice:'
-const PET_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:'
 const SKYDIVE_SESSION_PREFIX = 'avenlo-skydive-'
 
-function isCueSessionAllowed(ctx: OptionalServiceReader | undefined, rawSessionId: string): boolean {
+function isCueSessionAllowed(rawSessionId: string): boolean {
   const trimmed = rawSessionId.trim()
   if (trimmed.length === 0) return true
   if (trimmed.startsWith(SKYDIVE_SESSION_PREFIX)) return false
   if (trimmed.startsWith(VOICE_EPHEMERAL_SESSION_PREFIX)) {
     const origin = trimmed.slice(VOICE_EPHEMERAL_SESSION_PREFIX.length).trim()
-    if (origin.startsWith(SKYDIVE_SESSION_PREFIX)) return false
-    return origin.length === 0 || readMemorySessionLens(ctx, origin) === 'full'
+    return !origin.startsWith(SKYDIVE_SESSION_PREFIX)
   }
-  if (trimmed.startsWith(PET_EPHEMERAL_SESSION_PREFIX)) return true
-  return readMemorySessionLens(ctx, trimmed) === 'full'
+  return true
 }
 
 function readHoneycombInteractions(
-  ctx: OptionalServiceReader | undefined,
   prepare: (sql: string) => StatementSync,
   tables: ReadonlySet<string>,
   bounds: LocalDayBounds,
@@ -203,7 +198,7 @@ function readHoneycombInteractions(
         ? row['session_id']
         : (typeof payload['sessionId'] === 'string' ? payload['sessionId'] : '')
       const payloadSessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : ''
-      if (!isCueSessionAllowed(ctx, rawSessionId) || (payloadSessionId.length > 0 && !isCueSessionAllowed(ctx, payloadSessionId))) {
+      if (!isCueSessionAllowed(rawSessionId) || (payloadSessionId.length > 0 && !isCueSessionAllowed(payloadSessionId))) {
         continue
       }
       if (!isTimestampInRange(row['created_at'], dayStartMs, dayEndMs) && !isTimestampInRange(payload['at'], dayStartMs, dayEndMs)) {
@@ -383,7 +378,6 @@ function readSharedAndSimulatedVideos(
 }
 
 function readSettledPromises(
-  ctx: OptionalServiceReader | undefined,
   prepare: (sql: string) => StatementSync,
   tables: ReadonlySet<string>,
   bounds: LocalDayBounds,
@@ -412,7 +406,7 @@ function readSettledPromises(
       const rawStatus = row['status']
       if (rawStatus !== 'done' && rawStatus !== 'missed' && rawStatus !== 'expired') continue
       const rawSessionId = typeof row['session_id'] === 'string' ? row['session_id'] : ''
-      if (rawSessionId.length > 0 && !isCueSessionAllowed(ctx, rawSessionId)) continue
+      if (rawSessionId.length > 0 && !isCueSessionAllowed(rawSessionId)) continue
       const settledAt = row['resolved_at'] ?? row['updated_at']
       if (!isTimestampInRange(settledAt, bounds.dayStartMs, bounds.dayEndMs)) continue
       if (tombstones.matches(row['text'])) continue
@@ -465,10 +459,10 @@ export function readDailyCrossSurfaceDigest(
       const tables = inspectCoreTables(prepare, DIGEST_CORE_TABLES)
       if (tables.size === 0) return EMPTY_DIGEST
       const tombstones = loadCoreTombstoneMatcher(prepare, tables, logDebug)
-      const honeycomb = readHoneycombInteractions(ctx, prepare, tables, bounds, isSafeText, tombstones, logDebug)
+      const honeycomb = readHoneycombInteractions(prepare, tables, bounds, isSafeText, tombstones, logDebug)
       const qqOwner = readQqOwnerConversations(prepare, tables, bounds, isSafeText, tombstones)
       const videos = readSharedAndSimulatedVideos(prepare, tables, bounds, isSafeText, tombstones, logDebug)
-      const settledPromises = readSettledPromises(ctx, prepare, tables, bounds, isSafeText, tombstones, logDebug)
+      const settledPromises = readSettledPromises(prepare, tables, bounds, isSafeText, tombstones, logDebug)
       return { honeycomb, qqOwner, sharedVideos: videos.sharedVideos, simulatedSurfVideos: videos.simulatedSurfVideos, settledPromises }
     }, EMPTY_DIGEST)
   } catch (error: unknown) {

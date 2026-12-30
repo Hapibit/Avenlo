@@ -1,87 +1,8 @@
-/* Chrono-Engram Memory 3.0 cards & MemScenes chips reusing Scheme A --dsw-* design tokens. */
-.scenesWrap {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 10px 0 2px;
-}
-
-.scenesRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.scenesTitle {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  font-weight: 500;
-  margin-right: 2px;
-}
-
-.sceneChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  box-sizing: border-box;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 999px;
-  corner-shape: round;
-  padding: 3px 10px;
-  max-width: 100%;
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 1.4;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.sceneChip > span:first-child { overflow: hidden; text-overflow: ellipsis; }
-
-.sceneChip[aria-pressed='true'] {
-  border-color: var(--dsw-alias-state-business-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, var(--dsw-alias-bg-layer-1));
-  color: var(--dsw-alias-label-primary);
-  font-weight: 500;
-}
-
+/* Chrono-Engram Memory 3.0 prospective reminder card reusing Scheme A --dsw-* design tokens. */
 .sceneCount {
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-}
-
-.summaryStrip {
-  margin-bottom: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 10px 14px;
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 34%, var(--dsw-alias-border-l2));
-  border-radius: var(--dsw-radius-md);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 7%, var(--dsw-alias-bg-layer-1));
-  color: var(--dsw-alias-label-primary);
-  font-size: 12.5px;
-}
-
-.summaryText {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.summarySub {
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
 }
 
 .prospectiveCard {
@@ -170,7 +91,6 @@
   font-size: 12.5px;
 }
 
-.sceneChip:focus-visible,
 .prospectiveSelect:focus-visible,
 .prospectiveInput:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -240,18 +160,5 @@
 
 .prospectiveError {
   color: var(--dsw-alias-state-error-primary);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .sceneChip:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sceneChip {
-    transition: none;
-  }
 }
 /* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

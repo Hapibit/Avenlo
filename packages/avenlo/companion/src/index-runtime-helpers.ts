@@ -1,10 +1,7 @@
-/** `avenlo-companion` 宿主运行时辅助：隐私滤镜读取、启动期失效记忆证据对账、`pluginState` 离散结构门控与外部只读服务桥接。 */
+/** `avenlo-companion` 宿主运行时辅助：启动期失效记忆证据对账、`pluginState` 离散结构门控与外部只读服务桥接。 */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import PluginState from '@deepseek-ai/dsh-plugin-state'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AssembleContext, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { bucketDesktopPulseMinutes, type ExpressionContextOptions } from './context.ts'
 import { CompanionCoreDb } from './core-db-client.ts'
 import { extractSessionBlockText, isGenuineDesktopHumanUserSource } from './cross-surface-growth-material.ts'
@@ -21,17 +18,12 @@ import {
 import {
   DESKTOP_OWNER_PROMISE_SOURCE,
   getOptionalService,
-  isPersonalHistoryIsolatedLens,
   isRecord,
   listLiveRootAgents,
   pickDefined,
-  readMemorySessionLens,
-  type CompanionMemoryLens,
 } from './shared.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionOwnerChatPromiseInput, CompanionSnapshot } from './types.ts'
-
-export { isPersonalHistoryIsolatedLens, readMemorySessionLens, type CompanionMemoryLens }
 
 /** 投射至全局 `pluginState` 的离散模拟心情载荷（剥离连续 `current` 浮点、易变 `updatedAt` 时间戳与 `lastSource`，杜绝 KV-Cache 漂移）。 */
 export type CompanionPluginStateMood = Omit<CompanionSnapshot['mood'], 'current' | 'updatedAt' | 'lastSource'>
@@ -51,38 +43,6 @@ export type CompanionPluginStatePayload = CompanionPluginStateSnapshot | Omit<Co
 /** `publish()` 可选发布控制参数（仅显式状态写入工具可强制同步连续值至 `pluginState`）。 */
 export interface CompanionPublishOptions {
   readonly forcePluginState?: boolean
-}
-
-/** `plugin-state:current` 上下文名称与排序常量，供隐私隔离会话二次脱敏使用。 */
-export const PLUGIN_STATE_CURRENT_CONTEXT_NAME = 'plugin-state:current'
-export const PLUGIN_STATE_CURRENT_CONTEXT_ORDER = PluginState.CURRENT_CONTEXT_ORDER
-
-/** 只读冻结的 `plugin-state:current` 影子装配种子。 */
-export const PLUGIN_STATE_SHADOW_SEED: PromptAssembly = (() => {
-  const seed: PromptAssembly = {
-    sections: [],
-    contexts: [{ name: PLUGIN_STATE_CURRENT_CONTEXT_NAME, text: '' }],
-    tools: [],
-    variables: {},
-    systemUpdates: () => [],
-  }
-  Object.freeze(seed.contexts[0])
-  Object.freeze(seed.contexts)
-  Object.freeze(seed.sections)
-  Object.freeze(seed.tools)
-  Object.freeze(seed.variables)
-  return Object.freeze(seed)
-})()
-
-/** 读取宿主全局 `plugin-state:current` 上下文快照文本，供无痕/工作区会话脱敏重投影使用。 */
-export function readGlobalPluginStateText(ctx: Context, context: AssembleContext): string {
-  const { scope: _scope, ...globalContext } = context
-  const probeAgent = context.agent === undefined ? undefined : (Object.create(context.agent) as Agent)
-  const refreshed = ctx.systemPrompt.refreshContext(PLUGIN_STATE_SHADOW_SEED, {
-    ...globalContext,
-    ...(probeAgent === undefined ? {} : { agent: probeAgent }),
-  })
-  return refreshed.contexts.find(entry => entry.name === PLUGIN_STATE_CURRENT_CONTEXT_NAME)?.text ?? ''
 }
 
 /** 将 `avenloDesktopPulse` 快照规整为 `AttentionArbiter` 所需的脱敏专注信号。 */
@@ -218,7 +178,7 @@ export function createSharedMemoryCountReader(
 
 /**
  * 监听桌面根会话真实人类聊天消息，单调递增关系成长中的电脑聊天轮次与活跃日期。
- * 跳过子代理、QQ 桥接、语音转写（`voice-final`）、Skydive 续步、静默模式及无痕/工作区隔离会话。
+ * 跳过子代理、QQ 桥接、语音转写（`voice-final`）、Skydive 续步与静默模式。
  */
 export function maybeRecordDesktopChatTurn(params: {
   readonly ctx: Context
@@ -237,7 +197,6 @@ export function maybeRecordDesktopChatTurn(params: {
   if (!isGenuineDesktopHumanUserSource(source)) return
   if ('form' in source && source.form === 'voice-final') return
   if (store.silent()) return
-  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
   if (extractSessionBlockText(event.data.content).length === 0) return
   const recorded = recordDesktopChatTurn(
     store.coreDb(),
@@ -285,77 +244,6 @@ export function isSessionVoiceOrSkydiveActive(ctx: Context, sessionId: string): 
     }
   }
   return false
-}
-
-const PLUGIN_STATE_BLOCK_RE = /^<current_plugin_state>\r?\n([\s\S]*)\r?\n<\/current_plugin_state>$/u
-
-/**
- * 针对当前隔离根会话（`incognito` 或 `workspace`）将 `<current_plugin_state>` 中 `avenlo-companion` 域的 `value.growth` 脱敏为 `[]`
- * （`incognito` 同步清空自定义私人称呼 `style.userAddresses` 与 `style.custom`），保持其他状态域与 JSON 键序不变。
- * @param rawText - 全局 `plugin-state:current` 原始输出文本。
- * @param onError - 可选解析退化诊断回调。
- * @param lens - 当前会话隐私滤镜（默认 `'incognito'`）。
- * @returns 当前会话可见的 `<current_plugin_state>` 文本。
- */
-export function redactIncognitoCompanionPluginStateText(
-  rawText: string,
-  onError?: (error: unknown) => void,
-  lens: CompanionMemoryLens = 'incognito',
-): string {
-  if (rawText.length === 0 || !isPersonalHistoryIsolatedLens(lens)) return rawText
-  const match = PLUGIN_STATE_BLOCK_RE.exec(rawText)
-  if (match?.[1] === undefined) return rawText
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(match[1])
-  } catch (parseError: unknown) {
-    onError?.(parseError)
-    if (!(parseError instanceof SyntaxError)) throw parseError
-    return rawText
-  }
-  if (!Array.isArray(parsed)) return rawText
-  const stripPersonaCustom = lens === 'incognito'
-  const needsRedaction = parsed.some((entry: unknown) => {
-    if (!isRecord(entry) || entry['domain'] !== 'avenlo-companion') return false
-    const val = entry['value']
-    if (!isRecord(val)) return false
-    if (Array.isArray(val['growth']) && val['growth'].length > 0) return true
-    const persona = val['persona']
-    if (!stripPersonaCustom || !isRecord(persona)) return false
-    const style = persona['style']
-    if (!isRecord(style)) return false
-    return (Array.isArray(style['userAddresses']) && style['userAddresses'].length > 0)
-      || (typeof style['custom'] === 'string' && style['custom'].length > 0)
-  })
-  if (!needsRedaction) return rawText
-  const redacted = parsed.map((entry: unknown) => {
-    if (!isRecord(entry) || entry['domain'] !== 'avenlo-companion') return entry
-    const val = entry['value']
-    if (!isRecord(val)) return entry
-    const persona = val['persona']
-    if (stripPersonaCustom && isRecord(persona)) {
-      const style = persona['style']
-      if (isRecord(style)) {
-        return {
-          ...entry,
-          value: {
-            ...val,
-            persona: {
-              ...persona,
-              style: {
-                ...style,
-                ...(Object.hasOwn(style, 'userAddresses') ? { userAddresses: [] } : {}),
-                ...(Object.hasOwn(style, 'custom') ? { custom: '' } : {}),
-              },
-            },
-            growth: [],
-          },
-        }
-      }
-    }
-    return { ...entry, value: { ...val, growth: [] } }
-  })
-  return `<current_plugin_state>\n${JSON.stringify(redacted)}\n</current_plugin_state>`
 }
 
 /**
@@ -474,7 +362,7 @@ export async function reconcileStartupMemoryEvidence(params: {
 /**
  * 监听桌面根会话真实人类消息，非阻塞提取显式主人承诺并幂等写入统一 `commitments` 表。
  * 跳过子代理、QQ 桥接、语音转写（`voice-final`/`avenlo-voice`）、Skydive 续步、内部生成注入、
- * 静默模式、主动度为 0、`promiseEnabled: false` 与无痕/工作区隔离会话。
+ * 静默模式、主动度为 0 与 `promiseEnabled: false`。
  * @param params - 宿主上下文、搭子存储、会话元数据、会话事件、生命周期取消信号与成功落盘通知回调。
  */
 /** 判断会话事件是否属于桌面非语音真实人类对话消息（用于界定搭子回复承诺归属）。 */
@@ -502,7 +390,6 @@ export function maybeCaptureDesktopAssistantPromise(params: {
   const agents = ctx.get('agents')
   if (agents !== undefined && !listLiveRootAgents(ctx).some(root => root.session.id === session.id)) return
   if (store.silent() || store.proactivity() === 0 || !store.lifeSettings().promiseEnabled) return
-  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
   const text = extractSessionBlockText(event.data.message.content)
   if (text.length === 0) return
   const extracted = extractAssistantPromise(text)
@@ -541,7 +428,6 @@ export function maybeCaptureDesktopOwnerPromise(params: {
   if (!isGenuineDesktopHumanUserSource(source)) return
   if ('form' in source && source.form === 'voice-final') return
   if (store.silent() || store.proactivity() === 0 || !store.lifeSettings().promiseEnabled) return
-  if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
   const text = extractSessionBlockText(event.data.content)
   if (text.length === 0) return
   const extracted = extractExplicitOwnerPromise(text)
@@ -585,7 +471,6 @@ export async function recordOwnerChatPromiseThroughStore(params: {
     return false
   }
   const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
-  if (sessionId.length > 0 && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, sessionId))) return false
   const extracted = input.role === 'assistant'
     ? extractAssistantPromise(input.text)
     : extractExplicitOwnerPromise(input.text)

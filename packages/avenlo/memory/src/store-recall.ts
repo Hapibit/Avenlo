@@ -31,7 +31,7 @@ import {
 } from './store-recall-vector-cache.ts'
 import type { MemoryUsageTracker } from './store-usage.ts'
 import type {
-  MemoryCategory, MemoryDomain, MemoryId, MemoryIndexEntry, MemoryPreference, MemoryRecord, MemoryView,
+  MemoryCategory, MemoryDomain, MemoryId, MemoryIndexEntry, MemoryPreference, MemoryRecallStrategy, MemoryRecord, MemoryView,
 } from './types.ts'
 import {
   evaluateBiTemporalValidity, hasHistoricalTimeCue, isRecordValidAtTime, isRecordValidBiTemporal, memoryValidity,
@@ -510,6 +510,7 @@ export class MemoryRecallEngine {
     readonly readOnly: boolean
     readonly signal?: AbortSignal
     readonly resolvedEmbedding: ResolvedMemoryEmbedding
+    readonly recallStrategy?: MemoryRecallStrategy
     readonly semanticIndex: SemanticIndex
     readonly usageTracker: MemoryUsageTracker
     readonly runtimeDb?: MemoryRuntimeDb

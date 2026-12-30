@@ -59,8 +59,7 @@ ul > li.record {
 
 .meta .pinned { color: color-mix(in srgb, var(--avenlo-hue-tangerine) 75%, var(--dsw-alias-label-primary)); gap: 4px; }
 
-.record[data-session-muted="true"] .text,
-.record[data-session-paused] .text {
+.record[data-session-muted="true"] .text {
   color: var(--dsw-alias-label-secondary);
 }
 

@@ -394,8 +394,6 @@ describe('XML tag-breakout escaping and context safety (MEM-AUDIT-7)', () => {
       replaceGeneration: 1,
       workspaceId: String(WORKSPACE_ID),
       maxRecentBytes: 4096,
-      lens: 'full',
-      announcedLens: 'full',
       frozenCoreText: '<core_memory>\n[]\n</core_memory>',
       baselineCommitted: true,
       hasUntrackedHistoryRecall: false,

@@ -32,7 +32,6 @@ import { registerMemoryTurnLifecycle } from './index-turn-lifecycle.ts'
 import { touchLruMap, touchLruSet } from './internal-helpers.ts'
 import { attachMemoryDomainSync, type MemoryDomainChangeKind } from './owner-global-recall.ts'
 import { MemoryUiRemote } from './remote.ts'
-import type { ScopedMemoryRead } from './scoped-read.ts'
 import { registerMemoryActivityProjection } from './session-activity-projection.ts'
 import { MemoryStore } from './store.ts'
 import { isLiveNonSubagentRoot, listLiveRootAgents } from './subagent-bridge.ts'
@@ -40,7 +39,7 @@ import {
   MEMORY_BAILIAN_MODELS, MEMORY_BAILIAN_REGIONS, MEMORY_EMBEDDING_MODES, MEMORY_RECALL_STRATEGIES,
   type MemoryBailianEmbeddingSettings, type MemoryConsolidateService, type MemoryDigestService, type MemoryEmbeddingMode,
   type MemoryId, type MemoryLimits, type MemoryLocalEmbeddingSettings, type MemoryRecallStrategy,
-  type MemoryRemoteEmbeddingSettings, type MemoryScope, type SessionMemoryLens,
+  type MemoryRemoteEmbeddingSettings, type MemoryScope,
 } from './types.ts'
 import { memoryView } from './workspace.ts'
 
@@ -53,10 +52,8 @@ declare module '@deepseek-ai/dsh-llm' {
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    avenloMemoryRead: ScopedMemoryRead
     avenloMemoryContext: {
       renderForSession(sessionId: string): string
-      getSessionLens(sessionId: string): SessionMemoryLens
       hasLiveMemory(memoryId: string): boolean
       isTombstoned?(text: string, scope?: MemoryScope, options?: { readonly sessionId?: string; readonly workspaceId?: string }): boolean
       classifyMemoryIds(ids: readonly string[]): {
@@ -99,7 +96,7 @@ export type {
   MemoryDuplicateCluster, MemoryEmbeddingConfig, MemoryEmbeddingMode, MemoryFlakyProcedureItem, MemoryHealthGrade,
   MemoryHealthReport, MemoryId, MemoryLimits, MemoryLocalEmbeddingSettings, MemoryPetDigestItem, MemoryPetDigestOptions,
   MemoryRecallOutcome, MemoryRecallStrategy, MemoryRemoteEmbeddingSettings, MemoryRevertResult, MemoryRotCandidate,
-  MemorySource, MemoryTopicBucketSummary, ProceduralSkillSpec, RecentNoteInput, RecentWriter, SessionMemoryLens,
+  MemorySource, MemoryTopicBucketSummary, ProceduralSkillSpec, RecentNoteInput, RecentWriter,
   SessionMemoryPolicy,
 } from './types.ts'
 export type { AvenloCoreDomain, AvenloCoreDomainEvent, AvenloCoreDomainListener, CoreDbPoolStats } from './core-db.ts'
@@ -124,17 +121,12 @@ export type { BM25CacheStats } from './store-recall.ts'
 export type { AutonomousRecoveryDraftInput, ExperienceCandidate, PlannedAutonomousRecoveryDraft } from './experience.ts'
 export type { CompartmentEvaluationResult, EvaluateCompartmentParams, TurnCompartment } from './confirmation-policy.ts'
 export type { InspectMemoryHealthParams } from './memory-health.ts'
-export type { MemorySceneSummary } from './emergent-scenes.ts'
 export type { BiTemporalQuery, EpisodicEventInput, EpisodicEventKind, EpisodicEventRecord, EpisodicQueryOptions } from './episodic-timeline.ts'
 export type { SurpriseReason, SurpriseScoreOptions, SurpriseScoreResult } from './surprise-fade.ts'
 export type { EpistemicRecallEvaluation, EpistemicRecallStatus, MemoryTombstoneEntry } from './tombstone-abstention.ts'
-export type { AssociativeRecallHit, ConsolidatedSemanticDraft, PackedBudgetEntry } from './associative-consolidation.ts'
+export type { AssociativeRecallHit, ConsolidatedSemanticDraft } from './associative-consolidation.ts'
 export type { ConflictArbitrationResult, MemoryValueCandidateInput } from './memory-governance.ts'
 export type { ConsolidationGatePlan } from './memory-governance-ops.ts'
-export type {
-  CausalRippleAlert, CausalRippleClassification, CausalRippleNodeAssessment, CausalRippleReport,
-  CausalRippleSuggestedAction, RippleRepairProposal,
-} from './causal-belief-ripple.ts'
 export type {
   CreateProspectiveTriggerInput, DetectedProspectiveIntent, ProspectiveCadence, ProspectiveMatchContext,
   ProspectiveStatus, ProspectiveTrigger, ProspectiveTriggerMatch, ProspectiveTriggerType,
@@ -440,8 +432,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   registerMemoryActivityProjection(ctx)
 
   registerMemoryPreStepHook({
-    ctx, store, pluginName: name, lifetimeSignal: lifetime.signal, maxRecentBytes, getVisibleSeqs, syncWorkspaceAnchors,
-    subagentProjections, rootCoreProjections, pendingRootDeltaCommits, lastZeroHitPreRecall,
+    ctx, store, pluginName: name, lifetimeSignal: lifetime.signal, maxRecentBytes, getVisibleSeqs, getRecallStrategy,
+    syncWorkspaceAnchors, subagentProjections, rootCoreProjections, pendingRootDeltaCommits, lastZeroHitPreRecall,
     pendingTurnRecalledIdsBySession, turnAdoptionSignals, sessionRecallTexts, hydratedRecallSessions,
     recordRecallCache, recordSessionSearchHits, addHelpfulCandidates, trackInFlight,
   })

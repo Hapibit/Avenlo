@@ -222,24 +222,42 @@ function trimXmlSectionItemsToTokens(
   return [...prefixLines, ...keptItems, closeTag].join('\n')
 }
 
-function trimV3BlockToTokens(block: string, tokenBudget: number): string {
-  if (block.length === 0 || tokenBudget <= 0) return ''
-  if (estimateMemoryTokenCount(block) <= tokenBudget) return block
-  const sections = splitTopLevelXmlSections(block)
+const SAFETY_V3_SECTION_RE = /^\s*<(?:memory_conflict_clarify|memory_forgotten_tombstone)\b/iu
+
+function trimV3SectionsToTokens(
+  sections: readonly string[],
+  tokenBudget: number,
+  keptPrefix: readonly string[] = [],
+): string[] {
+  if (sections.length === 0 || tokenBudget <= 0) return []
   const kept: string[] = []
   for (const section of sections) {
-    const candidate = [...kept, section].join('\n')
+    const candidate = [...keptPrefix, ...kept, section].join('\n')
     if (estimateMemoryTokenCount(candidate) <= tokenBudget) {
       kept.push(section)
       continue
     }
-    const partial = trimXmlSectionItemsToTokens(section, kept, tokenBudget)
+    const partial = trimXmlSectionItemsToTokens(section, [...keptPrefix, ...kept], tokenBudget)
     if (partial !== undefined) {
       kept.push(partial)
       break
     }
   }
-  return kept.join('\n')
+  return kept
+}
+
+function partitionV3Sections(block: string): {
+  readonly safety: readonly string[]
+  readonly other: readonly string[]
+} {
+  if (block.length === 0) return { safety: [], other: [] }
+  const safety: string[] = []
+  const other: string[] = []
+  for (const section of splitTopLevelXmlSections(block)) {
+    if (SAFETY_V3_SECTION_RE.test(section)) safety.push(section)
+    else other.push(section)
+  }
+  return { safety, other }
 }
 
 function sanitizeCoreUpdateLine(line: string): string {
@@ -347,33 +365,130 @@ function trimMemoryUpdateBlockToTokens(block: string, tokenBudget: number): stri
   return `<memory_update>\n${keptLines.join('\n')}\n</memory_update>`
 }
 
+function countInvalidationItemsInBlock(block: string): number {
+  if (block.length === 0) return 0
+  const lines = block.split('\n')
+  if (lines.length <= 2) return 0
+  const closeIdx = lines.findLastIndex(line => line.trim() === '</memory_invalidation>')
+  const body = lines.slice(1, closeIdx >= 1 ? closeIdx : lines.length).join('\n')
+  const colonIdx = body.indexOf('：')
+  if (colonIdx !== -1) {
+    return body.slice(colonIdx + 1).split('；').map(item => item.trim()).filter(Boolean).length
+  }
+  return body.split('\n').filter(Boolean).length
+}
+
+function trimInvalidationBlockToTokens(
+  block: string,
+  tokenBudget: number,
+): { readonly block: string; readonly keptCount: number } {
+  if (block.length === 0 || tokenBudget <= 0) return { block: '', keptCount: 0 }
+  if (estimateMemoryTokenCount(block) <= tokenBudget) {
+    return { block, keptCount: countInvalidationItemsInBlock(block) }
+  }
+  const lines = block.split('\n')
+  if (lines.length <= 2) return { block: '', keptCount: 0 }
+  const openTag = lines[0] ?? '<memory_invalidation>'
+  const closeIdx = lines.findLastIndex(line => line.trim() === '</memory_invalidation>')
+  const closeTag = closeIdx >= 0 ? lines[closeIdx] ?? '</memory_invalidation>' : '</memory_invalidation>'
+  const body = lines.slice(1, closeIdx >= 1 ? closeIdx : lines.length).join('\n')
+  const colonIdx = body.indexOf('：')
+  if (colonIdx !== -1) {
+    const prefix = body.slice(0, colonIdx + 1)
+    const items = body.slice(colonIdx + 1).split('；').map(item => item.trim()).filter(Boolean)
+    const kept: string[] = []
+    for (const item of items) {
+      const candidate = `${openTag}\n${prefix}${[...kept, item].join('；')}\n${closeTag}`
+      if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+      kept.push(item)
+    }
+    return kept.length === 0
+      ? { block: '', keptCount: 0 }
+      : { block: `${openTag}\n${prefix}${kept.join('；')}\n${closeTag}`, keptCount: kept.length }
+  }
+  const keptLines: string[] = []
+  for (const line of body.split('\n').filter(Boolean)) {
+    const candidate = [openTag, ...keptLines, line, closeTag].join('\n')
+    if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+    keptLines.push(line)
+  }
+  return keptLines.length === 0
+    ? { block: '', keptCount: 0 }
+    : { block: [openTag, ...keptLines, closeTag].join('\n'), keptCount: keptLines.length }
+}
+
+function countPitfallItemsInBlock(block: string): number {
+  if (block.length === 0) return 0
+  return block.split('\n').filter(line => line.trim().startsWith('- ')).length
+}
+
+function trimPitfallGuidanceBlockToTokens(
+  block: string,
+  tokenBudget: number,
+): { readonly block: string; readonly keptCount: number } {
+  if (block.length === 0 || tokenBudget <= 0) return { block: '', keptCount: 0 }
+  if (estimateMemoryTokenCount(block) <= tokenBudget) {
+    return { block, keptCount: countPitfallItemsInBlock(block) }
+  }
+  const lines = block.split('\n')
+  if (lines.length <= 2) return { block: '', keptCount: 0 }
+  const openTag = lines[0] ?? '<pitfall_guidance>'
+  const closeIdx = lines.findLastIndex(line => line.trim() === '</pitfall_guidance>')
+  const closeTag = closeIdx >= 0 ? lines[closeIdx] ?? '</pitfall_guidance>' : '</pitfall_guidance>'
+  const bodyLines = lines.slice(1, closeIdx >= 1 ? closeIdx : lines.length)
+  const headerLines: string[] = []
+  const bulletLines: string[] = []
+  for (const line of bodyLines) {
+    if (bulletLines.length === 0 && !line.trim().startsWith('- ')) headerLines.push(line)
+    else if (line.trim().startsWith('- ')) bulletLines.push(line)
+  }
+  const kept: string[] = []
+  for (const line of bulletLines) {
+    const candidate = [openTag, ...headerLines, ...kept, line, closeTag].join('\n')
+    if (estimateMemoryTokenCount(candidate) > tokenBudget) break
+    kept.push(line)
+  }
+  if (kept.length === 0) return { block: '', keptCount: 0 }
+  return { block: [openTag, ...headerLines, ...kept, closeTag].join('\n'), keptCount: kept.length }
+}
+
 /**
  * 仅对 `agent/pre-step` 的动态记忆注入块执行每轮 token 预算裁剪；严禁修改 `<core_memory>` 冻结前缀。
- * 按 `coreUpdateBlock -> recalledBlock -> studyDueBlock -> v3Block` 优先级共享单轮动态预算上限，
- * 返回实际保留的增量核心 ID 与召回 ID 切片，确保送达/用量记账只统计保留条目。
- * @param options - 动态 `<memory_update>`（及可选结构化条目）、`<recalled_memory>`、`<study_review_due>`、v3 上下文块、召回 ID 与硬顶参数。
- * @returns 裁剪后的动态注入文本、`trimmed` 标记、估算 token 数及实际保留的核心增量 ID、召回计数与召回 ID 列表。
+ * 按 `invalidationBlock -> coreUpdateBlock -> safetyV3 -> pitfallGuidanceBlock -> recalledBlock -> studyDueBlock -> otherV3`
+ * 优先级共享单轮动态预算硬上限，返回实际保留的增量核心 ID、避坑 ID 与召回 ID 切片，确保送达/用量记账只统计保留条目。
+ * @param options - 动态 `<memory_invalidation>`、`<memory_update>`、`<pitfall_guidance>`、`<recalled_memory>`、`<study_review_due>`、v3 上下文块与硬顶参数。
+ * @returns 裁剪后的动态注入文本、`trimmed` 标记、估算 token 数及实际保留的各通道 ID 列表。
  */
 export function budgetDynamicPreStepBlocks<TId extends string = string>(options: {
+  readonly invalidationBlock?: string
+  readonly invalidationIds?: readonly TId[]
   readonly coreUpdateBlock: string
   readonly coreUpdateEntries?: readonly CoreUpdateBudgetEntry<TId>[]
+  readonly pitfallGuidanceBlock?: string
+  readonly pitfallGuidanceIds?: readonly TId[]
   readonly recalledBlock: string
   readonly studyDueBlock?: string
   readonly v3Block?: string
   readonly maxTurnTokens?: number
   readonly recalledIds?: readonly TId[]
 }): {
+  readonly invalidationBlock: string
   readonly coreUpdateBlock: string
+  readonly pitfallGuidanceBlock: string
   readonly recalledBlock: string
   readonly studyDueBlock: string
   readonly v3Block: string
   readonly trimmed: boolean
   readonly totalTokens: number
+  readonly keptInvalidationIds: readonly TId[]
   readonly keptCoreUpdateIds: readonly TId[]
+  readonly keptPitfallGuidanceIds: readonly TId[]
   readonly keptRecalledCount: number
   readonly keptRecalledIds: readonly TId[]
 } {
   const budget = options.maxTurnTokens ?? configuredTurnDynamicBudget ?? DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET
+  const rawInvalidation = options.invalidationBlock ?? ''
+  const rawPitfallGuidance = options.pitfallGuidanceBlock ?? ''
   const rawStudyDue = options.studyDueBlock ?? ''
   const rawV3 = options.v3Block ?? ''
   const structuredEntries = options.coreUpdateEntries !== undefined && options.coreUpdateEntries.length > 0
@@ -384,15 +499,19 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
   const sanitizedCoreUpdate = structuredEntries !== undefined
     ? formatCoreUpdateEntriesBlock(structuredEntries.map(entry => entry.line))
     : sanitizeMemoryUpdateBlock(options.coreUpdateBlock)
+  let nextInvalidation = rawInvalidation
   let nextCoreUpdate = sanitizedCoreUpdate
   let keptCoreUpdateIds: readonly TId[] = structuredEntries !== undefined
     ? structuredEntries.map(entry => entry.id)
     : []
+  let nextPitfallGuidance = rawPitfallGuidance
   let nextRecalled = options.recalledBlock
   let nextStudyDue = rawStudyDue
   let nextV3 = rawV3
   const initialTokens =
-    estimateMemoryTokenCount(nextCoreUpdate)
+    estimateMemoryTokenCount(nextInvalidation)
+    + estimateMemoryTokenCount(nextCoreUpdate)
+    + estimateMemoryTokenCount(nextPitfallGuidance)
     + estimateMemoryTokenCount(nextRecalled)
     + estimateMemoryTokenCount(nextStudyDue)
     + estimateMemoryTokenCount(nextV3)
@@ -401,24 +520,54 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
     const rawCount = countRecalledItemsInBlock(block)
     return rawCount > 0 ? rawCount : (options.recalledIds?.length ?? 0)
   }
+  const resolveKeptInvalidationCount = (block: string): number => {
+    if (block.length === 0) return 0
+    const rawCount = countInvalidationItemsInBlock(block)
+    return rawCount > 0 ? rawCount : (options.invalidationIds?.length ?? 0)
+  }
+  const resolveKeptPitfallCount = (block: string): number => {
+    if (block.length === 0) return 0
+    const rawCount = countPitfallItemsInBlock(block)
+    return rawCount > 0 ? rawCount : (options.pitfallGuidanceIds?.length ?? 0)
+  }
   if (initialTokens <= budget) {
+    const keptInvalidationCount = resolveKeptInvalidationCount(nextInvalidation)
+    const keptInvalidationIds = options.invalidationIds === undefined || keptInvalidationCount === 0
+      ? []
+      : options.invalidationIds.slice(0, keptInvalidationCount)
     const keptRecalledCount = resolveKeptCount(nextRecalled)
     const keptRecalledIds = options.recalledIds === undefined || keptRecalledCount === 0
       ? []
       : options.recalledIds.slice(0, keptRecalledCount)
+    const keptPitfallCount = resolveKeptPitfallCount(nextPitfallGuidance)
+    const keptPitfallGuidanceIds = options.pitfallGuidanceIds === undefined || keptPitfallCount === 0
+      ? []
+      : options.pitfallGuidanceIds.slice(0, keptPitfallCount)
     return {
+      invalidationBlock: nextInvalidation,
       coreUpdateBlock: nextCoreUpdate,
+      pitfallGuidanceBlock: nextPitfallGuidance,
       recalledBlock: nextRecalled,
       studyDueBlock: nextStudyDue,
       v3Block: nextV3,
       trimmed: false,
       totalTokens: initialTokens,
+      keptInvalidationIds,
       keptCoreUpdateIds,
+      keptPitfallGuidanceIds,
       keptRecalledCount,
       keptRecalledIds,
     }
   }
   let remaining = budget
+  let keptInvalidationCount = resolveKeptInvalidationCount(nextInvalidation)
+  if (nextInvalidation.length > 0 && estimateMemoryTokenCount(nextInvalidation) > remaining) {
+    const trimmedInvalidation = trimInvalidationBlockToTokens(nextInvalidation, remaining)
+    nextInvalidation = trimmedInvalidation.block
+    keptInvalidationCount = trimmedInvalidation.keptCount
+  }
+  remaining = Math.max(0, remaining - estimateMemoryTokenCount(nextInvalidation))
+
   if (nextCoreUpdate.length > 0 && estimateMemoryTokenCount(nextCoreUpdate) > remaining) {
     if (structuredEntries !== undefined) {
       const trimmedCore = trimCoreUpdateEntriesToTokens(structuredEntries, remaining)
@@ -429,6 +578,22 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
     }
   }
   remaining = Math.max(0, remaining - estimateMemoryTokenCount(nextCoreUpdate))
+
+  // 安全元认知门控（冲突澄清 / 遗忘墓碑）优先级高于 <pitfall_guidance> 与 <recalled_memory> 尾部，防止紧预算下先被裁掉。
+  const v3Parts = partitionV3Sections(rawV3)
+  const keptSafetyV3 = trimV3SectionsToTokens(v3Parts.safety, remaining)
+  const safetyV3Tokens = keptSafetyV3.length > 0 ? estimateMemoryTokenCount(keptSafetyV3.join('\n')) : 0
+  remaining = Math.max(0, remaining - safetyV3Tokens)
+
+  let keptPitfallCount = 0
+  if (nextPitfallGuidance.length > 0) {
+    const trimmedPitfall = trimPitfallGuidanceBlockToTokens(nextPitfallGuidance, remaining)
+    nextPitfallGuidance = trimmedPitfall.block
+    keptPitfallCount = nextPitfallGuidance === rawPitfallGuidance
+      ? resolveKeptPitfallCount(nextPitfallGuidance)
+      : trimmedPitfall.keptCount
+  }
+  remaining = Math.max(0, remaining - estimateMemoryTokenCount(nextPitfallGuidance))
 
   let keptRecalledCount = 0
   if (nextRecalled.length > 0) {
@@ -445,30 +610,43 @@ export function budgetDynamicPreStepBlocks<TId extends string = string>(options:
   }
   remaining = Math.max(0, remaining - estimateMemoryTokenCount(nextStudyDue))
 
-  if (nextV3.length > 0) {
-    nextV3 = trimV3BlockToTokens(nextV3, remaining)
-  }
+  const keptOtherV3 = trimV3SectionsToTokens(v3Parts.other, safetyV3Tokens + remaining, keptSafetyV3)
+  nextV3 = [...keptSafetyV3, ...keptOtherV3].join('\n')
 
+  const keptInvalidationIds = options.invalidationIds === undefined || keptInvalidationCount === 0
+    ? []
+    : options.invalidationIds.slice(0, keptInvalidationCount)
+  const keptPitfallGuidanceIds = options.pitfallGuidanceIds === undefined || keptPitfallCount === 0
+    ? []
+    : options.pitfallGuidanceIds.slice(0, keptPitfallCount)
   const keptRecalledIds = options.recalledIds === undefined || keptRecalledCount === 0
     ? []
     : options.recalledIds.slice(0, keptRecalledCount)
   const totalTokens =
-    estimateMemoryTokenCount(nextCoreUpdate)
+    estimateMemoryTokenCount(nextInvalidation)
+    + estimateMemoryTokenCount(nextCoreUpdate)
+    + estimateMemoryTokenCount(nextPitfallGuidance)
     + estimateMemoryTokenCount(nextRecalled)
     + estimateMemoryTokenCount(nextStudyDue)
     + estimateMemoryTokenCount(nextV3)
   return {
+    invalidationBlock: nextInvalidation,
     coreUpdateBlock: nextCoreUpdate,
+    pitfallGuidanceBlock: nextPitfallGuidance,
     recalledBlock: nextRecalled,
     studyDueBlock: nextStudyDue,
     v3Block: nextV3,
     trimmed:
-      nextCoreUpdate !== sanitizedCoreUpdate
+      nextInvalidation !== rawInvalidation
+      || nextCoreUpdate !== sanitizedCoreUpdate
+      || nextPitfallGuidance !== rawPitfallGuidance
       || nextRecalled !== options.recalledBlock
       || nextStudyDue !== rawStudyDue
       || nextV3 !== rawV3,
     totalTokens,
+    keptInvalidationIds,
     keptCoreUpdateIds,
+    keptPitfallGuidanceIds,
     keptRecalledCount,
     keptRecalledIds,
   }

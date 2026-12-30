@@ -36,19 +36,16 @@ function parseQuery(params: URLSearchParams): MemoryOwnerQuery | undefined {
   const category = categories.find(value => value === (params.get('category') ?? 'all'))
   const domain = domains.find(value => value === (params.get('domain') ?? 'all'))
   const historyStatus = statuses.find(value => value === (params.get('historyStatus') ?? 'all'))
-  const scene = params.get('scene') ?? undefined
   if (
     text.length > 256
     || source === undefined
     || category === undefined
     || domain === undefined
     || historyStatus === undefined
-    || (scene !== undefined && scene.length > 128)
   ) return undefined
   return {
     text, source, category,
     ...(domain === 'all' ? {} : { domain }),
-    ...(scene && scene !== 'all' ? { scene } : {}),
     historyStatus,
   }
 }
@@ -62,11 +59,18 @@ function parsePages(captures: readonly string[]): { pages: [number, number, numb
   return { pages: [pending, approved, history, evolution], revision }
 }
 
-const LIFESTYLE_RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const
+/** Shared reconnect backoff delays for live memory, companion, and lifestyle streams. */
+export const STREAM_RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const
 
 function isActive(signal: AbortSignal): boolean { return !signal.aborted }
 
-function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<boolean> {
+/**
+ * Wait for `delayMs` unless `signal` aborts first.
+ * @param delayMs - Backoff delay in milliseconds.
+ * @param signal - Cancellation signal owned by the stream subscriber.
+ * @returns `true` if the full delay elapsed without aborting; otherwise `false`.
+ */
+export function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false)
   return new Promise<boolean>((resolve) => {
     const onAbort = () => {
@@ -114,13 +118,12 @@ function failureText(error: unknown): string {
 export function ownerMemoryAddress(filter: MemoryOwnerFilter, pending: number, approved: number, history: number, evolution: number, revision: number, query: MemoryOwnerQuery = { text: '', source: 'all' }): string {
   const address = `dsh-resource://avenloowner/${filter}/${pending}/${approved}/${history}/${evolution}/${revision}`
   const category = query.category ?? 'all', domain = query.domain ?? 'all'
-  const historyStatus = query.historyStatus ?? 'all', scene = query.scene ?? 'all'
-  if (!query.text && query.source === 'all' && category === 'all' && domain === 'all' && historyStatus === 'all' && scene === 'all') {
+  const historyStatus = query.historyStatus ?? 'all'
+  if (!query.text && query.source === 'all' && category === 'all' && domain === 'all' && historyStatus === 'all') {
     return address
   }
   const params = new URLSearchParams({ text: query.text, source: query.source, category, historyStatus })
   if (domain !== 'all') params.set('domain', domain)
-  if (scene !== 'all' && scene.length > 0) params.set('scene', scene)
   return `${address}?${params}`
 }
 
@@ -149,7 +152,6 @@ export function ownerMemoryResourceProvider(remote: { avenloMemory: Pick<Context
     try {
       const searching = query.text.length > 0 || query.source !== 'all' || query.category !== 'all'
         || (query.domain !== undefined && query.domain !== 'all') || query.historyStatus !== 'all'
-        || (query.scene !== undefined && query.scene !== 'all')
       const search = remote.avenloMemory.ownerSearch
       if (searching && search === undefined) throw new Error('Memory search is unavailable. Reload the current client.')
       const memoryRead = searching && search !== undefined
@@ -210,12 +212,11 @@ export function memoryAddress(
   const base = `dsh-resource://avenlomemory/${encodeURIComponent(sessionId)}/${pendingPage}/${approvedPage}/${historyPage}/${evolutionPage}/${revision}`
   const category = query.category ?? 'all'
   const domain = query.domain ?? 'all'
-  const historyStatus = query.historyStatus ?? 'all', scene = query.scene ?? 'all'
+  const historyStatus = query.historyStatus ?? 'all'
   if (filter === 'all' && !query.text && query.source === 'all' && category === 'all'
-    && domain === 'all' && historyStatus === 'all' && scene === 'all') return base
+    && domain === 'all' && historyStatus === 'all') return base
   const params = new URLSearchParams({ filter, text: query.text, source: query.source, category, historyStatus })
   if (domain !== 'all') params.set('domain', domain)
-  if (scene !== 'all' && scene.length > 0) params.set('scene', scene)
   return `${base}?${params}`
 }
 
@@ -251,11 +252,11 @@ export function lifestyleResourceProvider(remote: Pick<Context['remote']['avenlo
       } catch (error) {
         if (!isActive(signal)) return
         const remoteError = remoteErrorOf(error) ?? new RemoteError('avenlo-companion/read-failed', 'Lifestyle could not be read.', {})
-        if (!hasReceivedFrame || consecutiveFailures >= LIFESTYLE_RECONNECT_DELAYS_MS.length) {
+        if (!hasReceivedFrame || consecutiveFailures >= STREAM_RECONNECT_DELAYS_MS.length) {
           yield { ok: false, error: remoteError }
           return
         }
-        const delayMs = LIFESTYLE_RECONNECT_DELAYS_MS[consecutiveFailures] ?? 15_000
+        const delayMs = STREAM_RECONNECT_DELAYS_MS[consecutiveFailures] ?? 15_000
         consecutiveFailures += 1
         if (!await waitWithAbort(delayMs, signal)) return
       }
@@ -294,7 +295,7 @@ export function memoryResourceProvider(remote: {
         const sessionId = decodeURIComponent(encodedSession) as SessionId
         const searching = filter !== 'all' || query.text.length > 0 || query.source !== 'all'
           || query.category !== 'all' || (query.domain !== undefined && query.domain !== 'all')
-          || query.historyStatus !== 'all' || (query.scene !== undefined && query.scene !== 'all')
+          || query.historyStatus !== 'all'
         const cached = cachedBySession.get(sessionId)
         const needCompanionRead = !searching || cached === undefined || cached.revision !== revision
         const companionRead = needCompanionRead && remote.avenloCompanion !== undefined

@@ -351,25 +351,6 @@ export interface CompanionAttentionEscalation {
   readonly suspended: boolean
 }
 
-/** Local Markdown card edit diff item mirrored from Host `scanLocalCardEdits`. */
-export interface MemoryLocalCardDiff {
-  readonly id: MemoryId
-  readonly cardPath: string
-  readonly kind: 'modified' | 'deleted'
-  readonly oldText: string
-  readonly newText?: string
-  readonly blockedReason?: string
-}
-
-/** Local Markdown card scan report returned by Host `scanLocalCardEdits`. */
-export interface MemoryLocalCardScanReport {
-  readonly scannedFiles: number
-  readonly diffs: readonly MemoryLocalCardDiff[]
-  readonly bulkDeleteTripped: boolean
-  readonly deletedRatio: number
-  readonly readOnlyExport?: boolean | undefined
-}
-
 /** Browser-safe representation of a Chrono-Engram prospective trigger item. */
 export interface ProspectiveTriggerItem {
   readonly id: string
@@ -443,11 +424,6 @@ export interface MemoryEntryInjected {
   rollbackCausalClosure?: (targetId: string, signal: AbortSignal) => Promise<EntryActionResult>
   inspectHealth?: (signal: AbortSignal) => Promise<MemoryHealthReport>
   runDreamHygiene?: (signal: AbortSignal) => Promise<MemoryDreamHygieneResult>
-  scanLocalCardEdits?: (signal: AbortSignal) => Promise<MemoryLocalCardScanReport>
-  commitLocalCardEdits?: (
-    diffs: readonly MemoryLocalCardDiff[],
-    signal: AbortSignal,
-  ) => Promise<{ updated: number; deleted: number; skipped: number }>
   setGrowthEnabled?: (enabled: boolean, signal: AbortSignal) => Promise<EntryActionResult>
   setCautious: (enabled: boolean, signal: AbortSignal) => Promise<EntryActionResult>
   removeRecent?: (id: string, signal: AbortSignal) => Promise<EntryActionResult>
@@ -466,7 +442,6 @@ export interface MemoryEntryInjected {
     workspaceId?: string,
   ) => Promise<ProspectiveTriggerItem | undefined>
   removeProspectiveTrigger?: (id: string, signal: AbortSignal, workspaceId?: string) => Promise<boolean>
-  dismissRippleAlert?: (alertId: string, signal: AbortSignal, targetRecordId?: MemoryId) => Promise<boolean>
   resolveConflictPair?: (
     olderId: MemoryId,
     newerId: MemoryId,
@@ -516,11 +491,6 @@ export interface MemoryOwnerInjected {
   settlePendingSuggestions?: MemoryEntryInjected['settlePendingSuggestions']
   dismissPendingSuggestions?: MemoryEntryInjected['dismissPendingSuggestions']
   rollbackCausalClosure?: (targetId: string, signal: AbortSignal) => Promise<EntryActionResult>
-  scanLocalCardEdits?: (signal: AbortSignal) => Promise<MemoryLocalCardScanReport>
-  commitLocalCardEdits?: (
-    diffs: readonly MemoryLocalCardDiff[],
-    signal: AbortSignal,
-  ) => Promise<{ updated: number; deleted: number; skipped: number }>
   prepareMemory: (command: MemoryOwnerCommand, signal: AbortSignal) => Promise<MemoryOwnerPlan>
   commitMemory: (planId: string, signal: AbortSignal) => Promise<MemoryOwnerResult>
   cancelMemory: (planId: string, signal: AbortSignal) => Promise<void>
@@ -532,7 +502,6 @@ export interface MemoryOwnerInjected {
   resolveProspectiveTrigger?: MemoryEntryInjected['resolveProspectiveTrigger']
   snoozeProspectiveTrigger?: MemoryEntryInjected['snoozeProspectiveTrigger']
   removeProspectiveTrigger?: MemoryEntryInjected['removeProspectiveTrigger']
-  dismissRippleAlert?: MemoryEntryInjected['dismissRippleAlert']
   resolveConflictPair?: MemoryEntryInjected['resolveConflictPair']
   loadGraphRecords?: MemoryEntryInjected['loadGraphRecords']
 }

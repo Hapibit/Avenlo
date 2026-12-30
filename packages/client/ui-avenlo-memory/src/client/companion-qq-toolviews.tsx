@@ -246,7 +246,7 @@ export const CompanionGrowthToolView = createKeyValueToolView(
     if (status === 'done' && parsed !== null) {
       if (parsed.blocked === true) {
         nextStatus = 'stopped'
-        statusLabel = translateToolView(locale, 'companionGrowthIncognito')
+        statusLabel = translateToolView(locale, 'statusBlocked')
       } else if (parsed.retained === false) {
         nextStatus = 'stopped'
         statusLabel = translateToolView(locale, 'companionGrowthNotRetained')

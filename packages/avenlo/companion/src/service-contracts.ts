@@ -38,9 +38,8 @@ export interface AvenloCoreDbPort extends AvenloCoreDbReadOnlyPort {
   close(): void
 }
 
-/** `avenloMemoryContext` 可选只读隐私滤镜与记忆存活性查询契约。 */
+/** `avenloMemoryContext` 可选只读记忆存活性查询契约。 */
 export interface MemoryContextServicePort {
-  getSessionLens?(sessionId: string): unknown
   classifyMemoryIds?(ids: readonly string[]): unknown
   hasLiveMemory?(id: string): unknown
 }

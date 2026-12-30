@@ -54,6 +54,7 @@ export interface PetLease extends PetAppearanceLease {
   sleeping?: boolean
   softSleeping?: boolean
   companionSleeping?: boolean
+  panicHidden?: boolean
   unbind: () => void
 }
 
@@ -63,6 +64,7 @@ export interface PetIpcHandlerDeps {
   readonly rendererIdentity: (lease: PetLease) => { readonly identity?: { readonly petId: string; readonly ownerEpoch: string } }
   readonly syncLeasePrimarySide: (lease: PetLease) => void
   readonly syncLeaseGazeSuppressed: (lease: PetLease) => void
+  readonly syncVisibilityChange?: () => void
   readonly commitLayoutAndNotify: (lease: PetLease) => void
 }
 
@@ -113,7 +115,7 @@ function parseWorkCommand(input: Record<string, unknown>, generation: number): E
 
 /** Build the primary-to-pet command validator & state-transition dispatch table. */
 export function createPetCommandHandlers(
-  deps: Pick<PetIpcHandlerDeps, 'syncLeaseGazeSuppressed'>,
+  deps: Pick<PetIpcHandlerDeps, 'syncLeaseGazeSuppressed' | 'syncVisibilityChange'>,
 ): Record<string, (lease: PetLease, input: Record<string, unknown>) => PetDesktopCommand | undefined> {
   return {
     'walk-to': (l, i) => validateWalkToCommand(i, l.generation),
@@ -142,7 +144,9 @@ export function createPetCommandHandlers(
     },
     'panic-hide': (l, i) => {
       const hidden = bool(i.hidden, 'invalid pet panic-hide state')
+      l.panicHidden = hidden
       l.handle.setPanicHidden?.(hidden)
+      deps.syncVisibilityChange?.()
       return { kind: 'panic-hide', generation: l.generation, hidden }
     },
     speaking: (l, i) => validateSpeakingCommand(i, l.generation),
@@ -218,6 +222,10 @@ export function createPetReportHandlers(
       if (!candidate || !ack || i.requestId !== candidate.requestId || i.appearanceRevision !== candidate.appearanceRevision
         || i.name !== ack.name) throw new Error('pet asset acknowledgement identity mismatch')
       clearTimeout(ack.timer); l.assetAck = undefined; ack.resolve()
+      notify(l, {
+        type: 'asset-ack', generation: l.generation, requestId: candidate.requestId,
+        appearanceRevision: candidate.appearanceRevision, name: ack.name,
+      })
     },
     prepared: (l, i) => {
       const candidate = l.candidate

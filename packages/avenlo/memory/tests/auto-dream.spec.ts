@@ -486,7 +486,7 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
     expect(ownerHygiene.skippedExisting).toBe(1)
     const wsDraftId = ownerHygiene.stagedDrafts[0]!.id
     const wsDraft = store.drafts().find(d => d.id === wsDraftId)
-    expect(wsDraft?.source.kind).toBe('owner-ui')
+    expect(wsDraft?.source.kind).toBe('session')
     expect(wsDraft?.draftReason).toBe('dream-hygiene')
     expect(wsDraft?.scope).toEqual({ kind: 'workspace', workspaceId: wsB })
 

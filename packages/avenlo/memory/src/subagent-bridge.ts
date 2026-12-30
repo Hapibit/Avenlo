@@ -310,7 +310,7 @@ export function renderSubagentWorkspaceSnapshot(
   maxBytes = 2048,
 ): { readonly text: string; readonly projectedIds: readonly MemoryId[]; readonly baseCommitSeq: number } {
   const baseCommitSeq = store.getCommitSeq()
-  if (rootView.lens === 'incognito' || rootView.workspaceId === undefined || maxBytes <= 0) {
+  if (rootView.workspaceId === undefined || maxBytes <= 0) {
     return { text: '', projectedIds: [], baseCommitSeq }
   }
   const now = Date.now()

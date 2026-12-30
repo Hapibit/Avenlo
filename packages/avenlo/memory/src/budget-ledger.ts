@@ -135,6 +135,8 @@ export class BudgetLedger {
   private pendingFallbackGenerationBumps = 0
   private readonly memBudgets = new Map<string, { granted: number; used: number }>()
   private readonly memCredits = new Set<string>()
+  private readonly dirtyMemBudgets = new Set<string>()
+  private readonly dirtyMemCredits = new Set<string>()
   private readonly explicitGrantedWindows = new Set<string>()
   private closed = false
 
@@ -219,11 +221,14 @@ export class BudgetLedger {
               .run(this.memEpoch, this.memGeneration)
           }
         }
-        for (const [win, entry] of this.memBudgets) {
-          db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
-            .run(win, entry.granted, entry.used)
+        for (const win of this.dirtyMemBudgets) {
+          const entry = this.memBudgets.get(win)
+          if (entry !== undefined) {
+            db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
+              .run(win, entry.granted, entry.used)
+          }
         }
-        for (const creditId of this.memCredits) {
+        for (const creditId of this.dirtyMemCredits) {
           db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
             .run(creditId, new Date().toISOString())
         }
@@ -237,6 +242,8 @@ export class BudgetLedger {
       })
       this.pendingFallbackEpochBumps = 0
       this.pendingFallbackGenerationBumps = 0
+      this.dirtyMemBudgets.clear()
+      this.dirtyMemCredits.clear()
       this.sqliteRetryAfterMs = 0
       if (outcome.epoch !== undefined) this.memEpoch = Math.max(this.memEpoch, outcome.epoch)
       if (outcome.generation !== undefined) this.memGeneration = Math.max(this.memGeneration, outcome.generation)
@@ -389,10 +396,11 @@ export class BudgetLedger {
           committedSqlite: false,
         }
       }
-      if (creditKey !== undefined) this.memCredits.add(creditKey)
+      if (creditKey !== undefined) { this.memCredits.add(creditKey); this.dirtyMemCredits.add(creditKey) }
       const prev = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
       const nextGranted = Math.max(prev.used, Math.min(safeCap, prev.granted + safeAmount))
       this.memBudgets.set(window, { granted: nextGranted, used: prev.used })
+      this.dirtyMemBudgets.add(window)
       this.explicitGrantedWindows.add(window)
       return {
         result: {
@@ -499,7 +507,8 @@ export class BudgetLedger {
       }
       const nextUsed = entry.used + safeCost
       this.memBudgets.set(window, { granted: entry.granted, used: nextUsed })
-      if (creditKey !== undefined) this.memCredits.add(creditKey)
+      this.dirtyMemBudgets.add(window)
+      if (creditKey !== undefined) { this.memCredits.add(creditKey); this.dirtyMemCredits.add(creditKey) }
       return {
         allowed: true,
         deduplicated: false,
@@ -575,6 +584,7 @@ export class BudgetLedger {
     if (this.inMemoryOnly) {
       if (!this.memBudgets.has(window)) {
         this.memBudgets.set(window, { granted: safeGrant, used: 0 })
+        this.dirtyMemBudgets.add(window)
       }
       return
     }
@@ -647,6 +657,7 @@ export class BudgetLedger {
   }
 }
 
+const MAX_STORE_LEDGER_POOL = 16
 const storeLedgerPool = new Map<string, BudgetLedger>()
 const contextLedgerWeakMap = new WeakMap<object, BudgetLedger>()
 const storeObjLedgerWeakMap = new WeakMap<object, BudgetLedger>()
@@ -664,15 +675,24 @@ function ensureExitCleanup(): void {
 }
 
 /**
- * 获取或创建绑定到指定记忆目录的持久化预算账本实例（惰性建库，兼容 Plan 只读模式）。
- * @param directory - 记忆库根目录。
+ * 获取或创建绑定到指定记忆目录的持久化预算账本实例（有界 LRU 池上限 16，惰性建库，兼容 Plan 只读模式）。
+ * @param directoryOrDbPath - 记忆库根目录或核心数据库路径。
  * @returns 共享的目录级 `BudgetLedger` 实例。
  */
 export function getOrCreateStoreBudgetLedger(directoryOrDbPath: string): BudgetLedger {
   const key = resolveCoreDbPath(directoryOrDbPath)
   const existing = storeLedgerPool.get(key)
-  if (existing !== undefined) return existing
+  if (existing !== undefined) {
+    storeLedgerPool.delete(key)
+    storeLedgerPool.set(key, existing)
+    return existing
+  }
   ensureExitCleanup()
+  while (storeLedgerPool.size >= MAX_STORE_LEDGER_POOL) {
+    const oldestKey = storeLedgerPool.keys().next().value
+    if (oldestKey === undefined) break
+    storeLedgerPool.delete(oldestKey)
+  }
   const ledger = new BudgetLedger({ directory: key })
   storeLedgerPool.set(key, ledger)
   return ledger

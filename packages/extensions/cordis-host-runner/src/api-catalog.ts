@@ -651,8 +651,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision',
-        description: '申请后台静默 LLM 调用许可，强制执行专注态、静默、无痕、推理模型硬锁与当日预算门控并原子预占额度。',
-        parameters: [{ name: 'request', description: '后台任务类别、模型推理能力元数据、会话滤镜与预估 Token 消耗。' }],
+        description: '申请后台静默 LLM 调用许可，强制执行专注态、静默、推理模型硬锁与当日预算门控并原子预占额度。',
+        parameters: [{ name: 'request', description: '后台任务类别、模型推理能力元数据与预估 Token 消耗。' }],
         returns: '包含是否放行、拒绝原因、剩余额度及预占 `reservationId` 的裁决结果。',
       },
       {
@@ -1757,18 +1757,6 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '已恢复记录、受污染 ID 与待重验 ID 集合。',
       },
       {
-        signature: '@Remote scanLocalCardEdits(signal: AbortSignal): Promise<MemoryCardScanReport>',
-        description: '扫描本地 `files/cards/*.md` 的外部编辑器修改。',
-        parameters: [{ name: 'signal', description: '取消调用的中止信号。' }],
-        returns: '本地卡片外部修改扫描报告。',
-      },
-      {
-        signature: '@Remote async commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>',
-        description: '提交用户确认后的本地 Markdown 卡片修改。',
-        parameters: [{ name: 'diffs', description: '用户审阅确认的卡片差异列表。' }, { name: 'signal', description: '取消调用的中止信号。' }],
-        returns: '更新、删除与跳过条目计数。',
-      },
-      {
         signature: '@Remote async listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>',
         description: '读取当前根会话待确认的子代理建议数量与脱敏预览。',
         parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'signal', description: '取消调用的中止信号。' }],
@@ -1829,12 +1817,6 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '当前会话临时记忆策略。',
       },
       {
-        signature: '@Remote async setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>',
-        description: '切换当前根会话临时记忆滤镜模式。',
-        parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'lens', description: '目标临时记忆滤镜模式。' }, { name: 'signal', description: '取消调用的中止信号。' }],
-        returns: '更新后的会话临时记忆策略。',
-      },
-      {
         signature: '@Remote async muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>',
         description: '在当前会话临时忽略指定记忆条目。',
         parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'id', description: '需临时屏蔽的记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
@@ -1875,12 +1857,6 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: '删除指定前瞻性触发提醒。',
         parameters: [{ name: 'id', description: '目标触发器 ID。' }, { name: '_workspaceId', description: '保留兼容参数的工作区 ID（当前忽略）。' }, { name: 'signal', description: '取消调用的中止信号。' }],
         returns: '删除成功时返回 `true`。',
-      },
-      {
-        signature: '@Remote async dismissRippleAlert( alertId: string, targetRecordId: MemoryId | undefined, signal: AbortSignal, ): Promise<boolean>',
-        description: '忽略指定的信念波及提醒并持久化忽略状态。',
-        parameters: [{ name: 'alertId', description: '波及提醒 ID。' }, { name: 'targetRecordId', description: '可选关联目标记忆 ID。' }, { name: 'signal', description: '取消调用的中止信号。' }],
-        returns: '是否成功记录忽略状态。',
       },
       {
         signature: '@Remote async resolveConflictPair( olderId: MemoryId, newerId: MemoryId, action: ConflictArbitrationAction, signal: AbortSignal, ): Promise<ResolveConflictResult>',
@@ -10623,7 +10599,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'BackgroundLlmDenyReason',
-    declaration: 'export type BackgroundLlmDenyReason = \'l0_coding_flow\' | \'dnd_or_call\' | \'silent_mode\' | \'incognito_lens\' | \'reasoning_model_blocked\' | \'daily_call_budget_exceeded\' | \'daily_token_budget_exceeded\';',
+    declaration: 'export type BackgroundLlmDenyReason = \'l0_coding_flow\' | \'dnd_or_call\' | \'silent_mode\' | \'reasoning_model_blocked\' | \'daily_call_budget_exceeded\' | \'daily_token_budget_exceeded\';',
   },
   {
     name: 'BackgroundLlmPermitDecision',
@@ -10631,7 +10607,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'BackgroundLlmPermitRequest',
-    declaration: 'export interface BackgroundLlmPermitRequest {\n    readonly kind: string;\n    readonly allowReasoningModels?: boolean;\n    readonly modelId?: string;\n    readonly hasReasoningCapability?: boolean;\n    readonly reasoningEfforts?: readonly string[];\n    readonly lens?: string;\n    readonly estimatedTokens?: number;\n    readonly nowMs?: number;\n    readonly ignoreFocusLevel?: boolean;\n}',
+    declaration: 'export interface BackgroundLlmPermitRequest {\n    readonly kind: string;\n    readonly allowReasoningModels?: boolean;\n    readonly modelId?: string;\n    readonly hasReasoningCapability?: boolean;\n    readonly reasoningEfforts?: readonly string[];\n    readonly estimatedTokens?: number;\n    readonly nowMs?: number;\n    readonly ignoreFocusLevel?: boolean;\n}',
   },
   {
     name: 'BackoffConfig',
@@ -10756,18 +10732,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CaptureGeometry',
     declaration: 'export interface CaptureGeometry {\n    readonly captureLeft: number;\n    readonly captureTop: number;\n    readonly cropWidth: number;\n    readonly cropHeight: number;\n    readonly outputWidth: number;\n    readonly outputHeight: number;\n    readonly capturedAt: string;\n    readonly pid?: number;\n    readonly hwnd?: number;\n}',
-  },
-  {
-    name: 'CausalRippleAlert',
-    declaration: 'export interface CausalRippleAlert {\n    readonly id: string;\n    readonly createdAt: string;\n    readonly triggerRecordId: MemoryId;\n    readonly triggerText: string;\n    readonly scope?: MemoryScope;\n    readonly supersededRecordId?: MemoryId;\n    readonly supersededText?: string;\n    readonly proposals: readonly RippleRepairProposal[];\n}',
-  },
-  {
-    name: 'CausalRippleClassification',
-    declaration: 'export type CausalRippleClassification = \'contradicted_consequence\' | \'needs_recheck\' | \'unaffected\';',
-  },
-  {
-    name: 'CausalRippleSuggestedAction',
-    declaration: 'export type CausalRippleSuggestedAction = \'invalidate\' | \'review\' | \'keep_historical\';',
   },
   {
     name: 'ChangeRequestActivity',
@@ -13998,14 +13962,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface MemoryBeliefState {\n    readonly confidence: number;\n    readonly supportingEvidence: number;\n    readonly refutingEvidence: number;\n    readonly conditions?: readonly string[];\n    readonly updatedAt?: string;\n}',
   },
   {
-    name: 'MemoryCardEditDiff',
-    declaration: 'export interface MemoryCardEditDiff {\n    readonly id: MemoryId;\n    readonly cardPath: string;\n    readonly kind: \'modified\' | \'deleted\';\n    readonly oldText: string;\n    readonly newText?: string;\n    readonly blockedReason?: string;\n}',
-  },
-  {
-    name: 'MemoryCardScanReport',
-    declaration: 'export interface MemoryCardScanReport {\n    readonly scannedFiles: number;\n    readonly diffs: readonly MemoryCardEditDiff[];\n    readonly bulkDeleteTripped: boolean;\n    readonly deletedRatio: number;\n    readonly readOnlyExport?: boolean;\n}',
-  },
-  {
     name: 'MemoryCategory',
     declaration: 'export type MemoryCategory = \'user_fact\' | \'ai_background\' | \'shared_experience\';',
   },
@@ -14079,7 +14035,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryHealthReport',
-    declaration: 'export interface MemoryHealthReport {\n    readonly generatedAt: string;\n    readonly score: number;\n    readonly grade: MemoryHealthGrade;\n    readonly summary: {\n        readonly activeCount: number;\n        readonly coreCoveredCount: number;\n        readonly indexedOverflowCount: number;\n        readonly topicBucketCount: number;\n        readonly duplicateClusterCount: number;\n        readonly contradictionCount: number;\n        readonly attentionCount: number;\n        readonly rotCandidateCount: number;\n        readonly flakyProceduralCount?: number;\n        readonly codeDriftedCount?: number;\n    };\n    readonly duplicates: readonly MemoryDuplicateCluster[];\n    readonly contradictions: readonly MemoryContradictionPair[];\n    readonly needsAttention: readonly MemoryAttentionItem[];\n    readonly rotCandidates: readonly MemoryRotCandidate[];\n    readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[];\n    readonly codeDrifted?: readonly MemoryCodeDriftedItem[];\n    readonly topicBuckets: readonly MemoryTopicBucketSummary[];\n    readonly rippleAlerts?: readonly CausalRippleAlert[];\n}',
+    declaration: 'export interface MemoryHealthReport {\n    readonly generatedAt: string;\n    readonly score: number;\n    readonly grade: MemoryHealthGrade;\n    readonly summary: {\n        readonly activeCount: number;\n        readonly coreCoveredCount: number;\n        readonly indexedOverflowCount: number;\n        readonly topicBucketCount: number;\n        readonly duplicateClusterCount: number;\n        readonly contradictionCount: number;\n        readonly attentionCount: number;\n        readonly rotCandidateCount: number;\n        readonly flakyProceduralCount?: number;\n        readonly codeDriftedCount?: number;\n    };\n    readonly duplicates: readonly MemoryDuplicateCluster[];\n    readonly contradictions: readonly MemoryContradictionPair[];\n    readonly needsAttention: readonly MemoryAttentionItem[];\n    readonly rotCandidates: readonly MemoryRotCandidate[];\n    readonly flakyProcedures?: readonly MemoryFlakyProcedureItem[];\n    readonly codeDrifted?: readonly MemoryCodeDriftedItem[];\n    readonly topicBuckets: readonly MemoryTopicBucketSummary[];\n}',
   },
   {
     name: 'MemoryId',
@@ -14099,7 +14055,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryOverview',
-    declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    emergentScenes?: readonly MemorySceneSummary[];\n    rippleAlerts?: readonly CausalRippleAlert[];\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n    sessionPolicy?: SessionMemoryPolicy;\n}',
+    declaration: 'export interface MemoryOverview {\n    storageDir?: string;\n    recallMode?: \'keyword\' | \'hybrid-configured\';\n    embeddingMode?: MemoryEmbeddingMode;\n    bailianAuthorized?: boolean;\n    remoteAuthorized?: boolean;\n    recallStrategy?: MemoryRecallStrategy;\n    preferences?: MemoryPreference[];\n    pending: MemoryDraft[];\n    approved: MemoryRecord[];\n    pendingTotal: number;\n    approvedTotal: number;\n    historyTotal: number;\n    evolutionTotal: number;\n    pendingPage: number;\n    approvedPage: number;\n    historyPage: number;\n    evolutionPage: number;\n    pendingPages: number;\n    approvedPages: number;\n    historyPages: number;\n    evolutionPages: number;\n    history: MemoryRecord[];\n    evolutions: MemoryEvolutionView[];\n    recent: RecentNote[];\n    cautious: boolean;\n    epistemicStatus?: \'GROUNDED_HIGH\' | \'CONFLICTING_EVIDENCE\' | \'FORGOTTEN_TOMBSTONE\' | \'LOW_EVIDENCE_ABSTAIN\';\n    sessionPolicy?: SessionMemoryPolicy;\n}',
   },
   {
     name: 'MemoryOwnerBackupImportInput',
@@ -14168,10 +14124,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'MemoryRotCandidate',
     declaration: 'export interface MemoryRotCandidate {\n    readonly id: MemoryId;\n    readonly text: string;\n    readonly domain: MemoryDomain;\n    readonly scopeKind: MemoryScope[\'kind\'];\n    readonly retention: number;\n    readonly idleDays: number;\n    readonly useCount: number;\n    readonly reason: \'low-retention\' | \'stale-session\';\n}',
-  },
-  {
-    name: 'MemorySceneSummary',
-    declaration: 'export interface MemorySceneSummary {\n    readonly id: string;\n    readonly label: string;\n    readonly count: number;\n    readonly recordIds: readonly MemoryId[];\n    readonly topTags: readonly string[];\n    readonly latestUpdatedAt: string;\n}',
   },
   {
     name: 'MemoryScope',
@@ -15878,10 +15830,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReviewVerdict = \'approved\' | \'changes-requested\' | \'commented\' | \'dismissed\';',
   },
   {
-    name: 'RippleRepairProposal',
-    declaration: 'export interface RippleRepairProposal {\n    readonly targetRecordId: MemoryId;\n    readonly targetText: string;\n    readonly causedByRecordId: MemoryId;\n    readonly newFactText: string;\n    readonly classification: Exclude<CausalRippleClassification, \'unaffected\'>;\n    readonly suggestedAction: CausalRippleSuggestedAction;\n    readonly reason: string;\n    readonly hopDistance: 1 | 2 | 3;\n    readonly sharedEntities: readonly string[];\n}',
-  },
-  {
     name: 'RoiBounds',
     declaration: 'export interface RoiBounds {\n    readonly left: number;\n    readonly top: number;\n    readonly width: number;\n    readonly height: number;\n}',
   },
@@ -16494,12 +16442,8 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionLogUploadRequest {\n    readonly sessionId: SessionId;\n    readonly purpose?: string;\n}',
   },
   {
-    name: 'SessionMemoryLens',
-    declaration: 'export type SessionMemoryLens = \'full\' | \'workspace\' | \'incognito\';',
-  },
-  {
     name: 'SessionMemoryPolicy',
-    declaration: 'export interface SessionMemoryPolicy {\n    readonly lens: SessionMemoryLens;\n    readonly mutedIds: readonly MemoryId[];\n}',
+    declaration: 'export interface SessionMemoryPolicy {\n    readonly mutedIds: readonly MemoryId[];\n}',
   },
   {
     name: 'SessionMessage',

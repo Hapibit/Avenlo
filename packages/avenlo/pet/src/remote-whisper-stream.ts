@@ -9,7 +9,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import {
   checkPetBackgroundLlmPermit, debugPetOptionalError,
-  readCompanionAmbient, readCompanionPersonaContext, readPetSessionMemoryLens, recordPetBackgroundLlmUsage,
+  readCompanionAmbient, readCompanionPersonaContext, recordPetBackgroundLlmUsage,
   releasePetBackgroundLlmPermit,
 } from './ephemeral-chat.ts'
 import type { EphemeralChatFlightCoordinator } from './ephemeral-chat-flight.ts'
@@ -298,17 +298,13 @@ export async function executeStartWhisper(
           const snapshot = await readWhisperRecent(deps.ctx, agent, workSignal)
           if (!snapshot || !snapshot.isCurrent()) throw new Error('pet: whisper context unavailable')
           if (!automaticAllowed()) throw new Error('pet: automatic whisper suppressed while silent')
-          const lens = readPetSessionMemoryLens(deps.ctx, String(sessionId))
-          const incognito = lens === 'incognito'
-          if (automaticLease !== undefined && incognito) throw new Error('pet: automatic whisper blocked (incognito_lens)')
-          // 0.4 显式构造 system 并严格执行 incognito/workspace 隐私隔离。
           const previousWhisper = automaticLease === undefined ? undefined : deps.store.previousWhisperText(id, agent.session)
-          const recentWhispers = incognito ? [] : deps.store.recentWhisperLinesFor(agent.session, 6)
-          const ambient = readCompanionAmbient(deps.ctx, String(sessionId), lens)
-          const personaContext = readCompanionPersonaContext(deps.ctx, String(sessionId), undefined, lens)
-          const upcomingTodos = lens === 'full' ? deps.todos.cachedUpcoming(2) : []
+          const recentWhispers = deps.store.recentWhisperLinesFor(agent.session, 6)
+          const ambient = readCompanionAmbient(deps.ctx, String(sessionId))
+          const personaContext = readCompanionPersonaContext(deps.ctx, String(sessionId))
+          const upcomingTodos = deps.todos.cachedUpcoming(2)
           const context = buildWhisperContextJson({
-            recent: incognito ? [] : snapshot.recent,
+            recent: snapshot.recent,
             previousWhisper,
             recentWhispers,
             ...pickDefined({

@@ -469,7 +469,7 @@ describe('Avenlo Memory 5 surgical grafts invariants', () => {
     expect(searchText).not.toContain('龙井绿茶')
   })
 
-  it('Graft 3: rejects stale guarded writes after forget, incognito lens, revertWrite, muteRecord, and rev drift', async () => {
+  it('Graft 3: rejects stale guarded writes after forget, muteRecord, revertWrite, and rev drift', async () => {
     const dir = await makeTempDir()
     const store = await MemoryStore.open(dir)
     cleanups.push(() => { store.close() })
@@ -486,24 +486,9 @@ describe('Avenlo Memory 5 surgical grafts invariants', () => {
     expect(base).toBeDefined()
     if (base === undefined) return
 
-    const snapIncognito = captureStoreWriteGateSnapshot(store)
-    store.setSessionLens(sessionId, 'incognito')
-    expect(store.policyEpoch).toBeGreaterThan(snapIncognito.policyEpoch)
-    const staleIncognito = await commitWithWriteGate(
-      gate => store.remember({
-        category: 'user_fact',
-        text: '隐身模式切换后的在途巩固',
-        scope: { kind: 'workspace', workspaceId: wsId },
-        source: { sessionId, seqs: [2], detail: 'bg', nature: 'reported' },
-      }, view, undefined, { expectedRev: gate.expectedRev, policyEpoch: gate.policyEpoch }),
-      snapIncognito,
-    )
-    expect(staleIncognito).toMatchObject({ state: 'stale', reason: 'policy-epoch-mismatch' })
-    expect(store.listApproved(view).some(r => r.text.includes('隐身模式切换后'))).toBe(false)
-
-    store.setSessionLens(sessionId, 'full')
     const snapMute = captureStoreWriteGateSnapshot(store)
     store.muteRecordForSession(sessionId, base.id)
+    expect(store.policyEpoch).toBeGreaterThan(snapMute.policyEpoch)
     const staleMute = await commitWithWriteGate(
       gate => store.remember({
         category: 'user_fact',
@@ -579,7 +564,7 @@ describe('Avenlo Memory 5 surgical grafts invariants', () => {
     await store2.idle()
     const events = agent.session.snapshotEvents()
     spyEphemeralLlm(ctx, async () => {
-      store2.setSessionLens(agent.session.id, 'incognito')
+      store2.muteRecordForSession(agent.session.id, base.id)
       return JSON.stringify([{
         category: 'user_fact',
         text: '习惯早晨喝美式黑咖啡',
@@ -1087,9 +1072,9 @@ describe('Avenlo Memory 5 surgical grafts invariants', () => {
     )
     expect(staleB).toMatchObject({ state: 'stale', reason: 'rev-drift' })
 
-    // PolicyEpoch bump (forget / incognito) STILL rejects any target-scoped gate inside the lock
+    // PolicyEpoch bump (forget / muteRecord) STILL rejects any target-scoped gate inside the lock
     const freshGate = buildTargetScopedWriteGate(captureStoreWriteGateSnapshot(store), store.listApproved(view), [])
-    store.setSessionLens(sessionId, 'incognito')
+    store.muteRecordForSession(sessionId, targetB.id)
     let caughtPolicyErr: unknown
     try {
       checkWriteGateSync(freshGate, store.getCommitSeq(), store.getCommitSeq(), { records: store.listApproved(view) }, store.policyEpoch)

@@ -859,3 +859,43 @@ it('skips initial frame 0 in subscribeChanges, reconnects with backoff after str
     await f.ctx.fiber.dispose()
   }
 })
+
+it('stops subscribeChanges immediately on deterministic auth/permission errors and caps transient retries', async () => {
+  vi.useFakeTimers()
+  const f = await fixture(true)
+  try {
+    let mode: 'auth' | 'transient' = 'auth'
+    const watchChanges = vi.fn((_sig: AbortSignal) => (async function* () {
+      if (mode === 'auth') {
+        throw new RemoteError('avenlo-memory/read-failed', '401 Unauthorized', {})
+      }
+      throw new Error('transient socket reset')
+    })())
+    Object.assign(f.ctx.get('remote:avenloMemory') as object, { watchChanges })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    const page = f.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'subscribeChanges'>
+
+    const authController = new AbortController()
+    injected.subscribeChanges!(() => {}, authController.signal)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(watchChanges).toHaveBeenCalledTimes(1)
+    authController.abort()
+
+    watchChanges.mockClear()
+    mode = 'transient'
+    const transientController = new AbortController()
+    injected.subscribeChanges!(() => {}, transientController.signal)
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(watchChanges).toHaveBeenCalledTimes(8)
+    transientController.abort()
+
+    await fiber.dispose()
+  } finally {
+    vi.useRealTimers()
+    await f.ctx.fiber.dispose()
+  }
+})

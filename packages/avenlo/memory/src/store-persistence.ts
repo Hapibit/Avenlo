@@ -30,11 +30,11 @@ import {
 } from './store-persistence-helpers.ts'
 import { RECENT_HARD_BYTES, RECENT_HARD_ITEMS, validateProposalWriteInputs, type RememberWriteOptions, type RevisionObserverHub, type WorkspaceLivenessCoordinator } from './store-policy.ts'
 import { hasBm25RelevantPreferenceChanges, hasBm25RelevantRecordChanges, MemoryRecallEngine, resolveStoreLimitsAndEmbedding, selectRecallRecordsFromDocument } from './store-recall.ts'
-import { computeNextCommitSeq, exportMaterializedCardsBestEffort, hasNonUsageMemoryDocumentChanges, loadStaleDiskSyncSnapshot, MemoryUsageTracker, purgeMatchingCuesForRecords } from './store-usage.ts'
+import { computeNextCommitSeq, hasNonUsageMemoryDocumentChanges, loadStaleDiskSyncSnapshot, MemoryUsageTracker, purgeMatchingCuesForRecords } from './store-usage.ts'
 import { commitMatchedUsageWithPromotion, promoteLegacyMatchedUsageInDocument } from './store-usage-promotion.ts'
 import type {
   MemoryCategory, MemoryDomain, MemoryId, MemoryIndexEntry, MemoryLimits, MemoryOwnerPlan, MemoryOwnerResult,
-  MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome, MemoryRecord,
+  MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord,
   MemoryRevertResult, MemoryView, MemoryWriteResult, RecentNote,
 } from './types.ts'
 import { MemoryV3Companion } from './v3-companion.ts'
@@ -42,6 +42,16 @@ import { forgetAffected, memoryValidity } from './validity.ts'
 import { checkWriteGateSync, resolveWriteGateFromOptions, verifyExpectedRecordRevSync, type ExpectedRecordRevCheck, type WriteGateSnapshot } from './write-gate.ts'
 
 export type { DualDocCommitPlan } from './store-persistence-helpers.ts'
+
+/** `recallDetailed` 可选检索过滤与模式参数。 */
+export interface RecallDetailedOptions {
+  readOnly?: boolean
+  skipUsage?: boolean
+  skipSyncProbe?: boolean
+  domain?: MemoryDomain
+  topic?: string
+  recallStrategy?: MemoryRecallStrategy
+}
 
 /** 管理 `MemoryStore` 的 `avenlo-core.sqlite` 按行增量持久化、派生索引同步及跨进程水位线同步。 */
 export class StorePersistenceEngine {
@@ -85,7 +95,7 @@ export class StorePersistenceEngine {
     this.docRev = deps.docRev; this.commitSeq = deps.commitSeq; this.hasDiskOnlyColdRows = deps.hasDiskOnlyColdRows === true
     this.runtimeDb = new MemoryRuntimeDb(deps.dbPath, { coreDb: deps.coreDb })
     this.v3 = new MemoryV3Companion(deps.dbPath, {
-      onRevision: () => { this.notifyRevision() }, coreDb: deps.coreDb, runtimeDb: this.runtimeDb, beliefRecorder: this.usageTracker,
+      onRevision: () => { this.notifyRevision() }, coreDb: deps.coreDb,
     })
     this.semanticIndex = new SemanticIndex(createRuntimeVectorCache(this.runtimeDb))
     for (const row of deps.memories.records) {
@@ -243,11 +253,6 @@ export class StorePersistenceEngine {
       dirtyRecordIds: diff.dirtyIds, deletedRecordIds: diff.deletedIds, ...pickDefined({ beforeById }),
     }).docRev
   }
-  private exportCards(changedCardIds: ReadonlySet<MemoryId>, records: readonly MemoryRecord[] = this.memories.records): Promise<void> {
-    return exportMaterializedCardsBestEffort({
-      exportDir: this.cardsExportDir, records, changedCardIds, workspaceAnchors: this.deps.liveness.workspaceAnchors,
-    })
-  }
   private loadCurrentStateInTx(
     prepare: (sql: string) => StatementSync, cloneRecords: boolean | 'hot-only' = true,
   ): LoadedCoreMemoryState & { readonly beforeMemories: MemoryDocument; readonly beforeById: ReadonlyMap<MemoryId, MemoryRecord> } {
@@ -331,7 +336,7 @@ export class StorePersistenceEngine {
     change: (document: MemoryDocument) => T, signal?: AbortSignal, beforeCommit?: () => void, opOverride?: MemoryOpEntry['op'],
     options?: { readonly mutatesRecords?: boolean; readonly cloneMode?: boolean | 'hot-only'; readonly writeGate?: WriteGateSnapshot; readonly expectedRecordRev?: ExpectedRecordRevCheck },
   ): Promise<T> {
-    return this.serialize(async () => {
+    return this.serialize(() => {
       signal?.throwIfAborted()
       const prevMemories = this.memories, prevPreferences = this.preferences
       const cloneMode: boolean | 'hot-only' = options?.cloneMode ?? (options?.mutatesRecords !== false)
@@ -355,7 +360,7 @@ export class StorePersistenceEngine {
           return {
             ...current, result: structuredClone(result), unchanged: true, memories: next, preferences: nextPreferences,
             recent: nextRecent, commitSeq: Math.max(this.commitSeq, current.commitSeq), syncedDerived: false,
-            invalidatedSemanticIds: [] as MemoryId[], exportPayload: undefined, flushedSnapshots: undefined,
+            invalidatedSemanticIds: [] as MemoryId[], flushedSnapshots: undefined,
             usageSyncRecords: [] as MemoryRecord[], recordDelta: undefined,
           }
         }
@@ -374,7 +379,6 @@ export class StorePersistenceEngine {
         }).docRev
         const toInvalidate: MemoryId[] = [...changedRecords.map(r => r.id), ...finalDiff.deletedIds]
         let committedCommitSeq = this.commitSeq, syncedDerived = false
-        let exportPayload: { readonly records: readonly MemoryRecord[]; readonly changedIds: ReadonlySet<MemoryId> } | undefined
         if (changedRecords.length > 0) {
           const primary = newActiveRecords[0] ?? changedRecords[0]
           let committedSeq = nextCommitSeq
@@ -398,12 +402,11 @@ export class StorePersistenceEngine {
             reportMemoryUnexpectedFallback('store mutate syncRecords failed', this.runtimeDb.getLastPersistenceError()?.message ?? 'syncRecords returned false')
           }
           syncedDerived = true
-          exportPayload = { records: next.records, changedIds: new Set(changedRecords.map(r => r.id)) }
         }
         return {
           ...current, result: structuredClone(result), unchanged: false, memories: next, preferences: nextPreferences,
           recent: nextRecent, docRev: nextDocRev, commitSeq: Math.max(committedCommitSeq, current.commitSeq), syncedDerived,
-          invalidatedSemanticIds: toInvalidate, exportPayload, flushedSnapshots, usageSyncRecords: finalDiff.dirtyRecords,
+          invalidatedSemanticIds: toInvalidate, flushedSnapshots, usageSyncRecords: finalDiff.dirtyRecords,
           recordDelta: beforeDoc === this.memories ? { dirtyRecords: finalDiff.dirtyRecords, deletedIds: finalDiff.deletedIds } : undefined,
         }
       })
@@ -421,7 +424,6 @@ export class StorePersistenceEngine {
         this.syncBm25IfChanged(prevMemories, outcome.memories, prevPreferences, outcome.preferences)
         return outcome.result
       }
-      if (outcome.exportPayload !== undefined) await this.exportCards(outcome.exportPayload.changedIds, outcome.exportPayload.records)
       this.syncRevisionAfterRead(prevMemories, outcome.memories, prevPreferences, outcome.preferences)
       this.coreDb.notifyDomainChanged('memory', { commitSeq: this.commitSeq, originInstanceId: this.instanceId })
       return outcome.result
@@ -480,11 +482,11 @@ export class StorePersistenceEngine {
       this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences)
     }, signal)
   }
-  /** 单事务结算文档内全部到期记录并提交 `memory_ops` 与只读卡片导出。 */
+  /** 单事务结算文档内全部到期记录并提交 `memory_ops`。 */
   settleExpirations(verifyScope: () => void, signal?: AbortSignal): Promise<void> {
     verifyScope()
     if (!hasExpiredActiveRecord(this.memories)) return Promise.resolve()
-    return this.serialize(async () => {
+    return this.serialize(() => {
       signal?.throwIfAborted()
       verifyScope()
       const prevMemories = this.memories, prevPreferences = this.preferences
@@ -502,7 +504,6 @@ export class StorePersistenceEngine {
         this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, false, true); return
       }
       for (const id of committed.settled) this.semanticIndex.invalidate(id)
-      await this.exportCards(committed.settled)
       this.changed()
     }, signal)
   }
@@ -513,7 +514,7 @@ export class StorePersistenceEngine {
     nowIso?: string,
     options?: { readonly skipShortTermPromotion?: boolean },
   ): Promise<MemoryRecord[]> {
-    return this.serialize(async () => {
+    return this.serialize(() => {
       signal?.throwIfAborted()
       const prevMemories = this.memories, prevPreferences = this.preferences
       const committed = this.runImmediateTx((db, prepare) => {
@@ -541,7 +542,6 @@ export class StorePersistenceEngine {
       const matchedOut = committed.matched.map(row => row.status === 'active' ? this.usageTracker.overlayUsage(row) : { ...row })
       this.refreshDbProbeVersion()
       for (const id of committed.settledIds) this.semanticIndex.invalidate(id)
-      if (committed.settledIds.size > 0) await this.exportCards(committed.settledIds)
       const prefsBm25Changed = !isDeepStrictEqual(prevPreferences, this.preferences)
         && hasBm25RelevantPreferenceChanges(prevPreferences, this.preferences)
       const revisionDirty = committed.settledIds.size > 0 || prefsBm25Changed || committed.promotedCount > 0
@@ -595,7 +595,6 @@ export class StorePersistenceEngine {
       for (const id of committed.plan.invalidatedIds) this.semanticIndex.invalidate(id)
       try {
         await purgeMatchingCuesForRecords(this.deps.cueBuffer, committed.plan.purgeCueRows)
-        await this.exportCards(committed.plan.changedCardIds, committed.plan.document.records)
       } finally {
         this.changed()
         this.deps.onMemoryChanged?.(committed.plan.changeEvent)
@@ -776,7 +775,7 @@ export class StorePersistenceEngine {
     readonly category?: MemoryCategory
     readonly limit: number
     readonly signal?: AbortSignal
-    readonly options?: { readOnly?: boolean; skipUsage?: boolean; skipSyncProbe?: boolean; domain?: MemoryDomain; topic?: string }
+    readonly options?: RecallDetailedOptions
   }): Promise<MemoryRecallOutcome> {
     const { query, view, resolveView, getLiveRecord, category, limit, signal, options } = params
     const domain = options?.domain, topic = normalizeTopicFilter(options?.topic)
@@ -797,7 +796,7 @@ export class StorePersistenceEngine {
       usageTracker: this.usageTracker, runtimeDb: this.runtimeDb,
       liveMemories: () => this.memories, livePreferences: () => this.preferences,
       contentGeneration: () => this.contentGeneration, prefsGeneration: () => this.prefsGeneration,
-      getLiveRecord, ...pickDefined({ category, domain, topic, signal }),
+      getLiveRecord, ...pickDefined({ category, domain, topic, signal, recallStrategy: options?.recallStrategy }),
     })
     if (selection.selectedIds.length === 0) {
       return {

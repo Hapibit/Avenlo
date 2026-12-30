@@ -1,6 +1,5 @@
 /** Pure helpers for growth auto-evolution state, legacy preset filtering, and trait origin metadata. */
-import type { GrowthEvolutionResult, GrowthEvolutionScope, GrowthTrait, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { GrowthEvolutionResult, GrowthTrait, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
 
 /** Minimum allowed turn cadence for automatic growth evolution. */
 export const GROWTH_AUTO_EVOLVE_MIN_TURNS = 10
@@ -117,18 +116,6 @@ export function classifyGrowthOrigin(
   return 'evolved'
 }
 
-/** Filter out legacy ungrounded built-in defaults and sort real traits by relevance (enabled -> pinned -> recency). */
-export function filterRealGrowthTraits(growth: readonly GrowthTrait[]): readonly GrowthTrait[] {
-  return growth
-    .filter(item => !isLegacyPresetGrowthTrait(item))
-    .sort((left, right) =>
-      Number(right.enabled) - Number(left.enabled)
-      || Number(right.pinned) - Number(left.pinned)
-      || right.updatedAt - left.updatedAt
-      || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
-    )
-}
-
 /** Format an epoch-millisecond timestamp as local `YYYY-MM-DD HH:mm`, or `null` when invalid. */
 export function formatGrowthTimestamp(timestampMs: number | undefined): string | null {
   if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) return null
@@ -147,22 +134,4 @@ export function summarizeGrowthEvolutionRoots(result: GrowthEvolutionResult): {
     ?? Number(result.interrupted === true)
   const skipped = (result.roots?.filter(root => root.status === 'skipped').length ?? 0) + (result.skippedRoots ?? 0)
   return { failures, skipped }
-}
-
-/** Resolve the preferred global growth evolution handler with legacy session fallback. */
-export function resolveGlobalGrowthEvolve(
-  actions: {
-    readonly evolveGrowthGlobal?: ((signal: AbortSignal) => Promise<GrowthEvolutionResult>) | undefined
-    readonly evolveGrowth?: (
-      (sessionId: SessionId, signal: AbortSignal, scope?: GrowthEvolutionScope) => Promise<GrowthEvolutionResult>
-    ) | undefined
-  } | undefined,
-  sessionId: SessionId | undefined,
-): ((signal: AbortSignal) => Promise<GrowthEvolutionResult>) | undefined {
-  if (actions?.evolveGrowthGlobal !== undefined) return actions.evolveGrowthGlobal
-  if (sessionId !== undefined && actions?.evolveGrowth !== undefined) {
-    const run = actions.evolveGrowth
-    return signal => run(sessionId, signal, 'all')
-  }
-  return undefined
 }

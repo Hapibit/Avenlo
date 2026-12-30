@@ -122,7 +122,9 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const liveLeases = (): PetLease[] => [...leases.values()].filter(
     lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
   )
-  const isVisible = (): boolean => !disposed && liveLeases().some(lease => lease.handle.window.isVisible())
+  const isVisible = (): boolean => !disposed && liveLeases().some(
+    lease => lease.panicHidden !== true && lease.handle.window.isVisible(),
+  )
   const syncVisibilityChange = (): void => {
     const next = isVisible()
     if (next === lastReportedVisible) return
@@ -236,6 +238,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     lease.sleeping = false
     lease.softSleeping = false
     lease.companionSleeping = false
+    lease.panicHidden = false
     syncLeaseGazeSuppressed(lease)
     lease.readyAnnounced = false
     lease.commands.clear()
@@ -410,7 +413,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     return delivered
   }
 
-  const commandHandlers = createPetCommandHandlers({ syncLeaseGazeSuppressed })
+  const commandHandlers = createPetCommandHandlers({ syncLeaseGazeSuppressed, syncVisibilityChange })
   const reportHandlers = createPetReportHandlers({ notify, syncLeasePrimarySide, syncLeaseGazeSuppressed })
 
   const register = (channel: string, operation: (event: IpcMainInvokeEvent, payload: unknown) => unknown): void => {
@@ -576,6 +579,13 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
             if (!activeLease || !activeLease.loaded || activeLease.handle.window.isDestroyed()) return
             runDesktopTeardown('pet-viewport-sync', () => {
               send(activeLease, { type: 'viewport', generation: activeLease.generation, viewport })
+            })
+          },
+          onDragCancel: () => {
+            const activeLease = leases.get(petId)
+            if (!activeLease || !activeLease.loaded || activeLease.handle.window.isDestroyed()) return
+            runDesktopTeardown('pet-drag-cancel', () => {
+              send(activeLease, { type: 'drag-cancel', generation: activeLease.generation })
             })
           },
           onCursorGaze: (gaze: { nx: number; ny: number }) => {

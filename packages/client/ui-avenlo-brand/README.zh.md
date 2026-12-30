@@ -1,5 +1,5 @@
 ---
-description: "采用 0.4 前侧栏标记与字标样式的 Avenlo 几何星标与字标品牌插件。"
+description: "面向侧栏与空白会话首页的 Avenlo 几何星标与字标品牌插件。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包为 Web 与桌面端提供自绘的 Avenlo 几何星标与字标 SVG 图形。浏览器端向 `sidebar.brand.mark`、`sidebar.brand.name` 注册 0.4 前的鱼形标记与 `Avenlo` 文字字标，不从 `ui-primitives` 导入品牌图形，也不注入 `ui-theme`；会话首页保留 `ui-conversation` 的鱼形标记与欢迎语回退。本包仅负责浏览器端品牌呈现，不产生任何模型上下文或网络请求。
+本包为 Web 与桌面端提供自绘的 Avenlo 几何星标与字标 SVG 图形，向 `sidebar.brand.mark`、`sidebar.brand.name` 与 `conversation.hero.brand.mark` 注册占位组件，不从 `ui-primitives` 导入品牌图形，也不注入 `ui-theme`。本包仅负责浏览器端品牌呈现，不产生任何模型上下文或网络请求。
 
 ## 目录
 
@@ -23,9 +23,9 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-Avenlo 的 `web-app` overlay 会停用 `@deepseek-ai/dsh-client-ui-brand-official` 并挂载本包，从而让 0.4 前的 Avenlo 标记与字标独占侧栏顶部，避免 `kind: 'single'` 插槽冲突，空白会话首页仍保留鱼形标记与欢迎语回退。
+Avenlo 的 `web-app` overlay 会停用 `@deepseek-ai/dsh-client-ui-brand-official` 并挂载本包，从而让 Avenlo 星标与字标独占侧栏顶部和空白会话首页，避免 `kind: 'single'` 插槽冲突。
 
-`apply(ctx)` 通过 `ctx.slots.inject()` 等待侧栏插槽声明就绪后，将 `LegacySidebarBrandMark` 注册到 `sidebar.brand.mark`，并将 `LegacySidebarBrandName` 注册到 `sidebar.brand.name`。所有 SVG 均通过 `currentColor` 绘制，自动适配浅色与深色主题令牌；`AvenloBrandMark` 与 `AvenloBrandName` 仍导出供桌面 artwork 使用。
+`apply(ctx)` 通过 `ctx.slots.inject()` 等待侧栏与会话插槽声明就绪后，将 `AvenloBrandMark` 注册到 `sidebar.brand.mark` 与 `conversation.hero.brand.mark`，并将 `AvenloBrandName` 注册到 `sidebar.brand.name`。所有 SVG 均通过 `currentColor` 绘制，自动适配浅色与深色主题令牌。
 
 -----
 

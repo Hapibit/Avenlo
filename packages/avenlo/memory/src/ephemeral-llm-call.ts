@@ -132,6 +132,8 @@ export async function runBoundedEphemeralLlmCall(options: {
   readonly timeoutMessage?: string
   readonly emptyResultMessage?: string
   readonly ephemeralFallbackLogLabel?: string
+  /** 仅在调用方显式允许时才在辅助模型解析失败后回退主对话路由；静默后台任务默认 `false` 防止暗中劫持昂贵主模型。 */
+  readonly allowPrimaryFallback?: boolean
   readonly onBeforeFallback?: () => boolean
 }): Promise<BoundedEphemeralLlmResult> {
   const {
@@ -153,6 +155,7 @@ export async function runBoundedEphemeralLlmCall(options: {
     overflowMessage = 'memory: 后台整理返回内容超出字符上限。',
     timeoutMessage = 'memory: 后台整理请求超时。',
     emptyResultMessage = 'memory: 后台整理没有返回文本。',
+    allowPrimaryFallback = false,
     onBeforeFallback,
   } = options
 
@@ -201,7 +204,9 @@ export async function runBoundedEphemeralLlmCall(options: {
       ? { provider: agent.options.provider, model: agent.options.model }
       : undefined
     const slot = bindMemoryAuxiliarySlot(ctx)
-    let route = primaryRoute
+    let route: { readonly provider: string; readonly model: string } | undefined = slot === undefined
+      ? primaryRoute
+      : undefined
     let configureCall: ConfigureCall = (controls, modelInfo) => ({
       ...pickLowReasoningEffort(controls, modelInfo),
       maxTokens: maxOutputTokens,
@@ -227,7 +232,19 @@ export async function runBoundedEphemeralLlmCall(options: {
           if (throwOnUnavailable) throw new Error('memory: 当前会话没有可用模型路由。')
           return { status: 'unavailable' }
         }
-        logContextDebug(ctx, 'avenlo-memory: auxiliary model resolve fallback: %s', resolveError)
+        if (allowPrimaryFallback && primaryRoute !== undefined) {
+          logContextDebug(ctx, 'avenlo-memory: explicit primary fallback after auxiliary resolve failure: %s', resolveError)
+          route = primaryRoute
+        } else {
+          logContextDebug(ctx, 'avenlo-memory: auxiliary model resolve failed (primary fallback disabled): %s', resolveError)
+          if (throwOnStreamError) {
+            throw resolveError instanceof Error ? resolveError : new Error('memory: 辅助模型路由解析失败。')
+          }
+          if (throwOnUnavailable) {
+            throw new Error('memory: 辅助模型不可用，已阻止静默回退主对话模型。')
+          }
+          return { status: 'unavailable' }
+        }
       }
     }
     if (route === undefined) {

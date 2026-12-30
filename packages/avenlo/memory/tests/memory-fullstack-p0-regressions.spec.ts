@@ -5,35 +5,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
-  createToolResultMessage,
   createUserMessage,
   LlmAdapter,
-  ToolCallId,
   type GenerateOptions,
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
-import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import * as memoryPlugin from '../src/index.ts'
 import { closeStoreBudgetLedger } from '../src/budget-ledger.ts'
 import { closeAllCoreDbs } from '../src/core-db.ts'
 import { closeEpisodicTimelineDb } from '../src/episodic-timeline.ts'
-import { experienceCandidates } from '../src/experience.ts'
 import {
   LOW_EVIDENCE_RAW_LEXICAL_THRESHOLD,
   resolveLowEvidenceLexicalThreshold,
   resolvePreStepAbstainScore,
 } from '../src/index-prestep-helpers.ts'
-import { consolidateCues } from '../src/remote.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryStore } from '../src/store.ts'
 import { evaluateEpistemicRecallState, formatEpistemicGateContext } from '../src/tombstone-abstention.ts'
 import { STANDARD_CORE_MEMORY_TOOLS } from '../src/tools.ts'
 import type { MemoryId, MemoryView } from '../src/types.ts'
-import { getOwnerMemoryUi, spyEphemeralLlm } from './memory-test-helpers.ts'
+import { getOwnerMemoryUi } from './memory-test-helpers.ts'
 
 const cleanups: (() => Promise<void> | void)[] = []
 const tempDirs: string[] = []
@@ -81,65 +76,6 @@ function extractAvenloMemoryTexts(request: GenerateOptions): string {
     .filter(message => message.source?.kind === 'avenlo-memory')
     .flatMap(message => message.content.flatMap(block => (block.type === 'text' ? [block.text] : [])))
     .join('\n')
-}
-
-function makeRecoveryEvents(turn: number): SessionEvent[] {
-  const call1 = ToolCallId(`rec-fail-${String(turn)}`)
-  const call2 = ToolCallId(`rec-ok-${String(turn)}`)
-  return [
-    { seq: SessionSeq(1), time: 1000, type: 'turn/start', data: { turn } },
-    {
-      seq: SessionSeq(2),
-      time: 1010,
-      type: 'user/message',
-      surfaceOp: 'append',
-      data: createUserMessage({ content: [{ type: 'text', text: '帮我读取项目配置' }], source: { kind: 'user' } }),
-    },
-    {
-      seq: SessionSeq(3),
-      time: 1020,
-      type: 'tool/call',
-      data: { turn, step: 1, callId: call1, name: 'pwsh', arguments: '{"command":"cat missing.json"}' },
-    },
-    {
-      seq: SessionSeq(4),
-      time: 1030,
-      type: 'tool/result',
-      surfaceOp: 'append',
-      data: {
-        turn,
-        step: 1,
-        message: createToolResultMessage({
-          callId: call1,
-          content: [{ type: 'text', text: 'ENOENT: missing file' }],
-          isError: true,
-        }),
-        error: { name: 'Error', code: 'ENOENT', reason: 'missing file' },
-      },
-    },
-    {
-      seq: SessionSeq(5),
-      time: 1040,
-      type: 'tool/call',
-      data: { turn, step: 2, callId: call2, name: 'read_file', arguments: '{"path":"package.json"}' },
-    },
-    {
-      seq: SessionSeq(6),
-      time: 1050,
-      type: 'tool/result',
-      surfaceOp: 'append',
-      data: {
-        turn,
-        step: 2,
-        message: createToolResultMessage({
-          callId: call2,
-          content: [{ type: 'text', text: '{"name":"avenlo"}' }],
-          isError: false,
-        }),
-      },
-    },
-    { seq: SessionSeq(7), time: 1060, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } },
-  ]
 }
 
 describe('Long-Term Memory Full-Stack Host Fixes (P0-1/P0-2/P0-3/P0-5/P1-2/P2)', () => {
@@ -362,126 +298,6 @@ describe('Long-Term Memory Full-Stack Host Fixes (P0-1/P0-2/P0-3/P0-5/P1-2/P2)',
     expect(injected).not.toContain('多肉植物')
   })
 
-  it('[P0-3] incognito lens blocks cues, prospective triggers, tool cues, autonomous recovery drafts, consolidateCues, and Pet Digest; workspace lens blocks global promotion', async () => {
-    const dir = await makeTempDir('avenlo-p0-mem-incognito-')
-    const store = await MemoryStore.open(dir)
-    cleanups.push(() => { store.close() })
-
-    const incSid = SessionId('sess-p0-incognito')
-    const leakedSid = SessionId('sess-p0-turned-incognito')
-
-    // Pre-seed a promise cue BEFORE switching leakedSid to incognito -> Pet Digest & consolidateCues must still block it
-    const preCue = await store.recordUserCue(leakedSid, 1, '我们约定周末一起去爬山，下周记得提醒我准备装备')
-    expect(preCue).toBeDefined()
-    expect(store.getPetDigest().some(item => item.id === `cue:${preCue!.id}`)).toBe(true)
-
-    store.setSessionLens(leakedSid, 'incognito')
-    expect(store.getPetDigest().some(item => item.id === `cue:${preCue!.id}`)).toBe(false)
-
-    // Active incognito session blocks user cues, tool cues, and autonomous recovery drafts
-    store.setSessionLens(incSid, 'incognito')
-    expect(await store.recordUserCue(incSid, 1, '我每天早上都喜欢喝手冲咖啡，以后请记住')).toBeUndefined()
-    expect(await store.recordToolCue(incSid, 2, 'avenlo_explain_card', { title: 'secret-topic' })).toBeUndefined()
-    expect(store.listUnconsolidatedCues(incSid)).toEqual([])
-
-    const cand = experienceCandidates(makeRecoveryEvents(1), 0, 10)[0]
-    expect(cand).toBeDefined()
-    const staged = await store.stageAutonomousRecoveryDraft(
-      { candidate: cand!, userTexts: ['帮我读取项目配置'] },
-      { sessionId: incSid },
-    )
-    expect(staged).toBeUndefined()
-    expect(store.drafts()).toEqual([])
-
-    // Live lifecycle + consolidateCues under incognito & workspace lens
-    const home = await makeTempDir('avenlo-p0-mem-incognito-live-')
-    vi.stubEnv('DSH_HOME', home)
-    const ctx = new Context()
-    cleanups.push(async () => { await ctx.fiber.dispose() })
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
-    await ctx.plugin(TokenMeter)
-    await ctx.plugin(UserQuestions)
-
-    const wsId = WorkspaceId('ws-p0-lens-boundary')
-    const wsSid = SessionId('sess-p0-workspace-lens')
-    const incLiveSid = SessionId('sess-p0-incognito-live')
-    ctx.provide('workspaceRegistry')
-    ctx.set('workspaceRegistry' as never, {
-      list: () => [{ id: wsId, path: home, sessionIds: [wsSid] }],
-      get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: home, sessionIds: [wsSid] } : undefined),
-    } as never)
-
-    await ctx.plugin(memoryPlugin)
-    const adapter = new ReplyAdapter()
-    ctx.llm.registerAdapter(['mock'], adapter)
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const incAgent = await loop.create(incLiveSid, { provider: 'mock', model: 'mock' })
-    const wsAgent = await loop.create(wsSid, { provider: 'mock', model: 'mock' })
-    const ownerUi = getOwnerMemoryUi(ctx)
-
-    // Switch incAgent to incognito -> user message must NOT capture cues or prospective triggers
-    await ownerUi.setSessionLens(incAgent, 'incognito', new AbortController().signal)
-    incAgent.followup(createUserMessage({
-      content: [{ type: 'text', text: '我以后只喝乌龙茶，下次打开项目记得提醒我提交周报' }],
-      source: { kind: 'user' },
-    }))
-    await incAgent.whenIdle()
-
-    const liveStore = await MemoryStore.open(join(home, 'avenlo'))
-    try {
-      expect(liveStore.listUnconsolidatedCues(incLiveSid)).toEqual([])
-      expect(liveStore.v3.prospective.list()).toEqual([])
-    } finally {
-      liveStore.close()
-    }
-
-    // consolidateCues skips incognito sessions without calling LLM
-    const wsSeq = wsAgent.session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: '我以后都偏好使用极简风格回答问题' }],
-      source: { kind: 'user' },
-    }), { surfaceOp: 'append' }).seq
-    const llmSpy = spyEphemeralLlm(ctx, () => JSON.stringify([{
-      category: 'user_fact',
-      text: '用户以后偏好使用极简风格回答',
-      seqs: [wsSeq],
-      quote: '我以后都偏好使用极简风格回答问题',
-      scope: 'global',
-    }]))
-    const incStore = await MemoryStore.open(join(home, 'avenlo'))
-    cleanups.push(() => { incStore.close() })
-    await incStore.recordUserCue(wsSid, wsSeq, '我以后都偏好使用极简风格回答问题')
-    incStore.setSessionLens(incLiveSid, 'incognito')
-    const incRes = await consolidateCues({
-      ctx, store: incStore, sessionId: incLiveSid, trigger: 'manual', signal: new AbortController().signal,
-    })
-    expect(incRes.skippedReason).toBe('incognito')
-    expect(llmSpy).not.toHaveBeenCalled()
-
-    // Workspace lens prevents consolidation from promoting cues to scope: 'global'
-    incStore.setSessionLens(wsSid, 'workspace')
-    const wsEvents = wsAgent.session.snapshotEvents()
-    const wsRes = await consolidateCues({
-      ctx,
-      store: incStore,
-      sessionId: wsSid,
-      trigger: 'manual',
-      signal: new AbortController().signal,
-      observe: async () => ({
-        events: wsEvents,
-        [Symbol.dispose]() {},
-      }),
-    })
-    expect(wsRes.skippedReason).toBeUndefined()
-    const createdScopes = [
-      ...incStore.listApproved({ sessionId: wsSid, workspaceId: wsId }).map(r => r.scope.kind),
-      ...incStore.drafts().map(d => d.scope?.kind),
-    ]
-    expect(createdScopes.length).toBeGreaterThan(0)
-    expect(createdScopes).not.toContain('global')
-    expect(createdScopes).toContain('workspace')
-    expect(wsAgent.session.id).toBe(wsSid)
-  })
-
   it('[P0-5] standard and super-agent preset tool filter includes forget, index, study_review, and review', () => {
     for (const expectedTool of [
       'avenlo_memory_search',
@@ -513,7 +329,7 @@ describe('Long-Term Memory Full-Stack Host Fixes (P0-1/P0-2/P0-3/P0-5/P1-2/P2)',
     const agent = await loop.create(sid, { provider: 'mock', model: 'mock' })
     const ownerUi = getOwnerMemoryUi(ctx)
 
-    // Watch revision bumps on setSessionLens / muteRecordForSession / unmuteRecordForSession
+    // Watch revision bumps on muteRecordForSession / unmuteRecordForSession
     const watchCtrl = new AbortController()
     const watchIter = ownerUi.watchChanges(watchCtrl.signal)[Symbol.asyncIterator]()
     const nextRev = async (): Promise<number> => {
@@ -529,19 +345,15 @@ describe('Long-Term Memory Full-Stack Host Fixes (P0-1/P0-2/P0-3/P0-5/P1-2/P2)',
     const revAfterRemember = await nextRev()
     expect(revAfterRemember).toBeGreaterThan(rev0)
 
-    await ownerUi.setSessionLens(agent, 'workspace', new AbortController().signal)
-    const revAfterLens = await nextRev()
-    expect(revAfterLens).toBeGreaterThan(revAfterRemember)
-
     await ownerUi.muteRecordForSession(agent, recId, new AbortController().signal)
     const revAfterMute = await nextRev()
-    expect(revAfterMute).toBeGreaterThan(revAfterLens)
+    expect(revAfterMute).toBeGreaterThan(revAfterRemember)
 
     // overview() and sessionSearch() both populate sessionPolicy
     const ov = await ownerUi.overview(agent, 0, 0, 0, 0, new AbortController().signal)
-    expect(ov.sessionPolicy).toEqual({ lens: 'workspace', mutedIds: [recId] })
+    expect(ov.sessionPolicy).toEqual({ mutedIds: [recId] })
     const searched = await ownerUi.sessionSearch(agent, 'all', 0, 0, 0, 0, { text: '', source: 'all' }, new AbortController().signal)
-    expect(searched.sessionPolicy).toEqual({ lens: 'workspace', mutedIds: [recId] })
+    expect(searched.sessionPolicy).toEqual({ mutedIds: [recId] })
 
     await ownerUi.unmuteRecordForSession(agent, recId, new AbortController().signal)
     const revAfterUnmute = await nextRev()

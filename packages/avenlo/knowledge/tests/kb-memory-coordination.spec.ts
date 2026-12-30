@@ -311,7 +311,7 @@ describe('KbTurnCoordinator unit behavior', () => {
 })
 
 describe('registerWorkspaceKnowledge coordination wiring', () => {
-  it('exposes ctx.avenloKnowledge, hooks search/read tools, clears on turn/end & disposal, and preserves MemoryLens isolation', async () => {
+  it('exposes ctx.avenloKnowledge, hooks search/read tools, clears on turn/end & disposal, and isolates sessions', async () => {
     const base = await realpath(await mkdtemp(join(tmpdir(), 'avenlo-kb-coord-')))
     const wsA = join(base, 'ws-a')
     await mkdir(wsA, { recursive: true })
@@ -326,22 +326,12 @@ describe('registerWorkspaceKnowledge coordination wiring', () => {
 
     const sessionA = SessionId('kb-coord-session-a')
     const sessionB = SessionId('kb-coord-session-b')
-    const sessionIncognito = SessionId('kb-coord-session-incognito')
-
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([
-      [sessionA, 'full'],
-      [sessionB, 'workspace'],
-      [sessionIncognito, 'incognito'],
-    ])
-    ctx.provide('avenloMemoryContext', {
-      getSessionLens: (sid: string) => lenses.get(sid) ?? 'full',
-    } as never)
 
     provideTestWorkspaceRegistry(ctx, [{
       id: 'ws-a',
       path: wsA,
       title: 'Workspace A',
-      sessionIds: [sessionA, sessionB, sessionIncognito],
+      sessionIds: [sessionA, sessionB],
     }])
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     ctx.llm.registerAdapter(['mock'], new NoopAdapter())
@@ -363,7 +353,6 @@ describe('registerWorkspaceKnowledge coordination wiring', () => {
 
     const agentA = await loop.create(sessionA, { provider: 'mock', model: 'mock' }, { cwd: wsA })
     const agentB = await loop.create(sessionB, { provider: 'mock', model: 'mock' }, { cwd: wsA })
-    const agentIncognito = await loop.create(sessionIncognito, { provider: 'mock', model: 'mock' }, { cwd: wsA })
 
     // Zero-hit search must NOT set active KB turn context
     await executeKbTool(ctx, agentA, 'avenlo_kb_search', { query: 'no-match-sentinel' })
@@ -376,11 +365,6 @@ describe('registerWorkspaceKnowledge coordination wiring', () => {
     expect(kbService?.matchesRecentKbExcerpt(sessionA, ZH_KB_EXCERPT)).toBe(true)
     expect(kbService?.hasActiveKbTurnContext(sessionB)).toBe(false)
     expect(kbService?.matchesRecentKbExcerpt(sessionB, EN_KB_EXCERPT)).toBe(false)
-
-    // Incognito session gets isolated empty store and NEVER sees sessionA's excerpts
-    await executeKbTool(ctx, agentIncognito, 'avenlo_kb_search', { query: 'JWT signing keys rotation' })
-    expect(kbService?.hasActiveKbTurnContext(sessionIncognito)).toBe(false)
-    expect(kbService?.matchesRecentKbExcerpt(sessionIncognito, EN_KB_EXCERPT)).toBe(false)
 
     // Real session turn/end clears active-turn flag while retaining post-turn anti-echo ring
     agentA.session.append('turn/start', { turn: 1 })

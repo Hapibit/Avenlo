@@ -91,8 +91,8 @@ function makeToolRunContext(input: {
   }
 }
 
-describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsError, path safety, UTF-16 truncation, bounded tokenCache', () => {
-  it('enforces incognito, workspace lens, and mutedIds across write/draft/review/forget/recent/study/experience tools while preserving explicit overrides', async () => {
+describe('R3-W4: per-session mutedIds policy unification, bi-temporal guards, ToolArgsError, path safety, UTF-16 truncation, bounded tokenCache', () => {
+  it('enforces mutedIds across forget/recent/study tools while preserving explicit overrides and experience ToolArgsError validation', async () => {
     const home = await makeTempDir('avenlo-r3-lens-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -119,80 +119,7 @@ describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsEr
       source: { kind: 'user', rpcId: 'r3-u1' },
     }), { surfaceOp: 'append' })
 
-    // 1. Incognito lens blocks ALL mutating memory tools
-    await ui.setSessionLens(agent, 'incognito', sig)
-    const remInc = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-inc-rem'),
-      name: 'avenlo_memory_remember',
-      arguments: { category: 'user_fact', text: '改为使用浅色主题写代码', detail: '口述', nature: 'reported' },
-      agent,
-      signal: sig,
-    })
-    expect(remInc.isError).toBe(true)
-    expect(JSON.stringify(remInc)).toContain('无痕模式')
-
-    const draftInc = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-inc-draft'),
-      name: 'avenlo_memory_draft',
-      arguments: { category: 'user_fact', text: '改为使用浅色主题写代码', detail: '口述', nature: 'reported' },
-      agent,
-      signal: sig,
-    })
-    expect(draftInc.isError).toBe(true)
-    expect(JSON.stringify(draftInc)).toContain('无痕模式')
-
-    const forgetInc = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-inc-forget'),
-      name: 'avenlo_memory_forget',
-      arguments: { ids: [globalId] },
-      agent,
-      signal: sig,
-    })
-    expect(forgetInc.isError).toBe(true)
-    expect(JSON.stringify(forgetInc)).toContain('无痕模式')
-
-    const recentInc = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-inc-recent'),
-      name: 'avenlo_recent_note',
-      arguments: { text: '切到浅色主题', detail: '口述', sharing: 'session' },
-      agent,
-      signal: sig,
-    })
-    expect(recentInc.isError).toBe(true)
-    expect(JSON.stringify(recentInc)).toContain('无痕模式')
-
-    const studyInc = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-inc-study'),
-      name: 'avenlo_memory_study_review',
-      arguments: { id: studyId, rating: 3 },
-      agent,
-      signal: sig,
-    })
-    expect(studyInc.isError).toBe(true)
-    expect(JSON.stringify(studyInc)).toContain('无痕模式')
-
-    // 2. Workspace lens blocks mutating/forgetting/reviewing global records
-    await ui.setSessionLens(agent, 'workspace', sig)
-    const forgetGlobalInWs = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-ws-forget'),
-      name: 'avenlo_memory_forget',
-      arguments: { ids: [globalId] },
-      agent,
-      signal: sig,
-    })
-    expect(forgetGlobalInWs.isError).toBe(true)
-
-    const correctGlobalInWs = await executeSingleTool(ctx, {
-      callId: ToolCallId('r3-ws-correct'),
-      name: 'avenlo_memory_correct',
-      arguments: { category: 'user_fact', text: '改为使用浅色主题写代码', detail: '口述', nature: 'reported', replaces: globalId },
-      agent,
-      signal: sig,
-    })
-    expect(correctGlobalInWs.isError).toBe(true)
-
-    // 3. Full lens + per-record mute blocks forget/correct/study_review/recent_note on muted IDs
-    await ui.setSessionLens(agent, 'full', sig)
+    // 1. Per-record mute blocks forget/study_review/recent_note on muted IDs
     await ui.muteRecordForSession(agent, globalId, sig)
     await ui.muteRecordForSession(agent, studyId, sig)
 
@@ -223,44 +150,31 @@ describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsEr
     })
     expect(studyMuted.isError).toBe(true)
 
-    // 4. Standalone store + experience tool checks
+    // 2. Standalone store + experience tool checks
     const expDir = await makeTempDir('avenlo-r3-exp-')
     const expStore = await MemoryStore.open(expDir)
     cleanups.push(async () => { expStore.close() })
-    expStore.setSessionLens(agent.session.id, 'incognito')
+    expStore.muteRecordForSession(agent.session.id, globalId)
 
     // applySessionPolicyToView preserves explicit overrides while filling omitted fields
-    const explicitFull = expStore.applySessionPolicyToView({ sessionId: agent.session.id, lens: 'full' })
-    expect(explicitFull.lens).toBe('full')
-    const inheritedIncognito = expStore.applySessionPolicyToView({ sessionId: agent.session.id })
-    expect(inheritedIncognito.lens).toBe('incognito')
+    const explicitEmpty = expStore.applySessionPolicyToView({ sessionId: agent.session.id, mutedIds: new Set() })
+    expect(explicitEmpty.mutedIds?.size).toBe(0)
+    const inheritedMuted = expStore.applySessionPolicyToView({ sessionId: agent.session.id })
+    expect(inheritedMuted.mutedIds?.has(globalId)).toBe(true)
 
     agent.session.append('turn/start', { turn: 1 })
     const expCallId = ToolCallId('exp-tc-1')
-    const callEv = agent.session.append('tool/call', { turn: 1, step: 1, callId: expCallId, name: 'read_file', arguments: '{}' })
-    const resultEv = agent.session.append('tool/result', {
+    agent.session.append('tool/call', { turn: 1, step: 1, callId: expCallId, name: 'read_file', arguments: '{}' })
+    agent.session.append('tool/result', {
       turn: 1,
       step: 1,
       message: createToolResultMessage({ callId: expCallId, isError: false, content: [{ type: 'text', text: 'ok' }] }),
     }, { surfaceOp: 'append' })
-    const endEv = agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    const candidateId = `${callEv.seq}:${resultEv.seq}:${endEv.seq}`
+    agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
-    await ui.setSessionLens(agent, 'incognito', sig)
     const expTool = agent.ctx.tools.get('avenlo_memory_experience', agent)
     expect(expTool).toBeDefined()
     if (expTool === undefined) return
-    const expIncArgs = { action: 'remember', candidate_id: candidateId, category: 'ai_background' }
-    await expect(expTool.execute(
-      expIncArgs,
-      makeToolRunContext({
-        name: 'avenlo_memory_experience',
-        callId: ToolCallId('exp-exec-1'),
-        agent,
-        signal: sig,
-        arguments: expIncArgs,
-      }),
-    )).rejects.toThrow(/无痕模式/u)
     const expBadArgs = { action: 'remember', candidate_id: 'bad-id', category: 'ai_background' }
     await expect(expTool.execute(
       expBadArgs,
@@ -274,7 +188,7 @@ describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsEr
     )).rejects.toThrow(ToolArgsError)
   })
 
-  it('enforces bi-temporal validity, lens, and mutedIds in rankCrossWorkspaceRecords and transaction validity in store.get/listApproved', async () => {
+  it('enforces bi-temporal validity and mutedIds in rankCrossWorkspaceRecords and transaction validity in store.get/listApproved', async () => {
     const wsA = WorkspaceId('ws-r3-a')
     const wsB = WorkspaceId('ws-r3-b')
     const sess = SessionId('sess-r3-cross')
@@ -329,24 +243,6 @@ describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsEr
     expect(rankCrossWorkspaceRecords({
       memories: doc,
       query: 'pnpm workspace build cache',
-      resolvedView: { ...fullView, lens: 'incognito' },
-      tokensFor: item => prepareBM25Tokens(item.text),
-      limit: 10,
-      nowMs,
-    })).toEqual([])
-
-    expect(rankCrossWorkspaceRecords({
-      memories: doc,
-      query: 'pnpm workspace build cache',
-      resolvedView: { ...fullView, lens: 'workspace' },
-      tokensFor: item => prepareBM25Tokens(item.text),
-      limit: 10,
-      nowMs,
-    })).toEqual([])
-
-    expect(rankCrossWorkspaceRecords({
-      memories: doc,
-      query: 'pnpm workspace build cache',
       resolvedView: { ...fullView, mutedIds: new Set([validForeign.id]) },
       tokensFor: item => prepareBM25Tokens(item.text),
       limit: 10,
@@ -389,11 +285,8 @@ describe('R3-W4: session lens policy unification, bi-temporal guards, ToolArgsEr
     expect(store.history(viewB).map(r => r.id)).toContain(futureRec.id)
     expect(store.history(viewB).map(r => r.id)).toContain(expiredValidToRec.id)
 
-    // recallCrossWorkspace automatically honors registered session lens & mutedIds even with bare view
+    // recallCrossWorkspace automatically honors registered session mutedIds even with bare view
     expect(store.recallCrossWorkspace('pnpm cache', fullView, 5).map(h => h.record.id)).toEqual([savedForeign.id])
-    store.setSessionLens(sess, 'workspace')
-    expect(store.recallCrossWorkspace('pnpm cache', fullView, 5)).toEqual([])
-    store.setSessionLens(sess, 'full')
     store.muteRecordForSession(sess, savedForeign.id)
     expect(store.recallCrossWorkspace('pnpm cache', fullView, 5)).toEqual([])
   })

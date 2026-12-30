@@ -1,7 +1,5 @@
 /** Auto-Dream 2.0 安全维护草稿暂存器：100% 幂等暂存可人工审阅的合并草稿，绝不静默删除或覆写记忆。 */
-import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { curateAceDeltaMerge } from './ace-curator.ts'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { refuseSecrets } from './evolution.ts'
 import { isAbortError, pickDefined, sameMemoryScope } from './internal-helpers.ts'
 import type {
@@ -56,9 +54,9 @@ export interface RunDreamHygieneStagingParams {
   readonly signal: AbortSignal
   /** 单次维护最多暂存的合并草稿数量（自动钳制在 1–5，默认 3）。 */
   readonly maxDrafts?: number
-  /** 可选关联会话身份；提供时构造会话来源，否则构造 `owner-ui` 来源。 */
+  /** 可选关联会话身份；缺省回退至合成会话标识 `'dream-hygiene'`（始终以非 Owner `session/observed` 来源落盘，绝不伪造 `owner-ui`）。 */
   readonly sessionId?: SessionId
-  /** 可选操作标识工厂（仅 `owner-ui` 来源使用，缺省使用 `randomUUID`）。 */
+  /** @deprecated 自动维护草稿不再伪造 `owner-ui` 来源，保留可选字段仅为调用方类型兼容。 */
   readonly operationIdFactory?: () => string
 }
 
@@ -125,21 +123,14 @@ function buildMergeProposal(
   memberIds: readonly MemoryId[],
   mergedText: string,
   sessionId: SessionId | undefined,
-  operationIdFactory: (() => string) | undefined,
 ): MemoryProposal {
-  const source: MemorySource = sessionId !== undefined
-    ? {
-      sessionId,
-      seqs: [],
-      detail: DREAM_HYGIENE_SOURCE_DETAIL,
-      nature: 'reported',
-    }
-    : {
-      kind: 'owner-ui',
-      operationId: (operationIdFactory ?? randomUUID)(),
-      detail: DREAM_HYGIENE_SOURCE_DETAIL,
-      nature: 'reported',
-    }
+  const source: MemorySource = {
+    kind: 'session',
+    sessionId: sessionId ?? SessionId('dream-hygiene'),
+    seqs: [],
+    detail: DREAM_HYGIENE_SOURCE_DETAIL,
+    nature: 'observed',
+  }
 
   return {
     category: canonical.category,
@@ -213,13 +204,7 @@ export async function runDreamHygieneStaging(
       continue
     }
 
-    const rawMergedText = cluster.suggestedMergedText.trim()
-    if (!isSafeMergedText(rawMergedText)) {
-      continue
-    }
-
-    const curated = curateAceDeltaMerge(eligible.records, rawMergedText, MAX_MERGED_TEXT_BYTES)
-    const mergedText = curated.mergedText
+    const mergedText = cluster.suggestedMergedText.trim()
     if (!isSafeMergedText(mergedText) || params.sink.isTombstonedText?.(mergedText, eligible.canonical.scope) === true) {
       continue
     }
@@ -229,7 +214,6 @@ export async function runDreamHygieneStaging(
       memberIds,
       mergedText,
       params.sessionId,
-      params.operationIdFactory,
     )
 
     let staged: MemoryDraft | undefined

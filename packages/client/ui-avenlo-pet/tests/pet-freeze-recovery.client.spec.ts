@@ -25,6 +25,7 @@ import { watchPetWithSlowRecovery } from '../src/client/watch-retry.ts'
 import { createBrowserPetCarrier, type BrowserPetCarrier } from '../src/client/web-pet-carrier.ts'
 import {
   createAssetBlobCache,
+  playBaseLoop,
   playClip,
   type PetSlotState,
 } from '../src/client/web-pet-carrier-assets.ts'
@@ -740,6 +741,367 @@ describe('pet freeze recovery regressions', () => {
 
     expect(back.paused).toBe(false)
     expect(diagnostics).toHaveLength(0)
+    player.dispose()
+  })
+
+  it('desktop-bridge renews 15s handshake timer on asset-ack across >15s transfer and clears timer during slow confirmAppearance(true)', async () => {
+    const actions: PetActionMeta[] = [
+      { name: 'idle', role: 'idle', pool: 'idle' },
+      { name: 'wave', role: 'action', pool: 'category', category: 'demo' },
+    ]
+    const first = petFixture()
+    first.enabled = true
+    first.pendingAppearance = { requestId: 'candidate', id: 'fish', version: '1', revision: 1, actions }
+    const committed: PetView = {
+      ...first,
+      revision: first.revision + 1,
+      appearance: { id: 'fish', version: '1', revision: 1, actions },
+      pendingAppearance: null,
+    }
+    const queue: PetView[] = [first]
+    let wake: (() => void) | undefined
+    let listener: ((event: PetDesktopEvent) => void) | undefined
+    let resolveConfirm!: (view: PetView) => void
+    const confirmAppearance = vi.fn<PetBridgeRemote['confirmAppearance']>(
+      () => new Promise<PetView>((resolve) => { resolveConfirm = resolve }),
+    )
+    const desktop: PetDesktopApi = {
+      open: vi.fn<PetDesktopApi['open']>(async ({ generation }) => {
+        listener?.({ type: 'ready', generation })
+        return { generation }
+      }),
+      hide: vi.fn(async () => {}),
+      present: vi.fn(async () => {}),
+      command: vi.fn(async () => {}),
+      activate: vi.fn(async () => {}),
+      discard: vi.fn(async () => {}),
+      notice: vi.fn(async () => {}),
+      subscribe: vi.fn<PetDesktopApi['subscribe']>((handler) => {
+        listener = handler
+        return () => { listener = undefined }
+      }),
+    }
+    const remote: PetBridgeRemote = {
+      watch: async function* (signal) {
+        const abort = () => wake?.()
+        signal.addEventListener('abort', abort)
+        try {
+          while (!signal.aborted) {
+            const frame = queue.shift()
+            if (frame !== undefined) yield frame
+            else await new Promise<void>((resolve) => { wake = resolve })
+          }
+        } finally { signal.removeEventListener('abort', abort) }
+      },
+      asset: vi.fn<PetBridgeRemote['asset']>(async (_id, _v, name): Promise<PetAsset> => ({
+        mime: 'video/webm', dataBase64: btoa(name), digest: `d-${name}`,
+      })),
+      catalog: vi.fn<PetBridgeRemote['catalog']>(async () => ({
+        id: 'fish', version: '1', revision: 1, actions,
+        scheduler: { top: { idle: 100, turn: 0, move: 0 }, categories: {} },
+      })),
+      configure: vi.fn(async () => committed),
+      importAppearance: vi.fn(async () => first),
+      play: vi.fn(),
+      stop: vi.fn(async () => null),
+      confirmAppearance,
+      rendererReady: vi.fn(async () => committed),
+      rendererDetached: vi.fn(async () => null),
+      report: vi.fn(async () => 'ok' as const),
+      sendInput: vi.fn<PetBridgeRemote['sendInput']>(async (_s, _t, requestId) => ({ queued: true as const, requestId })),
+    }
+    const onError = vi.fn()
+    const bridge = startPetDesktopBridge({
+      remote, desktop, failureText: 'fail', actionFailedText: 'fail', sessionFailedText: 'fail',
+      queryBalance: vi.fn(async () => null),
+      startChat: vi.fn(async () => 's1' as SessionId),
+      newSession: vi.fn(async () => 's1' as SessionId),
+      onError,
+    })
+
+    try {
+      await flush()
+      expect(desktop.present).toHaveBeenCalledTimes(1)
+      // (a) Active chunk transfer >15s: asset-ack at 10s & 20s keeps handshake alive without timing out
+      await vi.advanceTimersByTimeAsync(10_000)
+      listener?.({ type: 'asset-ack', generation: 2, requestId: 'candidate', appearanceRevision: 1, name: 'idle' })
+      await flush()
+      await vi.advanceTimersByTimeAsync(10_000)
+      listener?.({ type: 'asset-ack', generation: 2, requestId: 'candidate', appearanceRevision: 1, name: 'wave' })
+      await flush()
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(confirmAppearance).not.toHaveBeenCalled()
+      expect(desktop.discard).not.toHaveBeenCalled()
+
+      // (b) prepared(ok:true) clears handshake timer during slow confirmAppearance(true) (>20s) -> zero confirmAppearance(false) / discard
+      listener?.({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true })
+      await flush()
+      expect(confirmAppearance).toHaveBeenCalledTimes(1)
+      expect(confirmAppearance).toHaveBeenCalledWith('candidate', true, '', expect.any(AbortSignal))
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(confirmAppearance).toHaveBeenCalledTimes(1)
+      expect(desktop.discard).not.toHaveBeenCalled()
+
+      resolveConfirm(committed)
+      await flush()
+      expect(desktop.activate).toHaveBeenCalledWith({ generation: 2, requestId: 'candidate', appearanceRevision: 1 })
+      listener?.({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 })
+      await flush()
+      expect(onError).not.toHaveBeenCalled()
+    } finally {
+      await bridge.dispose()
+      await bridge.done
+    }
+  })
+
+  it('ensureLazyActionLoaded times out hung desktop.present at 15s, discards candidate, and unblocks subsequent lazy command', async () => {
+    const actions: PetActionMeta[] = [
+      { name: 'idle', role: 'idle', pool: 'idle' },
+      { name: 'wave', role: 'action', pool: 'category', category: 'demo' },
+      { name: 'jump', role: 'action', pool: 'category', category: 'demo' },
+    ]
+    const first = petFixture()
+    first.enabled = true
+    first.renderer.ready = true
+    first.pendingAppearance = null
+    first.appearance = { id: 'fish', version: '1', revision: 1, actions }
+    const queue: PetView[] = [first]
+    let wake: (() => void) | undefined
+    let listener: ((event: PetDesktopEvent) => void) | undefined
+    let lazyPresentCount = 0
+    const report = vi.fn<PetBridgeRemote['report']>(async () => 'ok')
+
+    const desktop: PetDesktopApi = {
+      open: vi.fn<PetDesktopApi['open']>(async ({ generation }) => {
+        listener?.({ type: 'ready', generation })
+        return { generation }
+      }),
+      hide: vi.fn(async () => {}),
+      present: vi.fn<PetDesktopApi['present']>(async (appearance) => {
+        if (!appearance.requestId.startsWith('lazy:')) return
+        lazyPresentCount += 1
+        if (lazyPresentCount === 1) {
+          await new Promise<void>(() => {})
+        }
+        listener?.({
+          type: 'prepared',
+          generation: appearance.generation,
+          requestId: appearance.requestId,
+          appearanceRevision: appearance.appearanceRevision,
+          ok: true,
+        })
+      }),
+      command: vi.fn(async () => {}),
+      activate: vi.fn<PetDesktopApi['activate']>(async (decision) => {
+        listener?.({
+          type: 'activated',
+          generation: decision.generation,
+          requestId: decision.requestId,
+          appearanceRevision: decision.appearanceRevision,
+        })
+      }),
+      discard: vi.fn(async () => {}),
+      notice: vi.fn(async () => {}),
+      subscribe: vi.fn<PetDesktopApi['subscribe']>((handler) => {
+        listener = handler
+        return () => { listener = undefined }
+      }),
+    }
+    const remote: PetBridgeRemote = {
+      watch: async function* (signal) {
+        const abort = () => wake?.()
+        signal.addEventListener('abort', abort)
+        try {
+          while (!signal.aborted) {
+            const frame = queue.shift()
+            if (frame !== undefined) yield frame
+            else await new Promise<void>((resolve) => { wake = resolve })
+          }
+        } finally { signal.removeEventListener('abort', abort) }
+      },
+      asset: vi.fn<PetBridgeRemote['asset']>(async (_id, _v, name): Promise<PetAsset> => ({
+        mime: 'video/webm', dataBase64: btoa(name), digest: `d-${name}`,
+      })),
+      catalog: vi.fn<PetBridgeRemote['catalog']>(async () => ({
+        id: 'fish', version: '1', revision: 1, actions,
+        scheduler: { top: { idle: 100, turn: 0, move: 0 }, categories: {} },
+      })),
+      configure: vi.fn(async () => first),
+      importAppearance: vi.fn(async () => first),
+      play: vi.fn(),
+      stop: vi.fn(async () => null),
+      confirmAppearance: vi.fn(async () => first),
+      rendererReady: vi.fn(async () => first),
+      rendererDetached: vi.fn(async () => null),
+      report,
+      sendInput: vi.fn<PetBridgeRemote['sendInput']>(async (_s, _t, requestId) => ({ queued: true as const, requestId })),
+    }
+    const bridge = startPetDesktopBridge({
+      remote, desktop, failureText: 'fail', actionFailedText: 'fail', sessionFailedText: 'fail',
+      queryBalance: vi.fn(async () => null),
+      startChat: vi.fn(async () => 's1' as SessionId),
+      newSession: vi.fn(async () => 's1' as SessionId),
+      onError: vi.fn(),
+    })
+
+    try {
+      await flush()
+      listener?.({ type: 'prepared', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true })
+      await flush()
+      listener?.({ type: 'activated', generation: 2, requestId: 'resume:1', appearanceRevision: 1 })
+      await flush()
+
+      // 1st lazy command hangs inside desktop.present -> 15s timeout calls discard + reports failure
+      queue.push({
+        ...first,
+        revision: 2,
+        command: {
+          petId: 'avenlo-pet' as PetId, sessionId: 's1' as SessionId, playbackId: 'pb-hung' as PlaybackId,
+          commandId: 'cmd-hung' as PetCommandId, name: 'wave', appearanceRevision: 1, rendererGeneration: 2,
+          status: 'accepted', createdAt: 0, updatedAt: 0, rendererTerminalReported: false,
+        },
+      })
+      wake?.()
+      await flush()
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flush()
+      expect(desktop.discard).toHaveBeenCalledWith({ generation: 2, requestId: 'lazy:1:1', appearanceRevision: 1 })
+      expect(report).toHaveBeenCalledWith(
+        expect.objectContaining({ commandId: 'cmd-hung', status: 'failed', reason: 'lazy-asset-unavailable' }),
+        expect.any(AbortSignal),
+      )
+
+      // 2nd lazy command is NOT deadlocked behind the hung 1st promise and dispatches play cleanly
+      queue.push({
+        ...first,
+        revision: 3,
+        command: {
+          petId: 'avenlo-pet' as PetId, sessionId: 's1' as SessionId, playbackId: 'pb-ok' as PlaybackId,
+          commandId: 'cmd-ok' as PetCommandId, name: 'jump', appearanceRevision: 1, rendererGeneration: 2,
+          status: 'accepted', createdAt: 1, updatedAt: 1, rendererTerminalReported: false,
+        },
+      })
+      wake?.()
+      await flush()
+      expect(desktop.command).toHaveBeenCalledWith(expect.objectContaining({ kind: 'play', name: 'jump' }))
+    } finally {
+      await bridge.dispose()
+      await bridge.done
+    }
+  })
+
+  it('playBaseLoop falls back to idle under previewPack with sleeping/speaking and carrier onClipRecover avoids stack overflow on failing speaking blob', async () => {
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36')
+    let urlSeq = 0
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:safe-${++urlSeq}`)
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (this: HTMLMediaElement) {
+      if (!this.getAttribute('src')) return
+      Object.defineProperties(this, { videoWidth: { value: 320 }, videoHeight: { value: 180 } })
+      queueMicrotask(() => { this.dispatchEvent(new Event('loadeddata')) })
+    })
+
+    // 1. Unit: previewPack has ONLY 'idle' in assets while catalog declares sleep-loop & talk
+    const video = document.createElement('video')
+    const slot = makeMinimalSlot(video, () => { playBaseLoop(slot) })
+    slot.active = {
+      requestId: 'preview',
+      appearanceId: 'fish',
+      appearanceVersion: '1',
+      appearanceRevision: 1,
+      assets: new Map([
+        ['idle', { name: 'idle', role: 'idle', mime: 'video/webm', dataBase64: btoa('idle'), digest: '1'.repeat(64) }],
+      ]),
+      catalog: {
+        actions: [
+          { name: 'idle', role: 'idle', pool: 'idle' },
+          { name: 'sleep-loop', role: 'action', pool: 'sleep', sleepPhase: 'loop' },
+          { name: 'talk', role: 'speaking', pool: 'event', category: 'workStatus' },
+        ],
+        scheduler: { top: { idle: 100, turn: 0, move: 0 }, categories: {} },
+      },
+      idleName: 'idle',
+      speakingName: 'talk',
+      actionNames: [],
+    }
+    slot.sleeping = true
+    expect(() => { playBaseLoop(slot) }).not.toThrow()
+    expect(slot.currentClipName).toBe('idle')
+
+    slot.sleeping = false
+    slot.speaking = true
+    expect(() => { playBaseLoop(slot) }).not.toThrow()
+    expect(slot.currentClipName).toBe('idle')
+
+    // 2. Integration: real BrowserPetCarrier with failing speaking blob recovers cleanly to idle without stack overflow
+    const carrier = createBrowserPetCarrier()
+    activeCarrier = carrier
+    if (!carrier?.claimOwner) throw new Error('browser carrier unavailable')
+    const { ownerToken } = await carrier.claimOwner({ expectedOwner: null })
+    await carrier.open({ petId: 'avenlo-pet', generation: 1, visible: true, ownerToken })
+    await carrier.present({
+      petId: 'avenlo-pet', generation: 1, requestId: 'resume:1',
+      appearanceId: 'fish', appearanceVersion: '1', appearanceRevision: 1, ownerToken,
+      assets: [
+        { name: 'idle', role: 'idle', mime: 'video/webm', digest: 'a'.repeat(64), dataBase64: btoa('idle') },
+        { name: 'talk', role: 'speaking', mime: 'video/webm', digest: 'b'.repeat(64), dataBase64: btoa('talk') },
+      ],
+      catalog: {
+        actions: [
+          { name: 'idle', role: 'idle', pool: 'idle' },
+          { name: 'talk', role: 'speaking', pool: 'event', category: 'workStatus' },
+        ],
+        scheduler: { top: { idle: 100, turn: 0, move: 0 }, categories: {} },
+      },
+    })
+    await carrier.activate({ petId: 'avenlo-pet', generation: 1, requestId: 'resume:1', appearanceRevision: 1, ownerToken })
+    const root = document.querySelector<HTMLElement>('[data-avenlo-web-pet="avenlo-pet"]')!
+    const carrierVideo = root.querySelector<HTMLVideoElement>('video')!
+    const idleSrc = carrierVideo.src
+
+    // Make createObjectURL fail synchronously when 'talk' blob is requested -> must recover directly to idle with zero recursion
+    createObjectUrlSpy.mockImplementation(() => { throw new Error('blob url exhausted') })
+    await expect(carrier.command({
+      petId: 'avenlo-pet', generation: 1, ownerToken, kind: 'speaking', speaking: true, level: 0.7,
+    })).resolves.toBeUndefined()
+    expect(carrierVideo.src).toBe(idleSrc)
+  })
+
+  it('player.ts caps repeated idle recoveries at 5 per appearance across 5s stability windows and emits onDiagnostic', async () => {
+    let urlSeq = 0
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:cap-${++urlSeq}`)
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const front = new MockPlayerVideo()
+    const back = new MockPlayerVideo()
+    const diagnostics: Array<{ stage: string; reason: string }> = []
+    const player = createPetPlayer({
+      front, back, rendererGeneration: 1, loadTimeoutMs: 500,
+      onReceipt: () => {},
+      onDiagnostic: (diag) => { diagnostics.push(diag) },
+    })
+
+    const init = player.setAppearance(makeAppearance())
+    await commitVideo(back)
+    await init
+
+    // 5 spaced idle failures (>5s apart) succeed via front <-> back recovery without emitting diagnostic
+    let active: MockPlayerVideo = back
+    let standby: MockPlayerVideo = front
+    for (let retry = 0; retry < 5; retry += 1) {
+      active.emit('error')
+      expect(diagnostics).toHaveLength(0)
+      expect(standby.src).not.toBe('')
+      await commitVideo(standby)
+      vi.advanceTimersByTime(5_000)
+      ;[active, standby] = [standby, active]
+    }
+
+    // 6th idle failure hits MAX_IDLE_RECOVERIES_PER_APPEARANCE = 5 -> stops retrying and emits decode-error diagnostic
+    active.emit('error')
+    expect(standby.src).toBe('')
+    expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
     player.dispose()
   })
 })

@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { normalizeFactSlotKey } from '../src/fsrs.ts'
 import { evaluateMemoryAdmission } from '../src/memory-admission.ts'
@@ -250,97 +249,6 @@ describe('OPT-R10-P2: Bilingual ZH<->EN slot conflict detection in store-evoluti
     expect(normalizeFactSlotKey('常驻全局偏好：极简回复')).toBeUndefined()
     expect(normalizeFactSlotKey('我目前常驻上海')).toBe('user::location')
     expect(normalizeFactSlotKey('用户常驻北京')).toBe('user::location')
-  })
-})
-
-describe('OPT-R10-P2: Bilingual ZH<->EN causal belief ripple propagation', () => {
-  it('propagates 1-hop contradiction across 花生 <-> peanut/peanuts in both ZH->EN and EN->ZH directions', () => {
-    const zhAllergyNew = makeRecord('al-zh-new', '新查出对花生严重过敏')
-    const enPeanutHabit = makeRecord('al-en-dep', 'Every Friday I order spicy peanut noodles for lunch')
-    const unrelated = makeRecord('unrelated-1', 'My birthday is May 10 and I like hiking')
-
-    const zhToEnReport = analyzeCausalBeliefRipple(zhAllergyNew, undefined, [enPeanutHabit, unrelated])
-    expect(zhToEnReport.affected).toHaveLength(1)
-    expect(zhToEnReport.affected[0]?.recordId).toBe(enPeanutHabit.id)
-    expect(zhToEnReport.affected[0]?.hopDistance).toBe(1)
-    expect(zhToEnReport.affected[0]?.classification).toBe('contradicted_consequence')
-    expect(zhToEnReport.affected[0]?.sharedEntities).toContain('peanut')
-
-    // Reverse EN -> ZH
-    const enAllergyNew = makeRecord('al-en-new', 'I am severely allergic to peanuts')
-    const zhPeanutHabit = makeRecord('al-zh-dep', '每周五常点招牌花生酱拌面')
-
-    const enToZhReport = analyzeCausalBeliefRipple(enAllergyNew, undefined, [zhPeanutHabit, unrelated])
-    expect(enToZhReport.affected).toHaveLength(1)
-    expect(enToZhReport.affected[0]?.recordId).toBe(zhPeanutHabit.id)
-    expect(enToZhReport.affected[0]?.hopDistance).toBe(1)
-    expect(enToZhReport.affected[0]?.classification).toBe('contradicted_consequence')
-    expect(enToZhReport.affected[0]?.sharedEntities).toContain('peanut')
-  })
-
-  it('propagates 1-hop contradiction across 上海 <-> shanghai and 东京 <-> tokyo on city relocation', () => {
-    const zhOldCity = makeRecord('city-zh-old', '我住在上海', { status: 'superseded' })
-    const zhNewCity = makeRecord('city-zh-new', '我从上海搬到东京工作了')
-    const enShanghaiRoutine = makeRecord('city-en-dep', 'I meet my running club in Shanghai every Sunday morning')
-    const enTokyoSafe = makeRecord('city-en-tokyo', 'I am exploring coffee shops in Tokyo')
-
-    const zhToEnCity = analyzeCausalBeliefRipple(zhNewCity, zhOldCity, [enShanghaiRoutine, enTokyoSafe])
-    expect(zhToEnCity.affected.map(a => a.recordId)).toEqual([enShanghaiRoutine.id])
-    expect(zhToEnCity.affected[0]?.hopDistance).toBe(1)
-    expect(zhToEnCity.affected[0]?.classification).toBe('contradicted_consequence')
-    expect(zhToEnCity.affected[0]?.sharedEntities).toContain('shanghai')
-
-    // Reverse EN -> ZH relocation
-    const enOldCity = makeRecord('city-en-old', 'I live in Shanghai', { status: 'superseded' })
-    const enNewCity = makeRecord('city-en-new', 'I moved from Shanghai to Beijing')
-    const zhShanghaiRoutine = makeRecord('city-zh-dep', '周末常去上海静安的咖啡馆写代码')
-    const enBeijingSafe = makeRecord('city-en-beijing', 'I am exploring bookstores in Beijing')
-
-    const enToZhCity = analyzeCausalBeliefRipple(enNewCity, enOldCity, [zhShanghaiRoutine, enBeijingSafe])
-    expect(enToZhCity.affected.map(a => a.recordId)).toEqual([zhShanghaiRoutine.id])
-    expect(enToZhCity.affected[0]?.hopDistance).toBe(1)
-    expect(enToZhCity.affected[0]?.classification).toBe('contradicted_consequence')
-    expect(enToZhCity.affected[0]?.sharedEntities).toContain('shanghai')
-  })
-
-  it('extracts constituent entities from compound CJK transitions ("上海浦东") and invalidates stale graph cache on in-place mutations', () => {
-    const compoundMove = makeRecord('city-compound', '我从上海浦东搬到北京朝阳')
-    const enShanghaiRun = makeRecord('city-run-sh', 'I run in Shanghai every Sunday')
-    const pudongCommute = makeRecord('city-pudong', '平时在上海浦东上班通勤')
-    const beijingSafe = makeRecord('city-bj-safe', '打算在北京朝阳找健身房')
-
-    const compoundReport = analyzeCausalBeliefRipple(compoundMove, undefined, [enShanghaiRun, pudongCommute, beijingSafe])
-    const affectedIds = new Set(compoundReport.affected.map(a => a.recordId))
-    expect(affectedIds.has(enShanghaiRun.id)).toBe(true)
-    expect(affectedIds.has(pudongCommute.id)).toBe(true)
-    expect(affectedIds.has(beijingSafe.id)).toBe(false)
-    expect(compoundReport.newAnchors).not.toContain('上海浦东')
-
-    // Graph cache freshness: in-place status, tags, and derivedFrom mutations invalidate cached WeakMap snapshot
-    const oldFact = makeRecord('cache-old', '早期服务部署在广州机房', { status: 'superseded' })
-    const newFact = makeRecord('cache-new', '现在已经从广州迁到深圳机房')
-    const target = makeRecord('cache-target', '当前定时巡检脚本无地理依赖')
-    const pool = [target]
-
-    const firstPass = analyzeCausalBeliefRipple(newFact, oldFact, pool)
-    expect(firstPass.affected).toHaveLength(0)
-
-    // Mutate derivedFrom in-place on an originally-undefined property -> must invalidate cache
-    target.derivedFrom = [oldFact.id]
-    const afterDerivedMutation = analyzeCausalBeliefRipple(newFact, oldFact, pool)
-    expect(afterDerivedMutation.affected.map(a => a.recordId)).toEqual([target.id])
-
-    // Mutate status in-place from active -> superseded -> must invalidate cache and exclude target
-    target.status = 'superseded'
-    const afterStatusMutation = analyzeCausalBeliefRipple(newFact, oldFact, pool)
-    expect(afterStatusMutation.affected).toHaveLength(0)
-
-    // Restore active & mutate tags in-place on an originally-undefined tags field
-    target.status = 'active'
-    delete target.derivedFrom
-    target.tags = ['广州']
-    const afterTagMutation = analyzeCausalBeliefRipple(newFact, oldFact, pool)
-    expect(afterTagMutation.affected.map(a => a.recordId)).toEqual([target.id])
   })
 })
 

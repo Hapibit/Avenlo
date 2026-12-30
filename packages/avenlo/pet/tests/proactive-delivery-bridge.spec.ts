@@ -45,7 +45,7 @@ function makeProfile(overrides: Partial<PetProfile> = {}): PetProfile {
   return { ...initialState().profile, ...overrides }
 }
 
-/** Synthetic QQ delivery channel mirroring `packages/avenlo/qq/src/index.ts` + `memory-lens.ts` lease dedup. */
+/** Synthetic QQ delivery channel mirroring `packages/avenlo/qq/src/index.ts` lease dedup. */
 function createMockQqChannel(options: {
   readonly preferredTarget?: () => 'auto' | 'desktop_pet' | 'qq_owner_dm' | 'silent'
 } = {}) {

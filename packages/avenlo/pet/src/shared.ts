@@ -107,3 +107,48 @@ export function buildQuickChatBubbleActions(
     third,
   ]
 }
+
+/**
+ * Race `promise` against `signal` aborting so hung async calls cannot stall callers forever.
+ * Attaches a late-rejection sink on abort so losing promises never escape unhandled.
+ */
+export function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onLateRejection?: (error: unknown) => void,
+): Promise<T> {
+  const toAbortError = (): Error => {
+    const reason: unknown = signal.reason
+    return reason instanceof Error ? reason : new Error('aborted', { cause: reason })
+  }
+  if (signal.aborted) {
+    void promise.catch((error: unknown) => { onLateRejection?.(error) })
+    return Promise.reject(toAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      reject(toAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        if (settled) {
+          onLateRejection?.(error)
+          return
+        }
+        settled = true
+        reject(error instanceof Error ? error : new Error(String(error), { cause: error }))
+      },
+    )
+  })
+}

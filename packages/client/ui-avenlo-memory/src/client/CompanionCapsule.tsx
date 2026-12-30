@@ -3,7 +3,7 @@ import type React from 'react'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   MemoryDigestCard,
@@ -16,7 +16,6 @@ import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
-import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import {
   CompanionStudioButton,
   companionBadgeTitle,
@@ -116,7 +115,6 @@ export interface CompanionLiveExpression {
   readonly silent: boolean
   readonly moodLabel: string
   readonly pendingCount?: number | undefined
-  readonly sessionLens?: SessionMemoryLens | undefined
 }
 
 /** Optional live runtime hooks and Remote actions supplied to {@link CompanionCapsule} and {@link MemoryEntry}. */
@@ -132,13 +130,7 @@ export interface CompanionCapsuleRuntime {
     readonly dueStudyReviewCount?: number | undefined
     readonly proactive?: Partial<CompanionProactiveBudget> | undefined
     readonly teachingStyle?: CompanionTeachingStyle | undefined
-    readonly sessionLens?: SessionMemoryLens | undefined
   }>) | undefined
-  readonly setSessionLens?: ((
-    sessionId: SessionId,
-    lens: SessionMemoryLens,
-    signal: AbortSignal,
-  ) => Promise<void>) | undefined
   readonly listDueStudyReviews?: ((
     sessionId: SessionId | undefined,
     signal: AbortSignal,
@@ -211,18 +203,6 @@ export const VIBE_DESC_KEYS: Readonly<Record<CompanionVibePreset, MemoryKey>> = 
   'chatty-clingy': 'capsuleVibeDescChattyClingy',
 }
 
-const MEMORY_LENS_OPTIONS: readonly { readonly value: SessionMemoryLens; readonly key: MemoryKey }[] = [
-  { value: 'full', key: 'capsuleMemoryLensFull' },
-  { value: 'workspace', key: 'capsuleMemoryLensWorkspace' },
-  { value: 'incognito', key: 'capsuleMemoryLensIncognito' },
-]
-
-const MEMORY_LENS_DESC_KEYS: Readonly<Record<SessionMemoryLens, MemoryKey>> = {
-  full: 'capsuleMemoryLensDescFull',
-  workspace: 'capsuleMemoryLensDescWorkspace',
-  incognito: 'capsuleMemoryLensDescIncognito',
-}
-
 export const TEACHING_STYLE_OPTIONS: readonly { readonly value: CompanionTeachingStyle; readonly key: MemoryKey }[] = [
   { value: 'balanced', key: 'heroTeachingStyleBalanced' },
   { value: 'analogy-first', key: 'heroTeachingStyleAnalogy' },
@@ -250,127 +230,6 @@ const DEFAULT_BUDGET: CompanionProactiveBudget = {
   voiceHotkey: 'Alt+Space',
   dailyMaxTurns: 3,
   dailyMaxTokens: 1500,
-}
-
-const getDefaultExpression = (): CompanionLiveExpression => DEFAULT_EXPRESSION
-
-/** Props for the compact per-session memory lens switcher {@link SessionMemoryLensBar}. */
-export interface SessionMemoryLensBarProps {
-  readonly compact?: boolean
-  readonly t: TranslateNS<typeof NS>
-  readonly sessionId: SessionId
-  readonly runtime: CompanionCapsuleRuntime
-  readonly onDataMutated?: (() => void) | undefined
-  readonly onError?: ((detail: string | null) => void) | undefined
-}
-
-/**
- * Render the ephemeral per-session memory mode segmented bar (`懂我 / 仅本项目 / 无痕`).
- * Shared between {@link CompanionCapsuleDeck} and the session Memory Popover opened from the aggregate card.
- * @param props - Translator, target session id, capsule runtime, and optional mutation/error hooks.
- * @returns Compact segmented bar with keyboard arrow navigation and live lens feedback.
- */
-export function SessionMemoryLensBar({
-  compact = false,
-  t,
-  sessionId,
-  runtime,
-  onDataMutated,
-  onError,
-}: SessionMemoryLensBarProps): React.JSX.Element {
-  const liveExpr = useSyncExternalStore(
-    runtime.subscribeLiveExpression ?? subscribeNoop,
-    runtime.getLiveExpression ?? getDefaultExpression,
-    getDefaultExpression,
-  )
-  const [localLens, setLocalLens] = useState<SessionMemoryLens | undefined>(undefined)
-  const [busy, setBusy] = useState(false)
-  const [localError, setLocalError] = useState<string | null>(null)
-  const mountedRef = useRef(true)
-  const unmountControllerRef = useRef<AbortController | null>(null)
-
-  useEffect(() => {
-    mountedRef.current = true
-    const ctrl = new AbortController()
-    unmountControllerRef.current = ctrl
-    return () => {
-      mountedRef.current = false
-      ctrl.abort()
-      unmountControllerRef.current = null
-    }
-  }, [])
-
-  const activeLens: SessionMemoryLens = localLens ?? liveExpr.sessionLens ?? 'full'
-
-  const selectSessionLens = useCallback((nextLens: SessionMemoryLens): void => {
-    const opController = unmountControllerRef.current
-    if (
-      runtime.setSessionLens === undefined
-      || busy
-      || opController === null
-      || opController.signal.aborted
-      || !mountedRef.current
-    ) return
-    const previous = localLens
-    setLocalLens(nextLens)
-    setBusy(true)
-    setLocalError(null)
-    onError?.(null)
-    const setLensFn = runtime.setSessionLens
-    void setLensFn(sessionId, nextLens, opController.signal).then(
-      () => {
-        if (!opController.signal.aborted && mountedRef.current) {
-          if (runtime.subscribeLiveExpression !== undefined) setLocalLens(undefined)
-          onDataMutated?.()
-        }
-      },
-      (error: unknown) => {
-        if (!opController.signal.aborted && mountedRef.current) {
-          setLocalLens(previous)
-          const detail = formatFriendlyMemoryError(error, t('digestActionFailed'))
-          setLocalError(detail)
-          onError?.(detail)
-        }
-      },
-    ).finally(() => {
-      if (mountedRef.current) setBusy(false)
-    })
-  }, [busy, localLens, onDataMutated, onError, runtime, sessionId, t])
-
-  const controls = (
-    <>
-      <CompanionSegmentedFieldset
-        t={t}
-        ariaLabel={t('capsuleMemoryLensTitle')}
-        value={activeLens}
-        options={MEMORY_LENS_OPTIONS}
-        disabled={busy}
-        fieldsetClassName={css.lensRow}
-        optionClassName={css.vibePill}
-        slidingPillClassName={css.slidingPill}
-        onSelect={selectSessionLens}
-      />
-      <p className={css.vibeDesc}>{t(MEMORY_LENS_DESC_KEYS[activeLens])}</p>
-    </>
-  )
-  return (
-    <div className={compact ? css.compactLens : css.lensSection} data-avenlo-capsule-memory-lens="">
-      {compact ? (
-        <AnimatedDisclosure label={t('capsuleMemoryLensTitle')}
-          summaryExtra={t(MEMORY_LENS_OPTIONS.find(item => item.value === activeLens)?.key ?? 'capsuleMemoryLensFull')}>
-          {controls}
-        </AnimatedDisclosure>
-      ) : (
-        <>
-          <span className={css.studyTitle}>{t('capsuleMemoryLensTitle')}</span>
-          {controls}
-        </>
-      )}
-      {onError === undefined && localError !== null && (
-        <p className={css.errorText} role="alert">{localError}</p>
-      )}
-    </div>
-  )
 }
 
 /**
@@ -412,7 +271,6 @@ export function CompanionCapsuleTrigger({
   const tooltip = busy ? t('busy') : t('capsuleStatusHeadline', { name: resolvedName, mood: fullMood })
   const totalBadge = badgeCount > 0 ? badgeCount : (liveExpr.pendingCount ?? 0)
   const badgeTitle = companionBadgeTitle(t, totalBadge, badgeBreakdown)
-  const activeLens = liveExpr.sessionLens ?? 'full'
 
   return (
     <button
@@ -425,15 +283,9 @@ export function CompanionCapsuleTrigger({
       disabled={busy}
       title={tooltip}
       data-avenlo-companion-capsule={effectiveSilent ? 'silent' : 'alive'}
-      data-memory-lens={activeLens !== 'full' ? activeLens : undefined}
       onClick={onToggle}
     >
       <span className={css.moodLabel}>{shortLabel}</span>
-      {activeLens !== 'full' && (
-        <span className={css.lensTag} data-lens={activeLens}>
-          {t(activeLens === 'incognito' ? 'capsuleLensTagIncognito' : 'capsuleLensTagWorkspace')}
-        </span>
-      )}
       {totalBadge > 0 && (
         <span className={css.countBadge} title={badgeTitle}>
           {totalBadge > 99 ? '99+' : String(totalBadge)}
@@ -841,16 +693,6 @@ export function CompanionCapsuleDeck({
           </div>
         ))}
       </div>
-
-      {sessionId !== undefined && runtime?.setSessionLens !== undefined && (
-        <SessionMemoryLensBar
-          t={t}
-          sessionId={sessionId}
-          runtime={runtime}
-          onDataMutated={onDataMutated}
-          onError={setErrorDetail}
-        />
-      )}
 
       <details className={css.studyDisclosure} data-avenlo-capsule-study="">
         <summary className={css.studyDisclosureSummary}>

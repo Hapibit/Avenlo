@@ -4,7 +4,7 @@
  * - HippoRAG 2 无损原文–轻量实体二分图与带度数阻尼的有界 2-hop Personalized PageRank（PPR）；
  * - 确定性唯一工程槽位表 `temporal_slots` + 双窗口循环震荡侦测 + `card_entity_refs` 失效反链；
  * - 跨进程巩固租约 `consolidation_leases`（带单调 `fencing_token` 防慢 LLM 僵尸写）；
- * - 子代理提案箱 `subagent_proposals`、因果波纹告警 `ripple_alerts` 与 Sleep-Time 模型别名索引 `model_index`。
+ * - 子代理提案箱 `subagent_proposals` 与 Sleep-Time 模型别名索引 `model_index`。
  */
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -36,6 +36,8 @@ export interface VectorCacheLike {
 export const MAX_STALE_SUSPECT_CLOSURE = 32
 /** 2-hop 冲突传播与二分图扩展允许穿过的单实体最大邻接度（过滤超高频超级实体节点）。 */
 const MAX_STALE_PROPAGATION_ENTITY_DEGREE = 48
+/** 内存二分图邻接缓存 `graphCache` 允许驻留的最大卡片节点数（超出按 LRU 淘汰并清理反链）。 */
+const MAX_GRAPH_CACHE_CARDS = 2_048
 
 /** `MemoryRuntimeDb` 写入状态：区分已提交/无操作、实例已关闭与持久化异常。 */
 export type RuntimeDbWriteStatus = 'ok' | 'closed' | 'error'
@@ -93,32 +95,6 @@ type SubagentProposalRow = {
   payload_json: string
   created_at: string
 }
-type RippleAlertRow = {
-  id: string
-  scope_key: string
-  source_memory_id: string
-  target_memory_id: string
-  severity: string
-  confidence: number
-  payload_json: string
-  created_at: string
-}
-
-/** 写入 `ripple_alerts` 表的因果信念波纹告警输入项。 */
-export interface PersistedRippleAlertInput {
-  readonly id: string
-  readonly sourceMemoryId: string
-  readonly targetMemoryId: string
-  readonly severity: string
-  readonly confidence: number
-  readonly payloadJson: string
-  readonly createdAt: string
-}
-
-/** 从 `ripple_alerts` 表读取的持久化因果信念波纹告警记录。 */
-export interface PersistedRippleAlert extends PersistedRippleAlertInput {
-  readonly scopeKey: string
-}
 
 function isStaleSuspectTargetKind(kind: MemoryRecord['kind']): boolean {
   return kind === 'pitfall' || kind === 'convention' || kind === 'experience'
@@ -158,31 +134,19 @@ export interface ConsolidationLeaseReceipt {
 }
 
 function hashString(value: string): string { return createHash('sha256').update(value, 'utf8').digest('hex') }
-
 function encodeFloat32(vector: readonly number[]): Uint8Array {
   const arr = new Float32Array(vector)
   return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
 }
-
 function decodeFloat32(blob: unknown, expectedDims: number): number[] | undefined {
-  if (!(blob instanceof Uint8Array)) return undefined
-  if (expectedDims <= 0 || blob.byteLength !== expectedDims * 4) return undefined
+  if (!(blob instanceof Uint8Array) || expectedDims <= 0 || blob.byteLength !== expectedDims * 4) return undefined
   const copy = new Uint8Array(blob.byteLength)
   copy.set(blob)
-  const f32 = new Float32Array(copy.buffer)
-  const values = Array.from(f32)
-  if (!values.every(Number.isFinite) || !values.some(value => value !== 0)) return undefined
-  return values
+  const values = Array.from(new Float32Array(copy.buffer))
+  return values.every(Number.isFinite) && values.some(value => value !== 0) ? values : undefined
 }
 
-/**
- * 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点，带度数阻尼抑制超级枢纽）。
- * @param seedCardWeights - 种子卡片初始权重映射。
- * @param cardToEntities - 卡片到实体的邻接表。
- * @param entityToCards - 实体到卡片的倒排邻接表。
- * @param options - 可选阻尼系数、迭代步数、最小分阈值与双时态有效节点判定。
- * @returns 扩展召回后的卡片分值映射。
- */
+/** 内存有界 2-hop 二分图 Personalized PageRank（HippoRAG 2 无损原文节点 + 轻量实体节点，带度数阻尼抑制超级枢纽）。 */
 export function runBipartitePPR(
   seedCardWeights: ReadonlyMap<string, number>,
   cardToEntities: ReadonlyMap<string, readonly string[]>,
@@ -219,17 +183,14 @@ export function runBipartitePPR(
     filteredNeighborsCache.set(eid, filtered)
     return filtered
   }
-
   let totalSeed = 0
   for (const [cardId, weight] of seedCardWeights.entries()) if (checkValid(cardId)) totalSeed += Math.max(0, weight)
   if (totalSeed <= 0) return scores
-
   const normalizedSeeds = new Map<string, number>()
   for (const [cardId, weight] of seedCardWeights.entries()) {
     if (!checkValid(cardId)) continue
     const w = Math.max(0, weight) / totalSeed
-    normalizedSeeds.set(cardId, w)
-    scores.set(cardId, w)
+    normalizedSeeds.set(cardId, w); scores.set(cardId, w)
   }
 
   for (let step = 0; step < iterations; step += 1) {
@@ -372,11 +333,7 @@ export class MemoryRuntimeDb {
     return this.withDb('readonly', (db, prepare) => (hasSqliteTable(prepare, table) ? fn(db, prepare) : undefined), op)
   }
 
-  /**
-   * 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。
-   * @param expectedCommitSeq - 主账本期望的最小提交水位线。
-   * @returns 需要重建派生索引时返回 `true`。
-   */
+  /** 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。 */
   needsRebuild(expectedCommitSeq?: number): boolean {
     if (this.closed) return false
     if (!evictPooledHandleIfMissing(this.dbPath)) return true
@@ -428,36 +385,44 @@ export class MemoryRuntimeDb {
   /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
   getModelIndexRevision(): string { return this.tryGetModelIndexRevision(false) ?? '' }
 
-  /** 增量同步内存二分图邻接表，避免单批写入/清除后整表清空重扫 `card_entity_edges`。 */
+  private removeCardFromGraphCache(
+    cache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> },
+    cardId: string,
+  ): void {
+    const prevEids = cache.cardToEntities.get(cardId)
+    if (prevEids === undefined) return
+    for (const eid of prevEids) {
+      const cards = cache.entityToCards.get(eid)
+      if (cards === undefined) continue
+      const idx = cards.indexOf(cardId)
+      if (idx >= 0) { if (cards.length === 1) cache.entityToCards.delete(eid); else cards.splice(idx, 1) }
+    }
+    cache.cardToEntities.delete(cardId)
+  }
+
+  private enforceGraphCacheBound(cache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> }): void {
+    while (cache.cardToEntities.size > MAX_GRAPH_CACHE_CARDS) {
+      const oldestCardId = cache.cardToEntities.keys().next().value
+      if (oldestCardId === undefined) break
+      this.removeCardFromGraphCache(cache, oldestCardId)
+    }
+  }
+
+  /** 增量同步内存二分图邻接表，避免单批写入/清除后整表清空重扫 `card_entity_edges`，并强制有界 LRU 淘汰。 */
   private applyGraphCacheDelta(cardEids: ReadonlyMap<string, readonly string[]>): void {
     const cache = this.graphCache
     if (cache === undefined) return
     for (const [cardId, nextEids] of cardEids.entries()) {
-      const prevEids = cache.cardToEntities.get(cardId)
-      if (prevEids !== undefined) {
-        for (const eid of prevEids) {
-          const cards = cache.entityToCards.get(eid)
-          if (cards === undefined) continue
-          const idx = cards.indexOf(cardId)
-          if (idx >= 0) { if (cards.length === 1) cache.entityToCards.delete(eid); else cards.splice(idx, 1) }
-        }
-      }
-      if (nextEids.length === 0) {
-        cache.cardToEntities.delete(cardId)
-        continue
-      }
+      this.removeCardFromGraphCache(cache, cardId)
+      if (nextEids.length === 0) continue
       const dedupedEids = [...new Set(nextEids)]
       cache.cardToEntities.set(cardId, dedupedEids)
       for (const eid of dedupedEids) pushMapArray(cache.entityToCards, eid, cardId, true)
     }
+    this.enforceGraphCacheBound(cache)
   }
 
-  /**
-   * 同步单批活跃/变更卡片的二分图实体边、反链与槽位索引；成功返回 `true`。
-   * @param records - 待同步的记忆记录批次。
-   * @param commitSeq - 可选推进的提交水位线序号。
-   * @returns 事务成功提交时返回 `true`。
-   */
+  /** 同步单批活跃/变更卡片的二分图实体边、反链与槽位索引；成功返回 `true`。 */
   syncRecords(records: readonly MemoryRecord[], commitSeq?: number): boolean {
     if (records.length === 0) return true
     const updatedCardEids = new Map<string, string[]>()
@@ -534,11 +499,7 @@ export class MemoryRuntimeDb {
     }, () => { this.graphCache = undefined }) === true
   }
 
-  /**
-   * 显式清除已失效/撤销卡片的全部派生边、信念与槽位，并同步推进 `meta.commit_seq`。
-   * @param ids - 待清除的记忆 ID 列表。
-   * @param commitSeq - 可选推进的提交水位线序号。
-   */
+  /** 显式清除已失效/撤销卡片的全部派生边、信念与槽位，并同步推进 `meta.commit_seq`。 */
   purgeCards(ids: readonly MemoryId[], commitSeq?: number): void {
     if (ids.length === 0 && commitSeq === undefined) return
     this.withTx('write-existing', 'purgeCards', (_db, prepare) => {
@@ -606,7 +567,6 @@ export class MemoryRuntimeDb {
     )
     const nowMs = options?.nowMs ?? Date.now()
     const { retiredKeys, addedKeys } = diffTechOrPortKeys(oldRecord, newRecord)
-    if (retiredKeys.length === 0) return []
 
     const activeById = new Map<string, MemoryRecord>()
     const derivedChildren = new Map<string, MemoryRecord[]>()
@@ -616,6 +576,7 @@ export class MemoryRuntimeDb {
       activeById.set(row.id, row)
       for (const parentId of row.derivedFrom ?? []) pushMapArray(derivedChildren, parentId, row)
     }
+    if (retiredKeys.length === 0 && (derivedChildren.get(oldRecord.id)?.length ?? 0) === 0) return []
     const entityToCardIds = new Map<string, Set<string>>()
     const cardToEntityKeys = new Map<string, Set<string>>()
     const addEntityRef = (cardId: string, entityKey: string): void => {
@@ -745,7 +706,9 @@ export class MemoryRuntimeDb {
           pushMapArray(cardToEntities, cardId, eid)
           pushMapArray(entityToCards, eid, cardId)
         }
-        return { cardToEntities, entityToCards }
+        const built = { cardToEntities, entityToCards }
+        this.enforceGraphCacheBound(built)
+        return built
       })
       if (loaded === undefined) return new Map()
       this.graphCache = loaded
@@ -881,28 +844,51 @@ export class MemoryRuntimeDb {
   /** 严格只读加载 `model_index` 映射，只读受阻时回退为空映射。 */
   loadModelIndexMap(): Map<string, ModelIndexView> { return this.tryLoadModelIndexMap(false) ?? new Map<string, ModelIndexView>() }
 
-  /** 读取 `retrieval_stats` 派生使用统计（纯只读零写盘）。 */
-  loadRetrievalStats(
-    cardIds?: readonly MemoryId[],
-  ): Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }> {
-    const out = new Map<MemoryId, { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number }>()
-    type StatsRow = { card_id: string; retrieval_count: number; last_retrieved_at: string; utility_score: number }
+  private hasRetrievalStatsUtilityCol(prepare: (sql: string) => StatementSync): boolean {
+    const cols = prepare('PRAGMA table_info(retrieval_stats)').all() as { name?: unknown }[]
+    return cols.some(col => col.name === 'last_utility_update_at')
+  }
+
+  /** 读取 `retrieval_stats` 派生使用统计（纯只读零写盘，兼容旧库未迁移列）。 */
+  loadRetrievalStats(cardIds?: readonly MemoryId[]): Map<
+    MemoryId,
+    { readonly count: number; readonly lastRetrievedAt: string; readonly utilityScore: number; readonly lastUtilityUpdateAt?: string }
+  > {
+    type StatsEntry = {
+      readonly count: number
+      readonly lastRetrievedAt: string
+      readonly utilityScore: number
+      readonly lastUtilityUpdateAt?: string
+    }
+    type StatsRow = {
+      card_id: string
+      retrieval_count: number
+      last_retrieved_at: string
+      utility_score: number
+      last_utility_update_at?: string | null
+    }
+    const out = new Map<MemoryId, StatsEntry>()
     const addRows = (rows: readonly StatsRow[]) => {
       for (const row of rows) {
+        const lastUtilityUpdateAt = typeof row.last_utility_update_at === 'string' && row.last_utility_update_at.length > 0
+          ? row.last_utility_update_at : undefined
         out.set(row.card_id as MemoryId, {
-          count: typeof row.retrieval_count === 'number' && Number.isFinite(row.retrieval_count) ? Math.max(0, Math.trunc(row.retrieval_count)) : 0,
+          count: typeof row.retrieval_count === 'number' && Number.isFinite(row.retrieval_count)
+            ? Math.max(0, Math.trunc(row.retrieval_count)) : 0,
           lastRetrievedAt: row.last_retrieved_at,
           utilityScore: typeof row.utility_score === 'number' && Number.isFinite(row.utility_score) ? row.utility_score : 0,
+          ...pickDefined({ lastUtilityUpdateAt }),
         })
       }
     }
     this.withReadTable('retrieval_stats', (_db, prepare) => {
-      if (cardIds === undefined) {
-        addRows(prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as StatsRow[])
-      } else if (cardIds.length > 0) {
+      const cols = this.hasRetrievalStatsUtilityCol(prepare)
+        ? 'card_id, retrieval_count, last_retrieved_at, utility_score, last_utility_update_at'
+        : 'card_id, retrieval_count, last_retrieved_at, utility_score'
+      if (cardIds === undefined) addRows(prepare(`SELECT ${cols} FROM retrieval_stats`).all() as StatsRow[])
+      else if (cardIds.length > 0) {
         this.queryChunkedByIds(
-          cardIds, prepare,
-          'SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats WHERE card_id IN (SELECT value FROM json_each(?))',
+          cardIds, prepare, `SELECT ${cols} FROM retrieval_stats WHERE card_id IN (SELECT value FROM json_each(?))`,
           (rows) => { addRows(rows as StatsRow[]) },
         )
       }
@@ -910,7 +896,7 @@ export class MemoryRuntimeDb {
     return out
   }
 
-  /** 原子记录只读检索统计并按 `MAX(existing, baseUseCount) + 1` 自增，返回更新后统计快照。 */
+  /** 原子记录只读检索统计并按 `MAX(existing, baseUseCount) + 1` 自增，保持 `last_utility_update_at` 不受被动读重置。 */
   recordRetrievalStats(
     items: readonly (MemoryId | { readonly id: MemoryId; readonly baseUseCount: number })[],
     nowIso = new Date().toISOString(),
@@ -938,8 +924,10 @@ export class MemoryRuntimeDb {
     return out
   }
 
-  /** 调整单条或多条记忆在派生统计中的效用分（供 MemoHarness 反馈校准使用；不伪造最后检索时间）。 */
-  updateRetrievalUtility(cardIds: readonly MemoryId[], delta: number, floor = -5.0): RuntimeDbWriteStatus {
+  /** 调整派生统计中的效用分并持久化 `last_utility_update_at`（不伪造 `last_retrieved_at`）。 */
+  updateRetrievalUtility(
+    cardIds: readonly MemoryId[], delta: number, floor = -5.0, nowIso = new Date().toISOString(),
+  ): RuntimeDbWriteStatus {
     if (cardIds.length === 0 || !Number.isFinite(delta) || delta === 0) return 'ok'
     if (this.closed) return 'closed'
     const boundedFloor = Number.isFinite(floor) ? Math.max(-5.0, Math.min(0, floor)) : -5.0
@@ -947,13 +935,21 @@ export class MemoryRuntimeDb {
     if (roundedDelta === 0) return 'ok'
     const effectiveFloor = roundedDelta < 0 && boundedFloor > -5.0 ? boundedFloor : -5.0
     const initialScore = Math.max(effectiveFloor, Math.min(10.0, roundedDelta))
-    return this.withTx('write-create', 'updateRetrievalUtility', (_db, prepare) => {
+    return this.withTx('write-create', 'updateRetrievalUtility', (db, prepare) => {
+      if (!this.hasRetrievalStatsUtilityCol(prepare)) db.exec('ALTER TABLE retrieval_stats ADD COLUMN last_utility_update_at TEXT;')
       const stmt = prepare(
-        "INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score) VALUES (?, 0, '', ?) "
+        "INSERT INTO retrieval_stats (card_id, retrieval_count, last_retrieved_at, utility_score, last_utility_update_at) VALUES (?, 0, '', ?, ?) "
         + 'ON CONFLICT(card_id) DO UPDATE SET utility_score = CASE WHEN ? < 0 AND ? > -5.0 AND retrieval_stats.utility_score <= ? '
-        + 'THEN retrieval_stats.utility_score ELSE MAX(?, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4))) END',
+        + 'THEN retrieval_stats.utility_score ELSE MAX(?, MIN(10.0, ROUND(retrieval_stats.utility_score + ?, 4))) END, '
+        + 'last_utility_update_at = CASE WHEN ? < 0 AND ? > -5.0 AND retrieval_stats.utility_score <= ? '
+        + 'THEN retrieval_stats.last_utility_update_at ELSE ? END',
       )
-      for (const id of cardIds) stmt.run(id, initialScore, roundedDelta, effectiveFloor, effectiveFloor, effectiveFloor, roundedDelta)
+      for (const id of cardIds) {
+        stmt.run(
+          id, initialScore, nowIso, roundedDelta, effectiveFloor, effectiveFloor,
+          effectiveFloor, roundedDelta, roundedDelta, effectiveFloor, effectiveFloor, nowIso,
+        )
+      }
       return { result: 'ok' as const }
     }) ?? 'error'
   }
@@ -1100,63 +1096,6 @@ export class MemoryRuntimeDb {
     }) ?? []
   }
 
-  /**
-   * 原子持久化指定作用域的因果信念波纹告警（支持跨重启恢复）。
-   * @param scopeKey - 记忆作用域键。
-   * @param alerts - 待写入的告警记录列表。
-   * @returns 事务成功提交时返回 `true`。
-   */
-  saveRippleAlerts(scopeKey: string, alerts: readonly PersistedRippleAlertInput[]): boolean {
-    if (alerts.length === 0) return true
-    return this.withTx('write-create', 'saveRippleAlerts', (_db, prepare) => {
-      const stmt = prepare(
-        'INSERT OR REPLACE INTO ripple_alerts (id, scope_key, source_memory_id, target_memory_id, severity, confidence, '
-        + 'payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      )
-      for (const a of alerts) {
-        const conf = Number.isFinite(a.confidence) ? Math.max(0, Math.min(1, a.confidence)) : 0
-        stmt.run(a.id, scopeKey, a.sourceMemoryId, a.targetMemoryId, a.severity, conf, a.payloadJson, a.createdAt)
-      }
-      return { result: true }
-    }) === true
-  }
-
-  /**
-   * 按创建时间倒序读取指定作用域的持久化因果波纹告警（纯只读零写盘）。
-   * @param scopeKey - 记忆作用域键。
-   * @param limit - 最多返回的告警条数，默认 50。
-   * @returns 持久化波纹告警列表。
-   */
-  loadRippleAlerts(scopeKey: string, limit = 50): PersistedRippleAlert[] {
-    const bounded = Math.max(1, Math.min(500, Math.trunc(limit)))
-    return this.withReadTable('ripple_alerts', (_db, prepare) => {
-      const rows = prepare(
-        'SELECT id, scope_key, source_memory_id, target_memory_id, severity, confidence, payload_json, created_at '
-        + 'FROM ripple_alerts WHERE scope_key = ? ORDER BY created_at DESC LIMIT ?',
-      ).all(scopeKey, bounded) as RippleAlertRow[]
-      return rows.map(r => ({
-        id: r.id, scopeKey: r.scope_key, sourceMemoryId: r.source_memory_id, targetMemoryId: r.target_memory_id,
-        severity: r.severity, confidence: r.confidence, payloadJson: r.payload_json, createdAt: r.created_at,
-      }))
-    }) ?? []
-  }
-
-  /**
-   * 清空指定作用域（或全部作用域）的持久化因果波纹告警。
-   * @param scopeKey - 可选作用域键；省略时清空全表。
-   * @returns 清理成功或库尚未创建时返回 `true`。
-   */
-  clearRippleAlerts(scopeKey?: string): boolean {
-    if (this.closed) return false
-    if (!existsSync(this.dbPath)) return true
-    return this.withDb('write-existing', (_db, prepare) => {
-      if (!hasSqliteTable(prepare, 'ripple_alerts')) return true
-      if (scopeKey === undefined) prepare('DELETE FROM ripple_alerts').run()
-      else prepare('DELETE FROM ripple_alerts WHERE scope_key = ?').run(scopeKey)
-      return true
-    }, 'clearRippleAlerts') ?? false
-  }
-
   /** 标记子代理提案已结算/弃权/拒绝。 */
   markSubagentProposalStatus(proposalId: string, status: SubagentProposalRecord['status']): void {
     this.withDb('write-existing', (_db, prepare) => { prepare('UPDATE subagent_proposals SET status = ? WHERE proposal_id = ?').run(status, proposalId) })
@@ -1167,11 +1106,7 @@ export class MemoryRuntimeDb {
   close(): void { this.closed = true; this.graphCache = undefined; closeRuntimeDb(this.dbPath) }
 }
 
-/**
- * 基于 `MemoryRuntimeDb`（`avenlo-core.sqlite` `node_vectors` 表）构建 `VectorCacheLike` 适配器。
- * @param runtimeDb - 底层记忆运行时派生数据库实例。
- * @returns 符合 `VectorCacheLike` 契约的向量缓存适配器。
- */
+/** 基于 `MemoryRuntimeDb`（`avenlo-core.sqlite` `node_vectors` 表）构建 `VectorCacheLike` 适配器。 */
 export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb): VectorCacheLike {
   let closed = false
   const isDisposed = () => closed || runtimeDb.isClosed()

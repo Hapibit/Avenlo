@@ -5,7 +5,6 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isRelatedReplacementTarget, matchesReplacement } from '../src/authority.ts'
-import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { embedTextsDetailed } from '../src/embedding.ts'
 import { closeAllCoreDbs, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
@@ -201,39 +200,6 @@ describe('memory backend hardening regressions', () => {
       expect(sanitizePathSegment(name).startsWith('_'), name).toBe(true)
     }
     expect(sanitizePathSegment('common-utils')).toBe('common-utils')
-  })
-
-  it('invalidates CausalBeliefRipple WeakMap caches on same-length tag edits and interior record replacements', () => {
-    const makeRec = (id: string, text: string, tags?: readonly string[]): MemoryRecord => ({
-      id: memoryId(id),
-      factId: memoryId(id),
-      category: 'user_fact',
-      text,
-      ...(tags === undefined ? {} : { tags }),
-      source: { sessionId: SessionId('ripple-cache'), seqs: [1], detail: 'test', nature: 'reported' },
-      scope: { kind: 'global' },
-      status: 'active',
-      approvedBy: 'owner',
-      createdAt: '2026-01-01T00:00:00.000Z',
-      lastUsedAt: '2026-01-01T00:00:00.000Z',
-      useCount: 0,
-    })
-
-    const head = makeRec('r-head', '首条记录保留不变')
-    const mid = makeRec('r-mid', '打包脚本执行步骤', ['webpack'])
-    const tail = makeRec('r-tail', '尾条记录保留不变')
-    const pool: MemoryRecord[] = [head, mid, tail]
-
-    const oldPkg: MemoryRecord = { ...makeRec('r-old', '前端项目采用 webpack 构建'), status: 'superseded' }
-    const newPkg = makeRec('r-new', '前端项目已从 webpack 切换到 vite 构建')
-
-    const first = analyzeCausalBeliefRipple(newPkg, oldPkg, pool)
-    expect(first.affected.some(item => item.recordId === mid.id)).toBe(true)
-
-    // Mutate interior slot tags to same-length ['vite'] without changing pool.length, head.id, or tail.id
-    pool[1] = { ...mid, tags: ['vite'] }
-    const second = analyzeCausalBeliefRipple(newPkg, oldPkg, pool)
-    expect(second.affected.some(item => item.recordId === mid.id)).toBe(false)
   })
 
   it('blocks prompt injection, third-party speech, and generic health-word bypasses in replacement guards', () => {

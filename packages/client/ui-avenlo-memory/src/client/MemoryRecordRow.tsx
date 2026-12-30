@@ -157,13 +157,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     && record.mastery !== 'resolved'
   const skill = record.proceduralSkill
   const mutedInSession = !owner && sessionPolicy !== undefined && sessionPolicy.mutedIds.includes(record.id)
-  const pausedByLens: 'incognito' | 'workspace' | undefined = !owner && sessionPolicy !== undefined
-    ? (sessionPolicy.lens === 'incognito'
-      ? 'incognito'
-      : sessionPolicy.lens === 'workspace' && record.scope.kind === 'global'
-        ? 'workspace'
-        : undefined)
-    : undefined
   const handleUnmuteFromSession = useCallback(() => {
     if (onUnmuteFromSession === undefined) return
     void perform(signal => onUnmuteFromSession(record.id, signal).then(() => ({})), 'memoryRowUnmutedFeedback')
@@ -252,7 +245,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
     className={row.record}
     data-pinned={preference?.pinned ? 'true' : undefined}
     data-session-muted={mutedInSession ? 'true' : undefined}
-    data-session-paused={pausedByLens}
   >
     <div className={row.content}>
       <p className={row.text}>{record.text}</p>
@@ -277,11 +269,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
               </button>
             )}
           </>
-        )}
-        {!mutedInSession && pausedByLens !== undefined && (
-          <Tag tone="neutral" data-avenlo-record-paused={pausedByLens}>
-            {t(pausedByLens === 'incognito' ? 'memoryRowPausedIncognito' : 'memoryRowPausedWorkspace')}
-          </Tag>
         )}
       </div>
     </div>

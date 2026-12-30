@@ -14,6 +14,7 @@ import type {
   PlaybackIdentity,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { en, zh } from './locales.ts'
+import { computeClipWatchdogMs, isNearClipEnd } from './clip-watchdog.ts'
 import type {
   ActiveWorkState,
   PetCopy,
@@ -681,10 +682,6 @@ export function updateSlotHome(slot: PetSlotState, home: PetDesktopHome): void {
   slot.lastHomeKey = nextHomeKey
 }
 
-const DEFAULT_CLIP_WATCHDOG_MS = 25_000
-const MIN_CLIP_WATCHDOG_MS = 4_000
-const MAX_CLIP_WATCHDOG_MS = 60_000
-
 /**
  * Load and play a named clip from the slot's active appearance pack on its `<video>` element.
  * @param slot Target pet slot state.
@@ -751,18 +748,12 @@ export function playClip(
     if (loop || !isCurrent() || settled) return
     clearClipWatchdog(slot)
     const dur = slot.video.duration
-    const totalMs = Number.isFinite(dur) && dur > 0
-      ? Math.max(MIN_CLIP_WATCHDOG_MS, Math.min(MAX_CLIP_WATCHDOG_MS, Math.ceil(dur * 1000) + 4_000))
-      : DEFAULT_CLIP_WATCHDOG_MS
+    const totalMs = computeClipWatchdogMs(dur)
     const remainingMs = Math.max(100, totalMs - Math.max(0, Date.now() - startedAt))
     slot.clipWatchdogTimer = setTimeout(() => {
       slot.clipWatchdogTimer = undefined
       if (!isCurrent() || settled) return
-      const liveDur = slot.video.duration
-      const liveCur = slot.video.currentTime
-      const nearEnd = slot.video.ended
-        || (Number.isFinite(liveDur) && liveDur > 0 && Number.isFinite(liveCur) && liveCur >= liveDur - 0.35)
-      if (nearEnd) finishEnded()
+      if (isNearClipEnd(slot.video.ended, slot.video.duration, slot.video.currentTime)) finishEnded()
       else failOnce('playback-stalled')
     }, remainingMs)
     if (!Number.isFinite(dur) || dur <= 0) {
@@ -831,15 +822,15 @@ export function playBaseLoop(slot: PetSlotState): void {
   if (!pack) return
   if (slot.sleeping) {
     const loop = pack.catalog.actions.find(action => action.pool === 'sleep' && action.sleepPhase === 'loop')
-    if (loop !== undefined) { playClip(slot, loop.name, true); return }
+    if (loop !== undefined && pack.assets.has(loop.name)) { playClip(slot, loop.name, true); return }
   }
-  if ((slot.speaking || slot.callSpeaking) && pack.speakingName !== undefined) {
+  if ((slot.speaking || slot.callSpeaking) && pack.speakingName !== undefined && pack.assets.has(pack.speakingName)) {
     playClip(slot, pack.speakingName, true)
     return
   }
   if (slot.workState !== 'idle' && slot.workState !== 'success' && slot.workState !== 'error') {
     const workClip = resolveWorkClipName(pack, slot.workState)
-    if (workClip !== undefined) {
+    if (workClip !== undefined && pack.assets.has(workClip)) {
       playClip(slot, workClip, true)
       return
     }

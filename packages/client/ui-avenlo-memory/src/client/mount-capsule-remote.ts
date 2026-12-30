@@ -4,7 +4,7 @@ import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, unwr
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
 import type {} from '@deepseek-ai/dsh-avenlo-companion/remote'
-import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { COMPANION_PANEL_ID } from './CompanionPage.tsx'
 import type { CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
@@ -83,21 +83,11 @@ export function createCapsuleRuntime(
       } catch (error: unknown) {
         logOptionalError(ctx.logger, 'companion.getLifeHeroSnapshot', error, signal)
       }
-      let sessionLens: SessionMemoryLens | undefined
       try {
         const rawPolicy = await callOptionalMethod(memoryRemote, 'getSessionPolicy', effectiveSession, signal)
         const mutedIds = extractSessionMutedIds(rawPolicy)
-        if (isPlainRecord(rawPolicy) && (rawPolicy.lens === 'full' || rawPolicy.lens === 'workspace' || rawPolicy.lens === 'incognito')) {
-          sessionLens = rawPolicy.lens
-        }
-        if (sessionLens !== undefined || mutedIds !== undefined) {
-          liveExpression.update(
-            {
-              ...(sessionLens === undefined ? {} : { sessionLens }),
-              ...(mutedIds === undefined ? {} : { mutedIds }),
-            },
-            effectiveSession,
-          )
+        if (mutedIds !== undefined) {
+          liveExpression.update({ mutedIds }, effectiveSession)
         }
       } catch (error: unknown) {
         logOptionalError(ctx.logger, 'avenloMemory.getSessionPolicy', error, signal)
@@ -108,13 +98,7 @@ export function createCapsuleRuntime(
         dueStudyReviewCount: dueReviews.length,
         proactive,
         teachingStyle,
-        sessionLens,
       })
-    },
-    async setSessionLens(targetSessionId, lens, signal) {
-      if (getOptionalMethod(memoryRemote, 'setSessionLens') === undefined) return
-      await callOptionalMethod(memoryRemote, 'setSessionLens', targetSessionId, lens, signal)
-      liveExpression.update({ sessionLens: lens }, targetSessionId)
     },
     listDueStudyReviews: (targetSessionId, signal) =>
       readDueStudyReviewsFromRemote(memoryRemote, targetSessionId ?? sessionId, 10, signal, ctx.logger),

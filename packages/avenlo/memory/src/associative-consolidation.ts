@@ -1,9 +1,9 @@
 /**
  * Chrono-Engram Memory 4.0 0-LLM 联想扩散激活（Spreading Activation / Personalized PageRank）
- * 与情景→语义睡眠巩固 & 令牌预算边际增益打包引擎。
+ * 与情景→语义睡眠巩固引擎。
  * 严格无模块级可变全局状态，缓存按实例与 `contentGeneration` 绑定。
  */
-import { canonicalFact } from './evolution.ts'
+import { canonicalFact, refuseSecrets } from './evolution.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { computeReusableRecallBoost, scopeSpecificityRank } from './memory-governance.ts'
 import type { MemoryId, MemoryRecord, MemoryView } from './types.ts'
@@ -85,16 +85,11 @@ export interface AssociativeRecallHit {
 /** 情景→语义睡眠巩固输出摘要。 */
 export interface ConsolidatedSemanticDraft {
   readonly canonicalText: string
+  /** 当前活跃聚类成员记录 ID（用于 `merge` 演化目标，不与历史草稿溯源 `sourceIds` 混用）。 */
+  readonly memberIds: readonly MemoryId[]
   readonly sourceIds: readonly MemoryId[]
   readonly mergedCount: number
   readonly representative: MemoryRecord
-}
-
-/** 令牌预算边际增益打包后的最终条目。 */
-export interface PackedBudgetEntry {
-  readonly record: MemoryRecord
-  readonly marginalScore: number
-  readonly estimatedChars: number
 }
 
 interface IndexedNode {
@@ -451,6 +446,33 @@ function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): numb
   return inter / (a.size + b.size - inter)
 }
 
+function truncateUtf8SurrogateSafe(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let bytes = 0
+  let end = 0
+  while (end < text.length) {
+    const cp = text.codePointAt(end)
+    if (cp === undefined) break
+    const step = cp > 0xffff ? 2 : 1
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (bytes + cpBytes > maxBytes) break
+    bytes += cpBytes
+    end += step
+  }
+  return text.slice(0, end).trimEnd()
+}
+
+function mergeConsolidatedParts(parts: readonly string[], maxBytes = 1440): string {
+  const safeParts: string[] = []
+  for (const raw of parts) {
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) continue
+    try { refuseSecrets(trimmed); safeParts.push(trimmed) } catch { continue }
+    if (safeParts.length >= 3) break
+  }
+  return truncateUtf8SurrogateSafe(safeParts.join('；'), maxBytes)
+}
+
 /**
  * 情景→语义自动巩固（`consolidateEpisodicCluster`）：
  * 将一组重复或强相关的短期情景记录聚合并归并成不重复的长期语义摘要，完整保留 `sourceIds` 溯源且绝不编造新实体。
@@ -504,77 +526,18 @@ export function consolidateEpisodicCluster(
         seenFact.add(key)
       }
     }
+    const memberIds = [...new Set(cluster.map(item => item.id))]
     const sourceIds = [...new Set(cluster.flatMap(item => item.sourceIds && item.sourceIds.length > 0 ? item.sourceIds : [item.id]))]
-    const canonicalText = uniqueParts.slice(0, 3).join('；').slice(0, 480)
+    const canonicalText = mergeConsolidatedParts(uniqueParts, 1440)
     drafts.push({
       canonicalText,
+      memberIds,
       sourceIds,
       mergedCount: cluster.length,
       representative,
     })
   }
   return drafts
-}
-
-/**
- * 令牌/字符预算下的边际增益零冗余打包（`packMemoryContextByBudget`）：
- * 对高相似冗余候选施加 Jaccard 边际惩罚，在严格预算下最大化独立有效信息密度。
- * @param candidates - 带基础相关性得分的候选记忆记录列表。
- * @param options - 可选最大字符数、最大令牌数与最大条数预算。
- * @returns 按边际信息增益挑出的打包条目列表。
- */
-export function packMemoryContextByBudget(
-  candidates: readonly { readonly record: MemoryRecord; readonly score: number }[],
-  options: { readonly maxChars?: number; readonly maxTokens?: number; readonly maxItems?: number } = {},
-): PackedBudgetEntry[] {
-  const maxChars = options.maxChars ?? Math.max(120, Math.floor((options.maxTokens ?? 450) * 3))
-  const maxItems = options.maxItems ?? 12
-  if (candidates.length === 0 || maxChars <= 0 || maxItems <= 0) return []
-
-  const remaining = candidates.map(item => ({
-    record: item.record,
-    baseScore: Math.max(0.01, item.score),
-    shingles: textShingleSet(item.record.text),
-    estimatedChars: item.record.text.length + 24,
-  }))
-  const selected: PackedBudgetEntry[] = []
-  const selectedShingles: Set<string>[] = []
-  let usedChars = 0
-
-  while (remaining.length > 0 && selected.length < maxItems) {
-    let bestIdx = -1
-    let bestMarginal = -1
-    for (let i = 0; i < remaining.length; i += 1) {
-      const item = remaining[i]
-      if (item === undefined) continue
-      if (usedChars + item.estimatedChars > maxChars && selected.length > 0) continue
-      let maxOverlap = 0
-      for (const prev of selectedShingles) {
-        const ov = jaccardSimilarity(item.shingles, prev)
-        if (ov > maxOverlap) maxOverlap = ov
-      }
-      // Near-exact duplicate info gets near-zero marginal value -> skipped
-      if (maxOverlap >= 0.85) continue
-      const lengthNorm = Math.max(1, Math.log2(Math.max(8, item.estimatedChars)))
-      const marginal = (item.baseScore * (1 - maxOverlap * 0.85)) / lengthNorm
-      if (marginal > bestMarginal) {
-        bestMarginal = marginal
-        bestIdx = i
-      }
-    }
-    if (bestIdx < 0) break
-    const chosen = remaining.splice(bestIdx, 1)[0]
-    if (chosen === undefined) break
-    if (usedChars + chosen.estimatedChars > maxChars && selected.length > 0) continue
-    selected.push({
-      record: chosen.record,
-      marginalScore: Math.round(bestMarginal * 10000) / 10000,
-      estimatedChars: chosen.estimatedChars,
-    })
-    selectedShingles.push(chosen.shingles)
-    usedChars += chosen.estimatedChars
-  }
-  return selected
 }
 
 /**

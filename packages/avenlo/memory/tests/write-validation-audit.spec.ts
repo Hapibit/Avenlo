@@ -16,9 +16,7 @@ import {
 import { closeAllCoreDbs } from '../src/core-db.ts'
 import { detectProspectiveIntent, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { MemoryStore } from '../src/store.ts'
-import { verifyLocalCardEditDiffs } from '../src/store-policy.ts'
 import { normalizeMemoryWriteArgs } from '../src/tools-arg-aliases.ts'
-import type { MemoryId } from '../src/types.ts'
 
 describe('memory write validation audit regressions (P0/P1/P2)', () => {
   const dirs: string[] = []
@@ -31,7 +29,7 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
     for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
   })
 
-  it('P0-1: forces confirmation and caps trustTier at T1_CONFIRMED when grounding relies on diagnosticAnchor', async () => {
+  it('P0-1: blocks ungrounded assistant monologue anchoring even after short user affirmation', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-mem-diag-'))
     dirs.push(dir)
     vi.stubEnv('DSH_HOME', dir)
@@ -78,7 +76,7 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
           return
         }
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: '已保存。' } }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '已停止写入。' } }
         yield { type: 'finish', reason: { kind: 'stop' } }
       }
     }
@@ -100,14 +98,15 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
     }))
     await agent.whenIdle()
 
-    expect(askSpy).toHaveBeenCalledTimes(1)
+    // Assistant monologue without verified tool output MUST NOT ground a memory write
+    expect(askSpy).not.toHaveBeenCalled()
     const toolResult = agent.session.snapshotEvents().findLast(ev => ev.type === 'tool/result')
     expect(toolResult?.type).toBe('tool/result')
-    const rawText = toolResult?.type === 'tool/result'
-      ? toolResult.data.message.content.map(c => (c.type === 'text' ? c.text : '')).join('')
-      : ''
-    const parsed = JSON.parse(rawText) as { record?: { trustTier?: string } }
-    expect(parsed.record?.trustTier).toBe('T1_CONFIRMED')
+    if (toolResult?.type === 'tool/result') {
+      expect(toolResult.data.message.isError).toBe(true)
+      const rawText = toolResult.data.message.content.map(c => (c.type === 'text' ? c.text : '')).join('')
+      expect(rawText).toMatch(/不匹配|未写入/u)
+    }
   })
 
   it('P0-2: rejects oversized or secret-bearing metadata before writing memories.json', async () => {
@@ -298,18 +297,5 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
       expires_at: '2026-12-31T00:00:00Z',
     }, 'remember')
     expect(normalized.expires_at).toBe('2026-12-31T00:00:00.000Z')
-
-    // P1-7: server-side diff verification drops forged diffs
-    const realId = 'm-real' as MemoryId
-    const forgedId = 'm-forged' as MemoryId
-    const verified = verifyLocalCardEditDiffs(
-      [
-        { id: realId, cardPath: 'a.md', kind: 'modified', oldText: 'old', newText: 'new' },
-        { id: forgedId, cardPath: 'b.md', kind: 'deleted', oldText: 'secret' },
-      ],
-      [{ id: realId, cardPath: 'a.md', kind: 'modified', oldText: 'old', newText: 'new' }],
-    )
-    expect(verified).toHaveLength(1)
-    expect(verified[0]?.id).toBe(realId)
   })
 })

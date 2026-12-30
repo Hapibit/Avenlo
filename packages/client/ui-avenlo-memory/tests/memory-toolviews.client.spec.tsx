@@ -219,7 +219,7 @@ describe('Upgraded MemoryToolChip lifecycle, forget count, search empty/error, a
         undoMemoryWrite={vi.fn(async () => {})}
         block={{
           args: makeArgs({ query: '不存在的记忆' }),
-          content: [{ type: 'text', text: JSON.stringify({ records: [], note: '无痕模式下不召回历史记忆。' }) }],
+          content: [{ type: 'text', text: JSON.stringify({ records: [], note: '当前暂无匹配的长期记忆。' }) }],
         }}
       />,
     )
@@ -228,7 +228,7 @@ describe('Upgraded MemoryToolChip lifecycle, forget count, search empty/error, a
     expect(inspect).toHaveBeenCalledTimes(1)
     expandCard(container)
     expect(toggles).toHaveBeenCalledTimes(1)
-    expect(screen.getByText('无痕模式下不召回历史记忆。')).toBeTruthy()
+    expect(screen.getByText('当前暂无匹配的长期记忆。')).toBeTruthy()
   })
 })
 

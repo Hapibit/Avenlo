@@ -17,6 +17,7 @@ export const DEFAULT_IDLE_DELAY_MS = 250
 
 const DEFAULT_L3_TOKEN_COST = 1_024
 const MAX_L0_DRAIN_PASSES = 8
+const MAX_L1_CONTINUATIONS_PER_IDLE = 4
 
 /** 传递给已注册空闲任务的执行上下文。 */
 export interface IdleTaskContext {
@@ -103,6 +104,8 @@ export class MemoryIdleScheduler {
   private activePreemptibleController: AbortController | undefined
   private tickInFlight = false
   private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private continuationTimer: ReturnType<typeof setTimeout> | undefined
+  private continuationCount = 0
   private l1Cursor = 0
 
   /**
@@ -153,6 +156,8 @@ export class MemoryIdleScheduler {
     if (this.state === 'disposed') return
     this.state = 'turn-active'
     this.clearIdleTimer()
+    this.clearContinuationTimer()
+    this.continuationCount = 0
     this.abortPreemptible(new DOMException('Preempted by active turn', 'AbortError'))
   }
 
@@ -161,6 +166,8 @@ export class MemoryIdleScheduler {
     if (this.state === 'disposed') return
     this.state = 'idle'
     this.clearIdleTimer()
+    this.clearContinuationTimer()
+    this.continuationCount = 0
     const timer = setTimeout(() => {
       this.idleTimer = undefined
       if (this.isIdle()) void this.runIdleTick()
@@ -188,7 +195,9 @@ export class MemoryIdleScheduler {
       }
     }
     this.tickInFlight = true
+    this.clearContinuationTimer()
     let activeController: AbortController | undefined
+    let shouldScheduleContinuation = false
     try {
       const ranL0 = await this.drainL0()
       const ranL1: string[] = []
@@ -239,7 +248,14 @@ export class MemoryIdleScheduler {
         }
         this.l1Cursor = (startIndex + executedCount) % l1Candidates.length
       }
-      if (!this.isIdle() || preempted || l1BudgetExceeded) return makeSummary()
+      if (!this.isIdle() || preempted || l1BudgetExceeded) {
+        if (this.isIdle() && !preempted && l1BudgetExceeded && this.continuationCount < MAX_L1_CONTINUATIONS_PER_IDLE) {
+          shouldScheduleContinuation = this.collectEligibleTasks('L1').length > 0
+            || (options.allowL2 !== false && this.collectEligibleTasks('L2').length > 0)
+            || (options.allowL3 !== false && this.collectEligibleTasks('L3').length > 0)
+        }
+        return makeSummary()
+      }
 
       if (options.allowL2 !== false) {
         preempted = await this.runPreemptibleTier('L2', controller.signal, ranL2, skippedBudgetL3)
@@ -247,12 +263,16 @@ export class MemoryIdleScheduler {
       if (!preempted && !this.isAborted(controller.signal) && this.isIdle() && options.allowL3 !== false) {
         preempted = await this.runPreemptibleTier('L3', controller.signal, ranL3, skippedBudgetL3)
       }
+      if (!preempted) this.continuationCount = 0
       return makeSummary()
     } finally {
       if (activeController !== undefined && this.activePreemptibleController === activeController) {
         this.activePreemptibleController = undefined
       }
       this.tickInFlight = false
+      if (shouldScheduleContinuation && this.isIdle()) {
+        this.scheduleContinuationTimer(options)
+      }
     }
   }
 
@@ -265,6 +285,8 @@ export class MemoryIdleScheduler {
     this.state = 'disposed'
     this.stoppedSync = true
     this.clearIdleTimer()
+    this.clearContinuationTimer()
+    this.continuationCount = 0
     this.abortPreemptible(new DOMException('Idle scheduler disposed', 'AbortError'))
     const queued = [...this.l0Queue.entries()]
     this.l0Queue.clear()
@@ -292,6 +314,8 @@ export class MemoryIdleScheduler {
     if (this.state === 'disposed') return
     this.state = 'disposed'
     this.clearIdleTimer()
+    this.clearContinuationTimer()
+    this.continuationCount = 0
     this.abortPreemptible(new DOMException('Idle scheduler disposed', 'AbortError'))
     await this.drainL0()
     this.tasks.clear()
@@ -333,6 +357,24 @@ export class MemoryIdleScheduler {
       clearTimeout(this.idleTimer)
       this.idleTimer = undefined
     }
+  }
+
+  private clearContinuationTimer(): void {
+    if (this.continuationTimer !== undefined) {
+      clearTimeout(this.continuationTimer)
+      this.continuationTimer = undefined
+    }
+  }
+
+  private scheduleContinuationTimer(options: IdleTickOptions): void {
+    if (!this.isIdle() || this.continuationTimer !== undefined) return
+    this.continuationCount += 1
+    const timer = setTimeout(() => {
+      this.continuationTimer = undefined
+      if (this.isIdle()) void this.runIdleTick(options)
+    }, this.idleDelayMs)
+    timer.unref()
+    this.continuationTimer = timer
   }
 
   private abortPreemptible(reason: DOMException): void {

@@ -270,10 +270,12 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     await ctx.fiber.dispose()
   })
 
-  it('invokes only public avenloCompanion.recordVoiceCommitment and ignores internal recordVoicePromise fallback', async () => {
+  it('invokes only public avenloMemoryConsolidate.recordEphemeralCue and avenloCompanion.recordVoiceCommitment without legacy duck-typed fallbacks', async () => {
     const ctx = new Context()
     const recordVoicePromise = vi.fn(async () => true)
+    const legacyRecordCue = vi.fn(async () => undefined)
     ctx.provide('avenloCompanion' as never, { recordVoicePromise } as never)
+    ctx.provide('avenloMemory' as never, { recordEphemeralCue: legacyRecordCue, recordCue: legacyRecordCue } as never)
 
     const res = await precipitateVoiceCallOnHangup({
       ctx,
@@ -282,6 +284,7 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
       spoken: [{ role: 'user', text: '明天记得提醒我更新服务器证书' }],
     })
     expect(recordVoicePromise).not.toHaveBeenCalled()
+    expect(legacyRecordCue).not.toHaveBeenCalled()
     expect(res).toEqual({
       attempted: 1,
       submittedToMemory: 0,

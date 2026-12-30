@@ -91,8 +91,6 @@ export function CompanionPage({
   settlePendingSuggestions,
   dismissPendingSuggestions,
   rollbackCausalClosure,
-  scanLocalCardEdits,
-  commitLocalCardEdits,
   subscribeChanges,
   listEscalations,
   acknowledgeEscalation,
@@ -108,7 +106,6 @@ export function CompanionPage({
   resolveProspectiveTrigger,
   snoozeProspectiveTrigger,
   removeProspectiveTrigger,
-  dismissRippleAlert,
   resolveConflictPair,
   loadGraphRecords,
 }: CompanionPageProps): React.JSX.Element {
@@ -311,8 +308,6 @@ export function CompanionPage({
       {...settlePendingSuggestions === undefined ? {} : { settlePendingSuggestions }}
       {...dismissPendingSuggestions === undefined ? {} : { dismissPendingSuggestions }}
       {...rollbackCausalClosure === undefined ? {} : { rollbackCausalClosure }}
-      {...scanLocalCardEdits === undefined ? {} : { scanLocalCardEdits }}
-      {...commitLocalCardEdits === undefined ? {} : { commitLocalCardEdits }}
       {...setMemoryPreference === undefined ? {} : { setPreference: setMemoryPreference }}
       {...removeRecent === undefined ? {} : { removeRecent: handleRemoveRecent }}
       {...unshareRecent === undefined ? {} : { unshareRecent: handleUnshareRecent }}
@@ -321,7 +316,6 @@ export function CompanionPage({
       {...resolveProspectiveTrigger === undefined ? {} : { resolveProspectiveTrigger }}
       {...snoozeProspectiveTrigger === undefined ? {} : { snoozeProspectiveTrigger }}
       {...removeProspectiveTrigger === undefined ? {} : { removeProspectiveTrigger }}
-      {...dismissRippleAlert === undefined ? {} : { dismissRippleAlert }}
       {...resolveConflictPair === undefined ? {} : { resolveConflictPair }}
       {...loadGraphRecords === undefined ? {} : { loadGraphRecords }}
       review={handleReview}

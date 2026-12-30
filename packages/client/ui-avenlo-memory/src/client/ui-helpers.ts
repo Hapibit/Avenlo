@@ -125,6 +125,7 @@ export function classifyRawErrorKey(raw: string): CompanionTransportErrorKey | '
     /^(?:typeerror:|error:|networkerror|failed\s+to\s+fetch|load\s+failed|network\s+request\s+failed)/iu.test(clean)
     || /\b(?:abort(?:ed|error)|cannot\s+read\s+propert|is\s+not\s+a\s+function|is\s+not\s+defined)\b/iu.test(clean)
     || /typert\s+gateway:|wire\s+field\s+"|failed\s+boundary\s+validation|\brequest_id\s*:/iu.test(clean)
+    || /\bavenlo[A-Z]\w*\.\w+\s+unavailable\b/iu.test(clean)
   ) {
     return 'fallback'
   }

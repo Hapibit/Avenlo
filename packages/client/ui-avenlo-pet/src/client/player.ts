@@ -25,6 +25,8 @@
  * SOFTWARE.
  */
 
+import { computeClipWatchdogMs, isNearClipEnd } from './clip-watchdog.ts'
+
 /** 双视频播放器使用的 DOM 能力；HTMLVideoElement 可直接传入。 */
 export interface PetVideoTarget extends EventTarget {
   src: string
@@ -130,19 +132,9 @@ interface VideoRun {
   reject?: ((error: Error) => void) | undefined
 }
 
-const DEFAULT_NON_LOOP_WATCHDOG_MS = 25_000
-const MIN_NON_LOOP_WATCHDOG_MS = 4_000
-const MAX_NON_LOOP_WATCHDOG_MS = 60_000
 const STALL_CHECK_MS = 2_500
 const IDLE_STABLE_RESET_MS = 5_000
-
-function computeCompletionDeadlineMs(video: PetVideoTarget): number {
-  const dur = video.duration
-  if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
-    return Math.max(MIN_NON_LOOP_WATCHDOG_MS, Math.min(MAX_NON_LOOP_WATCHDOG_MS, Math.ceil(dur * 1000) + 4_000))
-  }
-  return DEFAULT_NON_LOOP_WATCHDOG_MS
-}
+const MAX_IDLE_RECOVERIES_PER_APPEARANCE = 5
 
 function readCurrentTime(video: PetVideoTarget): number | undefined {
   const cur = video.currentTime
@@ -213,6 +205,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   let current: VideoRun | undefined
   let pending: VideoRun | undefined
   let startedIdleRecoveryUsed = false
+  let idleRecoveryTotal = 0
   const seen = new Set<string>()
   const owners = new Map<PetVideoTarget, VideoRun>()
   const ownsPending = (run: VideoRun): boolean => !disposed && run.valid && pending === run
@@ -289,15 +282,11 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     if (disposed || !run.valid || current !== run || run.terminal || run.loop) return
     if (run.completionTimer !== undefined) clearTimeout(run.completionTimer)
     const elapsed = run.committedAt === undefined ? 0 : Math.max(0, Date.now() - run.committedAt)
-    const delayMs = Math.max(100, computeCompletionDeadlineMs(run.video) - elapsed)
+    const delayMs = Math.max(100, computeClipWatchdogMs(run.video.duration) - elapsed)
     run.completionTimer = setTimeout(() => {
       run.completionTimer = undefined
       if (disposed || !run.valid || current !== run || run.terminal || run.loop) return
-      const dur = run.video.duration
-      const cur = readCurrentTime(run.video)
-      const nearEnd = run.video.ended === true
-        || (typeof dur === 'number' && Number.isFinite(dur) && dur > 0 && cur !== undefined && cur >= dur - 0.35)
-      if (nearEnd && run.command !== undefined) {
+      if (isNearClipEnd(run.video.ended, run.video.duration, readCurrentTime(run.video)) && run.command !== undefined) {
         completeEnded(run)
       } else {
         finish(run, 'failed', 'playback-stalled')
@@ -382,7 +371,8 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     const stopped = retire(run)
     const finalReason = stopped ? reason : 'stop-unconfirmed'
     const isIdleFailure = run.kind === 'idle' && status === 'failed'
-    const canRetryStartedIdle = isIdleFailure && run.started && stopped && !run.preparing && !startedIdleRecoveryUsed
+    const canRetryStartedIdle = isIdleFailure && run.started && stopped && !run.preparing
+      && !startedIdleRecoveryUsed && idleRecoveryTotal < MAX_IDLE_RECOVERIES_PER_APPEARANCE
     if (isIdleFailure && !canRetryStartedIdle) {
       const allowed = ['asset-load', 'decode-error', 'play-rejected', 'play-not-running', 'load-timeout', 'stop-unconfirmed'] as const
       const diagnosticReason = allowed.find(value => value === finalReason)
@@ -399,10 +389,14 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     // 未启动的内部待机恢复失败或已用尽恢复预算时不再递归重试；回执回调若已接管，restoreIdle 会保留其状态。
     if (canRetryStartedIdle) {
       startedIdleRecoveryUsed = true
+      idleRecoveryTotal += 1
       restoreIdle(run.video)
     } else if (status === 'failed' && stopped && !run.preparing && run.kind !== 'idle'
       && (run.started || run.command !== undefined)) {
-      if (run.kind === 'appearance' && run.started) startedIdleRecoveryUsed = true
+      if (run.kind === 'appearance' && run.started) {
+        startedIdleRecoveryUsed = true
+        idleRecoveryTotal += 1
+      }
       restoreIdle(run.video)
     }
   }
@@ -423,7 +417,10 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     run.started = true
     run.committedAt = Date.now()
     clearTimer(run)
-    if (run.kind === 'appearance') appearance = run.appearance
+    if (run.kind === 'appearance') {
+      appearance = run.appearance
+      idleRecoveryTotal = 0
+    }
     if (run.kind !== 'idle') {
       startedIdleRecoveryUsed = false
     } else if (startedIdleRecoveryUsed) {

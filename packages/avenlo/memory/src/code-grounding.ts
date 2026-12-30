@@ -666,7 +666,11 @@ export class MemoryCodeLivenessChecker {
       }
     }
 
-    if (livePaths.length === 0 && missingPaths.length > 0) {
+    const isSourceCodePath = (relPath: string): boolean => /^(?:src|packages|apps|lib)\//u.test(relPath)
+    if (
+      missingPaths.length > 0
+      && (livePaths.length === 0 || (missingPaths.some(isSourceCodePath) && !livePaths.some(isSourceCodePath)))
+    ) {
       return { state: 'drifted', missingPaths }
     }
     return { state: 'live', livePaths, missingPaths }

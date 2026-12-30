@@ -15,7 +15,6 @@ import {
   ignoreKnowledgeFallbackError,
   reportKnowledgeUnexpectedFallback,
 } from '../events.ts'
-import { EMPTY_ISOLATED_KNOWLEDGE_STORE, type SessionMemoryLens } from '../memory-lens.ts'
 import type { DocumentSliceRequest } from '../parsers.ts'
 import type { BoundedWorkspaceStores } from '../store-lru.ts'
 import type {
@@ -77,7 +76,6 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
     private readonly subscribeStoreChanges?: (listener: () => void) => () => void,
     private readonly knownTitles?: () => ReadonlyMap<string, string> | undefined,
     private readonly syncLinkedFolders?: (libraryId: string, signal?: AbortSignal) => Promise<void>,
-    private readonly allowGlobalAutoAttach = true,
   ) {}
 
   private runWithConsent<T>(fn: () => Promise<T>): Promise<T> {
@@ -90,17 +88,6 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
   private async resolveAttached(signal?: AbortSignal) {
     const titles = this.knownTitles?.()
     if (this.workspaceId === undefined) {
-      if (!this.allowGlobalAutoAttach) {
-        return {
-          attached: [],
-          defaultLibrary: null,
-          binding: {
-            mode: 'custom' as const,
-            attachedLibraryIds: [],
-            defaultLibraryId: null,
-          },
-        }
-      }
       const attached = await this.registry.listGlobalRecords(signal, titles)
       return {
         attached,
@@ -118,7 +105,6 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
       this.workspaceTitle,
       signal,
       titles,
-      { allowGlobalAutoAttach: this.allowGlobalAutoAttach },
     )
   }
 
@@ -650,7 +636,6 @@ export function createRagliteLibraryManager(
     hash: string,
     workspaceId?: string,
     workspaceTitle?: string,
-    options?: { readonly lens?: SessionMemoryLens },
   ) => WorkspaceKnowledgeAccess
   readonly forGlobal: () => WorkspaceKnowledgeAccess
   readonly evictWorkspaceView: (workspaceId: string) => void
@@ -784,15 +769,12 @@ export function createRagliteLibraryManager(
         name: record.name,
       }
     },
-    async isLibraryAttached(workspaceId, workspaceRoot, workspaceTitle, libraryId, signal, options) {
-      if (options?.lens === 'incognito' || !KNOWLEDGE_LIBRARY_ID.test(libraryId)) return false
-      const allowGlobalAutoAttach = options?.lens === 'workspace'
-        ? false
-        : (options?.allowGlobalAutoAttach !== false)
+    async isLibraryAttached(workspaceId, workspaceRoot, workspaceTitle, libraryId, signal) {
+      if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) return false
       const titles = knownTitles()
       const resolvedTitle = workspaceTitle ?? titles?.get(workspaceId)
       const { attached } = await registry.ensureWorkspaceBinding(
-        workspaceId, workspaceRoot, resolvedTitle, signal, titles, { allowGlobalAutoAttach },
+        workspaceId, workspaceRoot, resolvedTitle, signal, titles,
       )
       return attached.some(item => item.id === libraryId)
     },
@@ -813,18 +795,15 @@ export function createRagliteLibraryManager(
       hash: string,
       workspaceId?: string,
       workspaceTitle?: string,
-      options?: { readonly lens?: SessionMemoryLens },
     ): WorkspaceKnowledgeAccess {
-      if (options?.lens === 'incognito') return EMPTY_ISOLATED_KNOWLEDGE_STORE
       if (!workspaceId) throw new Error('knowledge: 请先将会话加入已登记的工作区。')
-      const allowGlobalAutoAttach = options?.lens === undefined || options.lens === 'full'
-      const key = `${workspaceId}\0${root}\0${allowGlobalAutoAttach ? 'full' : 'isolated'}`
+      const key = `${workspaceId}\0${root}`
       const cached = workspaceViews.get(key)
       if (cached !== undefined) return cached
       const resolvedTitle = workspaceTitle ?? ctx.get('workspaceRegistry')?.get(WorkspaceId(workspaceId))?.title
       const created = new RagliteWorkspaceCompositeAccess(
         root, hash, workspaceId, resolvedTitle, registry, resolveLibraryStore, subscribeStoreChanges, knownTitles,
-        folderHandlers.syncLibraryFolders, allowGlobalAutoAttach,
+        folderHandlers.syncLibraryFolders,
       )
       workspaceViews.set(key, created)
       return created

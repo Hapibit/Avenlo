@@ -490,7 +490,7 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     expect(capturedPrompts[0]).not.toContain('直接给我关键步骤就行')
   })
 
-  it('counts desktop non-incognito turns + QQ inbound messages and auto-evolves in background once threshold is reached', async () => {
+  it('counts desktop turns + QQ inbound messages and auto-evolves in background once threshold is reached', async () => {
     const home = await makeTempHome('avenlo-auto-growth-trigger-')
     vi.stubEnv('DSH_HOME', home)
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
@@ -509,14 +509,8 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     ctx.llm.registerAdapter(['mock'], new SimpleChatAdapter())
     provideDefaultModel(ctx)
 
-    // Provide a mock memory context lens where 'incognito-root' is incognito
-    ctx.reflect.provide('avenloMemoryContext', {
-      getSessionLens: (sessionId: string) => (sessionId === 'incognito-root' ? 'incognito' : 'full'),
-    })
-
     await mountAgentLoopTestHarness(ctx)
     const normalRoot = await createChatRootAgent(ctx, SessionId('desktop-root'), { provider: 'mock', model: 'mock' })
-    const incognitoRoot = await createChatRootAgent(ctx, SessionId('incognito-root'), { provider: 'mock', model: 'mock' })
 
     const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
     await owner.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
@@ -526,9 +520,8 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
       await agent.whenIdle()
     }
 
-    // 3 normal desktop turns + 2 incognito desktop turns -> counter must be 3
+    // 3 normal desktop turns -> counter must be 3
     for (let i = 1; i <= 3; i += 1) await sendChat(normalRoot, `桌面正常对话第 ${i} 轮，先给我简短方案`)
-    for (let i = 1; i <= 2; i += 1) await sendChat(incognitoRoot, `无痕对话第 ${i} 轮不应被计数`)
     await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 3)
 
     // Regression: emitting avenlo/memory-updated alongside 1 QQ inbound message + domain notify counts STRICTLY +1 (never +2)

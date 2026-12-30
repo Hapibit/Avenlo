@@ -23,7 +23,12 @@ import {
   sameObservedEvent, uniqueIds, validateReferences,
 } from './store-evolution.ts'
 import { appendPendingDraftRecord, assertNonOwnerNotLowSignalNoise, buildDraftRecord, enrichProposalWithGovernanceValue } from './store-governance-write.ts'
-import { flagExpiredShortTermRecordsInDocument } from './store-health.ts'
+import {
+  archiveAbandonedStaleSuspectRecordsInDocument,
+  demoteFlakyProceduralRecordsInDocument,
+  flagExpiredShortTermRecordsInDocument,
+  selectAbandonedStaleSuspectIds,
+} from './store-health.ts'
 import {
   collectEpisodicConsolidationProposals, normalizeMemoryExpiryInput, validateMemoryMetadataInput,
 } from './store-lifecycle-helpers.ts'
@@ -216,6 +221,8 @@ export function applyRememberInDocument(params: {
   readonly options: {
     readonly confirmed?: boolean | undefined
     readonly approval?: string | undefined
+    readonly verifiedSourceText?: string | undefined
+    readonly verifiedOwnerUtterance?: boolean | undefined
     readonly expectedTargets?: readonly MemoryId[] | undefined
     readonly baseCommitSeq?: number | undefined
     readonly allowCoexistIds?: readonly MemoryId[] | undefined
@@ -280,8 +287,18 @@ export function applyRememberInDocument(params: {
     return { state: 'active', record: duplicate, duplicate: true }
   }
   // 锁内 L2 权威否决、细粒度 OCC/CAS 并发冲突弃权与双窗口槽位震荡熔断：
+  const isVerifiedConsolidationUtterance = options.verifiedOwnerUtterance === true || (
+    options.approval?.startsWith('consolidate:') === true
+    && typeof options.verifiedSourceText === 'string'
+    && options.verifiedSourceText.trim().length > 0
+    && isSessionSource(proposal.source)
+    && proposal.source.nature === 'reported'
+    && proposal.source.seqs.length > 0
+    && proposal.trustTier !== 'T3_UNTRUSTED'
+  )
   const guardDraft = evaluateRememberWriteGuards({
     document, input, proposal, scope, view, owner, confirmed: options.confirmed === true,
+    verifiedOwnerUtterance: isVerifiedConsolidationUtterance,
     baseCommitSeq: options.baseCommitSeq, active, targets, old, overlap, checkSlotOscillation,
   })
   if (guardDraft !== undefined) return guardDraft
@@ -1215,6 +1232,12 @@ export function registerStoreIdleTasks(scheduler: MemoryIdleScheduler, deps: {
   readonly cleanupExpiredShortTermIds?: (
     ids: readonly MemoryId[], signal: AbortSignal, writeGate?: WriteGateSnapshot,
   ) => Promise<readonly MemoryId[]>
+  readonly demoteFlakyProceduralIds?: (
+    ids: readonly MemoryId[], signal: AbortSignal, writeGate?: WriteGateSnapshot,
+  ) => Promise<readonly MemoryId[]>
+  readonly archiveStaleSuspectIds?: (
+    ids: readonly MemoryId[], signal: AbortSignal, writeGate?: WriteGateSnapshot,
+  ) => Promise<readonly MemoryId[]>
 }): void {
   const stageDraft = (proposal: MemoryProposal, signal: AbortSignal, writeGate?: WriteGateSnapshot) => {
     validateProposalWriteInputs({ input: proposal })
@@ -1230,6 +1253,8 @@ export function registerStoreIdleTasks(scheduler: MemoryIdleScheduler, deps: {
     const pinnedIds = new Set(records.filter(r => r.status === 'active' && isFactPinned(r.factId)).map(r => r.id))
     return selectExpiredShortTermIds(records, Date.now(), { pinnedIds })
   }
+  const listAbandonedStaleSuspects = (nowMs = Date.now()): readonly MemoryId[] =>
+    selectAbandonedStaleSuspectIds(deps.getMemories().records, nowMs, { isFactPinned })
   const runExpiredShortTermCleanup = async (
     ids: readonly MemoryId[], signal: AbortSignal, writeGate?: WriteGateSnapshot,
   ): Promise<readonly MemoryId[]> => {
@@ -1245,6 +1270,36 @@ export function registerStoreIdleTasks(scheduler: MemoryIdleScheduler, deps: {
       }, signal, gate)
     } catch (error: unknown) { if (error instanceof WriteGateStaleError) return []; throw error }
   }
+  const runDemoteFlakyProcedural = async (
+    ids: readonly MemoryId[], signal: AbortSignal, writeGate?: WriteGateSnapshot,
+  ): Promise<readonly MemoryId[]> => {
+    if (ids.length === 0 || signal.aborted) return []
+    const gate = writeGate ?? captureWriteGateSnapshot(deps.getCommitSeq(), deps.getPolicyEpoch())
+    try {
+      if (deps.demoteFlakyProceduralIds !== undefined) return await deps.demoteFlakyProceduralIds(ids, signal, gate)
+      return await deps.mutateDraftOnly((doc) => {
+        const cloned = cloneWorkingMemoryDocument(doc, 'hot-only')
+        const demoted = demoteFlakyProceduralRecordsInDocument(cloned, ids, isFactPinned)
+        if (demoted.length > 0) doc.records = cloned.records
+        return demoted
+      }, signal, gate)
+    } catch (error: unknown) { if (error instanceof WriteGateStaleError) return []; throw error }
+  }
+  const runArchiveStaleSuspects = async (
+    ids: readonly MemoryId[], signal: AbortSignal, nowMs: number, writeGate?: WriteGateSnapshot,
+  ): Promise<readonly MemoryId[]> => {
+    if (ids.length === 0 || signal.aborted) return []
+    const gate = writeGate ?? captureWriteGateSnapshot(deps.getCommitSeq(), deps.getPolicyEpoch())
+    try {
+      if (deps.archiveStaleSuspectIds !== undefined) return await deps.archiveStaleSuspectIds(ids, signal, gate)
+      return await deps.mutateDraftOnly((doc) => {
+        const cloned = cloneWorkingMemoryDocument(doc, 'hot-only')
+        const archived = archiveAbandonedStaleSuspectRecordsInDocument(cloned, ids, isFactPinned, nowMs)
+        if (archived.length > 0) doc.records = cloned.records
+        return archived
+      }, signal, gate)
+    } catch (error: unknown) { if (error instanceof WriteGateStaleError) return []; throw error }
+  }
   scheduler.register({ id: 'core-db-maintenance', tier: 'L1', minIntervalMs: 300_000, run: () => { deps.runCoreDbMaintenance() } })
   scheduler.register({
     id: 'short-term-expiration', tier: 'L1', minIntervalMs: 600_000, shouldRun: () => listExpiredShortTerm().length > 0,
@@ -1255,14 +1310,24 @@ export function registerStoreIdleTasks(scheduler: MemoryIdleScheduler, deps: {
     },
   })
   scheduler.register({
+    id: 'stale-suspect-archival', tier: 'L1', minIntervalMs: 600_000, shouldRun: () => listAbandonedStaleSuspects().length > 0,
+    run: async (taskCtx) => {
+      if (taskCtx.signal.aborted) return
+      const writeGate = captureWriteGateSnapshot(deps.getCommitSeq(), deps.getPolicyEpoch())
+      const staleIds = listAbandonedStaleSuspects(taskCtx.nowMs)
+      if (staleIds.length > 0) await runArchiveStaleSuspects(staleIds, taskCtx.signal, taskCtx.nowMs, writeGate)
+    },
+  })
+  scheduler.register({
     id: 'dream-hygiene-staging', tier: 'L1', minIntervalMs: 600_000,
-    shouldRun: () => deps.getMemories().records.length >= 2 && deps.getMemories().drafts.filter(d => d.draftReason === 'dream-hygiene').length < 3,
+    shouldRun: () => (deps.getMemories().records.length >= 2 || deps.listLowReliabilityProceduralIds().length > 0)
+      && deps.getMemories().drafts.filter(d => d.draftReason === 'dream-hygiene').length < 3,
     run: async (taskCtx) => {
       await runDreamHygieneStaging({
         sink: {
           inspectHealth: deps.inspectHealth, listPendingDrafts: () => deps.getMemories().drafts, getRecord: deps.getRecord,
           listLowReliabilityProceduralIds: deps.listLowReliabilityProceduralIds, isTombstonedText: deps.isTombstoned,
-          listExpiredShortTermIds: listExpiredShortTerm, cleanupExpiredShortTermIds: (ids, sig) => runExpiredShortTermCleanup(ids, sig),
+          demoteFlakyProceduralIds: (ids, sig) => runDemoteFlakyProcedural(ids, sig),
           stageMergeDraft: (proposal, sig) => stageDraft(proposal, sig),
         },
         signal: taskCtx.signal, maxDrafts: 2,

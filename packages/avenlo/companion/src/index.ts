@@ -22,18 +22,12 @@ import {
   extractArbiterFocusFromPulse,
   hasActiveVoiceCall,
   isDesktopPromiseHumanUserEvent,
-  isPersonalHistoryIsolatedLens,
   maybeCaptureDesktopAssistantPromise,
   maybeCaptureDesktopOwnerPromise,
   maybeRecordDesktopChatTurn,
-  PLUGIN_STATE_CURRENT_CONTEXT_NAME,
-  PLUGIN_STATE_CURRENT_CONTEXT_ORDER,
   quantizeCompanionSnapshotForPluginState,
-  readGlobalPluginStateText,
-  readMemorySessionLens,
   reconcileStartupMemoryEvidence,
   recordOwnerChatPromiseThroughStore,
-  redactIncognitoCompanionPluginStateText,
   zeroCompanionContinuousFloats,
   type CompanionPluginStatePayload,
   type CompanionPublishOptions,
@@ -543,22 +537,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.provide('avenloAttentionGate', attentionArbiter)
   ctx.provide('avenloCompanion', {
     snapshot: () => store.snapshot(),
-    snapshotFor: (sessionId: string) => {
-      const snap = store.snapshot(sessionId as SessionId)
-      if (sessionId.trim().length === 0 || readMemorySessionLens(ctx, sessionId) !== 'incognito') return snap
-      const { userAddresses: _ua, ...styleWithoutAddresses } = snap.persona.style
-      return { ...snap, persona: { ...snap.persona, style: { ...styleWithoutAddresses, custom: '' } }, growth: [] }
-    },
+    snapshotFor: (sessionId: string) => store.snapshot(sessionId as SessionId),
     silent: () => store.silent(),
     proactivity: () => store.proactivity(),
-    ambientNow: (sessionId?: string, now?: number) => {
-      const ambient = store.ambientNow(sessionId, now)
-      return sessionId !== undefined && sessionId.trim().length > 0
-        && readMemorySessionLens(ctx, sessionId) === 'incognito'
-        && ambient.duePromises.length > 0
-        ? { ...ambient, duePromises: [] }
-        : ambient
-    },
+    ambientNow: (sessionId?: string, now?: number) => store.ambientNow(sessionId, now),
     relationshipSummary: (now?: number) => {
       const safeNow = now ?? Date.now()
       return store.relationshipSummary(safeNow, sharedMemoryReader.read(safeNow))
@@ -632,7 +614,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     async recordVoiceCommitment(input, signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
       if (combined.aborted || store.silent() || store.proactivity() === 0) return false
-      if (input.sessionId && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, input.sessionId))) return false
       try {
         const recorded = await store.recordVoiceCommitment(input, combined)
         if (recorded) {
@@ -687,7 +668,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           evictExpressionSession(agent.session.id)
           await store.detachSession(agent.session.id)
         })
-        // Register all 5 companion prompt sections/contexts, plugin-state redaction,
+        // Register all 5 companion prompt sections/contexts,
         // session posture handle, and all companion tools synchronously before any await
         // so the tool table and prompt layers are frozen before step 1 begins.
         owner.systemPrompt.section({
@@ -757,22 +738,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           text: context => context.agent === undefined
             ? ''
             : generation.renderContext(context.agent, context.signal ?? lifetime.signal),
-        })
-        owner.systemPrompt.context({
-          name: PLUGIN_STATE_CURRENT_CONTEXT_NAME,
-          order: PLUGIN_STATE_CURRENT_CONTEXT_ORDER,
-          required: true,
-          interpolate: false,
-          text: (context) => {
-            const rawText = readGlobalPluginStateText(ctx, context)
-            const sessionLens = readMemorySessionLens(ctx, agent.session.id)
-            if (rawText.length === 0 || !isPersonalHistoryIsolatedLens(sessionLens)) {
-              return rawText
-            }
-            return redactIncognitoCompanionPluginStateText(rawText, (error) => {
-              ctx.logger.debug('companion: isolated plugin-state redaction skipped: %s', error)
-            }, sessionLens)
-          },
         })
         const posture = ctx.pluginState.register('avenlo-companion-posture', {
           scope: { kind: 'session', id: agent.session.id }, maxBytes: store.maxSnapshotBytes,

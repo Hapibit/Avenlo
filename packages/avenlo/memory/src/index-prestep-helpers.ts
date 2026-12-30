@@ -22,7 +22,7 @@ import { isAgentInReadOnlyPlanMode, isLiveNonSubagentRoot } from './subagent-bri
 export { isAgentInReadOnlyPlanMode }
 import { isSycophanticFiller } from './surprise-fade.ts'
 import type {
-  MemoryContradictionPair, MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView, SessionMemoryLens,
+  MemoryContradictionPair, MemoryDomain, MemoryId, MemoryPetDigestOptions, MemoryRecord, MemoryView,
 } from './types.ts'
 import type { PreStepV3Enrichment } from './v3-companion.ts'
 import { memoryView } from './workspace.ts'
@@ -57,9 +57,9 @@ export function isTrivialPreRecallQuery(text: string): boolean {
     || TRIVIAL_GRATITUDE_ACK_RE.test(normalized)
 }
 
-/** 统一判定 `agent/pre-step` 是否应执行历史记忆预召回与 V3 富化检索（无痕模式、空文本、极短应答或寒暄奉承一律短路）。 */
-export function shouldRunPreStepRecall(lens: SessionMemoryLens, text: string): boolean {
-  return lens !== 'incognito' && text.length > 0 && !isTrivialPreRecallQuery(text) && !isSycophanticFiller(text)
+/** 统一判定 `agent/pre-step` 是否应执行历史记忆预召回与 V3 富化检索（空文本、极短应答或寒暄奉承一律短路）。 */
+export function shouldRunPreStepRecall(text: string): boolean {
+  return text.length > 0 && !isTrivialPreRecallQuery(text) && !isSycophanticFiller(text)
 }
 
 /** 将 `getPetDigest` 可选参数归一化为稳定缓存键 `(maxItems:windowDays)`，与 `buildPetDigestSnapshot` 边界严格一致。 */
@@ -187,7 +187,6 @@ export function matchDeliveredCoreRecords(
   view: MemoryView,
   query: string,
   limit = 4,
-  corpusSize?: number,
 ): MemoryRecord[] {
   if (deliveredIds.size === 0 || query.trim().length < 2) return []
   const delivered: MemoryRecord[] = []
@@ -196,7 +195,7 @@ export function matchDeliveredCoreRecords(
     if (rec !== undefined && rec.mastery !== 'mastered' && rec.mastery !== 'resolved') delivered.push(rec)
   }
   if (delivered.length === 0) return []
-  const minLexicalScore = resolveLowEvidenceLexicalThreshold(corpusSize ?? delivered.length)
+  const minLexicalScore = resolveLowEvidenceLexicalThreshold(delivered.length)
   const bm25 = createBM25ScoredIndex(delivered.map(record => ({ record, content: record.text })))
   const matched = bm25(expandRecallQuery(query) ?? query)
     .filter(entry => entry.lexicalScore >= minLexicalScore)
@@ -581,8 +580,6 @@ export type RootCoreProjection = {
   replaceGeneration: number
   workspaceId: string | undefined
   maxRecentBytes: number
-  lens: SessionMemoryLens
-  announcedLens: SessionMemoryLens
   frozenCoreText: string
   frozenBaselineText?: string
   baselineCommitted: boolean
@@ -662,20 +659,19 @@ export function resolveInvalidationVerb(
   return store.get(id) !== undefined || store.findActiveReplacement(id) !== undefined ? '已移出当前范围' : '已遗忘'
 }
 
-/** 在结构性基线重构（首轮冷启动、无痕恢复、压缩换代、工作区或预算变更）后生成最新根会话投影状态。 */
+/** 在结构性基线重构（首轮冷启动、会话重置、压缩换代、工作区或预算变更）后生成最新根会话投影状态。 */
 export function buildNextRootCoreProjection(params: {
   readonly existing: RootCoreProjection | undefined
   readonly replaceGeneration: number
   readonly workspaceKey: string | undefined
   readonly maxRecentBytes: number
-  readonly currentLens: SessionMemoryLens
   readonly snap: ReturnType<MemoryStore['renderStableContextSnapshot']>
   readonly session: Agent['session']
   readonly pluginName: string
 }): RootCoreProjection {
   const {
     existing, replaceGeneration, workspaceKey,
-    maxRecentBytes, currentLens, snap, session, pluginName,
+    maxRecentBytes, snap, session, pluginName,
   } = params
   const prevDeliveredRecalled = new Set<MemoryId>(existing?.deliveredRecalledIds ?? [])
   if (existing !== undefined && existing.baselineCommitted) {
@@ -694,10 +690,6 @@ export function buildNextRootCoreProjection(params: {
     replaceGeneration,
     workspaceId: workspaceKey,
     maxRecentBytes,
-    lens: currentLens,
-    announcedLens: existing === undefined || existing.announcedLens !== 'incognito'
-      ? currentLens
-      : existing.announcedLens,
     frozenCoreText: snap.coreText,
     frozenBaselineText: snap.text,
     baselineCommitted,
@@ -732,7 +724,7 @@ export function buildRootCorePreStepDeltas(params: {
   readonly pendingAddedEntries: readonly AddedDeltaEntry[]
 } {
   const {
-    store, sessionId, visibleSeqs, view, maxRecentBytes, latestUserText,
+    store, sessionId, visibleSeqs, view, maxRecentBytes,
     rootProj, maxInvalidationDelta, maxCoreUpdateDelta,
   } = params
   const effectiveDeliveredIds = new Set<MemoryId>(rootProj.deliveredCoreIds)
@@ -773,8 +765,8 @@ export function buildRootCorePreStepDeltas(params: {
     }
     const newlyAddedCore = store.listActiveCoreCandidates(
       sessionId, visibleSeqs, view, maxRecentBytes,
-      latestUserText.length > 0 ? { query: latestUserText } : undefined,
-    ).filter(item => !effectiveDeliveredIds.has(item.id)).slice(0, maxCoreUpdateDelta)
+    ).filter(item => !effectiveDeliveredIds.has(item.id) && !rootProj.deliveredRecalledIds.has(item.id))
+      .slice(0, maxCoreUpdateDelta)
     if (newlyAddedCore.length > 0) {
       for (const item of newlyAddedCore) {
         effectiveDeliveredIds.add(item.id)

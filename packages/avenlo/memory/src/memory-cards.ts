@@ -9,8 +9,7 @@ import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
-import type { MemoryCardScanReport, MemoryId, MemoryRecord } from './types.ts'
-export type { MemoryCardEditDiff, MemoryCardScanReport } from './types.ts'
+import type { MemoryId, MemoryRecord } from './types.ts'
 
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
@@ -426,23 +425,4 @@ export async function syncMaterializedCards(
     }
   }
   await Promise.all(cardTasks)
-}
-
-/**
- * Markdown 卡片已收敛为单向只读导出投影；扫描始终返回空差异报告，绝不从 Markdown 反向覆盖 `avenlo-core.sqlite`。
- * @param _memoryDir - 保留兼容的导出目录参数。
- * @param _activeRecords - 保留兼容的活跃记录参数。
- * @returns 标记 `readOnlyExport: true` 的空扫描报告。
- */
-export function scanLocalCardEdits(
-  _memoryDir: string,
-  _activeRecords: readonly MemoryRecord[],
-): Promise<MemoryCardScanReport> {
-  return Promise.resolve({
-    scannedFiles: 0,
-    diffs: [],
-    bulkDeleteTripped: false,
-    deletedRatio: 0,
-    readOnlyExport: true,
-  })
 }

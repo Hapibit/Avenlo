@@ -675,6 +675,7 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
 }
 
 const FEEDBACK_CONCESSION_CLAUSE_RE = /(?:哪怕|即使|就算|无论|不管|\beven\s+(?:when|if)\b|\bregardless\s+of\b|\bno\s+matter\b)/iu
+const WORKSPACE_INTEROP_EXEMPT_RE = /(?:\b(?:ffi|bindgen|jni|cgo|napi|abi|interop)\b|绑定)/iu
 
 function referencesActiveProfileStack(
   recordSlots: ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>>,
@@ -706,11 +707,14 @@ export function evaluateSlotFirewall(
   activeProfile: ActiveSlotProfile,
 ): SlotFirewallDecision {
   const isFeedback = record.kind === 'feedback'
-  if (record.scope.kind !== 'global') {
+  const isWorkspaceScope = record.scope.kind === 'workspace'
+  if (record.scope.kind !== 'global' && !isWorkspaceScope) {
     return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'non-global-scope' }
   }
   if (activeProfile.slots.size === 0) {
-    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'no-active-lock' }
+    return isFeedback
+      ? { action: 'allow', reason: 'feedback-exempt' }
+      : { action: 'allow', reason: isWorkspaceScope ? 'non-global-scope' : 'no-active-lock' }
   }
   if (isFeedback && record.domain !== 'project' && record.slotKey === undefined) {
     return { action: 'allow', reason: 'feedback-exempt' }
@@ -719,7 +723,9 @@ export function evaluateSlotFirewall(
     mode: 'record', ...pickDefined({ topic: record.topic, tags: record.tags, slotKey: record.slotKey }),
   })
   if (recordSlots.size === 0) {
-    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'no-slot-on-record' }
+    return isFeedback
+      ? { action: 'allow', reason: 'feedback-exempt' }
+      : { action: 'allow', reason: isWorkspaceScope ? 'non-global-scope' : 'no-slot-on-record' }
   }
   if (
     isFeedback
@@ -732,12 +738,16 @@ export function evaluateSlotFirewall(
   let hasActiveLockForSlot = false
   let anyMatchedActive = false
   let anyMatchedMentioned = false
+  const wsInteropExempt = isWorkspaceScope && WORKSPACE_INTEROP_EXEMPT_RE.test(record.text)
 
   for (const slot of CANONICAL_TECH_SLOTS) {
     const recordValues = recordSlots.get(slot)
     if (recordValues === undefined || recordValues.size === 0) continue
     const active = activeProfile.slots.get(slot)
     if (active === undefined || active.values.size === 0) continue
+    // Workspace-scoped memories are only overridden by live P1 disk manifests (never by sibling P2 memories).
+    if (isWorkspaceScope && active.source !== 'P1_MANIFEST') continue
+    if (wsInteropExempt && slot === 'language') continue
     hasActiveLockForSlot = true
 
     const mentioned = activeProfile.mentionedValues.get(slot)
@@ -762,6 +772,9 @@ export function evaluateSlotFirewall(
     if (matchedMentioned) anyMatchedMentioned = true
   }
 
+  if (isWorkspaceScope) {
+    return isFeedback ? { action: 'allow', reason: 'feedback-exempt' } : { action: 'allow', reason: 'non-global-scope' }
+  }
   if (!hasActiveLockForSlot) {
     return { action: 'allow', reason: 'no-active-lock' }
   }

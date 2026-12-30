@@ -2,9 +2,6 @@
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import type { CausalRippleAlert } from './causal-belief-ripple.ts'
-import type { MemorySceneSummary } from './emergent-scenes.ts'
-export type { CausalRippleAlert, MemorySceneSummary }
 
 /** 记忆生命周期双层层级：短期工作池 vs 长期语义资产。 */
 export const MEMORY_TIERS = ['short_term', 'long_term'] as const
@@ -138,19 +135,14 @@ export interface MemorySubagentProposalSource {
 export type MemorySource = MemorySessionSource | MemoryOwnerSource | MemorySubagentProposalSource
 /** 事实可见范围；WorkspaceId 来自官方成员关系。 */
 export type MemoryScope = { kind: 'global' } | { kind: 'workspace'; workspaceId: WorkspaceId } | { kind: 'session'; sessionId: SessionId }
-/** 会话级临时记忆滤镜模式：全量懂我、仅限当前项目、或无痕不注入。 */
-export type SessionMemoryLens = 'full' | 'workspace' | 'incognito'
-/** 当前根会话的纯内存临时记忆策略（不落盘、会话关闭自动清空）。 */
+/** 当前根会话的纯内存临时记忆策略（每会话单条忽略 ID 集合）。 */
 export interface SessionMemoryPolicy {
-  readonly lens: SessionMemoryLens
   readonly mutedIds: readonly MemoryId[]
 }
 /** 当前操作的真实会话/工作区；模型不得提供这两项身份。 */
 export interface MemoryView {
   sessionId: SessionId
   workspaceId?: WorkspaceId
-  /** 可选会话级临时记忆滤镜（仅作用于 AI 召回与提示词投影，默认 `'full'`）。 */
-  readonly lens?: SessionMemoryLens | undefined
   /** 可选当前会话临时忽略的记忆条目 ID 集合（仅本次会话生效，不删除持久真源）。 */
   readonly mutedIds?: ReadonlySet<MemoryId> | undefined
 }
@@ -401,25 +393,6 @@ export interface MemoryIndexEntry {
   readonly updatedAt: string
 }
 
-/** 外部编辑器修改卡片正文后扫描得到的差异项。 */
-export interface MemoryCardEditDiff {
-  readonly id: MemoryId
-  readonly cardPath: string
-  readonly kind: 'modified' | 'deleted'
-  readonly oldText: string
-  readonly newText?: string
-  readonly blockedReason?: string
-}
-
-/** 本地卡片扫描摘要（Markdown 卡片为单向只读导出视图，不反向覆盖数据库）。 */
-export interface MemoryCardScanReport {
-  readonly scannedFiles: number
-  readonly diffs: readonly MemoryCardEditDiff[]
-  readonly bulkDeleteTripped: boolean
-  readonly deletedRatio: number
-  readonly readOnlyExport?: boolean
-}
-
 /**
  * 可选的 OpenAI 兼容嵌入检索配置；未配置 baseUrl 与 model 时保持零外部请求词法检索。
  */
@@ -519,10 +492,6 @@ export interface MemoryOverview {
   evolutions: MemoryEvolutionView[]
   recent: RecentNote[]
   cautious: boolean
-  /** A-MEM / EverMemOS 自然涌现主题场景摘要。 */
-  emergentScenes?: readonly MemorySceneSummary[]
-  /** 因果信念波纹引擎识别出的近期取代下游告警。 */
-  rippleAlerts?: readonly CausalRippleAlert[]
   /** 最近一次预召回元认知门控状态快照（供 UI 与审计透视）。 */
   epistemicStatus?: 'GROUNDED_HIGH' | 'CONFLICTING_EVIDENCE' | 'FORGOTTEN_TOMBSTONE' | 'LOW_EVIDENCE_ABSTAIN'
   /** 当前会话记忆策略快照（仅会话视角总览填充）。 */
@@ -755,8 +724,6 @@ export interface MemoryHealthReport {
   readonly codeDrifted?: readonly MemoryCodeDriftedItem[]
   /** 第三层结构化主题目录汇总。 */
   readonly topicBuckets: readonly MemoryTopicBucketSummary[]
-  /** 可选：因果信念波纹引擎识别出的下游矛盾/待复核摘要。 */
-  readonly rippleAlerts?: readonly CausalRippleAlert[]
 }
 
 /** Auto-Dream 2.0 睡眠期或手动安全维护执行结果（仅暂存可审阅草稿，绝不静默删除或覆写记忆）。 */

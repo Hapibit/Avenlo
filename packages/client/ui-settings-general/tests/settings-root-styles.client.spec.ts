@@ -16,7 +16,8 @@ it('restores the pre-0.4 flex panel, 204px nav rail, and 48px header', () => {
   expect(css).toMatch(
     /\.panel\s*\{[^}]*display:\s*flex;[^}]*width:\s*min\(880px, calc\(100vw - 48px\)\);[^}]*background:\s*var\(--dsw-alias-bg-layer-2\);/,
   )
-  expect(css).not.toMatch(/\.panel\s*\{[^}]*grid-template/)
+  const desktopPanel = css.match(/\.panel\s*\{([^}]*)\}/)?.[1] ?? ''
+  expect(desktopPanel).not.toContain('grid-template')
   expect(css).not.toContain('grid-template-areas')
   expect(css).toMatch(
     /\.nav\s*\{[^}]*width:\s*204px;[^}]*padding:\s*20px 10px 14px;[^}]*background:\s*var\(--dsw-alias-settings-nav-fill\);/,
@@ -49,7 +50,9 @@ it('matches the <= 688px mobile sheet contract with 40px targets and scroll fade
   expect(css).not.toContain('@media (max-width: 767px)')
   expect(css).toMatch(/@media \(max-width: 688px\)\s*\{[\s\S]*?\.close\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;/)
   expect(css).toMatch(/\.actions button\s*\{[^}]*min-height:\s*40px;/)
-  expect(css).toMatch(/\.options\s*\{[^}]*padding:\s*12px 16px 48px;/)
+  expect(css).toMatch(/\.options\s*\{[^}]*padding:\s*12px 16px 56px;/)
+  expect(css).toContain('mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);')
+  expect(css).not.toContain('padding: 0 160px 0 0;')
 })
 
 it('renders General as one flat item column without page headings or cards', () => {

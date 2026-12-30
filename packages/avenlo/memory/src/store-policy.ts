@@ -1,13 +1,12 @@
 /** 会话临时记忆策略、工作区代码锚点活性/槽位缓存、变更订阅中心与写校验辅助。 */
 
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
-import { voiceOriginSessionId } from './cues.ts'
 import { parseProceduralSkillSpec, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import { evictMapHead, pickDefined } from './internal-helpers.ts'
-import type { MemoryCardEditDiff, WorkspaceAnchorIdentity } from './memory-cards.ts'
+import { evictMapHead, pickDefined, touchLruMap } from './internal-helpers.ts'
+import type { WorkspaceAnchorIdentity } from './memory-cards.ts'
 import {
   extractSlotsFromTextReadonly,
   formatActiveSlotProfileKey,
@@ -18,7 +17,8 @@ import {
 } from './slot-firewall.ts'
 import { boundedText } from './store-evolution.ts'
 import {
-  loadPersistedSessionLenses, persistSessionLensSafely, resolveSessionPolicy, type SessionLensPersistence,
+  loadPersistedSessionMutedIds, MAX_MUTED_RECORDS_PER_SESSION,
+  persistSessionMutedIdsSafely, type SessionLensPersistence,
 } from './session-lens-persistence.ts'
 import type {
   MemoryDomain,
@@ -31,7 +31,6 @@ import type {
   MemoryScope,
   MemoryView,
   RecentNote,
-  SessionMemoryLens,
   SessionMemoryPolicy,
 } from './types.ts'
 import type { ExpectedRecordRevCheck, WriteGateSnapshot } from './write-gate.ts'
@@ -42,7 +41,6 @@ export const RECENT_HARD_BYTES = 4096
 export const RECENT_HARD_ITEMS = 8
 
 const MAX_SESSION_POLICIES = 512
-const MAX_MUTED_RECORDS_PER_SESSION = 128
 
 /**
  * 构造空的长期记忆真源文档结构。
@@ -111,27 +109,6 @@ export function validateProposalMetadataFields(fields: {
   validateBoundedSecretStringList(fields.globs, 16, 128, 'globs')
   validateBoundedSecretStringList(fields.anchoredPaths, 16, 256, 'anchoredPaths')
   validateBoundedSecretStringList(fields.facets, 12, 64, 'facets')
-}
-
-/**
- * 将客户端提交的本地卡片编辑差异与服务端实时扫描结果逐条核验，阻断伪造差异与被阻断项提交。
- * @param requested - 客户端提交的待确认差异列表。
- * @param scanned - 服务端刚重新扫描磁盘得到的真实差异列表。
- * @returns 通过服务端核验的可执行差异列表。
- */
-export function verifyLocalCardEditDiffs(
-  requested: readonly MemoryCardEditDiff[],
-  scanned: readonly MemoryCardEditDiff[],
-): MemoryCardEditDiff[] {
-  const byId = new Map(scanned.map(item => [item.id, item] as const))
-  const verified: MemoryCardEditDiff[] = []
-  for (const diff of requested) {
-    const actual = byId.get(diff.id)
-    if (actual === undefined || actual.blockedReason !== undefined || actual.kind !== diff.kind) continue
-    if (actual.kind === 'modified' && diff.newText !== actual.newText) continue
-    verified.push(actual)
-  }
-  return verified
 }
 
 /**
@@ -213,29 +190,29 @@ export function resolveScopedView(
   resolveView?: (sessionId: SessionId) => MemoryView,
 ): MemoryView {
   const base = resolveView?.(view.sessionId) ?? view
-  if (view.lens === undefined && view.mutedIds === undefined) return base
+  if (view.mutedIds === undefined) return base
   return {
     ...base,
-    ...pickDefined({ lens: view.lens, mutedIds: view.mutedIds }),
+    mutedIds: view.mutedIds,
   }
 }
 
-/** 管理每会话记忆透镜（持久化到核心库）与临时忽略列表（有界 LRU，仅驻留内存）。 */
+/** 管理每会话忽略记忆条目列表（有界 LRU 内存视图 + `avenlo-core.sqlite` `memory_meta` 持久化）。 */
 export class SessionPolicyRegistry {
-  private readonly sessionPolicies = new Map<SessionId, { lens: SessionMemoryLens; mutedIds: Set<MemoryId> }>()
-  private readonly persistedLenses: Map<SessionId, SessionMemoryLens>
+  private readonly sessionPolicies = new Map<SessionId, Set<MemoryId>>()
+  private readonly persistedMutedIds: Map<SessionId, Set<MemoryId>>
   private policyEpoch = 0
 
   constructor(
     private readonly onPolicyChange?: () => void,
     private readonly lensPersistence?: SessionLensPersistence,
   ) {
-    this.persistedLenses = lensPersistence === undefined
-      ? new Map<SessionId, SessionMemoryLens>()
-      : loadPersistedSessionLenses(lensPersistence.coreDb)
+    this.persistedMutedIds = lensPersistence === undefined
+      ? new Map<SessionId, Set<MemoryId>>()
+      : loadPersistedSessionMutedIds(lensPersistence.coreDb, lensPersistence.onError)
   }
 
-  /** 读取纯内存会话策略变更累计代次（每次切换滤镜或忽略均单调递增）。 */
+  /** 读取会话策略变更累计代次（每次变更忽略列表均单调递增）。 */
   get currentPolicyEpoch(): number {
     return this.policyEpoch
   }
@@ -249,127 +226,104 @@ export class SessionPolicyRegistry {
     evictMapHead(this.sessionPolicies, MAX_SESSION_POLICIES)
   }
 
-  private recordLens(sessionId: SessionId, lens: SessionMemoryLens): void {
-    if (lens === 'full') this.persistedLenses.delete(sessionId)
-    else this.persistedLenses.set(sessionId, lens)
+  private ensureEntry(sessionId: SessionId): Set<MemoryId> {
+    const existing = this.sessionPolicies.get(sessionId)
+    if (existing !== undefined) return existing
+    return new Set(this.persistedMutedIds.get(sessionId) ?? [])
+  }
+
+  private recordMutedIds(sessionId: SessionId, mutedIds: ReadonlySet<MemoryId> | undefined): void {
+    if (mutedIds === undefined || mutedIds.size === 0) {
+      this.persistedMutedIds.delete(sessionId)
+      const persistence = this.lensPersistence
+      if (persistence !== undefined) persistSessionMutedIdsSafely(persistence.coreDb, sessionId, [], persistence.onError)
+      return
+    }
+    const snapshot = new Set(mutedIds)
+    touchLruMap(this.persistedMutedIds, sessionId, snapshot, MAX_SESSION_POLICIES)
     const persistence = this.lensPersistence
-    if (persistence !== undefined) persistSessionLensSafely(persistence.coreDb, sessionId, lens, persistence.onError)
+    if (persistence !== undefined) persistSessionMutedIdsSafely(persistence.coreDb, sessionId, [...snapshot], persistence.onError)
   }
 
   /**
-   * 读取指定会话当前的纯内存临时记忆策略。
+   * 读取指定会话当前的记忆策略（已忽略记忆 ID 列表）。
    * @param sessionId - 会话标识。
-   * @returns 滤镜模式与已忽略记忆 ID 列表副本。
+   * @returns 已忽略记忆 ID 列表副本。
    */
   getPolicy(sessionId: SessionId): SessionMemoryPolicy {
     const entry = this.sessionPolicies.get(sessionId)
-    const policy: SessionMemoryPolicy = entry === undefined
-      ? { lens: 'full', mutedIds: [] }
-      : { lens: entry.lens, mutedIds: [...entry.mutedIds] }
-    return resolveSessionPolicy(policy, this.persistedLenses.get(sessionId))
+    const persistedMuted = this.persistedMutedIds.get(sessionId)
+    const mutedIds = entry !== undefined
+      ? [...entry]
+      : (persistedMuted !== undefined ? [...persistedMuted] : [])
+    return { mutedIds }
   }
 
   /**
-   * 检查指定会话（含语音隔离桶来源根会话）是否处于无痕记忆模式。
-   * @param sessionId - 会话标识或语音线索桶会话标识。
-   * @returns 当前或持久化记忆透镜为 `incognito` 时返回 `true`。
-   */
-  isIncognito(sessionId: SessionId | string): boolean {
-    const sid = SessionId(String(sessionId))
-    if (this.getPolicy(sid).lens === 'incognito') return true
-    const origin = voiceOriginSessionId(String(sessionId))
-    return origin !== undefined && this.getPolicy(origin).lens === 'incognito'
-  }
-
-  /**
-   * 切换指定会话的临时记忆滤镜模式（`'full' | 'workspace' | 'incognito'`）。
-   * @param sessionId - 会话标识。
-   * @param lens - 目标滤镜模式。
-   * @returns 更新后的会话策略副本。
-   */
-  setLens(sessionId: SessionId, lens: SessionMemoryLens): SessionMemoryPolicy {
-    const rawLens: string = lens
-    if (rawLens !== 'full' && rawLens !== 'workspace' && rawLens !== 'incognito') {
-      throw new Error('memory: invalid session memory lens')
-    }
-    const existing = this.sessionPolicies.get(sessionId)
-    if (lens === 'full' && (existing === undefined || existing.mutedIds.size === 0)) {
-      this.sessionPolicies.delete(sessionId)
-      this.recordLens(sessionId, lens)
-      this.bumpEpoch()
-      return { lens: 'full', mutedIds: [] }
-    }
-    const next = existing ?? { lens: 'full', mutedIds: new Set<MemoryId>() }
-    next.lens = lens
-    this.sessionPolicies.delete(sessionId)
-    this.sessionPolicies.set(sessionId, next)
-    this.evictOldestIfNeeded()
-    this.recordLens(sessionId, lens)
-    this.bumpEpoch()
-    return { lens: next.lens, mutedIds: [...next.mutedIds] }
-  }
-
-  /**
-   * 在当前会话临时忽略指定记忆条目。
+   * 在当前会话忽略指定记忆条目并持久化至 `memory_meta`。
    * @param sessionId - 会话标识。
    * @param id - 待忽略的记忆条目 ID。
    * @returns 更新后的会话策略副本。
    */
   muteRecord(sessionId: SessionId, id: MemoryId): SessionMemoryPolicy {
-    const existing = this.sessionPolicies.get(sessionId) ?? { lens: 'full' as SessionMemoryLens, mutedIds: new Set<MemoryId>() }
-    if (existing.mutedIds.size >= MAX_MUTED_RECORDS_PER_SESSION && !existing.mutedIds.has(id)) {
-      const oldest = existing.mutedIds.values().next()
-      if (!oldest.done) existing.mutedIds.delete(oldest.value)
+    const existing = this.ensureEntry(sessionId)
+    if (existing.size >= MAX_MUTED_RECORDS_PER_SESSION && !existing.has(id)) {
+      const oldest = existing.values().next()
+      if (!oldest.done) existing.delete(oldest.value)
     }
-    existing.mutedIds.add(id)
+    existing.add(id)
     this.sessionPolicies.delete(sessionId)
     this.sessionPolicies.set(sessionId, existing)
     this.evictOldestIfNeeded()
+    this.recordMutedIds(sessionId, existing)
     this.bumpEpoch()
-    return resolveSessionPolicy({ lens: existing.lens, mutedIds: [...existing.mutedIds] }, this.persistedLenses.get(sessionId))
+    return { mutedIds: [...existing] }
   }
 
   /**
-   * 恢复当前会话中被临时忽略的记忆条目。
+   * 恢复当前会话中被忽略的记忆条目并同步更新持久化记录。
    * @param sessionId - 会话标识。
    * @param id - 待恢复的记忆条目 ID。
    * @returns 更新后的会话策略副本。
    */
   unmuteRecord(sessionId: SessionId, id: MemoryId): SessionMemoryPolicy {
     const existing = this.sessionPolicies.get(sessionId)
-    if (existing === undefined) return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
-    const removed = existing.mutedIds.delete(id)
-    if (existing.lens === 'full' && existing.mutedIds.size === 0) {
+      ?? (this.persistedMutedIds.has(sessionId) ? this.ensureEntry(sessionId) : undefined)
+    if (existing === undefined) return { mutedIds: [] }
+    const removed = existing.delete(id)
+    if (removed) this.recordMutedIds(sessionId, existing)
+    if (existing.size === 0) {
       this.sessionPolicies.delete(sessionId)
       if (removed) this.bumpEpoch()
-      return resolveSessionPolicy({ lens: 'full', mutedIds: [] }, this.persistedLenses.get(sessionId))
+      return { mutedIds: [] }
     }
+    this.sessionPolicies.delete(sessionId)
+    this.sessionPolicies.set(sessionId, existing)
+    this.evictOldestIfNeeded()
     if (removed) this.bumpEpoch()
-    return resolveSessionPolicy({ lens: existing.lens, mutedIds: [...existing.mutedIds] }, this.persistedLenses.get(sessionId))
+    return { mutedIds: [...existing] }
   }
 
   /**
-   * 清理指定会话的内存临时记忆策略。
+   * 清理指定会话的内存临时记忆策略；`keepPersistedMuted: true` 时保留持久化的忽略列表供重开恢复。
    * @param sessionId - 已销毁或重置的会话标识。
    */
-  clear(sessionId: SessionId, options?: { readonly keepPersistedLens?: boolean }): void {
+  clear(sessionId: SessionId, options?: { readonly keepPersistedMuted?: boolean }): void {
     this.sessionPolicies.delete(sessionId)
-    if (options?.keepPersistedLens !== true) this.recordLens(sessionId, 'full')
+    if (options?.keepPersistedMuted !== true) {
+      this.recordMutedIds(sessionId, undefined)
+    }
   }
 
   /**
-   * 将当前会话临时策略合并至视图对象；无自定义策略时原样返回以保持零额外分配。
+   * 将当前会话忽略列表合并至视图对象；无自定义忽略项时原样返回以保持零额外分配。
    * @param view - 基础视图对象。
-   * @returns 附加临时滤镜与忽略集的视图对象。
+   * @returns 附加忽略集的视图对象。
    */
   applyToView(view: MemoryView): MemoryView {
-    const entry = this.sessionPolicies.get(view.sessionId)
-    const persistedLens = this.persistedLenses.get(view.sessionId)
-    const entryLens = entry !== undefined && entry.lens !== 'full' ? entry.lens : undefined
-    const lens = entryLens ?? (persistedLens !== undefined && persistedLens !== 'full' ? persistedLens : undefined)
-    const mutedIds = entry !== undefined && entry.mutedIds.size > 0 ? new Set(entry.mutedIds) : undefined
-    if (lens === undefined && mutedIds === undefined) return view
-    return { ...view, ...pickDefined({ lens, mutedIds }) }
+    const sourceMuted = this.sessionPolicies.get(view.sessionId) ?? this.persistedMutedIds.get(view.sessionId)
+    if (sourceMuted === undefined || sourceMuted.size === 0) return view
+    return { ...view, mutedIds: new Set(sourceMuted) }
   }
 }
 

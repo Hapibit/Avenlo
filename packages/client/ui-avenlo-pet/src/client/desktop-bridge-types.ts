@@ -3,6 +3,7 @@ import type {
   PetChatAffectMood,
   PetDesktopApi,
   PetDesktopAppearance,
+  PetDesktopAsset,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type {
   PetAsset,
@@ -469,6 +470,22 @@ export function buildCompanionStateCommand(
     ...(payloadState.silent === undefined ? {} : { silent: payloadState.silent }),
     ...(payloadState.voiceCallActive === undefined ? {} : { voiceCallActive: payloadState.voiceCallActive }),
   }
+}
+
+/** On-demand lazy action hydration state attached to a committed bridge projection. */
+export interface LazyProjectionAssets {
+  readonly header: {
+    readonly generation: number
+    readonly requestId: string
+    readonly appearanceId: string
+    readonly appearanceVersion: string
+    readonly appearanceRevision: number
+  }
+  readonly catalog: PetCatalog
+  readonly actionsByName: ReadonlyMap<string, Pick<PetDesktopAsset, 'name' | 'role'>>
+  readonly loaded: Map<string, PetDesktopAsset>
+  lazySeq: number
+  syncChain: Promise<void>
 }
 
 /**

@@ -399,30 +399,7 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
     expect(store.get(gWritten.id, view)?.conflictGroupId).toBe(conflictDraft.conflictGroupId)
   })
 
-  it('[P0-5] persists dismissRippleAlert across restart, keeps coexist_evolved both active, and guards conflict resolution', async () => {
-    const dir = await makeTempDir()
-    const v3First = new MemoryV3Companion(dir)
-    const oldCity = makeRecord('city-old', '长期居住在北京海淀区')
-    const newCity = makeRecord('city-new', '已经搬到上海浦东新区工作', {
-      replaces: oldCity.id,
-      historyFrom: [oldCity.id],
-    })
-    const cafeHabit = makeRecord('cafe-bj', '每天下班常去北京中关村咖啡馆写代码')
-    const records = [oldCity, newCity, cafeHabit]
-
-    const alertsBefore = v3First.listRippleAlerts(records)
-    expect(alertsBefore.length).toBeGreaterThan(0)
-    const targetAlert = alertsBefore[0]!
-    expect(v3First.dismissRippleAlert(targetAlert.id)).toBe(true)
-    await v3First.flushDismissals()
-    expect(existsSync(join(dir, 'ripple-dismissals.json'))).toBe(false)
-    expect(existsSync(join(dir, 'avenlo-core.sqlite'))).toBe(true)
-    v3First.close()
-
-    const v3Restarted = new MemoryV3Companion(dir)
-    expect(v3Restarted.listRippleAlerts(records)).toHaveLength(0)
-    v3Restarted.close()
-
+  it('[P0-5] keeps coexist_evolved both active and guards conflict resolution', async () => {
     // coexist_evolved keeps BOTH active and passes ledger audit; keep_older & non-active guard work safely
     const storeDir = await makeTempDir('avenlo-v4-arb-')
     const view = { sessionId: SessionId('s-arb') }

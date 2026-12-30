@@ -20,7 +20,6 @@ import { isRecord, pickDefined, reportPetUnexpectedFallback, stripAsciiControls 
 import {
   asRecord,
   debugPetOptionalError,
-  isIncognitoPetSession,
   readCompanionAmbient,
   readCompanionLearningSignal,
   readCompanionPersonaContext,
@@ -28,10 +27,8 @@ import {
   readCompanionTeachingStyle,
   readMemoryDigestSummary,
   readOptionalService,
-  readPetSessionMemoryLens,
   recordOptionalEphemeralMemoryCue,
   trimBounded,
-  type PetSessionMemoryLens,
 } from './ephemeral-chat-context.ts'
 import {
   buildEphemeralChatSystemPrompt,
@@ -49,7 +46,6 @@ export {
   debugPetOptionalError,
   formatTeachingStyleHint,
   formatTemporalGroundingLine,
-  isIncognitoPetSession,
   readCompanionAmbient,
   readCompanionLearningSignal,
   readCompanionPersonaContext,
@@ -57,14 +53,12 @@ export {
   readCompanionTeachingStyle,
   readMemoryDigestSummary,
   readOptionalService,
-  readPetSessionMemoryLens,
   recordOptionalEphemeralMemoryCue,
   reportPetUnexpectedFallback,
   stripAsciiControls,
   trimBounded,
   type EphemeralChatSystemPromptInput,
   type EphemeralChatUserContextInput,
-  type PetSessionMemoryLens,
 }
 
 const DSML_OR_TOOL_BLOCK_RE = new RegExp([
@@ -163,9 +157,6 @@ export async function checkPetBackgroundLlmPermit(params: {
       debugPetOptionalError(params.ctx, 'background-llm-model-info', error)
     }
   }
-  const lens = params.ctx !== undefined && typeof params.sessionId === 'string' && params.sessionId.trim().length > 0
-    ? readPetSessionMemoryLens(params.ctx, params.sessionId)
-    : 'full'
   const effectiveArbiter = params.arbiter
     ?? (params.ctx !== undefined ? wrapAttentionGateService(readAttentionArbiterPort(params.ctx)) : undefined)
   if (effectiveArbiter?.acquireBackgroundLlmPermit !== undefined) {
@@ -175,7 +166,6 @@ export async function checkPetBackgroundLlmPermit(params: {
       ...(candidate !== undefined ? { modelId: candidate.model } : {}),
       hasReasoningCapability: caps.hasReasoningCapability,
       reasoningEfforts: caps.reasoningEfforts,
-      lens,
       ...(params.estimatedTokens !== undefined ? { estimatedTokens: params.estimatedTokens } : {}),
       ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     })
@@ -196,7 +186,6 @@ export async function checkPetBackgroundLlmPermit(params: {
       return { allowed: true, ...pickDefined({ reservationId: decision.reservationId }) }
     }
   }
-  if (lens === 'incognito') return { allowed: false, reason: 'incognito_lens' }
   if (isMandatoryReasoningModel({
     modelId: candidate?.model,
     hasReasoningCapability: caps.hasReasoningCapability,

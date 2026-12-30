@@ -62,6 +62,75 @@ const HIGH_SIGNAL_PERSONAL_CUE_RE = new RegExp(
   ].join(''),
   'iu',
 )
+const OWNER_CONSTRAINT_FACT_RE = new RegExp(
+  [
+    '过敏|忌口|不耐(?:受)?|不吃|不喝|吃素|戒(?:糖|烟|酒|咖啡)',
+    '|\\ballergic\\b|\\ballergy\\b',
+  ].join(''),
+  'iu',
+)
+const OWNER_IDENTITY_FACT_RE = new RegExp(
+  [
+    '我叫|叫我|称呼|我是|住在|我住|搬到|搬去|定居|老家|生日|纪念日|毕业|工作|职业|专业',
+    '|宠物|养了|我家|家人|父母|爸爸|妈妈|老公|老婆|对象|男友|女友|孩子|儿子|女儿',
+    '|\\b(?:live\\s+in|my\\s+(?:name|birthday|hometown|pet|cat|dog)|call\\s+me|birthday|work\\s+(?:as|in)|i\\s+am\\s+a)\\b',
+  ].join(''),
+  'iu',
+)
+const OWNER_PREFERENCE_FACT_RE = new RegExp(
+  [
+    '喜欢|讨厌|偏好|习惯|爱吃|爱喝|常喝|常吃|常用|惯用|主力机|电脑是|电脑用|手机是|系统是',
+    '|我(?:平时|主要|主力|一直|现在|一般|改|换)?用|改用|换用',
+    '|\\b(?:prefer|like|love|hate|dislike)\\b',
+  ].join(''),
+  'iu',
+)
+const OWNER_PROMISE_RE = /约定|答应|提醒我?|记得|别忘|\b(?:promise|remind\s+me)\b/iu
+const LEADING_OWNER_SUBJECT_RE = /^(?:用户(?!名|端|组|量|数)|主人|我(?!们))/u
+
+interface BridgedCoreMemoryClassification {
+  readonly category: 'user_fact' | 'shared_experience'
+  readonly kind: 'profile' | 'promise' | 'life'
+  readonly tier: 'long_term' | 'short_term'
+  readonly reusableKind: 'constraint' | 'identity' | 'preference' | 'ephemeral'
+}
+
+/** Classify a bridged owner QQ memory into unified `avenlo-memory` category, kind, tier, and reusableKind. */
+export function classifyOwnerBridgedMemory(text: string, curated: boolean): BridgedCoreMemoryClassification {
+  const normalized = stripLeadingSpeakerPrefixes(text.normalize('NFKC'))
+  if (OWNER_CONSTRAINT_FACT_RE.test(normalized)) {
+    return { category: 'user_fact', kind: 'profile', tier: 'long_term', reusableKind: 'constraint' }
+  }
+  if (OWNER_IDENTITY_FACT_RE.test(normalized)) {
+    return { category: 'user_fact', kind: 'profile', tier: 'long_term', reusableKind: 'identity' }
+  }
+  if (OWNER_PREFERENCE_FACT_RE.test(normalized)) {
+    return { category: 'user_fact', kind: 'profile', tier: 'long_term', reusableKind: 'preference' }
+  }
+  if (OWNER_PROMISE_RE.test(normalized)) {
+    return { category: 'shared_experience', kind: 'promise', tier: 'long_term', reusableKind: 'ephemeral' }
+  }
+  return {
+    category: 'shared_experience',
+    kind: 'life',
+    tier: curated ? 'long_term' : 'short_term',
+    reusableKind: 'ephemeral',
+  }
+}
+
+/**
+ * Normalize owner memory text for cross-surface canonical deduplication
+ * (strip speaker prefix, NFKC, lowercase, strip whitespace/punctuation, align leading owner pronoun).
+ */
+export function normalizeMemoryDedupText(text: string): string {
+  const collapsed = stripLeadingSpeakerPrefixes(text.normalize('NFKC'))
+    .toLocaleLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .trim()
+  if (!collapsed) return ''
+  const withoutOwnerSubject = collapsed.replace(LEADING_OWNER_SUBJECT_RE, '')
+  return withoutOwnerSubject.length >= 3 ? withoutOwnerSubject : collapsed
+}
 
 /** SQLite DDL for tracking verified `owner_main` rows bridged into `avenlo-memory`'s `memories` table. */
 export const QQ_CORE_MEMORY_BRIDGE_DDL = `
@@ -196,12 +265,85 @@ export function isLowSignalOwnerChitchat(text: string): boolean {
   return !HIGH_SIGNAL_PERSONAL_CUE_RE.test(normalized)
 }
 
+function hasMemoriesFactIdColumn(prepare: SqlPrepareFn): boolean {
+  const cols = prepare('PRAGMA table_info(memories)').all()
+  return cols.some(col => asSqlString(col.name) === 'fact_id')
+}
+
+function bumpCoreMemoryUseCountPayload(rawPayloadJson: string, nowIso: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawPayloadJson)
+    if (isRecord(parsed)) {
+      const currentUse = typeof parsed.useCount === 'number' && Number.isSafeInteger(parsed.useCount) && parsed.useCount >= 0
+        ? parsed.useCount
+        : 1
+      return JSON.stringify({
+        ...parsed,
+        useCount: currentUse + 1,
+        lastUsedAt: nowIso,
+      })
+    }
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err
+  }
+  return rawPayloadJson
+}
+
+function findActiveDuplicateCoreMemoryInTx(
+  prepare: SqlPrepareFn,
+  canonicalText: string,
+  nowMs: number,
+): { readonly id: string; readonly payloadJson: string } | null {
+  if (!canonicalText) return null
+  const rows = prepare(
+    `SELECT id, text, valid_from, valid_to, payload_json
+     FROM memories
+     WHERE status = 'active'
+       AND scope_kind = 'global'
+       AND category != 'ai_background'
+     ORDER BY updated_at DESC`,
+  ).all()
+  for (const row of rows) {
+    if (isTimestampInFuture(row.valid_from, nowMs) || isTimestampPassed(row.valid_to, nowMs)) continue
+    if (isExcludedByCorePayload(row.payload_json, nowMs)) continue
+    const id = asSqlString(row.id).trim()
+    const text = asSqlString(row.text)
+    if (!id || !text) continue
+    if (normalizeMemoryDedupText(text) === canonicalText) {
+      return { id, payloadJson: asSqlString(row.payload_json) }
+    }
+  }
+  return null
+}
+
+/** List active global owner memory texts in `memories` for cross-surface deduplication during QQ curation. */
+export function listActiveCoreOwnerMemoryTexts(prepare: SqlPrepareFn, nowMs: number): string[] {
+  if (!hasCoreMemoriesSchema(prepare)) return []
+  const rows = prepare(
+    `SELECT text, valid_from, valid_to, payload_json
+     FROM memories
+     WHERE status = 'active'
+       AND scope_kind = 'global'
+       AND category != 'ai_background'
+     ORDER BY updated_at DESC`,
+  ).all()
+  const out: string[] = []
+  for (const row of rows) {
+    if (isTimestampInFuture(row.valid_from, nowMs) || isTimestampPassed(row.valid_to, nowMs)) continue
+    if (isExcludedByCorePayload(row.payload_json, nowMs)) continue
+    const text = asSqlString(row.text).trim()
+    if (text) out.push(text)
+  }
+  return out
+}
+
 /** Bridge a verified `owner_main` + `owner_trusted` QQ memory into `avenlo-memory`'s `memories` table.
  * Strictly no-ops when `avenlo-memory` tables are absent, text fails signal checks, contains secrets,
- * or matches an existing tombstone in `memory_tombstones`.
+ * or matches an existing tombstone in `memory_tombstones`. Reuses an existing active global memory row
+ * (bumping `useCount` without inserting a duplicate) when canonical text already exists.
  * @param prepare - Statement factory inside the active write transaction.
  * @param input - Verified owner memory identity, sanitized content, and optional `curated` flag.
- * @returns Created core memory ID or `null` when skipped.
+ * @returns Created or reused core memory ID, or `null` when skipped.
  */
 export function bridgeOwnerMemoryToCoreInTx(
   prepare: SqlPrepareFn,
@@ -225,9 +367,20 @@ export function bridgeOwnerMemoryToCoreInTx(
   if (input.alreadyTombstoneChecked !== true && isTombstonedInCoreDbInTx(prepare, trimmed, input.db)) return null
   const coreId = `${CORE_MEMORY_BRIDGE_PREFIX}e${input.ownerEpoch}:${input.qqMemoryId}`
   const nowIso = new Date(input.nowMs).toISOString()
+  const canonicalText = normalizeMemoryDedupText(trimmed)
+  const existing = findActiveDuplicateCoreMemoryInTx(prepare, canonicalText, input.nowMs)
+  if (existing && existing.id !== coreId) {
+    const nextPayloadJson = bumpCoreMemoryUseCountPayload(existing.payloadJson, nowIso)
+    prepare('UPDATE memories SET updated_at = ?, payload_json = ? WHERE id = ?')
+      .run(nowIso, nextPayloadJson, existing.id)
+    bumpCoreMemoryDocRevInTx(prepare)
+    return existing.id
+  }
+
+  const classification = classifyOwnerBridgedMemory(trimmed, input.curated === true)
   const payload = {
     id: coreId,
-    category: 'shared_experience',
+    category: classification.category,
     text: trimmed,
     source: {
       kind: 'owner-ui',
@@ -243,22 +396,42 @@ export function bridgeOwnerMemoryToCoreInTx(
     status: 'active',
     approvedBy: 'avenlo-qq-owner-bridge',
     domain: 'daily',
-    kind: 'life',
+    kind: classification.kind,
     trustTier: 'T1_CONFIRMED',
-    tier: 'short_term',
+    tier: classification.tier,
+    reusableKind: classification.reusableKind,
     tags: ['qq_owner_dm'],
     validFrom: nowIso,
   }
-  prepare(
-    `INSERT INTO memories (
-       id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
-     ) VALUES (?, 'active', 'shared_experience', 'life', 'global', NULL, ?, NULL, ?, NULL, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       status = excluded.status,
-       text = excluded.text,
-       updated_at = excluded.updated_at,
-       payload_json = excluded.payload_json`,
-  ).run(coreId, trimmed, nowIso, nowIso, JSON.stringify(payload))
+  const payloadJson = JSON.stringify(payload)
+  if (hasMemoriesFactIdColumn(prepare)) {
+    prepare(
+      `INSERT INTO memories (
+         id, fact_id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
+       ) VALUES (?, ?, 'active', ?, ?, 'global', NULL, ?, NULL, ?, NULL, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         fact_id = excluded.fact_id,
+         status = excluded.status,
+         category = excluded.category,
+         kind = excluded.kind,
+         text = excluded.text,
+         updated_at = excluded.updated_at,
+         payload_json = excluded.payload_json`,
+    ).run(coreId, coreId, classification.category, classification.kind, trimmed, nowIso, nowIso, payloadJson)
+  } else {
+    prepare(
+      `INSERT INTO memories (
+         id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
+       ) VALUES (?, 'active', ?, ?, 'global', NULL, ?, NULL, ?, NULL, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         category = excluded.category,
+         kind = excluded.kind,
+         text = excluded.text,
+         updated_at = excluded.updated_at,
+         payload_json = excluded.payload_json`,
+    ).run(coreId, classification.category, classification.kind, trimmed, nowIso, nowIso, payloadJson)
+  }
   prepare(
     `INSERT OR REPLACE INTO qq_core_memory_bridge (qq_memory_id, core_memory_id, owner_qq_id, owner_epoch, created_at_ms)
      VALUES (?, ?, ?, ?, ?)`,

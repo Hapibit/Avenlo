@@ -145,7 +145,7 @@ describe('memory nine verified bugs regression suite', () => {
     expect(safeHistory.some(ep => ep.memoryIds.includes(safeRec.id))).toBe(true)
   })
 
-  it('[Bug 2] applies root session lens & mute policy to subagent workspace snapshot and blocks incognito leaks', async () => {
+  it('[Bug 2] applies root session mute policy to subagent workspace snapshot', async () => {
     const home = await makeTempDir('avenlo-bug2-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -190,28 +190,13 @@ describe('memory nine verified bugs regression suite', () => {
       return JSON.stringify(adapter.requests.at(-1)?.messages ?? [])
     }
 
-    // 0) Baseline full lens: subagent receives both workspace convention and global feedback
+    // 0) Baseline: subagent receives both workspace convention and global feedback
     const fullPayload = await runFreshSubagent('sub-full')
     expect(fullPayload).toContain('<workspace_memory_readonly')
     expect(fullPayload).toContain('pnpm')
     expect(fullPayload).toContain('先给结论')
 
-    // 1) Incognito lens: subagent receives ZERO workspace or global memory snapshot
-    await ui.setSessionLens(rootAgent, 'incognito', sig)
-    const incognitoPayload = await runFreshSubagent('sub-incognito')
-    expect(incognitoPayload).not.toContain('<workspace_memory_readonly')
-    expect(incognitoPayload).not.toContain('pnpm')
-    expect(incognitoPayload).not.toContain('先给结论')
-
-    // 2) Workspace-only lens: subagent sees workspace convention but NOT global feedback
-    await ui.setSessionLens(rootAgent, 'workspace', sig)
-    const wsOnlyPayload = await runFreshSubagent('sub-ws-only')
-    expect(wsOnlyPayload).toContain('<workspace_memory_readonly')
-    expect(wsOnlyPayload).toContain('pnpm')
-    expect(wsOnlyPayload).not.toContain('先给结论')
-
-    // 3) Full lens with muted workspace record: muted record is excluded while global feedback stays visible
-    await ui.setSessionLens(rootAgent, 'full', sig)
+    // 1) Muted workspace record: muted record is excluded while global feedback stays visible
     await ui.muteRecordForSession(rootAgent, wsConvention.id, sig)
     const mutedPayload = await runFreshSubagent('sub-muted')
     expect(mutedPayload).not.toContain('pnpm')
@@ -487,7 +472,6 @@ describe('memory nine verified bugs regression suite', () => {
     expect(arb.level).toBe(2)
     expect(arb.decision).toBe('authority_override')
     expect(arb.evolutionPrimitive).toBeUndefined()
-    expect(arb.triggerRipple).toBe(false)
 
     // Same-tier T2_CONSOLIDATED vs T2_CONSOLIDATED with temporalCue STILL auto-evolves
     const consolidatedExisting = makeRecord('pref-t2', '仓库默认使用 npm 管理依赖', {

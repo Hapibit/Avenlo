@@ -14,9 +14,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { detectPulseBoundaryTransition, drainOwnedAmbientCandidates } from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import {
-  checkPetBackgroundLlmPermit, debugPetOptionalError, readCompanionPersonaContext, readPetSessionMemoryLens,
+  checkPetBackgroundLlmPermit, debugPetOptionalError, readCompanionPersonaContext,
   recordPetBackgroundLlmUsage, releasePetBackgroundLlmPermit, resolveModelSelection, runPetLlmFallbackStream,
-  type PetSessionMemoryLens,
 } from './ephemeral-chat.ts'
 import type { AmbientAttentionGate, ProactiveFeedbackOutcome, ProactiveNoticeBudget } from './inner-state-notices.ts'
 import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
@@ -152,7 +151,7 @@ export interface ProactiveEngineOptions {
   /** Optional reader returning the latest L0 `DesktopPulseSnapshot`. */
   readonly readDesktopPulse?: () => ProactivePulseView | undefined
   /** Optional reader returning unified persona, growth, relationship & recentPetMoment context. */
-  readonly readPersonaContext?: (sessionId?: string, nowMs?: number, lens?: PetSessionMemoryLens) => string | undefined
+  readonly readPersonaContext?: (sessionId?: string, nowMs?: number) => string | undefined
   /** Optional reader returning simulated companion mood/anger/sleeping snapshot. */
   readonly readCompanionSnapshot?: () => {
     readonly anger?: number
@@ -177,8 +176,6 @@ export interface ProactiveEngineOptions {
   readonly readUpcomingTodos?: () => readonly { readonly id?: string; readonly text: string; readonly dueAt: number | null }[]
   /** Optional reader returning recent cross-session learning highlights (`confused` / `aha` / `explored`). */
   readonly readLearningHighlights?: (sessionId?: string, nowMs?: number) => readonly ProactiveLearningHighlight[]
-  /** Optional privacy lens resolver (`'incognito'` suppresses personal memory/digest proactive leakage). */
-  readonly readSessionLens?: (sessionId: string) => PetSessionMemoryLens
   /** Silent bubble publisher (strictly zero unsolicited TTS). */
   readonly pushNotice: (
     sessionId: SessionId | null, text: string, ttlMs: number,
@@ -225,14 +222,13 @@ export class ProactiveEngine {
   private readonly isPanicSilent: () => boolean
   private readonly hasActiveCall: () => boolean
   private readonly readDesktopPulse: () => ProactivePulseView | undefined
-  private readonly readPersonaContext: (sessionId?: string, nowMs?: number, lens?: PetSessionMemoryLens) => string | undefined
+  private readonly readPersonaContext: (sessionId?: string, nowMs?: number) => string | undefined
   private readonly readCompanionSnapshot: NonNullable<ProactiveEngineOptions['readCompanionSnapshot']>
   private readonly readMemoryDigest: NonNullable<ProactiveEngineOptions['readMemoryDigest']>
   private readonly readProactivityOption: (() => number | undefined) | undefined
   private readonly readAmbientNow: NonNullable<ProactiveEngineOptions['readAmbientNow']>
   private readonly readUpcomingTodos: NonNullable<ProactiveEngineOptions['readUpcomingTodos']>
   private readonly readLearningHighlights: NonNullable<ProactiveEngineOptions['readLearningHighlights']>
-  private readonly readSessionLens: (sessionId: string) => PetSessionMemoryLens
   private readonly pushNotice: ProactiveEngineOptions['pushNotice']
   private readonly deliverNotice: ProactiveEngineOptions['deliverNotice']
   private readonly clearNotices: () => void
@@ -292,9 +288,8 @@ export class ProactiveEngine {
     this.hasActiveCall = options.hasActiveCall ?? (() => false)
     this.readDesktopPulse = options.readDesktopPulse ?? (() => undefined)
     const ctx = options.ctx
-    this.readSessionLens = options.readSessionLens ?? (ctx !== undefined ? sid => readPetSessionMemoryLens(ctx, sid) : () => 'full')
     this.readPersonaContext = options.readPersonaContext ?? (ctx !== undefined
-      ? (sid, nowMs, lens) => readCompanionPersonaContext(ctx, sid, nowMs, lens ?? this.resolveSessionLens(sid))
+      ? (sid, nowMs) => readCompanionPersonaContext(ctx, sid, nowMs)
       : () => undefined)
     this.readCompanionSnapshot = options.readCompanionSnapshot ?? (() => undefined)
     this.readMemoryDigest = options.readMemoryDigest ?? (() => undefined)
@@ -373,7 +368,7 @@ export class ProactiveEngine {
 
   private resolveRelationshipCadenceSignal(nowMs: number): RelationshipCadenceSignal | undefined {
     let summary: unknown
-    if (this.ctx !== undefined && this.resolveSessionLens(this.resolveRootAgent()?.session.id) !== 'incognito') {
+    if (this.ctx !== undefined) {
       const companion = readCompanionService(this.ctx)
       if (typeof companion?.relationshipSummary === 'function') {
         try { summary = companion.relationshipSummary(nowMs) }
@@ -457,23 +452,11 @@ export class ProactiveEngine {
     this.wakeup.sync()
   }
 
-  private resolveSessionLens(sessionId: string | null | undefined): PetSessionMemoryLens {
-    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return 'full'
-    try {
-      const raw: unknown = this.readSessionLens(sessionId)
-      return raw === 'full' || raw === 'workspace' || raw === 'incognito' ? raw : 'incognito'
-    } catch (error: unknown) {
-      debugPetOptionalError(this.ctx, 'proactive-session-lens', error)
-      return 'incognito'
-    }
-  }
-
   /**
    * Build the unified, deduplicated Pro-Memory prospective intent view uniting
    * `companion` promises, `pet` todos, and `memory` promises (filtering out one-shot retired intents).
    */
   getUnifiedProspectiveIntents(sessionId?: string, nowMs = this.now()): readonly ProspectiveIntentItem[] {
-    if (this.resolveSessionLens(sessionId) !== 'full') return []
     const ambient = this.readAmbientNow()
     const digest = this.readMemoryDigest(sessionId)
     const surfaced = this.surfacedDigestMap(nowMs)
@@ -688,7 +671,6 @@ export class ProactiveEngine {
     if (this.isFocusBlocked(nowMs)) return 0
     const pulse = options.pulse ?? this.readDesktopPulse() ?? this.lastPulseSnapshot
     const settings = this.effectiveSettings(), rootAgent = this.resolveRootAgent()
-    if (this.resolveSessionLens(rootAgent?.session.id) === 'incognito') return 0
     return runProactiveAmbientReplan({
       gate: this.resolveAttentionGate(), pulse, defaultSessionId: rootAgent?.session.id ?? null,
       allRootsIdle: this.allRootsIdle(), atWorkflowBoundary: options.atWorkflowBoundary === true, nowMs,
@@ -942,8 +924,7 @@ export class ProactiveEngine {
     const prevPulse = this.lastPulseSnapshot; this.lastPulseSnapshot = pulse
     if (settings.vibePreset === 'focus-silent' || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall() || this.isFocusBlocked(nowMs)) return false
     const rootAgent = this.resolveRootAgent(), sessionId = rootAgent?.session.id ?? null
-    const rootLens = this.resolveSessionLens(sessionId)
-    const canTriggerTierB = rootLens !== 'incognito' && (rootAgent !== undefined || this.canUseFallbackLlm())
+    const canTriggerTierB = rootAgent !== undefined || this.canUseFallbackLlm()
     const prevCategory = this.lastPulseCategory, prevContinuousMs = this.lastPulseContinuousMs
     this.lastPulseCategory = pulse.category; this.lastPulseContinuousMs = pulse.continuousCategoryMs
     if (pulse.idleMs >= 10 * MINUTE_MS) { this.hadAfkGap = true; this.afkReturnedAt = undefined }
@@ -991,7 +972,7 @@ export class ProactiveEngine {
       if (emitOrDeferLateNightGrind(nowMs, settings, pulse)) return true
     }
     if (!this.isEnvironmentQuietAndSafe(pulse)) return false
-    const digestSelection = rootLens !== 'full' ? undefined : pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
+    const digestSelection = pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
     if (settings.enabled && canTriggerTierB) {
       const codingOrTerm = prevCategory === 'coding' || prevCategory === 'terminal' || prevCategory === 'docs'
       const pulseTriggers: readonly { readonly moment: ProactiveMoment; readonly ready: boolean }[] = [
@@ -1061,9 +1042,8 @@ export class ProactiveEngine {
     const companionBlocked = this.readCompanionSnapshot()?.userSleeping === true || (pulse !== undefined && pulse.enabled && pulse.paused)
     if (companionBlocked) return false
 
-    const rootAgent = this.resolveRootAgent(), sessionId = rootAgent?.session.id ?? null, rootLens = this.resolveSessionLens(sessionId)
-    if (rootLens === 'incognito') return false
-    const digestSelection = rootLens !== 'full' ? undefined : pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
+    const rootAgent = this.resolveRootAgent(), sessionId = rootAgent?.session.id ?? null
+    const digestSelection = pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
     const digestHook = digestSelection?.text
     const checkinThresholdMs = this.ensureAmbientJitterGap(settings.vibePreset, settings.policy)
 
@@ -1232,10 +1212,10 @@ export class ProactiveEngine {
     moment: ProactiveMoment, agent: Agent | undefined, nowMs: number,
     settings: ReturnType<ProactiveEngine['effectiveSettings']>, digestSelection?: PickedDigestHook, awayOnly = false,
   ): Promise<'emitted' | 'skipped' | 'aborted'> {
-    const sessionLens = this.resolveSessionLens(agent?.session.id), digestHook = sessionLens === 'full' ? digestSelection?.text : undefined
+    const digestHook = digestSelection?.text
     if (this.inFlightTierB !== undefined) return 'aborted'
     if (agent !== undefined ? agent.status !== 'idle' : !this.allRootsIdle()) return 'aborted'
-    if (sessionLens === 'incognito' || this.isFocusBlocked(nowMs)) return 'skipped'
+    if (this.isFocusBlocked(nowMs)) return 'skipped'
     const ctrl = new AbortController()
     const isAborted = (): boolean => ctrl.signal.aborted
     this.inFlightTierB = ctrl
@@ -1275,7 +1255,7 @@ export class ProactiveEngine {
       if (!permit.allowed) return 'skipped'
       if (isAborted() || !this.canContinueTick(agent)) return 'aborted'
       const companion = this.readCompanionSnapshot()
-      const personaContext = this.readPersonaContext(agent?.session.id, nowMs, sessionLens), ambient = this.readAmbientNow()
+      const personaContext = this.readPersonaContext(agent?.session.id, nowMs), ambient = this.readAmbientNow()
       const unifiedIntents = this.getUnifiedProspectiveIntents(agent?.session.id, nowMs)
       const nonDuplicateIntents = digestSelection === undefined ? unifiedIntents
         : unifiedIntents.filter(intent => intent.id !== `mem:${digestSelection.id}` && !isNearDuplicateIntent(intent.text, digestSelection.text))

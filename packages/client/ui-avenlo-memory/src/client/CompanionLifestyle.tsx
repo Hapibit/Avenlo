@@ -77,7 +77,6 @@ export function CompanionLifestyle({
   active = true,
   sessionOptions,
   milestones,
-  refreshKey = 0,
   requestedTab,
   onOpenQq,
 }: CompanionLifestyleProps) {
@@ -109,16 +108,13 @@ export function CompanionLifestyle({
     }
     setTab(requestedTab.tab)
   }, [onOpenQq, requestedTab?.token, requestedTab?.tab])
-  const address = active ? lifestyleAddress(day, month, retryNonce + refreshKey) : ''
+  const address = active ? lifestyleAddress(day, month, retryNonce) : ''
   const resource = useResource<'avenlolifestyle'>(address)
-  if (!active) {
+  if (!active || resource.status === 'failed') {
     lastLiveRef.current = null
   } else if (resource.value !== undefined) {
     lastLiveRef.current = { address, value: resource.value }
-  } else if (
-    resource.status === 'failed'
-    || (lastLiveRef.current !== null && lastLiveRef.current.address === address)
-  ) {
+  } else if (lastLiveRef.current !== null && lastLiveRef.current.address === address) {
     lastLiveRef.current = null
   }
   const snapshot = resource.value ?? (active && (resource.status === 'loading' || resource.status === 'none') ? lastLiveRef.current?.value : undefined)

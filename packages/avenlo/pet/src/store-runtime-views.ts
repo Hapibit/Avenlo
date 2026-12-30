@@ -655,6 +655,25 @@ export class PetWorkTracker {
 }
 
 /**
+ * Invalidate active playback command, clear deferred whisper, reset sleep/ready flags, and advance generation.
+ * @param runtime - Target live pet runtime.
+ * @param clearWhisper - Callback to clear any active whisper request on `runtime`.
+ */
+export function resetRuntimePlaybackState(
+  runtime: PetRuntime,
+  clearWhisper: (runtime: PetRuntime, removal: 'now' | 'deferred' | 'none') => void,
+): void {
+  if (runtime.command) {
+    runtime.playback.invalidate(runtime.command, 'renderer-invalidated')
+    runtime.command = null
+  }
+  clearWhisper(runtime, 'deferred')
+  runtime.userSleeping = false
+  runtime.ready = false
+  runtime.generation++
+}
+
+/**
  * Cancel active playback/whisper/pending candidate and dispose playback resources for a removed pet.
  * @param runtime - Removed live pet runtime.
  * @param clearWhisper - Callback to clear any active whisper request on `runtime`.
@@ -663,16 +682,9 @@ export function teardownRemovedRuntime(
   runtime: PetRuntime,
   clearWhisper: (runtime: PetRuntime, removal: 'now' | 'deferred' | 'none') => void,
 ): void {
-  if (runtime.command) {
-    runtime.playback.invalidate(runtime.command, 'renderer-invalidated')
-    runtime.command = null
-  }
   if (runtime.pending) runtime.pending.revoked = true
-  clearWhisper(runtime, 'deferred')
+  resetRuntimePlaybackState(runtime, clearWhisper)
   replacePending(runtime)
-  runtime.userSleeping = false
-  runtime.ready = false
-  runtime.generation++
   runtime.playback.dispose()
 }
 

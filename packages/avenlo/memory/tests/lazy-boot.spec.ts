@@ -48,7 +48,6 @@ describe('avenlo-memory lazy warmup & Turn-1 lexical preference recall', () => {
     await ctx.plugin(UserQuestions)
     await ctx.plugin(memory)
 
-    expect(ctx.get('avenloMemoryRead')).toBeDefined()
     expect(ctx.get('avenloMemoryContext')).toBeDefined()
     expect(ctx.get('avenloMemoryDigest')).toBeDefined()
     expect(ctx.get('avenloMemoryConsolidate')).toBeDefined()

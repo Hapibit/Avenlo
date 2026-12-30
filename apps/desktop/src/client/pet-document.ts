@@ -102,7 +102,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const hooks: PetDocumentInteractionHooks = {
     resetDock: () => {}, requestInputSync: () => {}, openComposerFromBubble: () => {}, closeComposerFromOverlay: () => {},
     menuToggleSleep: () => {}, menuShowTodo: () => {}, menuShowHistory: () => {}, menuResetHome: () => {}, menuToggleCall: () => {},
-    cancelTransientOverlay: () => {}, releaseInput: () => {},
+    cancelTransientOverlay: () => {}, cancelDrag: () => {}, releaseInput: () => {},
     syncBubbleHover: () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) },
   }
 
@@ -399,7 +399,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     bubbleView.cancelPendingHold(); hooks.releaseInput()
     for (const disposeBinding of bindings) disposeBinding()
     bindings = []
-    hooks.releaseInput = () => {}; state.statusHovered = false
+    hooks.releaseInput = () => {}; hooks.cancelDrag = () => {}; state.statusHovered = false
     hooks.syncBubbleHover = () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) }
     hooks.openComposerFromBubble = () => {}; hooks.menuToggleSleep = () => {}
     hooks.menuShowTodo = () => {}; hooks.menuShowHistory = () => {}; hooks.menuResetHome = () => {}; hooks.menuToggleCall = () => {}

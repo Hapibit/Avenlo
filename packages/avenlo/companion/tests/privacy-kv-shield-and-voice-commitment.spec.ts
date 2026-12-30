@@ -12,7 +12,6 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
-import { readMemorySessionLens, redactIncognitoCompanionPluginStateText } from '../src/index-runtime-helpers.ts'
 import { matchesVoiceCommitmentIntent } from '../src/voice-commitment.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { HomeLifeStore } from '../src/life-store.ts'
@@ -96,9 +95,9 @@ function unwrapToolJson(result: ToolExecutionResult): Record<string, unknown> {
   return JSON.parse(result.value.result) as Record<string, unknown>
 }
 
-describe('companion privacy lens enforcement, startup tombstone reconciliation, KV-cache shield, and voice commitment idempotency', () => {
-  it('isolates per-session incognito pluginState, expression, get, and life reads with zero cross-session KV bust', async () => {
-    const home = await makeTempDir('avenlo-comp-incognito-')
+describe('companion startup tombstone reconciliation, KV-cache shield, and voice commitment idempotency', () => {
+  it('preserves concurrent root pluginState, expression, get, and life reads with zero cross-session KV bust', async () => {
+    const home = await makeTempDir('avenlo-comp-concurrent-')
     vi.stubEnv('DSH_HOME', home)
     const baseNow = new Date(2026, 11, 20, 14, 0, 0).getTime()
     vi.spyOn(Date, 'now').mockReturnValue(baseNow)
@@ -124,8 +123,8 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       sig,
     )
     await seedStore.applyLife(
-      { kind: 'diary', date: day, text: '无痕会话自有的角色日记' },
-      { human: false, sessionId: 'incognito-privacy-root' },
+      { kind: 'diary', date: day, text: '另一会话自有的角色日记' },
+      { human: false, sessionId: 'second-coding-root' },
       sig,
     )
     await seedStore.applyLife(
@@ -133,24 +132,8 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       { human: true },
       sig,
     )
-    await seedStore.applyLife(
-      { kind: 'promise', text: '无痕会话自有的本地承诺', dueAt: baseNow + 30 * 60_000 },
-      { human: false, sessionId: 'incognito-privacy-root' },
-      sig,
-    )
     await seedStore.idle()
     seedStore.dispose()
-
-    // Pure helper unit verification
-    expect(redactIncognitoCompanionPluginStateText('')).toBe('')
-    expect(redactIncognitoCompanionPluginStateText('plain-text')).toBe('plain-text')
-    const rawMultiDomain = '<current_plugin_state>\n' + JSON.stringify([
-      { domain: 'avenlo-companion', scope: { kind: 'global' }, value: { growth: [{ id: 'g1', text: 'secret' }], silent: false } },
-      { domain: 'avenlo-companion-posture', scope: { kind: 'session', id: 's1' }, value: { label: '自然' } },
-    ]) + '\n</current_plugin_state>'
-    const redactedMultiDomain = redactIncognitoCompanionPluginStateText(rawMultiDomain)
-    expect(redactedMultiDomain).toContain('"growth":[]')
-    expect(redactedMultiDomain).toContain('"avenlo-companion-posture"')
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -173,14 +156,9 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       return handle
     })
 
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([
-      ['normal-coding-root', 'full'],
-      ['incognito-privacy-root', 'incognito'],
-    ])
     let digestReads = 0
     ctx.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: (sessionId: string) => lenses.get(sessionId) ?? 'full',
       hasLiveMemory: () => true,
       classifyMemoryIds: (ids: readonly string[]) => ({ liveIds: new Set(ids), missingIds: new Set<string>() }),
     })
@@ -190,8 +168,6 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
         return [
           { id: 'd1', kind: 'habit', category: 'user_fact', text: '习惯一', summary: '习惯一', updatedAt: '2026-12-01T00:00:00Z' },
           { id: 'd2', kind: 'habit', category: 'user_fact', text: '习惯二', summary: '习惯二', updatedAt: '2026-12-01T00:00:00Z' },
-          { id: 'd3', kind: 'topic', category: 'shared_experience', text: '话题三', summary: '话题三', updatedAt: '2026-12-01T00:00:00Z' },
-          { id: 'd4', kind: 'promise', category: 'user_fact', text: '约定四', summary: '约定四', updatedAt: '2026-12-01T00:00:00Z' },
         ]
       },
       subscribe: () => () => {},
@@ -202,14 +178,14 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     ctx.llm.registerAdapter(['mock'], adapter)
     await mountAgentLoopTestHarness(ctx)
     const normalSid = SessionId('normal-coding-root')
-    const incognitoSid = SessionId('incognito-privacy-root')
+    const secondSid = SessionId('second-coding-root')
     const normalAgent = await createChatRootAgent(ctx, normalSid, { provider: 'mock', model: 'mock' })
-    const incognitoAgent = await createChatRootAgent(ctx, incognitoSid, { provider: 'mock', model: 'mock' })
+    const secondAgent = await createChatRootAgent(ctx, secondSid, { provider: 'mock', model: 'mock' })
 
     const sendTurn = async (target: Agent, text: string): Promise<GenerateOptions> => {
       target.followup(createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: 'user', rpcId: `inc-${target.session.id}-${String(target.session.seq)}` },
+        source: { kind: 'user', rpcId: `conc-${target.session.id}-${String(target.session.seq)}` },
       }))
       await target.whenIdle()
       const last = adapter.requests.at(-1)
@@ -219,7 +195,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
 
     const writesAfterStartup = globalPluginStateWrites
 
-    // 1. Concurrent normal root sees full growth, subjectiveInsights, duePromises, and relationship while incognito root is alive!
+    // 1. Concurrent roots both see full growth, subjectiveInsights, duePromises, and relationship with zero global pluginState rewrites
     const normalReq1 = await sendTurn(normalAgent, '普通并发会话第一轮')
     expect(globalPluginStateWrites).toBe(writesAfterStartup)
     expect(extractCompanionPluginState(normalReq1).growth.some(g => g.text.includes('私密共学模拟成长特质条目'))).toBe(true)
@@ -229,38 +205,17 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(normalExpr1?.['relationship']).toBeDefined()
     expect(digestReads).toBe(0)
 
-    // 2. Incognito root turn causes ZERO global pluginState rewrites, sees growth: [] in <current_plugin_state>,
-    //    and strips subjectiveInsights, duePromises, relationship, & digest reads in <companion_expression>
-    digestReads = 0
-    const incReq = await sendTurn(incognitoAgent, '无痕并发会话第一轮')
+    const secondReq = await sendTurn(secondAgent, '第二个并发会话第一轮')
     expect(globalPluginStateWrites).toBe(writesAfterStartup)
-    expect(digestReads).toBe(0)
-    expect(extractCompanionPluginState(incReq).growth).toEqual([])
-    const incRuntime = extractRuntimeText(incReq)
-    expect(incRuntime).not.toContain('私密共学模拟成长特质条目')
-    expect(incRuntime).not.toContain('深夜写代码时偏爱先听一段轻爵士')
-    expect(incRuntime).not.toContain('跨会话主人界面到期承诺')
-    const incExpr = extractExpressionPayload(incReq)
-    expect(incExpr?.['duePromises']).toBeUndefined()
-    expect(incExpr?.['relationship']).toBeUndefined()
-    expect(incExpr?.['subjectiveInsights']).toBeUndefined()
+    expect(extractCompanionPluginState(secondReq).growth.some(g => g.text.includes('私密共学模拟成长特质条目'))).toBe(true)
+    expect(extractRuntimeText(secondReq)).toContain('深夜写代码时偏爱先听一段轻爵士')
 
-    // 3. Normal root second turn immediately after incognito turn preserves 100% identical <current_plugin_state> & 0 global writes
+    // 2. Normal root second turn preserves 100% identical <current_plugin_state> & 0 global writes
     const normalReq2 = await sendTurn(normalAgent, '普通并发会话第二轮')
     expect(globalPluginStateWrites).toBe(writesAfterStartup)
     expect(extractRawPluginStateBlock(normalReq2)).toBe(extractRawPluginStateBlock(normalReq1))
 
-    // 4. Tool reads: avenlo_companion_get strips persona.growth & current.growth ONLY for incognito session
-    const incGetJson = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_get',
-      callId: ToolCallId('get-incognito'),
-      arguments: {},
-      agent: incognitoAgent,
-      signal: sig,
-    })) as { readonly persona: PersonaRecord; readonly current: CompanionSnapshot }
-    expect(incGetJson.persona.growth).toEqual([])
-    expect(incGetJson.current.growth).toEqual([])
-
+    // 3. Tool reads: avenlo_companion_get returns full persona & current growth
     const normalGetJson = unwrapToolJson(await executeSingleTool(ctx, {
       name: 'avenlo_companion_get',
       callId: ToolCallId('get-normal'),
@@ -271,33 +226,8 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(normalGetJson.persona.growth.some(g => g.text.includes('私密共学模拟成长特质条目'))).toBe(true)
     expect(normalGetJson.current.growth.some(g => g.text.includes('私密共学模拟成长特质条目'))).toBe(true)
 
-    // 5. Tool reads: avenlo_companion_life(action='get') blocks cross-session owner-ui / other-session diary & promises in incognito
-    const incLifeJson = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('life-incognito'),
-      arguments: { action: 'get', date: day },
-      agent: incognitoAgent,
-      signal: sig,
-    })) as {
-      readonly diary: { readonly items: readonly { readonly text: string; readonly source: string }[] }
-      readonly promises: { readonly items: readonly { readonly text: string; readonly source: string }[] }
-    }
-    expect(incLifeJson.diary.items.map(d => d.text)).toEqual(['无痕会话自有的角色日记'])
-    expect(incLifeJson.promises.items.map(p => p.text)).toEqual(['无痕会话自有的本地承诺'])
-
-    const incLifeRecentJson = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('life-incognito-recent'),
-      arguments: { action: 'get' },
-      agent: incognitoAgent,
-      signal: sig,
-    })) as {
-      readonly diary: { readonly items: readonly { readonly text: string }[] }
-      readonly promises: { readonly items: readonly { readonly text: string }[] }
-    }
-    expect(incLifeRecentJson.diary.items.map(d => d.text)).toEqual(['无痕会话自有的角色日记'])
-    expect(incLifeRecentJson.promises.items.map(p => p.text)).toEqual(['无痕会话自有的本地承诺'])
-
+    // 4. Tool reads: avenlo_companion_life(action='get') exposes owner-ui & own-session entries,
+    //    while keeping other sessions' private diary isolated
     const normalLifeRecentJson = unwrapToolJson(await executeSingleTool(ctx, {
       name: 'avenlo_companion_life',
       callId: ToolCallId('life-normal-recent'),
@@ -309,14 +239,9 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       readonly promises: { readonly items: readonly { readonly text: string }[] }
     }
     expect(normalLifeRecentJson.diary.items.some(d => d.text === '主人界面跨会话角色日记')).toBe(true)
+    expect(normalLifeRecentJson.diary.items.some(d => d.text === '普通会话写入的角色日记')).toBe(true)
+    expect(normalLifeRecentJson.diary.items.some(d => d.text === '另一会话自有的角色日记')).toBe(false)
     expect(normalLifeRecentJson.promises.items.some(p => p.text === '跨会话主人界面到期承诺')).toBe(true)
-
-    // 6. Exiting incognito back to full restores growth & expression without rewriting global pluginState
-    lenses.set(incognitoSid, 'full')
-    const restoredReq = await sendTurn(incognitoAgent, '无痕切回完整模式')
-    expect(globalPluginStateWrites).toBe(writesAfterStartup)
-    expect(extractCompanionPluginState(restoredReq).growth.some(g => g.text.includes('私密共学模拟成长特质条目'))).toBe(true)
-    expect(extractRuntimeText(restoredReq)).toContain('深夜写代码时偏爱先听一段轻爵士')
   })
 
   it('reconciles offline-deleted memory evidence on startup idempotently with zero disk writes when already consistent or unready', async () => {
@@ -346,7 +271,6 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     await ctxUnready.plugin(PluginState)
     ctxUnready.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: () => 'full' as const,
       hasLiveMemory: () => false,
       classifyMemoryIds: () => ({ liveIds: new Set<string>(), missingIds: new Set<string>() }),
     })
@@ -364,7 +288,6 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     await ctxFirst.plugin(companion)
     ctxFirst.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: () => 'full' as const,
       hasLiveMemory: (id: string) => id === 'mem-still-live',
       classifyMemoryIds: (ids: readonly string[]) => {
         const liveIds = new Set<string>()
@@ -405,7 +328,6 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     await ctxSecond.plugin(PluginState)
     ctxSecond.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: () => 'full' as const,
       hasLiveMemory: (id: string) => id === 'mem-still-live',
       classifyMemoryIds: (ids: readonly string[]) => ({
         liveIds: new Set(ids.filter(id => id === 'mem-still-live')),
@@ -696,126 +618,27 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(finalItems.filter(p => p.status === 'pending' && p.text === '今天上午十点发版复盘')).toHaveLength(1)
   })
 
-  it('isolates personal history under workspace lens, fails closed on throwing getSessionLens, and blocks long-call (>10m) zombie resurrection', async () => {
-    // 1. Fail-closed on throwing getSessionLens (while unmounted service remains 'full')
-    const unmountedCtx = new Context()
-    cleanups.push(() => unmountedCtx.fiber.dispose())
-    expect(readMemorySessionLens(unmountedCtx, 'any-sess')).toBe('full')
-
-    const throwingCtx = new Context()
-    cleanups.push(() => throwingCtx.fiber.dispose())
-    throwingCtx.provide('avenloMemoryContext', {
-      renderForSession: () => '',
-      getSessionLens: () => {
-        throw new Error('SQLITE_BUSY')
-      },
-    } as never)
-    expect(readMemorySessionLens(throwingCtx, 'any-sess')).toBe('incognito')
-
-    // 2. Spoken clock '下午三点一起开会' vs '下午 3:00 一起开会' & '三点钟开会' MUST match without eating '一'
+  it('matches spoken clock commitments and blocks long-call (>10m) zombie resurrection', async () => {
+    // 1. Spoken clock '下午三点一起开会' vs '下午 3:00 一起开会' & '三点钟开会' MUST match without eating '一'
     expect(matchesVoiceCommitmentIntent('下午三点一起开会', '下午 3:00 一起开会')).toBe(true)
     expect(matchesVoiceCommitmentIntent('下午三点钟开会', '下午 3:00 开会')).toBe(true)
 
-    // 3. 'workspace' lens isolates cross-session personal growth, insights, duePromises, relationship, and cross-session diary/promises
-    const home = await makeTempDir('avenlo-comp-ws-lens-')
+    // 2. Long voice call (25 minutes > 10m window): promise spoken at t0 + 30s, marked done at t0 + 2m,
+    //    hangup precipitation arrives at t0 + 25m carrying callStartedAt = t0 -> MUST NOT resurrect!
+    const home = await makeTempDir('avenlo-comp-long-call-')
     vi.stubEnv('DSH_HOME', home)
     const baseNow = new Date(2026, 11, 20, 16, 0, 0).getTime()
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow)
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
     const sig = new AbortController().signal
-
-    const seedStore = await CompanionStore.open(dbPath)
-    await seedStore.addGrowth({
-      text: '个人私密主观洞察：周末喜欢独自徒步',
-      source: 'personal-chat-root',
-      layer: 'trait',
-      stream: 'subjective_insight',
-    })
-    await seedStore.addGrowth({
-      text: '个人成长特质：睡前冥想习惯',
-      source: 'personal-chat-root',
-    })
     const day = '2026-12-20'
-    await seedStore.applyLife({ kind: 'diary', date: day, text: '跨会话个人私密日记' }, { human: true }, sig)
-    await seedStore.applyLife(
-      { kind: 'diary', date: day, text: '工作区会话自有记录' },
-      { human: false, sessionId: 'workspace-isolated-root' },
-      sig,
-    )
-    await seedStore.applyLife(
-      { kind: 'promise', text: '跨会话个人私密体检约定', dueAt: baseNow - 60_000 },
-      { human: true },
-      sig,
-    )
-    await seedStore.idle()
-    seedStore.dispose()
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
-    const adapter = new CapturingAdapter()
-    ctx.llm.registerAdapter(['ws-cap'], adapter)
-    await mountAgentLoopTestHarness(ctx)
     await ctx.plugin(PluginState)
-    let digestReads = 0
-    ctx.provide('avenloMemoryContext', {
-      renderForSession: () => '',
-      getSessionLens: (sid: string) => (sid === 'workspace-isolated-root' ? 'workspace' : 'full'),
-    } as never)
-    ctx.provide('avenloMemoryDigest', {
-      getPetDigest: () => {
-        digestReads += 1
-        return [{ id: 'm1', kind: 'fact', summary: '记忆摘要' }]
-      },
-    } as never)
     await ctx.plugin(companion)
 
-    const wsAgent = await createChatRootAgent(ctx, SessionId('workspace-isolated-root'), { provider: 'ws-cap', model: 'm1' })
-    digestReads = 0
-    wsAgent.followup(createUserMessage({
-      content: [{ type: 'text', text: '查看当前项目任务' }],
-      source: { kind: 'user', rpcId: 'rpc-ws-1' },
-    }))
-    await wsAgent.whenIdle()
-    const wsReq = adapter.requests.at(-1)
-    if (wsReq === undefined) throw new Error('expected captured request')
-
-    expect(digestReads).toBe(0)
-    expect(extractCompanionPluginState(wsReq).growth).toEqual([])
-    const wsRuntime = extractRuntimeText(wsReq)
-    expect(wsRuntime).not.toContain('个人私密主观洞察')
-    expect(wsRuntime).not.toContain('个人成长特质')
-    expect(wsRuntime).not.toContain('跨会话个人私密体检约定')
-    const wsExpr = extractExpressionPayload(wsReq)
-    expect(wsExpr?.['duePromises']).toBeUndefined()
-    expect(wsExpr?.['relationship']).toBeUndefined()
-    expect(wsExpr?.['subjectiveInsights']).toBeUndefined()
-
-    const wsGetJson = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_get',
-      callId: ToolCallId('get-ws'),
-      arguments: {},
-      agent: wsAgent,
-      signal: sig,
-    })) as { readonly persona: PersonaRecord; readonly current: CompanionSnapshot }
-    expect(wsGetJson.persona.growth).toEqual([])
-    expect(wsGetJson.current.growth).toEqual([])
-
-    const wsLifeJson = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('life-ws'),
-      arguments: { action: 'get', date: day },
-      agent: wsAgent,
-      signal: sig,
-    })) as {
-      readonly diary: { readonly items: readonly { readonly text: string }[] }
-      readonly promises: { readonly items: readonly { readonly text: string }[] }
-    }
-    expect(wsLifeJson.diary.items.map(d => d.text)).toEqual(['工作区会话自有记录'])
-    expect(wsLifeJson.promises.items).toEqual([])
-
-    // 4. Long voice call (25 minutes > 10m window): promise spoken at t0 + 30s, marked done at t0 + 2m,
-    //    hangup precipitation arrives at t0 + 25m carrying callStartedAt = t0 -> MUST NOT resurrect!
     expect(await ctx.avenloCompanion.recordVoiceCommitment?.({
       sessionId: 'voice-long-root',
       callId: 'call-long-live',
@@ -849,7 +672,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     })).toBe(false)
   })
 
-  it('evaluates sibling root contexts only once via Object.create(agent) shadow, enforces full incognito closure, and satisfies the 8-step voice commitment matrix', async () => {
+  it('evaluates sibling root contexts only once, preserves byte-identical pluginState, and satisfies the 8-step voice commitment matrix', async () => {
     // 1. 8-step Chinese & English voice commitment contract matrix
     expect(matchesVoiceCommitmentIntent('明天修 stop 按钮', '明天修 cancel 按钮')).toBe(false)
     expect(matchesVoiceCommitmentIntent('Fix the stop button', 'Fix the cancel button')).toBe(false)
@@ -868,30 +691,12 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(matchesVoiceCommitmentIntent('提交周报（约定日期：2026-12-25）', '提交周报（约定日期：2026-12-26）')).toBe(false)
     expect(matchesVoiceCommitmentIntent('把邮件发出去', '提醒我发邮件')).toBe(true)
 
-    // 2. Fail-closed lens checks on throwing property getter AND throwing ctx.get
-    const throwingGetterService = Object.defineProperty({}, 'getSessionLens', {
-      get() {
-        throw new Error('corrupted-getter')
-      },
-    })
-    expect(readMemorySessionLens({ get: () => throwingGetterService }, 's1')).toBe('incognito')
-    expect(readMemorySessionLens({ get: () => { throw new Error('unmounted-strict') } }, 's1')).toBe('full')
-    // Unknown or unexpected lens values MUST fail closed to 'incognito' (never fail open to 'full')
-    for (const unexpected of ['strict', '', null, undefined, 42, { lens: 'full' }]) {
-      expect(readMemorySessionLens({ get: () => ({ getSessionLens: () => unexpected }) }, 's1')).toBe('incognito')
-    }
-    expect(readMemorySessionLens({ get: () => ({ getSessionLens: () => 'full' }) }, 's1')).toBe('full')
-    expect(readMemorySessionLens({ get: () => ({ getSessionLens: () => 'workspace' }) }, 's1')).toBe('workspace')
-
-    // 3. Zero-double-eval Object.create(agent) shadow + full incognito closure across life/body/growth/trial/task/service/idle-root
+    // 2. Zero-double-eval + full companion projection across service, body, trial, and task context
     const home = await makeTempDir('avenlo-comp-full-closure-')
     vi.stubEnv('DSH_HOME', home)
     const baseNow = new Date(2026, 11, 20, 14, 0, 0).getTime()
     vi.spyOn(Date, 'now').mockReturnValue(baseNow)
     const day = '2026-12-20'
-    const tomorrowDay = '2026-12-21'
-    const historyDay = '2026-12-19'
-    const ownHistoryDay = '2026-12-18'
     const sig = new AbortController().signal
 
     const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
@@ -900,43 +705,6 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       text: '跨会话全局模拟成长：偏爱先画状态转移图',
       source: 'normal-seed-session',
     })
-    await seedStore.applyLife({
-      kind: 'schedule',
-      wakeHour: 7.5,
-      sleepHour: 23,
-      note: '主人跨会话私密作息说明',
-      blocks: [{ start: 9, end: 11, text: '主人跨会话私密专注时段' }],
-    }, { human: true }, sig)
-    await seedStore.applyLife({
-      kind: 'dayplan',
-      date: day,
-      expected: seedStore.lifeOverview(day).today,
-      title: '主人今日私密日程',
-      mood: '专注',
-      items: [{ start: '09:00', end: '11:00', activity: '跨会话今日私密安排', location: '书房', detail: '秘密', with: '' }],
-    }, { human: true }, sig)
-    await seedStore.applyLife({
-      kind: 'dayplan',
-      date: tomorrowDay,
-      title: '其他会话明日日程',
-      mood: '期待',
-      items: [{ start: '10:00', end: '12:00', activity: '跨会话明日私密安排', location: '工作室', detail: '', with: '' }],
-    }, { human: false, sessionId: 'normal-closure-root' }, sig)
-    await seedStore.applyLife({
-      kind: 'dayplan',
-      date: historyDay,
-      expected: seedStore.lifeOverview(historyDay).today,
-      title: '主人昨日私密日程',
-      mood: '平静',
-      items: [{ start: '14:00', end: '16:00', activity: '跨会话历史私密安排', location: '阳台', detail: '', with: '' }],
-    }, { human: true }, sig)
-    await seedStore.applyLife({
-      kind: 'dayplan',
-      date: ownHistoryDay,
-      title: '无痕会话自有日程',
-      mood: '清爽',
-      items: [{ start: '15:00', end: '16:00', activity: '无痕会话自有活动', location: '虚拟小屋', detail: '', with: '' }],
-    }, { human: false, sessionId: 'incognito-closure-root' }, sig)
     await seedStore.applyLife({
       kind: 'promise',
       text: '主人跨会话到期提醒约定',
@@ -956,13 +724,8 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     await ctx.plugin(PluginState)
 
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([
-      ['normal-closure-root', 'full'],
-      ['incognito-closure-root', 'incognito'],
-    ])
     ctx.provide('avenloMemoryContext', {
       renderForSession: () => '',
-      getSessionLens: (sid: string) => lenses.get(sid) ?? 'full',
       hasLiveMemory: () => true,
       classifyMemoryIds: (ids: readonly string[]) => ({ liveIds: new Set(ids), missingIds: new Set<string>() }),
     })
@@ -985,10 +748,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     const adapter = new CapturingAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)
     await mountAgentLoopTestHarness(ctx)
-    const incognitoSid = SessionId('incognito-closure-root')
-    const incognitoAgent = await createChatRootAgent(ctx, incognitoSid, { provider: 'mock', model: 'mock' })
 
-    // When ONLY an incognito root exists and is idle, findIdleRootAgent skips it completely!
     expect(findIdleRootAgent(ctx)).toBeUndefined()
 
     const normalSid = SessionId('normal-closure-root')
@@ -1022,7 +782,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       source: { kind: 'user', rpcId: 'rpc-single-eval' },
     }))
     await normalAgent.whenIdle()
-    // AgentLoop calls assemble() once + refreshContext() once per turn -> 2 total (0 extra shadow evals; previously 4!)
+    // AgentLoop calls assemble() once + refreshContext() once per turn -> 2 total (0 extra shadow evals)
     expect(memoryRecentEvaluations).toBe(2)
     const normalTurnReq = adapter.requests.at(-1)
     if (normalTurnReq === undefined) throw new Error('expected normal request')
@@ -1030,54 +790,11 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
       baselineGlobalPluginState,
     )
 
-    // Service exports snapshotFor & ambientNow enforce incognito
-    expect(ctx.avenloCompanion.snapshotFor(incognitoSid).growth).toEqual([])
+    // Service exports snapshotFor & ambientNow return full global companion state
     expect(ctx.avenloCompanion.snapshotFor(normalSid).growth.some(g => g.id === seededTrait.id)).toBe(true)
-    expect(ctx.avenloCompanion.ambientNow(incognitoSid, baseNow).duePromises).toEqual([])
     expect(ctx.avenloCompanion.ambientNow(normalSid, baseNow).duePromises.some(p => p.text.includes('主人跨会话到期提醒约定'))).toBe(true)
 
-    // avenlo_companion_life(action='get') strips cross-session dayplans (today/tomorrow/history) & schedule.note/blocks
-    const incLifeOverview = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('inc-life-recent'),
-      arguments: { action: 'get' },
-      agent: incognitoAgent,
-      signal: sig,
-    })) as {
-      readonly today: unknown
-      readonly tomorrow: unknown
-      readonly schedule: { readonly note: string; readonly blocks: { readonly items: readonly unknown[] } } | null
-    }
-    expect(incLifeOverview.today).toBeNull()
-    expect(incLifeOverview.tomorrow).toBeNull()
-    expect(incLifeOverview.schedule?.note ?? '').toBe('')
-    expect(incLifeOverview.schedule?.blocks.items ?? []).toEqual([])
-
-    const incLifeWeekly = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_life',
-      callId: ToolCallId('inc-life-weekly'),
-      arguments: { action: 'get', date: day, period: 'weekly' },
-      agent: incognitoAgent,
-      signal: sig,
-    })) as {
-      readonly dayplans?: { readonly items: readonly { readonly date: string; readonly title: string }[] }
-    }
-    expect(incLifeWeekly.dayplans?.items.map(p => p.title)).toEqual(['无痕会话自有日程'])
-
-    // avenlo_companion_body(action='get') strips owner-written note, alwaysPrompt, extraPrompt under incognito
-    const incBody = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_body',
-      callId: ToolCallId('inc-body-get'),
-      arguments: { action: 'get' },
-      agent: incognitoAgent,
-      signal: sig,
-    })) as {
-      readonly config: { readonly note: string; readonly alwaysPrompt: string; readonly extraPrompt: string }
-    }
-    expect(incBody.config.note).toBe('')
-    expect(incBody.config.alwaysPrompt).toBe('')
-    expect(incBody.config.extraPrompt).toBe('')
-
+    // avenlo_companion_body(action='get') returns full owner-written body notes
     const normalBody = unwrapToolJson(await executeSingleTool(ctx, {
       name: 'avenlo_companion_body',
       callId: ToolCallId('norm-body-get'),
@@ -1091,31 +808,7 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
     expect(normalBody.config.alwaysPrompt).toBe('主人私密身体常驻提示')
     expect(normalBody.config.extraPrompt).toBe('主人私密身体额外说明')
 
-    // avenlo_companion_growth blocks global reads & writes cleanly under incognito
-    const baselineGrowthIds = ctx.avenloCompanion.snapshot().growth.map(g => g.id)
-    expect(baselineGrowthIds).toContain(seededTrait.id)
-    const incGrowthAdd = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_growth',
-      callId: ToolCallId('inc-growth-add'),
-      arguments: { action: 'add', text: '无痕模式不应写入全局成长' },
-      agent: incognitoAgent,
-      signal: sig,
-    }))
-    expect(incGrowthAdd['blocked']).toBe(true)
-    expect(incGrowthAdd['growth']).toEqual([])
-    expect(ctx.avenloCompanion.snapshot().growth.map(g => g.id)).toEqual(baselineGrowthIds)
-
-    const incGrowthRemove = unwrapToolJson(await executeSingleTool(ctx, {
-      name: 'avenlo_companion_growth',
-      callId: ToolCallId('inc-growth-remove'),
-      arguments: { action: 'remove', id: seededTrait.id },
-      agent: incognitoAgent,
-      signal: sig,
-    }))
-    expect(incGrowthRemove['blocked']).toBe(true)
-    expect(ctx.avenloCompanion.snapshot().growth.map(g => g.id)).toEqual(baselineGrowthIds)
-
-    // CompanionGenerationBridge enqueueTrial & renderContext (avenlo-companion:task) enforce incognito
+    // CompanionGenerationBridge enqueueTrial & renderContext (avenlo-companion:task) project full persona & body context
     const isolatedStore = await CompanionStore.open(dbPath)
     cleanups.push(async () => { isolatedStore.dispose() })
     const bridge = new CompanionGenerationBridge(ctx, isolatedStore, sig)
@@ -1130,20 +823,17 @@ describe('companion privacy lens enforcement, startup tombstone reconciliation, 
         const firstBlock = req.messages[0]?.content[0]
         capturedTrialPrompt = firstBlock?.type === 'text' ? firstBlock.text : ''
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: '无痕试说' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: '无痕试说' } }
+        yield { type: 'text-delta', index: 0, text: '试说正常' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '试说正常' } }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
     }))
-    const trialOut = await bridge.enqueueTrial(incognitoAgent, sig)
-    expect(trialOut.text).toBe('无痕试说')
-    expect(capturedTrialPrompt).toContain('"growth":[]')
-    expect(capturedTrialPrompt).not.toContain('偏爱先画状态转移图')
+    const trialOut = await bridge.enqueueTrial(normalAgent, sig)
+    expect(trialOut.text).toBe('试说正常')
+    expect(capturedTrialPrompt).toContain('偏爱先画状态转移图')
 
-    const ticket = bridge.issueScheduledAuthorization(incognitoAgent, 'diary', day, { claimedTurn: 1 })
-    expect(bridge.renderContext(incognitoAgent, sig)).toBe('')
-    lenses.set(incognitoSid, 'full')
-    const fullTaskContext = bridge.renderContext(incognitoAgent, sig)
+    const ticket = bridge.issueScheduledAuthorization(normalAgent, 'diary', day, { claimedTurn: 1 })
+    const fullTaskContext = bridge.renderContext(normalAgent, sig)
     expect(fullTaskContext).toContain(ticket.requestId)
     expect(fullTaskContext).toContain('主人私密身体备注内容')
     ticket.revoke()

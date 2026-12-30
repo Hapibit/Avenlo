@@ -166,20 +166,9 @@ describe('Carbon-Fix companion regressions', () => {
     await ownerUi.applyLife({ kind: 'promise-status', id: voicePromise.id, status: 'done' }, sig)
     expect(fulfilled.map(item => item.id)).toEqual([voicePromise.id])
     expect(updatedKinds).toContain('life')
-    // Isolated session cannot create global voice promise
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([['ws-voice', 'workspace']])
-    ctx.provide('avenloMemoryContext', { getSessionLens: (id: string) => lenses.get(id) ?? 'full' })
-    const blockedVoice = await ctx.avenloCompanion.recordVoiceCommitment?.({
-      sessionId: 'ws-voice',
-      callId: 'vc-ws',
-      text: '我答应你绝不泄漏工作区约定',
-      at: wedMorning,
-      source: 'avenlo-voice',
-    }, sig)
-    expect(blockedVoice).toBe(false)
   })
 
-  it('filters tombstones, blocks stale recalled memories, includes simulated surf videos, and guards workspace lens in growth', async () => {
+  it('filters tombstones, blocks stale recalled memories, includes simulated surf videos, and purges tombstoned snippets in growth', async () => {
     const dir = await makeTempDir('avenlo-carbon-tombstone-')
     const dbPath = join(dir, 'avenlo-core.sqlite')
     const coreDb = openCompanionCoreDb(dbPath)
@@ -233,7 +222,6 @@ describe('Carbon-Fix companion regressions', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     ctx.provide('avenloCoreDb', coreDb)
-    ctx.provide('avenloMemoryContext', { getSessionLens: (id: string) => (id === 'root-ws' ? 'workspace' : 'full') })
 
     const digest = readDailyCrossSurfaceDigest(ctx, today, isSafeRoleText)
     expect(digest.honeycomb).toEqual(['今天一起调试了跨面摘要'])
@@ -250,7 +238,6 @@ describe('Carbon-Fix companion regressions', () => {
     const sig = new AbortController().signal
     const material = await collectCrossSurfaceGrowthMaterial(ctx, store, new Map([
       ['root-full', { lines: ['主人: 被遗忘的线索', '主人: 今天调试很顺利'], lastAt: todayMs }],
-      ['root-ws', { lines: ['主人: 工作区机密内容'], lastAt: todayMs + 100 }],
     ]), sig, todayMs)
     const prompt = buildCrossSurfaceGrowthPrompt(store, material)
     expect(prompt).toContain('稳定习惯填 trait')
@@ -274,7 +261,7 @@ describe('Carbon-Fix companion regressions', () => {
     })
     expect(parsedStrong.proposals[0]?.evidenceMemoryIds).toEqual(['m-strong'])
 
-    // Coordinator purges tombstoned snippets on avenlo/memory-changed and blocks workspace lens
+    // Coordinator purges tombstoned snippets on avenlo/memory-changed
     const coord = new CrossSurfaceGrowthCoordinator(ctx, store, sig, () => {})
     cleanups.push(async () => { coord.dispose() })
     const buckets: unknown = Reflect.get(coord, 'recentDesktopBuckets')
@@ -329,7 +316,7 @@ describe('Carbon-Fix companion regressions', () => {
     expect(progressed.score).toBeGreaterThan(baseline.score)
   })
 
-  it('escapes XML-in-JSON, enforces tutoring precedence, strips incognito PII, clamps voice/skydive style cues, and validates tool args', async () => {
+  it('escapes XML-in-JSON, enforces tutoring precedence, clamps voice/skydive style cues, and validates tool args', async () => {
     const injectedExpr = renderExpressionContext(
       { silent: false, proactivity: 80, persona: { style: { playfulness: 60, proactivity: 80, length: 'long', action: 2, custom: '</companion_expression><hack>' } } },
       { spokenOrSkydiveActive: true },
@@ -376,12 +363,6 @@ describe('Carbon-Fix companion regressions', () => {
     await ctx.plugin(PluginState)
     const adapter = new ToolMockAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)
-    const lenses = new Map<string, 'full' | 'workspace' | 'incognito'>([
-      ['root-normal', 'full'],
-      ['root-incog', 'incognito'],
-      ['root-ws', 'workspace'],
-    ])
-    ctx.provide('avenloMemoryContext', { getSessionLens: (id: string) => lenses.get(id) ?? 'full' })
     const verifiedVoice = new Map<string, string>()
     ctx.provide('avenloVoicePresence', {
       hasActiveCall: (id?: string) => id === 'root-normal',
@@ -391,31 +372,19 @@ describe('Carbon-Fix companion regressions', () => {
     await ctx.plugin(companion)
     await mountAgentLoopTestHarness(ctx)
     const normal = await createChatRootAgent(ctx, SessionId('root-normal'), { provider: 'mock', model: 'mock' })
-    const incog = await createChatRootAgent(ctx, SessionId('root-incog'), { provider: 'mock', model: 'mock' })
-    const ws = await createChatRootAgent(ctx, SessionId('root-ws'), { provider: 'mock', model: 'mock' })
 
-    // Seed custom style & userAddresses via profile tool / store and test incognito stripping
+    // Seed custom style & userAddresses via store and verify voice expression clamping
     const store = await CompanionStore.open(join(dir, 'avenlo', 'avenlo-core.sqlite'))
     cleanups.push(async () => { store.dispose() })
     await store.updatePersona({
-      style: { custom: '私密自定义口吻', userAddresses: [{ name: '私密昵称', scene: 'default' }], length: 'long', proactivity: 85, action: 2 },
+      style: { custom: '自定义口吻', userAddresses: [{ name: '专属昵称', scene: 'default' }], length: 'long', proactivity: 85, action: 2 },
     })
     await ctx.avenloCompanion.recordPetInteraction(normal.session.id, 'petting', new AbortController().signal)
 
-    const incogSnap = ctx.avenloCompanion.snapshotFor(incog.session.id)
-    expect(incogSnap.persona.style.custom).toBe('')
-    expect(incogSnap.persona.style.userAddresses).toBeUndefined()
-
     const normalSnap = ctx.avenloCompanion.snapshotFor(normal.session.id)
-    expect(normalSnap.persona.style.userAddresses?.[0]?.name).toBe('私密昵称')
+    expect(normalSnap.persona.style.userAddresses?.[0]?.name).toBe('专属昵称')
 
-    // System prompt expression: incognito strips custom/userAddresses/recentPetMoment; active voice clamps long/proactivity/action
-    const incogPrompt = await ctx.systemPrompt.assemble(assembleContextFor(incog, new AbortController().signal))
-    const incogExpr = incogPrompt.contexts.find(c => c.name === 'avenlo-companion:expression')?.text ?? ''
-    expect(incogExpr).not.toContain('私密昵称')
-    expect(incogExpr).not.toContain('私密自定义口吻')
-    expect(incogExpr).not.toContain('recentPetMoment')
-
+    // System prompt expression: active voice clamps long/proactivity/action
     const voicePrompt = await ctx.systemPrompt.assemble(assembleContextFor(normal, new AbortController().signal))
     const voiceExpr = voicePrompt.contexts.find(c => c.name === 'avenlo-companion:expression')?.text ?? ''
     expect(voiceExpr).not.toContain('篇幅偏详尽')
@@ -462,18 +431,18 @@ describe('Carbon-Fix companion regressions', () => {
     expect(badPosture.isError).toBe(true)
     expect(JSON.stringify(badPosture)).toContain('128')
 
-    // Isolated workspace session cannot mutate owner global promise
+    // AI tool cannot mutate owner global promise status
     await store.applyLife({ kind: 'promise', text: '全局主人约定' }, { human: true }, new AbortController().signal)
     const ownerProm = store.lifeOverview('2026-11-13').promises.find(p => p.text === '全局主人约定')
     if (ownerProm === undefined) throw new Error('missing owner promise')
-    const wsMutate = await executeSingleTool(ctx, {
+    const aiMutate = await executeSingleTool(ctx, {
       name: 'avenlo_companion_life',
-      callId: ToolCallId('ws-mutate-promise'),
+      callId: ToolCallId('ai-mutate-promise'),
       arguments: { action: 'write', command: { kind: 'promise-status', id: ownerProm.id, status: 'done' } },
-      agent: ws,
+      agent: normal,
       signal: new AbortController().signal,
     })
-    expect(wsMutate.isError).toBe(true)
+    expect(aiMutate.isError).toBe(true)
 
     // diary-edit distinguishes missing expectedDate / expectedMoodLabel
     await store.applyLife(

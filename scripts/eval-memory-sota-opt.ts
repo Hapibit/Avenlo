@@ -11,7 +11,6 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { analyzeCausalBeliefRipple, applyCausalRipplesToBeliefs } from '../packages/avenlo/memory/src/causal-belief-ripple.ts'
 import { closeCoreDb, openCoreDb } from '../packages/avenlo/memory/src/core-db.ts'
 import {
   commitMemoryDocumentDiffInTx, loadCoreMemoryState, loadMemoryRecordById,
@@ -23,10 +22,9 @@ import { resolveMemoryConflict } from '../packages/avenlo/memory/src/memory-gove
 import { renderMemoryIndexBlock } from '../packages/avenlo/memory/src/memory-index-dir.ts'
 import { computeDecayedUtilityScore, rerankCandidatesWithMemrl } from '../packages/avenlo/memory/src/memrl-rerank.ts'
 import {
-  BLAME_WEIGHT_ADOPTED, BLAME_WEIGHT_INJECTED, CAUSAL_GENERIC_PASS_CREDIT, CAUSAL_VERIFIED_PASS_CREDIT,
+  BLAME_WEIGHT_ADOPTED, BLAME_WEIGHT_INJECTED, CAUSAL_VERIFIED_PASS_CREDIT,
   computeAdoptionBlameWeights, evaluateTurnCausalOutcome, isVerificationToolCall,
 } from '../packages/avenlo/memory/src/retrieval-harness.ts'
-import { MemoryRuntimeDb } from '../packages/avenlo/memory/src/runtime-db.ts'
 import { evaluateSlotFirewall, resolveActiveSlotProfile } from '../packages/avenlo/memory/src/slot-firewall.ts'
 import {
   appendBoundedContextEntry, renderCoreContextFromRecords, type ContextEntryItem,
@@ -230,41 +228,73 @@ export async function runScenario7(
       )
       const validEvolve = resolveMemoryConflict(presentRec, historicalRec, { hasExplicitTemporalEvolution: true })
       conflictGuardVerified = lowAuthAttempt.decision === 'authority_override'
-        && !lowAuthAttempt.triggerRipple
         && validEvolve.decision === 'auto_supersede_evolve'
         && validEvolve.evolutionPrimitive === 'evolve'
-        && validEvolve.triggerRipple
-
-      const rippleReport = analyzeCausalBeliefRipple(presentRec, historicalRec, loadedRecords)
-      const downstreamNode = rippleReport.affected.find(n => n.recordId === downstreamRec.id)
-      const beliefDeltas = applyCausalRipplesToBeliefs(rippleReport, loadedRecords, nowIso)
-      const downstreamDelta = beliefDeltas.find(d => d.recordId === downstreamRec.id)
-      rippleRefuted = downstreamNode !== undefined && downstreamNode.hopDistance === 1
-        && downstreamNode.classification === 'contradicted_consequence' && downstreamNode.confidence >= 0.85
-        && downstreamDelta !== undefined && downstreamDelta.confidence >= 0.85
-        && downstreamDelta.nextBelief.refutingEvidence >= 2.0 && downstreamDelta.nextBelief.confidence < 0.5
-
-      const scopeKey = `workspace:${String(wsId)}`
-      const alertId = `ripple_s7_${presentRec.id}`
-      const saved = store.getRuntimeDb().saveRippleAlerts(scopeKey, [{
-        id: alertId, sourceMemoryId: presentRec.id, targetMemoryId: downstreamRec.id, severity: 'high',
-        confidence: downstreamNode?.confidence ?? 0,
-        payloadJson: JSON.stringify(rippleReport.alert ?? { id: alertId }), createdAt: nowIso,
-      }])
-      store.close()
-      closeCoreDb(storeDir)
-
-      const reopenedRuntimeDb = new MemoryRuntimeDb(storeDir)
-      try {
-        const matched = reopenedRuntimeDb.loadRippleAlerts(scopeKey, 10).find(item => item.id === alertId)
-        ripplePersisted = saved && matched !== undefined && matched.sourceMemoryId === presentRec.id
-          && matched.targetMemoryId === downstreamRec.id && matched.confidence >= 0.85
-      } finally {
-        reopenedRuntimeDb.close()
-      }
     } finally {
       store.close()
       closeCoreDb(storeDir)
+    }
+
+    // Verify 1-hop derivedFrom stale_suspect propagation and persistence across reopen via real MemoryStore.correct()
+    const evolveDir = join(dir, 's7-evolve-store')
+    const evolveView: MemoryView = { sessionId, workspaceId: wsId }
+    const evolveSrc = { sessionId, seqs: [1], detail: 's7-evolve', nature: 'reported' as const }
+    const evolveStore = await MemoryStore.open(evolveDir)
+    let derivedId!: MemoryId
+    try {
+      const oldArch = (await evolveStore.remember({
+        category: 'user_fact',
+        text: '架构决策：后端服务采用 Flask Python 单体架构部署',
+        scope: wsScope,
+        source: evolveSrc,
+        domain: 'project',
+        kind: 'decision',
+        slotKey: 'project:architecture',
+      }, evolveView)).record
+      if (oldArch === undefined) throw new Error('S7 failed to seed oldArch')
+      const dep = (await evolveStore.remember({
+        category: 'user_fact',
+        text: '部署约定：生产启动命令沿用 Flask Gunicorn Worker 进程池与 WSGI 入口',
+        scope: wsScope,
+        source: evolveSrc,
+        domain: 'project',
+        kind: 'convention',
+        derivedFrom: [oldArch.id],
+      }, evolveView)).record
+      if (dep === undefined) throw new Error('S7 failed to seed derived downstream record')
+      derivedId = dep.id
+
+      await evolveStore.correct({
+        category: 'user_fact',
+        text: '架构决策：现在改用 Rust Axum 微服务架构替代 Flask 承担后端服务',
+        scope: wsScope,
+        source: evolveSrc,
+        domain: 'project',
+        kind: 'decision',
+        slotKey: 'project:architecture',
+        replaces: oldArch.id,
+      }, evolveView)
+
+      const staleAfter = evolveStore.ownerOverview('all', 0, 0, 0, 0, {
+        text: '', source: 'all', historyStatus: 'all',
+      })
+      rippleRefuted = evolveStore.get(derivedId) === undefined
+        && staleAfter.history.some(r => r.id === derivedId && (r.status === 'invalidated' || r.status === 'stale_suspect'))
+    } finally {
+      evolveStore.close()
+      closeCoreDb(evolveDir)
+    }
+
+    const reopenedEvolve = await MemoryStore.open(evolveDir)
+    try {
+      const staleReopened = reopenedEvolve.ownerOverview('all', 0, 0, 0, 0, {
+        text: '', source: 'all', historyStatus: 'all',
+      })
+      ripplePersisted = reopenedEvolve.get(derivedId) === undefined
+        && staleReopened.history.some(r => r.id === derivedId && (r.status === 'invalidated' || r.status === 'stale_suspect'))
+    } finally {
+      reopenedEvolve.close()
+      closeCoreDb(evolveDir)
     }
 
     const metrics: Scenario7Metrics = {
@@ -405,11 +435,9 @@ export async function runScenario8(
       failedVerificationStreakBefore: 0,
     })
     const verifiedCredit: number = CAUSAL_VERIFIED_PASS_CREDIT
-    const genericCredit: number = CAUSAL_GENERIC_PASS_CREDIT
     const creditGateOk = verifyIsVerif && !readIsVerif
       && verifiedTurn.kind === 'causal_verified_pass' && Math.abs(verifiedCredit - 0.8) < 1e-6
-      && readOnlyTurn.kind === 'causal_generic_pass'
-      && Math.abs(readOnlyTurn.creditDelta - genericCredit) < 1e-6 && Math.abs(genericCredit - 0.35) < 1e-6
+      && readOnlyTurn.kind === 'fallback_surface'
     const memrlVerified = singleMultiplyOk && staleDecayedBelowFresh && creditGateOk
 
     // 4. Scoped feedback firewall in Rust workspace + adoption-weighted blame (1.0 vs 0.25)

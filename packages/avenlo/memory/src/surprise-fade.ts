@@ -1,5 +1,5 @@
 /**
- * Nemori 惊奇度写入门控（Surprise Write Gate）与 FadeMem 差异化遗忘衰减（Differential Decay）。
+ * Nemori 惊奇度写入门控（Surprise Write Gate）与短期记忆衰退强度计算。
  * 高惊奇度优先识别显式更正、态度反转与全新事实；T0_OWNER 置顶记忆免疫衰减（1.0 永生）。
  */
 import { canonicalFact } from './evolution.ts'
@@ -298,12 +298,4 @@ export function computeFadeMemStrength(
 
   const raw = Math.max(floor, recencyDecay * 0.72 + frequencyBoost + semanticUtility)
   return Number(Math.min(0.99, Math.max(0, raw)).toFixed(4))
-}
-
-/** 供召回排序使用的有界轻量 FadeMem 平局打破加分（<= 0.02，绝不压倒强语义命中）。 */
-export function computeFadeMemTieBreakBonus(
-  record: Parameters<typeof computeFadeMemStrength>[0],
-  nowMs: number = Date.now(),
-): number {
-  return Number((computeFadeMemStrength(record, nowMs) * 0.02).toFixed(4))
 }

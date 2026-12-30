@@ -98,18 +98,9 @@ export const DEFAULT_MEMO_HARNESS_KNOBS: MemoHarnessKnobs = {
   lexicalNoiseRatio: 0.3, pprMinScore: 0.03, recommendedLimit: 5, listwiseTriggerCount: 2,
 }
 
-const MIN_LEXICAL_NOISE_RATIO = 0.2, MAX_LEXICAL_NOISE_RATIO = 0.48
-const MIN_PPR_SCORE = 0.02, MAX_PPR_SCORE = 0.06
-const MIN_RECOMMENDED_LIMIT = 3, MAX_RECOMMENDED_LIMIT = 5
-const MIN_LISTWISE_TRIGGER = 2, MAX_LISTWISE_TRIGGER = 5
-
 function round4(value: number): number { return Math.round(value * 10_000) / 10_000 }
 function clamp(value: number, min: number, max: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min
-}
-function nudgeToward(current: number, target: number, step: number): number {
-  if (Math.abs(target - current) <= step) return target
-  return current < target ? current + step : current - step
 }
 
 /**
@@ -145,18 +136,7 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
       readonly updatedAt?: unknown
     }
     if (doc.version !== 1) return defaultMemoHarnessState()
-    const parseKnobs = (raw: unknown): MemoHarnessKnobs => {
-      const obj = isPlainRecord(raw) ? raw : {}
-      const readNum = (key: string, fallback: number): number => {
-        const v = obj[key]; return typeof v === 'number' && Number.isFinite(v) ? v : fallback
-      }
-      return {
-        lexicalNoiseRatio: round4(clamp(readNum('lexicalNoiseRatio', DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio), MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO)),
-        pprMinScore: round4(clamp(readNum('pprMinScore', DEFAULT_MEMO_HARNESS_KNOBS.pprMinScore), MIN_PPR_SCORE, MAX_PPR_SCORE)),
-        recommendedLimit: Math.trunc(clamp(readNum('recommendedLimit', DEFAULT_MEMO_HARNESS_KNOBS.recommendedLimit), MIN_RECOMMENDED_LIMIT, MAX_RECOMMENDED_LIMIT)),
-        listwiseTriggerCount: Math.trunc(clamp(readNum('listwiseTriggerCount', DEFAULT_MEMO_HARNESS_KNOBS.listwiseTriggerCount), MIN_LISTWISE_TRIGGER, MAX_LISTWISE_TRIGGER)),
-      }
-    }
+    const parseKnobs = (): MemoHarnessKnobs => ({ ...DEFAULT_MEMO_HARNESS_KNOBS })
     const parseStats = (raw: unknown): MemoHarnessStats => {
       const obj = isPlainRecord(raw) ? raw : {}
       const readInt = (key: string): number => {
@@ -181,7 +161,7 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
     const domainKnobs = parseDomainMap(doc.domainKnobs, parseKnobs)
     const domainStats = parseDomainMap(doc.domainStats, parseStats)
     return {
-      version: 1, knobs: parseKnobs(doc.knobs), stats: parseStats(doc.stats),
+      version: 1, knobs: parseKnobs(), stats: parseStats(doc.stats),
       ...pickDefined({ domainKnobs, domainStats }), updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
     }
   } catch {
@@ -190,11 +170,9 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
 }
 
 function calibratePair(
-  currentKnobs: MemoHarnessKnobs,
   currentStats: MemoHarnessStats,
   kind: RetrievalFeedbackKind,
 ): { readonly knobs: MemoHarnessKnobs; readonly stats: MemoHarnessStats } {
-  let { lexicalNoiseRatio, pprMinScore, recommendedLimit, listwiseTriggerCount } = currentKnobs
   let { helpful, misses, noise, corrections } = currentStats
   let unadopted = currentStats.unadopted ?? 0
   let causalVerifiedPasses = currentStats.causalVerifiedPasses ?? 0
@@ -203,74 +181,39 @@ function calibratePair(
   switch (kind) {
     case 'miss_followup_search': {
       misses += 1
-      lexicalNoiseRatio = round4(clamp(lexicalNoiseRatio - 0.025, MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO))
-      pprMinScore = round4(clamp(pprMinScore - 0.003, MIN_PPR_SCORE, MAX_PPR_SCORE))
-      recommendedLimit = Math.min(MAX_RECOMMENDED_LIMIT, recommendedLimit + 1)
       break
     }
     case 'noise_dismissed': {
       noise += 1
-      lexicalNoiseRatio = round4(clamp(lexicalNoiseRatio + 0.03, MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO))
-      pprMinScore = round4(clamp(pprMinScore + 0.005, MIN_PPR_SCORE, MAX_PPR_SCORE))
-      if (noise >= helpful + 3) {
-        recommendedLimit = Math.max(MIN_RECOMMENDED_LIMIT, recommendedLimit - 1)
-      }
-      if (noise >= misses + 3) {
-        listwiseTriggerCount = Math.min(MAX_LISTWISE_TRIGGER, listwiseTriggerCount + 1)
-      }
       break
     }
     case 'correction_after_recall': {
       corrections += 1
-      lexicalNoiseRatio = round4(clamp(lexicalNoiseRatio + 0.02, MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO))
-      pprMinScore = round4(clamp(pprMinScore + 0.004, MIN_PPR_SCORE, MAX_PPR_SCORE))
-      listwiseTriggerCount = Math.max(MIN_LISTWISE_TRIGGER, listwiseTriggerCount - 1)
       break
     }
-    case 'hit_helpful': {
+    case 'hit_helpful':
+    case 'causal_generic_pass': {
       helpful += 1
-      lexicalNoiseRatio = round4(nudgeToward(lexicalNoiseRatio, DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio, 0.01))
-      pprMinScore = round4(nudgeToward(pprMinScore, DEFAULT_MEMO_HARNESS_KNOBS.pprMinScore, 0.002))
-      if (recommendedLimit < MAX_RECOMMENDED_LIMIT && helpful > noise) {
-        recommendedLimit += 1
-      }
       break
     }
     case 'hit_unadopted': {
       unadopted += 1
-      // Gently tighten noise threshold only when ignored recalls substantially outnumber adoptions.
-      if (unadopted >= helpful + 4) {
-        lexicalNoiseRatio = round4(clamp(lexicalNoiseRatio + 0.015, MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO))
-      }
       break
     }
     case 'causal_verified_pass': {
       helpful += 1
       causalVerifiedPasses += 1
-      lexicalNoiseRatio = round4(nudgeToward(lexicalNoiseRatio, DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio, 0.015))
-      pprMinScore = round4(nudgeToward(pprMinScore, DEFAULT_MEMO_HARNESS_KNOBS.pprMinScore, 0.002))
-      if (recommendedLimit < MAX_RECOMMENDED_LIMIT && helpful > noise) recommendedLimit += 1
-      break
-    }
-    case 'causal_generic_pass': {
-      helpful += 1
-      lexicalNoiseRatio = round4(nudgeToward(lexicalNoiseRatio, DEFAULT_MEMO_HARNESS_KNOBS.lexicalNoiseRatio, 0.008))
       break
     }
     case 'causal_regression': {
       noise += 1
       causalRegressions += 1
-      lexicalNoiseRatio = round4(clamp(lexicalNoiseRatio + 0.035, MIN_LEXICAL_NOISE_RATIO, MAX_LEXICAL_NOISE_RATIO))
-      pprMinScore = round4(clamp(pprMinScore + 0.005, MIN_PPR_SCORE, MAX_PPR_SCORE))
-      if (noise >= helpful + 2) {
-        recommendedLimit = Math.max(MIN_RECOMMENDED_LIMIT, recommendedLimit - 1)
-      }
       break
     }
   }
 
   return {
-    knobs: { lexicalNoiseRatio, pprMinScore, recommendedLimit, listwiseTriggerCount },
+    knobs: { ...DEFAULT_MEMO_HARNESS_KNOBS },
     stats: {
       helpful,
       misses,
@@ -286,8 +229,8 @@ function calibratePair(
 }
 
 /**
- * Deterministically update bounded retrieval knobs from one observed local feedback signal,
- * calibrating both global thresholds and per-domain thresholds when `event.domain` is present.
+ * Deterministically record one observed local feedback signal in MemoHarness global and per-domain stats
+ * while keeping retrieval knobs fixed at calibrated defaults (no uncalibrated threshold auto-nudging).
  * @param state - Current MemoHarness state.
  * @param event - Observed local retrieval feedback event.
  * @returns Updated MemoHarness state.
@@ -297,13 +240,12 @@ export function applyRetrievalFeedback(
   event: RetrievalFeedbackEvent,
 ): MemoHarnessState {
   const nowIso = event.at ?? new Date().toISOString()
-  const globalNext = calibratePair(state.knobs, state.stats, event.kind)
+  const globalNext = calibratePair(state.stats, event.kind)
   let nextDomainKnobs = state.domainKnobs
   let nextDomainStats = state.domainStats
   if (event.domain !== undefined) {
-    const prevDomainKnobs = state.domainKnobs?.[event.domain] ?? DEFAULT_MEMO_HARNESS_KNOBS
     const prevDomainStats = state.domainStats?.[event.domain] ?? { helpful: 0, misses: 0, noise: 0, corrections: 0 }
-    const domainNext = calibratePair(prevDomainKnobs, prevDomainStats, event.kind)
+    const domainNext = calibratePair(prevDomainStats, event.kind)
     nextDomainKnobs = { ...state.domainKnobs, [event.domain]: domainNext.knobs }
     nextDomainStats = { ...state.domainStats, [event.domain]: domainNext.stats }
   }
@@ -340,22 +282,16 @@ export function inferRecallQueryDomain(query: string): MemoryDomain | undefined 
 
 /**
  * Resolve effective retrieval knobs for an optional query domain.
- * Uses per-domain calibrated knobs once that domain has at least 3 feedback signals,
- * falling back to global knobs otherwise.
- * @param state - Current MemoHarness state.
- * @param domain - Optional inferred or explicit query domain.
- * @returns Bounded retrieval control knobs.
+ * Always returns the clean calibrated defaults so uncalibrated feedback cannot drift recall thresholds.
+ * @param _state - Current MemoHarness state (preserved for API compatibility).
+ * @param _domain - Optional inferred or explicit query domain (preserved for API compatibility).
+ * @returns Clean calibrated retrieval control knobs.
  */
 export function resolveHarnessKnobsForDomain(
-  state: MemoHarnessState,
-  domain?: MemoryDomain,
+  _state: MemoHarnessState,
+  _domain?: MemoryDomain,
 ): MemoHarnessKnobs {
-  if (domain === undefined) return state.knobs
-  const dStats = state.domainStats?.[domain]
-  const dKnobs = state.domainKnobs?.[domain]
-  if (dStats === undefined || dKnobs === undefined) return state.knobs
-  const observations = dStats.helpful + dStats.misses + dStats.noise + dStats.corrections + (dStats.unadopted ?? 0)
-  return observations >= 3 ? dKnobs : state.knobs
+  return { ...DEFAULT_MEMO_HARNESS_KNOBS }
 }
 
 /**
@@ -525,11 +461,16 @@ function isMemorySelfTool(name: string): boolean {
   return name.startsWith('avenlo_memory_') || name === 'avenlo_recent_note'
 }
 
-const NON_VERIFICATION_TOOL_NAMES = new Set([
+const READ_ONLY_TOOL_NAMES = new Set([
   'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'find_by_name',
-  'grep', 'grep_search', 'ripgrep', 'glob', 'edit', 'edit_file', 'replace_file_content',
-  'multi_replace_file_content', 'write', 'write_file', 'write_to_file', 'create_file', 'delete_file',
-  'apply_edits', 'web_fetch', 'web_search', 'search_web', 'read_url_content', 'send_message',
+  'grep', 'grep_search', 'ripgrep', 'glob', 'web_fetch', 'web_search', 'search_web', 'read_url_content',
+  'send_message', 'fast_batch_search', 'fast_quick_outline', 'fast_read_slices',
+])
+
+const NON_VERIFICATION_TOOL_NAMES = new Set([
+  ...READ_ONLY_TOOL_NAMES,
+  'edit', 'edit_file', 'replace_file_content', 'multi_replace_file_content',
+  'write', 'write_file', 'write_to_file', 'create_file', 'delete_file', 'apply_edits',
 ])
 
 const VERIFICATION_TOOL_NAME_RE = new RegExp(
@@ -629,18 +570,21 @@ export function computeAdoptionBlameWeights(
  * Pure turn-end causal outcome evaluator derived strictly from non-memory tool calls,
  * verification streaks, and turn completion reason (`completed` vs `error` / `aborted` / `max-tokens`).
  * Awards full `causal_verified_pass (+0.8)` strictly when `hasVerificationPass === true`; non-verification
- * successful turns receive modest `causal_generic_pass (+0.35)` so `read_file` cannot farm `+0.8`.
+ * `causal_generic_pass (+0.35)` requires at least one settled non-read-only substantive tool call so
+ * read-only turns (`read_file`, `grep`, `glob`, etc.) never receive fake causal credit.
  * @param input - Turn inputs including injected/adopted memory IDs, tool call outcomes, and prior streak.
  * @returns Deterministic {@link TurnCausalDecision} and updated `nextFailedVerificationStreak`.
  */
 export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDecision {
   const nonMemoryCalls = input.toolCalls.filter(call => !isMemorySelfTool(call.name))
   const errorCount = nonMemoryCalls.filter(call => call.isError).length
-  const successCount = nonMemoryCalls.filter(call => call.settled && !call.isError).length
   const verificationFailures = nonMemoryCalls.filter(call => call.isVerification && call.isError).length
   const hasVerificationPass = input.reasonKind === 'completed'
     && errorCount === 0
     && nonMemoryCalls.some(call => call.isVerification && call.settled && !call.isError)
+  const hasSubstantiveActionPass = nonMemoryCalls.some(
+    call => call.settled && !call.isError && !READ_ONLY_TOOL_NAMES.has(call.name.trim().toLowerCase()),
+  )
   const streakBefore = Math.max(
     0, Math.trunc(Number.isFinite(input.failedVerificationStreakBefore) ? input.failedVerificationStreakBefore : 0),
   )
@@ -672,9 +616,8 @@ export function evaluateTurnCausalOutcome(input: TurnCausalInput): TurnCausalDec
   if (
     input.reasonKind === 'completed'
     && !hasVerificationPass
-    && nonMemoryCalls.length >= 1
+    && hasSubstantiveActionPass
     && errorCount === 0
-    && successCount >= 1
     && nonPinnedAdopted.length > 0
   ) {
     return {

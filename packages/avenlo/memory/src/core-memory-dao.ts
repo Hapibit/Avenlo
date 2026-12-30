@@ -478,17 +478,49 @@ export function readCoreMemoryWatermarks(
   }, fallback)
 }
 
-/** 单行增量 UPSERT 记忆记录（填充索引列 `fact_id` 并精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器）。 */
-export function upsertMemoryRecordInTx(prepare: (sql: string) => StatementSync, row: MemoryRecord): void {
+function resolveContentUpdatedAt(row: MemoryRecord): string {
+  let latest = row.createdAt
+  const consider = (ts: string | undefined): void => {
+    if (ts !== undefined && ts.length > 0 && ts > latest) latest = ts
+  }
+  consider(row.supersededAt)
+  consider(row.validTo)
+  consider(row.beliefState?.updatedAt)
+  consider(row.fsrs?.lastReviewedAt)
+  return latest
+}
+
+/** 单行增量 UPSERT 记忆记录（填充索引列 `fact_id` 并精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器；被动召回用量写回不污染 `updated_at`）。 */
+export function upsertMemoryRecordInTx(
+  prepare: (sql: string) => StatementSync,
+  row: MemoryRecord,
+  options?: { readonly preserveUpdatedAt?: boolean },
+): void {
+  const initialUpdatedAt = resolveContentUpdatedAt(row)
+  if (options?.preserveUpdatedAt === true) {
+    prepare(`INSERT INTO memories (
+      id, fact_id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      fact_id=excluded.fact_id, status=excluded.status, category=excluded.category, kind=excluded.kind,
+      scope_kind=excluded.scope_kind, scope_id=excluded.scope_id, text=excluded.text, serial_no=excluded.serial_no,
+      valid_from=excluded.valid_from, valid_to=excluded.valid_to, payload_json=excluded.payload_json`).run(
+      row.id, row.factId, row.status, row.category, row.kind ?? 'profile', row.scope.kind, scopeIdOf(row), row.text,
+      row.serialNo ?? null, row.validFrom ?? null, row.validTo ?? null, initialUpdatedAt, JSON.stringify(row),
+    )
+    return
+  }
+  const nowIso = new Date().toISOString()
   prepare(`INSERT INTO memories (
     id, fact_id, status, category, kind, scope_kind, scope_id, text, serial_no, valid_from, valid_to, updated_at, payload_json
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(id) DO UPDATE SET
     fact_id=excluded.fact_id, status=excluded.status, category=excluded.category, kind=excluded.kind,
     scope_kind=excluded.scope_kind, scope_id=excluded.scope_id, text=excluded.text, serial_no=excluded.serial_no,
-    valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at, payload_json=excluded.payload_json`).run(
+    valid_from=excluded.valid_from, valid_to=excluded.valid_to,
+    updated_at=MAX(memories.updated_at, excluded.updated_at, ?), payload_json=excluded.payload_json`).run(
     row.id, row.factId, row.status, row.category, row.kind ?? 'profile', row.scope.kind, scopeIdOf(row), row.text,
-    row.serialNo ?? null, row.validFrom ?? null, row.validTo ?? null, row.lastUsedAt || row.createdAt, JSON.stringify(row),
+    row.serialNo ?? null, row.validFrom ?? null, row.validTo ?? null, initialUpdatedAt, JSON.stringify(row), nowIso,
   )
 }
 
@@ -680,11 +712,25 @@ export function commitMemoryDocumentDiffInTx(
   options?: CommitMemoryDocumentDiffOptions,
 ): { readonly writtenRows: number; readonly docRev: number } {
   let writtenRows = 0
+  let lazyBeforeMap: ReadonlyMap<MemoryId, MemoryRecord> | undefined = options?.beforeById
+  const lookupBefore = (id: MemoryId): MemoryRecord | undefined => {
+    if (lazyBeforeMap === undefined) {
+      const built = new Map<MemoryId, MemoryRecord>()
+      for (const item of before.records) built.set(item.id, item)
+      lazyBeforeMap = built
+    }
+    return lazyBeforeMap.get(id)
+  }
+  const upsertRespectingContent = (row: MemoryRecord): void => {
+    const prev = lookupBefore(row.id)
+    const preserveUpdatedAt = prev !== undefined && sameMemoryRecordContent(prev, row)
+    upsertMemoryRecordInTx(prepare, row, preserveUpdatedAt ? { preserveUpdatedAt: true } : undefined)
+  }
   if (options?.dirtyRecordIds !== undefined) {
     if (options.dirtyRecordIds.size > 0) {
       for (const row of next.records) {
         if (options.dirtyRecordIds.has(row.id)) {
-          upsertMemoryRecordInTx(prepare, row)
+          upsertRespectingContent(row)
           writtenRows += 1
         }
       }
@@ -701,7 +747,7 @@ export function commitMemoryDocumentDiffInTx(
     writtenRows += diffAndSyncKeyedTable({
       before: before.records,
       next: next.records,
-      upsert: (row) => { upsertMemoryRecordInTx(prepare, row) },
+      upsert: upsertRespectingContent,
       remove: (id) => { deleteMemory.run(id) },
     })
   }
@@ -784,13 +830,15 @@ export function upsertPreferenceInTx(prepare: (sql: string) => StatementSync, pr
   return bumpMemoryDocRevInTx(prepare)
 }
 
-/** 在已有 `BEGIN IMMEDIATE` 事务内仅更新指定记忆记录的使用统计列与载荷（供脏用量回写）。 */
+/** 在已有 `BEGIN IMMEDIATE` 事务内仅更新指定记忆记录的使用统计列与载荷（供脏用量回写，不改写 `updated_at`）。 */
 export function updateMemoryRecordsUsageInTx(
   prepare: (sql: string) => StatementSync,
   records: readonly MemoryRecord[],
   updatedIds: ReadonlySet<MemoryId>,
 ): number {
   if (updatedIds.size === 0) return readMemoryDocRevFromStmt(prepare)
-  for (const row of records) { if (updatedIds.has(row.id)) upsertMemoryRecordInTx(prepare, row) }
+  for (const row of records) {
+    if (updatedIds.has(row.id)) upsertMemoryRecordInTx(prepare, row, { preserveUpdatedAt: true })
+  }
   return bumpMemoryDocRevInTx(prepare)
 }

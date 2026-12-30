@@ -23,7 +23,6 @@ import {
 import {
   BLAME_WEIGHT_ADOPTED,
   BLAME_WEIGHT_INJECTED,
-  CAUSAL_GENERIC_PASS_CREDIT,
   computeAdoptionBlameWeights,
   evaluateTurnCausalOutcome,
   SILENT_COMPLIANCE_SOFT_FLOOR,
@@ -35,7 +34,6 @@ import {
   WorkspaceManifestCache,
 } from '../src/slot-firewall.ts'
 import {
-  CAUSAL_GENERIC_PASS_DELTA,
   CAUSAL_REGRESSION_DELTA,
   CAUSAL_VERIFIED_PASS_DELTA,
   MemoryUsageTracker,
@@ -262,13 +260,13 @@ describe('Directive Shield, A-MAC Admission, MemRL Rerank, Scoped Firewall & Bla
     expect(isSilentComplianceBehavioralRecord({ reusableKind: 'preference', text: 'I prefer dark roast coffee beans' })).toBe(false)
   })
 
-  it('awards +0.8 ONLY on hasVerificationPass vs +0.35 on read_file-only turns, with 1.0/0.25 blame, -1.0 floor & 30d decay', async () => {
+  it('awards +0.8 ONLY on hasVerificationPass (no fake generic credit on read_file-only turns), with 1.0/0.25 blame, -1.0 floor & 30d decay', async () => {
     const idAdopted = memoryId('rec-adopted')
     const idInjected = memoryId('rec-injected')
     const idSilent = memoryId('rec-silent')
     const pinned = new Set<MemoryId>()
 
-    // 1. read_file-only successful turn -> causal_generic_pass (+0.35), NEVER causal_verified_pass (+0.8)
+    // 1. read_file-only successful turn -> fallback_surface, NEVER causal_verified_pass (+0.8) or fake generic credit
     const readOnlyDecision = evaluateTurnCausalOutcome({
       sessionId: 's-r4',
       turn: 1,
@@ -283,14 +281,11 @@ describe('Directive Shield, A-MAC Admission, MemRL Rerank, Scoped Firewall & Bla
       failedVerificationStreakBefore: 1,
     })
     expect(readOnlyDecision).toEqual({
-      kind: 'causal_generic_pass',
-      positiveIds: [idAdopted],
+      kind: 'fallback_surface',
+      helpfulIds: [idAdopted],
       unadoptedIds: [],
-      creditDelta: CAUSAL_GENERIC_PASS_CREDIT,
       nextFailedVerificationStreak: 1,
     })
-    expect(CAUSAL_GENERIC_PASS_CREDIT).toBe(0.35)
-    expect(CAUSAL_GENERIC_PASS_DELTA).toBe(0.35)
 
     // 2. Explicit verification tool pass -> causal_verified_pass (+0.8)
     const verifiedDecision = evaluateTurnCausalOutcome({
@@ -315,15 +310,12 @@ describe('Directive Shield, A-MAC Admission, MemRL Rerank, Scoped Firewall & Bla
     expect(BLAME_WEIGHT_ADOPTED).toBe(1.0)
     expect(BLAME_WEIGHT_INJECTED).toBe(0.25)
 
-    // 4. MemoryUsageTracker applies +0.35 vs +0.8, 1.0 vs 0.25 blame, -1.0 soft floor, and 30d decay
+    // 4. MemoryUsageTracker applies +0.8 verified pass, 1.0 vs 0.25 blame, -1.0 soft floor, and 30d decay
     const dir = await makeTempDir('avenlo-r4-usage-')
     const runtimeDb = new MemoryRuntimeDb(dir)
     const tracker = new MemoryUsageTracker()
     const t0Iso = '2026-01-01T00:00:00.000Z'
     const t0Ms = Date.parse(t0Iso)
-
-    tracker.recordRetrievalFeedback(runtimeDb, { kind: 'causal_generic_pass', recordIds: [idInjected], at: t0Iso })
-    expect(tracker.utilityScoreOf(idInjected, t0Ms)).toBe(CAUSAL_GENERIC_PASS_DELTA)
 
     tracker.recordRetrievalFeedback(runtimeDb, { kind: 'causal_verified_pass', recordIds: [idAdopted], at: t0Iso })
     expect(tracker.utilityScoreOf(idAdopted, t0Ms)).toBe(CAUSAL_VERIFIED_PASS_DELTA)
@@ -340,7 +332,7 @@ describe('Directive Shield, A-MAC Admission, MemRL Rerank, Scoped Firewall & Bla
     })
     expect(tracker.utilityScoreOf(idAdopted, t0Ms)).toBeCloseTo(CAUSAL_VERIFIED_PASS_DELTA + CAUSAL_REGRESSION_DELTA, 4)
     expect(tracker.utilityScoreOf(idInjected, t0Ms)).toBeCloseTo(
-      CAUSAL_GENERIC_PASS_DELTA + CAUSAL_REGRESSION_DELTA * 0.25,
+      CAUSAL_REGRESSION_DELTA * 0.25,
       4,
     )
 

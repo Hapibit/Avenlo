@@ -372,7 +372,6 @@ export function recallOwnerGlobalMemories(
     ? new Set(options.excludeIds)
     : undefined
   const excludeQqBridged = options?.excludeQqBridged === true
-  const hasExclusions = excludeQqBridged || excludeIdSet !== undefined
   const out: OwnerGlobalRecallItem[] = []
   const seen = new Set<string>()
   const isIncluded = (record: MemoryRecord): boolean => {
@@ -389,16 +388,15 @@ export function recallOwnerGlobalMemories(
     out.push({ id, category: record.category, text: record.text })
   }
   if (trimmed.length > 0) {
-    const searchLimit = hasExclusions ? 20 : Math.min(20, cap * 4)
+    const searchLimit = 20
     for (const record of store.search(trimmed, undefined, searchLimit, undefined)) {
       pushEligible(record)
       if (out.length >= cap) return out
     }
   }
   if (out.length < cap) {
-    const priorityLimit = hasExclusions ? Number.MAX_SAFE_INTEGER : cap * 4
-    const prioritized = store.listApprovedByPriority(undefined, priorityLimit)
-    if (trimmed.length > 0 && hasExclusions) {
+    const prioritized = store.listApprovedByPriority(undefined, Number.MAX_SAFE_INTEGER)
+    if (trimmed.length > 0) {
       const terms = extractOwnerRecallQueryTerms(trimmed)
       if (terms.length > 0) {
         const matched: { readonly record: MemoryRecord; readonly score: number; readonly rank: number }[] = []

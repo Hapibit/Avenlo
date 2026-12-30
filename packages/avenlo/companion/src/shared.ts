@@ -5,11 +5,7 @@ import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEff
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { checkNoCredentialRetention } from './growth-retention.ts'
 import type { LifeCommand } from './life.ts'
-import {
-  readDebugLogger,
-  readMemoryContextService,
-  type OptionalServiceReader,
-} from './service-contracts.ts'
+import type { OptionalServiceReader } from './service-contracts.ts'
 
 import {
   fnv1aHash,
@@ -99,7 +95,7 @@ export function isCompanionLifeVisible(
     || visibility === 'companion-role'
 }
 
-/** QQ 主人私聊、电脑桌面主对话、桌宠自由聊与非隔离语音通话跨端同步承诺的来源与历史会话标识常量。 */
+/** QQ 主人私聊、电脑桌面主对话、桌宠自由聊与语音通话跨端同步承诺的来源与历史会话标识常量。 */
 export const QQ_OWNER_PROMISE_SOURCE = 'qq_owner_dm'
 export const QQ_OWNER_LEGACY_CONVERSATION = 'avenlo-qq:owner_main'
 export const DESKTOP_OWNER_PROMISE_SOURCE = 'desktop_owner_chat'
@@ -118,7 +114,7 @@ export function isGlobalOwnerCrossSurfacePromiseSource(source: string | undefine
   return source !== undefined && GLOBAL_OWNER_CROSS_SURFACE_SOURCES.has(source)
 }
 
-/** 判断承诺条目是否属于跨端全端可见的主人约定（覆盖 QQ 主人私聊、桌面主对话、桌宠自由聊、非隔离语音通话及旧库遗留行）。 */
+/** 判断承诺条目是否属于跨端全端可见的主人约定（覆盖 QQ 主人私聊、桌面主对话、桌宠自由聊、语音通话及旧库遗留行）。 */
 export function isGlobalOwnerCrossSurfacePromise(
   item: { readonly source?: string; readonly conversation?: string },
 ): boolean {
@@ -274,48 +270,6 @@ export const pickLowReasoningEffort: ConfigureCall = (
   return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
 }
 
-/** 会话记忆隐私滤镜枚举切片（未安装记忆插件时默认 `'full'`）。 */
-export type CompanionMemoryLens = 'full' | 'workspace' | 'incognito'
-
-/** 判断当前会话隐私滤镜是否需要屏蔽跨会话个人成长、主观洞察、到期约定与跨会话生活记录（`'incognito'` 与 `'workspace'` 均隔离）。 */
-export function isPersonalHistoryIsolatedLens(lens: CompanionMemoryLens): boolean {
-  return lens === 'incognito' || lens === 'workspace'
-}
-
-function logCompanionLensDebug(ctx: OptionalServiceLookup, message: string, error: unknown): void {
-  const logger = readDebugLogger(ctx)
-  if (logger === undefined) return
-  try {
-    logger.debug(message, error)
-  } catch (logErr: unknown) {
-    console.warn(message, error, logErr)
-  }
-}
-
-/**
- * 读取指定会话当前的记忆隐私滤镜；记忆服务未挂载时回退 `'full'`，
- * 已挂载但返回值异常或属性访问/方法调用抛错时按 Fail-Closed 降级为 `'incognito'`。
- */
-export function readMemorySessionLens(ctx: OptionalServiceLookup | undefined, sessionId: string): CompanionMemoryLens {
-  if (ctx === undefined) return 'full'
-  let service: ReturnType<typeof readMemoryContextService>
-  try {
-    service = readMemoryContextService(ctx)
-  } catch (lookupError: unknown) {
-    logCompanionLensDebug(ctx, 'companion: avenloMemoryContext lookup degraded to full: %s', lookupError)
-    return 'full'
-  }
-  if (service === undefined) return 'full'
-  try {
-    if (typeof service.getSessionLens !== 'function') return 'full'
-    const lens: unknown = service.getSessionLens(sessionId)
-    return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'incognito'
-  } catch (lensError: unknown) {
-    logCompanionLensDebug(ctx, 'companion: getSessionLens threw, failing closed to incognito: %s', lensError)
-    return 'incognito'
-  }
-}
-
 export function isAbortSignalLike(value: unknown): value is AbortSignal {
   return typeof value === 'object' && value !== null && 'aborted' in value && typeof value.aborted === 'boolean'
 }
@@ -357,9 +311,7 @@ export function isLiveRootAgent(ctx: Context | undefined, agent: Agent | undefin
 }
 
 export function findIdleRootAgent(ctx: Context | undefined): Agent | undefined {
-  return listLiveRootAgents(ctx).find(candidate =>
-    candidate.status === 'idle'
-    && readMemorySessionLens(ctx, candidate.session.id) !== 'incognito')
+  return listLiveRootAgents(ctx).find(candidate => candidate.status === 'idle')
 }
 
 export function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): string | undefined {

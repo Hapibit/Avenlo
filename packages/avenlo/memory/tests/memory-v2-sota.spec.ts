@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { buildEmergentScenes, deriveMemoryScene } from '../src/emergent-scenes.ts'
 import { closeEpisodicTimelineDb, EpisodicTimelineStore, isRecordValidBiTemporal } from '../src/episodic-timeline.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { computeFadeMemStrength, scoreMemorySurprise, shouldPrioritizeMemoryWrite } from '../src/surprise-fade.ts'
@@ -49,50 +48,6 @@ function makeRecord(id: string, text: string, overrides: Partial<MemoryRecord> =
 }
 
 describe('Memory 2.0/3.0 SOTA Core Capabilities', () => {
-  it('clusters memories into natural Emergent MemScenes without forcing rigid study/work buckets', async () => {
-    const dir = await makeTempDir()
-    const store = await MemoryStore.open(dir)
-    cleanups.push(async () => { store.close() })
-
-    const view = { sessionId: SessionId('scene-s1') }
-    await store.remember({
-      category: 'user_fact',
-      text: '对花生和腰果严重过敏，外食必须避开',
-      topic: '饮食健康',
-      tags: ['过敏', '忌口'],
-      source: { sessionId: view.sessionId, seqs: [1], detail: 'user', nature: 'reported' },
-    }, view)
-    await store.remember({
-      category: 'user_fact',
-      text: '每天早上习惯喝冰美式不加糖',
-      topic: '饮食健康',
-      tags: ['咖啡', '习惯'],
-      source: { sessionId: view.sessionId, seqs: [2], detail: 'user', nature: 'reported' },
-    }, view)
-    await store.remember({
-      category: 'user_fact',
-      text: '前端仓库构建统一用 pnpm exec tsc 检查类型',
-      topic: 'TypeScript 工程',
-      tags: ['pnpm', 'typescript'],
-      source: { sessionId: view.sessionId, seqs: [3], detail: 'user', nature: 'reported' },
-    }, view)
-
-    const records = store.listApproved(view)
-    const scenes = buildEmergentScenes(records)
-    expect(scenes.length).toBeGreaterThanOrEqual(2)
-    expect(scenes.some(s => s.label === '饮食健康' && s.count === 2)).toBe(true)
-    expect(scenes.some(s => s.label === 'daily' || s.label === 'project' || s.label === 'study')).toBe(false)
-
-    const dietScene = scenes.find(s => s.label === '饮食健康')
-    expect(dietScene).toBeDefined()
-    const filteredOverview = store.ownerOverview('all', 0, 0, 0, 0, {
-      text: '', source: 'all', ...(dietScene ? { scene: dietScene.id } : {}),
-    })
-    expect(filteredOverview.emergentScenes?.length).toBeGreaterThanOrEqual(2)
-    expect(filteredOverview.approved).toHaveLength(2)
-    expect(deriveMemoryScene(makeRecord('x', '猫咪小橘喜欢吃三文鱼冻干')).label).not.toBe('daily')
-  })
-
   it('enforces true bi-temporal point-in-time queries (eventAt vs asOf) and persists SQLite episodic timeline cleanly', async () => {
     const dir = await makeTempDir()
     const beijing = makeRecord('m-bj', '用户常驻北京工作', {
@@ -269,7 +224,7 @@ describe('Memory 2.0/3.0 SOTA Core Capabilities', () => {
     expect(generalCodingEval.status).toBe('GROUNDED_HIGH')
   })
 
-  it('automatically records supersededAt, episodic supersession logs, and causal rippleAlerts in store lifecycle', async () => {
+  it('automatically records supersededAt and episodic supersession logs in store lifecycle', async () => {
     const dir = await makeTempDir()
     const store = await MemoryStore.open(dir)
     cleanups.push(async () => { store.close() })
@@ -299,12 +254,6 @@ describe('Memory 2.0/3.0 SOTA Core Capabilities', () => {
     const oldEntry = history.find(r => r.id === oldId)
     expect(oldEntry?.status).toBe('superseded')
     expect(oldEntry?.supersededAt).toBeDefined()
-
-    const health = store.inspectHealth(view)
-    expect(health.rippleAlerts?.some(a => a.proposals.some(p => p.targetText.includes('三里屯')))).toBe(true)
-
-    const overview = store.ownerOverview('all', 0, 0, 0, 0)
-    expect(overview.rippleAlerts?.length).toBeGreaterThanOrEqual(1)
     expect(store.v3.queryEpisodes({ kind: 'supersession' }).length).toBeGreaterThanOrEqual(1)
   })
 })

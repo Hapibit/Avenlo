@@ -461,7 +461,7 @@ export class AttentionArbiter implements AttentionArbiterService {
     return this.evaluateAmbientGate(category, nowMs, options).allowed
   }
 
-  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、无痕、推理模型与日预算超限，通过时原子预占额度）。 */
+  /** 后台静默 LLM 许可硬门控（拦截 L0 心流、DND/通话、静默、推理模型与日预算超限，通过时原子预占额度）。 */
   acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision {
     const nowMs = request.nowMs ?? this.now()
     this.refreshBackgroundDay(nowMs)
@@ -476,7 +476,6 @@ export class AttentionArbiter implements AttentionArbiterService {
       allowed: false, reason, focusLevel, remainingCalls, remainingTokens,
     })
 
-    if (request.lens === 'incognito') return deny('incognito_lens')
     if (this.isEffectivelyPanicSilent() || this.isSilentFn()) return deny('silent_mode')
     if (request.ignoreFocusLevel !== true) {
       if (focusLevel === 'DND_OR_CALL') return deny('dnd_or_call')

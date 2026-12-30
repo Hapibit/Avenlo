@@ -759,7 +759,20 @@ export function createBrowserPetCarrier(options?: BrowserPetCarrierOptions): Bro
 
     const stageFx = createWebPetStageFx()
     const slot: PetSlot = Object.assign(state, { bubbleCtrl, panelCtrl, voicePack, reactions, stageFx })
-    slot.onClipRecover = () => { if (!disposed && slot.visible) { playBaseLoop(slot); motion.armIdleLoop(slot) } }
+    let recoveringClip = false
+    slot.onClipRecover = () => {
+      if (disposed || !slot.visible || recoveringClip) return
+      recoveringClip = true
+      try {
+        const idleName = slot.active?.idleName
+        if (idleName !== undefined && slot.active?.assets.has(idleName) === true) {
+          playClip(slot, idleName, true)
+        }
+        motion.armIdleLoop(slot)
+      } finally {
+        recoveringClip = false
+      }
+    }
     panelCtrl.dock.addEventListener('pointerdown', () => {
       if (state.clickSound) {
         voicePack.unlock()

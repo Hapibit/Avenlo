@@ -47,6 +47,7 @@ export interface PetDocumentInteractionHooks {
   menuResetHome: () => void
   menuToggleCall: () => void
   cancelTransientOverlay: (includePanel?: boolean) => void
+  cancelDrag: () => void
   releaseInput: (preserveDockDelay?: boolean) => void
   syncBubbleHover: () => void
 }
@@ -1101,6 +1102,7 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     motionRunner.finishDrag(s, cancelled, () => { session.dragPointer = undefined })
   }
   const cancelRelease = (): void => { if (valid() && state.current) finishDrag(state.current, true) }
+  hooks.cancelDrag = cancelRelease
   const startVoiceCall = (): void => {
     if (!valid()) return
     audioCtrl.stopVoice(); closeComposer(); menuCtrl.closeMenu(); state.callRequested = true

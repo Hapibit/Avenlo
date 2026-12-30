@@ -2,14 +2,14 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { consolidateEpisodicCluster } from './associative-consolidation.ts'
 import { refuseDeniedWrite } from './authority.ts'
 import { hasEquivalentPendingMergeDraft } from './dream-hygiene.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
 import { computeEpisodicEntityKeyHashes, type EpisodicTombstonePurgeCriteria } from './episodic-timeline.ts'
 import { canonicalFact, contentRevision, needsSensitiveConfirmation, refuseSecrets, sameFact, visible as inScope } from './evolution.ts'
-import { extractDeterministicSlotKey } from './fsrs.ts'
+import { extractDeterministicSlotKey } from './slots.ts'
 import { errorMessage, isPlainRecord, pickDefined } from './internal-helpers.ts'
 import { scopeKeyOf } from './ops-log.ts'
 import type { SubagentProposalRecord } from './runtime-db.ts'
@@ -482,18 +482,27 @@ export function collectEpisodicConsolidationProposals(params: {
     const activeIds = new Set(group.map(r => r.id))
     for (const cluster of consolidateEpisodicCluster(group)) {
       if (proposals.length >= maxDrafts || cluster.mergedCount < 2) continue
-      const memberIds = cluster.sourceIds.filter(id => activeIds.has(id)), text = cluster.canonicalText.trim()
+      const memberIds = cluster.memberIds.filter(id => activeIds.has(id)), text = cluster.canonicalText.trim()
       if (memberIds.length < 2 || hasEquivalentPendingMergeDraft(document.drafts, memberIds) || text.length < 4) continue
       if (isTombstoned(text, cluster.representative.scope)) continue
       try { refuseSecrets(text) } catch (error: unknown) {
         if (error instanceof TypeError || error instanceof ReferenceError) throw error
         continue
       }
+      const originIds = cluster.sourceIds.length > 0 ? [...cluster.sourceIds] : memberIds
       proposals.push({
         category: cluster.representative.category, text, scope: { ...cluster.representative.scope },
-        merge: memberIds, sourceIds: memberIds, trustTier: 'T2_CONSOLIDATED',
+        merge: memberIds, sourceIds: originIds, trustTier: 'T2_CONSOLIDATED',
         ...pickDefined({ domain: cluster.representative.domain, kind: cluster.representative.kind, topic: cluster.representative.topic }),
-        source: { kind: 'owner-ui', operationId: randomUUID(), detail: '空闲情景聚类自动合并草稿', nature: 'reported' },
+        source: {
+          kind: 'session',
+          sessionId: cluster.representative.scope.kind === 'session'
+            ? cluster.representative.scope.sessionId
+            : SessionId('dream-hygiene'),
+          seqs: [],
+          detail: '空闲情景聚类自动合并草稿',
+          nature: 'observed',
+        },
       })
     }
   }

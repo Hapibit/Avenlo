@@ -63,6 +63,10 @@ export type DesktopPetHudMessage =
     readonly generation: number
     readonly passive: boolean
   }
+  | {
+    readonly type: 'drag-cancel'
+    readonly generation: number
+  }
 
 /** 文档内的媒体超时与可替换播放器；不改变 Host 或原生桥接口。 */
 export interface PetDocumentOptions {

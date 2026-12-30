@@ -7,13 +7,12 @@ import { checkNoCredentialRetention, checkRetentionConsent } from './growth-rete
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel } from './context.ts'
 import type { LifeReadQuery } from './context.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
-import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { calendarDate } from './life.ts'
 import type { LifeCommand, LifeOverview } from './life.ts'
 import type { CompanionStore } from './store.ts'
 import { renderCompanionBodyOutput, renderCompanionLifeOutput } from './tool-render.ts'
-import type { BodyActionOutcome, BodyOverview } from './types.ts'
+import type { BodyActionOutcome } from './types.ts'
 import {
   assertNotInPlanMode,
   collectLifeCommandTexts,
@@ -536,28 +535,7 @@ export function registerLifestyleTools(
         })
         const sessionId = agent.session.id
         const rawOverview = store.lifeOverview(lifeReadAnchor(day, query))
-        const sessionLens = readMemorySessionLens(owner, sessionId)
-        const isIsolated = isPersonalHistoryIsolatedLens(sessionLens)
-        const isIncognito = sessionLens === 'incognito'
-        const scopedOverview: LifeOverview = isIsolated
-          ? {
-            ...rawOverview,
-            diary: rawOverview.diary.filter(row => row.source === sessionId),
-            reviews: rawOverview.reviews.filter(row => row.meta['source'] === sessionId),
-            promises: rawOverview.promises.filter(row => row.source === sessionId && row.conversation === sessionId),
-            ...(isIncognito
-              ? {
-                schedule: rawOverview.schedule.source === sessionId
-                  ? rawOverview.schedule
-                  : { ...rawOverview.schedule, note: '', blocks: [] },
-                today: rawOverview.today?.source === sessionId ? rawOverview.today : null,
-                tomorrow: rawOverview.tomorrow?.source === sessionId ? rawOverview.tomorrow : null,
-                history: rawOverview.history.filter(plan => plan.source === sessionId),
-              }
-              : {}),
-          }
-          : rawOverview
-        return { result: JSON.stringify(projectLifeForModel(scopedOverview, sessionId, day, query)) }
+        return { result: JSON.stringify(projectLifeForModel(rawOverview, sessionId, day, query)) }
       }
       assertNotInPlanMode(owner, agent, 'life')
       const action: unknown = rawArgs.action
@@ -567,7 +545,6 @@ export function registerLifestyleTools(
       const command = commandFromModel(required(rawArgs.command, 'command'))
       if (!isEnabled(command, store.lifeOverview(day).settings)) throw new Error('companion life: this feature is disabled by the owner')
       const sessionId = agent.session.id
-      const isIsolated = isPersonalHistoryIsolatedLens(readMemorySessionLens(owner, sessionId))
       const source = await inspectCompanionSession(agent, signal, (events) => {
         const evidence = sourceForTurn(agent, events, exec.rootCallId)
         const candidates = collectLifeCommandTexts(command)
@@ -589,7 +566,7 @@ export function registerLifestyleTools(
         await store.applyLife(command, {
           human: false,
           sessionId,
-          ...(isIsolated ? { isolatedRoot: true } : (requestId === undefined ? { verifiedNonIsolatedRoot: true } : {})),
+          ...(requestId === undefined ? { verifiedNonIsolatedRoot: true } : {}),
           ...pickDefined({ turn: source.turn }),
           ...approval,
         }, signal)
@@ -622,7 +599,7 @@ export function registerLifestyleTools(
           ?? entries.findLast(entry =>
             entry.status === 'pending'
             && entry.text === trimmedText
-            && (isIsolated ? entry.conversation === sessionId : (entry.conversation === '' || entry.source === sessionId)))
+            && (entry.conversation === '' || entry.source === sessionId))
         )?.id
       }
       publish()
@@ -666,14 +643,10 @@ export function registerLifestyleTools(
         outcome = await store.actBody(args.action, before.day, signal, agent.session.id)
         publish()
       }
-      const isIncognito = readMemorySessionLens(owner, agent.session.id) === 'incognito'
-      const sanitizeBodyView = (view: BodyOverview): BodyOverview => isIncognito
-        ? { ...view, config: { ...view.config, note: '', alwaysPrompt: '', extraPrompt: '' } }
-        : view
       const result = args.action === 'get' ? before : capture()
       return {
         result: JSON.stringify({
-          ...projectBodyForModel(sanitizeBodyView(result.view), result.capturedAt),
+          ...projectBodyForModel(result.view, result.capturedAt),
           ...pickDefined({ saved: args.action === 'get' ? undefined : true, outcome }),
         }),
       }

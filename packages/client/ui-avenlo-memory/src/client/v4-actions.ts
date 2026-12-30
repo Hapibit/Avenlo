@@ -128,7 +128,7 @@ export function bindOwnerCorrectWithIntent(
 }
 
 /**
- * Bind Memory 4.0 prospective-snooze, causal-ripple dismiss, graph snapshot loader,
+ * Bind Memory 4.0 prospective-snooze, graph snapshot loader,
  * 4-level conflict resolution, and intent-aware correction remotes.
  * @param memoryRemote - Memory Remote service proxy.
  * @param sessionId - Optional active session id; omitted in owner full-page views.
@@ -144,7 +144,6 @@ export function bindMemoryV4EntryActions(
   | 'resolveProspectiveTrigger'
   | 'snoozeProspectiveTrigger'
   | 'removeProspectiveTrigger'
-  | 'dismissRippleAlert'
   | 'resolveConflictPair'
   | 'loadGraphRecords'
   | 'correctWithIntent'
@@ -163,8 +162,6 @@ export function bindMemoryV4EntryActions(
       callOptionalMethod<ProspectiveTriggerItem | undefined>(memoryRemote, 'snoozeProspectiveTrigger', id, snoozeUntil, workspaceId, signal),
     removeProspectiveTrigger: async (id, signal, workspaceId) =>
       (await callOptionalMethod<boolean>(memoryRemote, 'removeProspectiveTrigger', id, workspaceId, signal)) ?? false,
-    dismissRippleAlert: async (alertId, signal, targetRecordId) =>
-      (await callOptionalMethod<boolean>(memoryRemote, 'dismissRippleAlert', alertId, targetRecordId, signal)) ?? false,
     resolveConflictPair: async (olderId, newerId, action, signal) => {
       const res = await callOptionalMethod<ResolveConflictResult>(memoryRemote, 'resolveConflictPair', olderId, newerId, action, signal)
       if (res === undefined) throw new Error('Conflict resolution unavailable')

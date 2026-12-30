@@ -17,7 +17,7 @@ import { CompanionPersonaTreePanel, type PersonaTreeView } from '../src/client/C
 import { CompanionRhythmCard, formatActiveHourWindow, formatRhythmHourSpans } from '../src/client/CompanionRhythmCard.tsx'
 import { CompanionSettings } from '../src/client/CompanionSettings.tsx'
 import { CompanionSummary } from '../src/client/CompanionSummary.tsx'
-import { personaUiEn, personaUiZh } from '../src/client/companion-persona-locales.ts'
+import { personaUiEn, personaUiZh, tp } from '../src/client/companion-persona-locales.ts'
 import { lifeEn, lifeZh, type LifeKey } from '../src/client/lifestyle-locales.ts'
 import { en, zh, type MemoryKey } from '../src/client/locales.ts'
 import type { CompanionEditDrafts } from '../src/client/types.ts'
@@ -516,8 +516,8 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(statsStrip?.textContent).toContain('相遇于 2026-11-05')
 
     // Regression (#112): when body.config.enabled is false, all quick action buttons stay honestly disabled with tooltip
-    const careToggle = within(moodCard).getByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) })
-    expect(careToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(within(moodCard).getByRole('heading', { name: lifeZh.lifeBodyActions })).toBeTruthy()
+    expect(within(moodCard).queryByRole('button', { name: new RegExp(lifeZh.lifeBodyActions) })).toBeNull()
     for (const label of [
       lifeZh.lifeFeed,
       lifeZh.lifeDrink,
@@ -626,12 +626,13 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(screen.queryByRole('button', { name: personaUiZh.bodyDiscardChanges })).toBeNull()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', true)
 
-    // Edit intimacy and note -> shows header unsaved indicator and Discard button
+    // Edit intimacy and note -> shows header unsaved indicator, save-bar dirty count hint, and Discard button
     const intimacySlider = screen.getByRole<HTMLInputElement>('slider', { name: lifeZh.lifeIntimacy })
     const noteInput = screen.getByRole<HTMLInputElement>('textbox', { name: lifeZh.lifeBodyNote })
     fireEvent.change(intimacySlider, { target: { value: '240' } })
     fireEvent.change(noteInput, { target: { value: '午后精神很好' } })
     expect(screen.getByRole('img', { name: lifeZh.lifeUnsavedChanges })).toBeTruthy()
+    expect(screen.getByText(tp('zh', 'bodyUnsavedState', { count: 2 }))).toBeTruthy()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', false)
 
     // Clicking Discard resets fields cleanly without calling onBody
@@ -640,6 +641,7 @@ describe('P1: BodyPane decoupling, interaction stats, optional cycle, daily prom
     expect(intimacySlider.value).toBe('120')
     expect(noteInput.value).toBe('今天节奏很稳')
     expect(screen.queryByRole('img', { name: lifeZh.lifeUnsavedChanges })).toBeNull()
+    expect(screen.queryByText(tp('zh', 'bodyUnsavedState', { count: 2 }))).toBeNull()
     expect(screen.getByRole('button', { name: lifeZh.lifeSaveBody })).toHaveProperty('disabled', true)
   })
 

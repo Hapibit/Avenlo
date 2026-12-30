@@ -94,7 +94,7 @@ it.each([
 
 it.each([
   [0, '今天想创造什么？'],
-  [1, '开始深度求索吧'],
+  [1, '今天想一起深入看看什么？'],
   [2, '欢迎回来，有新想法了吗？'],
   [3, '今天想创造什么？'],
 ])('rotates the three daytime lines by the minute the home appears in, here minute %i', (minute, greeting) => {

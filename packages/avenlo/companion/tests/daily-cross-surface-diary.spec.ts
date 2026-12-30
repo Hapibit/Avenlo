@@ -448,22 +448,12 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
     expect(unverifiedDigest.honeycomb).toEqual(['安全桌面互动 今天一起喝了乌龙茶'])
     expect(unverifiedDigest.qqOwner).toEqual([])
 
-    // Private incognito / workspace session cues (including voice cues linked to incognito origin) MUST be excluded
+    // Historical Skydive screen-control cues MUST be blocked while regular cues stay allowed
     h.coreDb.withImmediateTx((_db, prepare) => {
       const insertCue = prepare('INSERT INTO memory_cues (id, session_id, created_at, payload_json) VALUES (?, ?, ?, ?)')
-      insertCue.run('c-incognito', 'sess-incognito', todayIso, JSON.stringify({
-        id: 'c-incognito', sessionId: 'sess-incognito', seq: 1, snippet: '无痕会话私有线索绝不可进全局日记', at: todayIso,
-      }))
-      insertCue.run('c-voice-incognito', 'avenlo-pet:voice:sess-incognito', todayIso, JSON.stringify({
-        id: 'c-voice-incognito', sessionId: 'avenlo-pet:voice:sess-incognito', seq: 2, snippet: '无痕语音关联线索绝不可进全局日记', at: todayIso,
-      }))
-      insertCue.run('c-workspace', 'sess-workspace', todayIso, JSON.stringify({
-        id: 'c-workspace', sessionId: 'sess-workspace', seq: 3, snippet: '工作区隔离线索绝不可进全局日记', at: todayIso,
-      }))
       insertCue.run('c-full', 'sess-full', todayIso, JSON.stringify({
         id: 'c-full', sessionId: 'sess-full', seq: 4, snippet: '完整模式公开线索可以进入全局日记', at: todayIso,
       }))
-      // Historical Skydive screen-control cues MUST be blocked regardless of session lens
       insertCue.run('c-skydive-direct', 'avenlo-skydive-20261113-1', todayIso, JSON.stringify({
         id: 'c-skydive-direct', sessionId: 'avenlo-skydive-20261113-1', seq: 5, snippet: '帮我点一下右上角关闭按钮', at: todayIso,
       }))
@@ -474,22 +464,11 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
         id: 'c-skydive-payload-only', sessionId: 'avenlo-skydive-20261113-3', seq: 7, snippet: '帮我滚动到底部点提交', at: todayIso,
       }))
     })
-    h.ctx.reflect.provide('avenloMemoryContext', {
-      renderForSession: () => '',
-      getSessionLens: (sid: string) => {
-        if (sid === 'sess-incognito') return 'incognito'
-        if (sid === 'sess-workspace') return 'workspace'
-        return 'full'
-      },
-    })
-    const lensFilteredDigest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
-    expect(lensFilteredDigest.honeycomb).toContain('完整模式公开线索可以进入全局日记')
-    expect(lensFilteredDigest.honeycomb).not.toContain('无痕会话私有线索绝不可进全局日记')
-    expect(lensFilteredDigest.honeycomb).not.toContain('无痕语音关联线索绝不可进全局日记')
-    expect(lensFilteredDigest.honeycomb).not.toContain('工作区隔离线索绝不可进全局日记')
-    expect(lensFilteredDigest.honeycomb).not.toContain('帮我点一下右上角关闭按钮')
-    expect(lensFilteredDigest.honeycomb).not.toContain('帮我把浏览器最大化然后点确定')
-    expect(lensFilteredDigest.honeycomb).not.toContain('帮我滚动到底部点提交')
+    const skydiveFilteredDigest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
+    expect(skydiveFilteredDigest.honeycomb).toContain('完整模式公开线索可以进入全局日记')
+    expect(skydiveFilteredDigest.honeycomb).not.toContain('帮我点一下右上角关闭按钮')
+    expect(skydiveFilteredDigest.honeycomb).not.toContain('帮我把浏览器最大化然后点确定')
+    expect(skydiveFilteredDigest.honeycomb).not.toContain('帮我滚动到底部点提交')
 
     await h.bridge.generateSilently('diary', TARGET_DATE, signal())
     const diaryPromptAfterSkydive = h.seenPrompts.at(-1) ?? ''

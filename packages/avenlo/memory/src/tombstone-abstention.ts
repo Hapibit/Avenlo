@@ -67,6 +67,16 @@ const PERSONAL_FACT_QUERY_RE = new RegExp([
 ].join(''), 'iu')
 
 const NEGATION_CUES_RE = /(?:不(?:喜欢|用|要|喝|吃|住|再|去)|讨厌|忌口|过敏|禁用|避免|never|hate|avoid|no\s+longer|allergic|don't)/iu
+const CONDITIONAL_QUALIFIER_RE = /(?:晚上|早上|白天|周末|工作日|平时|工作时|出差时|学习时|做题时|写代码时)/gu
+const setsDiverge = (a: Iterable<string>, b: Iterable<string>): boolean => {
+  const sa = new Set(a), sb = new Set(b)
+  return (sa.size > 0 || sb.size > 0) && (sa.size !== sb.size || [...sa].some(v => !sb.has(v)))
+}
+const hasDistinctConditionOrQualifier = (a: MemoryRecord, b: MemoryRecord): boolean => {
+  const norm = (list?: readonly string[]) => (list ?? []).map(c => c.trim().toLowerCase()).filter(Boolean)
+  return setsDiverge(norm(a.beliefState?.conditions), norm(b.beliefState?.conditions))
+    || setsDiverge(a.text.match(CONDITIONAL_QUALIFIER_RE) ?? [], b.text.match(CONDITIONAL_QUALIFIER_RE) ?? [])
+}
 
 const MAX_SHINGLE_DIGEST_CACHE = 4096
 const shingleDigestCache = new Map<string, string>()
@@ -379,6 +389,7 @@ function findInlineHitConflict(hits: readonly MemoryRecord[]): readonly [MemoryR
       const second = precomputed[j]
       if (second === undefined) continue
       if (first.record.scope.kind !== second.record.scope.kind) continue
+      if (hasDistinctConditionOrQualifier(first.record, second.record)) continue
       const sameTopic = first.record.topic !== undefined && second.record.topic !== undefined
         && first.record.topic === second.record.topic
       let shared = 0
@@ -405,7 +416,7 @@ function findHitConflict(
     for (const pair of contradictions) {
       const first = byId.get(pair.olderId)
       const second = byId.get(pair.newerId)
-      if (first !== undefined && second !== undefined) return [first, second]
+      if (first !== undefined && second !== undefined && !hasDistinctConditionOrQualifier(first, second)) return [first, second]
     }
   }
   return findInlineHitConflict(hits)

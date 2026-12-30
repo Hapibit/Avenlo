@@ -17,7 +17,9 @@ import {
   containsExternalUrl,
   extractRecallKeywords,
   invalidateCoreMemoryByIdInTx,
+  listActiveCoreOwnerMemoryTexts,
   looksLikeSecretText,
+  normalizeMemoryDedupText,
 } from './owner-memory-bridge.ts'
 import { isValidConversationScopeKey, type QqChatService } from './qq-chat-service.ts'
 import { generateTurnReply } from './qq-history.ts'
@@ -626,11 +628,23 @@ export function createQqMemoryCurator(deps: {
       }
 
       const candidates = parseExtractedJsonStrings(rawReply).slice(0, MAX_EXTRACTED_ITEMS)
+      const writeTs = now()
       const existing = deps.memory.recallForPrincipal(principal, 50)
-      const seenNormalized = new Set(existing.map(e => e.content.normalize('NFKC').trim().toLowerCase()))
+      const seenNormalized = new Set<string>()
+      const addSeenNormalized = (text: string): void => {
+        const key = normalizeMemoryDedupText(text)
+        if (key) seenNormalized.add(key)
+      }
+      for (const e of existing) addSeenNormalized(e.content)
+      if (scopeKey === 'owner_main') {
+        const activeCoreTexts = sql.read(
+          prepare => listActiveCoreOwnerMemoryTexts(prepare, writeTs),
+          [] as string[],
+        )
+        for (const coreText of activeCoreTexts) addSeenNormalized(coreText)
+      }
       const insertedIds = new Set<number>()
       let curatedOwnerCount = 0
-      const writeTs = now()
 
       for (const raw of candidates) {
         const sanitized = sanitizeSocialText(raw, 240)
@@ -641,8 +655,8 @@ export function createQqMemoryCurator(deps: {
         if (scopeKey === 'owner_main' && sql.read((prepare, db) => isTombstonedInCoreDbInTx(prepare, cleaned, db), false)) {
           continue
         }
-        const dedupKey = cleaned.normalize('NFKC').toLowerCase()
-        if (seenNormalized.has(dedupKey)) continue
+        const dedupKey = normalizeMemoryDedupText(cleaned)
+        if (!dedupKey || seenNormalized.has(dedupKey)) continue
         seenNormalized.add(dedupKey)
         const blockCoreBridge = scopeKey === 'owner_main' && isExtractedOwnerCandidateTainted(
           cleaned,

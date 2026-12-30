@@ -5,8 +5,8 @@
  * 3) 对无 `replaces`/`merge` 的冗余改写返回 `reinforce_existing` 与 `matchedRecordId`。
  */
 import { canonicalFact } from './evolution.ts'
-import { extractEntityKeys } from './fsrs.ts'
 import { pickDefined } from './internal-helpers.ts'
+import { extractEntityKeys, normalizeFactSlotKey, normalizeTechToken } from './slots.ts'
 import {
   isSycophanticFiller,
   matchesDirectiveConstraintShield,
@@ -37,6 +37,7 @@ export interface MemoryAdmissionProposal {
   readonly tags?: readonly string[]
   readonly scope?: MemoryScope
   readonly source?: MemorySource
+  readonly sourceKind?: string
   readonly trustTier?: MemoryTrustTier
   readonly tier?: MemoryTier
   readonly reusableKind?: MemoryReusableKind
@@ -46,6 +47,9 @@ export interface MemoryAdmissionProposal {
   readonly proceduralSkill?: MemoryProposal['proceduralSkill']
   readonly evidence?: { readonly direct?: boolean }
 }
+
+/** 供跨模块调用方引用的 A-MAC 准入评估输入别名。 */
+export type EvaluateMemoryAdmissionInput = MemoryAdmissionProposal
 
 /** A-MAC 准入门控可选参数。 */
 export interface MemoryAdmissionOptions {
@@ -124,13 +128,31 @@ function extractNumericValueTokens(text: string): Set<string> {
   return out
 }
 
+const CJK_REFINEMENT_STOPWORDS = new Set([
+  '用户', '我们', '自己', '目前', '现在', '经常', '平时', '喜欢', '习惯', '使用',
+  '这个', '那个', '都是', '一般', '总是', '统一', '进行', '通过', '并且', '以及',
+  '可以', '需要', '应该', '必须', '时候', '项目', '工作',
+])
+
 function extractConcreteAsciiValueTokens(text: string): Set<string> {
   const normalized = text.normalize('NFKC').toLowerCase()
   const out = new Set<string>()
   for (const match of normalized.match(/[a-z][a-z0-9._+-]*/gu) ?? []) {
     const clean = match.replace(/^[._+-]+|[._+-]+$/gu, '')
     if (clean.length < 2 || CONCRETE_ASCII_STOPWORDS.has(clean)) continue
-    out.add(clean)
+    out.add(normalizeTechToken(clean))
+  }
+  return out
+}
+
+function extractCjkBigrams(text: string): Set<string> {
+  const normalized = text.normalize('NFKC')
+  const out = new Set<string>()
+  for (const run of normalized.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const bg = run.slice(i, i + 2)
+      if (!CJK_REFINEMENT_STOPWORDS.has(bg)) out.add(bg)
+    }
   }
   return out
 }
@@ -143,15 +165,47 @@ function setsDiffer(first: ReadonlySet<string>, second: ReadonlySet<string>): bo
   return false
 }
 
-function hasConcreteValueDivergence(candidateText: string, matchedText: string): boolean {
+function hasConcreteValueDivergence(
+  candidateText: string,
+  matchedText: string,
+  candidateSlotMeta?: { readonly domain?: string; readonly kind?: string },
+  matchedSlotMeta?: { readonly domain?: string; readonly kind?: string; readonly slotKey?: string },
+): boolean {
   if (ADMISSION_POLARITY_NEGATION_RE.test(candidateText) !== ADMISSION_POLARITY_NEGATION_RE.test(matchedText)) {
     return true
   }
-  if (setsDiffer(extractNumericValueTokens(candidateText), extractNumericValueTokens(matchedText))) {
+  const candNums = extractNumericValueTokens(candidateText)
+  const matchedNums = extractNumericValueTokens(matchedText)
+  if (setsDiffer(candNums, matchedNums)) {
     return true
   }
-  if (setsDiffer(extractConcreteAsciiValueTokens(candidateText), extractConcreteAsciiValueTokens(matchedText))) {
+  const candAscii = extractConcreteAsciiValueTokens(candidateText)
+  const matchedAscii = extractConcreteAsciiValueTokens(matchedText)
+  if (setsDiffer(candAscii, matchedAscii)) {
     return true
+  }
+  const candSlot = normalizeFactSlotKey(candidateText, candidateSlotMeta)
+  const matchedSlot = normalizeFactSlotKey(matchedText, matchedSlotMeta)
+  if (
+    candSlot !== undefined
+    && matchedSlot !== undefined
+    && candSlot === matchedSlot
+    && canonicalFact(candidateText) !== canonicalFact(matchedText)
+    && candAscii.size === 0 && matchedAscii.size === 0 && candNums.size === 0 && matchedNums.size === 0
+  ) {
+    return true
+  }
+  const candTrim = candidateText.trim()
+  const matchedTrim = matchedText.trim()
+  if (candTrim.length > matchedTrim.length * 1.25) {
+    const matchedBigrams = extractCjkBigrams(matchedTrim)
+    let novelBigrams = 0
+    for (const bg of extractCjkBigrams(candTrim)) {
+      if (!matchedBigrams.has(bg)) {
+        novelBigrams += 1
+        if (novelBigrams >= 2) return true
+      }
+    }
   }
   return false
 }
@@ -174,8 +228,10 @@ function clampScore(value: number): number {
 }
 
 function buildAdmissionFeatures(text: string, topic?: string): { readonly tokens: Set<string>; readonly entities: Set<string> } {
-  const tokens = tokenizeBilingual(text, ADMISSION_EXTRA_STOPWORDS)
-  const entities = new Set(extractEntityKeys({ text, ...pickDefined({ topic }) }))
+  const rawTokens = tokenizeBilingual(text, ADMISSION_EXTRA_STOPWORDS)
+  const tokens = new Set<string>()
+  for (const tok of rawTokens) tokens.add(normalizeTechToken(tok))
+  const entities = new Set(extractEntityKeys({ text, ...pickDefined({ topic }) }).map(normalizeTechToken))
   for (const entity of entities) tokens.add(`ent:${entity}`)
   return { tokens, entities }
 }
@@ -269,15 +325,24 @@ function computeTrustBase(isOwnerExempt: boolean, trustTier: MemoryTrustTier | u
   return 60
 }
 
-function filterActiveScoped(existingRecords: readonly MemoryRecord[], scope: MemoryScope | undefined): MemoryRecord[] {
+function sameScope(first: MemoryScope, second: MemoryScope): boolean {
+  if (first.kind !== second.kind) return false
+  if (first.kind === 'global') return true
+  if (first.kind === 'workspace' && second.kind === 'workspace') return first.workspaceId === second.workspaceId
+  if (first.kind === 'session' && second.kind === 'session') return first.sessionId === second.sessionId
+  return false
+}
+
+function filterActiveScoped(
+  existingRecords: readonly MemoryRecord[],
+  scope: MemoryScope | undefined,
+  category?: MemoryCategory,
+): MemoryRecord[] {
   const out: MemoryRecord[] = []
   for (const rec of existingRecords) {
     if (rec.status !== 'active') continue
-    if (scope === undefined || rec.scope.kind === 'global') { out.push(rec); continue }
-    if (scope.kind === 'workspace' && rec.scope.kind === 'workspace' && rec.scope.workspaceId === scope.workspaceId) {
-      out.push(rec); continue
-    }
-    if (scope.kind === 'session' && rec.scope.kind === 'session' && rec.scope.sessionId === scope.sessionId) out.push(rec)
+    if (category !== undefined && rec.category !== category) continue
+    if (scope === undefined || sameScope(rec.scope, scope)) out.push(rec)
   }
   return out
 }
@@ -418,16 +483,19 @@ export function evaluateMemoryAdmission(
       reasons: ['empty_text'],
     }
   }
+  const effectiveSourceKind = proposal.sourceKind ?? proposal.source?.kind ?? (proposal.source !== undefined ? 'session' : undefined)
+  const isOwnerUiSource = effectiveSourceKind === 'owner-ui'
+  const isExplicitNonOwnerUiSource = effectiveSourceKind !== undefined && !isOwnerUiSource
   const isUntrusted = proposal.trustTier === 'T3_UNTRUSTED'
     || (proposal.source?.kind === 'subagent-proposal' && proposal.source.taintedByExternal === true)
   const isOwnerExempt = !isUntrusted && (
     options.explicitOwnerConfirmed === true
     || proposal.trustTier === 'T0_OWNER'
-    || proposal.source?.kind === 'owner-ui'
+    || isOwnerUiSource
     || proposal.evidence?.direct === true
   )
   const filler = isSycophanticFiller(trimmed)
-  if (filler && !isOwnerExempt) {
+  if (filler && (isExplicitNonOwnerUiSource || !isOwnerExempt)) {
     const trust = clampScore(computeTrustBase(false, proposal.trustTier))
     return {
       decision: 'discard_noise',
@@ -440,7 +508,7 @@ export function evaluateMemoryAdmission(
   }
   const directiveShield = !filler && matchesDirectiveConstraintShield(trimmed)
   const trustedDirectiveShield = directiveShield && isOwnerExempt
-  const activeScoped = filterActiveScoped(existingRecords, proposal.scope ?? options.scope)
+  const activeScoped = filterActiveScoped(existingRecords, proposal.scope ?? options.scope, proposal.category)
   const surpriseRes = scoreMemorySurprise(trimmed, activeScoped, proposal.topic ? { topic: proposal.topic } : {})
   const idfMatch = computeIdfNoveltyAndBestMatch(trimmed, activeScoped, proposal.topic)
   const reusableKind = classifyReusableKind(proposal, { trustedDirectiveShield })
@@ -454,7 +522,14 @@ export function evaluateMemoryAdmission(
     || (idfMatch.sharedEntityCount > 0 && idfMatch.entityJaccard >= 0.75
       && idfMatch.bestContainment >= 0.7 && idfMatch.bestSimilarity >= 0.5)
   )
-  const valueDiverges = matched !== undefined && !idfMatch.isCanonicalMatch && hasConcreteValueDivergence(trimmed, matched.text)
+  const valueDiverges = matched !== undefined
+    && !idfMatch.isCanonicalMatch
+    && hasConcreteValueDivergence(
+      trimmed,
+      matched.text,
+      pickDefined({ domain: proposal.domain, kind: proposal.kind }),
+      pickDefined({ domain: matched.domain, kind: matched.kind, slotKey: matched.slotKey }),
+    )
   const isConcreteValueUpdate = isTemplateOverlap && valueDiverges
 
   const baseSurprise = clampScore((0.65 * surpriseRes.score + 0.35 * idfMatch.novelty) * 100)
@@ -468,7 +543,25 @@ export function evaluateMemoryAdmission(
   const factors: MemoryValueFactors = { surprise, reusability, impact, trust }
   const rawScore = clampScore(0.25 * surprise + 0.30 * reusability + 0.25 * impact + 0.20 * trust)
   const cliff = options.nonOwnerStagingCliff ?? AMAC_NON_OWNER_STAGING_CLIFF
-  const shieldBlockedByTrustCliff = directiveShield && !isOwnerExempt
+  const effectiveScope = proposal.scope ?? options.scope
+  const isSessionScoped = effectiveScope?.kind === 'session'
+  const isExplicitDurableSignal = proposal.reusableKind === 'preference'
+    || proposal.reusableKind === 'constraint'
+    || proposal.reusableKind === 'identity'
+    || (!directiveShield && (
+      reusableKind === 'identity'
+      || reusableKind === 'constraint'
+      || (reusableKind === 'preference' && (
+        proposal.kind === 'feedback'
+        || proposal.kind === 'profile'
+        || proposal.kind === 'decision'
+      ))
+    ))
+  const hasVerifiedDurableConsolidatedKind = !isUntrusted && !filler && !isSessionScoped && reusableKind !== 'ephemeral' && (
+    proposal.trustTier === 'T1_CONFIRMED'
+    || (proposal.trustTier === 'T2_CONSOLIDATED' && isExplicitDurableSignal)
+  )
+  const shieldBlockedByTrustCliff = directiveShield && !isOwnerExempt && !hasVerifiedDurableConsolidatedKind
   const score = trustedDirectiveShield
     ? Math.max(85, rawScore)
     : (isUntrusted || shieldBlockedByTrustCliff ? Math.min(cliff, rawScore) : rawScore)
@@ -521,7 +614,9 @@ export function evaluateMemoryAdmission(
     }
   }
   const qualifiesLongTerm = !explicitShortTerm && (
-    explicitLongTerm || (reusableKind !== 'ephemeral' && (score > cliff || surpriseRes.reason === 'correction_or_reversal'))
+    explicitLongTerm
+    || hasVerifiedDurableConsolidatedKind
+    || (reusableKind !== 'ephemeral' && (score > cliff || surpriseRes.reason === 'correction_or_reversal'))
   )
   if (!qualifiesLongTerm) {
     return {

@@ -83,7 +83,6 @@ export interface BackgroundLlmPermitRequest {
   readonly modelId?: string
   readonly hasReasoningCapability?: boolean
   readonly reasoningEfforts?: readonly string[]
-  readonly lens?: string
   readonly estimatedTokens?: number
   readonly nowMs?: number
   readonly ignoreFocusLevel?: boolean
@@ -147,9 +146,8 @@ export interface AttentionArbiterServicePort {
   rescheduleWakeups?(nowMs?: number): unknown
 }
 
-/** `avenloMemoryContext` 可选隐私滤镜与遗忘墓碑查询契约。 */
+/** `avenloMemoryContext` 可选遗忘墓碑查询契约。 */
 export interface MemoryContextServicePort {
-  getSessionLens?(sessionId: string): unknown
   isTombstoned?(text: string, scope?: unknown, options?: { readonly sessionId?: string }): unknown
 }
 

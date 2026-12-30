@@ -126,17 +126,21 @@ describe('Real Web runtime closure: preset-isolated Plan Mode, 3-domain MemoHarn
       expect(healthyReport.flakyProcedures).toBeUndefined()
       expect(healthyReport.summary.flakyProceduralCount).toBeUndefined()
 
-      // Isolate daily (noisy -> tighter limit & higher noise ratio) vs project (misses -> wider limit & lower noise ratio)
+      // Isolate daily (noise) vs project (misses) stats without drifting retrieval knobs
       for (let i = 0; i < 4; i += 1) {
         store.recordRetrievalFeedback({ kind: 'noise_dismissed', domain: 'daily' })
       }
       for (let i = 0; i < 4; i += 1) {
         store.recordRetrievalFeedback({ kind: 'miss_followup_search', domain: 'project' })
       }
+      const harnessState = store.getRetrievalHarnessState()
+      expect(harnessState.domainStats?.daily?.noise).toBe(4)
+      expect(harnessState.domainStats?.daily?.misses).toBe(0)
+      expect(harnessState.domainStats?.project?.misses).toBe(4)
+      expect(harnessState.domainStats?.project?.noise).toBe(0)
       const dailyKnobs = store.getHarnessKnobs('daily')
       const projectKnobs = store.getHarnessKnobs('project')
-      expect(dailyKnobs.recommendedLimit).toBeLessThan(projectKnobs.recommendedLimit)
-      expect(dailyKnobs.lexicalNoiseRatio).toBeGreaterThan(projectKnobs.lexicalNoiseRatio)
+      expect(dailyKnobs).toEqual(projectKnobs)
 
       // Repeated dismissals on the procedural skill surface it in BOTH inspectHealth() and runDreamHygiene()
       for (let i = 0; i < 4; i += 1) {

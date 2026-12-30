@@ -86,8 +86,8 @@ hasRemoteDeliveryChannel(): boolean
 dispatchProactiveDelivery( request: ProactiveDeliveryRequest, desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>, ): Promise<ProactiveDeliveryRouteResult>
 
 /**
- * 申请后台静默 LLM 调用许可，强制执行专注态、静默、无痕、推理模型硬锁与当日预算门控并原子预占额度。
- * @param request - 后台任务类别、模型推理能力元数据、会话滤镜与预估 Token 消耗。
+ * 申请后台静默 LLM 调用许可，强制执行专注态、静默、推理模型硬锁与当日预算门控并原子预占额度。
+ * @param request - 后台任务类别、模型推理能力元数据与预估 Token 消耗。
  * @returns 包含是否放行、拒绝原因、剩余额度及预占 `reservationId` 的裁决结果。
  */
 acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision
@@ -1596,21 +1596,6 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote rollbackOwnerCausalClosure(targetTxIdOrRecordId: string, signal: AbortSignal): Promise< { readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] } >
 
 /**
- * 扫描本地 `files/cards/*.md` 的外部编辑器修改。
- * @param signal - 取消调用的中止信号。
- * @returns 本地卡片外部修改扫描报告。
- */
-@Remote scanLocalCardEdits(signal: AbortSignal): Promise<MemoryCardScanReport>
-
-/**
- * 提交用户确认后的本地 Markdown 卡片修改。
- * @param diffs - 用户审阅确认的卡片差异列表。
- * @param signal - 取消调用的中止信号。
- * @returns 更新、删除与跳过条目计数。
- */
-@Remote async commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>
-
-/**
  * 读取当前根会话待确认的子代理建议数量与脱敏预览。
  * @param agent - 当前操作所属的主会话 Agent。
  * @param signal - 取消调用的中止信号。
@@ -1689,15 +1674,6 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 @Remote async getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>
 
 /**
- * 切换当前根会话临时记忆滤镜模式。
- * @param agent - 当前操作所属的主会话 Agent。
- * @param lens - 目标临时记忆滤镜模式。
- * @param signal - 取消调用的中止信号。
- * @returns 更新后的会话临时记忆策略。
- */
-@Remote async setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>
-
-/**
  * 在当前会话临时忽略指定记忆条目。
  * @param agent - 当前操作所属的主会话 Agent。
  * @param id - 需临时屏蔽的记忆 ID。
@@ -1759,15 +1735,6 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
  * @returns 删除成功时返回 `true`。
  */
 @Remote async removeProspectiveTrigger( id: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<boolean>
-
-/**
- * 忽略指定的信念波及提醒并持久化忽略状态。
- * @param alertId - 波及提醒 ID。
- * @param targetRecordId - 可选关联目标记忆 ID。
- * @param signal - 取消调用的中止信号。
- * @returns 是否成功记录忽略状态。
- */
-@Remote async dismissRippleAlert( alertId: string, targetRecordId: MemoryId | undefined, signal: AbortSignal, ): Promise<boolean>
 
 /**
  * 对一对冲突记忆执行 Owner 仲裁处理。

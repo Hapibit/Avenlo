@@ -79,7 +79,6 @@ export interface UseMemoryEntryActionsOptions {
   readonly capsuleRuntime: CompanionCapsuleRuntime | undefined
   readonly listEscalations: MemoryEntryInjected['listEscalations']
   readonly acknowledgeEscalation: MemoryEntryInjected['acknowledgeEscalation']
-  readonly dismissRippleAlert: MemoryEntryInjected['dismissRippleAlert']
   readonly resolveConflictPair: MemoryEntryInjected['resolveConflictPair']
   readonly loadGraphRecords: MemoryEntryInjected['loadGraphRecords']
   readonly propsReject: ((ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult>) | undefined
@@ -93,7 +92,7 @@ export function useMemoryEntryActions(options: UseMemoryEntryActionsOptions) {
     listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
     rollbackCausalClosure, inspectHealth, runDreamHygiene, setGrowthEnabled,
     removeRecent, unshareRecent, requestReview, verifyLedger, capsuleRuntime,
-    listEscalations, acknowledgeEscalation, dismissRippleAlert, resolveConflictPair,
+    listEscalations, acknowledgeEscalation, resolveConflictPair,
     loadGraphRecords, propsReject,
   } = options
 
@@ -396,17 +395,6 @@ export function useMemoryEntryActions(options: UseMemoryEntryActionsOptions) {
       isMounted: () => mountedRef.current,
     })
   }, [data?.approved, data?.approvedTotal, exportableRecords, loadGraphRecords, mountedRef, tRef])
-  const handleDeactivateRippleTarget = useCallback((targetId: MemoryId) => {
-    void performStable(signal => forget([targetId], signal), 'rippleDeactivatedFeedback')
-  }, [forget, performStable])
-  const handleDismissRippleAlert = useCallback((alertId: string, targetRecordId?: MemoryId) => {
-    if (dismissRippleAlert === undefined) return
-    void performStable(async (signal) => {
-      await dismissRippleAlert(alertId, signal, targetRecordId)
-      setHealthRevision(v => v + 1)
-      return {}
-    }, 'rippleDismissedFeedback', false, 'rippleActionFailed')
-  }, [dismissRippleAlert, performStable])
   const handleResolveConflict = useCallback((olderId: MemoryId, newerId: MemoryId, conflictAction: ConflictArbitrationAction) => {
     if (resolveConflictPair === undefined) return
     void performStable(async (signal) => {
@@ -558,8 +546,6 @@ export function useMemoryEntryActions(options: UseMemoryEntryActionsOptions) {
     handleCloseLedgerReport,
     handleCloseReviewResult,
     handleLaunchMemoryGraph,
-    handleDeactivateRippleTarget,
-    handleDismissRippleAlert,
     handleResolveConflict,
     handleRefreshHealth,
     handleReverifyRecord,

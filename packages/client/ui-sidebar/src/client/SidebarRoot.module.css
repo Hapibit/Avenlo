@@ -345,7 +345,7 @@
 
 /* Rail geometry (figma rail spec): 36x36 control boxes centered in the 56px
    rail (10px side padding), 12px vertical rhythm, 18px from the rail top to
-   the whale's box (24px to the 24-wide whale glyph itself). */
+   the brand mark's box (24px to the 24-wide mark glyph itself). */
 .root.collapsed {
   padding: 18px 10px 6px;
 }
@@ -707,15 +707,15 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  height: 10px;
-  padding: 0 3px;
+  height: 16px;
+  padding: 0 4px;
   border-radius: 2px;
   color: var(--dsw-alias-label-primary-inverted);
   background: var(--dsw-alias-label-primary);
   font-family: var(--ds-font-family-code);
-  font-size: 6px;
+  font-size: 10px;
   font-weight: 500;
-  line-height: 10px;
+  line-height: 16px;
   white-space: nowrap;
 }
 
@@ -880,7 +880,6 @@
   background: transparent;
 }
 
-.panelEntryActive,
 .panelEntry:has(:focus-visible) {
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
@@ -968,6 +967,20 @@
   .panelEntry:has(:focus-visible) .panelUnpin { opacity: 1; }
   .panelEntry:has(.panelUnpin):hover .panelTrailing,
   .panelEntry:has(.panelUnpin):has(:focus-visible) .panelTrailing { opacity: 0; }
+}
+
+@media (hover: none) {
+  .panelEntry[data-unpinnable='true'] .panelRow {
+    min-height: 36px;
+    padding-right: 40px;
+  }
+
+  .panelUnpin {
+    top: 0;
+    right: 0;
+    width: 36px;
+    height: 36px;
+  }
 }
 
 /* The More launcher keeps the panel rows' geometry inside the menu's anchor wrapper. */

@@ -347,7 +347,7 @@ export function sharedMemoryEntryActions(
   | 'promoteToGlobal' | 'reverifyRecord' | 'listDueStudyReviews' | 'recordStudyReview'
   | 'listPendingSuggestions' | 'settlePendingSuggestions' | 'dismissPendingSuggestions' | 'rollbackCausalClosure'
   | 'listProspectiveTriggers' | 'addProspectiveTrigger' | 'resolveProspectiveTrigger'
-  | 'snoozeProspectiveTrigger' | 'removeProspectiveTrigger' | 'dismissRippleAlert' | 'resolveConflictPair' | 'loadGraphRecords' | 'correctWithIntent'
+  | 'snoozeProspectiveTrigger' | 'removeProspectiveTrigger' | 'resolveConflictPair' | 'loadGraphRecords' | 'correctWithIntent'
 > {
   const memoryRemote = ctx.remote.avenloMemory
   const moveOrPromote = async (id: MemoryId, scopePatch: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, never>> => {

@@ -458,11 +458,7 @@ describe('Hero chrome', () => {
     expect(view.queryByText('Preview')).toBeNull()
     expect(renderSlot).toHaveBeenCalledOnce()
     expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.brand.mark')
-    // The occupant receives the requested edge plus the host's mark geometry class.
-    const owner = renderSlot.mock.calls[0]?.[1] as { size: number; className?: string }
-    expect(owner.size).toBe(34)
-    expect(typeof owner.className).toBe('string')
-    expect(owner.className).not.toBe('')
+    expect(renderSlot.mock.calls[0]?.[1]).toEqual({ size: 34 })
     expect(renderSlot.mock.calls[0]?.[2]?.fallback).toBeTruthy()
   })
 

@@ -12,8 +12,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DesktopFileWatcher, type DesktopDiscoveryPayload } from '../src/desktop-watcher.ts'
-import { readMemoryDigestSummary, readPetSessionMemoryLens } from '../src/ephemeral-chat.ts'
-import { createMockPetAgent } from './test-llm-mock.ts'
+import { readMemoryDigestSummary } from '../src/ephemeral-chat.ts'
 import {
   DEFAULT_PET_WAREHOUSE_DIR_NAME,
   PetFileOrganizer,
@@ -26,13 +25,11 @@ import {
 import { normalizeOrganizeUserRules } from '../src/file-organizer-rules.ts'
 import { atomicSafeMoveFile, validateExplicitWarehouseDir } from '../src/file-organizer-security.ts'
 import { buildFileOrganizePreview, resolvePreviewWarehouseRoot } from '../src/organizer-preview.ts'
-import { ProactiveEngine, type ProactivePulseView } from '../src/proactive-engine.ts'
 import { buildUnifiedProspectiveIntents, isNearDuplicateIntent } from '../src/prospective-intents.ts'
 import { executePetRichInput } from '../src/remote-rich-input.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { PetStore } from '../src/store.ts'
 import { TodoStore } from '../src/todo-store.ts'
-import type { PetProfile } from '../src/types.ts'
 import { WindowsCloudAttributeProber } from '../src/windows-cloud-placeholder.ts'
 import {
   WIN32_FILE_ATTRIBUTE_OFFLINE,
@@ -893,187 +890,5 @@ describe('pet organizer, cloud-placeholder, undo-ledger, and Chinese intent dedu
     })
     expect(await cloudProber.isCloudPlaceholder(literalPercentDesktop, { size: 0, mtimeMs: 100 })).toBe(true)
     warnSpy.mockRestore()
-  })
-
-  it('suppresses ProactiveEngine memory digest, persona, and ephemeral LLM leaks when primary root is incognito', async () => {
-    const ctx = new Context()
-    cleanups.push(() => ctx.fiber.dispose())
-
-    let currentLens: 'full' | 'workspace' | 'incognito' = 'incognito'
-    let throwOnLens = false
-    expect(readPetSessionMemoryLens(ctx, 'incog-root')).toBe('full')
-
-    Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryContext', {
-      getSessionLens: (_sessionId: string) => {
-        if (throwOnLens) throw new Error('lens service transient fault')
-        return currentLens
-      },
-    }])
-
-    expect(readPetSessionMemoryLens(ctx, 'incog-root')).toBe('incognito')
-    throwOnLens = true
-    expect(readPetSessionMemoryLens(ctx, 'incog-root')).toBe('incognito')
-    throwOnLens = false
-    // Unknown/unexpected lens return values also fail closed to 'incognito'
-    for (const unexpected of ['strict', '', null, undefined, 123]) {
-      const weirdCtx = { get: (name: string) => (name === 'avenloMemoryContext' ? { getSessionLens: () => unexpected } : undefined) } as never
-      expect(readPetSessionMemoryLens(weirdCtx, 'incog-root')).toBe('incognito')
-    }
-
-    const now = new Date('2026-11-26T10:00:00+08:00').getTime()
-    const profile: PetProfile = {
-      name: '大肥鱼',
-      sizePx: 200,
-      sizePercent: 18,
-      anchor: 'bottom-right',
-      offsetX: 24,
-      offsetY: 24,
-      fixed: false,
-      workEnabled: true,
-      clickSound: true,
-      notifications: true,
-      lockScreen: false,
-      tray: true,
-      frequency: { idle: 30, turn: 10, move: 14, action: 46 },
-      physics: {
-        gravity: 1400,
-        elasticity: 0.78,
-        friction: 2.5,
-        force: 1,
-        topBounce: true,
-        petCollision: true,
-        collisionShake: true,
-        tiltGravity: true,
-        shakeThrow: true,
-      },
-      proactiveChat: { enabled: true, vibePreset: 'chatty-clingy', dailyMaxTurns: 10, dailyMaxTokens: 10_000 },
-    }
-
-    const digestSpy = vi.fn(() => ({
-      summary: '私密个人体检记录',
-      items: [{ id: 'secret-1', kind: 'promise', text: '私密个人体检记录' }],
-    }))
-    const personaSpy = vi.fn(() => '搭子名:大肥鱼；成长习惯:记住私密偏好')
-    const highlightsSpy = vi.fn(() => [{ topic: '跨会话敏感共学主题', kind: 'confused' as const, at: now - 5_000 }])
-    const ephemeralPrompts: string[] = []
-    const tryGenerateEphemeral = vi.fn(async ({ prompt }: { prompt: string }) => {
-      ephemeralPrompts.push(prompt)
-      return { kind: 'text' as const, text: '嗨～今天继续推进吧！' }
-    })
-    const pushNotice = vi.fn(() => true)
-    const rootSid = brandString<SessionId>('incog-root')
-    const rootAgent: Agent = createMockPetAgent({
-      sessionId: rootSid,
-      ctx,
-      handler: ({ prompt }) => tryGenerateEphemeral({ prompt }),
-    })
-
-    const pulse: ProactivePulseView = {
-      enabled: true,
-      category: 'coding',
-      paused: false,
-      idleMs: 2_000,
-      continuousCategoryMs: 10 * 60_000,
-      switchCount5m: 1,
-      ideTerminalPingPong5m: 0,
-      sampledAt: now,
-    }
-
-    const engine = new ProactiveEngine({
-      ctx,
-      now: () => now,
-      rng: () => 0.5,
-      pollIntervalMs: 0,
-      readProfile: () => profile,
-      allRootsIdle: () => true,
-      resolveRootAgent: () => rootAgent,
-      isSilent: () => false,
-      readDesktopPulse: () => pulse,
-      readPersonaContext: personaSpy,
-      readMemoryDigest: digestSpy,
-      readLearningHighlights: highlightsSpy,
-      readUpcomingTodos: () => [{ id: 't-sec', text: '私密个人待办', dueAt: now + 30 * 60_000 }],
-      pushNotice,
-      clearNotices: vi.fn(),
-    })
-    cleanups.push(() => { engine.dispose() })
-
-    // 1. Explicit 'incognito' lens: 0 digest reads, 0 persona/highlight reads, 0 ephemeral calls, 0 leaked notices
-    expect(engine.getUnifiedProspectiveIntents(rootSid, now)).toEqual([])
-    expect(await engine.evaluateTick()).toBe(false)
-    expect(engine.onDesktopPulse(pulse)).toBe(false)
-    expect(digestSpy).not.toHaveBeenCalled()
-    expect(personaSpy).not.toHaveBeenCalled()
-    expect(highlightsSpy).not.toHaveBeenCalled()
-    expect(tryGenerateEphemeral).not.toHaveBeenCalled()
-    expect(pushNotice).not.toHaveBeenCalled()
-
-    // 2. Fail-closed when getSessionLens throws: still 0 leaks
-    throwOnLens = true
-    expect(await engine.evaluateTick()).toBe(false)
-    expect(digestSpy).not.toHaveBeenCalled()
-    expect(tryGenerateEphemeral).not.toHaveBeenCalled()
-    expect(pushNotice).not.toHaveBeenCalled()
-
-    // 3. Switching session lens back to 'full' restores normal proactive digest continuation
-    throwOnLens = false
-    currentLens = 'full'
-    expect(await engine.evaluateTick()).toBe(true)
-    expect(digestSpy).toHaveBeenCalled()
-    expect(personaSpy).toHaveBeenCalledWith(rootSid, now, 'full')
-    expect(tryGenerateEphemeral).toHaveBeenCalledTimes(1)
-    expect(ephemeralPrompts[0]).toContain('私密个人体检记录')
-    expect(pushNotice).toHaveBeenCalledTimes(1)
-
-    // 4. Workspace lens strips private relationship/growth at source and suppresses digest & prospective intents
-    currentLens = 'workspace'
-    const wsCtx = new Context()
-    cleanups.push(() => wsCtx.fiber.dispose())
-    Reflect.apply(wsCtx.reflect.provide.bind(wsCtx.reflect), undefined, ['avenloMemoryContext', {
-      getSessionLens: (_sessionId: string) => currentLens,
-    }])
-    Reflect.apply(wsCtx.reflect.provide.bind(wsCtx.reflect), undefined, ['avenloCompanion', {
-      snapshotFor: () => ({
-        persona: { name: '大肥鱼', description: '代码搭子' },
-        growth: [{ id: 'g-ws', text: '记住私密情感偏好' }],
-        mood: { label: '专注' },
-      }),
-      relationshipSummary: () => ({ stageLabel: '亲密老友', toneHint: '私密撒娇' }),
-    }])
-    const wsPrompts: string[] = []
-    const wsAgent: Agent = createMockPetAgent({
-      sessionId: rootSid,
-      ctx: wsCtx,
-      handler: async ({ prompt }) => {
-        wsPrompts.push(prompt)
-        return { kind: 'text' as const, text: '工作区专注中～' }
-      },
-    })
-    const wsDigestSpy = vi.fn((_sessionId?: string) => digestSpy())
-    const wsPush = vi.fn(() => true)
-    const wsEngine = new ProactiveEngine({
-      ctx: wsCtx,
-      now: () => now,
-      rng: () => 0.5,
-      pollIntervalMs: 0,
-      readProfile: () => profile,
-      allRootsIdle: () => true,
-      resolveRootAgent: () => wsAgent,
-      isSilent: () => false,
-      readDesktopPulse: () => pulse,
-      readMemoryDigest: wsDigestSpy,
-      readUpcomingTodos: () => [{ id: 't-sec', text: '私密个人待办', dueAt: now + 30 * 60_000 }],
-      pushNotice: wsPush,
-      clearNotices: vi.fn(),
-    })
-    cleanups.push(() => { wsEngine.dispose() })
-    expect(wsEngine.getUnifiedProspectiveIntents(rootSid, now)).toEqual([])
-    expect(await wsEngine.evaluateTick()).toBe(true)
-    expect(wsDigestSpy).not.toHaveBeenCalled()
-    expect(wsPrompts[0]).toContain('搭子名:大肥鱼')
-    expect(wsPrompts[0]).not.toContain('记住私密情感偏好')
-    expect(wsPrompts[0]).not.toContain('亲密老友')
-    expect(wsPrompts[0]).not.toContain('私密个人体检记录')
-    expect(wsPrompts[0]).not.toContain('私密个人待办')
   })
 })

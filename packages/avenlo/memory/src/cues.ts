@@ -147,7 +147,9 @@ const CUE_PROMISE_RE = new RegExp(
   'iu',
 )
 const CUE_PREFERENCE_RE = new RegExp(
-  '喜欢|讨厌|偏好|习惯|忌口|过敏|不吃|不喝|常用|惯用|爱喝|爱吃|以后叫我|称呼我|我住在|我在做|'
+  '喜欢|讨厌|偏好|习惯|忌口|过敏|不吃|不喝|常用|惯用|爱喝|爱吃|以后叫我|称呼我|我住在|搬到|搬去|定居|我在做|'
+  + '我叫|我是(?!说|问)|本名|英文名|'
+  + '这个项目|本项目|我们项目|统一用|改用|换用|架构|数据库是|后端用|前端用|严禁|禁止|不要用|别用|必须用|'
   + '(?:我|本人)(?:的|患有|得了|目前|平时|生日|老家|收入|工作)|'
   + '没学过|没接触过|不太熟|不熟悉|(?<![a-z])不熟|零基础|初学|刚入门|'
   + '熟悉[^，。；;\r\n]{1,20}(?:但|不过|就是|不太|不熟|没学过)|'
@@ -155,6 +157,8 @@ const CUE_PREFERENCE_RE = new RegExp(
   + '少(?:贴|写|讲|放)(?:点|一些)?公式|多(?:举|给|讲|看)(?:点|些|几个)?例子|'
   + '先看(?:代码|例子)再看公式|先讲原理再看代码|别(?:讲|写)太抽象|用类比(?:讲|解释)|'
   + String.raw`\b(?:i\s+(?:prefer|like|love|hate|dislike|usually|always\s+use|am\s+allergic\s+to|live\s+in|work\s+as|work\s+in|haven't\s+learned)|`
+  + String.raw`my\s+name\s+is|i\s+am\s+a|`
+  + String.raw`this\s+project|we\s+use|switched\s+from|migrated\s+to|never\s+use|always\s+use|database\s+is|`
   + String.raw`i(?:'m|\s+am)\s+(?:new\s+to|not\s+familiar\s+with)|`
   + String.raw`more\s+examples|less\s+(?:math|formulas?)|explain\s+(?:simply|intuitively)|`
   + String.raw`my\s+(?:favorite|preference|habit|allergy|birthday|hometown|editor|ide|timezone)|call\s+me)\b`,
@@ -179,6 +183,17 @@ const CUE_AFFECT_RE = new RegExp(
   + String.raw`\b(?:exhausted|so\s+tired|sleepy|stayed\s+up\s+late|so\s+happy|awesome|overwhelmed|anxious|relieved|aha\s+moment)\b`,
   'iu',
 )
+
+const CUE_AFFECT_STRIP_RE = new RegExp(
+  `(?:${CUE_AFFECT_RE.source}|\\b(?:i\\s+am|i'm|feeling|feel|so|very|really|just|today)\\b|`
+  + String.raw`(?:今天|我现在|我|真|好|太|很|超|非常|简直|有点|真的|了|啊|呀|哦|呢|吧|哈)|[\s，,。；;！!？?.~…])+`,
+  'giu',
+)
+
+function hasSubstantiveAffectContext(snippet: string): boolean {
+  const residual = snippet.replace(CUE_AFFECT_STRIP_RE, '')
+  return residual.length >= 4
+}
 
 /**
  * 0-Token 判定单条用户文本是否携带值得入缓冲的情境线索，并校验密钥与假言阻断。
@@ -211,7 +226,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
   if (CUE_PREFERENCE_RE.test(snippet)) return { kind: 'preference', salience: 0.85, snippet }
   if (CUE_BLOCKER_RE.test(snippet)) return { kind: 'blocker', salience: 0.78, snippet }
   if (CUE_EXPERIENCE_RE.test(snippet)) return { kind: 'experience', salience: 0.80, snippet }
-  if (CUE_AFFECT_RE.test(snippet)) return { kind: 'affect', salience: 0.70, snippet }
+  if (CUE_AFFECT_RE.test(snippet) && hasSubstantiveAffectContext(snippet)) return { kind: 'affect', salience: 0.70, snippet }
   return undefined
 }
 

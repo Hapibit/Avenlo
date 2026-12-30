@@ -5,7 +5,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { memoryId } from './durable.ts'
 import { audit, canonicalFact, includesPlan, sameFact } from './evolution.ts'
-import { extractDeterministicSlotKey, normalizeFactSlotKey } from './fsrs.ts'
+import { extractDeterministicSlotKey, normalizeFactSlotKey } from './slots.ts'
 import {
   buildConflictGroupId,
   buildTemporalEvolveBounds,
@@ -23,6 +23,7 @@ import type {
   MemoryKind,
   MemoryRecord,
   MemoryScope,
+  MemorySource,
   MemoryTrustTier,
   MemoryValueAssessment,
   ResolveConflictResult,
@@ -64,6 +65,11 @@ export function planConsolidationCandidateGate(params: {
   readonly sensitive: boolean
   readonly activeRecords: readonly MemoryRecord[]
   readonly createdAtIso?: string
+  /** 候选来自已核验真实用户直说会话原话（`session/reported/seqs>0`）时为 `true`，允许同槽 L1 演进。 */
+  readonly verifiedOwnerUtterance?: boolean
+  readonly sourceKind?: string
+  /** 可选真实来源对象；提供时透传给冲突仲裁，避免合成占位来源。 */
+  readonly source?: MemorySource
 }): ConsolidationGatePlan {
   const assessment = evaluateMemoryValue(
     {
@@ -74,6 +80,7 @@ export function planConsolidationCandidateGate(params: {
       ...(params.domain ? { domain: params.domain } : {}),
       ...(params.kind ? { kind: params.kind } : {}),
       ...(params.topic ? { topic: params.topic } : {}),
+      ...(params.sourceKind !== undefined ? { sourceKind: params.sourceKind } : {}),
     },
     params.activeRecords,
     { scope: params.scope },
@@ -91,12 +98,15 @@ export function planConsolidationCandidateGate(params: {
     return { action: 'discard_noise', assessment, surpriseScore: surprise, prioritizeOrder: -1 }
   }
   if (!params.hasExplicitTargets && assessment.decision === 'reinforce_existing' && assessment.matchedRecordId !== undefined) {
-    return {
-      action: 'reinforce_existing',
-      assessment,
-      surpriseScore: surprise,
-      matchedRecordId: assessment.matchedRecordId,
-      prioritizeOrder: assessment.score,
+    const matchedRec = params.activeRecords.find(r => r.id === assessment.matchedRecordId)
+    if (matchedRec !== undefined && matchedRec.category === params.category && sameExactScope(matchedRec.scope, params.scope)) {
+      return {
+        action: 'reinforce_existing',
+        assessment,
+        surpriseScore: surprise,
+        matchedRecordId: assessment.matchedRecordId,
+        prioritizeOrder: assessment.score,
+      }
     }
   }
   const nowIso = params.createdAtIso ?? new Date().toISOString()
@@ -134,11 +144,19 @@ export function planConsolidationCandidateGate(params: {
     ?? matchingPeers[0]
   if (conflictPeer !== undefined) {
     const effectiveSlot = candSlot ?? candFactSlot
+    const verifiedOwner = params.verifiedOwnerUtterance === true && params.trustTier !== 'T3_UNTRUSTED'
+    const arbSource: MemorySource = params.source ?? {
+      kind: 'session',
+      sessionId: SessionId('consolidate'),
+      seqs: verifiedOwner ? [1] : [],
+      detail: 'consolidate',
+      nature: verifiedOwner ? 'reported' : 'observed',
+    }
     const arb = resolveMemoryConflict(
       {
         text: params.candidateText,
         scope: params.scope,
-        source: { kind: 'session', sessionId: SessionId('consolidate'), seqs: [1], detail: 'consolidate', nature: 'reported' },
+        source: arbSource,
         trustTier: params.trustTier,
         createdAt: nowIso,
         ...(effectiveSlot !== undefined ? { slotKey: effectiveSlot } : {}),
@@ -147,6 +165,7 @@ export function planConsolidationCandidateGate(params: {
         ...(params.topic ? { topic: params.topic } : {}),
       },
       conflictPeer,
+      verifiedOwner ? { verifiedOwnerUtterance: true } : undefined,
     )
     const outerLineagePeerIds = matchingPeers
       .filter(peer => peer.id !== conflictPeer.id && !sameExactScope(peer.scope, params.scope))

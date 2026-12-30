@@ -54,6 +54,8 @@ export interface PetWindowOptions {
   onCursorGaze?: (gaze: { nx: number; ny: number }) => void
   /** 原生窗口被系统异步移动或缩放时回调最新的内容视口矩形。 */
   onViewportChange?: (viewport: Rectangle) => void
+  /** 主进程看门狗或输入抑制强制解除拖拽时回调，通知渲染端同步清理拖拽态。 */
+  onDragCancel?: () => void
 }
 
 /** 渲染器当前命中与输入占用状态；字段由所属窗口桥校验。 */
@@ -561,6 +563,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       stopDragWatchdog()
       inputState = { ...inputState, dragging: false, interactive: false }
       inputSyncRevision += 1
+      options.onDragCancel?.()
       syncWindowSupervisor(true)
       syncPointerSchedule()
       syncInput()
@@ -705,7 +708,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (suppressed === wasSuppressed) return
     if (suppressed) {
       stopDragWatchdog()
-      if (inputState.dragging) inputState = { ...inputState, dragging: false }
+      if (inputState.dragging) { inputState = { ...inputState, dragging: false }; options.onDragCancel?.() }
       if (inputState.menuOpen || inputState.panelOpen === true) { overlayCancelled = 'none'; cancelOverlay(true) }
       syncFocusable(false)
       externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined

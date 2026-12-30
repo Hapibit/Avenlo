@@ -36,7 +36,6 @@ import type {
   MemoryScope,
   MemoryView,
   ProceduralSkillSpec,
-  SessionMemoryLens,
 } from './types.ts'
 import { memoryValidity } from './validity.ts'
 
@@ -422,7 +421,6 @@ function extractPitfallFailedTools(record: MemoryRecord): Set<string> {
  * or the current coding query.
  */
 export function buildPitfallGuidanceDelta(params: {
-  readonly lens: SessionMemoryLens
   readonly query: string
   readonly recentlyFailedTools: readonly string[]
   readonly approvedRecords: readonly MemoryRecord[]
@@ -434,10 +432,9 @@ export function buildPitfallGuidanceDelta(params: {
   readonly circuitBreakScore: number
 }): { readonly block: string; readonly ids: readonly MemoryId[] } {
   const {
-    lens, query, recentlyFailedTools, approvedRecords, excludeIds, hasWorkspace,
+    query, recentlyFailedTools, approvedRecords, excludeIds, hasWorkspace,
     isPinned, utilityScoreOf, isCodeDrifted, circuitBreakScore,
   } = params
-  if (lens === 'incognito') return { block: '', ids: [] }
   const cleanQuery = query.trim()
   if (recentlyFailedTools.length === 0 && cleanQuery.length < 2) return { block: '', ids: [] }
 

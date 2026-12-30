@@ -1,12 +1,6 @@
-/** Memory 3.0 主题场景（MemScenes）、波纹整理提示与前瞻提醒（Next-Time Reminders）双语词条。 */
+/** Memory 3.0 前瞻提醒（Next-Time Reminders）双语词条。 */
 
 export const memoryV3Zh = {
-  memScenesLabel: '涌现主题',
-  memScenesAll: '全部主题',
-  memScenesChipAria: '按主题场景筛选：{label}（{count} 条）',
-  hygieneSummaryAlert: '待整理：{duplicates} 组相似重复 · {conflicts} 处潜在冲突',
-  rippleSummaryAlert: '因果波纹：{count} 条下游记忆受近邻变更影响待核对',
-  hygieneQuickInspect: '整理合并',
   prospectivePanelTitle: '待办提醒',
   prospectivePanelHint: '下次聊到相关话题、进入工作区或执行动作前自动提醒',
   prospectiveEmpty: '还没有待办提醒；也可以直接说“下次我提到周报时提醒我…”',
@@ -28,12 +22,6 @@ export const memoryV3Zh = {
 } as const
 
 export const memoryV3En: Record<keyof typeof memoryV3Zh, string> = {
-  memScenesLabel: 'Topic scenes',
-  memScenesAll: 'All scenes',
-  memScenesChipAria: 'Filter by topic scene: {label} ({count})',
-  hygieneSummaryAlert: 'Needs review: {duplicates} duplicate group(s) · {conflicts} conflict(s)',
-  rippleSummaryAlert: 'Belief ripple: {count} downstream note(s) need verification',
-  hygieneQuickInspect: 'Review & merge',
   prospectivePanelTitle: 'Next-time reminders',
   prospectivePanelHint: 'Triggers automatically on topic mention, workspace entry, or before an action',
   prospectiveEmpty: 'No reminders yet. Say "Next time I mention X, remind me to Y" in chat.',

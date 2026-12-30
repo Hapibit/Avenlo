@@ -8,11 +8,11 @@ import { validateToolQuotedEvidence } from './decision-decoder.ts'
 import { assertSafeWorkspaceMetadataPaths } from './code-grounding.ts'
 import type { MemoryStore } from './store.ts'
 import type { MemoryHost } from './approval.ts'
-import { pickDefined } from './internal-helpers.ts'
+import { pickDefined, sliceSafeUtf16 } from './internal-helpers.ts'
 import type { MemoryDomain, MemoryId, MemoryMastery, MemoryProposal, MemoryRecallStrategy, MemoryRecord, MemoryScope, MemorySource, MemoryView } from './types.ts'
-import { buildConflictGroupId, resolveMemoryConflict } from './memory-governance.ts'
+import { buildConflictGroupId, resolveMemoryConflict, sameExactScope, scopeSpecificityRank } from './memory-governance.ts'
 import { evaluateMemoryAdmission } from './memory-admission.ts'
-import { extractDeterministicSlotKey, extractEntityKeys, normalizeFactSlotKey } from './fsrs.ts'
+import { extractDeterministicSlotKey, extractEntityKeys, normalizeFactSlotKey } from './slots.ts'
 import { rerankRecallCandidates } from './llm-index.ts'
 import { inferMemoryMetadata, PROMISE_DEFAULT_TTL_MS } from './confirmation-policy.ts'
 import { canonicalFact, defaultScope, includesPlan, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets, sameFact, visible } from './evolution.ts'
@@ -96,25 +96,42 @@ const SHORT_USER_AFFIRMATION_RE = new RegExp([
   String.raw`(?:记下来|记下|记住(?:这个|这条|它|这个坑|这个错因)?|保存(?:下来|一下)?)?[，。,.!！?\s]*$`,
 ].join(''), 'iu')
 
-function precedingAssistantDiagnosticText(events: readonly SessionEvent[], inputSeq: number): string | undefined {
+function precedingVerifiedToolDiagnosticText(events: readonly SessionEvent[], inputSeq: number): string | undefined {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i]
     if (ev === undefined || ev.seq >= inputSeq) continue
     if (ev.type === 'user/message') break
-    if (ev.type === 'assistant/message') {
-      const joined = ev.data.message.content
-        .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
-        .map(block => block.text)
-        .join('\n')
-        .trim()
-        .slice(0, 360)
-      if (joined.length === 0) return undefined
-      try {
-        refuseSecrets(joined)
-        return joined
-      } catch {
-        return undefined
+    if (ev.type !== 'tool/result') continue
+    const sourceKind: unknown = ev.data.message.source.kind
+    if (sourceKind !== 'tool') continue
+    const callId = ev.data.message.toolCallId
+    if (ev.data.message.source.callId !== callId) continue
+    const matchingCall = events.findLast(
+      candidate => candidate.type === 'tool/call' && candidate.seq < ev.seq && candidate.data.callId === callId,
+    )
+    if (
+      matchingCall?.type !== 'tool/call'
+      || matchingCall.data.name.startsWith('avenlo_memory_')
+      || matchingCall.data.name === 'avenlo_recent_note'
+    ) {
+      continue
+    }
+    const textParts = ev.data.message.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map(block => block.text)
+    if (ev.data.error !== undefined) {
+      const errDetail = ev.data.error.reason?.trim()
+      if (errDetail !== undefined && errDetail.length > 0) {
+        textParts.push(errDetail)
       }
+    }
+    const joined = sliceSafeUtf16(textParts.join('\n').trim(), 360)
+    if (joined.length === 0) continue
+    try {
+      refuseSecrets(joined)
+      return joined
+    } catch {
+      continue
     }
   }
   return undefined
@@ -168,7 +185,7 @@ function sourceOf(agent: Agent, events: readonly SessionEvent[], detail: string,
     .filter(Boolean)
     .join('\n')
   const diagnosticAnchor = text.length <= 28 && SHORT_USER_AFFIRMATION_RE.test(text)
-    ? precedingAssistantDiagnosticText(events, input.seq)
+    ? precedingVerifiedToolDiagnosticText(events, input.seq)
     : undefined
   return { source: { sessionId: agent.session.id, seqs: [input.seq], detail, nature }, sourceSeq: input.seq, text, later, direct,
     ownUserSeqs: inputs.map(event => event.seq), ...pickDefined({ diagnosticAnchor }) }
@@ -178,6 +195,19 @@ const CONFLICT_POLARITY_RE = new RegExp([
   String.raw`(?:不(?:喜欢|用|要|喝|吃|住|再|去|支持)|讨厌|忌口|过敏|禁用|禁止|严禁|避免|戒掉|改为|改用|换成|不再|`,
   String.raw`never|hate|avoid|forbid|no\s+longer|allergic|don't|instead\s+of)`,
 ].join(''), 'iu')
+
+const CONFLICT_IDENT_STOP = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'not', 'now', 'use', 'uses', 'using',
+  'used', 'our', 'your', 'project', 'instead', 'never', 'avoid', 'hate', 'like', 'prefer', 'always',
+])
+
+function extractConflictTerms(text: string): string[] {
+  const out: string[] = []
+  for (const tok of text.normalize('NFKC').toLowerCase().match(/[a-z][a-z0-9._-]{1,31}/gu) ?? []) {
+    if (!CONFLICT_IDENT_STOP.has(tok)) out.push(`tok:${tok}`)
+  }
+  return out
+}
 
 function hasConflictOverlap(
   text: string, canon: string, domain: MemoryDomain, slot: string | undefined, factSlot: string | undefined,
@@ -195,9 +225,12 @@ function hasConflictOverlap(
     if (rowFactSlot === factSlot) return true
   }
   if (entities.size === 0) return false
-  const rowEnts = extractEntityKeys({
-    text: row.text, ...pickDefined({ topic: row.topic, tags: row.tags, globs: row.globs, slotKey: rowSlot }),
-  })
+  const rowEnts = [
+    ...extractEntityKeys({
+      text: row.text, ...pickDefined({ topic: row.topic, tags: row.tags, globs: row.globs, slotKey: rowSlot }),
+    }),
+    ...extractConflictTerms(row.text),
+  ]
   return rowEnts.some(key => entities.has(key)) && (hasPolarity || CONFLICT_POLARITY_RE.test(row.text))
 }
 
@@ -227,11 +260,6 @@ export function registerMemoryTools(
   }
   const resolveToolView = (): MemoryView =>
     store.applySessionPolicyToView(memoryView(agent.ctx, agent.session.id))
-  const assertNotIncognito = (view: MemoryView, actionLabel: string): void => {
-    if (view.lens === 'incognito') {
-      throw new Error(`memory: 当前会话已开启无痕模式，禁止${actionLabel}。`)
-    }
-  }
   const readVerifiedEvidence = async (
     detail: string, nature: MemorySource['nature'], signal: AbortSignal,
     seq?: number, callId?: string, candidateText?: string, checkDeniedWrite = true,
@@ -296,12 +324,6 @@ export function registerMemoryTools(
         if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 20) {
           throw new ToolArgsError(['memory: limit 必须为 1 到 20 之间的整数（如 limit: 5）。下一步建议：请将 limit 调整为 1–20 的整数或省略 limit 使用默认值 5 后重试。'])
         }
-        if (view.lens === 'incognito') {
-          return {
-            mode: 'keyword' as const, records: [],
-            result: JSON.stringify({ records: [], recallMode: store.recallMode(), note: '当前会话已开启无痕模式，本会话不召回历史记忆。' }),
-          }
-        }
         const recallStrategy = recallOptions?.getRecallStrategy?.() ?? 'model-first'
         const topicFilter = typeof args.topic === 'string' && args.topic.trim().length > 0
           ? args.topic.trim().toLocaleLowerCase()
@@ -347,20 +369,16 @@ export function registerMemoryTools(
           sessionId: agent.session.id, query: args.query, hitCount: displayRecords.length, readOnly,
           recordIds: displayRecords.map(r => r.id), ...pickDefined({ domain: args.domain }),
         })
-        const crossWorkspaceSuppressed = args.cross_workspace === true && view.lens === 'workspace'
-        const crossWorkspaceReferences = args.cross_workspace === true && !crossWorkspaceSuppressed
+        const crossWorkspaceReferences = args.cross_workspace === true
           ? store.recallCrossWorkspace(args.query, view, Math.min(requestedLimit, 5)).map(({ record, sourceWorkspaceId }) => ({
             id: record.id, workspaceId: sourceWorkspaceId, category: record.category, domain: record.domain ?? 'project',
             text: `[OTHER_WORKSPACE_REFERENCE: NON-BINDING | workspace:${sourceWorkspaceId}] ${record.text}`,
           }))
           : undefined
         const recall = { mode: outcome.mode, ...pickDefined({ reason: outcome.reason }) }
-        const note = crossWorkspaceSuppressed
-          ? '当前会话记忆透镜限定为 workspace，已忽略 cross_workspace 跨工作区检索请求。'
-          : undefined
         return {
           ...recall,
-          result: JSON.stringify({ ...recall, records: displayRecords, ...pickDefined({ crossWorkspaceReferences, note }) }),
+          result: JSON.stringify({ ...recall, records: displayRecords, ...pickDefined({ crossWorkspaceReferences }) }),
           records: displayRecords.map(toSearchOutputRecord),
         }
       },
@@ -380,7 +398,6 @@ export function registerMemoryTools(
           throw new ToolArgsError(['memory: correct requires replaces（必须为非空记忆条目 ID）。下一步建议：请先调用 avenlo_memory_search 检索已有记忆获取真实条目 id，再将其填入 replaces 后重试 avenlo_memory_correct。'])
         }
         const view = resolveToolView()
-        assertNotIncognito(view, operation === 'correct' ? '修改长期记忆' : '写入长期记忆')
         if ((args.derived_from ?? []).some(id => view.mutedIds?.has(memoryId(id)) === true)) {
           throw new Error('memory: derived_from 引用了当前会话已临时忽略的记忆条目，无法关联。')
         }
@@ -444,15 +461,19 @@ export function registerMemoryTools(
         }
         let scope: MemoryScope
         if (args.scope === undefined) {
-          // 省略 scope 且命中同槽旧卡时默认继承旧卡作用域（避免无故从 session/workspace 静默升为 global 触发拦截）。
+          // 省略 scope 且命中同槽旧卡时默认继承不弱于默认推断的旧卡作用域（避免无故从 session/workspace 静默升为 global，且不吞掉显式 workspace 声明）。
+          const inferredDefaultScope = defaultScope(evidence.text, view, args.expires_at)
           const matchedSlotCard = old ?? (
             args.merge === undefined
               ? store.listApproved(view).find(row => row.category === args.category && sameFact(args.text, row))
               : undefined
           )
-          scope = matchedSlotCard !== undefined && visible(matchedSlotCard.scope, view) && args.expires_at === undefined
+          scope = matchedSlotCard !== undefined
+            && visible(matchedSlotCard.scope, view)
+            && args.expires_at === undefined
+            && (old !== undefined || scopeSpecificityRank(matchedSlotCard.scope) >= scopeSpecificityRank(inferredDefaultScope))
             ? matchedSlotCard.scope
-            : defaultScope(evidence.text, view, args.expires_at)
+            : inferredDefaultScope
         } else if (old !== undefined && args.scope === old.scope.kind && visible(old.scope, view)) {
           scope = old.scope
         } else if (args.scope === 'workspace') {
@@ -507,12 +528,14 @@ export function registerMemoryTools(
         const activeSnapshot = store.listApproved(view)
         const nowIso = new Date(Date.now()).toISOString()
         const replacesId = toOptId(args.replaces), mergeIds = args.merge?.map(memoryId)
+        const admissionSourceKind: string = (evidence.source as MemorySource).kind ?? 'session'
+        const admissionProposal: Parameters<typeof evaluateMemoryAdmission>[0] = {
+          text: args.text, category: args.category, domain: inferredMeta.domain, kind: inferredMeta.kind,
+          scope, source: evidence.source, sourceKind: admissionSourceKind, trustTier, evidence: { direct: evidence.direct },
+          ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, replaces: replacesId, merge: mergeIds }),
+        }
         const admission = evaluateMemoryAdmission(
-          {
-            text: args.text, category: args.category, domain: inferredMeta.domain, kind: inferredMeta.kind,
-            scope, source: evidence.source, trustTier, evidence: { direct: evidence.direct },
-            ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, replaces: replacesId, merge: mergeIds }),
-          },
+          admissionProposal,
           activeSnapshot,
           { scope, explicitOwnerConfirmed: evidence.direct },
         )
@@ -540,31 +563,60 @@ export function registerMemoryTools(
           domain: inferredMeta.domain, ...pickDefined({ kind: inferredMeta.kind, slotKey: candSlot }),
         })
         const candCanon = canonicalFact(args.text), candPol = CONFLICT_POLARITY_RE.test(args.text)
-        const candEnts = new Set(extractEntityKeys({
-          text: args.text, ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, globs: args.globs, slotKey: candSlot }),
-        }))
-        const candidateConflictPeer = old === undefined && mergeIds === undefined && replacesId === undefined
-          ? activeSnapshot.find((row) => {
-            if (row.category !== args.category) return false
-            if (!hasConflictOverlap(args.text, candCanon, inferredMeta.domain, candSlot, candFactSlot, candEnts, candPol, row)) return false
-            const arb = resolveMemoryConflict(
-              {
-                text: args.text, scope, source: evidence.source, trustTier, createdAt: nowIso,
-                domain: inferredMeta.domain, kind: inferredMeta.kind,
-                ...pickDefined({ slotKey: candSlot ?? candFactSlot, topic: inferredMeta.topic }),
-              },
-              row, { ownerConfirmed: evidence.direct },
-            )
-            return arb.decision === 'flag_ambiguous_conflict'
-              || (arb.decision === 'authority_override' && arb.evolutionPrimitive !== 'correct')
-          })
-          : undefined
+        const candEnts = new Set([
+          ...extractEntityKeys({
+            text: args.text, ...pickDefined({ topic: inferredMeta.topic, tags: args.tags, globs: args.globs, slotKey: candSlot }),
+          }),
+          ...extractConflictTerms(args.text),
+        ])
+        const explicitTargetSet = new Set<MemoryId>([
+          ...(replacesId !== undefined ? [replacesId] : []),
+          ...(mergeIds ?? []),
+        ])
+        let candidateConflictPeer: MemoryRecord | undefined
+        let autoSupersedePeer: MemoryRecord | undefined
+        const allowCoexistIds: MemoryId[] = []
+        for (const row of activeSnapshot) {
+          if (row.category !== args.category || explicitTargetSet.has(row.id)) continue
+          if (!hasConflictOverlap(args.text, candCanon, inferredMeta.domain, candSlot, candFactSlot, candEnts, candPol, row)) continue
+          const arb = resolveMemoryConflict(
+            {
+              text: args.text, scope, source: evidence.source, trustTier, createdAt: nowIso,
+              domain: inferredMeta.domain, kind: inferredMeta.kind,
+              ...pickDefined({ slotKey: candSlot ?? candFactSlot, topic: inferredMeta.topic }),
+            },
+            row, { ownerConfirmed: evidence.direct },
+          )
+          if (arb.decision === 'scoped_coexist') {
+            allowCoexistIds.push(row.id)
+            continue
+          }
+          if (old === undefined && mergeIds === undefined && replacesId === undefined) {
+            if (
+              autoSupersedePeer === undefined
+              && sameExactScope(row.scope, scope)
+              && row.expiresAt === effectiveExpiresAt
+              && (arb.decision === 'auto_supersede_evolve'
+                || (arb.decision === 'authority_override' && arb.evolutionPrimitive === 'correct'))
+            ) {
+              autoSupersedePeer = row
+            } else if (
+              candidateConflictPeer === undefined
+              && (arb.decision === 'flag_ambiguous_conflict'
+                || (arb.decision === 'authority_override' && arb.evolutionPrimitive !== 'correct'))
+            ) {
+              candidateConflictPeer = row
+            }
+          }
+        }
+        const effectiveReplacesId = replacesId ?? (candidateConflictPeer === undefined ? autoSupersedePeer?.id : undefined)
+        const effectiveOld = old ?? (candidateConflictPeer === undefined ? autoSupersedePeer : undefined)
         const conflictGroupId = candidateConflictPeer !== undefined
           ? (candidateConflictPeer.conflictGroupId ?? buildConflictGroupId(candidateConflictPeer.id, memoryId(`tool:${args.category}`)))
           : undefined
         const evolutionIntent = operation === 'correct'
-          ? (args.evolution_intent ?? 'correct')
-          : (args.evolution_intent ?? (replacesId !== undefined || mergeIds !== undefined ? 'change' : undefined))
+          ? (args.evolution_intent ?? 'change')
+          : (args.evolution_intent ?? (effectiveReplacesId !== undefined || mergeIds !== undefined ? 'change' : undefined))
         const proposal: MemoryProposal = {
           category: args.category, text: args.text, source: evidence.source, scope,
           domain: inferredMeta.domain, kind: inferredMeta.kind, mastery: inferredMeta.mastery, facets: inferredMeta.facets,
@@ -579,7 +631,7 @@ export function registerMemoryTools(
             artifactRef: args.artifact_ref ?? (inheritOldMeta ? old.artifactRef : undefined),
             anchoredPaths: inheritOldMeta && old.anchoredPaths !== undefined ? [...old.anchoredPaths] : undefined,
             expiresAt: effectiveExpiresAt,
-            replaces: replacesId, merge: mergeIds, derivedFrom: args.derived_from?.map(memoryId),
+            replaces: effectiveReplacesId, merge: mergeIds, derivedFrom: args.derived_from?.map(memoryId),
             conflictGroupId, evolutionIntent,
           }),
         }
@@ -599,7 +651,7 @@ export function registerMemoryTools(
         )
         const zeroOverlapParaphrase = hasSameLanguageZeroOverlap(groundingTexts, args.text)
         const confirmation = !evidence.direct || reliesOnDiagnosticAnchor || needsSensitiveConfirmation(args.text, args.detail)
-          || (old !== undefined && needsSensitiveConfirmation(old.text, old.source.detail))
+          || (effectiveOld !== undefined && needsSensitiveConfirmation(effectiveOld.text, effectiveOld.source.detail))
           || tempToGlobalEscalation
           || scopeUpgradeToGlobal
           || zeroOverlapParaphrase
@@ -609,7 +661,13 @@ export function registerMemoryTools(
         const result = await host.write(
           proposal,
           view,
-          { agent, signal, view, verifiedSourceText: evidence.text, ...pickDefined({ expectedRecordRev }) },
+          {
+            agent, signal, view, verifiedSourceText: evidence.text,
+            ...pickDefined({
+              expectedRecordRev,
+              allowCoexistIds: allowCoexistIds.length > 0 ? allowCoexistIds : undefined,
+            }),
+          },
           confirmation,
         )
         const described = describeWrite(result, operation === 'remember' ? companionRoutingHintForMemoryText(args.text) : undefined)
@@ -636,7 +694,6 @@ export function registerMemoryTools(
         const args = normalizeMemoryDraftArgs(rawArgs)
         assertNotFictionalOrKbDuplicate(args.category, args.nature, args.text, args.detail)
         const view = resolveToolView()
-        assertNotIncognito(view, '创建长期记忆草稿')
         if ((args.derived_from ?? []).some(id => view.mutedIds?.has(memoryId(id)) === true)) {
           throw new Error('memory: derived_from 引用了当前会话已临时忽略的记忆条目，无法关联。')
         }
@@ -680,7 +737,6 @@ export function registerMemoryTools(
         assertWritableInPlanMode()
         const args = normalizeMemoryReviewArgs(rawArgs)
         const view = resolveToolView()
-        assertNotIncognito(view, '审阅长期记忆草稿')
         return { result: JSON.stringify(await host.confirm(args.ids.map(memoryId), { agent, signal, view })) }
       },
     }),
@@ -702,7 +758,6 @@ export function registerMemoryTools(
         }
         const ids = args.ids.map(memoryId)
         const view = resolveToolView()
-        assertNotIncognito(view, '遗忘长期记忆')
         const evidence = await readVerifiedEvidence('忘记请求', 'reported', signal, args.source_seq, exec.rootCallId, undefined, false)
         const records = ids.map((id) => { const row = store.getForgettable(id, view); if (!row) throw new Error(`memory: 条目无效或不可见（id=${id}）。下一步建议：请先调用 avenlo_memory_search 查得当前会话可见的真实条目 id（或先用 avenlo_memory_index 浏览已有主题），勿传入已遗忘或编造的 id。`); return row })
         if (/不要忘|别忘|不许忘|保留|别删|不要删|不删除|取消/u.test(evidence.text + evidence.later)) throw new Error('memory: 用户要求保留或取消，未忘记。')
@@ -730,10 +785,6 @@ export function registerMemoryTools(
         assertWritableInPlanMode()
         const args = normalizeRecentNoteArgs(rawArgs)
         const view = resolveToolView()
-        assertNotIncognito(view, '写入近期要点')
-        if (view.lens === 'workspace' && args.sharing === 'shared' && view.workspaceId === undefined) {
-          throw new ToolArgsError(['memory: 当前会话记忆透镜限定为 workspace 且未绑定工作区，禁止跨会话全局共享近期要点。下一步建议：请将 sharing 设为 "session" 后重试。'])
-        }
         const evidence = await readVerifiedEvidence(args.detail, 'reported', signal, args.source_seq, exec.rootCallId, args.text)
         if (!matchesWrite(evidence.text, args.text) && !hasGroundedSource(evidence.text, args.text)) {
           throw new ToolArgsError(['memory: 原话不支持这条近期要点，未保留。下一步建议：请核对 source_seq 是否指向对应用户原话，并将 text 改写为忠实于该原话的简短要点摘要后重试。'])
@@ -775,7 +826,6 @@ export function registerMemoryTools(
           throw new ToolArgsError(['memory: rating 必须为 1(Again)、2(Hard)、3(Good) 或 4(Easy) 之一（整数 1–4）。下一步建议：请根据用户本次作答或自评表现传入合法整数 rating（1/2/3/4）后重试。'])
         }
         const view = resolveToolView()
-        assertNotIncognito(view, '提交学习复测评分')
         const evidence = await readVerifiedEvidence('学习复测评分', 'reported', signal, args.source_seq, exec.rootCallId)
         const latestOwnSeq = evidence.ownUserSeqs.at(-1)
         if (evidence.later.length > 0 || (latestOwnSeq !== undefined && evidence.sourceSeq !== latestOwnSeq)) {

@@ -12,7 +12,6 @@ import { registerPersonalTodoTool } from './personal-todo-tool.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import type { AvenloCompanionUpdatedKind } from '@deepseek-ai/dsh-plugin-state'
 import { emitCompanionUpdated } from './events.ts'
-import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { renderCompanionGetOutput } from './tool-render.ts'
 import { assertNotInPlanMode, getOptionalService, hasAsciiControlChar, isLiveRootAgent, pickDefined, verifiedPetTextForEvent, verifiedVoiceTextForEvent } from './shared.ts'
@@ -315,24 +314,7 @@ export function registerCompanionTools(
         return new Promise((resolve) => {
           control(exec.agent, exec.signal)
           assertNoUnknownCompanionKeys({ ...rawArgs }, new Set(), [], 'get')
-          const sessionLens = readMemorySessionLens(owner, agent.session.id)
-          const isIsolated = isPersonalHistoryIsolatedLens(sessionLens)
-          const isIncognito = sessionLens === 'incognito'
-          const rawPersona = store.persona()
-          const rawCurrent = store.snapshot(agent.session.id)
-          const sanitizeStyle = (style: typeof rawPersona.style) => {
-            if (!isIncognito) return style
-            const nextStyle = { ...style, custom: '' }
-            delete nextStyle.userAddresses
-            return nextStyle
-          }
-          const persona = isIsolated
-            ? { ...rawPersona, style: sanitizeStyle(rawPersona.style), growth: [] }
-            : rawPersona
-          const current = isIsolated
-            ? { ...rawCurrent, persona: { ...rawCurrent.persona, style: sanitizeStyle(rawCurrent.persona.style) }, growth: [] }
-            : rawCurrent
-          resolve({ result: JSON.stringify({ persona, current }) })
+          resolve({ result: JSON.stringify({ persona: store.persona(), current: store.snapshot(agent.session.id) }) })
         })
       },
     }),
@@ -502,17 +484,6 @@ export function registerCompanionTools(
           evidence_memory_ids: evidenceMemoryIds,
           evidence_status: evidenceStatus,
           source_seq: sourceSeq,
-        }
-        if (readMemorySessionLens(owner, agent.session.id) === 'incognito') {
-          return {
-            result: JSON.stringify({
-              blocked: true,
-              reason: 'incognito',
-              message: 'companion: 当前会话处于无痕模式，暂停读取或修改跨会话全局模拟成长。',
-              growthEnabled: store.persona().growthEnabled,
-              growth: [],
-            }),
-          }
         }
         const evidence = await inspectCompanionSession(agent, signal,
           events => origin(agent, events, signal, args.action, args.source_seq, exec.rootCallId, generation))

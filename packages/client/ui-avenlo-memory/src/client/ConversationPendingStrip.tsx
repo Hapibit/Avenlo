@@ -105,7 +105,11 @@ export function ConversationPendingStrip({
           </Button>
         )}
       </div>
-      {cues > 0 && <span className={css.pendingSummaryHint}>{t('conversationPendingCueHint')}</span>}
+      {cues > 0 && (
+        <span className={css.pendingSummaryHint}>
+          {t(canConsolidate ? 'conversationPendingCueInlineHint' : 'conversationPendingCueHint')}
+        </span>
+      )}
       {notice !== null && (
         <span
           className={notice.kind === 'error' ? css.pendingSummaryError : css.pendingSummaryStatus}

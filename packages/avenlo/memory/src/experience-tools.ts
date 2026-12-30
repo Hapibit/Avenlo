@@ -109,9 +109,6 @@ export function registerExperienceTools(
       const shared = args.category === 'shared_experience'
       const text = shared ? `用户与我在同一回合互动。${candidate.text}` : candidate.text
       const view = store.applySessionPolicyToView(memoryView(agent.ctx, agent.session.id))
-      if (view.lens === 'incognito') {
-        throw new Error('memory: 当前会话已开启无痕模式，禁止写入经历记忆。')
-      }
       const selected = args.scope ?? (view.workspaceId === undefined ? 'session' : 'workspace')
       let scope: MemoryScope
       if (selected === 'workspace') {

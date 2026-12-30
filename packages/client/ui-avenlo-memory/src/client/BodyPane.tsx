@@ -112,7 +112,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const [cycleOpen, setCycleOpen] = useState(false)
   const [notesOpen, setNotesOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [careOpen, setCareOpen] = useState(true)
   const [intimacyDragging, setIntimacyDragging] = useState(false)
   const [bodyFeedback, setBodyFeedback] = useState<BodyActionFeedbackState | null>(null)
   const edit = useCallback(<K extends keyof BodyUpdate>(key: K, value: BodyUpdate[K]) => {
@@ -315,14 +314,9 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           </div>
         </div>
       )}
-      {moodEnabled && <div className={bodyCss.actionsZone}>
-        <AnimatedDisclosure
-          label={t('lifeBodyActions')}
-          summaryClassName={bodyCss.disclosureTrigger ?? ''}
-          open={careOpen}
-          onOpenChange={setCareOpen}
-          contentClassName={css.detailContent ?? ''}
-        >
+      {moodEnabled && (
+        <div className={bodyCss.actionsZone}>
+          <h3 className={bodyCss.sectionHeading}>{t('lifeBodyActions')}</h3>
           <fieldset className={`${css.bodyCareGrid ?? ''} ${bodyCss.careGrid ?? ''}`.trim()} aria-label={t('lifeBodyActions')}>
             {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => {
               const rerollNeedsCycle = action === 'reroll' && !hasCycleStart
@@ -347,8 +341,8 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
               )
             })}
           </fieldset>
-        </AnimatedDisclosure>
-      </div>}
+        </div>
+      )}
       <BodyActionFeedback feedback={bodyFeedback} t={t} className={css.bodyActionFeedback} />
       {detailMetricCount > 0 && (
         <section className={bodyCss.detailsFooter} aria-label={t('lifeStateDetails')}>
@@ -463,6 +457,11 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         {cycleContent}
       </AnimatedDisclosure>
       <div className={insights.bodySaveBar} data-dirty={isDirty ? 'true' : 'false'}>
+        {isDirty && (
+          <span className={insights.bodyDirtyStatus} data-dirty="true" role="status">
+            {tp(locale, 'bodyUnsavedState', { count: dirtyCount })}
+          </span>
+        )}
         <div className={insights.bodySaveActions}>
           {isDirty && (
             <Button

@@ -46,7 +46,6 @@ export interface MemoryEntryCapabilities {
   readonly hasInspectHealth: boolean
   readonly hasRunDreamHygiene: boolean
   readonly hasReverifyRecord: boolean
-  readonly hasDismissRippleAlert: boolean
   readonly hasResolveConflictPair: boolean
   readonly hasRequestReview: boolean
   readonly hasVerifyLedger: boolean

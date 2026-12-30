@@ -17,10 +17,9 @@ import { wrapAttentionGateService, type AmbientAttentionGate } from './ambient-r
 import {
   readAttentionArbiterPort,
   type ProactiveDeliveryRequest,
-  type ProactiveDeliveryRouteResult,
   type ProactiveDeliverySurface,
 } from './service-contracts.ts'
-import { localDayKey, pickDefined } from './shared.ts'
+import { localDayKey, pickDefined, raceWithAbort } from './shared.ts'
 import type { PetSilentNoticeOptions } from './store-text-helpers.ts'
 
 /** Proactive notice producer identifiers routed through the cross-device delivery bridge. */
@@ -239,29 +238,22 @@ export function createPetProactiveDeliveryBridge(
           nowMs,
           ...pickDefined({ afkMinutes, hasActiveVoiceCall }),
         }
-        let timedOut = false
+        const timeoutCtrl = new AbortController()
+        dispatchTimer = setTimeout(() => {
+          timeoutCtrl.abort(new Error(`proactive delivery timed out after ${String(dispatchTimeoutMs)}ms`))
+        }, dispatchTimeoutMs)
+        dispatchTimer.unref()
         const dispatchPromise = Promise.resolve().then(async () => {
           if (arbiter.dispatchProactiveDelivery === undefined) {
             throw new Error('proactive delivery arbiter detached')
           }
           return arbiter.dispatchProactiveDelivery(request, () => {
-            if (isInactive() || timedOut || input.awayOnly === true) return false
+            if (isInactive() || timeoutCtrl.signal.aborted || input.awayOnly === true) return false
             return options.pushDesktopBubble(input.sessionId, input.text, input.ttlMs, input.options)
           })
         })
-        const route = await new Promise<ProactiveDeliveryRouteResult>((resolve, reject) => {
-          dispatchTimer = setTimeout(() => {
-            timedOut = true
-            reject(new Error(`proactive delivery timed out after ${String(dispatchTimeoutMs)}ms`))
-          }, dispatchTimeoutMs)
-          dispatchTimer.unref()
-          void dispatchPromise.then(
-            (value) => { if (!timedOut) resolve(value) },
-            (error: unknown) => {
-              if (!timedOut) reject(error instanceof Error ? error : new Error(String(error), { cause: error }))
-              else options.ctx?.logger.warn('pet: late proactive delivery rejection after timeout for %s', eventKey)
-            },
-          )
+        const route = await raceWithAbort(dispatchPromise, timeoutCtrl.signal, () => {
+          options.ctx?.logger.warn('pet: late proactive delivery rejection after timeout for %s', eventKey)
         })
         return {
           delivered: route.delivered,

@@ -15,7 +15,6 @@ import { ensureNapcatTokens } from '../src/napcat-provisioner-helpers.ts'
 import { allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 import { openPinnedHttpsRequest, openProxiedHttpsRequest } from '../src/napcat-proxy.ts'
 import { createQqOwnerAgentBridge, type StructuralBridgeAgent, type StructuralSessionEvent } from '../src/qq-agent-bridge.ts'
-import { listEligibleDesktopRoots } from '../src/qq-agent-bridge-helpers.ts'
 import {
   asQqUserId,
   BILI_RISK_BACKOFF_MS,
@@ -789,7 +788,7 @@ describe('A4 [P1]: NapCatProvisioner start/stop serialization, exit-reconcile ow
   })
 })
 
-describe('A5 [P2] & A8 [P2]: QQ agent bridge pre-registers steered message IDs and fails closed when avenloMemoryContext lookup throws', () => {
+describe('A5 [P2]: QQ agent bridge pre-registers steered message IDs', () => {
   function makeOwnerDm(text: string, id: string): InboundQqMessage {
     return {
       surface: 'qq_dm',
@@ -911,35 +910,6 @@ describe('A5 [P2] & A8 [P2]: QQ agent bridge pre-registers steered message IDs a
     discardHook.onDiscarded?.({ agent, message: { id: lastSteeredId } })
     expect(bridge.getTaskStatus().status).toBe('running')
     bridge.dispose()
-  })
-
-  it('A8: fails closed to incognito when avenloMemoryContext lookup throws, and keeps full only when genuinely absent', () => {
-    const mockAgent: StructuralBridgeAgent = {
-      id: 'sess-normal',
-      session: { id: 'sess-normal', title: '普通桌面会话' },
-      followup: () => undefined,
-      cancel: () => undefined,
-    }
-    const registry = { roots: () => [mockAgent], get: () => mockAgent }
-
-    const absentCtx: DshHostContextLike = {
-      get: (key: string) => (key === 'agents' ? registry : undefined),
-    }
-    expect(listEligibleDesktopRoots(absentCtx)).toHaveLength(1)
-
-    const throwingCtx: DshHostContextLike = {
-      get: (key: string) => {
-        if (key === 'agents') return registry
-        if (key === 'avenloMemoryContext') throw new Error('service getter unavailable')
-        return undefined
-      },
-    }
-    expect(listEligibleDesktopRoots(throwingCtx)).toHaveLength(0)
-
-    const invalidServiceCtx: DshHostContextLike = {
-      get: (key: string) => (key === 'agents' ? registry : (key === 'avenloMemoryContext' ? { broken: true } : undefined)),
-    }
-    expect(listEligibleDesktopRoots(invalidServiceCtx)).toHaveLength(0)
   })
 })
 

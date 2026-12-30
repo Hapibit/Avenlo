@@ -158,7 +158,7 @@ export function QqAgentWorkSection(props: QqAgentWorkSectionProps): React.JSX.El
               <option key={item.id} value={item.id}>{item.label}</option>
             ))}
             {hasSavedMissingSession && (
-              <option value={selectedSessionValue}>{copy.missingSavedSessionOption(selectedSessionValue)}</option>
+              <option value={selectedSessionValue}>{copy.missingSavedSessionOption}</option>
             )}
           </select>
           <SelectChevron className={proCss.selectChevron} />

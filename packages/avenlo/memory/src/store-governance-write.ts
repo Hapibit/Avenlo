@@ -3,9 +3,10 @@
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import { pickDefined } from './internal-helpers.ts'
+import { evaluateMemoryAdmission } from './memory-admission.ts'
 import {
   buildConflictGroupId,
-  evaluateMemoryValue,
+  computeEffectiveTier,
   isLowSignalMemoryChatter,
 } from './memory-governance.ts'
 import { computeDraftEffectClosureHash } from './store-evolution.ts'
@@ -32,12 +33,15 @@ export function enrichProposalWithGovernanceValue(params: {
   ) {
     return proposal
   }
-  const assessment = evaluateMemoryValue(
+  const sourceKind = proposal.source.kind ?? ('sessionId' in proposal.source ? 'session' : undefined)
+  const admission = evaluateMemoryAdmission(
     {
       text: proposal.text,
       category: proposal.category,
       scope,
+      source: proposal.source,
       ...pickDefined({
+        sourceKind,
         trustTier: proposal.trustTier,
         domain: proposal.domain,
         kind: proposal.kind,
@@ -52,23 +56,28 @@ export function enrichProposalWithGovernanceValue(params: {
     activeRecords,
     { scope, explicitOwnerConfirmed: ownerConfirmed },
   )
+  const matched = admission.matchedRecordId !== undefined
+    ? activeRecords.find(rec => rec.id === admission.matchedRecordId)
+    : undefined
+  const resolvedTier = admission.decision === 'reinforce_existing' && matched !== undefined
+    ? computeEffectiveTier(matched)
+    : admission.tier
   return {
     ...proposal,
-    tier: proposal.tier ?? assessment.tier,
-    reusableKind: proposal.reusableKind ?? assessment.reusableKind,
-    valueScore: proposal.valueScore ?? assessment.score,
+    tier: proposal.tier ?? resolvedTier,
+    reusableKind: proposal.reusableKind ?? admission.reusableKind,
+    valueScore: proposal.valueScore ?? admission.score,
   }
 }
 
-/** 拦截未获显式用户确认或 Owner 授权的自动化低信号寒暄噪声写入。 */
+/** 拦截所有非 Owner UI 手动编辑来源的低信号寒暄噪声写入。 */
 export function assertNonOwnerNotLowSignalNoise(params: {
   readonly proposal: MemoryProposal
   readonly owner: boolean
   readonly confirmed: boolean
 }): void {
-  const { proposal, owner, confirmed } = params
-  const isOwnerTrusted = owner || confirmed || proposal.source.kind === 'owner-ui' || proposal.trustTier === 'T0_OWNER'
-  if (isOwnerTrusted) return
+  const { proposal } = params
+  if (proposal.source.kind === 'owner-ui') return
   if (isLowSignalMemoryChatter(proposal.text)) {
     throw new Error('memory: 低价值寒暄或无实义内容不值得写入长期记忆。')
   }

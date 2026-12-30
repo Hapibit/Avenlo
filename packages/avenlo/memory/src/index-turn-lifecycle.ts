@@ -178,10 +178,6 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
   const runPendingCompactionConsolidation = async (sessionId: SessionId): Promise<void> => {
     const state = pendingCompactionConsolidations.get(sessionId)
     if (lifetimeSignal.aborted || state === undefined) return
-    if (store.getSessionPolicy(sessionId).lens === 'incognito') {
-      clearCompactionConsolidation(sessionId)
-      return
-    }
     const liveRoot = findLiveRoot(ctx, sessionId)
     const voiceBucketSessionId = SessionId(`avenlo-pet:voice:${sessionId}`)
     const hasMainCues = store.listUnconsolidatedCues(sessionId).length > 0
@@ -233,8 +229,8 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
   ctx.on('session/disposed', (session) => {
     if (lifetimeSignal.aborted) return
     for (const c of sessionCollections) c.delete(session.id)
-    // 会话销毁只释放内存态；已持久化的会话记忆透镜留给重开后的同一会话恢复。
-    store.clearSessionPolicy(session.id, { keepPersistedLens: true })
+    // 会话销毁只释放内存态；已持久化的单条忽略列表留给重开后的同一会话恢复。
+    store.clearSessionPolicy(session.id, { keepPersistedMuted: true })
     const recoveryCtrl = autonomousRecoveryAbortBySession.get(session.id)
     if (recoveryCtrl !== undefined) {
       recoveryCtrl.abort(new Error('session disposed'))
@@ -311,17 +307,35 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
         const recalledBatch = lastTurnRecalledIdsBySession.get(session.id)
         lastTurnRecalledIdsBySession.delete(session.id)
         if (recalledBatch !== undefined && recalledBatch.length > 0 && isUserCorrectionOrDissatisfaction(ownerInputText)) {
-          store.recordRetrievalFeedback(
-            { kind: 'correction_after_recall', recordIds: [...recalledBatch] },
-            { readOnly: isAgentInReadOnlyPlanMode(ctx, liveRoot) },
-          )
+          const readOnly = isAgentInReadOnlyPlanMode(ctx, liveRoot)
+          const lowerCorrection = ownerInputText.normalize('NFKC').toLowerCase()
+          const matchedIds = recalledBatch.filter((id) => {
+            const rec = store.get(id)
+            if (rec === undefined) return false
+            const recTokens = rec.text.normalize('NFKC').toLowerCase().match(/[a-z0-9_+#.-]{2,}|[\u4e00-\u9fff]{2}/gu) ?? []
+            return recTokens.some(tok => lowerCorrection.includes(tok))
+          })
+          if (matchedIds.length > 0) {
+            store.recordRetrievalFeedback(
+              {
+                kind: 'causal_regression',
+                recordIds: [...recalledBatch],
+                adoptedRecordIds: matchedIds,
+              },
+              { readOnly },
+            )
+          } else {
+            store.recordRetrievalFeedback(
+              { kind: 'correction_after_recall', recordIds: [...recalledBatch] },
+              { readOnly },
+            )
+          }
         }
       }
       if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
         const curSignal = turnAdoptionSignals.get(session.id)
         if (curSignal !== undefined) curSignal.userText = userText
-        const isIncognito = store.getSessionPolicy(session.id).lens === 'incognito'
-        if (!isIncognito && !isKbEchoForSession(ctx, String(session.id), userText)) {
+        if (!isKbEchoForSession(ctx, String(session.id), userText)) {
           const viewWs = memoryView(ctx, session.id).workspaceId
           void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
             if (added !== undefined && !lifetimeSignal.aborted) refreshDigest()
@@ -382,7 +396,6 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
 
     if (
       event.data.reason.kind === 'completed' && !readOnly && !taintedSessions.has(session.id)
-      && store.getSessionPolicy(session.id).lens !== 'incognito'
       && (autonomousRecoveryDraftsBySession.get(session.id) ?? 0) < MAX_SESSION_AUTONOMOUS_RECOVERY_DRAFTS
     ) {
       let recoveryView: ReturnType<typeof memoryView> | undefined
@@ -478,7 +491,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       const pending = pendingShadows.get(session.id) ?? new Set<number>()
       for (const seq of event.data.shadowedSeqs) pending.add(seq)
       pendingShadows.set(session.id, pending)
-      if (findLiveRoot(ctx, session.id) !== undefined && store.getSessionPolicy(session.id).lens !== 'incognito') {
+      if (findLiveRoot(ctx, session.id) !== undefined) {
         void trackInFlight(store.noteCompactionCueSummary(session.id, event.data.shadowedSeqs).catch(report))
         pendingCompactionConsolidations.set(session.id, { attempts: 0 })
       }
@@ -518,7 +531,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (EXTERNAL_TAINT_TOOL_RE.test(event.data.name)) taintedSessions.add(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined && !isSkydiveCueSession(session.id) && store.getSessionPolicy(session.id).lens !== 'incognito') {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'tool/result') {
@@ -526,7 +539,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
       if (pendingMutatingToolCalls.delete(`${session.id}:${event.data.message.toolCallId}`)) invalidateLivenessForSession(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined && !isSkydiveCueSession(session.id) && store.getSessionPolicy(session.id).lens !== 'incognito') {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'turn/start') {

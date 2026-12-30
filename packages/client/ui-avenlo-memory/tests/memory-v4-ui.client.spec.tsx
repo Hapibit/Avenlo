@@ -3,11 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
-  CausalRippleAlert, MemoryContradictionPair, MemoryId, MemoryOverview, MemoryRecord,
+  MemoryId, MemoryOverview, MemoryRecord,
 } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { CausalRippleAlertPanel } from '../src/client/CausalRippleAlertPanel.tsx'
 import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.tsx'
 import { MemoryProspectivePanel } from '../src/client/MemoryProspectivePanel.tsx'
 import { MemoryRecordRow } from '../src/client/MemoryRecordRow.tsx'
@@ -71,7 +70,7 @@ function emptyPage(records: MemoryRecord[]): MemoryPageView {
 }
 
 describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
-  it('enforces 100% zh/en dictionary symmetry across all Memory 4.0 governance and ripple keys', () => {
+  it('enforces 100% zh/en dictionary symmetry across all Memory 4.0 governance keys', () => {
     expect(Object.keys(memoryV4Zh).sort()).toEqual(Object.keys(memoryV4En).sort())
     expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort())
     for (const k of Object.keys(memoryV4Zh) as (keyof typeof memoryV4Zh)[]) {
@@ -198,9 +197,9 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
     window.addEventListener('avenlo:open-graph-tab', onOpenTab)
 
     try {
-      render(<MemoryEntry {...props} />)
+      const popoverView = render(<MemoryEntry {...props} />)
       fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
-      expect(screen.getByText(zh.epistemicConflicting)).toBeTruthy()
+      expect(screen.queryByText(zh.epistemicConflicting)).toBeNull()
 
       const graphBtn = screen.getByRole('button', { name: zh.viewMemoryGraphBtn })
       fireEvent.click(graphBtn)
@@ -219,74 +218,14 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
         expect(new URL(last).searchParams.get('text')).toBe('上海')
       }, { timeout: 1000 })
       expect(addresses.some(a => new URL(a).searchParams.get('text') === '上')).toBe(false)
+
+      popoverView.unmount()
+      render(<MemoryEntry {...props} presentation="page" />)
+      expect(screen.getByText(zh.epistemicConflicting)).toBeTruthy()
     } finally {
       window.removeEventListener('avenlo:project-memory-graph', onProject)
       window.removeEventListener('avenlo:open-graph-tab', onOpenTab)
     }
-  })
-
-  it('drives CausalRippleAlertPanel forget, dismiss, locate, and 4-level conflict arbitration actions', () => {
-    const onDeactivateTarget = vi.fn()
-    const onDismissAlert = vi.fn()
-    const onLocateText = vi.fn()
-    const onResolveConflict = vi.fn()
-    const alerts: readonly CausalRippleAlert[] = [{
-      id: 'alert-1',
-      createdAt: '2026-10-05T00:00:00Z',
-      triggerRecordId: 'sh-1' as MemoryId,
-      triggerText: '已搬迁到上海定居',
-      proposals: [{
-        targetRecordId: 'bj-cafe' as MemoryId,
-        targetText: '常去北京国贸咖啡馆写代码',
-        causedByRecordId: 'sh-1' as MemoryId,
-        newFactText: '已搬迁到上海定居',
-        classification: 'contradicted_consequence',
-        suggestedAction: 'invalidate',
-        reason: '城市迁移导致旧地点习惯失效',
-        hopDistance: 1,
-        sharedEntities: ['北京'],
-      }],
-    }]
-    const contradictions: readonly MemoryContradictionPair[] = [{
-      key: 'c-pair-1',
-      olderId: 'old-tea' as MemoryId,
-      newerId: 'new-tea' as MemoryId,
-      olderText: '喜欢每日喝拿铁',
-      newerText: '医生建议戒掉拿铁改喝绿茶',
-      reason: 'polarity-conflict',
-      signal: '咖啡偏好',
-    }]
-
-    render(
-      <CausalRippleAlertPanel
-        t={t}
-        rippleAlerts={alerts}
-        contradictions={contradictions}
-        onDeactivateTarget={onDeactivateTarget}
-        onDismissAlert={onDismissAlert}
-        onLocateText={onLocateText}
-        onResolveConflict={onResolveConflict}
-      />,
-    )
-
-    expect(screen.getByText('已搬迁到上海定居')).toBeTruthy()
-    expect(screen.getByText('常去北京国贸咖啡馆写代码')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: zh.rippleDeactivateBtn }))
-    fireEvent.click(screen.getByRole('button', { name: zh.rippleConfirmDeactivateBtn }))
-    expect(onDeactivateTarget).toHaveBeenCalledWith('bj-cafe', 'alert-1')
-
-    fireEvent.click(screen.getByRole('button', { name: zh.rippleDismissBtn }))
-    expect(onDismissAlert).toHaveBeenCalledWith('alert-1', 'bj-cafe')
-
-    fireEvent.click(screen.getAllByRole('button', { name: zh.rippleLocateBtn })[0]!)
-    expect(onLocateText).toHaveBeenCalledWith('常去北京国贸咖啡馆写代码')
-
-    fireEvent.click(screen.getByRole('button', { name: zh.conflictKeepNewerBtn }))
-    fireEvent.click(screen.getByRole('button', { name: zh.conflictKeepOlderBtn }))
-    fireEvent.click(screen.getByRole('button', { name: zh.conflictCoexistBtn }))
-    expect(onResolveConflict).toHaveBeenNthCalledWith(1, 'old-tea', 'new-tea', 'keep_newer')
-    expect(onResolveConflict).toHaveBeenNthCalledWith(2, 'old-tea', 'new-tea', 'keep_older')
-    expect(onResolveConflict).toHaveBeenNthCalledWith(3, 'old-tea', 'new-tea', 'coexist_evolved')
   })
 
   it('supports time_window, recurring cadence, snooze, and workspaceId passthrough in MemoryProspectivePanel', async () => {
