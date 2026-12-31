@@ -1,4 +1,5 @@
 /** 原会话任务和生活工具共用的有界、只读模型投影。 */
+import { DEFAULT_STUDY_PEDAGOGY_MODE } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { BodyOverview } from './body-state.ts'
 import {
   isPureEngineeringTurnText,
@@ -23,11 +24,9 @@ import {
   isNeutralStyleBaseline,
   type ExpressionSnapshotInput,
 } from './expression-style-cues.ts'
-import type {
-  CompanionGenerationKind,
-  CompanionLearningSignal,
-  CompanionTeachingStyle,
-} from './types.ts'
+import type { CompanionGenerationKind, CompanionLearningSignal, CompanionTeachingStyle, StudyPedagogyMode } from './types.ts'
+import { renderStudyPedagogyLines } from './study-pedagogy.ts'
+export { renderStudyPedagogyLines }
 import { bucketMinutesStep, isGlobalOwnerCrossSurfacePromise, pickDefined, sliceUtf16Safe } from './shared.ts'
 
 export type { ExpressionSnapshotInput } from './expression-style-cues.ts'
@@ -156,12 +155,15 @@ export function renderTutoringAffectDynamicContext(
   learningInput?: CompanionLearningSignal | readonly CompanionLearningSignal[],
   nowOrStyle: number | CompanionTeachingStyle = Date.now(),
   maybeNow?: number,
+  studyMode: StudyPedagogyMode = DEFAULT_STUDY_PEDAGOGY_MODE,
 ): string {
   const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
-  if (!styleHint && signalLines.length === 0) return ''
+  const pedagogyLines = renderStudyPedagogyLines(studyMode)
+  if (!styleHint && pedagogyLines.length === 0 && signalLines.length === 0) return ''
   return [
     '<companion_tutoring_affect>',
     ...(styleHint ? [TEACHING_STYLE_PRECEDENCE_LINE, styleHint] : []),
+    ...pedagogyLines,
     ...signalLines,
     '</companion_tutoring_affect>',
   ].join('\n')

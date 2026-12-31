@@ -172,6 +172,11 @@ import {
   type AvenloUpgradeWave,
   type FileSizeRatchetConfig,
 } from './avenlo-gates/types.ts'
+import {
+  DEFAULT_SUPER_AGENT_AVENLO_TOOL_CEILING,
+  DEFAULT_SUPER_AGENT_AVENLO_TOOLS,
+  findPresetToolScopeViolationsFromEntries,
+} from './avenlo-gates/preset-tool-scope.ts'
 import { findPresetPromptSyncViolations } from './sync-preset-prompts.ts'
 
 export {
@@ -208,7 +213,10 @@ export {
   findOuterMarkdownLinkViolations,
   findPluginStateViolations,
   findPortabilityLockViolations,
+  DEFAULT_SUPER_AGENT_AVENLO_TOOL_CEILING,
+  DEFAULT_SUPER_AGENT_AVENLO_TOOLS,
   findPresetPromptSyncViolations,
+  findPresetToolScopeViolationsFromEntries,
   findPotetoBoundaryViolations,
   findPotetoBoundaryViolationsFromAst,
   findProtectedContextViolations,
@@ -558,6 +566,7 @@ export function scanRepository(
     violations.push(...findPresetPromptSyncViolations(dshRoot))
   }
   if (wave >= 3) {
+    violations.push(...findPresetToolScopeViolationsFromEntries(hostEntries))
     const hostAsts = new Map(hostEntries.map(entry => [entry.file, entry.sf]))
     violations.push(...findSkydiveReflexSafetyViolationsForRoot(dshRoot, hostAsts))
     violations.push(...findSkydiveFastActionParityViolations(

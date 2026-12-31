@@ -290,10 +290,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const active = ctx.get('avenloObservationBackend') ?? gatedDefaultBackend
     return active === gatedDefaultBackend || !explicitControlDisabled ? active : maskBackendReadOnly(active)
   }
-  const backendSupportsControlTools = (): boolean => {
-    const active = ctx.get('avenloObservationBackend') ?? gatedDefaultBackend
-    return active === gatedDefaultBackend || active.performAction !== undefined
-  }
+  const backendSupportsControlTools = (): boolean => (
+    controlEnabled && resolveBackend().performAction !== undefined
+  )
 
   const ambient = new AmbientSenseMonitor({
     initialEnabled: false,

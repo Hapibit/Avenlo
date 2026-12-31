@@ -599,6 +599,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             menuLauncher: ABSENT_MENU_LAUNCHER,
             voiceActive: INACTIVE_VOICE,
             voiceAvailable: INACTIVE_VOICE,
+            voiceHasError: INACTIVE_VOICE,
           },
         }
       }
@@ -691,6 +692,10 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             subscribe: listener => voiceRevision.subscribe(listener),
           },
           voiceAvailable,
+          voiceHasError: {
+            getSnapshot: () => voiceControls?.hasError?.(sessionId) ?? false,
+            subscribe: listener => voiceRevision.subscribe(listener),
+          },
         },
       }
     },

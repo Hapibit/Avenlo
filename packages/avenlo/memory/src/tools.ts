@@ -21,6 +21,8 @@ import {
   assertExpectedMemoryRevMatches, attachSearchRecordRev, splitExpectedRevArg, toSearchOutputRecord,
 } from './authority-replacement-guards.ts'
 import { memoryView } from './workspace.ts'
+import { selectDueStudyReviews } from './store-context-renderers.ts'
+import { formatDueStudySearchRecords } from './study-overview.ts'
 import { createLiveMemoryToolControl, isAgentInReadOnlyPlanMode } from './subagent-bridge.ts'
 import { isOwnerSource, isSkydiveContinuation } from './sources.ts'
 import {
@@ -328,6 +330,38 @@ export function registerMemoryTools(
         const topicFilter = typeof args.topic === 'string' && args.topic.trim().length > 0
           ? args.topic.trim().toLocaleLowerCase()
           : undefined
+        if (args.due_study_only === true) {
+          await store.syncIfStaleOnDisk({ readOnly: true }).catch((error: unknown) => {
+            signal.throwIfAborted()
+            agent.ctx.logger.debug('[avenlo-memory] due-study search sync degraded: %s', error instanceof Error ? error.message : String(error))
+            return false
+          })
+          signal.throwIfAborted()
+          const queryFilter = args.query.trim().toLocaleLowerCase()
+          const filteredDue = selectDueStudyReviews(
+            store.listApproved(view),
+            requestedLimit,
+            Date.now(),
+            record => (args.category === undefined || record.category === args.category)
+              && (topicFilter === undefined || (record.topic ?? '').toLocaleLowerCase().includes(topicFilter))
+              && (queryFilter.length === 0
+                || (record.topic ?? '').toLocaleLowerCase().includes(queryFilter)
+                || record.text.toLocaleLowerCase().includes(queryFilter)
+                || (record.errorTag ?? '').toLocaleLowerCase().includes(queryFilter)),
+          )
+          const dirMtimeMemo = new Map<string, number>()
+          const displayRecords = formatDueStudySearchRecords(filteredDue, record => store.isRecordCodeDrifted(record, dirMtimeMemo))
+          recallOptions?.onSearchExecuted?.({
+            sessionId: agent.session.id, query: args.query, hitCount: displayRecords.length, readOnly,
+            recordIds: displayRecords.map(r => r.id), domain: 'study',
+          })
+          const recall = { mode: 'keyword' as const, reason: 'due-study-queue' }
+          return {
+            ...recall,
+            result: JSON.stringify({ ...recall, records: displayRecords }),
+            records: displayRecords.map(toSearchOutputRecord),
+          }
+        }
         const needsRerankPool = recallStrategy !== 'lexical'
         const fetchLimit = needsRerankPool ? Math.min(20, Math.max(requestedLimit * 3, 12)) : requestedLimit
         const outcome = await store.recallDetailed(
@@ -630,6 +664,8 @@ export function registerMemoryTools(
             globs: args.globs ?? (inheritOldMeta ? old.globs : undefined),
             artifactRef: args.artifact_ref ?? (inheritOldMeta ? old.artifactRef : undefined),
             anchoredPaths: inheritOldMeta && old.anchoredPaths !== undefined ? [...old.anchoredPaths] : undefined,
+            errorTag: inheritOldMeta ? old.errorTag : undefined,
+            sourceRef: inheritOldMeta && old.sourceRef !== undefined ? { ...old.sourceRef } : undefined,
             expiresAt: effectiveExpiresAt,
             replaces: effectiveReplacesId, merge: mergeIds, derivedFrom: args.derived_from?.map(memoryId),
             conflictGroupId, evolutionIntent,

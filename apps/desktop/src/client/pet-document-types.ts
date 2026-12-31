@@ -179,6 +179,7 @@ export interface PetDocumentDom {
   dock: HTMLDivElement
   chat: HTMLButtonElement
   call: HTMLButtonElement
+  dockDivider: HTMLSpanElement
   dockTalk: HTMLButtonElement
   dockFeed: HTMLButtonElement
   dockSleep: HTMLButtonElement

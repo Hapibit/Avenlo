@@ -105,32 +105,63 @@ export function indexRecords(source: readonly MemoryRecord[], keep: (item: Memor
   return { records, byId, visibleIdSet, dropped }
 }
 
-const BILINGUAL_RECALL_GLOSSARY: readonly (readonly [RegExp, readonly string[]])[] = [
-  [/数据库/u, ['database', 'postgresql', 'sqlite', 'mysql']], [/\b(?:database|postgresql|postgres|sqlite|mysql)\b/iu, ['数据库']],
-  [/连接池/u, ['connection', 'pool']], [/\bconnection\s+pool\b/iu, ['连接池']],
-  [/超时/u, ['timeout']], [/\btimeout\b/iu, ['超时']],
-  [/认证|鉴权|登录/u, ['auth', 'authentication', 'login']], [/\b(?:auth|authentication|login)\b/iu, ['认证', '鉴权']],
-  [/令牌|凭证/u, ['token', 'jwt']], [/\b(?:token|jwt)\b/iu, ['令牌', '轮换']],
-  [/轮换|刷新/u, ['rotation', 'refresh']], [/\b(?:rotation|refresh)\b/iu, ['轮换']],
-  [/分布式锁/u, ['distributed', 'lock', 'redisson']], [/\b(?:distributed\s+lock|redisson)\b/iu, ['分布式锁']],
-  [/续期/u, ['watchdog', 'renew', 'lease']], [/\bwatchdog\b/iu, ['续期']],
-  [/内存泄漏|内存泄露/u, ['memory', 'leak', 'heap']], [/\bmemory\s+leak\b/iu, ['内存泄漏']],
-  [/排查|调试/u, ['debug', 'troubleshoot']], [/\b(?:debug|troubleshoot)\b/iu, ['排查']],
-  [/网关/u, ['gateway']], [/\bgateway\b/iu, ['网关']],
-  [/熔断器?|降级/u, ['circuit', 'breaker', 'fallback']], [/\b(?:circuit\s+breaker|fallback)\b/iu, ['熔断', '降级']],
-  [/限流/u, ['rate', 'limit']], [/\brate[- ]limit\b/iu, ['限流']],
-  [/重试/u, ['retry', 'backoff']], [/\bretry\b/iu, ['重试']],
-  [/报错|异常|错误/u, ['error', 'exception']], [/\b(?:error|exception)\b/iu, ['报错', '错误']],
-  [/构建|打包/u, ['build', 'bundler']], [/\b(?:build|bundler)\b/iu, ['构建', '打包']],
-  [/迁移/u, ['migration']], [/\bmigration\b/iu, ['迁移']],
-  [/配置/u, ['config', 'configuration']], [/\b(?:config|configuration)\b/iu, ['配置']],
-  [/缓存/u, ['cache']], [/\bcache\b/iu, ['缓存']],
-  [/并发|协程/u, ['concurrency', 'goroutine']], [/\b(?:concurrency|goroutine)\b/iu, ['并发', '协程']],
-  [/死锁/u, ['deadlock']], [/\bdeadlock\b/iu, ['死锁']],
-  [/事务/u, ['transaction']], [/\btransaction\b/iu, ['事务']],
-  [/端口/u, ['port']], [/\bport\b/iu, ['端口']],
-  [/审计/u, ['audit']], [/\baudit\b/iu, ['审计']],
-  [/延迟|性能/u, ['latency', 'performance']], [/\b(?:latency|performance)\b/iu, ['延迟', '性能']],
+interface BilingualGlossaryEntry {
+  readonly lang: 'zh' | 'en'
+  readonly triggers: readonly string[]
+  readonly expansions: readonly string[]
+}
+
+const BILINGUAL_RECALL_GLOSSARY: readonly BilingualGlossaryEntry[] = [
+  { lang: 'zh', triggers: ['数据库'], expansions: ['database', 'postgresql', 'sqlite', 'mysql'] },
+  { lang: 'en', triggers: ['database', 'postgresql', 'postgres', 'sqlite', 'mysql'], expansions: ['数据库'] },
+  { lang: 'zh', triggers: ['连接池'], expansions: ['connection', 'pool'] },
+  { lang: 'en', triggers: ['connection pool'], expansions: ['连接池'] },
+  { lang: 'zh', triggers: ['超时'], expansions: ['timeout'] },
+  { lang: 'en', triggers: ['timeout'], expansions: ['超时'] },
+  { lang: 'zh', triggers: ['认证', '鉴权', '登录'], expansions: ['auth', 'authentication', 'login'] },
+  { lang: 'en', triggers: ['auth', 'authentication', 'login'], expansions: ['认证', '鉴权'] },
+  { lang: 'zh', triggers: ['令牌', '凭证'], expansions: ['token', 'jwt'] },
+  { lang: 'en', triggers: ['token', 'jwt'], expansions: ['令牌', '轮换'] },
+  { lang: 'zh', triggers: ['轮换', '刷新'], expansions: ['rotation', 'refresh'] },
+  { lang: 'en', triggers: ['rotation', 'refresh'], expansions: ['轮换'] },
+  { lang: 'zh', triggers: ['分布式锁'], expansions: ['distributed', 'lock', 'redisson'] },
+  { lang: 'en', triggers: ['distributed lock', 'redisson'], expansions: ['分布式锁'] },
+  { lang: 'zh', triggers: ['续期'], expansions: ['watchdog', 'renew', 'lease'] },
+  { lang: 'en', triggers: ['watchdog'], expansions: ['续期'] },
+  { lang: 'zh', triggers: ['内存泄漏', '内存泄露'], expansions: ['memory', 'leak', 'heap'] },
+  { lang: 'en', triggers: ['memory leak'], expansions: ['内存泄漏'] },
+  { lang: 'zh', triggers: ['排查', '调试'], expansions: ['debug', 'troubleshoot'] },
+  { lang: 'en', triggers: ['debug', 'troubleshoot'], expansions: ['排查'] },
+  { lang: 'zh', triggers: ['网关'], expansions: ['gateway'] },
+  { lang: 'en', triggers: ['gateway'], expansions: ['网关'] },
+  { lang: 'zh', triggers: ['熔断', '降级'], expansions: ['circuit', 'breaker', 'fallback'] },
+  { lang: 'en', triggers: ['circuit breaker', 'fallback'], expansions: ['熔断', '降级'] },
+  { lang: 'zh', triggers: ['限流'], expansions: ['rate', 'limit'] },
+  { lang: 'en', triggers: ['rate-limit', 'rate limit'], expansions: ['限流'] },
+  { lang: 'zh', triggers: ['重试'], expansions: ['retry', 'backoff'] },
+  { lang: 'en', triggers: ['retry'], expansions: ['重试'] },
+  { lang: 'zh', triggers: ['报错', '异常', '错误'], expansions: ['error', 'exception'] },
+  { lang: 'en', triggers: ['error', 'exception'], expansions: ['报错', '错误'] },
+  { lang: 'zh', triggers: ['构建', '打包'], expansions: ['build', 'bundler'] },
+  { lang: 'en', triggers: ['build', 'bundler'], expansions: ['构建', '打包'] },
+  { lang: 'zh', triggers: ['迁移'], expansions: ['migration'] },
+  { lang: 'en', triggers: ['migration'], expansions: ['迁移'] },
+  { lang: 'zh', triggers: ['配置'], expansions: ['config', 'configuration'] },
+  { lang: 'en', triggers: ['config', 'configuration'], expansions: ['配置'] },
+  { lang: 'zh', triggers: ['缓存'], expansions: ['cache'] },
+  { lang: 'en', triggers: ['cache'], expansions: ['缓存'] },
+  { lang: 'zh', triggers: ['并发', '协程'], expansions: ['concurrency', 'goroutine'] },
+  { lang: 'en', triggers: ['concurrency', 'goroutine'], expansions: ['并发', '协程'] },
+  { lang: 'zh', triggers: ['死锁'], expansions: ['deadlock'] },
+  { lang: 'en', triggers: ['deadlock'], expansions: ['死锁'] },
+  { lang: 'zh', triggers: ['事务'], expansions: ['transaction'] },
+  { lang: 'en', triggers: ['transaction'], expansions: ['事务'] },
+  { lang: 'zh', triggers: ['端口'], expansions: ['port'] },
+  { lang: 'en', triggers: ['port'], expansions: ['端口'] },
+  { lang: 'zh', triggers: ['审计'], expansions: ['audit'] },
+  { lang: 'en', triggers: ['audit'], expansions: ['审计'] },
+  { lang: 'zh', triggers: ['延迟', '性能'], expansions: ['latency', 'performance'] },
+  { lang: 'en', triggers: ['latency', 'performance'], expansions: ['延迟', '性能'] },
 ]
 
 /** 词法与语义双通道共享的精确标识符匹配正则（错误码、版本号、源码文件名、反引号标识与中文条款号）。 */
@@ -142,11 +173,48 @@ export const RECALL_EXACT_IDENT_RE = new RegExp([
   String.raw`|第[一二三四五六七八九十百千万\d]+[章节条款项])`,
 ].join(''), 'gu')
 
-const EXACT_IDENT_BACKTICK_TRIM_RE = /^`|`$/gu
-
+const WS_RUN_RE = /\s+/gu
 const FULLWIDTH_OR_COMPAT_RECALL_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
 const HAS_HAN_RECALL_RE = /[\u4E00-\u9FFF]/u
 const HAS_ASCII_RECALL_RE = /[A-Za-z]/u
+
+function isAsciiWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || code === 95
+}
+
+function isIdentBoundaryCode(code: number): boolean {
+  return isAsciiWordCode(code) || code === 45
+}
+
+function hasBoundedAsciiTerm(lowerText: string, term: string, includeHyphen = false): boolean {
+  const isBoundary = includeHyphen ? isIdentBoundaryCode : isAsciiWordCode
+  let pos = 0
+  while (pos <= lowerText.length - term.length) {
+    const idx = lowerText.indexOf(term, pos)
+    if (idx < 0) return false
+    const before = idx > 0 ? lowerText.charCodeAt(idx - 1) : -1
+    const afterIdx = idx + term.length
+    const after = afterIdx < lowerText.length ? lowerText.charCodeAt(afterIdx) : -1
+    if ((before === -1 || !isBoundary(before)) && (after === -1 || !isBoundary(after))) return true
+    pos = idx + 1
+  }
+  return false
+}
+
+function isAsciiIdentString(value: string): boolean {
+  if (value.length === 0) return false
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (!isIdentBoundaryCode(code) && code !== 46) return false
+  }
+  return true
+}
+
+function trimSingleBackticks(value: string): string {
+  const start = value.startsWith('`') ? 1 : 0
+  const end = value.endsWith('`') && value.length > start ? value.length - 1 : value.length
+  return start === 0 && end === value.length ? value : value.slice(start, end)
+}
 
 /**
  * 构建有界的查询侧中英文技术同义扩展（最多追加 8 个未出现过的跨语言检索词）。
@@ -158,10 +226,15 @@ export function expandBilingualRecallQuery(query: string): string | undefined {
   if (norm.length === 0) return undefined
   const hasCjk = HAS_HAN_RECALL_RE.test(norm), hasAscii = HAS_ASCII_RECALL_RE.test(norm)
   if (!hasCjk && !hasAscii) return undefined
-  const lower = norm.toLocaleLowerCase(), added: string[] = [], seen = new Set<string>()
-  for (const [idx, [pattern, expansions]] of BILINGUAL_RECALL_GLOSSARY.entries()) {
-    if (((idx & 1) === 0 ? !hasCjk : !hasAscii) || !pattern.test(norm)) continue
-    for (const token of expansions) {
+  const lower = norm.toLocaleLowerCase()
+  const collapsedLower = hasAscii ? lower.replace(WS_RUN_RE, ' ') : lower
+  const added: string[] = [], seen = new Set<string>()
+  for (const entry of BILINGUAL_RECALL_GLOSSARY) {
+    const matched = entry.lang === 'zh'
+      ? hasCjk && entry.triggers.some(trigger => norm.includes(trigger))
+      : hasAscii && entry.triggers.some(trigger => hasBoundedAsciiTerm(collapsedLower, trigger))
+    if (!matched) continue
+    for (const token of entry.expansions) {
       const tl = token.toLocaleLowerCase()
       if (seen.has(tl) || lower.includes(tl)) continue
       seen.add(tl)
@@ -257,25 +330,20 @@ export function rerankWithExactTopicAndMemrl(
   const exactIdents = [
     ...new Set(
       (normQuery.match(RECALL_EXACT_IDENT_RE) ?? [])
-        .map(s => s.replace(EXACT_IDENT_BACKTICK_TRIM_RE, '').trim().toLowerCase())
+        .map(s => trimSingleBackticks(s).trim().toLowerCase())
         .filter(s => s.length >= 2),
     ),
   ]
   const exactIdentSet = new Set(exactIdents)
   const asciiQueryTerms = [...extractAsciiTopicTokens(normQueryLower, exactIdentSet)]
   const hanQueryBigrams = [...extractHanTopicBigrams(normQuery)]
-  const identRegexes = exactIdents.map(ident => ({
-    ident,
-    re: /^[a-z0-9_.-]+$/u.test(ident)
-      ? new RegExp(`(?<![a-z0-9_-])${ident.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![a-z0-9_-])`, 'iu')
-      : undefined,
-  }))
-  const denom = Math.max(1, identRegexes.length)
+  const identMatchers = exactIdents.map(ident => ({ ident, bounded: isAsciiIdentString(ident) }))
+  const denom = Math.max(1, identMatchers.length)
   const perText = MAX_STAGE1_EXACT_IDENT_BOOST / denom, perMeta = (MAX_STAGE1_EXACT_IDENT_BOOST * 0.8) / denom
   let topBase = 0
   for (const item of candidates) if (item.baseScore > topBase) topBase = item.baseScore
   const scale = topBase > 0 ? topBase : 1
-  const hasSignals = identRegexes.length > 0 || asciiQueryTerms.length > 0 || hanQueryBigrams.length > 0
+  const hasSignals = identMatchers.length > 0 || asciiQueryTerms.length > 0 || hanQueryBigrams.length > 0
   const stage1 = candidates.map((item) => {
     let boost = 0
     if (hasSignals) {
@@ -283,9 +351,15 @@ export function rerankWithExactTopicAndMemrl(
       const metaNorm = [item.record.topic ?? '', ...(item.record.tags ?? [])].join(' ').normalize('NFKC')
       const metaLower = metaNorm.toLocaleLowerCase()
       let exactBoost = 0, topicBoost = 0
-      for (const { ident, re } of identRegexes) {
-        if (re !== undefined ? re.test(textLower) : textLower.includes(ident)) exactBoost += perText
-        else if (metaLower.length > 0 && (re !== undefined ? re.test(metaLower) : metaLower.includes(ident))) exactBoost += perMeta
+      for (const { ident, bounded } of identMatchers) {
+        if (bounded ? hasBoundedAsciiTerm(textLower, ident, true) : textLower.includes(ident)) {
+          exactBoost += perText
+        } else if (
+          metaLower.length > 0
+          && (bounded ? hasBoundedAsciiTerm(metaLower, ident, true) : metaLower.includes(ident))
+        ) {
+          exactBoost += perMeta
+        }
       }
       if (metaLower.length > 0) {
         if (asciiQueryTerms.length > 0) {

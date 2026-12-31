@@ -59,6 +59,7 @@ import {
   type OwnerQqPromiseInput,
 } from './qq-promise-capture.ts'
 import { isRecord } from './qq-shared-utils.ts'
+import { expandAuthenticatedOwnerStudyBatch } from './study-micro-review.ts'
 import {
   type DshHostContextLike,
   type InboundQqMessage,
@@ -630,9 +631,15 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
       const isCancelCommand = CANCEL_COMMAND_RE.test(rawText)
       const explicitMatch = !isCancelCommand ? EXPLICIT_TASK_RE.exec(rawText) : null
-      const autoMatched = !isCancelCommand && !explicitMatch && mode === 'auto' && isClearComputerWorkIntent(rawText)
+      const studyCommand = !isCancelCommand && !explicitMatch
+        ? expandAuthenticatedOwnerStudyBatch({ batch, principal, verifiedOwnerQqId: verifiedOwnerQq })
+        : null
+      const autoMatched = !isCancelCommand && !explicitMatch && !studyCommand && mode === 'auto' && isClearComputerWorkIntent(rawText)
 
-      if (!isCancelCommand && !explicitMatch && !autoMatched) {
+      if (!isCancelCommand && !explicitMatch && !studyCommand && !autoMatched) {
+        return { handled: false }
+      }
+      if (studyCommand && resolveTargetAgent().kind !== 'found') {
         return { handled: false }
       }
 
@@ -670,7 +677,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         return { handled: true, action: 'no_active_task' }
       }
 
-      const taskBody = explicitMatch ? (explicitMatch[1] ?? '').trim() : rawText
+      let taskBody = rawText
+      if (explicitMatch) taskBody = (explicitMatch[1] ?? '').trim()
+      else if (studyCommand) taskBody = studyCommand.prompt
       if (!taskBody) {
         await sendOwnerReply(
           verifiedOwnerQq,

@@ -312,6 +312,7 @@ export function KnowledgeCitations({
           request={previewRequest}
           readCitationPreview={readCitationPreview}
           onClose={closePreview}
+          sessionId={sessionId}
           {...(handlePreviewResync === undefined ? {} : { onResync: handlePreviewResync })}
           t={t}
         />

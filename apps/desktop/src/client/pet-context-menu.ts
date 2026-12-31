@@ -76,11 +76,16 @@ export interface PetContextMenuController {
   ) => void
 }
 
-const MEME_NAMES = [
-  '吃白饭的大肥鱼', '大的要来啦', '大的药来了', '要不直接骂他', '死掉了', '深度睡眠', '大烧货',
-  '先养着吧', '吃饱饱摸肚子', '誓死践行开源精神', '电死你', '可爱', 'token给妈妈保管', '假如给我三天多模态',
-  '厉害了我的鲸', '哦鲸鲸', '压力一只大肥鱼', '黎曼猜想没证明喵', '除了调情没啥用', '我不更新你们用什么',
-  '哪来的电脑病毒', '鱼片有资源吗', '大师这个区是什么意思', '就骚了怎么滴吧', '完蛋了把黄油删了', '就一碗', 'Ciallo',
+const SAFE_MEME_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['日常表情', [
+    '吃白饭的大肥鱼', '吃饱饱摸肚子', '深度睡眠', '先养着吧', '可爱',
+    '电死你', '就一碗', '哦鲸鲸', '厉害了我的鲸', '压力一只大肥鱼', 'Ciallo',
+  ]],
+  ['趣味玩梗', [
+    '大的要来啦', '大的药来了', '誓死践行开源精神', 'token给妈妈保管',
+    '假如给我三天多模态', '黎曼猜想没证明喵', '我不更新你们用什么',
+    '哪来的电脑病毒', '大师这个区是什么意思',
+  ]],
 ] as const
 
 const EVENT_LABELS: Record<string, string> = { balance: '余额档位', whisper: '碎碎念', workStatus: '工作状态' }
@@ -337,10 +342,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
         ? [menuItem(shape.sleeping ? '起来' : '睡觉', 'petSleep', false, 'Z 键')]
         : []),
       submenu('动作', actionSubmenus(catalog)),
-      submenu('配图', [
-        submenu('纳入对话的配图', MEME_NAMES.slice(0, 20).flatMap(memeLeaf)),
-        submenu('其他', MEME_NAMES.slice(20).flatMap(memeLeaf)),
-      ]),
+      submenu('配图', SAFE_MEME_GROUPS.map(([label, names]) => submenu(label, names.flatMap(memeLeaf)))),
       divider(),
       menuItem('查看余额', 'petBalance'),
       menuItem('一键静默 / 暂停打扰', 'petPanic'),

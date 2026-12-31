@@ -85,6 +85,8 @@ const VALID_MEMORY_KINDS: Readonly<Record<MemoryKind, MemoryKind>> = {
   experience: 'experience',
   mistake: 'mistake',
   weak_concept: 'weak_concept',
+  misconception: 'misconception',
+  reviewed_concept: 'reviewed_concept',
   template: 'template',
   study_goal: 'study_goal',
   reference: 'reference',

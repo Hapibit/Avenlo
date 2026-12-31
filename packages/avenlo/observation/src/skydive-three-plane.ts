@@ -318,6 +318,9 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     tier: 'control',
     rawTarget: preliminary.target ?? cap.targetLabel,
   }).rule.tier
+  if (riskTier !== 'R0' && riskTier !== 'R1') {
+    return { kind: 'fallback', reason: 'r2_requires_transactional' }
+  }
 
   const singleMeta = stepMeta[0]
   const stepResolved = resolveStepForDispatch(

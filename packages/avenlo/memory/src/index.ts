@@ -102,8 +102,15 @@ export type {
   MemoryHealthReport, MemoryId, MemoryLimits, MemoryLocalEmbeddingSettings, MemoryPetDigestItem, MemoryPetDigestOptions,
   MemoryRecallOutcome, MemoryRecallStrategy, MemoryRemoteEmbeddingSettings, MemoryRevertResult, MemoryRotCandidate,
   MemorySource, MemoryTopicBucketSummary, ProceduralSkillSpec, RecentNoteInput, RecentWriter,
-  SessionMemoryPolicy,
+  SessionMemoryPolicy, StudyEscapeHatchInput, StudyEscapeHatchResult, StudySourceRef, StudyTopicSummary,
+  StudyWorkbenchItem, StudyWorkbenchOverview,
 } from './types.ts'
+export {
+  DEFAULT_STUDY_AUX_BUDGET_WINDOW_PREFIX, DEFAULT_STUDY_AUX_CALL_LIMIT, DEFAULT_STUDY_AUX_CALLS_WINDOW_PREFIX,
+  DEFAULT_STUDY_AUX_TOKEN_BUDGET, refundStudyAuxBudget, reserveStudyAuxBudget,
+  resolveDailyStudyCallsBudgetWindow, resolveDailyStudyTokenBudgetWindow,
+  type StudyAuxBudgetOptions, type StudySubBudgetReserveResult,
+} from './study-budget.ts'
 export type { AvenloCoreDomain, AvenloCoreDomainEvent, AvenloCoreDomainListener, CoreDbPoolStats } from './core-db.ts'
 export type { VectorCacheLike } from './runtime-db.ts'
 export type {
@@ -155,7 +162,7 @@ const embeddingScopeFields = {
   authorizeSession: z.boolean().default(false),
   workspaceIds: z.array(z.string().pattern(/\S/u).required()).default([]),
 }
-const embeddingModeSchema = z.union([...MEMORY_EMBEDDING_MODES]).volatile()
+const embeddingModeSchema = z.union([...MEMORY_EMBEDDING_MODES]).default('builtin-local').volatile()
 const localEmbeddingSchema = z.object({
   endpoint: z.string(), model: z.string().pattern(/\S/u), dimensions: z.number().step(1).min(1).max(8192),
 }).extra('default', undefined).volatile()

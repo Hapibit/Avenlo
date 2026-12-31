@@ -8,7 +8,8 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { startPetDesktopBridge, type PetBridgeRemote } from '../src/client/desktop-bridge.ts'
-import { NS, zh } from '../src/client/locales.ts'
+import { en, NS, zh } from '../src/client/locales.ts'
+import { PetCustomAppearanceRow } from '../src/client/PetAppearanceRows.tsx'
 import { PetPage } from '../src/client/PetPage.tsx'
 import { createPetBubbleController } from '../src/client/web-pet-carrier-bubble.ts'
 import {
@@ -573,5 +574,57 @@ describe('F-18: cold start prefetches only idle and lazy-loads remaining actions
       await bridge.dispose()
       await bridge.done
     }
+  })
+})
+
+describe('Pet-P1-6 & P1-7: web carrier disables desktop-only controls and removes appearance jargon', () => {
+  it('disables desktop-only controls when isWebCarrier is true while keeping web controls editable', () => {
+    const view = petFixture()
+    const props = createTestPetPageProps(view, {
+      desktopAvailable: true,
+      isWebCarrier: true,
+      t: translate,
+    })
+    render(<PetPage {...props} />)
+
+    expect(screen.getByRole('checkbox', { name: zh.proactiveChatFeature })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('checkbox', { name: zh.proactiveVoiceEnabled })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('checkbox', { name: zh.whisperFeature })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('checkbox', { name: zh.clickSound })).toHaveProperty('disabled', false)
+
+    expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: zh.voiceHotkeyLabel })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('checkbox', { name: zh.desktopWatchEnabled })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('checkbox', { name: zh.edgePeekEnabled })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('checkbox', { name: zh.windowSupervisorEnabled })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('spinbutton', { name: zh.x })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('spinbutton', { name: zh.y })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: zh.savePlacement })).toHaveProperty('disabled', true)
+  })
+
+  it('uses plain appearance copy without Stage-1/Stage-2 jargon or raw built-in id subtitle', () => {
+    expect(zh.quickImportStage2).toBe('导入自定义桌宠目录')
+    expect(en.quickImportStage2).toBe('Import custom pet folder')
+    expect(en.quickImportStage2Hint).not.toMatch(/Stage-[12]/iu)
+    render(
+      <ul>
+        <PetCustomAppearanceRow
+          entry={{ id: 'dsh-pet-original', version: 'c253868-1', bytes: 4096, used: true }}
+          isConfirmingRemove={false}
+          ready={true}
+          desktopAvailable={true}
+          hasPendingAppearance={false}
+          t={translate}
+          onUseEntry={vi.fn()}
+          onStartRemove={vi.fn()}
+          onConfirmRemove={vi.fn()}
+          onCancelRemove={vi.fn()}
+        />
+      </ul>,
+    )
+    expect(screen.getByText(zh.builtin)).toBeTruthy()
+    expect(screen.queryByText(/dsh-pet-original/)).toBeNull()
+    expect(screen.getByText(zh.builtin).closest('[title]')?.getAttribute('title')).toBe('dsh-pet-original · c253868-1')
   })
 })

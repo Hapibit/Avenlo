@@ -76,33 +76,36 @@ export function createPetDomTree(
 
   const chat = btn('pet-icon', undefined, {
     ariaLabel: '聊天',
+    title: '打字聊天（L）',
     dataset: { petChat: '' },
     icon: 'M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 18.5z M8 16l1-4 6.5-6.5a1.4 1.4 0 0 1 2 2L11 14z',
   })
   const call = btn('pet-icon', undefined, {
     ariaLabel: '语音通话',
-    title: '点击开始/结束语音通话，长按按住说话（全局语音快捷键可在设置中配置）',
+    title: '点击语音通话 · 长按说话',
     dataset: { petCall: '' },
     icon: 'M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4',
   })
-  const chip = (key: string, label: string) => btn('pet-dock-chip', label, {
-    hidden: true, ariaLabel: label, dataset: { [key]: '' },
+  const chip = (key: string, label: string, title: string) => btn('pet-dock-chip', label, {
+    hidden: true, ariaLabel: label, title, dataset: { [key]: '' },
   })
-  const dockTalk = chip('petDockTalk', '聊一句')
-  const dockFeed = chip('petDockFeed', '喂食')
-  const dockSleep = chip('petDockSleep', '睡觉')
-  const dockAction = chip('petDockAction', '换动作')
+  const petName = resolvePetName()
+  const dockDivider = el(doc, 'span', { className: 'pet-dock-divider', hidden: true, attrs: { 'aria-hidden': 'true' } })
+  const dockTalk = chip('petDockTalk', '搭话', `让${petName}随便聊聊`)
+  const dockFeed = chip('petDockFeed', '喂食', `给${petName}投喂`)
+  const dockSleep = chip('petDockSleep', '睡觉', '哄去睡觉 / 叫醒')
+  const dockAction = chip('petDockAction', '换动作', '随机换一个动作')
   const dock = el(doc, 'div', {
     className: 'pet-dock', dataset: { petDock: '' },
-    children: [chat, call, dockTalk, dockFeed, dockSleep, dockAction],
+    children: [chat, call, dockDivider, dockTalk, dockFeed, dockSleep, dockAction],
   })
 
   const treatBtn = (treat: PetFeedingTreat, label: string) => btn('pet-feed-item', label, {
     ariaLabel: `投喂${label}`, dataset: { petFeedTreat: treat },
   })
-  const feedMealBtn = treatBtn('meal', '碗饭')
+  const feedMealBtn = treatBtn('meal', '热乎饭')
   const feedDrinkBtn = treatBtn('drink', '冰西瓜')
-  const feedTokenBtn = treatBtn('token', 'Token')
+  const feedTokenBtn = treatBtn('token', '能量小零食')
   const feedTray = el(doc, 'div', {
     className: 'pet-feed-tray', dataset: { petFeedTray: '' }, hidden: true,
     attrs: { role: 'group', 'aria-label': '投喂小食盘' },
@@ -171,7 +174,7 @@ export function createPetDomTree(
     children: [el(doc, 'span'), el(doc, 'span'), el(doc, 'span')],
   })
 
-  const dropBadge = el(doc, 'span', { className: 'pet-drop-badge', text: `松手投喂给${resolvePetName()}` })
+  const dropBadge = el(doc, 'span', { className: 'pet-drop-badge', text: `松手喂给${petName}阅读` })
   const makeDropPill = (mode: PetDropMode, text: string, selected = false) => el(doc, 'span', {
     className: `pet-drop-mode-pill${selected ? ' is-selected' : ''}`, text, dataset: { petDropMode: mode },
   })
@@ -198,7 +201,7 @@ export function createPetDomTree(
   anchor.style.height = `${view.innerHeight}px`
 
   return {
-    rigLayer, stage, body, status, dock, chat, call, dockTalk, dockFeed, dockSleep, dockAction,
+    rigLayer, stage, body, status, dock, chat, call, dockDivider, dockTalk, dockFeed, dockSleep, dockAction,
     feedTray, feedMealBtn, feedDrinkBtn, feedTokenBtn, composer, plus, filePicker, input, send,
     composerStack, chatLog, stagedFilesBar, statusPill, skydiveChip, failedInputs, callPanel, mute, interrupt,
     callState, hangup, menu, summary, actions, stop, hide, anchor, speakingBadge, dropOverlay,
@@ -209,7 +212,7 @@ export function createPetDomTree(
 /** 依据当前形象的动作目录与睡眠状态同步悬停 Dock 快捷按钮与投喂小食盘显隐。 */
 export function syncDockQuickButtonsView(dom: PetDocumentDom, shape: Shape | undefined): void {
   if (shape === undefined || shape.disposed) {
-    for (const node of [dom.dockTalk, dom.dockFeed, dom.dockSleep, dom.dockAction, dom.feedTray]) node.hidden = true
+    for (const node of [dom.dockDivider, dom.dockTalk, dom.dockFeed, dom.dockSleep, dom.dockAction, dom.feedTray]) node.hidden = true
     return
   }
   const catalog = shape.appearance.catalog.actions
@@ -228,6 +231,7 @@ export function syncDockQuickButtonsView(dom: PetDocumentDom, shape: Shape | und
   dom.dockAction.hidden = !awake || !catalog.some(
     a => a.role === 'action' && a.pool !== 'sleep' && a.pool !== 'drag' && a.pool !== 'move' && a.pool !== 'turn',
   )
+  dom.dockDivider.hidden = dom.dockTalk.hidden && dom.dockFeed.hidden && dom.dockSleep.hidden && dom.dockAction.hidden
 }
 
 /** 渲染聊天框上方已附加文件条与投喂模式切换按钮。 */

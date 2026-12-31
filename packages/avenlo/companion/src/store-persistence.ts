@@ -1,6 +1,7 @@
 /** 搭子人设、成长洞察（含物理级联证据表）、基线、心情与生理状态的 SQLite 持久化与校验辅助。 */
 import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import { isSafeRelativeStudyPath, sanitizeStudySourceRef } from '@deepseek-ai/dsh-avenlo-contracts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { clearVibeStateInTx, readVibeStateInTx, type PersistedVibeState } from './body-action-transition.ts'
@@ -37,6 +38,7 @@ import type {
   PersonaRecord,
   PersonaUpdate,
   SessionPosture,
+  StudySourceRef,
   VitalsChange,
   VitalsSnapshot,
   VitalsState,
@@ -81,17 +83,48 @@ export function sanitizeSafeLearningText(raw: unknown, maxChars: number): string
   return sanitizeLearningField(raw, maxChars)
 }
 
-/** 清洗并校验学习高亮的来源文档锚点。 */
+/** 清洗并校验学习高亮的安全相对路径字段（先校验原始路径边界，再脱敏去除凭据）。 */
+export function sanitizeSafeLearningPath(raw: unknown, maxChars = MAX_LEARNING_ANCHOR_PATH_CHARS): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  if (raw.length > maxChars || !isSafeRelativeStudyPath(raw, maxChars)) return undefined
+  const trimmed = raw.trim()
+  const cleaned = sanitizeSafeLearningText(trimmed, maxChars)
+  if (cleaned === undefined || !isSafeRelativeStudyPath(cleaned, maxChars)) return undefined
+  return cleaned
+}
+
+/** 清洗并校验学习高亮的来源文档锚点（兼容字符串路径或 `{ path, page? }` 对象）。 */
 export function sanitizeLearningSourceDoc(raw: unknown): { readonly path: string; readonly page?: number } | undefined {
+  if (typeof raw === 'string') {
+    const path = sanitizeSafeLearningPath(raw)
+    return path === undefined ? undefined : { path }
+  }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const candidate = raw as Record<string, unknown>
-  const path = sanitizeSafeLearningText(candidate.path, MAX_LEARNING_ANCHOR_PATH_CHARS)
+  const path = sanitizeSafeLearningPath(candidate.path)
   if (path === undefined) return undefined
   const rawPage = candidate.page
   const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= MAX_LEARNING_SOURCE_PAGE
     ? rawPage
     : undefined
   return page === undefined ? { path } : { path, page }
+}
+
+/** 清洗并校验学习高亮或信号携带的结构化 `StudySourceRef`（阻断设备路径与凭据泄漏）。 */
+export function sanitizeLearningSourceRef(raw: unknown): StudySourceRef | undefined {
+  const base = sanitizeStudySourceRef(raw)
+  if (base === undefined) return undefined
+  const cleaned = pickDefined({
+    libraryId: sanitizeSafeLearningText(base.libraryId, 96),
+    path: sanitizeSafeLearningPath(base.path, 320),
+    title: sanitizeSafeLearningText(base.title, 140),
+    page: base.page,
+    startLine: base.startLine,
+    expectedSha256: sanitizeSafeLearningText(base.expectedSha256, 64),
+    graphFilePath: sanitizeSafeLearningPath(base.graphFilePath, 320),
+    nodeId: sanitizeSafeLearningText(base.nodeId, 96),
+  })
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined
 }
 
 function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] {
@@ -112,10 +145,11 @@ function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] 
     if (typeof rawAt !== 'number' || !Number.isFinite(rawAt) || rawAt < 0) continue
     const title = sanitizeSafeLearningText(entry['title'], 48)
     const sessionId = sanitizeSafeLearningText(entry['sessionId'], MAX_LEARNING_SESSION_ID_CHARS)
-    const graphFilePath = sanitizeSafeLearningText(entry['graphFilePath'], MAX_LEARNING_ANCHOR_PATH_CHARS)
+    const graphFilePath = sanitizeSafeLearningPath(entry['graphFilePath'])
     const sourceDoc = sanitizeLearningSourceDoc(entry['sourceDoc'])
+    const sourceRef = sanitizeLearningSourceRef(entry['sourceRef'])
     seenTopics.add(topic)
-    result.push({ topic, kind, at: rawAt, ...pickDefined({ title, sessionId, graphFilePath, sourceDoc }) })
+    result.push({ topic, kind, at: rawAt, ...pickDefined({ title, sessionId, graphFilePath, sourceDoc, sourceRef }) })
   }
   return result
 }

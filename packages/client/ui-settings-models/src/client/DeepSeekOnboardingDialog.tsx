@@ -24,7 +24,7 @@ import styles from './DeepSeekOnboardingDialog.module.css'
 
 /** Preset descriptor for one of the eight equal-parity first-run providers. */
 interface OnboardingProviderPreset {
-  readonly id: 'deepseek' | 'openai' | 'anthropic' | 'gemini' | 'bailian' | 'zhipu' | 'ollama' | 'custom'
+  readonly id: 'anthropic' | 'bailian' | 'deepseek' | 'gemini' | 'openai' | 'zhipu' | 'ollama' | 'custom'
   readonly provider: string
   readonly settingsNs: string
   readonly settingsPath: readonly string[]
@@ -40,22 +40,22 @@ interface OnboardingProviderPreset {
 
 const ONBOARDING_PROVIDERS: readonly OnboardingProviderPreset[] = [
   {
-    id: 'deepseek', provider: 'deepseek-official', settingsNs: 'llm-deepseek', settingsPath: [],
-    apiKeyEnv: 'DEEPSEEK_API_KEY', defaultBaseUrl: 'https://api.deepseek.com/anthropic',
-    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
-    labelKey: 'onboardingProviderDeepseek',
-  },
-  {
-    id: 'openai', provider: 'openai', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'openai'],
-    apiKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: 'https://api.openai.com/v1',
-    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
-    labelKey: 'onboardingProviderOpenai',
-  },
-  {
     id: 'anthropic', provider: 'anthropic', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'anthropic'],
     apiKeyEnv: 'ANTHROPIC_API_KEY', defaultBaseUrl: 'https://api.anthropic.com',
     keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
     labelKey: 'onboardingProviderAnthropic',
+  },
+  {
+    id: 'bailian', provider: 'aliyun-bailian', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'aliyun-bailian'],
+    apiKeyEnv: 'DASHSCOPE_API_KEY', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    api: 'openai-completions', keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderBailian',
+  },
+  {
+    id: 'deepseek', provider: 'deepseek-official', settingsNs: 'llm-deepseek', settingsPath: [],
+    apiKeyEnv: 'DEEPSEEK_API_KEY', defaultBaseUrl: 'https://api.deepseek.com/anthropic',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderDeepseek',
   },
   {
     id: 'gemini', provider: 'google', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'google'],
@@ -64,10 +64,10 @@ const ONBOARDING_PROVIDERS: readonly OnboardingProviderPreset[] = [
     labelKey: 'onboardingProviderGemini',
   },
   {
-    id: 'bailian', provider: 'aliyun-bailian', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'aliyun-bailian'],
-    apiKeyEnv: 'DASHSCOPE_API_KEY', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    api: 'openai-completions', keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
-    labelKey: 'onboardingProviderBailian',
+    id: 'openai', provider: 'openai', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'openai'],
+    apiKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: 'https://api.openai.com/v1',
+    keyRequired: true, showBaseUrl: false, showModel: false, needsModel: false,
+    labelKey: 'onboardingProviderOpenai',
   },
   {
     id: 'zhipu', provider: 'zai-coding-cn', settingsNs: PI_AI_ADAPTER_NS, settingsPath: ['providers', 'zai-coding-cn'],
@@ -137,12 +137,12 @@ export type DeepSeekOnboardingDialogProps = ProviderOnboardingDialogProps
  * @returns the onboarding modal or null when no intervention is needed.
  */
 export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): ReactNode {
-  const { complete, openSection, controller, useModels, useAutomatic, operations, schema, t, track, explicit = false } = props
+  const { complete, openSection, controller, useModels, useAutomatic, operations, schema, t, explicit = false } = props
   const automaticOnMount = useAutomatic(value => value)
   const [automatic] = useState(automaticOnMount)
   const state = useModels(snapshot => snapshot)
   const readiness = onboardingReadiness(state)
-  const [selectedId, setSelectedId] = useState<OnboardingProviderPreset['id']>('deepseek')
+  const [selectedId, setSelectedId] = useState<OnboardingProviderPreset['id']>('anthropic')
   const [apiKey, setApiKey] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
   const [modelId, setModelId] = useState('')
@@ -237,7 +237,6 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
 
     setStatus('saving')
     setError('')
-    track?.('api_key_save_click', {})
 
     const matchedRow = state.rows.find(row => row.entry.provider === selected.provider)
     const targetNs = matchedRow !== undefined && matchedRow.entry.settingsNs !== ''
@@ -297,7 +296,7 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
     complete()
   }, [
     complete, controller, operations, schema, selected, state.namespaces, state.rows,
-    status, t, track, trimmedKey, trimmedModel, trimmedUrl,
+    status, t, trimmedKey, trimmedModel, trimmedUrl,
   ])
 
   if (!automatic && !explicit) return null

@@ -77,11 +77,13 @@ export function useExplainFollowUp(params: UseExplainFollowUpParams) {
   const [inlineAskText, setInlineAskText] = useState('')
   const [inlineAskBusy, setInlineAskBusy] = useState(false)
   const [inlineAskError, setInlineAskError] = useState<string | null>(null)
+  const [escapeHatchBusy, setEscapeHatchBusy] = useState(false)
 
   const inlineAskInputRef = useRef<HTMLInputElement | null>(null)
   const lastAskTriggerRef = useRef<HTMLElement | null>(null)
   const confirmSendLockRef = useRef(false)
   const inlineAskSendLockRef = useRef(false)
+  const escapeHatchSendLockRef = useRef(false)
   const sendBusyRef = useRef(sendBusy)
   sendBusyRef.current = sendBusy
 
@@ -93,8 +95,10 @@ export function useExplainFollowUp(params: UseExplainFollowUpParams) {
   const resetFollowUpOnCardChange = useCallback((): void => {
     confirmSendLockRef.current = false
     inlineAskSendLockRef.current = false
+    escapeHatchSendLockRef.current = false
     setSendBusy(false)
     setInlineAskBusy(false)
+    setEscapeHatchBusy(false)
     setPendingSend(null)
     setSendError(null)
     setInlineAskError(null)
@@ -207,6 +211,39 @@ export function useExplainFollowUp(params: UseExplainFollowUpParams) {
     writeDraftToSession(promptText, false)
     onReceipt(receipt)
   }, [isLabExpanded, onReceipt, openInlineAskWithDraft, writeDraftToSession])
+
+  const sendOrPrefillFollowUp = useCallback(async (rawPrompt: string): Promise<void> => {
+    const cleaned = sanitizeFollowUpPrompt(rawPrompt)
+    if (cleaned === null || escapeHatchSendLockRef.current) return
+    const fallbackToDraft = (): void => {
+      writeDraftToSession(cleaned, isLabExpanded)
+      if (isLabExpanded) openInlineAskWithDraft(cleaned)
+    }
+    if (sendPrompt === undefined) {
+      fallbackToDraft()
+      return
+    }
+    escapeHatchSendLockRef.current = true
+    const isStillCurrent = createCurrentCardGuard(sessionId, callId)
+    setEscapeHatchBusy(true)
+    try {
+      const result = await sendPrompt(cleaned)
+      if (!isStillCurrent()) return
+      if (!result.ok) {
+        if (result.unavailable !== true) {
+          console.debug('[ui-avenlo-explain] escape-hatch sendPrompt declined, falling back to draft:', result.reason)
+        }
+        fallbackToDraft()
+      }
+    } catch (error: unknown) {
+      console.debug('[ui-avenlo-explain] escape-hatch sendPrompt threw, falling back to draft:', error)
+      if (!isStillCurrent()) return
+      fallbackToDraft()
+    } finally {
+      escapeHatchSendLockRef.current = false
+      if (isStillCurrent()) setEscapeHatchBusy(false)
+    }
+  }, [callId, createCurrentCardGuard, isLabExpanded, openInlineAskWithDraft, sendPrompt, sessionId, writeDraftToSession])
 
   const applyQuickBreakdownPrompt = useCallback((mode: ExplainQuickBreakdownMode): void => {
     if (settledMeta === null) return
@@ -324,12 +361,14 @@ export function useExplainFollowUp(params: UseExplainFollowUpParams) {
 
   return {
     inlineAskOpen,
+    escapeHatchBusy,
     inlineAskBarProps,
     confirmRegionProps,
     resetFollowUpOnCardChange,
     clearPendingAndErrorsForReset,
     openInlineAskWithDraft,
     prefillFollowUpDraft,
+    sendOrPrefillFollowUp,
     handleToggleCompanionAsk,
     queuePendingSend,
     appendInlineAskText,

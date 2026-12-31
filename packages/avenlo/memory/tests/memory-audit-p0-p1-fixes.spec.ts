@@ -547,6 +547,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
       limit: 2,
       recallStrategy: 'model-first',
       embeddingMode: 'bailian',
+      rerankModel: 'gte-rerank-v2',
       readBailianKey: async () => 'sk-bailian-dummy',
       isScopeAuthorized: () => true,
       budgetLedger: exhaustedLedger,

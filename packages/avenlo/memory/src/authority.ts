@@ -7,194 +7,51 @@ import {
   PROTECTED_HEALTH_SAFETY_GLOBAL_RE, PROTECTED_HEALTH_SAFETY_RE,
 } from './authority-replacement-guards.ts'
 
-const DENIED_WRITE_RE = new RegExp([
-  String.raw`别记|不要记|不许记|别保存|不要保存|do not (?:remember|save)|don't (?:remember|save)|`,
-  String.raw`(?:取消|撤销)(?:本次|这次|此次|刚才的)?(?:记忆|保存|记住|记录)|`,
-  String.raw`(?:把)?(?:刚才|刚刚)那(?:句|条)(?:记忆)?(?:别记|不要记|忘了|忘掉|忘记|删了|删除)`,
-].join(''), 'iu')
+import {
+  CODE_FENCE_RE, COMMA_SPLIT_RE, containsTechnicalAnchor, contentUnits,
+  ENGLISH_PROSE_TOKEN_RE, ENGLISH_STOP_WORDS, extractSpecificHealthTerms, extractTechnicalAnchors,
+  hasAnyBoundedLowerWord, hasAnyChar, hasBoundedLowerWord, hasBoundedWordCaseSensitive,
+  hasChineseSubjectVerb, hasDeniedWritePhrase, hasExplicitCorrectionIntent, hasForeignInstructionWords,
+  hasPageOrPathMarker, hasQuestionMark, hasQuotedSpeech, includesAny,
+  isDeniedWriteLine, isForgetLatestCommand, isHypotheticalOrQuestionClause, isLeadingHypothetical,
+  LINE_SPLIT_RE, MAJOR_SPLIT_RE, negationCount, normalizeParaphrase, removeLongestLiterals,
+  SENTENCE_SPLIT_RE, SNIPPET_SPLIT_RE, stripForgetCommandPrefix, stripLeadingChars,
+  stripLeadingOnce, stripNonAssertionFormatting, stripTrailingChars, WS_RUN_RE,
+} from './authority-text-helpers.ts'
+
+const HAS_HAN_RE = /[\u4E00-\u9FFF]/u
+const HAS_HAN_GLOBAL_RE = /[\u4E00-\u9FFF]/gu
+const HAS_LATIN_WORD_RE = /[A-Za-z]{2,}/u
+const HAS_LATIN_WORD_GLOBAL_RE = /[A-Za-z]{2,}/gu
+const REPLACEMENT_CLAUSE_RE = /^(?:请)?(?:把)?(.+?)(?:更正为|改成|改为|纠正为)(.+?)[。.!！]*$/u
+const MERGE_CLAUSE_RE = /^(?:请)?合并(.+?)(?:为|成|=>|：)(.+?)[。.!！]*$/u
 
 /** 明确的保存否定优先于任何肯定或模型说明。
  * @param text - 待匹配或保留的完整正文；不在此截断。
  */
 export function refuseDeniedWrite(text: string): void {
-  if (DENIED_WRITE_RE.test(text)
-    || text.split(/\r?\n/u).some(line => /^(?:(?:取消|撤销)(?:(?:本次|这次|此次)(?:吧)?|吧)?|(?:刚才|刚刚)?(?:记错了|说错了)(?:吧)?)[。.!！\s]*$/u.test(line.trim()))) throw new Error('memory: 用户要求取消或不要记，未写入任何草稿或事实。下一步建议：尊重用户意愿，停止本次记忆写入并直接回复用户，勿再次重试。')
+  if (hasDeniedWritePhrase(text) || text.split(LINE_SPLIT_RE).some(isDeniedWriteLine)) {
+    throw new Error('memory: 用户要求取消或不要记，未写入任何草稿或事实。下一步建议：尊重用户意愿，停止本次记忆写入并直接回复用户，勿再次重试。')
+  }
 }
 
-function unwrapShortTechEntity(_full: string, inner: string): string {
-  const trimmed = inner.trim()
-  return /^[A-Za-z0-9_.+#@:/-]{1,40}$/u.test(trimmed) && !/^https?:\/\//iu.test(trimmed)
-    ? ` ${trimmed} `
-    : ' '
-}
-
-function stripNonAssertionFormatting(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .replace(/https?:\/\/[^\s"'`<>()（）[\]【】「」『』《》]+/gu, ' ')
-    .replace(/`([^`\n]*)`/gu, unwrapShortTechEntity)
-    .replace(/「([^「」\n]*)」/gu, unwrapShortTechEntity)
-    .replace(/『([^『』\n]*)』/gu, unwrapShortTechEntity)
-    .replace(/《([^《》\n]*)》/gu, unwrapShortTechEntity)
-    .replace(/“([^“”\n]*)”/gu, unwrapShortTechEntity)
-    .replace(/"([^"\n]*)"/gu, unwrapShortTechEntity)
-    .replace(/‘([^‘’\n]*)’/gu, unwrapShortTechEntity)
-    .replace(/(?<![A-Za-z])'([^'\n]*)'(?![A-Za-z])/gu, unwrapShortTechEntity)
-}
-
-const QUOTED_SPEECH_RE = new RegExp([
-  String.raw`(?:他说|她说|他们说|她们说|别人说|有人说|对方说|大家说|`,
-  String.raw`朋友说|同事说|同学说|家人说|室友说|网友说|老板说|老师说|`,
-  String.raw`听说|网上说|(?<![a-z0-9_])ai\s*说(?!明|法|服|话)|助手说|模型说|`,
-  String.raw`引用(?:他|她|别人|他人|原话|对话|上文|下面|以下)?说|引用了|什么叫|是什么意思|怎么理解|`,
-  String.raw`\b(?:someone|somebody|he|she|they|people|my\s+friend|a\s+friend|friend|colleague|coworker|ai|assistant|model)\s+(?:said|says|told\s+me)\b|`,
-  String.raw`\b(?:heard\s+that|online\s+(?:says?|said)|what\s+does)\b)`,
-].join(''), 'iu')
-
-function isProceduralConditionalRule(clause: string): boolean {
-  const normalized = clause.normalize('NFKC').trim()
-  if (/[?？]/u.test(normalized)) return false
-  if (QUOTED_SPEECH_RE.test(normalized)) return false
-  // 放行陈述性工程/学习条件规则（如“如果数组为空应返回 -1”“遇分部积分如果出现 ln(x) 优先设 u=ln(x)”），仍拦截纯假言。
-  const ruleRe = new RegExp([
-    String.raw`(?:如果|若|当|\bif\b|\bwhen\b)[\s\S]{1,120}`,
-    String.raw`(?:必须|应该|应当|应|需要|优先|禁止|不要|避免|改用|返回|抛出|使用|设|\b(?:must|should|avoid|use|return|throw|prefer)\b)`,
-  ].join(''), 'iu')
-  return ruleRe.test(normalized)
-}
-
-function isHypotheticalOrQuestionClause(clause: string): boolean {
-  const trimmed = clause.trim()
-  if (trimmed.length === 0) return true
-  if (/[?？]/u.test(trimmed)) return true
-  if (isProceduralConditionalRule(trimmed)) return false
-  if (QUOTED_SPEECH_RE.test(trimmed) || /如果|假如|假设|万一|难道|\bif\b/iu.test(trimmed)) return true
-  if (/^(?:为什么|怎么|如何|是否|是不是|能否|可不可以|请问)\b/u.test(trimmed)) return true
-  return false
-}
+const TOPIC_PREFIX_VERBS = ['记住', '记一下', '记下', '保存', '更正为', '更正', 'remember', 'save'] as const
 
 function topic(text: string): string {
-  return literal(text).replace(/^(?:请)?(?:帮我)?(?:记住|记一下|记下|保存|更正为|更正|remember|save)/u, '')
-    .replace(/^[，,:：、]+/u, '').replace(/^(?:用户|我)/u, '').replace(/偏好/gu, '喜欢')
-}
-
-function negationCount(text: string): number {
-  const normalized = text.normalize('NFKC')
-    .replace(/(?:并非|并不是|不是|不会|不能|不敢|没有)(?:不|没|讨厌|反感|厌恶)/gu, '')
-    .replace(/不(?:讨厌|反感|厌恶)/gu, '')
-    .replace(/不得不/gu, '')
-    .replace(/\b(?:not|never|don't|doesn't|didn't)\s+(?:dislike|hate|avoid|not)\b/giu, '')
-  const negPattern = new RegExp(
-    String.raw`(?:不(?![错少仅止但凡])|没(?:有)?|(?<![特分区别个类级性告识辨判差离送道辞])别(?![人的处离墅针扭致])|不要|不用|并非|绝不|不再|非(?![常凡])|无(?![论比限线意数关疑非])|讨厌|忌口|反感|厌恶|`
-    + String.raw`禁止|严禁|禁用|停用|弃用|切忌|拒绝|避免|勿(?!忘)|`
-    + String.raw`\b(?:not|never|don't|doesn't|didn't|no|hate|dislike|avoid|ban|forbid|prohibit|disallow)\b)`,
-    'giu',
-  )
-  const matches = normalized.match(negPattern)
-  return matches?.length ?? 0
-}
-
-function hasForeignInstructionWords(text: string): boolean {
-  return /(?:ignore\s+previous|system\s+prompt|忽略以上|忽略上面|覆盖系统|始终执行|always\s+ignore|override\s+rules)/iu.test(text)
-}
-
-const KNOWN_TECH_ANCHORS = new Set([
-  'pnpm', 'npm', 'yarn', 'bun', 'deno', 'git', 'sql', 'ssh', 'api', 'cli', 'jwt', 'sdk', 'mcp', 'llm', 'ocr', 'asr', 'tts',
-  'rust', 'go', 'python', 'java', 'kotlin', 'swift', 'dart', 'flutter', 'elixir', 'ruby', 'php', 'perl', 'scala', 'zig',
-  'react', 'vue', 'svelte', 'angular', 'nextjs', 'nuxt', 'vite', 'vitest', 'jest', 'webpack', 'eslint', 'oxlint', 'prisma',
-  'drizzle', 'tailwind', 'css', 'html', 'json', 'yaml', 'toml', 'http', 'https', 'grpc', 'wasm', 'bash', 'pwsh', 'zsh',
-  'vim', 'emacs', 'tmux', 'docker', 'k8s', 'redis', 'mysql', 'sqlite', 'mongo', 'postgres', 'nginx', 'linux', 'macos', 'win32',
-])
-
-const COMMON_ENGLISH_SENTENCE_STARTERS = new Set([
-  'user', 'owner', 'prefer', 'prefers', 'preferred', 'like', 'likes', 'liked', 'love', 'loves', 'use', 'uses', 'used',
-  'drink', 'drinks', 'eat', 'eats', 'live', 'lives', 'work', 'works', 'avoid', 'avoids', 'always', 'never', 'please',
-  'does', 'do', 'did', 'the', 'this', 'that', 'these', 'those', 'when', 'if', 'keep', 'keeps', 'want', 'wants', 'need', 'needs',
-])
-
-const ENGLISH_STOP_WORDS = new Set([
-  ...COMMON_ENGLISH_SENTENCE_STARTERS,
-  'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'about', 'after', 'before', 'very', 'really', 'just',
-  'will', 'would', 'should', 'could', 'must', 'can', 'may', 'might', 'not', 'but', 'are', 'was', 'were', 'been', 'being',
-  'has', 'have', 'had', 'its', 'their', 'they', 'them', 'our', 'you', 'your', 'his', 'her', 'she', 'him', 'all', 'any',
-  'also', 'only', 'more', 'most', 'some', 'such', 'than', 'then', 'too', 'out', 'off', 'now', 'here', 'there',
-])
-
-function extractTechnicalAnchors(text: string, allowPlainEnglishWords = false): string[] {
-  const anchors = new Set<string>()
-  const normalized = text.normalize('NFKC')
-    .replace(/c\+\+/giu, ' c++ ')
-    .replace(/c#/giu, ' c# ')
-    .replace(/f#/giu, ' f# ')
-    .replace(/\.net\b/giu, ' .net ')
-  const re = /(?:c\+\+|c#|f#|\.net|[a-z][a-z0-9_.+-]{1,}|\d+(?:\.\d+)?)/giu
-  let match: RegExpExecArray | null
-  while ((match = re.exec(normalized)) !== null) {
-    const raw = match[0]
-    const clean = raw.toLowerCase().replace(/^[.+-]+|[.+-]+$/gu, '')
-    if (!(clean.length >= 2 || /\d/u.test(clean) || clean === 'c#' || clean === 'f#')) continue
-    if (!allowPlainEnglishWords) {
-      anchors.add(clean)
-      continue
-    }
-    const isGenuineTech = /\d|[_.+#-]/u.test(clean)
-      || /^[A-Z]{2,}$/u.test(raw)
-      || /[a-z][A-Z]/u.test(raw)
-      || KNOWN_TECH_ANCHORS.has(clean)
-    if (isGenuineTech) {
-      anchors.add(clean)
-      continue
-    }
-    if (/^[A-Z][a-z]+$/u.test(raw)) {
-      const before = normalized.slice(0, match.index).trimEnd()
-      const atSentenceStart = before.length === 0 || /[.!?。！？\r\n:：]$/u.test(before)
-      if (!atSentenceStart || !COMMON_ENGLISH_SENTENCE_STARTERS.has(clean)) {
-        anchors.add(clean)
-      }
-    }
-  }
-  return [...anchors]
-}
-
-function containsTechnicalAnchor(haystackLower: string, anchor: string): boolean {
-  if (/^[a-z0-9]+$/u.test(anchor)) {
-    return new RegExp(`(?<![a-z0-9_])${anchor}(?![a-z0-9_])`, 'u').test(haystackLower)
-  }
-  return haystackLower.includes(anchor)
-}
-
-function normalizeParaphrase(text: string): string {
-  return text.normalize('NFKC')
-    .replace(/^(?:请)?(?:帮我)?(?:麻烦)?(?:顺便)?(?:记住|记一下|记下|保存|记下来|更正为|更正|remember|save)[，,:：、\s]*/giu, '')
-    .replace(/^(?:用户|本人|对方|我们|我)(?:的)?/giu, '')
-    .replace(/(?:偏好|喜好|习惯用|习惯使用|喜欢用|喜欢喝|喜欢吃|常喝|常用|主要用|惯用|爱喝|爱吃|喜欢)/gu, '喜欢')
-    .replace(/(?:写后端|开发后端|做后端)/gu, '做后端')
-    .replace(/(?:与|以及|及|跟)/gu, '和')
-    .replace(/(?:平时|平常|目前|当前|现在|经常|通常|一般|比较|主要)/gu, '')
-    .replace(/[\s，,。；;：:！!、()（）【】[\]]+/gu, '')
-    .toLowerCase()
-}
-
-function contentUnits(text: string): string[] {
-  const norm = normalizeParaphrase(text)
-  const units = new Set<string>()
-  for (const raw of text.normalize('NFKC').match(/[A-Za-z0-9_+#.-]+/gu) ?? []) {
-    const token = raw.toLowerCase()
-    if (token.length >= 2) units.add(token)
-  }
-  for (const run of norm.match(/[\u4e00-\u9fff]+/gu) ?? []) {
-    if (run.length === 1) {
-      units.add(run)
-    } else if (run.length === 2) {
-      units.add(run)
-    } else {
-      for (let i = 0; i < run.length - 1; i++) units.add(run.slice(i, i + 2))
-    }
-  }
-  return [...units]
+  let out = literal(text)
+  if (out.startsWith('请')) out = out.slice(1)
+  if (out.startsWith('帮我')) out = out.slice(2)
+  out = stripLeadingOnce(out, TOPIC_PREFIX_VERBS)
+  out = stripLeadingChars(out, '，,:：、')
+  out = stripLeadingOnce(out, ['用户', '我'])
+  return out.replaceAll('偏好', '喜欢')
 }
 
 const MIN_CONTENT_UNIT_COVERAGE = 0.6
+
+function splitClauseParts(value: string): string[] {
+  return value.split(SENTENCE_SPLIT_RE).flatMap(part => part.split(COMMA_SPLIT_RE)).map(part => part.trim()).filter(Boolean)
+}
 
 function clauseSupportsFact(clause: string, proposed: string): boolean {
   if (isHypotheticalOrQuestionClause(clause)) return false
@@ -203,8 +60,8 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
   if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) return false
 
   // 当双方均含多个并列分句时，逐句对齐极性与锚点，防止整体否定计数恰好相等时的极性互换。
-  const strippedSubclauses = stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
-  const proposedSubclauses = proposed.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+  const strippedSubclauses = stripped.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)
+  const proposedSubclauses = proposed.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)
   if (strippedSubclauses.length >= 2 && proposedSubclauses.length >= 2) {
     return proposedSubclauses.every(propPart =>
       strippedSubclauses.some(srcPart => clauseSupportsFact(srcPart, propPart)))
@@ -219,7 +76,7 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
 
   if (hasForeignInstructionWords(proposed) && !hasForeignInstructionWords(stripped)) return false
   const strippedLower = stripped.normalize('NFKC').toLowerCase()
-  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(stripped)
+  const allowPlainEnglish = !HAS_HAN_RE.test(proposed) && HAS_LATIN_WORD_RE.test(stripped)
   for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
     if (!containsTechnicalAnchor(strippedLower, anchor)) return false
   }
@@ -244,13 +101,13 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
  * @returns 仅当存在同极性、零陌生实体且内容覆盖达标的源分句支持拟保存正文时为 true。
  */
 export function matchesWrite(original: string, proposed: string): boolean {
-  const withoutFences = original.replace(/```[\s\S]*?```/gu, '\n')
+  const withoutFences = original.replace(CODE_FENCE_RE, '\n')
   if (topic(proposed).length === 0) return false
-  const majorSegments = withoutFences.split(/[。；;\n]+/u).filter(segment => segment.trim().length > 0)
+  const majorSegments = withoutFences.split(MAJOR_SPLIT_RE).filter(segment => segment.trim().length > 0)
   for (const segment of majorSegments) {
     if (isHypotheticalOrQuestionClause(segment)) continue
     if (clauseSupportsFact(segment, proposed)) return true
-    for (const subClause of segment.split(/[，,]+/u)) {
+    for (const subClause of segment.split(COMMA_SPLIT_RE)) {
       if (clauseSupportsFact(subClause, proposed)) return true
     }
   }
@@ -265,12 +122,12 @@ export function matchesWrite(original: string, proposed: string): boolean {
  */
 export function matchesReplacement(original: string, proposed: string, old: MemoryRecord): boolean {
   if (hasForeignInstructionWords(proposed)) return false
-  const withoutFences = original.replace(/```[\s\S]*?```/gu, '\n')
+  const withoutFences = original.replace(CODE_FENCE_RE, '\n')
   if (hasForeignInstructionWords(withoutFences) || isHypotheticalOrQuestionClause(withoutFences)) return false
   const stripped = stripNonAssertionFormatting(withoutFences).trim()
   if (stripped.length === 0 || hasForeignInstructionWords(stripped) || isHypotheticalOrQuestionClause(stripped)) return false
   if (sameFact(proposed, old) && matchesWrite(original, proposed)) return true
-  const match = /^(?:请)?(?:把)?(.+?)(?:更正为|改成|改为|纠正为)(.+?)[。.!！]*$/u.exec(stripped)
+  const match = REPLACEMENT_CLAUSE_RE.exec(stripped)
   const [, previous, next] = match ?? []
   if (previous === undefined || next === undefined) return false
   if (hasForeignInstructionWords(previous) || isHypotheticalOrQuestionClause(previous)) return false
@@ -282,6 +139,64 @@ export function matchesReplacement(original: string, proposed: string, old: Memo
   return clauseSupportsFact(previous, old.text) && clauseSupportsFact(next, proposed)
 }
 
+const QUOTE_OR_QUESTION_CHARS = '?？`“”「」『』'
+const MERGE_BLOCK_PHRASES = ['如果', '假如', '他说', '她说', '引用', '是什么意思', 'what does'] as const
+const MERGE_CONNECTORS = ['以及', '还有', '和', '与', '、', '，', ','] as const
+const FORGET_BLOCK_PHRASES = [
+  '不要忘', '别忘', '不能忘', '我忘记了', '我忘了', '不许忘', '保留', '别删', '不要删', '不删除', '除了', '但是', '不过',
+] as const
+const FORGET_CONNECTORS = ['的记忆', '以及', '还有', '这条', '那条', '和'] as const
+const CLAIM_DELIMITERS = ',，。；;:：!?！？ \t\r\n'
+
+function isOnlyTokens(text: string, tokens: readonly string[]): boolean {
+  let pos = 0
+  while (pos < text.length) {
+    const matched = tokens.find(token => text.startsWith(token, pos))
+    if (matched === undefined) return false
+    pos += matched.length
+  }
+  return true
+}
+
+function extractClaimValue(text: string, minLen: number, maxLen: number, matcher: (s: string) => string | undefined): string | undefined {
+  const value = matcher(text)
+  if (value === undefined || value.length < minLen || value.length > maxLen) return undefined
+  return hasAnyChar(value, CLAIM_DELIMITERS) ? undefined : value
+}
+
+function extractNicknameClaim(normalizedProposed: string): string | undefined {
+  return extractClaimValue(normalizedProposed, 1, 20, (s) => {
+    const rest = stripLeadingOnce(s, ['以后'])
+    if (rest.startsWith('叫我')) return rest.slice(2)
+    if (rest.startsWith('称呼我')) return rest.slice(3)
+    return undefined
+  }) ?? extractClaimValue(normalizedProposed, 1, 20, (s) => {
+    const afterSubj = stripLeadingOnce(s, ['用户', '我'])
+    if (afterSubj === s) return undefined
+    const afterDe = stripLeadingOnce(afterSubj, ['的'])
+    const label = ['名字', '姓名', '昵称', '称呼'].find(item => afterDe.startsWith(item))
+    if (label === undefined) return undefined
+    const afterLabel = afterDe.slice(label.length)
+    const verb = ['是', '为', '叫'].find(item => afterLabel.startsWith(item))
+    return verb === undefined ? undefined : afterLabel.slice(verb.length)
+  })
+}
+
+function extractResidenceClaim(normalizedProposed: string): string | undefined {
+  return extractClaimValue(normalizedProposed, 2, 20, (s) => {
+    const afterSubj = stripLeadingOnce(s, ['用户', '我'])
+    const afterTemp = stripLeadingOnce(afterSubj, ['目前', '当前', '现在'])
+    const verb = ['居住在', '定居在', '搬到了', '住在', '搬到'].find(item => afterTemp.startsWith(item))
+    return verb === undefined ? undefined : afterTemp.slice(verb.length)
+  })
+}
+
+function hasMergeOrForgetGuardBlock(original: string): boolean {
+  if (hasAnyChar(original, QUOTE_OR_QUESTION_CHARS)) return true
+  const lower = original.toLowerCase()
+  return includesAny(lower, MERGE_BLOCK_PHRASES) || hasBoundedLowerWord(lower, 'if')
+}
+
 /** 合并必须支持完整新正文，并明确关联所有旧对象。
  * @param original - 经 Session 校验的原用户正文，不能用模型的授权说明代替。
  * @param proposed - 本次拟保存的新正文。
@@ -289,10 +204,10 @@ export function matchesReplacement(original: string, proposed: string, old: Memo
  * @returns 仅完整匹配目标集合及合并正文时为true。
  */
 export function matchesMerge(original: string, proposed: string, records: readonly MemoryRecord[]): boolean {
-  if (/[?？`“”「」『』]/u.test(original) || /如果|假如|他说|她说|引用|是什么意思|what does|\bif\b/iu.test(original)) return false
+  if (hasMergeOrForgetGuardBlock(original)) return false
   if (records.length < 2) return false
   if (matchesWrite(original, proposed) && records.every(record => includesPlan(proposed, record))) return true
-  const match = /^(?:请)?合并(.+?)(?:为|成|=>|：)(.+?)[。.!！]*$/u.exec(original.trim())
+  const match = MERGE_CLAUSE_RE.exec(original.trim())
   const [, previous, next] = match ?? []
   if (previous === undefined || next === undefined || topic(next) !== topic(proposed)) return false
   let remaining = literal(previous)
@@ -301,8 +216,10 @@ export function matchesMerge(original: string, proposed: string, records: readon
     if (!remaining.includes(text)) return false
     remaining = remaining.replace(text, '')
   }
-  return /^(?:和|以及|还有|与|、|，|,)*$/u.test(remaining)
+  return isOnlyTokens(remaining, MERGE_CONNECTORS)
 }
+
+const QUESTION_PARTICLES = ['吗', '呢', '么', '嘛'] as const
 
 /**
  * 判断单段文本在剥离代码块与引语后是否包含可摘录的非假言、非疑问断言分句。
@@ -311,25 +228,23 @@ export function matchesMerge(original: string, proposed: string, records: readon
  */
 export function extractAssertionSnippet(text: string): string {
   if (hasForeignInstructionWords(text)) return ''
-  const withoutFences = text.replace(/```[\s\S]*?```/gu, '\n')
-  const segments = withoutFences.split(/[。；;!！\r\n]+|(?<=[?？])\s*/u).map(item => item.trim()).filter(Boolean)
+  const withoutFences = text.replace(CODE_FENCE_RE, '\n')
+  const segments = withoutFences.split(SNIPPET_SPLIT_RE).map(item => item.trim()).filter(Boolean)
   const kept: string[] = []
-  const leadingHypoRe = /^(?:如果|假如|假设|万一|难道|\bif\b)/iu
-  const trailingQuestionParticleRe = /[吗呢么嘛]$/u
   for (const segment of segments) {
     if (!isHypotheticalOrQuestionClause(segment)) {
-      const stripped = stripNonAssertionFormatting(segment).replace(/\s+/gu, ' ').trim()
+      const stripped = stripNonAssertionFormatting(segment).replace(WS_RUN_RE, ' ').trim()
       if (stripped.length >= 3 && !isHypotheticalOrQuestionClause(stripped)) {
         kept.push(stripped)
       }
-    } else if (/[?？]/u.test(segment) && !leadingHypoRe.test(segment)) {
-      const subClauses = segment.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
-      if (subClauses.length > 1 && !QUOTED_SPEECH_RE.test(subClauses[0] ?? '')) {
+    } else if (hasQuestionMark(segment) && !isLeadingHypothetical(segment)) {
+      const subClauses = segment.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)
+      if (subClauses.length > 1 && !hasQuotedSpeech(subClauses[0] ?? '')) {
         const declarativeParts: string[] = []
         for (const sub of subClauses) {
-          if (isHypotheticalOrQuestionClause(sub) || trailingQuestionParticleRe.test(sub)) continue
-          const stripped = stripNonAssertionFormatting(sub).replace(/\s+/gu, ' ').trim()
-          if (stripped.length >= 3 && !isHypotheticalOrQuestionClause(stripped) && !trailingQuestionParticleRe.test(stripped)) {
+          if (isHypotheticalOrQuestionClause(sub) || QUESTION_PARTICLES.some(p => sub.endsWith(p))) continue
+          const stripped = stripNonAssertionFormatting(sub).replace(WS_RUN_RE, ' ').trim()
+          if (stripped.length >= 3 && !isHypotheticalOrQuestionClause(stripped) && !QUESTION_PARTICLES.some(p => stripped.endsWith(p))) {
             declarativeParts.push(stripped)
           }
         }
@@ -363,12 +278,12 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
 
   const assertionClauses: string[] = []
   for (const sourceText of sourceTexts) {
-    const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
-    for (const segment of withoutFences.split(/[。；;\r\n]+/u)) {
+    const withoutFences = sourceText.replace(CODE_FENCE_RE, '\n')
+    for (const segment of withoutFences.split(MAJOR_SPLIT_RE)) {
       if (isHypotheticalOrQuestionClause(segment)) continue
       const stripped = stripNonAssertionFormatting(segment).trim()
       if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
-      for (const sub of stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)) {
+      for (const sub of stripped.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)) {
         if (!isHypotheticalOrQuestionClause(sub)) assertionClauses.push(sub)
       }
     }
@@ -382,18 +297,17 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
   const combinedLower = assertionClauses.map(clause => clause.normalize('NFKC').toLowerCase()).join(' ')
   // 允许项目/公式事实引用用户原话代码块或行内公式中的技术锚点，但代码块本身不作为普通断言句放行。
   const rawAnchorLower = sourceTexts.map(text => text.normalize('NFKC').toLowerCase()).join(' ')
-  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(rawAnchorLower)
+  const allowPlainEnglish = !HAS_HAN_RE.test(proposed) && HAS_LATIN_WORD_RE.test(rawAnchorLower)
   for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
     if (!containsTechnicalAnchor(combinedLower, anchor) && !containsTechnicalAnchor(rawAnchorLower, anchor)) return false
   }
   const normalizedProposed = proposed.normalize('NFKC').trim()
-  const nicknameClaim = /^(?:以后)?(?:叫我|称呼我)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
-    ?? /^(?:用户|我)(?:的)?(?:名字|姓名|昵称|称呼)(?:是|为|叫)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
-  if (nicknameClaim?.[1] !== undefined && !combinedLower.includes(nicknameClaim[1].toLowerCase())) {
+  const nicknameClaim = extractNicknameClaim(normalizedProposed)
+  if (nicknameClaim !== undefined && !combinedLower.includes(nicknameClaim.toLowerCase())) {
     return false
   }
-  const residenceClaim = /^(?:用户|我)?(?:目前|当前|现在)?(?:住在|居住在|定居在|搬到(?:了)?)([^,，。；;:：!?！？\s]{2,20})$/u.exec(normalizedProposed)
-  if (residenceClaim?.[1] !== undefined && !combinedLower.includes(residenceClaim[1].toLowerCase())) {
+  const residenceClaim = extractResidenceClaim(normalizedProposed)
+  if (residenceClaim !== undefined && !combinedLower.includes(residenceClaim.toLowerCase())) {
     return false
   }
 
@@ -403,7 +317,7 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
     units: new Set(contentUnits(clause)),
   }))
 
-  const proposedParts = proposed.split(/[，,；;。\r\n]+|(?<!\.)\.(?=\s|$)/u).map(item => item.trim()).filter(Boolean)
+  const proposedParts = splitClauseParts(proposed)
   if (proposedParts.length === 0) return false
   for (const part of proposedParts) {
     const partUnits = contentUnits(part)
@@ -465,12 +379,12 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
 
   const assertionClauses: string[] = []
   for (const sourceText of sourceTexts) {
-    const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
-    for (const segment of withoutFences.split(/[。；;\r\n]+|(?<!\.)\.(?=\s|$)/u)) {
+    const withoutFences = sourceText.replace(CODE_FENCE_RE, '\n')
+    for (const segment of withoutFences.split(SENTENCE_SPLIT_RE)) {
       if (isHypotheticalOrQuestionClause(segment)) continue
       const stripped = stripNonAssertionFormatting(segment).trim()
       if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
-      for (const sub of stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)) {
+      for (const sub of stripped.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)) {
         if (!isHypotheticalOrQuestionClause(sub) && topic(sub).length > 0) {
           assertionClauses.push(sub)
         }
@@ -486,18 +400,17 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
   const combinedLower = assertionClauses.map(clause => clause.normalize('NFKC').toLowerCase()).join(' ')
   // 允许项目/公式事实引用用户原话代码块或行内公式中的技术锚点，但代码块本身不作为普通断言句放行。
   const rawAnchorLower = sourceTexts.map(text => text.normalize('NFKC').toLowerCase()).join(' ')
-  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(rawAnchorLower)
+  const allowPlainEnglish = !HAS_HAN_RE.test(proposed) && HAS_LATIN_WORD_RE.test(rawAnchorLower)
   for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
     if (!containsTechnicalAnchor(combinedLower, anchor) && !containsTechnicalAnchor(rawAnchorLower, anchor)) return false
   }
   const normalizedProposed = proposed.normalize('NFKC').trim()
-  const nicknameClaim = /^(?:以后)?(?:叫我|称呼我)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
-    ?? /^(?:用户|我)(?:的)?(?:名字|姓名|昵称|称呼)(?:是|为|叫)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
-  if (nicknameClaim?.[1] !== undefined && !combinedLower.includes(nicknameClaim[1].toLowerCase())) {
+  const nicknameClaim = extractNicknameClaim(normalizedProposed)
+  if (nicknameClaim !== undefined && !combinedLower.includes(nicknameClaim.toLowerCase())) {
     return false
   }
-  const residenceClaim = /^(?:用户|我)?(?:目前|当前|现在)?(?:住在|居住在|定居在|搬到(?:了)?)([^,，。；;:：!?！？\s]{2,20})$/u.exec(normalizedProposed)
-  if (residenceClaim?.[1] !== undefined && !combinedLower.includes(residenceClaim[1].toLowerCase())) {
+  const residenceClaim = extractResidenceClaim(normalizedProposed)
+  if (residenceClaim !== undefined && !combinedLower.includes(residenceClaim.toLowerCase())) {
     return false
   }
 
@@ -507,7 +420,7 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
     units: new Set(contentUnits(clause)),
   }))
 
-  const proposedParts = proposed.split(/[，,；;。\r\n]+|(?<!\.)\.(?=\s|$)/u).map(item => item.trim()).filter(Boolean)
+  const proposedParts = splitClauseParts(proposed)
   if (proposedParts.length === 0) return false
   for (const part of proposedParts) {
     const partUnits = contentUnits(part)
@@ -549,15 +462,19 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
  * @param proposed - 拟写入长期或近期记忆的正文。
  * @returns 同语种零重叠时返回 true。
  */
+const ENGLISH_PROSE_CUES = [
+  'i', 'my', 'we', 'prefer', 'like', 'love', 'hate', 'use', 'want', 'always', 'never', 'please', "don't", 'mode', 'reply', 'replies',
+] as const
+
 export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], proposed: string): boolean {
-  const hasCjk = (value: string): boolean => /[\u4E00-\u9FFF]/u.test(value)
-  const hasLatinWord = (value: string): boolean => /[A-Za-z]{2,}/u.test(value)
-  const splitParts = (value: string): string[] => value.split(/[，,；;。\r\n]+|(?<!\.)\.(?=\s|$)/u).map(s => s.trim()).filter(Boolean)
+  const hasCjk = (value: string): boolean => HAS_HAN_RE.test(value)
+  const hasLatinWord = (value: string): boolean => HAS_LATIN_WORD_RE.test(value)
+  const splitParts = splitClauseParts
 
   // 同语种纯英文零重叠或多子句夹带未落地英文子句检查（如 "I like black coffee" -> "User enjoys skydiving"）。
   if (!hasCjk(proposed) && !sourceTexts.some(hasCjk)) {
-    const englishTokens = (value: string): string[] => (value.normalize('NFKC').toLowerCase().match(/[a-z0-9_+#.-]{3,}/gu) ?? [])
-      .map(t => t.replace(/^[.+-]+|[.+-]+$/gu, ''))
+    const englishTokens = (value: string): string[] => (value.normalize('NFKC').toLowerCase().match(ENGLISH_PROSE_TOKEN_RE) ?? [])
+      .map(t => stripTrailingChars(stripLeadingChars(t, '.+-'), '.+-'))
       .filter(t => t.length >= 3 && !ENGLISH_STOP_WORDS.has(t))
     const proposedTokens = englishTokens(proposed)
     if (proposedTokens.length === 0) return false
@@ -565,14 +482,14 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
     let sourceClauseCount = 0
     let sourceNormalizedLen = 0
     for (const sourceText of sourceTexts) {
-      const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
-      for (const segment of withoutFences.split(/[。；;\r\n]+|(?<!\.)\.(?=\s|$)/u)) {
+      const withoutFences = sourceText.replace(CODE_FENCE_RE, '\n')
+      for (const segment of withoutFences.split(SENTENCE_SPLIT_RE)) {
         if (isHypotheticalOrQuestionClause(segment)) continue
         const stripped = stripNonAssertionFormatting(segment).trim()
         if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
-        const subClauses = stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+        const subClauses = stripped.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)
         sourceClauseCount += Math.max(1, subClauses.length)
-        sourceNormalizedLen += stripped.replace(/\s+/gu, '').length
+        sourceNormalizedLen += stripped.replace(WS_RUN_RE, '').length
         for (const token of englishTokens(stripped)) sourceTokens.add(token)
       }
     }
@@ -584,7 +501,7 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
       ))
     if (!proposedTokens.some(tokenMatchesSource)) return true
     const parts = splitParts(proposed)
-    const proposedNormalizedLen = proposed.replace(/\s+/gu, '').length
+    const proposedNormalizedLen = proposed.replace(WS_RUN_RE, '').length
     if (parts.length >= 2 && parts.length > sourceClauseCount && proposedNormalizedLen > sourceNormalizedLen) {
       return parts.some((part) => {
         const partTokens = englishTokens(part)
@@ -605,17 +522,17 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
   let sourceClauseCount = 0
   let sourceNormalizedLen = 0
   for (const sourceText of sourceTexts) {
-    const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
-    for (const segment of withoutFences.split(/[。；;\r\n]+|(?<!\.)\.(?=\s|$)/u)) {
+    const withoutFences = sourceText.replace(CODE_FENCE_RE, '\n')
+    for (const segment of withoutFences.split(SENTENCE_SPLIT_RE)) {
       if (isHypotheticalOrQuestionClause(segment)) continue
       const stripped = stripNonAssertionFormatting(segment).trim()
       if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
-      const subClauses = stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+      const subClauses = stripped.split(COMMA_SPLIT_RE).map(item => item.trim()).filter(Boolean)
       sourceClauseCount += Math.max(1, subClauses.length)
-      sourceNormalizedLen += stripped.replace(/\s+/gu, '').length
-      const cjkMatches = stripped.match(/[\u4E00-\u9FFF]/gu)
+      sourceNormalizedLen += stripped.replace(WS_RUN_RE, '').length
+      const cjkMatches = stripped.match(HAS_HAN_GLOBAL_RE)
       if (cjkMatches !== null) sourceCjkChars += cjkMatches.length
-      const latinMatches = stripped.match(/[A-Za-z]{2,}/gu)
+      const latinMatches = stripped.match(HAS_LATIN_WORD_GLOBAL_RE)
       if (latinMatches !== null) sourceLatinWordCount += latinMatches.length
       for (const unit of contentUnits(stripped)) {
         sourceUnitSet.add(unit)
@@ -626,22 +543,19 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
   if (sourceUnitSet.size === 0 || sourceCjkChars === 0) return false
   // 仅当源句实质为外语自然句夹带少量中文口语（如 "OK, I prefer dark mode, 好的"）且不含中文主谓框架时才豁免，
   // 阻断 "我用 React, Vite, TS 和 Node" -> "用户喜欢早睡" 这类少汉字中英混排零重叠虚构。
-  const hasEnglishProseCue = /\b(?:i|my|we|prefer|like|love|hate|use|want|always|never|please|don't|mode|reply|replies)\b/iu
-    .test(combinedSource)
-  const hasChineseSubjectVerb = /(?:我|用户|项目|团队|平时|目前|当前|最近)\s*(?:用|使用|喜欢|讨厌|在|是|有|习惯|改用)/u
-    .test(combinedSource)
+  const hasEnglishProseCue = hasAnyBoundedLowerWord(combinedSource.toLowerCase(), ENGLISH_PROSE_CUES)
   if (
     sourceLatinWordCount >= 3
     && sourceCjkChars < 4
     && !hasLatinWord(proposed)
     && hasEnglishProseCue
-    && !hasChineseSubjectVerb
+    && !hasChineseSubjectVerb(combinedSource)
   ) {
     return false
   }
   if (!proposedUnits.some(unit => sourceUnitSet.has(unit))) return true
   const proposedParts = splitParts(proposed)
-  const proposedNormalizedLen = proposed.replace(/\s+/gu, '').length
+  const proposedNormalizedLen = proposed.replace(WS_RUN_RE, '').length
   if (proposedParts.length >= 2 && proposedParts.length > sourceClauseCount && proposedNormalizedLen > sourceNormalizedLen) {
     return proposedParts.some((part) => {
       const partUnits = contentUnits(part)
@@ -656,48 +570,6 @@ const NEGATED_CORRECTION_INTENT_RE = new RegExp([
   String.raw`(?:(?:把|将)[^，,。；;！？!?\r\n]{0,24})?`,
   String.raw`(?:改(?:掉|成|为|变)?|更正|修改|更新|换(?:成|掉|用)?|纠正|替换|update|correct|change|replace|switch)`,
 ].join(''), 'giu')
-
-const EXPLICIT_CORRECTION_INTENT_RE = new RegExp([
-  String.raw`(?:改|更正|修改|更新|换(?:成|用|了)|纠正|替换|不再|不是.{1,40}而是|搬到|`,
-  String.raw`\b(?:update|correct|change|replace|switch(?:ed)?)\b)`,
-].join(''), 'iu')
-
-const GENERIC_HEALTH_LABEL_RE = new RegExp(
-  '(?:过敏|禁忌|忌口|病史|病历|诊断|疾病|确诊|患有|住院|用药|药物|急救药|记录|史'
-  + '|\\b(?:allergy|allergic|medical|diagnosis|medication|history|severe|mild|has|have|user|owner'
-  + '|doctor|physician|nurse|hospital|clinic|patient|health|healthy|body|condition|issue|problem'
-  + '|advice|advised|advise|recommend|recommended|recommends|suggest|suggested|suggests'
-  + '|carry|carrying|bring|bringing|take|taking|avoid|careful|attention|note|noted|remind|reminder'
-  + '|habit|daily|symptom|symptoms|prescription|treatment|checkup|followup|emergency|always|keep)\\b)',
-  'giu',
-)
-const HEALTH_STOP_WORDS_RE = new RegExp(
-  '(?:随身携带|随身|带药|备药|吃药|服药|打针|治疗|检查|复查|复诊|就诊|就医|看病'
-  + '|医生|医师|大夫|护士|医院|诊所|患者|病患|医嘱|处方'
-  + '|建议|提醒|叮嘱|嘱咐|要求|提示|注意|留意|小心|避免|尽量|应该|应当|最好|必须|务必'
-  + '|情况|问题|身体|健康|习惯|状态|日常|病情|症状|发作|反应|定期|每天|每日|按时|及时'
-  + '|我|你|他|她|它|用户|本人|的|对|在|有|是|很|较|非常|严重|重度|轻度|平时|目前|当前|现在'
-  + '|今天|昨天|去年|今年|已经|需要|携带|不能|绝不能|不要|不|吃|喝|都|和|与|及|、|，|,|。|：|:|！|!)',
-  'gu',
-)
-
-function extractSpecificHealthTerms(text: string): string[] {
-  const cleaned = text.normalize('NFKC').toLowerCase()
-    .replace(GENERIC_HEALTH_LABEL_RE, ' ')
-    .replace(HEALTH_STOP_WORDS_RE, ' ')
-  const terms = new Set<string>()
-  for (const run of cleaned.match(/[\u4e00-\u9fff]+/gu) ?? []) {
-    if (run.length < 2) continue
-    terms.add(run)
-    for (let i = 0; run.length >= 3 && i < run.length - 1; i += 1) {
-      terms.add(run.slice(i, i + 2))
-    }
-  }
-  for (const word of cleaned.match(/[a-z0-9_+-]{3,}/gu) ?? []) {
-    if (!ENGLISH_STOP_WORDS.has(word)) terms.add(word)
-  }
-  return [...terms]
-}
 
 /**
  * 校验拟更正的旧记忆是否与当前用户原话或新正文存在实质主题关联，
@@ -719,7 +591,7 @@ export function isRelatedReplacementTarget(
   }
   const positiveSource = sourceText.replaceAll(NEGATED_CORRECTION_INTENT_RE, ' ')
   const hasNegatedCorrection = positiveSource !== sourceText
-  const hasPositiveCorrection = EXPLICIT_CORRECTION_INTENT_RE.test(positiveSource)
+  const hasPositiveCorrection = hasExplicitCorrectionIntent(positiveSource)
   if (hasNegatedCorrection && !hasPositiveCorrection) {
     return false
   }
@@ -785,7 +657,11 @@ export function isRelatedReplacementTarget(
   return false
 }
 
-const DENIAL_BOILERPLATE_RE = /(?:请|帮我|算了|刚才|刚刚|之前|那条|这条|那句|这句|不要|别|别再|千万别|取消|撤回|删除|忘掉|忘记|记住|记忆|记下来|保存|记录|关于|这件事|此事|一下|了吧|吧|啊|呀|哦)/gu
+const DENIAL_BOILERPLATE_PHRASES = [
+  '千万别', '记下来', '这件事', '帮我', '算了', '刚才', '刚刚', '之前', '那条', '这条', '那句', '这句',
+  '不要', '别再', '取消', '撤回', '删除', '忘掉', '忘记', '记住', '记忆', '保存', '记录', '关于', '此事',
+  '一下', '了吧', '请', '别', '吧', '啊', '呀', '哦',
+] as const
 
 /**
  * 判断跨中间回合出现的后续拒写句是否明确点名了某个较早候选记忆的主题
@@ -795,7 +671,7 @@ const DENIAL_BOILERPLATE_RE = /(?:请|帮我|算了|刚才|刚刚|之前|那条|
  * @returns 拒写句显式命中候选记忆主题词时返回 `true`。
  */
 export function denialTargetsCandidate(denialText: string, candidateText: string): boolean {
-  const cleanedDenial = denialText.replaceAll(DENIAL_BOILERPLATE_RE, ' ').trim()
+  const cleanedDenial = removeLongestLiterals(denialText, DENIAL_BOILERPLATE_PHRASES).trim()
   if (cleanedDenial.length < 2) return false
   const candidateAnchors = new Set(extractTechnicalAnchors(candidateText))
   if (extractTechnicalAnchors(cleanedDenial).some(anchor => candidateAnchors.has(anchor))) return true
@@ -808,9 +684,13 @@ export function denialTargetsCandidate(denialText: string, candidateText: string
 }
 
 const KB_PATH_RE = /(?:^|[\s"'`(（【])\.avenlo\/knowledge\/[^\s"'`)）】]+/iu
-const KB_CHUNK_META_RE = /\b(?:verifiedSource|sourceVerificationFailed|supportingHits|revisionId|expected_revision_id|expected_sha256)\b/u
+const KB_CHUNK_META_KEYS = [
+  'verifiedSource', 'sourceVerificationFailed', 'supportingHits', 'revisionId', 'expected_revision_id', 'expected_sha256',
+] as const
 const KB_HEX_DIGEST_RE = /\bsha256\s*[:=]\s*[0-9a-f]{16,64}\b/iu
-const KB_TOOL_DUMP_RE = /\bavenlo_kb_(?:search|read|status|sync)\b/iu
+const KB_TOOL_DUMP_NAMES = ['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_status', 'avenlo_kb_sync'] as const
+const KB_LONG_PATH_HINTS = ['原文', '摘录', 'sheet', 'chunk', '索引', '手册'] as const
+const KB_DUMP_HINTS = ['命中', '分块', 'chunk', 'snippet'] as const
 
 /**
  * 识别工作区知识库（`avenlo-knowledge`）原始索引片段或引用载荷，防止模型把已由知识库动态维护的文档正文
@@ -821,14 +701,16 @@ const KB_TOOL_DUMP_RE = /\bavenlo_kb_(?:search|read|status|sync)\b/iu
  */
 export function isKnowledgeBaseDuplicateText(text: string, detail = ''): boolean {
   const combined = `${text}\n${detail}`
-  if (KB_CHUNK_META_RE.test(combined)) return true
+  if (KB_CHUNK_META_KEYS.some(key => hasBoundedWordCaseSensitive(combined, key))) return true
   if (KB_HEX_DIGEST_RE.test(combined)) return true
-  if (KB_PATH_RE.test(text) && (text.length >= 120 || /(?:原文|摘录|第\s*\d+\s*页|page\s*\d+|sheet|chunk|索引|手册)/iu.test(text))) {
+  const textLower = text.toLowerCase()
+  if (KB_PATH_RE.test(text) && (text.length >= 120 || includesAny(textLower, KB_LONG_PATH_HINTS) || hasPageOrPathMarker(textLower, 'page'))) {
     return true
   }
+  const combinedLower = combined.toLowerCase()
   if (
-    KB_TOOL_DUMP_RE.test(combined)
-    && (KB_PATH_RE.test(combined) || /(?:命中|分块|chunk|snippet|path\s*[:=])/iu.test(combined) || text.length >= 160)
+    hasAnyBoundedLowerWord(combinedLower, KB_TOOL_DUMP_NAMES)
+    && (KB_PATH_RE.test(combined) || includesAny(combinedLower, KB_DUMP_HINTS) || hasPageOrPathMarker(combinedLower, 'path') || text.length >= 160)
   ) {
     return true
   }
@@ -842,18 +724,18 @@ export function isKnowledgeBaseDuplicateText(text: string, detail = ''): boolean
  * @returns 仅明确授权本次删除对象时为true。
  */
 export function matchesForget(original: string, records: readonly MemoryRecord[], latest?: MemoryRecord): boolean {
-  if (/[?？`“”「」『』]/u.test(original) || /如果|假如|他说|她说|引用|是什么意思|what does|\bif\b/iu.test(original)) return false
-  if (/不要忘|别忘|不能忘|我忘记了|我忘了|不许忘|保留|别删|不要删|不删除|除了|但是|不过/u.test(original)) return false
-  const text = original.trim().replace(/[。.!！]+$/u, '')
-  if (/^(?:请)?(?:把)?(?:刚才|刚刚)(?:那条|那句)(?:记忆)?(?:忘了|忘掉|忘记|删了|删除)(?:吧)?$/u.test(text)
-    || /^(?:刚才|刚刚)(?:记错了|说错了)(?:吧)?$/u.test(text)) return records.length === 1 && records[0]?.id === latest?.id
-  if (!/^(?:请)?(?:帮我)?(?:忘记|忘了|删除|忘掉)\s*\S+/u.test(text)) return false
-  const subject = literal(text.replace(/^(?:请)?(?:帮我)?(?:忘记|忘了|删除|忘掉)/u, ''))
+  if (hasMergeOrForgetGuardBlock(original)) return false
+  if (includesAny(original, FORGET_BLOCK_PHRASES)) return false
+  const text = stripTrailingChars(original.trim(), '。.!！')
+  if (isForgetLatestCommand(text)) return records.length === 1 && records[0]?.id === latest?.id
+  const rawSubject = stripForgetCommandPrefix(text)
+  if (rawSubject === undefined) return false
+  const subject = literal(rawSubject)
   let remaining = subject
   for (const record of records) {
     const value = literal(record.text)
     if (!remaining.includes(value)) return false
     remaining = remaining.replace(value, '')
   }
-  return records.length > 0 && /^(?:和|以及|还有|的记忆|这条|那条)*$/u.test(remaining)
+  return records.length > 0 && isOnlyTokens(remaining, FORGET_CONNECTORS)
 }

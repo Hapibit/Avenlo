@@ -218,13 +218,14 @@ export function AppFrame({
   // Narrow expansion renders as an overlay drawer, so the grid track stays at collapsedWidth.
   const trackSidebarPreference = narrow || sidebarCollapsed ? 0 : sidebarPreference
   const rightbarPreference = layoutInfo.rightbar ?? viewport * RIGHTBAR_DEFAULT_RATIO
-  // Desktop reopen controls occupy the frame's shell.leading seat (macOS) or
-  // the Windows caption row; on compact mobile (<= 688px) the 56px rail hides
-  // completely and reuses shell.leading so the main workspace gets full width.
+  // Desktop reopen controls occupy the frame's shell.leading seat (macOS); Windows
+  // desktop keeps the 56px icon rail mounted below its custom titlebar so settings
+  // and pinned global panels stay reachable when collapsed. Compact mobile (<= 688px)
+  // collapses to 0px and opens the sidebar as an overlay drawer.
   const darwin = document.documentElement.dataset.platform === 'darwin'
   const windowsTitlebar = document.documentElement.hasAttribute('data-windows-titlebar')
-  const mobileRailHidden = viewport <= SIDEBAR_MOBILE_DRAWER && !darwin && !windowsTitlebar
-  const collapsedWidth = !sidebarOccupied || darwin || windowsTitlebar || mobileRailHidden ? 0 : SIDEBAR_COLLAPSED
+  const mobileRailHidden = viewport <= SIDEBAR_MOBILE_DRAWER && !darwin
+  const collapsedWidth = !sidebarOccupied || darwin || mobileRailHidden ? 0 : SIDEBAR_COLLAPSED
   // Opening on a narrow frame collapses the left sidebar. Eligibility must
   // include that space before the occupant's first shown report arrives.
   const normal = computeColumns(
@@ -339,7 +340,7 @@ export function AppFrame({
   // controls in the caption row (ui-sidebar). AppFrame.module.css publishes the
   // matching --dsh-frame-leading-clearance under the same collapsed condition.
   const leading = useMemo(() => renderSlot('shell.leading', {}), [renderSlot])
-  const leadingMounted = sidebarOccupied && (darwin || mobileRailHidden) && sidebarCollapsed
+  const leadingMounted = sidebarOccupied && !windowsTitlebar && (darwin || mobileRailHidden) && sidebarCollapsed
 
   return (
     <div

@@ -131,6 +131,24 @@ export const MEMORY_SEARCH_OUTPUT = {
             useCount: { type: 'integer', required: true },
             lastUsedAt: REQ_STR,
             rev: STR,
+            retrievability: { type: 'number' },
+            urgency: { type: 'number' },
+            nextReviewAt: STR,
+            errorTag: STR,
+            sourceRef: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                libraryId: STR,
+                path: STR,
+                title: STR,
+                page: { type: 'integer' },
+                startLine: { type: 'integer' },
+                expectedSha256: STR,
+                graphFilePath: STR,
+                nodeId: STR,
+              },
+            },
           },
         },
       },
@@ -199,11 +217,12 @@ export const MEMORY_INDEX_PARAMETERS = paramSchema({
 
 /** `avenlo_memory_search` 参数 schema。 */
 export const MEMORY_SEARCH_PARAMETERS = paramSchema({
-  query: { type: 'string', required: true, description: '检索关键词或自然语言问题（中英文均可）。' },
+  query: { type: 'string', description: '检索关键词或自然语言问题（中英文均可；常规检索必填，due_study_only=true 时可省略或传空字符串 ""，传关键词时同时按主题/正文/错因过滤到期条目）。' },
   category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '可选分类：user_fact / ai_background / shared_experience。' },
   domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选域：daily / project / study。' },
   topic: { type: 'string', description: '可选主题子串过滤（可先用 index 浏览）。' },
   cross_workspace: { type: 'boolean', description: '是否附带只读跨工作区参考（默认 false）。' },
+  due_study_only: { type: 'boolean', description: '为 true 时直接查询当前到期的 FSRS-6 学习复测队列（可传空 query，可选 topic 过滤）。' },
   limit: { type: 'integer', description: '返回条数（1–20，默认 5）。' },
 })
 
@@ -231,7 +250,7 @@ const MEMORY_WRITE_TAIL_PARAMETERS = paramSchema({
   derived_from: STR_ARR,
   source_seq: SEQ_PARAM,
   domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选域：daily/project/study。' },
-  kind: { type: 'string', enum: [...MEMORY_KINDS], description: '可选子类型（feedback/decision/convention/pitfall/mistake/template）。' },
+  kind: { type: 'string', enum: [...MEMORY_KINDS], description: '可选子类型（feedback/decision/convention/pitfall/mistake/weak_concept/misconception/reviewed_concept/template）。' },
   topic: { type: 'string', examples: ['认证模块'], description: '可选主题标签。' },
   mastery: { type: 'string', enum: [...MEMORY_MASTERIES], description: '可选掌握态（study 域写 mastered 自动降级为 reviewing）。' },
   tags: { type: 'array', items: STR, description: '可选关键词标签（<=16项）。' },

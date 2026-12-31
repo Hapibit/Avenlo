@@ -10,6 +10,14 @@ import type { NS } from './locales.ts'
 import type { PetAppearanceController } from './PetAppearanceSection.tsx'
 import css from './PetPage.module.css'
 
+const BUILTIN_APPEARANCE_ID = 'dsh-pet-original'
+
+function formatAppearanceName(id: string, t: TranslateNS<typeof NS>): string {
+  if (id === BUILTIN_APPEARANCE_ID) return t('builtin')
+  const cleaned = id.replace(/[-_]+/gu, ' ').trim()
+  return cleaned.length > 0 ? cleaned : id
+}
+
 /**
  * Animated idle clip preview and fallback avatar tile shown inside the pet profile card.
  * @param props Active pet view, preview object URL state, and locale translator.
@@ -43,10 +51,10 @@ export function PetAvatarPreview({
     {data.appearance !== null && previewFailed === previewKey && (
       <small className={css.avatarMeta}>{t('previewUnavailable')}</small>
     )}
-    <small className={css.avatarMeta}>
+    <small className={css.avatarMeta} title={data.appearance !== null ? `${data.appearance.id} · ${data.appearance.version}` : undefined}>
       <span>{data.appearance === null
         ? t('noAppearance')
-        : data.appearance.id === 'dsh-pet-original'
+        : data.appearance.id === BUILTIN_APPEARANCE_ID
           ? t('builtin')
           : t('customAppearanceVersion', { version: data.appearance.version })}</span>
       {data.growth.currentStageId !== null && (
@@ -201,7 +209,13 @@ export function PetGrowthStageRow({
       {isBinding && bindingRevision !== null && <div className={css.stageConfirm}>
         <p className={css.hint}>{t('bindStageHint')}</p>
         {bindingRevision !== currentRevision && <p role="status" className={css.hint}>{t('staleStageBinding')}</p>}
-        <details><summary>{t('previousAppearanceDetails')}</summary><p>{stage.appearanceId} · {stage.appearanceVersion}</p></details>
+        <details>
+          <summary>{t('previousAppearanceDetails')}</summary>
+          <p title={`${stage.appearanceId} · ${stage.appearanceVersion}`}>
+            {formatAppearanceName(stage.appearanceId, t)}
+            {stage.appearanceId !== BUILTIN_APPEARANCE_ID ? ` · ${t('customAppearanceShortVersion', { version: stage.appearanceVersion })}` : ''}
+          </p>
+        </details>
         <div className={css.toolbar}>
           <Button
             size="sm"
@@ -265,10 +279,16 @@ export function PetCustomAppearanceRow({
   const handleStartRemove = useCallback(() => { onStartRemove(entry) }, [entry, onStartRemove])
   const handleConfirmRemove = useCallback(() => { onConfirmRemove(entry) }, [entry, onConfirmRemove])
 
+  const displayName = formatAppearanceName(entry.id, t)
+  const rawMeta = `${entry.id} · ${entry.version}`
+
   return (
     <li>
-      <div className={css.stageDetails}>
-        {entry.id} · {entry.version}
+      <div className={css.stageDetails} title={rawMeta}>
+        <span>{displayName}</span>
+        {entry.id !== BUILTIN_APPEARANCE_ID && (
+          <small>{t('customAppearanceShortVersion', { version: entry.version })}</small>
+        )}
         <small>{t('customAppearanceSize', { kb: Math.ceil(entry.bytes / 1024) })}</small>
         {entry.used && <Tag>{t('customAppearanceUsed')}</Tag>}
       </div>

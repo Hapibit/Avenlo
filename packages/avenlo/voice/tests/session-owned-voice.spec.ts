@@ -14,6 +14,7 @@ import {
   LlmAttemptId,
   ToolCallId,
   type GenerateOptions,
+  type LlmCallControls,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -26,6 +27,33 @@ import { LIVE_HEAR_COMMAND } from '../src/ids.ts'
 import { createDetachedTestSession, createTestAgent, installMockVoiceEphemeralLlm } from './test-doubles.ts'
 
 async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve() }
+
+type MockAuxRoute = { readonly provider: string; readonly model: string }
+type MockAuxPrimary = MockAuxRoute | (() => MockAuxRoute | undefined | Promise<MockAuxRoute | undefined>) | undefined
+
+function installMockVoiceAuxiliaryModel(ctx: Context, fallbackRoute: MockAuxRoute = { provider: 'mock', model: 'mock' }): void {
+  if (ctx.get('auxiliaryModel') !== undefined) return
+  const tasks = new Map<string, object[]>()
+  ctx.reflect.provide('auxiliaryModel', {
+    tasks,
+    preferences: new Map<string, () => object>(),
+    checkDeclaration: () => {},
+    register: (descriptor: { readonly id: string }) => {
+      const list = tasks.get(descriptor.id) ?? []
+      list.push(descriptor)
+      tasks.set(descriptor.id, list)
+      return () => {
+        const current = tasks.get(descriptor.id)
+        if (current !== undefined) tasks.set(descriptor.id, current.filter(item => item !== descriptor))
+      }
+    },
+    select: async (_descriptor: unknown, _warn: unknown, primary: MockAuxPrimary) => {
+      const raw = typeof primary === 'function' ? await primary() : primary
+      const route = raw !== undefined ? { provider: raw.provider, model: raw.model } : fallbackRoute
+      return { route, configure: (controls: LlmCallControls) => controls }
+    },
+  })
+}
 
 async function fixture(
   openTurn = false, sessionOwned = true, options: { streaming?: boolean; hostCtx?: Context; turnSettleMs?: number } = {},
@@ -110,6 +138,7 @@ describe('session owned speech', () => {
 
   it('speaks the marked answer in the third paragraph once and keeps the full text and citation', async () => {
     const f = await fixture()
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     const { spy: fallback } = installMockVoiceEphemeralLlm(f.built, () => '')
     const reply = `${handbookDetails}\n\n**答案：** ${handbookAnswer}\n\n来源：云杉值班手册.md，第 1–3 行。`
     try {
@@ -132,6 +161,7 @@ describe('session owned speech', () => {
   it('asks the same agent once to select a grounded oral answer when no field is present', async () => {
     const f = await fixture()
     const reply = `${handbookDetails}\n\n${handbookAnswer}\n\n来源：云杉值班手册.md，第 1–3 行。`
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     const { spy: fallback } = installMockVoiceEphemeralLlm(f.built, () => handbookAnswer)
     try {
       f.providerEvents.onFinalTranscript!('unmarked', handbookQuestion)
@@ -152,6 +182,7 @@ describe('session owned speech', () => {
   it('speaks an original sentence when the model returns a candidate number', async () => {
     const f = await fixture()
     const opening = '知识库中有云杉值班手册。'
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     const { spy: selection } = installMockVoiceEphemeralLlm(f.built, () => '候选编号：[2]')
     try {
       f.providerEvents.onFinalTranscript!('numbered-answer', handbookQuestion)
@@ -172,6 +203,7 @@ describe('session owned speech', () => {
     const filler = Array.from({ length: 500 }, (_, index) =>
       `已归档第 ${index} 项工作，涉及后续例行安排和跨部门交接。\n\n`).join('')
     const reply = `工作情况。\n\n${filler}${handbookAnswer}\n\n${filler}汇报结束。`
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     const { spy: fallback } = installMockVoiceEphemeralLlm(f.built, () => handbookAnswer)
     try {
       f.providerEvents.onFinalTranscript!('large-report', handbookQuestion)
@@ -192,6 +224,7 @@ describe('session owned speech', () => {
 
   it.each(['周末值班去杜鹃厅。', '[2,2]', '[999]', '[1,2,3,4]', '["2"]'])('reports a text-only reply for invalid selection %s', async (text) => {
     const f = await fixture()
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     installMockVoiceEphemeralLlm(f.built, () => text)
     try {
       f.providerEvents.onFinalTranscript!('ungrounded', handbookQuestion)
@@ -209,6 +242,7 @@ describe('session owned speech', () => {
   it('drops a late oral selection after playback is cancelled', async () => {
     const f = await fixture()
     const resolution = Promise.withResolvers<string>()
+    installMockVoiceAuxiliaryModel(f.built.ctx)
     const { spy: fallback } = installMockVoiceEphemeralLlm(f.built, () => resolution.promise)
     try {
       f.providerEvents.onFinalTranscript!('delayed', handbookQuestion)

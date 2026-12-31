@@ -3,7 +3,18 @@ import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { remoteErrorOf, type RemoteResult, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { QqUiAssembly } from './contract/qq-contract.ts'
-import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, registerAvenloToolViews, unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  AVENLO_OPEN_MEMORY_EVENT,
+  AVENLO_STUDY_PANEL_ID,
+  callOptionalMethod,
+  getOptionalMethod,
+  isPlainRecord,
+  pickDefined,
+  registerAvenloToolViews,
+  unwrapDynamicReply,
+  type StudyOpenMemoryDetail,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
@@ -21,12 +32,6 @@ import { MemoryEntry } from './MemoryEntry.tsx'
 import { readCompanionClip } from './companion-appearance.ts'
 import { LazyMemorySettingsPage } from './memory-lazy-panels.tsx'
 import { MemoryToolChip } from './MemoryToolChip.tsx'
-import {
-  MemoryTurnCapsule,
-  type MemoryTurnCapsuleHookFace,
-  type TurnCapsuleActivityView,
-  type TurnCapsuleMemoryItem,
-} from './MemoryTurnCapsule.tsx'
 import { MEMORY_TOOLVIEW_MAP } from './memory-toolviews.tsx'
 import { COMPANION_QQ_TOOLVIEW_MAP } from './companion-qq-toolviews.tsx'
 import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
@@ -40,16 +45,22 @@ import {
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
-  EntryActionResult, MemoryChangeSubscription, MemoryEntryInjected, MemoryLocaleHookFace, MemoryOwnerInjected, MemorySettingsInjected,
+  EntryActionResult,
+  MemoryChangeSubscription,
+  MemoryEntryInjected,
+  MemoryLocaleHookFace,
+  MemoryOwnerInjected,
+  MemorySettingsInjected,
+  PendingMemoryFilterRequest,
 } from './types.ts'
 import {
-  callBestEffort,
   createLiveExpressionTracker,
   extractSessionMutedIds,
   logOptionalError,
   nonEmptyString,
   optionalCompanion,
   optionalService,
+  registerStudyReactionAndPromptBridge,
   type LiveExpressionTracker,
 } from './mount-helpers.ts'
 import { sharedMemoryEntryActions } from './mount-memory-remote.ts'
@@ -72,69 +83,6 @@ export {
 export const inject = ['remote', 'slots', 'locale', 'resources', 'sessions']
 
 const MAX_SUBSCRIBE_RETRIES = 8
-
-function parseActivityItems(raw: unknown, kind: 'recalled' | 'captured'): readonly TurnCapsuleMemoryItem[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const items: TurnCapsuleMemoryItem[] = []
-  for (const entry of raw) {
-    if (!isPlainRecord(entry)) continue
-    const id = nonEmptyString(entry.id)
-    const summary = nonEmptyString(entry.summary)
-    if (id === undefined || summary === undefined) continue
-    items.push({ id, summary, kind })
-    if (items.length >= 8) break
-  }
-  return items.length > 0 ? items : undefined
-}
-
-function parseMemoryActivityView(raw: unknown): TurnCapsuleActivityView | undefined {
-  if (!isPlainRecord(raw)) return undefined
-  const recalledCount = typeof raw.recalledCount === 'number' && Number.isFinite(raw.recalledCount) && raw.recalledCount >= 0
-    ? Math.floor(raw.recalledCount)
-    : undefined
-  const writtenCount = typeof raw.writtenCount === 'number' && Number.isFinite(raw.writtenCount) && raw.writtenCount >= 0
-    ? Math.floor(raw.writtenCount)
-    : undefined
-  if (recalledCount === undefined || writtenCount === undefined) return undefined
-  const recentRecalled = parseActivityItems(raw.recentRecalled, 'recalled')
-  const recentCaptured = parseActivityItems(raw.recentCaptured, 'captured')
-  return {
-    recalledCount,
-    writtenCount,
-    ...(recentRecalled === undefined ? {} : { recentRecalled }),
-    ...(recentCaptured === undefined ? {} : { recentCaptured }),
-  }
-}
-
-function observeMemoryActivity(
-  ctx: Context,
-  sessionId: SessionId,
-): MemoryTurnCapsuleHookFace['hooks']['memoryActivity'] {
-  const list = (ctx.sessions as { readonly list?: { getSnapshot(): unknown; subscribe(listener: () => void): () => void } }).list
-  if (list === undefined || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') {
-    return { getSnapshot: () => undefined, subscribe: () => () => {} }
-  }
-  let cachedRaw: unknown
-  let cachedView: TurnCapsuleActivityView | undefined
-  return {
-    getSnapshot: () => {
-      const snap = list.getSnapshot()
-      const bySession = isPlainRecord(snap) && isPlainRecord(snap.projectionsBySession)
-        ? snap.projectionsBySession[sessionId]
-        : undefined
-      const values = isPlainRecord(bySession) && isPlainRecord(bySession.values)
-        ? bySession.values
-        : undefined
-      const raw = values?.avenloMemoryActivity
-      if (raw !== cachedRaw) {
-        cachedRaw = raw
-        cachedView = parseMemoryActivityView(raw)
-      }
-      return cachedView
-    },
-    subscribe: listener => list.subscribe(listener),
-  }
-}
 
 function isSignalActive(signal: AbortSignal): boolean {
   return !signal.aborted
@@ -279,7 +227,49 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     policyMutationGen.set(targetSessionId, (policyMutationGen.get(targetSessionId) ?? 0) + 1)
   }
   const mountAbort = new AbortController()
-  ctx.effect(() => () => { mountAbort.abort() })
+  let pendingMemoryFilter: PendingMemoryFilterRequest | null = null
+  let pendingMemoryFilterSeq = 0
+  ctx.effect(() => {
+    const onOpenMemory = (event: Event): void => {
+      const detail = (event as CustomEvent<StudyOpenMemoryDetail | undefined>).detail
+      if (detail === undefined) return
+      const hasDomain = detail.domain === 'study'
+      const trimmedQuery = typeof detail.query === 'string' ? detail.query.trim() : ''
+      const trimmedRecordId = typeof detail.recordId === 'string' ? detail.recordId.trim() : ''
+      if (!hasDomain && trimmedQuery.length === 0 && trimmedRecordId.length === 0) return
+      pendingMemoryFilterSeq += 1
+      pendingMemoryFilter = {
+        seq: pendingMemoryFilterSeq,
+        detail: pickDefined({
+          domain: detail.domain,
+          query: trimmedQuery.length > 0 ? trimmedQuery : undefined,
+          recordId: trimmedRecordId.length > 0 ? trimmedRecordId : undefined,
+        }),
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory)
+    }
+    return () => {
+      mountAbort.abort()
+      pendingMemoryFilter = null
+      if (typeof window !== 'undefined') {
+        window.removeEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory)
+      }
+    }
+  })
+  const openStudyWorkbench = (): boolean => {
+    const layout = optionalService(ctx, 'layout')
+    const selectPanel = getOptionalMethod(layout, 'selectPanel')
+    if (layout === undefined || selectPanel === undefined) return false
+    try {
+      selectPanel.call(layout, AVENLO_STUDY_PANEL_ID as MainPanelId)
+      return true
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'layout.selectPanel', error)
+      return false
+    }
+  }
   const hydrateSessionPolicy = (targetSessionId: SessionId, _signal: AbortSignal): Promise<void> => {
     if (mountAbort.signal.aborted || getOptionalMethod(ctx.remote.avenloMemory, 'getSessionPolicy') === undefined) {
       return Promise.resolve()
@@ -404,6 +394,11 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       todoActions: personalTodoActions(ctx),
       ...sharedCompanionBriefingActions(ctx, liveExpression),
       subscribeChanges,
+      openStudyWorkbench,
+      getPendingMemoryFilter: () => pendingMemoryFilter,
+      clearPendingMemoryFilter: (seq) => {
+        if (pendingMemoryFilter?.seq === seq) pendingMemoryFilter = null
+      },
       ...sharedMemoryEntryActions(ctx, undefined),
       requestReview: async (sessionId, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.requestReview(sessionId, signal)),
       verifyLedger: async signal => unwrapDynamicReply(await ctx.remote.avenloMemory.verifyLedger(signal)),
@@ -445,6 +440,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     inject: sessionId => ({
       ...entryActions(ctx, sessionId, liveExpression, qqAssembly),
       subscribeChanges,
+      openStudyWorkbench,
       capsuleRuntime: createCapsuleRuntime(ctx, sessionId, liveExpression),
       hooks: { locale: ctx.locale },
     }),
@@ -474,30 +470,9 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
     const nextMuted = serverMuted ?? currentMuted.filter(id => id !== targetId)
     liveExpression.update({ mutedIds: nextMuted }, sessionId)
   }
-  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-    name: 'conversation.composer.dock',
-    id: 'avenlo-memory-turn-capsule',
-    order: 2,
-    locale: NS,
-    inject: (sessionId: SessionId) => ({
-      sessionId,
-      hooks: { memoryActivity: observeMemoryActivity(ctx, sessionId) },
-      onCorrect: async (id: string, text: string, signal: AbortSignal) => {
-        unwrapDynamicReply(await ctx.remote.avenloMemory.correct(sessionId, id as MemoryId, text, undefined, signal))
-      },
-      onRevert: async (id: string, kind: 'recalled' | 'captured', signal: AbortSignal) => {
-        if (kind === 'captured' && getOptionalMethod(ctx.remote.avenloMemory, 'revertWrite') !== undefined) {
-          await undoMemoryWrite(sessionId, id, signal)
-          return
-        }
-        unwrapDynamicReply(await ctx.remote.avenloMemory.forget(sessionId, [id as MemoryId], signal))
-      },
-      onMuteForSession: (id: string, signal: AbortSignal) => muteMemoryForSession(sessionId, id, signal),
-    }),
-  }, MemoryTurnCapsule))
   const openMemoryPanel = (sessionId: SessionId): void => {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('avenlo:open-memory-entry', { detail: { sessionId, open: true } }))
+      window.dispatchEvent(new CustomEvent(AVENLO_OPEN_MEMORY_EVENT, { detail: { sessionId, open: true } }))
     }
   }
   const memoryChipInject = (sessionId: SessionId) => ({
@@ -571,75 +546,7 @@ function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
       hydrateAttempt?.abort()
     }
   })
-  ctx.effect(() => {
-    const bridgeAbort = new AbortController()
-    const recentSent = new Map<string, number>()
-    const forwardLearningReaction = (raw: unknown): void => {
-      if (bridgeAbort.signal.aborted || !isPlainRecord(raw)) return
-      const sessionId = nonEmptyString(raw.sessionId) ?? ''
-      const kind = raw.kind
-      const topic = nonEmptyString(raw.topic) ?? ''
-      if (!sessionId || !topic || (kind !== 'explored' && kind !== 'aha' && kind !== 'confused')) return
-      const title = nonEmptyString(raw.title)
-      const detail = nonEmptyString(raw.detail)
-      const callId = nonEmptyString(raw.callId) ?? ''
-      const now = Date.now()
-      for (const [key, exp] of recentSent) {
-        if (exp <= now) recentSent.delete(key)
-      }
-      const dedupKey = `${sessionId}|${callId}|${kind}|${topic}|${detail ?? ''}`
-      if (recentSent.has(dedupKey)) return
-      recentSent.set(dedupKey, now + 1500)
-      callBestEffort(
-        ctx.logger,
-        'companion.recordLearningSignal',
-        optionalCompanion(ctx),
-        'recordLearningSignal',
-        bridgeAbort.signal,
-        sessionId,
-        kind,
-        topic,
-        title,
-        detail,
-        bridgeAbort.signal,
-      )
-      if (kind === 'aha' || kind === 'confused') {
-        callBestEffort(
-          ctx.logger,
-          'avenloMemory.recordExplainReaction',
-          ctx.remote.avenloMemory,
-          'recordExplainReaction',
-          bridgeAbort.signal,
-          sessionId,
-          pickDefined({ kind, topic, title, detail }),
-          bridgeAbort.signal,
-        )
-      }
-    }
-    const onWindowExplainReaction = (event: Event): void => {
-      forwardLearningReaction((event as CustomEvent<unknown>).detail)
-    }
-    const offCordis = (ctx.on as (
-      eventName: string,
-      listener: (payload: unknown) => void,
-      options?: { global?: boolean },
-    ) => () => void)(
-      'avenlo/explain-reaction',
-      forwardLearningReaction,
-      { global: true },
-    )
-    if (typeof window !== 'undefined') {
-      window.addEventListener('avenlo-explain:reaction', onWindowExplainReaction)
-    }
-    return () => {
-      bridgeAbort.abort()
-      recentSent.clear()
-      offCordis()
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('avenlo-explain:reaction', onWindowExplainReaction)
-      }
-    }
-  })
+  ctx.effect(() => registerStudyReactionAndPromptBridge(ctx, ctx.remote.avenloMemory))
   ctx.effect(() => {
     const isEditableElement = (el: Element | null): boolean =>
       el !== null && (

@@ -1,14 +1,21 @@
 /** Stable graph file structures and React Flow conversion helpers. */
 import type {
   EdgeKind, FrameColor, GraphSourceKind, GraphSourceRef, GraphType,
-  MaterialKind, NodeCertainty, NodeKind, NodeShape,
+  MaterialKind, MemoryGraphNodeMeta, NodeCertainty, NodeKind, NodeShape,
 } from '@deepseek-ai/dsh-avenlo-graph/types'
 import type { Edge, Node } from '@xyflow/react'
+import {
+  extractMemoryMeta, formatSourceRef, GRAPH_SOURCE_KINDS, isGraphSourceKind,
+  isSafeRelativeSourcePath, parseGraphSources, readNodeMemoryMeta,
+} from './graph-sources.ts'
 import { parseMathPlotSpec, type MathPlotSpec } from './math-plot-core.ts'
 
+export {
+  formatSourceRef, GRAPH_SOURCE_KINDS, isGraphSourceKind, isSafeRelativeSourcePath, readNodeMemoryMeta,
+}
 export type {
   EdgeKind, FrameColor, GraphSourceKind, GraphSourceRef, GraphType,
-  MaterialKind, MathPlotSpec, NodeCertainty, NodeKind, NodeShape,
+  MaterialKind, MathPlotSpec, MemoryGraphNodeMeta, NodeCertainty, NodeKind, NodeShape,
 }
 
 let graphIdSequence = 0
@@ -55,23 +62,12 @@ export const NODE_SHAPES: readonly NodeShape[] = [
 export const isNodeShape = (value: unknown): value is NodeShape =>
   typeof value === 'string' && (NODE_SHAPES as readonly string[]).includes(value)
 
-/** Supported citation source carrier kinds on a node. */
-export const GRAPH_SOURCE_KINDS: readonly GraphSourceKind[] = ['file', 'kb', 'url', 'session']
-
 /** Max file size accepted when dropping attachments onto a graph canvas. */
 export const MAX_GRAPH_ATTACHMENT_BYTES = 8 * 1024 * 1024
 
 /** Allowed extensions when dropping files onto a graph canvas (kept identical to host). */
 export const GRAPH_ATTACHMENT_EXTENSION_PATTERN =
   /\.(?:pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|txt|md|csv)$/iu
-
-/**
- * Narrow an unknown JSON value to a supported {@link GraphSourceKind}.
- * @param value - Candidate `kind` field on a source citation entry.
- * @returns `true` when `value` is a recognized source carrier kind.
- */
-export const isGraphSourceKind = (value: unknown): value is GraphSourceKind =>
-  typeof value === 'string' && (GRAPH_SOURCE_KINDS as readonly string[]).includes(value)
 
 /** Supported epistemic certainty levels on a node. */
 export const NODE_CERTAINTIES: readonly NodeCertainty[] = ['verified', 'inferred', 'uncertain']
@@ -83,38 +79,6 @@ export const NODE_CERTAINTIES: readonly NodeCertainty[] = ['verified', 'inferred
  */
 export const isNodeCertainty = (value: unknown): value is NodeCertainty =>
   typeof value === 'string' && (NODE_CERTAINTIES as readonly string[]).includes(value)
-
-/**
- * Validate a relative workspace path on a `file` or `kb` source citation.
- * Rejects blank paths, NUL bytes, leading slashes, drive letters, URI schemes, and `..` segments.
- * @param path - Candidate relative path string.
- * @returns `true` when `path` stays safely relative.
- */
-export function isSafeRelativeSourcePath(path: string): boolean {
-  const trimmed = path.trim()
-  if (trimmed === '' || path.includes('\0')) return false
-  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false
-  if (/^[a-zA-Z]:/.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false
-  return trimmed.split(/[\\/]+/).every(segment => segment !== '..')
-}
-
-/**
- * Format one {@link GraphSourceRef} location string for display in badges and inspectors.
- * @param source - Validated node source citation.
- * @returns Compact human-readable location such as `src/index.ts:42` or `guide.pdf p.3`.
- */
-export function formatSourceRef(source: GraphSourceRef): string {
-  if (source.path !== undefined) {
-    const suffix = source.line !== undefined
-      ? `:${String(source.line)}`
-      : source.page !== undefined
-        ? ` p.${String(source.page)}`
-        : ''
-    return `${source.path}${suffix}`
-  }
-  if (source.href !== undefined) return source.href.trim()
-  return source.label
-}
 
 /** Original fields carried inside client data; they are not graph-file fields. */
 interface CarriedFields {
@@ -153,6 +117,8 @@ export interface GraphNodeData extends CarriedData {
   childGraph?: string
   /** Optional interactive math plot specification rendered inside the node card. */
   mathPlot?: MathPlotSpec
+  /** Optional projected memory freshness, FSRS mastery, and source anchor metadata. */
+  memoryMeta?: MemoryGraphNodeMeta
   /** When `true`, renders the standard card in its compact collapsed state. */
   collapsed?: boolean
 }
@@ -397,41 +363,6 @@ function optionalStringArray(row: Record<string, unknown>, field: string, where:
   })
 }
 
-function parseSources(value: unknown, where: string): GraphSourceRef[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error(`${where} field "sources" must be an array.`)
-  return value.map((item, index) => {
-    const at = `${where} sources[${String(index)}]`
-    if (!isJsonObject(item)) throw new Error(`${at} must be an object.`)
-    if (!isGraphSourceKind(item.kind)) {
-      throw new Error(`${at}.kind is not supported: ${JSON.stringify(item.kind)}.`)
-    }
-    if (typeof item.label !== 'string' || item.label.trim() === '') {
-      throw new Error(`${at}.label must be a non-empty string.`)
-    }
-    if (item.path !== undefined && (typeof item.path !== 'string' || !isSafeRelativeSourcePath(item.path))) {
-      throw new Error(`${at}.path must be a safe relative path.`)
-    }
-    if (item.line !== undefined && (typeof item.line !== 'number' || !Number.isSafeInteger(item.line) || item.line < 1)) {
-      throw new Error(`${at}.line must be a positive integer.`)
-    }
-    if (item.page !== undefined && (typeof item.page !== 'number' || !Number.isSafeInteger(item.page) || item.page < 1)) {
-      throw new Error(`${at}.page must be a positive integer.`)
-    }
-    if (item.href !== undefined && (typeof item.href !== 'string' || !/^https?:\/\//i.test(item.href.trim()))) {
-      throw new Error(`${at}.href must use http or https.`)
-    }
-    return {
-      kind: item.kind,
-      label: item.label,
-      ...(item.path === undefined ? {} : { path: item.path }),
-      ...(item.line === undefined ? {} : { line: item.line }),
-      ...(item.page === undefined ? {} : { page: item.page }),
-      ...(item.href === undefined ? {} : { href: item.href }),
-    }
-  })
-}
-
 function optionalGraphLinkPath(row: Record<string, unknown>, field: string, where: string): string | undefined {
   const value = row[field]
   if (value === undefined) return undefined
@@ -526,7 +457,7 @@ function parseNode(node: unknown, index: number): GraphNodeRecord {
   const fileName = optionalString(node, 'fileName', where)
   const mime = optionalString(node, 'mime', where)
   const parentId = optionalString(node, 'parentId', where)
-  const sources = parseSources(node.sources, where)
+  const sources = parseGraphSources(node.sources, where)
   const childGraph = optionalGraphLinkPath(node, 'childGraph', where)
   const mathPlot = parseMathPlotSpec(node.mathPlot)
   const extra = extraFields(node, NODE_KEYS)
@@ -660,6 +591,7 @@ export const toNodes = (graph: GraphFile): AnyGraphNode[] => {
       }
     }
     const carried = carriedFor(node, GRAPH_FIELDS)
+    const memoryMeta = extractMemoryMeta(node.extra?.memoryMeta)
     return {
       id: node.id,
       type: 'graph',
@@ -677,6 +609,7 @@ export const toNodes = (graph: GraphFile): AnyGraphNode[] => {
         ...(node.certainty === undefined ? {} : { certainty: node.certainty }),
         ...(node.childGraph === undefined ? {} : { childGraph: node.childGraph }),
         ...(node.mathPlot === undefined ? {} : { mathPlot: node.mathPlot }),
+        ...(memoryMeta === undefined ? {} : { memoryMeta }),
         ...(node.collapsed === undefined ? {} : { collapsed: node.collapsed }),
         ...(carried === undefined ? {} : { carried }),
       },
@@ -793,8 +726,10 @@ export const fromGraph = (
           ...(node.data.mime === undefined ? {} : { mime: node.data.mime }),
         }
       }
+      const hasExtraMemoryMeta = extra !== undefined && Object.hasOwn(extra, 'memoryMeta')
       return {
         ...(extra ?? {}),
+        ...(node.data.memoryMeta !== undefined && !hasExtraMemoryMeta ? { memoryMeta: node.data.memoryMeta } : {}),
         id: node.id,
         label: typeof node.data.label === 'string' ? node.data.label : node.id,
         ...(typeof node.data.description === 'string' ? { description: node.data.description } : {}),

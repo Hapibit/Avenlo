@@ -30,6 +30,7 @@ import {
   WORK_WAITING_KEEP_MS,
   type PetWorkEntry,
 } from '../src/work.ts'
+import { installMockPetAuxiliaryModel } from './test-llm-mock.ts'
 
 const tempDirs: string[] = []
 const cleanups: (() => Promise<void>)[] = []
@@ -470,6 +471,7 @@ describe('Host pet freeze recovery regressions', () => {
     ctx.llm.registerAdapter(['hang-provider'], adapter)
     const defaultModelKey: string = 'agentDefaultModel'
     ctx.provide(defaultModelKey, { currentSelection: () => ({ provider: 'hang-provider', model: 'hang-model' }) })
+    installMockPetAuxiliaryModel(ctx)
     vi.spyOn(ctx.llm, 'resolveModelInfo').mockResolvedValue({
       provider: 'hang-provider',
       id: 'hang-model',

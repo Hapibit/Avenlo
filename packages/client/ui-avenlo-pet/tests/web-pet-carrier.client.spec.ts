@@ -366,7 +366,7 @@ describe('createBrowserPetCarrier', () => {
       text: '通话失败：Aliyun API key is not configured',
       ownerToken: claimed.ownerToken,
     })
-    expect(bubble?.textContent).toBe('请先在「设置 → 语音通话」填写 API Key 哦～')
+    expect(bubble?.textContent).toBe('请先在「设置 → 陪伴与多端」填写连接密钥哦～')
     expect(bubble?.dataset.visible).toBe('true')
 
     vi.advanceTimersByTime(7000)

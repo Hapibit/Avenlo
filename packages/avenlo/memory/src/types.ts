@@ -1,4 +1,5 @@
 /** 产品记忆的归属、来源、可见范围与演化审计。 */
+import type { StudySourceRef } from './study-types.ts'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -68,6 +69,8 @@ export const MEMORY_KINDS = [
   'experience',
   'mistake',
   'weak_concept',
+  'misconception',
+  'reviewed_concept',
   'template',
   'study_goal',
   'reference',
@@ -202,6 +205,10 @@ export interface MemoryProposal {
   bodySha256?: string
   /** 可选学习域 FSRS-6 DSR 人类掌握状态。 */
   fsrs?: MemoryFsrsState
+  /** 可选学习概念或错因的原文/知识图谱溯源锚点。 */
+  sourceRef?: StudySourceRef
+  /** 可选学习错因/概念误区标签（<= 48 字符）。 */
+  errorTag?: string
   /** 可选 ReasoningBank 程序性技能结构化步骤与避坑卡（steps <= 8，pitfallCues <= 6）。 */
   proceduralSkill?: ProceduralSkillSpec
   /** 可选 Hindsight 风格 0-LLM 演化信念置信度与反例条件状态。 */
@@ -853,3 +860,13 @@ export interface MemoryConsolidateService {
 export { defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation } from './confirmation-policy.ts'
 export type { CreateProspectiveTriggerInput, ProspectiveCadence, ProspectiveMatchContext, ProspectiveStatus, ProspectiveTrigger, ProspectiveTriggerType } from './prospective-memory-types.ts'
 export type { MemoryBackupImportInput, MemoryOwnerBackupImportInput } from './backup-types.ts'
+export type {
+  ExplainStructuredReactionPayload,
+  StudyEscapeHatchInput,
+  StudyEscapeHatchResult,
+  StudyReactionOutcome,
+  StudySourceRef,
+  StudyTopicSummary,
+  StudyWorkbenchItem,
+  StudyWorkbenchOverview,
+} from './study-types.ts'

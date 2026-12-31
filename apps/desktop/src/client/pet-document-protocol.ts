@@ -261,7 +261,10 @@ const COMMAND_HANDLERS: { [K in PetDesktopCommand['kind']]: CommandHandler<K> } 
     })
     state.companionState = nextState
     if (nextPetName !== previous?.petName) {
-      if (dom.dropOverlay.hidden) dom.dropBadge.textContent = `松手投喂给${host.resolvePetName()}`
+      const petName = host.resolvePetName()
+      if (dom.dropOverlay.hidden) dom.dropBadge.textContent = `松手喂给${petName}阅读`
+      dom.dockTalk.title = `让${petName}随便聊聊`
+      dom.dockFeed.title = `给${petName}投喂`
       chatOverlay.renderChatLog()
     }
     affect.syncCompanion(nextState)
@@ -866,7 +869,7 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
       const detailLine = [payload.targetLabel, payload.detail].filter((p): p is string => typeof p === 'string' && p.trim().length > 0).join(' · ').slice(0, 220)
       bubbleView.setStatus(payload.actionSummary.slice(0, 256), 120_000, safeImage, detailLine || undefined, {
         noticeId: `r2-confirm:${payload.token}`, sessionId: payload.sessionId, priority: 'interactive',
-        capsule: { tone: 'dark', label: 'R2 高风险确认' },
+        capsule: { tone: 'dark', label: '危险操作确认' },
         actions: [
           { id: 'r2-approve-once', label: payload.approveOnceLabel ?? '仅此一次允许', primary: true, sessionId: payload.sessionId, draft: payload.token },
           { id: 'r2-approve-session', label: payload.approveSessionLabel ?? '本会话内允许', sessionId: payload.sessionId, draft: payload.token },

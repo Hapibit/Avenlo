@@ -31,7 +31,13 @@ export interface PetLayoutHost {
   readonly document: Document
   readonly view: Window & typeof globalThis
   readonly container: HTMLElement
-  readonly dom: Omit<PetDocumentDom, 'skydiveChip'> & { readonly skydiveChip?: HTMLDivElement }
+  readonly dom: Omit<PetDocumentDom, 'dockDivider' | 'skydiveChip' | 'dropOverlay' | 'dropBadge' | 'dropModes'> & {
+    readonly dockDivider?: HTMLSpanElement
+    readonly skydiveChip?: HTMLDivElement
+    readonly dropOverlay?: HTMLDivElement
+    readonly dropBadge?: HTMLSpanElement
+    readonly dropModes?: HTMLDivElement
+  }
   readonly state: PetDocumentState
   readonly bodyBox: (shape: Shape) => BodyBox
   readonly motionSpace: (body: BodyBox) => ThrowSpace
@@ -48,6 +54,7 @@ export interface PetLayoutHost {
 export interface InputHitRegionParams {
   readonly holdDock: boolean
   readonly isExternalDragging: boolean
+  readonly skipBodyMeasure?: boolean
 }
 
 /** 桌宠几何与布局控制器接口。 */
@@ -275,6 +282,12 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const composerStackHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.composerStack, 42) : 0
     const callPanelHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.callPanel, 40) : 0
     const feedTrayHeight = desiredControlsTop !== undefined ? measureControlHeight(dom.feedTray, 34) : 0
+    const dropOverlayEl = dom.dropOverlay
+    const dropOverlayVisible = dropOverlayEl !== undefined && !dropOverlayEl.hidden
+    const dropBadgeH = dropOverlayVisible && dom.dropBadge !== undefined ? (dom.dropBadge.offsetHeight || 30) : 0
+    const dropBadgeW = dropOverlayVisible && dom.dropBadge !== undefined ? (dom.dropBadge.offsetWidth || 160) : 0
+    const dropModesH = dropOverlayVisible && dom.dropModes !== undefined ? (dom.dropModes.offsetHeight || 36) : 0
+    const dropModesW = dropOverlayVisible && dom.dropModes !== undefined ? (dom.dropModes.offsetWidth || 256) : 0
     const stagedHeight = !dom.composer.hidden ? measuredHeight(dom.stagedFilesBar) : 0
     const failedHeight = !dom.composer.hidden && !dom.chatLog.hidden ? measuredHeight(dom.failedInputs) : 0
     const controlWidths: readonly { readonly el: HTMLElement; readonly visible: boolean; readonly width: number }[] = [
@@ -290,11 +303,10 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       const dockTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - dockHeight))
       const composerTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - composerStackHeight))
       const callTopViewport = clamp(desiredViewportTop, minY, Math.max(minY, workBottom - callPanelHeight))
-      const feedTrayTopViewport = clamp(
-        Math.max(minY, dockTopViewport - feedTrayHeight - 4),
-        minY,
-        Math.max(minY, workBottom - feedTrayHeight),
-      )
+      const belowDockTop = dockTopViewport + dockHeight + 4
+      const feedTrayTopViewport = belowDockTop + feedTrayHeight <= workBottom
+        ? belowDockTop
+        : clamp(Math.max(minY, dockTopViewport - feedTrayHeight - 4), minY, Math.max(minY, workBottom - feedTrayHeight))
       dom.dock.style.top = `${dockTopViewport - originY}px`
       dom.dock.style.bottom = 'auto'
       dom.composerStack.style.top = `${composerTopViewport - originY}px`
@@ -303,6 +315,26 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       dom.callPanel.style.bottom = 'auto'
       dom.feedTray.style.top = `${feedTrayTopViewport - originY}px`
       dom.feedTray.style.bottom = 'auto'
+    }
+
+    if (dropOverlayVisible) {
+      const availW = Math.max(0, maxX - minX)
+      const availH = Math.max(0, workBottom - minY)
+      const overlayW = Math.min(availW, Math.max(right - left + 40, dropBadgeW, dropModesW, normalWindow.width - 12))
+      const overlayLeft = clamp((left + right - overlayW) / 2, minX, Math.max(minX, maxX - overlayW))
+      const minOverlayH = Math.min(availH, dropBadgeH + dropModesH + 16)
+      const desiredTop = dom.body.style.height !== '' ? top - dropBadgeH - 8 : originY + 8
+      const desiredBottom = dom.body.style.height !== '' ? bottom + dropModesH + 8 : originY + normalWindow.height - 10
+      const overlayTop = clamp(desiredTop, minY, Math.max(minY, workBottom - minOverlayH))
+      const overlayBottom = clamp(desiredBottom, Math.min(workBottom, overlayTop + minOverlayH), workBottom)
+      dropOverlayEl.style.left = `${overlayLeft - originX}px`
+      dropOverlayEl.style.top = `${overlayTop - originY}px`
+      dropOverlayEl.style.width = `${overlayW}px`
+      dropOverlayEl.style.height = `${Math.max(0, overlayBottom - overlayTop)}px`
+      dropOverlayEl.style.right = 'auto'
+      dropOverlayEl.style.bottom = 'auto'
+      if (dom.dropBadge !== undefined) dom.dropBadge.style.maxWidth = `${availW}px`
+      if (dom.dropModes !== undefined) dom.dropModes.style.maxWidth = `${availW}px`
     }
 
     const centerAnchorX = (left + right) / 2
@@ -359,6 +391,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     } else if (!dom.callPanel.hidden) {
       blockingControls = [dom.callPanel]
     }
+    if (!dom.feedTray.hidden) blockingControls.push(dom.feedTray)
     const bottomFloor = Math.max(minY, blockingControls.reduce((edge, control) => {
       const rect = control.getBoundingClientRect()
       return rect.width > 0 && rect.height > 0 && rect.bottom > minY ? Math.min(edge, rect.top - STATUS_GAP) : edge
@@ -452,11 +485,29 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       let railX = clamp((left + right - railW) / 2, railMinX, railMaxX)
       let railY = clamp(top - STATUS_GAP - railH, minY, bottomFloor - railH)
       if (bubbleActive) {
+        const bubbleOnRight = isOffHead && x >= right
+        const bubbleOnLeft = isOffHead && x + width <= left
         const belowBubble = Math.max(top + 4, y + height + 8)
-        if (right + 6 <= railMaxX) { railX = right + 6; railY = clamp(belowBubble, minY, bottomFloor - railH) }
-        else if (left - 6 - railW >= railMinX) { railX = left - 6 - railW; railY = clamp(belowBubble, minY, bottomFloor - railH) }
-        else if (y - 6 - railH >= minY) railY = y - 6 - railH
-        else { railX = railMaxX; railY = clamp(Math.max(top + 16, y + height + 8), minY, bottomFloor - railH) }
+        const rightX = right + 6
+        const leftX = left - 6 - railW
+        if (bubbleOnRight && leftX >= railMinX) {
+          railX = leftX
+          railY = clamp(top, minY, bottomFloor - railH)
+        } else if (bubbleOnLeft && rightX <= railMaxX) {
+          railX = rightX
+          railY = clamp(top, minY, bottomFloor - railH)
+        } else if (!bubbleOnRight && rightX <= railMaxX) {
+          railX = rightX
+          railY = clamp(belowBubble, minY, bottomFloor - railH)
+        } else if (!bubbleOnLeft && leftX >= railMinX) {
+          railX = leftX
+          railY = clamp(belowBubble, minY, bottomFloor - railH)
+        } else if (y - 6 - railH >= minY) {
+          railY = y - 6 - railH
+        } else {
+          railX = bubbleOnRight ? railMinX : railMaxX
+          railY = clamp(belowBubble, minY, bottomFloor - railH)
+        }
       }
       dom.workRail.style.left = `${railX - originX}px`
       dom.workRail.style.top = `${railY - originY}px`
@@ -491,7 +542,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       dom.body.style.right = 'auto'
       dom.body.style.bottom = 'auto'
       for (const el of [dom.dock, dom.composerStack, dom.callPanel]) { el.style.top = `${controlsTop}px`; el.style.bottom = 'auto' }
-      dom.feedTray.style.top = `${Math.max(4, controlsTop - 36)}px`
+      dom.feedTray.style.top = `${controlsTop + 42}px`
       dom.feedTray.style.bottom = 'auto'
     }
     if (state.current?.motion?.kind !== 'drag') layoutStatus()
@@ -612,7 +663,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       ...(dom.composer.hidden ? [] : [dom.failedInputs]),
       dom.callPanel,
       ...(dom.workRail.hidden ? [] : [dom.workRail]),
-      ...(params.isExternalDragging ? [dom.dropOverlay] : []),
+      ...(params.isExternalDragging && dom.dropOverlay !== undefined ? [dom.dropOverlay] : []),
       ...(state.todoPanel ? [state.todoPanel.el] : []),
       ...(state.historyPanel ? [state.historyPanel.el] : []),
       ...(statusCapturesPointer ? [dom.status] : []),
@@ -633,9 +684,9 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
         return [{ x: rect.x, y: rect.y, width: rect.width, height: rect.height }]
       })
 
-    const measured = dom.body.getBoundingClientRect()
+    const measured = params.skipBodyMeasure === true ? undefined : dom.body.getBoundingClientRect()
     let rawBodyRect: Rect
-    if (isValidHitRect(measured)) {
+    if (measured !== undefined && isValidHitRect(measured)) {
       rawBodyRect = { x: measured.x, y: measured.y, width: measured.width, height: measured.height }
     } else {
       rawBodyRect = {

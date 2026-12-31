@@ -790,21 +790,19 @@ describe('QqBehaviorSection auto-reply, group mode & entertainment settings', ()
     const autoReplySwitch = screen.getByRole('switch', { name: behT.autoReplyCheck })
     const strangerSwitch = screen.getByRole('switch', { name: behT.allowStrangerPrivateCheck })
     const pokeSwitch = screen.getByRole('switch', { name: behT.pokeBackCheck })
-    const biliShareSwitch = screen.getByRole('switch', { name: behT.biliShareToOwnerCheck })
+    expect(screen.queryByRole('switch', { name: behT.biliShareToOwnerCheck })).toBeNull()
     const humanizeSwitch = screen.getByRole('switch', { name: behT.bubbleHumanizeCheck })
     const mentionRadio = screen.getByRole('radio', { name: behT.groupReplyModeChoice('mention') })
 
     expect(autoReplySwitch.getAttribute('aria-checked')).toBe('true')
     expect(strangerSwitch.getAttribute('aria-checked')).toBe('true')
     expect(pokeSwitch.getAttribute('aria-checked')).toBe('true')
-    expect(biliShareSwitch.getAttribute('aria-checked')).toBe('true')
     expect(humanizeSwitch.getAttribute('aria-checked')).toBe('true')
 
     fireEvent.click(autoReplySwitch)
     fireEvent.click(strangerSwitch)
     fireEvent.click(mentionRadio)
     fireEvent.click(pokeSwitch)
-    fireEvent.click(biliShareSwitch)
     fireEvent.click(humanizeSwitch)
 
     expect(screen.getByText(zhT.phaseDraft)).toBeTruthy()
@@ -820,7 +818,6 @@ describe('QqBehaviorSection auto-reply, group mode & entertainment settings', ()
       groupReplyMode: 'mention',
       allowStrangerPrivate: false,
       pokeBackEnabled: false,
-      biliShareToOwnerEnabled: false,
       bubbleHumanizeEnabled: false,
     })
 

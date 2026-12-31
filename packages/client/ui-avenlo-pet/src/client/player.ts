@@ -134,7 +134,7 @@ interface VideoRun {
 
 const STALL_CHECK_MS = 2_500
 const IDLE_STABLE_RESET_MS = 5_000
-const MAX_IDLE_RECOVERIES_PER_APPEARANCE = 5
+const IDLE_RECOVERY_BACKOFF_MS = [1_000, 3_000, 10_000, 30_000] as const
 
 function readCurrentTime(video: PetVideoTarget): number | undefined {
   const cur = video.currentTime
@@ -204,12 +204,35 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   let appearance: PetPlayerAppearance | undefined
   let current: VideoRun | undefined
   let pending: VideoRun | undefined
-  let startedIdleRecoveryUsed = false
-  let idleRecoveryTotal = 0
+  let idleRecoveryAttempt = 0
+  let diagnosticReportedForStreak = false
+  let idleRecoveryTimer: ReturnType<typeof setTimeout> | undefined
   const seen = new Set<string>()
   const owners = new Map<PetVideoTarget, VideoRun>()
   const ownsPending = (run: VideoRun): boolean => !disposed && run.valid && pending === run
   const isLiveCurrent = (run: VideoRun): boolean => !disposed && run.valid && current === run && !run.terminal
+
+  const clearIdleRecoveryTimer = (): void => {
+    if (idleRecoveryTimer !== undefined) {
+      clearTimeout(idleRecoveryTimer)
+      idleRecoveryTimer = undefined
+    }
+  }
+
+  const resetIdleRecoveryState = (): void => {
+    idleRecoveryAttempt = 0
+    diagnosticReportedForStreak = false
+    clearIdleRecoveryTimer()
+  }
+
+  const docTarget = typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : undefined
+  const onVisibilityChange = (): void => {
+    if (disposed || docTarget?.visibilityState !== 'visible') return
+    const hadPendingRecovery = idleRecoveryTimer !== undefined
+    resetIdleRecoveryState()
+    if (hadPendingRecovery) restoreIdle()
+  }
+  docTarget?.addEventListener('visibilitychange', onVisibilityChange)
 
   const clearTimer = (run: VideoRun): void => {
     if (run.timer !== undefined) clearTimeout(run.timer)
@@ -372,8 +395,10 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     const finalReason = stopped ? reason : 'stop-unconfirmed'
     const isIdleFailure = run.kind === 'idle' && status === 'failed'
     const canRetryStartedIdle = isIdleFailure && run.started && stopped && !run.preparing
-      && !startedIdleRecoveryUsed && idleRecoveryTotal < MAX_IDLE_RECOVERIES_PER_APPEARANCE
-    if (isIdleFailure && !canRetryStartedIdle) {
+      && idleRecoveryAttempt === 0
+    const shouldBackoffIdle = isIdleFailure && stopped && !run.preparing && !canRetryStartedIdle
+    if (shouldBackoffIdle && !diagnosticReportedForStreak) {
+      diagnosticReportedForStreak = true
       const allowed = ['asset-load', 'decode-error', 'play-rejected', 'play-not-running', 'load-timeout', 'stop-unconfirmed'] as const
       const diagnosticReason = allowed.find(value => value === finalReason)
         ?? (finalReason === 'playback-stalled' ? 'decode-error' : 'asset-load')
@@ -385,18 +410,18 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
       run.terminal = true
     } else report(run, stopped ? status : 'failed', finalReason)
     run.reject?.(new Error(finalReason))
-    // 已展示的素材出错或替换动作准备失败后，最多尝试一次内部待机。
-    // 未启动的内部待机恢复失败或已用尽恢复预算时不再递归重试；回执回调若已接管，restoreIdle 会保留其状态。
+    // 已展示的待机素材首次出错时立即重试一次；连续失败则按 1s→3s→10s→30s 有界退避持续重试，
+    // 永不永久放弃成空白桌宠；待恢复稳定播放或页面重新可见后清零退避计数。
     if (canRetryStartedIdle) {
-      startedIdleRecoveryUsed = true
-      idleRecoveryTotal += 1
+      idleRecoveryAttempt = 1
+      clearIdleRecoveryTimer()
       restoreIdle(run.video)
+    } else if (shouldBackoffIdle) {
+      scheduleIdleRecovery(run.video)
     } else if (status === 'failed' && stopped && !run.preparing && run.kind !== 'idle'
       && (run.started || run.command !== undefined)) {
-      if (run.kind === 'appearance' && run.started) {
-        startedIdleRecoveryUsed = true
-        idleRecoveryTotal += 1
-      }
+      clearIdleRecoveryTimer()
+      if (run.kind === 'appearance' && run.started) idleRecoveryAttempt = 1
       restoreIdle(run.video)
     }
   }
@@ -419,14 +444,13 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     clearTimer(run)
     if (run.kind === 'appearance') {
       appearance = run.appearance
-      idleRecoveryTotal = 0
-    }
-    if (run.kind !== 'idle') {
-      startedIdleRecoveryUsed = false
-    } else if (startedIdleRecoveryUsed) {
+      resetIdleRecoveryState()
+    } else if (run.kind !== 'idle') {
+      resetIdleRecoveryState()
+    } else if (idleRecoveryAttempt > 0) {
       run.idleStableTimer = setTimeout(() => {
         run.idleStableTimer = undefined
-        if (!disposed && run.valid && current === run) startedIdleRecoveryUsed = false
+        if (!disposed && run.valid && current === run) resetIdleRecoveryState()
       }, IDLE_STABLE_RESET_MS)
     }
     run.video.classList.add('is-front')
@@ -557,6 +581,18 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     if (idle) prepare(appearance, idle, 'idle', undefined, undefined, undefined, true, avoid)
   }
 
+  const scheduleIdleRecovery = (avoid?: PetVideoTarget): void => {
+    if (disposed || (current && !current.terminal) || pending || !appearance) return
+    clearIdleRecoveryTimer()
+    const index = Math.min(Math.max(0, idleRecoveryAttempt - 1), IDLE_RECOVERY_BACKOFF_MS.length - 1)
+    const delayMs = IDLE_RECOVERY_BACKOFF_MS[index] ?? 30_000
+    idleRecoveryAttempt = Math.max(1, idleRecoveryAttempt) + 1
+    idleRecoveryTimer = setTimeout(() => {
+      idleRecoveryTimer = undefined
+      restoreIdle(avoid)
+    }, delayMs)
+  }
+
   // Receipt callbacks can synchronously dispose the player or start another run.
   const appearanceReplacementConflict = (previousCurrent: VideoRun | undefined): string | undefined => {
     if (disposed) return 'disposed'
@@ -576,6 +612,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
         const conflict = appearanceReplacementConflict(previousCurrent)
         if (conflict) throw new Error(conflict)
       }
+      clearIdleRecoveryTimer()
       return new Promise<void>((resolve, reject) => { prepare(selected, idle, 'appearance', undefined, resolve, reject) })
     },
     play(command, playOptions) {
@@ -614,6 +651,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
       }
       seen.add(command.commandId)
       if (seen.size > 512) { const oldest = seen.values().next().value; if (oldest !== undefined) seen.delete(oldest) }
+      clearIdleRecoveryTimer()
       const reason = prepare(selected, action, local ? 'local' : 'command', { ...command, ...(local ? { local: true } : {}) },
         undefined, undefined, playOptions?.loop ?? false)
       if (reason) {
@@ -626,12 +664,15 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     cancel(commandId) {
       const run = pending?.command?.commandId === commandId ? pending : current?.command?.commandId === commandId ? current : undefined
       if (!run) return
+      clearIdleRecoveryTimer()
       finish(run, 'cancelled', 'user-cancelled')
       restoreIdle()
     },
     dispose() {
       if (disposed) return
       disposed = true
+      clearIdleRecoveryTimer()
+      docTarget?.removeEventListener('visibilitychange', onVisibilityChange)
       if (pending) finish(pending, 'cancelled', 'disposed')
       if (current) finish(current, 'cancelled', 'disposed')
       seen.clear()

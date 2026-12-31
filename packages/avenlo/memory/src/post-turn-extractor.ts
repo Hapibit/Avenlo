@@ -24,7 +24,7 @@ import { passesSemanticSafetyGate } from './cues.ts'
 import { memoryId } from './durable.ts'
 import { runBoundedEphemeralLlmCall } from './ephemeral-llm-call.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import { createInitialFsrsState } from './fsrs.ts'
+import { createInitialFsrsState, isFsrsTrackedStudyRecord } from './fsrs.ts'
 import { errorMessage, isPlainRecord, pickDefined, sliceSafeUtf16 } from './internal-helpers.ts'
 import { isKbEchoForSession } from './procedural-skill-lifecycle.ts'
 import type { MemoryStore } from './store.ts'
@@ -50,7 +50,7 @@ export const POST_TURN_EXTRACTION_SYSTEM_PROMPT = [
   '你是 Avenlo 回合后结构化记忆抽取器。请根据本轮真实用户原话、可选工具失败恢复轨迹与已有相似记忆，宁缺毋滥，一次性输出严格 JSON 对象。',
   '只输出合法 JSON 对象（不要解释文字），结构必须严格匹配：',
   '{"memories":[{"category":"user_fact|shared_experience","domain":"daily|project|study",'
-    + '"kind":"feedback|profile|promise|life|decision|convention|pitfall|experience|mistake|weak_concept|template|study_goal|reference",'
+    + '"kind":"feedback|profile|promise|life|decision|convention|pitfall|experience|mistake|weak_concept|misconception|reviewed_concept|template|study_goal|reference",'
     + '"text":"简洁陈述句","quote":"逐字原文摘录","scope":"global|workspace|session","topic":"可选主题","mastery":"active|weak|reviewing"}],'
     + '"conflicts":[{"replacesId":"已有记忆ID","text":"更新后陈述句","quote":"逐字原文摘录",'
     + '"evolutionIntent":"change|correct","category":"user_fact|shared_experience","domain":"daily|project|study"}],'
@@ -72,7 +72,8 @@ const MEMORY_ITEM_SCHEMA = z.object({
   domain: z.enum(['daily', 'project', 'study']).optional(),
   kind: z.enum([
     'feedback', 'profile', 'promise', 'life', 'decision', 'convention',
-    'pitfall', 'experience', 'mistake', 'weak_concept', 'template', 'study_goal', 'reference',
+    'pitfall', 'experience', 'mistake', 'weak_concept', 'misconception', 'reviewed_concept',
+    'template', 'study_goal', 'reference',
   ]).optional(),
   text: z.string().trim().min(2).max(240),
   quote: z.string().trim().min(2).max(320),
@@ -167,8 +168,10 @@ function emptyResult(skippedReason?: PostTurnExtractionResult['skippedReason']):
   }
 }
 
+const WS_RUN_RE = /\s+/gu
+
 function normalizeAnchorText(value: string): string {
-  return value.normalize('NFKC').replaceAll(/\s+/gu, ' ').trim().toLowerCase()
+  return value.normalize('NFKC').replaceAll(WS_RUN_RE, ' ').trim().toLowerCase()
 }
 
 function isQuoteAnchored(quote: string, sources: readonly string[]): boolean {
@@ -405,8 +408,11 @@ function persistPayloadItems(params: {
           mastery: item.mastery,
         }),
       })
-      const shouldInitFsrs = inferred.domain === 'study'
-        && (inferred.kind === 'mistake' || inferred.kind === 'weak_concept')
+      const shouldInitFsrs = isFsrsTrackedStudyRecord({
+        domain: inferred.domain,
+        kind: inferred.kind,
+        mastery: inferred.mastery,
+      })
       const expiresAt = isExplicitPromiseText(item.text) && targetScope.kind !== 'session'
         ? new Date(Date.now() + PROMISE_DEFAULT_TTL_MS).toISOString()
         : undefined
@@ -568,7 +574,7 @@ export async function runPostTurnMemoryExtraction(
   )
   const existingLines = existingRecords.map((rec) => {
     const domain = rec.domain ?? (rec.scope.kind === 'workspace' ? 'project' : 'daily')
-    return `- [${rec.id}] (${rec.scope.kind}/${domain}) ${sliceSafeUtf16(rec.text.replaceAll(/\s+/gu, ' ').trim(), 120)}`
+    return `- [${rec.id}] (${rec.scope.kind}/${domain}) ${sliceSafeUtf16(rec.text.replaceAll(WS_RUN_RE, ' ').trim(), 120)}`
   })
   const prompt = buildDynamicPrompt({ safeUserTexts, safeTraces, existingLines })
   if (prompt.length === 0) return emptyResult('empty-turn')

@@ -103,7 +103,7 @@ describe('poteto-v2 host proactive-engine regressions', () => {
     }
   })
 
-  it('P2: falls back to deferred Tier A late-night-grind when async late-night-anger Tier B aborts due to root becoming busy', async () => {
+  it('P2: drops stale late-night-grind fallback when async late-night-anger Tier B aborts due to root becoming busy', async () => {
     const now = new Date('2026-12-05T03:10:00+08:00').getTime()
     let rootIdle = true
     let resolveGen!: (v: { kind: 'text'; text: string }) => void
@@ -157,17 +157,16 @@ describe('poteto-v2 host proactive-engine regressions', () => {
         expect(tryGenerateEphemeral).toHaveBeenCalledTimes(1)
       })
 
-      // Root becomes busy mid-flight -> Tier B aborts, should enqueue deferred late-night-grind
+      // Root becomes busy mid-flight -> Tier B aborts and must NOT enqueue a stale late-night-grind fallback
       rootIdle = false
       resolveGen({ kind: 'text', text: '快睡啦！' })
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(pushNotice).not.toHaveBeenCalled()
 
-      // Once root returns idle, replanning emits the deferred late-night-grind fallback!
+      // Even once root returns idle, no stale aborted late-night scold pops up
       rootIdle = true
-      expect(engine.replanAmbientNow({ atWorkflowBoundary: true, pulse })).toBe(1)
-      expect(pushNotice).toHaveBeenCalledTimes(1)
-      expect(pushNotice.mock.calls[0]?.[3]?.noticeId).toMatch(/^proactive-late-night-grind-/)
+      expect(engine.replanAmbientNow({ atWorkflowBoundary: true, pulse })).toBe(0)
+      expect(pushNotice).not.toHaveBeenCalled()
     } finally {
       engine.dispose()
     }

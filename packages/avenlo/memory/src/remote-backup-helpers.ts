@@ -1,20 +1,25 @@
 /** Remote 适配器的备份导入校验、巩固调度、实验台反馈桥接与作用域核对辅助逻辑。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { isStudyReactionOutcome, STUDY_FIELD_LIMITS } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { MemoryHost } from './approval.ts'
 import { refuseDeniedWrite } from './authority.ts'
 import { isPetEphemeralSession, voiceOriginSessionId } from './cues.ts'
 import { parseScope } from './durable.ts'
 import { defaultScope, defaultScopeKind, needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import { isPlainRecord, pickDefined } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined, sliceSafeUtf16, stripUnsafeControlChars } from './internal-helpers.ts'
 import { consolidateCues, isSignalAborted, type ObserveSessionEvents } from './remote-ops.ts'
 import type { MemoryStore } from './store.ts'
 import { boundedText } from './store-evolution.ts'
 import { normalizeMemoryExpiryInput, validateMemoryMetadataInput } from './store-lifecycle-helpers.ts'
+import {
+  findMatchingStudyRecord, sanitizeAndValidateStudySourceRef, sanitizeStudyErrorTag,
+} from './study-overview.ts'
 import { isLiveNonSubagentRoot, listLiveRootAgents } from './subagent-bridge.ts'
 import type {
-  MemoryBackupImportInput, MemoryCategory, MemoryId, MemoryOwnerBackupImportInput, MemoryOwnerCommand,
-  MemoryProposal, MemoryRecallStrategy, MemoryRecord, MemoryScope, MemoryView, MemoryWriteResult,
+  ExplainStructuredReactionPayload, MemoryBackupImportInput, MemoryCategory, MemoryId, MemoryKind,
+  MemoryOwnerBackupImportInput, MemoryOwnerCommand, MemoryProposal, MemoryRecallStrategy, MemoryRecord,
+  MemoryScope, MemoryView, MemoryWriteResult,
 } from './types.ts'
 
 const ALLOWED_IMPORT_CATEGORIES: readonly string[] = ['user_fact', 'ai_background', 'shared_experience']
@@ -246,33 +251,131 @@ export function parseSubagentPreviewText(ctx: Context, payloadJson: string): str
   return ''
 }
 
-/** 桥接交互实验台顿悟/困惑反馈进入学习域 FSRS-6 与记忆存储。 */
+function resolveReactionFsrsRating(payload: ExplainStructuredReactionPayload): 1 | 2 | 3 | 4 {
+  if (payload.escapeHatch === true) return 1
+  if (isStudyReactionOutcome(payload.outcome)) {
+    switch (payload.outcome) {
+      case 'correct': return 4
+      case 'partial': return 3
+      case 'wrong': return 1
+      case 'skipped': return 2
+    }
+  }
+  if (payload.kind === 'confused') return 1
+  return 3
+}
+
+/** 桥接交互实验台顿悟/困惑与结构化自测反馈进入学习域 FSRS-6 与记忆存储。 */
 export async function executeExplainReaction(params: {
   readonly agent: Agent
-  readonly payload: { readonly kind: 'aha' | 'confused'; readonly topic?: string; readonly title?: string; readonly detail?: string }
+  readonly payload: ExplainStructuredReactionPayload
   readonly view: MemoryView
   readonly combined: AbortSignal
   readonly store: MemoryStore
 }): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }> {
   const { agent, payload, view, combined, store } = params
-  const label = (payload.title ?? payload.topic ?? '').trim()
+  const rawKind: unknown = payload.kind
+  if (rawKind !== 'aha' && rawKind !== 'confused' && rawKind !== 'explored') {
+    return { queuedCue: false }
+  }
+  const hasOutcome = isStudyReactionOutcome(payload.outcome)
+  if (payload.kind === 'explored' && !hasOutcome && payload.escapeHatch !== true) {
+    return { queuedCue: false }
+  }
+  const cleanTitle = typeof payload.title === 'string'
+    ? stripUnsafeControlChars(payload.title).replaceAll(/\s+/gu, ' ').trim()
+    : ''
+  const cleanTopic = typeof payload.topic === 'string'
+    ? stripUnsafeControlChars(payload.topic).replaceAll(/\s+/gu, ' ').trim()
+    : ''
+  const label = cleanTitle || cleanTopic
   if (label.length === 0) return { queuedCue: false }
-  const q = label.toLocaleLowerCase()
-  const existing = store.listApproved(view).find(row => row.domain === 'study'
-    && (row.topic?.toLocaleLowerCase() === q || (q.length >= 3 && row.text.toLocaleLowerCase().includes(q))))
+  refuseSecrets(label)
+  refuseDeniedWrite(label)
+
+  let cleanDetail: string | undefined
+  if (typeof payload.detail === 'string') {
+    const trimmedDetail = stripUnsafeControlChars(payload.detail).replaceAll(/\s+/gu, ' ').trim()
+    if (trimmedDetail.length > 0) {
+      refuseSecrets(trimmedDetail)
+      refuseDeniedWrite(trimmedDetail)
+      cleanDetail = sliceSafeUtf16(trimmedDetail, STUDY_FIELD_LIMITS.detailMaxChars).trim()
+    }
+  }
+  const cleanErrorTag = sanitizeStudyErrorTag(payload.errorTag)
+  const cleanSourceRef = sanitizeAndValidateStudySourceRef(payload.sourceRef, {
+    graphFilePath: payload.graphFilePath,
+    sourceDoc: payload.sourceDoc,
+  })
+
+  const conceptId = typeof payload.conceptId === 'string' && payload.conceptId.trim().length > 0
+    ? payload.conceptId.trim()
+    : undefined
+  if (payload.escapeHatch === true) {
+    const escapeInput = {
+      topic: label,
+      ...pickDefined({
+        detail: cleanDetail,
+        conceptId,
+        errorTag: cleanErrorTag,
+        sourceRef: cleanSourceRef,
+      }),
+    }
+    const escaped = await store.enqueueStudyEscapeHatch(escapeInput, combined)
+    return { updatedRecordId: escaped.recordId, queuedCue: false }
+  }
+  const existing = findMatchingStudyRecord({
+    records: store.listApproved(view),
+    topic: label,
+    conceptId,
+    errorTag: cleanErrorTag,
+  })
+
+  const isMisconceptionSignal = (payload.kind === 'confused' || payload.outcome === 'wrong') && cleanErrorTag !== undefined
   if (existing !== undefined) {
-    await store.recordStudyReview(existing.id, payload.kind === 'aha' ? 3 : 1, view, combined)
+    const rating = resolveReactionFsrsRating(payload)
+    const reviewMeta = pickDefined({
+      errorTag: cleanErrorTag,
+      sourceRef: cleanSourceRef,
+      promoteToMisconception: isMisconceptionSignal ? true : undefined,
+    })
+    await store.recordStudyReview(
+      existing.id, rating, view, combined, undefined,
+      Object.keys(reviewMeta).length > 0 ? reviewMeta : undefined,
+    )
     return { updatedRecordId: existing.id, queuedCue: false }
   }
-  const suffix = payload.detail ? `（${payload.detail.slice(0, 60)}）` : ''
-  const text = payload.kind === 'aha' ? `已初步理解 ${label}${suffix}，待后续间隔复测巩固` : `对 ${label} 存在薄弱理解或卡点${suffix}`
-  refuseSecrets(label); refuseDeniedWrite(label)
-  if (payload.detail !== undefined) { refuseSecrets(payload.detail); refuseDeniedWrite(payload.detail) }
+
+  const isWeakSignal = payload.kind === 'confused'
+    || payload.outcome === 'wrong'
+    || payload.outcome === 'skipped'
+  const kind: MemoryKind = isMisconceptionSignal
+    ? 'misconception'
+    : (isWeakSignal ? 'weak_concept' : 'reviewed_concept')
+  const mastery = kind === 'reviewed_concept' ? 'reviewing' : 'weak'
+  const suffix = cleanDetail !== undefined ? `（${cleanDetail}）` : ''
+  const text = kind === 'misconception'
+    ? `对 ${label} 存在概念误区（${cleanErrorTag ?? ''}）${suffix}`
+    : kind === 'weak_concept'
+      ? `对 ${label} 存在薄弱理解或卡点${suffix}`
+      : `已初步理解 ${label}${suffix}，待后续间隔复测巩固`
+  const detailLabel = kind === 'reviewed_concept'
+    ? '交互实验台顿悟反馈'
+    : (kind === 'misconception' ? '交互实验台错因误区反馈' : '交互实验台困惑反馈')
   const written = await store.remember({
-    category: 'user_fact', text, scope: { kind: 'global' }, domain: 'study',
-    kind: payload.kind === 'confused' ? 'weak_concept' : 'template',
-    topic: label.slice(0, 48), mastery: payload.kind === 'confused' ? 'weak' : 'reviewing', trustTier: 'T1_CONFIRMED',
-    source: { sessionId: agent.session.id, seqs: [], detail: payload.kind === 'aha' ? '交互实验台顿悟反馈' : '交互实验台困惑反馈', nature: 'reported' },
+    category: 'user_fact',
+    text,
+    scope: { kind: 'global' },
+    domain: 'study',
+    kind,
+    topic: sliceSafeUtf16(label, STUDY_FIELD_LIMITS.topicMaxChars).trim(),
+    mastery,
+    trustTier: 'T1_CONFIRMED',
+    ...pickDefined({
+      errorTag: cleanErrorTag,
+      sourceRef: cleanSourceRef,
+    }),
+    source: { sessionId: agent.session.id, seqs: [], detail: detailLabel, nature: 'reported' },
   }, view, combined, { approval: 'explain-reaction' })
   return { ...pickDefined({ updatedRecordId: written.record?.id }), queuedCue: written.state === 'draft' }
 }

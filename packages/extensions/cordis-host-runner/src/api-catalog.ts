@@ -1036,9 +1036,26 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '是否成功记录到当前存活根会话。',
       },
       {
+        signature: '@Remote recordLearningSignalWithAnchor( sessionId: string, kind: \'explored\' | \'aha\' | \'confused\', topic: string, title: string | undefined, detail: string | undefined, anchor: CompanionLearningAnchorInput | undefined, signal: AbortSignal, ): Promise<{ recorded: boolean }>',
+        description: '同步带原文/图谱溯源锚点的学习反馈信号（保持 `recordLearningSignal` 6 参位置签名向后兼容）。',
+        parameters: [{ name: 'sessionId', description: '目标存活根会话标识。' }, { name: 'kind', description: '学习信号类型。' }, { name: 'topic', description: '探索主题短标签。' }, { name: 'title', description: '可选微件标题。' }, { name: 'detail', description: '可选当前实验现场摘要。' }, { name: 'anchor', description: '可选溯源锚点。' }, { name: 'signal', description: '请求取消信号。' }],
+        returns: '是否成功记录到当前存活根会话。',
+      },
+      {
         signature: '@Remote async setTeachingStyle(style: \'balanced\' | \'analogy-first\' | \'hands-on-lab\' | \'concise-direct\', signal?: AbortSignal): Promise<void>',
         description: '持久化用户选择的搭子教学风格偏好（默认 `\'balanced\'`）。',
         parameters: [{ name: 'style', description: '目标教学风格偏好。' }, { name: 'signal', description: '可选请求取消信号。' }],
+      },
+      {
+        signature: '@Remote getStudyMode(signal?: AbortSignal): StudyPedagogyMode',
+        description: '读取当前持久化的伴学互动脚手架模式（默认 `\'gentle-scaffold\'`）。',
+        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        returns: '当前生效的伴学互动模式。',
+      },
+      {
+        signature: '@Remote async setStudyMode(mode: StudyPedagogyMode, signal?: AbortSignal): Promise<void>',
+        description: '持久化用户选择的伴学互动脚手架模式（`\'off\'` / `\'gentle-scaffold\'` / `\'strict-socratic\'`）。',
+        parameters: [{ name: 'mode', description: '目标伴学互动模式。' }, { name: 'signal', description: '可选请求取消信号。' }],
       },
       {
         signature: '@Remote listEscalations(sessionId?: string, signal?: AbortSignal): Promise<readonly Omit<AttentionEscalation, \'metadata\'>[]>',
@@ -1067,43 +1084,43 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: '@Remote async updatePersonalTodo( id: string, patch: PersonalTodoPatch, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>',
         description: '按乐观锁版本更新个人待办正文、期限或完成态。',
-        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'patch', description: '待修改的正文、期限或完成状态字段。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
-        returns: '更新后的个人待办记录。',
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'patch', description: '待修改字段。' }, { name: 'expectedUpdatedAt', description: '乐观锁版本。' }, { name: 'signal', description: '可选取消信号。' }],
+        returns: '更新后的待办记录。',
       },
       {
-        signature: '@Remote async togglePersonalTodo( id: string, done: boolean, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>',
+        signature: '@Remote async togglePersonalTodo(id: string, done: boolean, expectedUpdatedAt: number, signal?: AbortSignal): Promise<PersonalTodoRecord>',
         description: '按乐观锁版本切换个人待办完成状态。',
-        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'done', description: '目标完成状态。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
-        returns: '更新后的个人待办记录。',
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'done', description: '目标完成状态。' }, { name: 'expectedUpdatedAt', description: '乐观锁版本。' }, { name: 'signal', description: '可选取消信号。' }],
+        returns: '更新后的待办记录。',
       },
       {
         signature: '@Remote async removePersonalTodo(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number>',
         description: '按乐观锁版本删除个人待办并写入墓碑。',
-        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'expectedUpdatedAt', description: '界面持有的乐观锁时间戳版本。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        parameters: [{ name: 'id', description: '目标待办标识。' }, { name: 'expectedUpdatedAt', description: '乐观锁版本。' }, { name: 'signal', description: '可选取消信号。' }],
         returns: '实际删除的记录数。',
       },
       {
         signature: '@Remote getPersonaTree(signal?: AbortSignal): PersonaTreeView',
         description: '只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。',
-        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        parameters: [{ name: 'signal', description: '可选取消信号。' }],
         returns: '三层成长树与健康摘要视图。',
       },
       {
-        signature: '@Remote async resolveGrowthReview( id: GrowthId, action: \'confirm\' | \'remove\', signal?: AbortSignal, ): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }>',
+        signature: '@Remote async resolveGrowthReview(id: GrowthId, action: \'confirm\' | \'remove\', signal?: AbortSignal): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }>',
         description: '拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。',
-        parameters: [{ name: 'id', description: '目标成长条目稳定标识。' }, { name: 'action', description: '复核动作：`\'confirm\'` 确认保留或 `\'remove\'` 移除。' }, { name: 'signal', description: '可选请求取消信号。' }],
+        parameters: [{ name: 'id', description: '条目稳定标识。' }, { name: 'action', description: '`\'confirm\'` 或 `\'remove\'`。' }, { name: 'signal', description: '可选取消信号。' }],
         returns: '更新后的人设副本与成长树视图。',
       },
       {
         signature: '@Remote getUserRhythmSummary(signal?: AbortSignal): CompanionUserRhythmSummary',
-        description: '只读获取近 7 天本地脱敏桌面活跃节律摘要（零窗口标题与隐私明文）。',
-        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        description: '只读获取近 7 天本地脱敏桌面活跃节律摘要。',
+        parameters: [{ name: 'signal', description: '可选取消信号。' }],
         returns: '脱敏后的 7 天活跃节律摘要。',
       },
       {
         signature: '@Remote async clearUserRhythm(signal?: AbortSignal): Promise<{ cleared: boolean; removedDays: number }>',
         description: '清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。',
-        parameters: [{ name: 'signal', description: '可选请求取消信号。' }],
+        parameters: [{ name: 'signal', description: '可选取消信号。' }],
         returns: '清理完成标记与删除的天数记录。',
       },
     ],
@@ -1823,10 +1840,22 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: '结算提交的记忆、草稿及放弃条目数。',
       },
       {
-        signature: '@Remote async recordExplainReaction( agent: Agent, payload: { readonly kind: \'aha\' | \'confused\'; readonly topic?: string; readonly title?: string; readonly detail?: string }, signal: AbortSignal, ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }>',
+        signature: '@Remote async recordExplainReaction( agent: Agent, payload: ExplainStructuredReactionPayload, signal: AbortSignal, ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }>',
         description: '桥接交互实验台 `avenlo/explain-reaction`（顿悟/困惑）进入学习记忆与 FSRS-6。',
         parameters: [{ name: 'agent', description: '当前操作所属的主会话 Agent。' }, { name: 'payload', description: '反应类型与概念主题/标题/细节载荷。' }, { name: 'signal', description: '取消调用的中止信号。' }],
         returns: '已更新记忆 ID（若命中或落盘）及是否进入待审草稿。',
+      },
+      {
+        signature: '@Remote async getOwnerStudyOverview(limit: number | undefined, signal: AbortSignal): Promise<StudyWorkbenchOverview>',
+        description: 'Owner 全局视角读取个性化学习工作台只读总览（FSRS-6 分桶、到期队列、错因与主题汇总）。',
+        parameters: [{ name: 'limit', description: '可选条目上限。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '学习工作台只读总览快照。',
+      },
+      {
+        signature: '@Remote async enqueueStudyEscapeHatch(input: StudyEscapeHatchInput, signal: AbortSignal): Promise<StudyEscapeHatchResult>',
+        description: 'Owner 学习逃生舱快捷入队：校验并合并或新建明日（约 24h 后）FSRS-6 复习条目。',
+        parameters: [{ name: 'input', description: '主题、摘要、错因标签与来源锚点载荷。' }, { name: 'signal', description: '取消调用的中止信号。' }],
+        returns: '落盘记录 ID 与下次复习时间回执。',
       },
       {
         signature: '@Remote warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }>',
@@ -2773,6 +2802,25 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner.',
         parameters: [],
         returns: 'Cancellation receipt RPC result.',
+      },
+    ],
+  },
+  {
+    key: 'avenloStudyVoice',
+    summary: 'Read-only host service contract for voice Feynman study checks (`ctx.avenloStudyVoice`).',
+    description: 'Read-only host service contract for voice Feynman study checks (`ctx.avenloStudyVoice`).',
+    methods: [
+      {
+        signature: 'speakStudyQuestion( item: StudyVoicePromptItem, signal?: AbortSignal, options?: { readonly sessionId?: string | undefined }, ): Promise<SpeakStudyQuestionResult>',
+        description: 'Synthesize a scrubbed 24 kHz spoken Feynman study question while respecting active calls and silence.',
+        parameters: [{ name: 'item', description: 'Study prompt item carrying topic, excerpt, and optional error tag.' }, { name: 'signal', description: 'Optional caller abort signal.' }, { name: 'options', description: 'Optional target session context for active-call checks.' }],
+        returns: 'Structured spoken synthesis outcome with optional PCM16 audio buffer.',
+      },
+      {
+        signature: 'transcribeFeynmanUtterance( pcm16k: Buffer, signal?: AbortSignal, topicOrOptions?: string | TranscribeFeynmanOptions, ): Promise<TranscribeFeynmanResult>',
+        description: 'Transcribe a single 16 kHz PCM Feynman oral explanation without opening a live voice call.',
+        parameters: [{ name: 'pcm16k', description: 'Mono 16 kHz PCM16 audio buffer recorded from a single utterance.' }, { name: 'signal', description: 'Optional caller abort signal.' }, { name: 'topicOrOptions', description: 'Optional concept topic string or structured session/topic options.' }],
+        returns: 'Structured ASR transcript and formatted non-sycophantic evaluation follow-up prompt.',
       },
     ],
   },
@@ -11110,8 +11158,12 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CompanionHeroLatestDiary {\n    readonly id: string;\n    readonly date: string;\n    readonly moodLabel: string;\n    readonly snippet: string;\n    readonly createdAt: number;\n}',
   },
   {
+    name: 'CompanionLearningAnchorInput',
+    declaration: 'export interface CompanionLearningAnchorInput {\n    readonly graphFilePath?: string;\n    readonly sourceDoc?: string | {\n        readonly path: string;\n        readonly page?: number;\n    };\n    readonly sourceRef?: StudySourceRef;\n}',
+  },
+  {
     name: 'CompanionLearningHighlight',
-    declaration: 'export interface CompanionLearningHighlight {\n    readonly topic: string;\n    readonly title?: string;\n    readonly kind: CompanionLearningReactionKind;\n    readonly at: number;\n    readonly sessionId?: string;\n    readonly graphFilePath?: string;\n    readonly sourceDoc?: {\n        readonly path: string;\n        readonly page?: number;\n    };\n}',
+    declaration: 'export interface CompanionLearningHighlight {\n    readonly topic: string;\n    readonly title?: string;\n    readonly kind: CompanionLearningReactionKind;\n    readonly at: number;\n    readonly sessionId?: string;\n    readonly graphFilePath?: string;\n    readonly sourceDoc?: {\n        readonly path: string;\n        readonly page?: number;\n    };\n    readonly sourceRef?: StudySourceRef;\n}',
   },
   {
     name: 'CompanionLearningReactionKind',
@@ -11119,7 +11171,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CompanionLifeHeroSnapshot',
-    declaration: 'export interface CompanionLifeHeroSnapshot {\n    readonly name: string;\n    readonly silent: boolean;\n    readonly moodLabel: string;\n    readonly vitals: {\n        readonly hunger: number;\n        readonly thirst: number;\n        readonly sleepiness: number;\n        readonly label: string;\n    };\n    readonly ambientNow: CompanionAmbientNow;\n    readonly recentPetMoment?: CompanionRecentPetMoment;\n    readonly relationship: CompanionRelationshipSummary;\n    readonly autoScheduleEnabled: boolean;\n    readonly diaryHour: number;\n    readonly vibePreset: CompanionVibePreset;\n    readonly teachingStyle: CompanionTeachingStyle;\n    readonly recentLearningHighlights?: readonly CompanionLearningHighlight[];\n    readonly latestDiary?: CompanionHeroLatestDiary;\n    readonly diaryCount: number;\n    readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus;\n    readonly bodyEnabled?: boolean;\n    readonly moodEnabled?: boolean;\n}',
+    declaration: 'export interface CompanionLifeHeroSnapshot {\n    readonly name: string;\n    readonly silent: boolean;\n    readonly moodLabel: string;\n    readonly vitals: {\n        readonly hunger: number;\n        readonly thirst: number;\n        readonly sleepiness: number;\n        readonly label: string;\n    };\n    readonly ambientNow: CompanionAmbientNow;\n    readonly recentPetMoment?: CompanionRecentPetMoment;\n    readonly relationship: CompanionRelationshipSummary;\n    readonly autoScheduleEnabled: boolean;\n    readonly diaryHour: number;\n    readonly vibePreset: CompanionVibePreset;\n    readonly teachingStyle: CompanionTeachingStyle;\n    readonly studyMode: StudyPedagogyMode;\n    readonly recentLearningHighlights?: readonly CompanionLearningHighlight[];\n    readonly latestDiary?: CompanionHeroLatestDiary;\n    readonly diaryCount: number;\n    readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus;\n    readonly bodyEnabled?: boolean;\n    readonly moodEnabled?: boolean;\n}',
   },
   {
     name: 'CompanionLifeSchedulerReason',
@@ -12204,6 +12256,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ExecutionEnvironmentSnapshot',
     declaration: 'export interface ExecutionEnvironmentSnapshot {\n    readonly shellImpl?: ShellImplementation;\n    readonly shellVersion?: string;\n    readonly sandboxMode?: SandboxMode;\n    readonly sandboxRunner?: SandboxRunner;\n    readonly sandboxEnforcement?: SandboxEnforcement;\n}',
+  },
+  {
+    name: 'ExplainStructuredReactionPayload',
+    declaration: 'export interface ExplainStructuredReactionPayload {\n    readonly kind: \'explored\' | \'aha\' | \'confused\';\n    readonly topic?: string;\n    readonly title?: string;\n    readonly detail?: string;\n    readonly conceptId?: string;\n    readonly outcome?: StudyReactionOutcome;\n    readonly errorTag?: string;\n    readonly escapeHatch?: boolean;\n    readonly sourceRef?: StudySourceRef;\n    readonly graphFilePath?: string;\n    readonly sourceDoc?: string;\n}',
   },
   {
     name: 'ExtendedActionDispatchOptions',
@@ -13647,7 +13703,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LifeSettings',
-    declaration: 'export type LifeSettings = {\n    moodEnabled: boolean;\n    diaryEnabled: boolean;\n    diaryHour: number;\n    reviewEnabled: boolean;\n    reviewWeeklyDay: number;\n    reviewMonthlyDay: number;\n    promiseEnabled: boolean;\n    scheduleEnabled: boolean;\n    scheduleEvolveHours: number;\n    dayplanEnabled: boolean;\n    dayplanHour: number;\n    autoScheduleEnabled?: boolean;\n    autoScheduleSessionId?: string | null;\n    teachingStyle?: import(\'./types.ts\').CompanionTeachingStyle;\n    proactiveEnabled?: boolean;\n    proactiveVoiceEnabled?: boolean;\n    proactiveVoiceHotkey?: string;\n    proactiveDailyMaxTurns?: number;\n    proactiveDailyMaxTokens?: number;\n};',
+    declaration: 'export type LifeSettings = {\n    moodEnabled: boolean;\n    diaryEnabled: boolean;\n    diaryHour: number;\n    reviewEnabled: boolean;\n    reviewWeeklyDay: number;\n    reviewMonthlyDay: number;\n    promiseEnabled: boolean;\n    scheduleEnabled: boolean;\n    scheduleEvolveHours: number;\n    dayplanEnabled: boolean;\n    dayplanHour: number;\n    autoScheduleEnabled?: boolean;\n    autoScheduleSessionId?: string | null;\n    teachingStyle?: import(\'./types.ts\').CompanionTeachingStyle;\n    studyMode?: import(\'./types.ts\').StudyPedagogyMode;\n    proactiveEnabled?: boolean;\n    proactiveVoiceEnabled?: boolean;\n    proactiveVoiceHotkey?: string;\n    proactiveDailyMaxTurns?: number;\n    proactiveDailyMaxTokens?: number;\n};',
   },
   {
     name: 'ListBundlesOptions',
@@ -14175,7 +14231,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'MemoryProposal',
-    declaration: 'export interface MemoryProposal {\n    category: MemoryCategory;\n    text: string;\n    source: MemorySource;\n    replaces?: MemoryId;\n    derivedFrom?: readonly MemoryId[];\n    merge?: readonly MemoryId[];\n    scope?: MemoryScope;\n    expiresAt?: string;\n    domain?: MemoryDomain;\n    kind?: MemoryKind;\n    topic?: string;\n    mastery?: MemoryMastery;\n    tags?: readonly string[];\n    globs?: readonly string[];\n    readonly anchoredPaths?: readonly string[];\n    artifactRef?: string;\n    facets?: readonly string[];\n    contextCondition?: MemoryContextCondition;\n    trustTier?: MemoryTrustTier;\n    slotKey?: string;\n    transferability?: \'portable\' | \'workspace_bound\';\n    bodyRef?: string;\n    bodySha256?: string;\n    fsrs?: MemoryFsrsState;\n    proceduralSkill?: ProceduralSkillSpec;\n    beliefState?: MemoryBeliefState;\n    scene?: string;\n    occurredFrom?: string;\n    occurredTo?: string;\n    tier?: MemoryTier;\n    reusableKind?: MemoryReusableKind;\n    reuseCount?: number;\n    valueScore?: number;\n    sourceIds?: readonly MemoryId[];\n    conflictGroupId?: string;\n    evolutionIntent?: \'change\' | \'correct\';\n}',
+    declaration: 'export interface MemoryProposal {\n    category: MemoryCategory;\n    text: string;\n    source: MemorySource;\n    replaces?: MemoryId;\n    derivedFrom?: readonly MemoryId[];\n    merge?: readonly MemoryId[];\n    scope?: MemoryScope;\n    expiresAt?: string;\n    domain?: MemoryDomain;\n    kind?: MemoryKind;\n    topic?: string;\n    mastery?: MemoryMastery;\n    tags?: readonly string[];\n    globs?: readonly string[];\n    readonly anchoredPaths?: readonly string[];\n    artifactRef?: string;\n    facets?: readonly string[];\n    contextCondition?: MemoryContextCondition;\n    trustTier?: MemoryTrustTier;\n    slotKey?: string;\n    transferability?: \'portable\' | \'workspace_bound\';\n    bodyRef?: string;\n    bodySha256?: string;\n    fsrs?: MemoryFsrsState;\n    sourceRef?: StudySourceRef;\n    errorTag?: string;\n    proceduralSkill?: ProceduralSkillSpec;\n    beliefState?: MemoryBeliefState;\n    scene?: string;\n    occurredFrom?: string;\n    occurredTo?: string;\n    tier?: MemoryTier;\n    reusableKind?: MemoryReusableKind;\n    reuseCount?: number;\n    valueScore?: number;\n    sourceIds?: readonly MemoryId[];\n    conflictGroupId?: string;\n    evolutionIntent?: \'change\' | \'correct\';\n}',
   },
   {
     name: 'MemoryRecallStrategy',
@@ -17234,6 +17290,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SkydiveSpeedGear = \'normal\' | \'fast\' | \'turbo\';',
   },
   {
+    name: 'SpeakStudyQuestionResult',
+    declaration: 'export type SpeakStudyQuestionResult = {\n    readonly spoken: true;\n    readonly prompt: string;\n    readonly pcm24k: Buffer;\n} | {\n    readonly spoken: false;\n    readonly reason: \'active-voice-call\' | \'companion-silent\' | \'speech-unavailable\' | \'aborted\' | \'synthesis-failed\';\n    readonly prompt?: string | undefined;\n    readonly detail?: string | undefined;\n};',
+  },
+  {
     name: 'SpeechAutomaticChoice',
     declaration: 'export type SpeechAutomaticChoice = \'auto\';',
   },
@@ -17384,6 +17444,42 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'StreamChunk',
     declaration: 'export type StreamChunk = {\n    type: \'block-start\';\n    index: number;\n    blockType: ContentBlockType;\n} | {\n    type: \'text-delta\';\n    index: number;\n    text: string;\n} | {\n    type: \'reasoning-delta\';\n    index: number;\n    text: string;\n} | {\n    type: \'tool-call-delta\';\n    index: number;\n    id: ToolCallId;\n    name?: string;\n    argumentsDelta: string;\n} | {\n    type: \'block-end\';\n    index: number;\n    block: ContentBlock;\n} | {\n    type: \'usage\';\n    usage: TokenUsage;\n} | {\n    type: \'finish\';\n    reason: FinishReason;\n    replayState?: ReplayEnvelope;\n    requestId?: ProviderRequestId;\n    traceId?: ProviderTraceId;\n};',
+  },
+  {
+    name: 'StudyEscapeHatchInput',
+    declaration: 'export interface StudyEscapeHatchInput {\n    readonly topic: string;\n    readonly detail?: string;\n    readonly conceptId?: MemoryId | string;\n    readonly errorTag?: string;\n    readonly sourceRef?: StudySourceRef;\n}',
+  },
+  {
+    name: 'StudyEscapeHatchResult',
+    declaration: 'export interface StudyEscapeHatchResult {\n    readonly recordId: MemoryId;\n    readonly nextReviewAt: string;\n    readonly retrievability: number;\n    readonly created: boolean;\n}',
+  },
+  {
+    name: 'StudyPedagogyMode',
+    declaration: 'export type StudyPedagogyMode = \'off\' | \'gentle-scaffold\' | \'strict-socratic\';',
+  },
+  {
+    name: 'StudyReactionOutcome',
+    declaration: 'export type StudyReactionOutcome = \'correct\' | \'partial\' | \'wrong\' | \'skipped\';',
+  },
+  {
+    name: 'StudyRetentionBand',
+    declaration: 'export type StudyRetentionBand = \'critical\' | \'fading\' | \'consolidating\' | \'strong\';',
+  },
+  {
+    name: 'StudyTopicSummary',
+    declaration: 'export interface StudyTopicSummary {\n    readonly topic: string;\n    readonly total: number;\n    readonly dueCount: number;\n    readonly avgRetrievability: number;\n    readonly weakCount: number;\n    readonly masteredCount: number;\n}',
+  },
+  {
+    name: 'StudyVoicePromptItem',
+    declaration: 'export interface StudyVoicePromptItem {\n    readonly id: string;\n    readonly topic: string;\n    readonly text: string;\n    readonly errorTag?: string | undefined;\n    readonly urgency?: number | undefined;\n}',
+  },
+  {
+    name: 'StudyWorkbenchItem',
+    declaration: 'export interface StudyWorkbenchItem {\n    readonly id: MemoryId;\n    readonly topic: string;\n    readonly kind: MemoryKind;\n    readonly mastery: string;\n    readonly text: string;\n    readonly retrievability: number;\n    readonly urgency: number;\n    readonly retentionBand: StudyRetentionBand;\n    readonly stabilityDays: number;\n    readonly difficulty: number;\n    readonly reps: number;\n    readonly lapses: number;\n    readonly nextReviewAt: string;\n    readonly lastReviewedAt?: string;\n    readonly errorTag?: string;\n    readonly sourceRef?: StudySourceRef;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'StudyWorkbenchOverview',
+    declaration: 'export interface StudyWorkbenchOverview {\n    readonly generatedAt: string;\n    readonly counts: {\n        readonly dueNow: number;\n        readonly fadingSoon: number;\n        readonly weakOrMisconception: number;\n        readonly reviewing: number;\n        readonly mastered: number;\n        readonly totalTracked: number;\n    };\n    readonly buckets: {\n        readonly critical: number;\n        readonly fading: number;\n        readonly consolidating: number;\n        readonly strong: number;\n    };\n    readonly dueItems: readonly StudyWorkbenchItem[];\n    readonly misconceptions: readonly StudyWorkbenchItem[];\n    readonly topics: readonly StudyTopicSummary[];\n    readonly allItems: readonly StudyWorkbenchItem[];\n}',
   },
   {
     name: 'SubagentActivation',
@@ -18108,6 +18204,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ToolUseSummary',
     declaration: 'export interface ToolUseSummary {\n    tool_use_id: string;\n    tool: string;\n    input: Record<string, unknown>;\n}',
+  },
+  {
+    name: 'TranscribeFeynmanOptions',
+    declaration: 'export interface TranscribeFeynmanOptions {\n    readonly topic?: string | undefined;\n    readonly sessionId?: string | undefined;\n}',
+  },
+  {
+    name: 'TranscribeFeynmanResult',
+    declaration: 'export type TranscribeFeynmanResult = {\n    readonly ok: true;\n    readonly text: string;\n    readonly followupPrompt: string;\n} | {\n    readonly ok: false;\n    readonly reason: \'active-voice-call\' | \'asr-unavailable\' | \'invalid-audio\' | \'empty-transcript\' | \'aborted\' | \'asr-failed\';\n    readonly text: \'\';\n    readonly followupPrompt: \'\';\n    readonly detail?: string | undefined;\n};',
   },
   {
     name: 'Transcript',

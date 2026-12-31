@@ -99,6 +99,30 @@ export type {
   StatusPillProps,
   StatusPillTone,
 } from './kit-primitives.tsx'
+export {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  AVENLO_OPEN_KNOWLEDGE_EVENT,
+  AVENLO_OPEN_MEMORY_EVENT,
+  AVENLO_STUDY_PANEL_ID,
+  AVENLO_STUDY_PROMPT_EVENT,
+  CLIENT_STUDY_FIELD_LIMITS,
+  isClientStudyPedagogyMode,
+  isClientStudyReactionOutcome,
+  isSafeClientRelativeStudyPath,
+  sanitizeClientStudySourceRef,
+  sliceClientUtf16Safe,
+  STUDY_PEDAGOGY_MODES,
+} from './study-contracts.ts'
+export type {
+  StudyOpenKnowledgeDetail,
+  StudyOpenMemoryDetail,
+  StudyPedagogyMode,
+  StudyPromptEventDetail,
+  StudyReactionAckCallback,
+  StudyReactionAckResult,
+  StudyReactionOutcome,
+  StudySourceRef,
+} from './study-contracts.ts'
 
 /** Client services required before the Mermaid Markdown fence layer can register. */
 export const inject = ['slots']

@@ -33,6 +33,7 @@ import {
   collectEpisodicConsolidationProposals, normalizeMemoryExpiryInput, validateMemoryMetadataInput,
 } from './store-lifecycle-helpers.ts'
 import { validateProposalMetadataFields, validateProposalWriteInputs } from './store-policy.ts'
+import { sanitizeAndValidateStudySourceRef, sanitizeStudyErrorTag } from './study-overview.ts'
 import type {
   MemoryDecision, MemoryDomain, MemoryDraft, MemoryHealthReport,
   MemoryId, MemoryKind, MemoryMastery, MemoryOwnerCommand, MemoryOwnerPlan,
@@ -113,10 +114,10 @@ function scopeContainmentViolation(
   return undefined
 }
 
-/** 复制单条既有记忆的结构化元数据字段，并对数组字段执行浅拷贝以避免共享可变引用。 */
+/** 复制单条既有记忆的结构化元数据字段，并对数组/嵌套对象字段执行浅拷贝以避免共享可变引用。 */
 export function inheritRecordMetadata(
-  record: Pick<MemoryRecord, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths'>,
-): Pick<MemoryProposal, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths'> {
+  record: Pick<MemoryRecord, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths' | 'errorTag' | 'sourceRef'>,
+): Pick<MemoryProposal, 'domain' | 'kind' | 'topic' | 'tags' | 'globs' | 'artifactRef' | 'anchoredPaths' | 'errorTag' | 'sourceRef'> {
   return pickDefined({
     domain: record.domain,
     kind: record.kind,
@@ -125,6 +126,8 @@ export function inheritRecordMetadata(
     globs: record.globs === undefined ? undefined : [...record.globs],
     artifactRef: record.artifactRef,
     anchoredPaths: record.anchoredPaths === undefined ? undefined : [...record.anchoredPaths],
+    errorTag: record.errorTag,
+    sourceRef: record.sourceRef === undefined ? undefined : { ...record.sourceRef },
   })
 }
 
@@ -960,8 +963,13 @@ export function applyStudyReviewInDocument(params: {
   readonly rating: 1 | 2 | 3 | 4
   readonly resolvedView?: MemoryView | undefined
   readonly nowIso?: string | undefined
+  readonly meta?: {
+    readonly errorTag?: string | undefined
+    readonly sourceRef?: MemoryRecord['sourceRef']
+    readonly promoteToMisconception?: boolean | undefined
+  } | undefined
 }): { readonly record: MemoryRecord; readonly promotedToMastered: boolean } {
-  const { document, id, rating, resolvedView, nowIso: providedNowIso } = params
+  const { document, id, rating, resolvedView, nowIso: providedNowIso, meta } = params
   const row = document.records.find(candidate => candidate.id === id && candidate.status === 'active')
   if (row === undefined || (resolvedView !== undefined && !inScope(row.scope, resolvedView))) {
     throw new Error('memory: 学习条目不存在或不可见。')
@@ -973,6 +981,15 @@ export function applyStudyReviewInDocument(params: {
   const mastered = promotedToMastered || (row.mastery === 'mastered' && rating >= 3)
   if (rating === 1) row.mastery = 'weak'
   else row.mastery = mastered ? 'mastered' : 'reviewing'
+  if (meta?.errorTag !== undefined) {
+    const cleanErrorTag = sanitizeStudyErrorTag(meta.errorTag)
+    if (cleanErrorTag !== undefined) row.errorTag = cleanErrorTag
+  }
+  if (meta?.sourceRef !== undefined) {
+    const cleanSourceRef = sanitizeAndValidateStudySourceRef(meta.sourceRef)
+    if (cleanSourceRef !== undefined) row.sourceRef = cleanSourceRef
+  }
+  if (meta?.promoteToMisconception === true) row.kind = 'misconception'
   return { record: row, promotedToMastered: mastered }
 }
 

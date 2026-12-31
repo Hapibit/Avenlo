@@ -7,7 +7,13 @@ import type React from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { IconRightUpOutlineRegular, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { isImeComposing, useAbortableResource, useAnchoredPosition } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  AVENLO_OPEN_MEMORY_EVENT,
+  isImeComposing,
+  useAbortableResource,
+  useAnchoredPosition,
+  type StudyOpenMemoryDetail,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {
   MemoryCategory,
   MemoryId,
@@ -29,6 +35,7 @@ import type {
   MemoryEntryInjected,
   MemoryLocaleHookFace,
   MemoryPageView,
+  PendingMemoryFilterRequest,
 } from './types.ts'
 import { memoryAddress, ownerMemoryAddress } from './resource.ts'
 import { normalizeMemoryExpiryInput } from './memory-export.ts'
@@ -61,6 +68,8 @@ export type MemoryEntryProps = Pick<PropsRuntime<'conversation.session.header.ut
     requestReview?: (sessionId: SessionId, signal: AbortSignal) => Promise<{ text: string }>
     verifyLedger?: (signal: AbortSignal) => Promise<MemoryLedgerReport>
     capsuleRuntime?: CompanionCapsuleRuntime | undefined
+    getPendingMemoryFilter?: (() => PendingMemoryFilterRequest | null) | undefined
+    clearPendingMemoryFilter?: ((seq: number) => void) | undefined
   }
   & Partial<InjectFace<MemoryLocaleHookFace>>
   & (
@@ -83,9 +92,7 @@ const useFallbackLocale: NonNullable<MemoryEntryProps['useLocale']> = selector =
     () => selector(FALLBACK_LOCALE_SNAPSHOT),
   )
 
-interface OpenMemoryEntryEventDetail {
-  readonly sessionId?: unknown
-  readonly open?: unknown
+interface OpenMemoryEntryEventDetail extends StudyOpenMemoryDetail {
   readonly mode?: unknown
   readonly anchorRect?: { readonly top?: number; readonly left?: number }
 }
@@ -105,6 +112,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations,
     acknowledgeEscalation, listProspectiveTriggers, addProspectiveTrigger, resolveProspectiveTrigger,
     snoozeProspectiveTrigger, removeProspectiveTrigger, resolveConflictPair, loadGraphRecords,
+    openStudyWorkbench, getPendingMemoryFilter, clearPendingMemoryFilter,
     presentation = 'popover',
   } = props
 
@@ -156,6 +164,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [historySection, setHistorySection] = useState<'changes' | 'evolutions'>('evolutions')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const focusSearchRef = useRef(false)
   const [newScope, setNewScope] = useState<MemoryScope['kind'] | 'auto'>(owner ? 'global' : 'auto')
   const [companionDrafts, setCompanionDrafts] = useState<CompanionEditDrafts>({ identity: null, style: null, trait: '', traitEdit: null })
   const companionDraftStorageLoaded = useRef(false)
@@ -333,8 +342,48 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     setRequestedOpen(next)
   }, panelRef)
 
+  const applyMemoryNavigationFilter = useCallback((detail: StudyOpenMemoryDetail): boolean => {
+    const hasDomain = detail.domain === 'study'
+    const nextQuery = typeof detail.query === 'string' ? detail.query.trim() : ''
+    const hasQuery = nextQuery.length > 0
+    const hasRecordId = typeof detail.recordId === 'string' && detail.recordId.trim().length > 0
+    if (!hasDomain && !hasQuery && !hasRecordId) return false
+    setTab('current')
+    if (hasDomain) setDomainFilter('study')
+    if (hasQuery) {
+      setSearchText(nextQuery)
+      setDebouncedSearchText(nextQuery)
+    }
+    resetListPages()
+    focusSearchRef.current = true
+    return true
+  }, [resetListPages])
+
   useEffect(() => {
-    if (page || owner || typeof window === 'undefined') return
+    if (!page || !owner) return
+    const pending = getPendingMemoryFilter?.()
+    if (pending === null || pending === undefined) return
+    applyMemoryNavigationFilter(pending.detail)
+    clearPendingMemoryFilter?.(pending.seq)
+  }, [applyMemoryNavigationFilter, clearPendingMemoryFilter, getPendingMemoryFilter, owner, page])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (page && owner) {
+      const onOpenMemoryPage = (event: WindowEventMap['avenlo:open-memory-entry']): void => {
+        const detail = event.detail
+        if (detail === undefined) return
+        if (applyMemoryNavigationFilter(detail)) {
+          const pending = getPendingMemoryFilter?.()
+          if (pending !== null && pending !== undefined) {
+            clearPendingMemoryFilter?.(pending.seq)
+          }
+        }
+      }
+      window.addEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemoryPage)
+      return () => { window.removeEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemoryPage) }
+    }
+    if (page || owner) return
     const onOpenMemory = (event: WindowEventMap['avenlo:open-memory-entry']): void => {
       const detail = event.detail
       if (typeof detail?.sessionId === 'string' && detail.sessionId !== reviewSessionId) return
@@ -357,14 +406,22 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       })
       const wantAdd = detail?.mode === 'add'
       setMemoryOnlyPopover(true); setPendingUpdatesExpanded(false); setFiltersOpen(false); setTab('current')
+      if (detail !== undefined) applyMemoryNavigationFilter(detail)
       focusManual.current = wantAdd
       if (wantAdd) { setManualOpen(true); setRequestedOpen(true); return }
       setManualOpen(false)
       setRequestedOpen(previous => (typeof detail?.open === 'boolean' ? detail.open : !previous))
     }
-    window.addEventListener('avenlo:open-memory-entry', onOpenMemory)
-    return () => { window.removeEventListener('avenlo:open-memory-entry', onOpenMemory) }
-  }, [owner, page, reviewSessionId])
+    window.addEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory)
+    return () => { window.removeEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory) }
+  }, [applyMemoryNavigationFilter, clearPendingMemoryFilter, getPendingMemoryFilter, owner, page, reviewSessionId])
+
+  useEffect(() => {
+    if (!focusSearchRef.current || tab !== 'current' || !open) return
+    if (searchInputRef.current === null) return
+    focusSearchRef.current = false
+    searchInputRef.current.focus()
+  }, [open, tab, data])
 
   useEffect(() => {
     if (page) return
@@ -548,6 +605,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const heading = page && hasCompanionService
     ? t('companionNavigation')
     : (page && owner ? t('memoryNavigation') : t('title'))
+  const hasStudyItems = data !== undefined && (
+    data.approved.some(record => record.domain === 'study')
+    || actions.dueStudyReviews.length > 0
+  )
   const showPending = pendingUpdatesExpanded ?? (page && data?.pendingTotal === 1)
   const canRejectDraft = (props.view === 'owner' && props.reject !== undefined) || capsuleRuntime?.rejectDraft !== undefined
 
@@ -598,9 +659,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         hasDismissPendingSuggestions: dismissPendingSuggestions !== undefined,
         hasRecordStudyReview: recordStudyReview !== undefined,
         setPreference: props.setPreference, correct, correctWithIntent, unmuteForSession, forget, changeScope,
-        promoteToGlobal, recordStudyReview, listProspectiveTriggers, addProspectiveTrigger,
+        promoteToGlobal, recordStudyReview, openStudyWorkbench, listProspectiveTriggers, addProspectiveTrigger,
         resolveProspectiveTrigger, snoozeProspectiveTrigger, removeProspectiveTrigger,
       }}
+      hasStudyItems={hasStudyItems}
       onClearActionFailed={handleClearActionFailed}
       onBumpRevision={bumpRevision} onToggleSettings={handleToggleSettings}
       onOpenDiary={openDiary} onOpenLifestyleTab={openLifestyleTab} onOpenQqTab={handleOpenQqTab}

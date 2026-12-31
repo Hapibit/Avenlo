@@ -14,6 +14,7 @@ import {
   LlmAdapter,
   ReasoningEffortId,
   type GenerateOptions,
+  type LlmCallControls,
   type LlmModelReasoningInfo,
   type LlmResolvedModelInfo,
   type StreamChunk,
@@ -81,6 +82,33 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve()
 }
 
+type MockAuxRoute = { readonly provider: string; readonly model: string }
+type MockAuxPrimary = MockAuxRoute | (() => MockAuxRoute | undefined | Promise<MockAuxRoute | undefined>) | undefined
+
+function installMockVoiceAuxiliaryModel(ctx: Context, fallbackRoute: MockAuxRoute = { provider: 'mock', model: 'mock' }): void {
+  if (ctx.get('auxiliaryModel') !== undefined) return
+  const tasks = new Map<string, object[]>()
+  ctx.reflect.provide('auxiliaryModel', {
+    tasks,
+    preferences: new Map<string, () => object>(),
+    checkDeclaration: () => {},
+    register: (descriptor: { readonly id: string }) => {
+      const list = tasks.get(descriptor.id) ?? []
+      list.push(descriptor)
+      tasks.set(descriptor.id, list)
+      return () => {
+        const current = tasks.get(descriptor.id)
+        if (current !== undefined) tasks.set(descriptor.id, current.filter(item => item !== descriptor))
+      }
+    },
+    select: async (_descriptor: unknown, _warn: unknown, primary: MockAuxPrimary) => {
+      const raw = typeof primary === 'function' ? await primary() : primary
+      const route = raw !== undefined ? { provider: raw.provider, model: raw.model } : fallbackRoute
+      return { route, configure: (controls: LlmCallControls) => controls }
+    },
+  })
+}
+
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
@@ -97,6 +125,7 @@ describe('asr-tts voice low-reasoning alignment', () => {
       await built.ctx.fiber.dispose()
     })
 
+    installMockVoiceAuxiliaryModel(built.ctx)
     const { spy, calls } = installMockVoiceEphemeralLlm(built, () => '周末值班去海棠厅。')
     getEvents()?.onFinalTranscript?.('utt-1', '周末值班去哪？')
     const msg = built.followup.mock.calls[0]?.[0]

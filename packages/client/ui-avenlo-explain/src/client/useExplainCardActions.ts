@@ -7,9 +7,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import type { ExplainWidgetMeta } from '@deepseek-ai/dsh-avenlo-explain/types'
+import type { StudyReactionOutcome, StudySourceRef } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
+  applyPromptToSessionDraft,
   buildExplainFixPrompt,
+  sanitizeFollowUpPrompt,
+  sliceSafeUtf16,
   type ExplainComposerTarget,
   type ExplainRuntimeError,
   type ExplainSendResult,
@@ -105,8 +109,10 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
   const [liveState, setLiveState] = useState(() => explainStateSnapshotStore.getSnapshot(poolKey)?.summary ?? '')
   const [recentReaction, setRecentReaction] = useState<ExplainReactionKind | null>(null)
   const [footerReceipt, setFooterReceipt] = useState<ExplainUiKey | null>(null)
+  const [escapeHatchSending, setEscapeHatchSending] = useState(false)
 
   const pendingSendIsDistillRef = useRef(false)
+  const escapeHatchLockRef = useRef(false)
   const transientReceiptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const resetConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -177,6 +183,8 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
   }, [callId, followUp.clearPendingIfDistill, sessionId])
 
   useEffect(() => {
+    escapeHatchLockRef.current = false
+    setEscapeHatchSending(false)
     followUp.resetFollowUpOnCardChange()
     setLiveState(explainStateSnapshotStore.getSnapshot(poolKey)?.summary ?? '')
     clearTransientReceiptTimer()
@@ -192,10 +200,23 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
     clearResetConfirmTimer, clearTeachingStyleOnCardChange, followUp.resetFollowUpOnCardChange,
   ])
 
-  const emitHostReaction = useCallback((kind: ExplainReactionKind): void => {
+  const emitHostReaction = useCallback((
+    kind: ExplainReactionKind,
+    options?: {
+      readonly outcome?: StudyReactionOutcome
+      readonly errorTag?: string
+      readonly conceptId?: string
+      readonly escapeHatch?: boolean
+      readonly sourceRef?: StudySourceRef
+      readonly fallbackDetail?: string
+    },
+  ): void => {
     if (settledMeta === null) return
     const now = Date.now()
-    const detailText = liveState.length > 0 ? liveState.slice(0, MAX_EXPLAIN_REACTION_DETAIL_CHARS).trim() : undefined
+    const rawDetail = liveState.length > 0 ? liveState : options?.fallbackDetail
+    const detailText = rawDetail !== undefined && rawDetail.length > 0
+      ? sliceSafeUtf16(rawDetail, MAX_EXPLAIN_REACTION_DETAIL_CHARS).trim()
+      : undefined
     const payload: ExplainReactionEvent = {
       sessionId,
       callId,
@@ -203,6 +224,11 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
       kind,
       topic: deriveReactionTopic(liveState, settledMeta.title),
       ...(detailText !== undefined && detailText.length > 0 ? { detail: detailText } : {}),
+      ...(options?.outcome === undefined ? {} : { outcome: options.outcome }),
+      ...(options?.errorTag === undefined ? {} : { errorTag: options.errorTag }),
+      ...(options?.conceptId === undefined ? {} : { conceptId: options.conceptId }),
+      ...(options?.escapeHatch === undefined ? {} : { escapeHatch: options.escapeHatch }),
+      ...(options?.sourceRef === undefined ? {} : { sourceRef: options.sourceRef }),
       timestamp: now,
     }
     setRecentReaction(prev => (prev === kind ? prev : kind))
@@ -255,6 +281,103 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
     const askPrefix = formatSettledPrompt('askPlainPrompt', 'askWithStatePrompt')
     if (askPrefix !== null) followUp.openInlineAskWithDraft(askPrefix, 'receiptAsk', triggerEl)
   }, [followUp.openInlineAskWithDraft, formatSettledPrompt])
+
+  const dispatchEscapeHatchFollowUp = useCallback(async (
+    rawPrompt: string,
+  ): Promise<'sent' | 'drafted' | 'failed'> => {
+    const cleaned = sanitizeFollowUpPrompt(rawPrompt)
+    if (cleaned === null || escapeHatchLockRef.current) return 'failed'
+    const fallbackToDraft = (): 'drafted' | 'failed' => {
+      const conversationTarget = latestActionsRef.current.resolveConversationTarget()
+      const fallbackTarget: ExplainComposerTarget = {
+        readState: () => latestDraftRef.current,
+        setDraft: (text) => { latestActionsRef.current.inputActions.setDraft(text) },
+      }
+      const chosen = conversationTarget ?? fallbackTarget
+      const target: ExplainComposerTarget = isLabExpanded
+        ? { readState: () => chosen.readState(), setDraft: (text) => { chosen.setDraft(text) } }
+        : chosen
+      const status = applyPromptToSessionDraft(target, cleaned)
+      if (isLabExpanded) {
+        followUp.openInlineAskWithDraft(cleaned)
+        return 'drafted'
+      }
+      return status === 'applied' ? 'drafted' : 'failed'
+    }
+    if (sendPrompt === undefined) {
+      return fallbackToDraft()
+    }
+    escapeHatchLockRef.current = true
+    const isStillCurrent = createCurrentCardGuard(sessionId, callId)
+    setEscapeHatchSending(true)
+    try {
+      const result = await sendPrompt(cleaned)
+      if (!isStillCurrent()) return 'failed'
+      if (result.ok) return 'sent'
+      if (result.unavailable !== true) {
+        console.warn('[ui-avenlo-explain] escape-hatch sendPrompt declined, falling back to draft:', result.reason)
+      }
+      return fallbackToDraft()
+    } catch (error: unknown) {
+      console.warn('[ui-avenlo-explain] escape-hatch sendPrompt threw, falling back to draft:', error)
+      if (!isStillCurrent()) return 'failed'
+      return fallbackToDraft()
+    } finally {
+      escapeHatchLockRef.current = false
+      if (isStillCurrent()) setEscapeHatchSending(false)
+    }
+  }, [
+    callId,
+    createCurrentCardGuard,
+    followUp.openInlineAskWithDraft,
+    isLabExpanded,
+    latestActionsRef,
+    latestDraftRef,
+    sendPrompt,
+    sessionId,
+  ])
+
+  const handleActionEscapeHatch = useCallback(async (): Promise<void> => {
+    if (settledMeta === null || escapeHatchSending || followUp.escapeHatchBusy || escapeHatchLockRef.current) return
+    const escapePrompt = formatSettledPrompt('escapeHatchPlainPrompt', 'escapeHatchWithStatePrompt')
+    if (escapePrompt === null || sanitizeFollowUpPrompt(escapePrompt) === null) return
+    const fallbackDetail = settledMeta.summary?.trim() || t('escapeHatchDetail')
+    const isStillCurrent = createCurrentCardGuard(sessionId, callId)
+    // Single-path FSRS-6 write invariant: emit one structured ExplainReactionEvent
+    // (`kind: 'confused'`, `outcome: 'skipped'`, `escapeHatch: true`) and let
+    // `ui-avenlo-memory`'s mount bridge perform the single `recordExplainReaction`
+    // RPC call so tomorrow's review is never double-written.
+    emitHostReaction('confused', {
+      outcome: 'skipped',
+      escapeHatch: true,
+      fallbackDetail,
+    })
+    const outcome = await dispatchEscapeHatchFollowUp(escapePrompt)
+    if (!isStillCurrent()) return
+    if (outcome === 'sent') {
+      showTransientReceipt('receiptEscapeHatch')
+    } else if (outcome === 'drafted') {
+      showTransientReceipt('receiptEscapeHatchDrafted')
+    } else {
+      showTransientReceipt('draftBlocksFallback')
+    }
+  }, [
+    callId,
+    createCurrentCardGuard,
+    dispatchEscapeHatchFollowUp,
+    emitHostReaction,
+    escapeHatchSending,
+    followUp.escapeHatchBusy,
+    formatSettledPrompt,
+    sessionId,
+    settledMeta,
+    showTransientReceipt,
+    t,
+  ])
+
+  const handleActionEscapeHatchSync = useCallback((): void => {
+    void handleActionEscapeHatch()
+  }, [handleActionEscapeHatch])
 
   const handleActionDistillGraph = useCallback((): void => {
     if (settledMeta === null) return
@@ -380,16 +503,18 @@ export function useExplainCardActions(params: UseExplainCardActionsParams) {
     recentReaction,
     liveState,
     footerReceipt,
+    escapeHatchBusy: escapeHatchSending || followUp.escapeHatchBusy,
     onActionAha: handleActionAha,
     onActionConfused: handleActionConfused,
     onActionAskState: handleActionAskState,
+    onActionEscapeHatch: handleActionEscapeHatchSync,
     onActionDistillGraph: handleActionDistillGraph,
     onActionBoundaryVariant: handleActionBoundaryVariant,
     onActionRememberBreakthrough: handleActionRememberBreakthrough,
   }), [
-    t, recentReaction, liveState, footerReceipt, handleActionAha, handleActionConfused,
-    handleActionAskState, handleActionDistillGraph,
-    handleActionBoundaryVariant, handleActionRememberBreakthrough,
+    t, recentReaction, liveState, footerReceipt, escapeHatchSending, followUp.escapeHatchBusy,
+    handleActionAha, handleActionConfused, handleActionAskState, handleActionEscapeHatchSync,
+    handleActionDistillGraph, handleActionBoundaryVariant, handleActionRememberBreakthrough,
   ])
 
   return {

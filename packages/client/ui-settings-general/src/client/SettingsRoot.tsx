@@ -3,7 +3,7 @@
  * and leave its dialog to the step so pending decisions show no empty panel.
  * @see [Onboarding steps](../../README.md#onboarding-steps)
  */
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import clsx from 'clsx'
 import {
   ConnectionIndicator, Tooltip, useModalLayer,
@@ -37,10 +37,102 @@ function navIcon(id: string) {
   return <IconSettingsOutlineMedium size={16} />
 }
 
+type SettingsNavGroup = {
+  id: string
+  order: number
+  label: string
+  iconId: string
+  sections: readonly SettingsSectionRow[]
+}
+
+const GENERAL_GROUP_ORDER = ['general', 'agent-presets', 'remote-connection', 'archived-sessions'] as const
+const COMPANION_GROUP_ORDER = ['avenlo-voice', 'avenlo-pet', 'avenlo-observation'] as const
+const KNOWLEDGE_MEMORY_GROUP_ORDER = ['avenlo-memory', 'avenlo-knowledge'] as const
+
+type GroupSpec = {
+  id: string
+  memberIds: readonly string[]
+  label: (members: readonly SettingsSectionRow[], t: SettingsRootComponentProps['t']) => string
+  iconFallback: string
+}
+
+const CONSUMER_GROUPS: readonly GroupSpec[] = [
+  {
+    id: 'general',
+    memberIds: GENERAL_GROUP_ORDER,
+    label: (members, t) => members.find(m => m.id === 'general')?.label ?? t('general.nav'),
+    iconFallback: 'general',
+  },
+  {
+    id: 'companion-hub',
+    memberIds: COMPANION_GROUP_ORDER,
+    label: (_members, t) => t('group.companion'),
+    iconFallback: 'avenlo-voice',
+  },
+  {
+    id: 'knowledge-memory-hub',
+    memberIds: KNOWLEDGE_MEMORY_GROUP_ORDER,
+    label: (_members, t) => t('group.knowledgeMemory'),
+    iconFallback: 'avenlo-memory',
+  },
+]
+
+function orderByCanonicalIds(members: readonly SettingsSectionRow[], order: readonly string[]): SettingsSectionRow[] {
+  const rank = new Map<string, number>(order.map((id, index) => [id, index]))
+  return [...members].sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))
+}
+
+/**
+ * Group registered settings sections into at most 4 top-level consumer categories once Avenlo sections are mounted.
+ * Single-section groups and minimal non-Avenlo registrations stay flat so upstream contracts and tests keep exact labels/ids.
+ */
+function buildSettingsNavGroups(
+  rows: readonly SettingsSectionRow[],
+  t: SettingsRootComponentProps['t'],
+): SettingsNavGroup[] {
+  const hasAvenloSections = rows.some(row => row.id.startsWith('avenlo-'))
+  if (!hasAvenloSections) {
+    return rows.map(row => ({ id: row.id, order: row.order, label: row.label, iconId: row.id, sections: [row] }))
+  }
+  const claimed = new Map<string, GroupSpec>()
+  for (const spec of CONSUMER_GROUPS) {
+    for (const memberId of spec.memberIds) claimed.set(memberId, spec)
+  }
+  const buckets = new Map<string, SettingsSectionRow[]>()
+  const standalone: SettingsNavGroup[] = []
+  for (const row of rows) {
+    const spec = claimed.get(row.id)
+    if (spec === undefined) {
+      standalone.push({ id: row.id, order: row.order, label: row.label, iconId: row.id, sections: [row] })
+      continue
+    }
+    const list = buckets.get(spec.id)
+    if (list === undefined) buckets.set(spec.id, [row])
+    else list.push(row)
+  }
+  const grouped: SettingsNavGroup[] = []
+  for (const spec of CONSUMER_GROUPS) {
+    const members = buckets.get(spec.id)
+    if (members === undefined || members.length === 0) continue
+    const ordered = orderByCanonicalIds(members, spec.memberIds)
+    const first = ordered[0]
+    if (first === undefined) continue
+    const minOrder = Math.min(...ordered.map(m => m.order))
+    if (ordered.length === 1) {
+      grouped.push({ id: first.id, order: minOrder, label: first.label, iconId: first.id, sections: ordered })
+    } else {
+      const iconId = ordered.some(m => m.id === spec.iconFallback) ? spec.iconFallback : first.id
+      grouped.push({ id: spec.id, order: minOrder, label: spec.label(ordered, t), iconId, sections: ordered })
+    }
+  }
+  return [...grouped, ...standalone].sort((a, b) => a.order - b.order)
+}
+
 type PanelProps = {
   rows: readonly SettingsSectionRow[]
   renderSlot: SettingsRootComponentProps['renderSlot']
   renderFactorySlot: SettingsRootComponentProps['renderFactorySlot']
+  t: SettingsRootComponentProps['t']
   activeId: string | undefined
   onSelect: (id: string) => void
   onClose: () => void
@@ -52,7 +144,7 @@ type PanelProps = {
  * document-level Escape (mounted only while open, so the listener lifetime is
  * the panel's).
  */
-function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect, onClose }: PanelProps) {
+function SettingsPanel({ rows, renderSlot, renderFactorySlot, t, activeId, onSelect, onClose }: PanelProps) {
   // Opened without a requested section, the panel shows the first row and keeps showing that section when another
   // row registers ahead of it, as the account section does once a sign-in completes.
   const [openedOn] = useState(() => rows[0]?.id)
@@ -60,21 +152,61 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
   // Entries can unmount underneath the wanted id, so the render-time
   // projection falls back to the first row when the id is gone.
   const active = rows.find(r => r.id === wanted)?.id ?? rows[0]?.id
+  const groups = useMemo(() => buildSettingsNavGroups(rows, t), [rows, t])
+  const activeGroup = active === undefined
+    ? undefined
+    : groups.find(group => group.sections.some(section => section.id === active))
+  const showSubTabs = activeGroup !== undefined && activeGroup.sections.length >= 2
   const titleId = useId()
+  const subTabBaseId = useId()
 
   const panel = useRef<HTMLDivElement>(null)
   const optionsRef = useRef<HTMLDivElement>(null)
   const navButtons = useRef(new Map<string, HTMLButtonElement>())
+  const tabButtons = useRef(new Map<string, HTMLButtonElement>())
+  const lastActiveByGroup = useRef(new Map<string, string>())
   useModalLayer(panel, true, onClose)
 
   useEffect(() => {
-    if (active === undefined) return
-    scrollNavCellIntoView(navButtons.current.get(active))
-  }, [active])
+    if (active === undefined || activeGroup === undefined) return
+    lastActiveByGroup.current.set(activeGroup.id, active)
+    scrollNavCellIntoView(navButtons.current.get(activeGroup.id))
+  }, [active, activeGroup])
 
   useLayoutEffect(() => {
     if (optionsRef.current !== null) optionsRef.current.scrollTop = 0
   }, [active])
+
+  const handleGroupClick = (group: SettingsNavGroup): void => {
+    const first = group.sections[0]
+    if (first === undefined) return
+    if (group.sections.length === 1) {
+      onSelect(first.id)
+      return
+    }
+    const remembered = lastActiveByGroup.current.get(group.id)
+    const target = group.sections.find(section => section.id === remembered)?.id ?? first.id
+    onSelect(target)
+  }
+
+  const handleSubTabKeyDown = (event: KeyboardEvent<HTMLDivElement>, sections: readonly SettingsSectionRow[]): void => {
+    const currentIndex = sections.findIndex(section => section.id === active)
+    if (currentIndex < 0) return
+    let nextIndex: number | undefined
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % sections.length
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + sections.length) % sections.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = sections.length - 1
+    if (nextIndex === undefined) return
+    const target = sections[nextIndex]
+    if (target === undefined) return
+    event.preventDefault()
+    onSelect(target.id)
+    tabButtons.current.get(target.id)?.focus()
+  }
+
+  const activeTabId = showSubTabs && active !== undefined ? `${subTabBaseId}-tab-${active}` : undefined
+  const activeTabPanelId = showSubTabs ? `${subTabBaseId}-panel-${activeGroup.id}` : undefined
 
   // Portalled beside #root like the Modal primitive: a covering surface mounted
   // inside the root would precede the columns' chrome in document order, so a
@@ -87,28 +219,31 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
           <div className={css.navTitle} id={titleId} tabIndex={-1}
             data-modal-autofocus={active === undefined ? '' : undefined}>{renderSlot('settings.header', {})}</div>
           <div className={css.navList}>
-            {rows.map(row => (
-              <button
-                key={row.id}
-                ref={(node) => {
-                  if (node === null) navButtons.current.delete(row.id)
-                  else navButtons.current.set(row.id, node)
-                }}
-                type="button"
-                className={clsx(css.navCell, row.id === active && css.active)}
-                aria-current={row.id === active ? 'true' : undefined}
-                data-modal-autofocus={row.id === active ? '' : undefined}
-                onFocus={(event) => { scrollNavCellIntoView(event.currentTarget) }}
-                onClick={() => { onSelect(row.id) }}
-              >
-                <span className={css.navIcon} aria-hidden="true">
-                  {renderSlot('settings.section.icon', { size: 16, active: row.id === active }, {
-                    only: row.id, fallback: navIcon(row.id),
-                  })}
-                </span>
-                <span className={css.navLabel}>{row.label}</span>
-              </button>
-            ))}
+            {groups.map((group) => {
+              const isActive = activeGroup?.id === group.id
+              return (
+                <button
+                  key={group.id}
+                  ref={(node) => {
+                    if (node === null) navButtons.current.delete(group.id)
+                    else navButtons.current.set(group.id, node)
+                  }}
+                  type="button"
+                  className={clsx(css.navCell, isActive && css.active)}
+                  aria-current={isActive ? 'true' : undefined}
+                  data-modal-autofocus={isActive ? '' : undefined}
+                  onFocus={(event) => { scrollNavCellIntoView(event.currentTarget) }}
+                  onClick={() => { handleGroupClick(group) }}
+                >
+                  <span className={css.navIcon} aria-hidden="true">
+                    {renderSlot('settings.section.icon', { size: 16, active: isActive }, {
+                      only: group.iconId, fallback: navIcon(group.iconId),
+                    })}
+                  </span>
+                  <span className={css.navLabel}>{group.label}</span>
+                </button>
+              )
+            })}
           </div>
         </nav>
         <div className={css.content}>
@@ -120,7 +255,51 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
             </button>
           </div>
           <div ref={optionsRef} className={css.options}>
-            {active !== undefined && renderFactorySlot('settings.section.view', { id: active, close: onClose })}
+            {showSubTabs && (
+              <div
+                className={css.subTabBar}
+                role="tablist"
+                aria-label={activeGroup.label}
+                onKeyDown={(event) => { handleSubTabKeyDown(event, activeGroup.sections) }}
+              >
+                {activeGroup.sections.map((section) => {
+                  const selected = section.id === active
+                  return (
+                    <button
+                      key={section.id}
+                      id={`${subTabBaseId}-tab-${section.id}`}
+                      ref={(node) => {
+                        if (node === null) tabButtons.current.delete(section.id)
+                        else tabButtons.current.set(section.id, node)
+                      }}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      aria-controls={activeTabPanelId}
+                      tabIndex={selected ? 0 : -1}
+                      className={clsx(css.subTab, selected && css.subTabActive)}
+                      onClick={() => { onSelect(section.id) }}
+                    >
+                      {section.label}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+            {active !== undefined && (
+              showSubTabs ? (
+                <div
+                  role="tabpanel"
+                  id={activeTabPanelId}
+                  aria-labelledby={activeTabId}
+                  className={css.subTabPanel}
+                >
+                  {renderFactorySlot('settings.section.view', { id: active, close: onClose })}
+                </div>
+              ) : (
+                renderFactorySlot('settings.section.view', { id: active, close: onClose })
+              )
+            )}
           </div>
         </div>
       </div>
@@ -280,6 +459,7 @@ export function SettingsRoot(props: SettingsRootComponentProps) {
             rows={rows}
             renderSlot={renderSlot}
             renderFactorySlot={renderFactorySlot}
+            t={t}
             activeId={activeId}
             onSelect={actions.select}
             onClose={close}

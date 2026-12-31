@@ -11,11 +11,14 @@ import { isPrimaryNapcatReleaseRepo, NapCatInstallError } from './napcat-provisi
 const SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f]{64})$/iu
 
 /**
- * Local pinned SHA-256 table keyed by `<repo>/<tag>/<assetName>` for verified NapCat releases
- * when GitHub release metadata is unavailable via API and only synthetic HTML/redirect tags exist.
- * Intentionally empty unless explicitly populated with cryptographically verified upstream digests.
+ * Local pinned SHA-256 table keyed by `<repo>/<tag>/<assetName>` for verified NapCat releases.
+ * Populated with live-verified GitHub release digests so fallback mirror archives
+ * (`XingYunStar/NapCatQQ`) and synthetic HTML/redirect releases stay strictly fail-closed.
  */
-export const PINNED_NAPCAT_SHA256: Readonly<Record<string, string>> = Object.freeze({})
+export const PINNED_NAPCAT_SHA256: Readonly<Record<string, string>> = Object.freeze({
+  'XingYunStar/NapCatQQ/v4.18.42/NapCat.Shell.Windows.Node.zip': '77397ac38d66f46383e48f08f35d5f9d37ec575c22069f62d6c600e73b4521ed',
+  'XingYunStar/NapCatQQ/v4.18.42/NapCat.Shell.zip': '02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d',
+})
 
 /**
  * Parse and normalize a SHA-256 digest string (`sha256:<64-hex>` or `<64-hex>`).
@@ -157,10 +160,7 @@ export function resolveRequiredNapcatSha256(input: {
 
   const required = explicitDigest ?? releaseDigest ?? sidecarDigest ?? pinnedDigest
   if (!required) {
-    const remediation = '请显式传入 expectedSha256、提供上游 .sha256/SHA256SUMS 伴随校验文件、传入 pinnedDigests，或改用本地 .zip 导入'
-    const message = !trustReleaseDigest && parseSha256Digest(input.releaseDigest)
-      ? `备用镜像源 ${input.repo ?? ''} 的自报 GitHub API 摘要不可信，且未命中校验来源，拒绝安装未校验归档；${remediation}`
-      : `安装包缺少有效的 SHA-256 校验摘要，拒绝安装未校验归档；${remediation}`
+    const message = '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。'
     throw new NapCatInstallError(
       message,
       { stage: 'resolve', code: 'MISSING_SHA256_DIGEST', url: input.url },

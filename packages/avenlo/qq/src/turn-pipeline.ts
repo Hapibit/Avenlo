@@ -45,6 +45,7 @@ import { extractReplyMessageId } from './qq-onebot-codec.ts'
 import { escapeXmlText, raceWithAbortSignal, sleepAbortable } from './qq-shared-utils.ts'
 import { ScopeTurnQueue } from './scope-turn-queue.ts'
 import type { QqStickerVault, StickerRow } from './stickers-store.ts'
+import { expandAuthenticatedOwnerStudyBatch } from './study-micro-review.ts'
 import {
   sliceUtf16Safe,
   type AttentionFocusState,
@@ -540,7 +541,14 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       return { action: 'skipped', reason: 'llm_unavailable' }
     }
 
-    const basePrompt = formatCoalescedTurnForPrompt(activeBatch, principal)
+    const ownerStudyCommand = expandAuthenticatedOwnerStudyBatch({
+      batch: activeBatch,
+      principal,
+      verifiedOwnerQqId: deps.memory.getVerifiedOwnerQqId(),
+      mode: 'toolless-fallback',
+    })
+    const basePrompt = ownerStudyCommand?.prompt ?? formatCoalescedTurnForPrompt(activeBatch, principal)
+    const recallQuery = ownerStudyCommand ? (ownerStudyCommand.topicFilter ?? '复习 错题 学习') : basePrompt
     const combinedNotes = [...quoteNotes, ...media.notes]
     const notesEnvelope = formatExternalNotesEnvelope(combinedNotes)
     const userPrompt = notesEnvelope ? `${basePrompt}\n${notesEnvelope}`.trim() : basePrompt
@@ -550,7 +558,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       principal,
       memory: deps.memory,
       scopedMemories: memories,
-      query: basePrompt,
+      query: recallQuery,
       limit: 6,
       nowMs: turnNowMs,
       recallDesktopOwnerMemories: deps.recallDesktopOwnerMemories,

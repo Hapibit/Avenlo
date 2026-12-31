@@ -443,6 +443,57 @@
 .certaintyUncertain { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); color: var(--dsw-alias-state-warn-primary); border: 1px dashed color-mix(in srgb, var(--dsw-alias-state-warn-primary) 46%, transparent); }
 .sourcePill { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); color: var(--dsw-alias-state-business-primary); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 28%, transparent); }
 
+/* FSRS study mastery badges: color paired with icon + text + tabular-nums retention % */
+.studyMasteryIcon { flex: none; }
+.studyMasteryPct { font-variant-numeric: tabular-nums; }
+
+.studyMasteryError {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 34%, transparent);
+}
+
+.studyMasteryReview {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 13%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 36%, transparent);
+}
+
+.studyMasteryConsolidating {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent);
+}
+
+.studyMasterySolid {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent);
+}
+
+.studyErrorTagPill {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 28%, transparent);
+  font-weight: 500;
+}
+
+@media (forced-colors: active) {
+  .studyMasteryError,
+  .studyMasteryReview,
+  .studyMasteryConsolidating,
+  .studyMasterySolid,
+  .studyErrorTagPill {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    forced-color-adjust: auto;
+  }
+}
+
 .subgraphPill {
   border: 1px solid color-mix(in srgb, var(--tdag-accent) 40%, transparent);
   background: color-mix(in srgb, var(--tdag-accent) 14%, var(--tdag-card));

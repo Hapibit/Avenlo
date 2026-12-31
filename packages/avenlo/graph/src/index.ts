@@ -23,6 +23,7 @@ export type {
   MemoryGraphNodeMeta,
   MemoryProjectionEntryDto,
   MemoryProjectionRelationDto,
+  MemoryProjectionSourceRef,
   MemoryTrustTier,
   PreparedMemoryGraphProjection,
   ProjectMemoriesToGraphOptions,

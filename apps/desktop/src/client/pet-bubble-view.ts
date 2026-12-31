@@ -243,6 +243,7 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
       status.classList.remove('is-on', 'has-img', 'is-work', 'has-actions', 'is-speaking')
       status.style.removeProperty('--pet-bubble-ttl')
       delete status.dataset.bubblePaused
+      delete status.dataset.danger
       onBubbleCleared?.(); onBubbleVisibilityChange?.(); requestInputSync()
       return
     }
@@ -403,6 +404,10 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
         progressBar,
       )
     }
+    const isDangerBubble = interactiveMeta?.noticeId?.startsWith('r2-confirm:') === true
+      || validActions.some(action => action.id === 'r2-deny')
+    if (isDangerBubble) status.dataset.danger = 'true'
+    else delete status.dataset.danger
     status.style.setProperty('--pet-bubble-ttl', `${String(Math.max(1000, Math.round(ttl)))}ms`)
     status.classList.add('is-on')
     status.classList.toggle('is-speaking', isCallSpeaking() && image === undefined)

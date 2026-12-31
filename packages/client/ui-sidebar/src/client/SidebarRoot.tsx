@@ -3,13 +3,14 @@
  * Rail that stays pixel-locked across expanded and collapsed states.
  *
  * - Persistent 56px Icon Rail (same DOM position, width, icon sizes, and order
- *   in both expanded and collapsed states — zero jump on toggle):
- *   Top: Sidebar toggle, Home circle (`selectPanel(null)`), pinned global panel
- *   icons (`sidebar.panellist` excluding the featured Companion row), More menu.
- *   Bottom: icon-only `sidebar.footer.action` + `sidebar.settings`.
+ *   in both expanded and collapsed states — zero jump on toggle, including
+ *   Windows titlebar collapse):
+ *   Top: Sidebar toggle (fixed into the caption on Windows), Home circle
+ *   (`selectPanel(null)`), all pinned global panel icons (`sidebar.panellist`),
+ *   More menu. Bottom: icon-only `sidebar.footer.action` + `sidebar.settings`.
  * - Expanded Workspace Drawer (`.sidebarBody`, slides/fades away on collapse):
- *   Clean `Avenlo` wordmark, flat borderless New Session row, featured pink-heart
- *   Companion (`搭子`) row when pinned, and full-height `sidebar.workspaces`.
+ *   Clean `Avenlo` wordmark, flat borderless New Session row, and full-height
+ *   `sidebar.workspaces`.
  */
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
@@ -332,9 +333,6 @@ export function SidebarRoot({
   }
 
   const pinnedPanels = panels.filter(({ id }) => id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(id))
-  const companionPanel = pinnedPanels.find(({ id }) => id === COMPANION_PANEL_ID)
-  const railPanels = pinnedPanels.filter(({ id }) => id !== COMPANION_PANEL_ID)
-  const visibleRailPanels = wide ? railPanels : pinnedPanels
 
   const toggleIconSize = windowsTitlebar ? 16 : 17
   const toggle = (
@@ -424,8 +422,7 @@ export function SidebarRoot({
 
   const logoRow = (
     <div className={css.logoRow} data-window-drag>
-      {wide && expandedBrand}
-      {collapsedWindowsCaption && toggle}
+      {expandedBrand}
     </div>
   )
 
@@ -495,57 +492,50 @@ export function SidebarRoot({
       }}
       onPointerLeave={() => { armLinger() }}
     >
-      {collapsedWindowsCaption ? (
-        <>
-          {logoRow}
-          {sessionActionRow(false)}
-        </>
-      ) : (
-        <div className={css.iconRail}>
-          <div className={css.railTop}>
-            {!darwinDesktop && toggle}
-            <Tooltip label={t('panels.home')} delayMs={500} side="right">
-              <button
-                type="button"
-                className={clsx(css.railHome, activePanelId === null && css.railHomeActive)}
-                aria-label={t('panels.home')}
-                aria-current={activePanelId === null ? 'page' : undefined}
-                onClick={() => { selectPanel(null) }}
-              >
-                <span className={css.railHomeCircle} aria-hidden="true">
-                  <HomeGlyph />
-                </span>
-              </button>
-            </Tooltip>
-            {panels.length > 0 && (
-              <nav className={clsx(css.panelList, css.railPanelList)} aria-label={t('panels.label')}>
-                {visibleRailPanels.map(panel => renderPanel(panel, {
-                  railIcon: true,
-                  featuredCompanion: panel.id === COMPANION_PANEL_ID,
-                }))}
-                {hasEntryActions && (
-                  <PanelMoreMenu wide={false} railIcon {...moreMenuProps} />
-                )}
-              </nav>
-            )}
+      {collapsedWindowsCaption && sessionActionRow(false)}
+      <div className={css.iconRail}>
+        <div className={css.railTop}>
+          {!darwinDesktop && toggle}
+          <Tooltip label={t('panels.home')} delayMs={500} side="right">
+            <button
+              type="button"
+              className={clsx(css.railHome, activePanelId === null && css.railHomeActive)}
+              aria-label={t('panels.home')}
+              aria-current={activePanelId === null ? 'page' : undefined}
+              onClick={() => { selectPanel(null) }}
+            >
+              <span className={css.railHomeCircle} aria-hidden="true">
+                <HomeGlyph />
+              </span>
+            </button>
+          </Tooltip>
+          {panels.length > 0 && (
+            <nav className={clsx(css.panelList, css.railPanelList)} aria-label={t('panels.label')}>
+              {pinnedPanels.map(panel => renderPanel(panel, {
+                railIcon: true,
+                featuredCompanion: panel.id === COMPANION_PANEL_ID,
+              }))}
+              {hasEntryActions && (
+                <PanelMoreMenu wide={false} railIcon {...moreMenuProps} />
+              )}
+            </nav>
+          )}
+        </div>
+        <div className={clsx(css.footArea, css.railBottom)}>
+          <div className={css.footerActions}>
+            {renderSlot('sidebar.footer.action', { wide: false })}
           </div>
-          <div className={clsx(css.footArea, css.railBottom)}>
-            <div className={css.footerActions}>
-              {renderSlot('sidebar.footer.action', { wide: false })}
-            </div>
-            <div className={css.settingsArea}>
-              {renderSlot('sidebar.settings', { wide: false })}
-            </div>
+          <div className={css.settingsArea}>
+            {renderSlot('sidebar.settings', { wide: false })}
           </div>
         </div>
-      )}
+      </div>
 
       {wide && (
         <div className={css.sidebarBody}>
           {topStrip}
           {logoRow}
           {sessionActionRow(true)}
-          {companionPanel !== undefined && renderPanel(companionPanel, { railIcon: false, featuredCompanion: true })}
           <div className={css.scrollRegion}>
             <div
               ref={scrollHandoff.bindViewportRef}

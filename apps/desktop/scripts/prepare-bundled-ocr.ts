@@ -21,7 +21,7 @@ export interface PrepareBundledOcrOptions {
   readonly downloadsRoot: string
   /** Optional model download timeout override in milliseconds. */
   readonly timeoutMs?: number
-  /** Opt in to provisioning pinned `bge-small-zh-v1.5` INT8 ONNX + vocab assets (requires valid SHA-256 pins). */
+  /** Provision pinned `bge-small-zh-v1.5` INT8 ONNX + vocab assets (defaults to `true` unless `AVENLO_BUNDLE_EMBEDDING=0|false`). */
   readonly includeEmbedding?: boolean
 }
 
@@ -45,18 +45,18 @@ export interface PrepareBundledEmbeddingOptions {
   readonly modelsDest: string
   /** Optional per-file download timeout in milliseconds. */
   readonly timeoutMs?: number
-  /** Explicitly enable provisioning (also enabled when `AVENLO_BUNDLE_EMBEDDING=1`). */
+  /** Explicitly enable or disable provisioning (defaults to `true` unless `AVENLO_BUNDLE_EMBEDDING=0|false`). */
   readonly enabled?: boolean
   /** Optional pinned artifact specs overriding {@link EMBEDDING_MODEL_SPECS}. */
   readonly artifacts?: readonly PinnedEmbeddingArtifact[]
 }
 
-/** Optional `BAAI/bge-small-zh-v1.5` INT8 ONNX + vocab specs with `hf-mirror.com` fallback. */
+/** Pinned `BAAI/bge-small-zh-v1.5` INT8 ONNX + WordPiece vocab specs with `hf-mirror.com` fallback. */
 export const EMBEDDING_MODEL_SPECS: readonly PinnedEmbeddingArtifact[] = [
   {
     filename: 'bge-small-zh-v1.5-int8.onnx',
-    size: null,
-    sha256: null,
+    size: 24_010_842,
+    sha256: '15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc',
     urls: [
       'https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
       'https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
@@ -64,8 +64,8 @@ export const EMBEDDING_MODEL_SPECS: readonly PinnedEmbeddingArtifact[] = [
   },
   {
     filename: 'bge-small-zh-v1.5-vocab.txt',
-    size: null,
-    sha256: null,
+    size: 109_540,
+    sha256: '45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c',
     urls: [
       'https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt',
       'https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt',
@@ -410,24 +410,53 @@ function hasValidArtifactPin(artifact: PinnedEmbeddingArtifact): artifact is Pin
     && artifact.urls.length > 0
 }
 
+/** Environment variable controlling whether pinned `bge-small-zh-v1.5` INT8 embedding weights are bundled. */
+export const BUNDLED_EMBEDDING_ENV = 'AVENLO_BUNDLE_EMBEDDING'
+
+const EMBEDDING_ENABLE_VALUES = new Set(['1', 'true'])
+const EMBEDDING_DISABLE_VALUES = new Set(['0', 'false'])
+
 /**
- * Optionally download and verify pinned `bge-small-zh-v1.5` INT8 ONNX and WordPiece vocab files
- * into `<modelsDest>/bge-small-zh-v1.5/`. Skips cleanly when disabled; throws when enabled with
- * missing or unpinned artifact definitions (byte size, lowercase 64-hex SHA-256 digest, or URLs).
- * @param options - Cache directory, destination models root, opt-in flag, and optional artifact overrides.
+ * Resolve whether bundled local embedding models should be provisioned.
+ * Defaults to `true` for full `win-x64` bundled builds unless opted out via `AVENLO_BUNDLE_EMBEDDING=0|false`.
+ * @param explicit - Optional explicit boolean override.
+ * @param env - Environment map to inspect (defaults to `process.env`).
+ * @returns `true` when embedding assets should be downloaded, verified, and copied.
+ */
+export function shouldBundleEmbeddingModels(
+  explicit?: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (explicit !== undefined) return explicit
+  const raw = env[BUNDLED_EMBEDDING_ENV]
+  if (raw === undefined) return true
+  const normalized = raw.trim().toLowerCase()
+  if (EMBEDDING_ENABLE_VALUES.has(normalized)) return true
+  if (EMBEDDING_DISABLE_VALUES.has(normalized)) return false
+  throw new Error(
+    `bundled embedding: invalid ${BUNDLED_EMBEDDING_ENV} value ${JSON.stringify(raw)}; expected one of 1, true, 0, false`,
+  )
+}
+
+/**
+ * Download and verify pinned `bge-small-zh-v1.5` INT8 ONNX and WordPiece vocab files
+ * into `<modelsDest>/bge-small-zh-v1.5/`. Enabled by default in full `win-x64` bundled mode;
+ * skips cleanly when opted out via `enabled: false` or `AVENLO_BUNDLE_EMBEDDING=0|false`.
+ * Throws when enabled with missing or unpinned artifact definitions (byte size, lowercase 64-hex SHA-256 digest, or URLs).
+ * @param options - Cache directory, destination models root, enable override, and optional artifact overrides.
  * @returns Provisioning status and list of copied destination paths.
  */
 export async function prepareBundledEmbeddingModels(
   options: PrepareBundledEmbeddingOptions,
 ): Promise<{ readonly provisioned: boolean; readonly files: readonly string[] }> {
-  const enabled = options.enabled ?? (process.env.AVENLO_BUNDLE_EMBEDDING === '1')
+  const enabled = shouldBundleEmbeddingModels(options.enabled)
   if (!enabled) {
     return { provisioned: false, files: [] }
   }
   const artifacts = options.artifacts ?? EMBEDDING_MODEL_SPECS
   if (artifacts.length === 0) {
     throw new Error(
-      'bundled embedding: enabled via includeEmbedding or AVENLO_BUNDLE_EMBEDDING=1, '
+      'bundled embedding: enabled by default or via includeEmbedding / AVENLO_BUNDLE_EMBEDDING=1, '
       + 'but no embedding model artifacts are configured',
     )
   }
@@ -507,7 +536,7 @@ export async function prepareBundledOcr(options: PrepareBundledOcrOptions): Prom
     verifyInstalledRuntimePackages(runtimeModules)
     await windowsRuntimeCode(ocrRoot)
     await diagnosePreparedOcr(runtimeDest, modelsDest)
-    if (options.includeEmbedding === true || process.env.AVENLO_BUNDLE_EMBEDDING === '1') {
+    if (shouldBundleEmbeddingModels(options.includeEmbedding)) {
       await prepareBundledEmbeddingModels({
         downloadsRoot: options.downloadsRoot,
         modelsDest,

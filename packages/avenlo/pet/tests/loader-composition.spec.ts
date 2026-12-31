@@ -76,7 +76,7 @@ try {
   try {
     assert.equal(stdHandle.agent.ctx.tools.get('avenlo_pet_action', stdHandle.agent), undefined, 'standard preset must never receive pet tools')
     assert.equal(minHandle.agent.ctx.tools.get('avenlo_pet_action', minHandle.agent), undefined, 'minimal preset must never receive pet tools')
-    assert.notEqual(superHandle.agent.ctx.tools.get('avenlo_pet_action', superHandle.agent), undefined, 'super-agent root preset must receive pet tools')
+    assert.equal(superHandle.agent.ctx.tools.get('avenlo_pet_action', superHandle.agent), undefined, 'idle super-agent without an enabled ready pet must omit pet tools')
   } finally {
     await superHandle.dispose()
     await minHandle.dispose()
@@ -96,6 +96,16 @@ try {
   view=await owner.confirmAppearance(view.pendingAppearance.requestId,true,'',signal)
   view=await owner.configure({enabled:true},view.revision,signal)
   view=owner.rendererReady(agent.session.id,view.renderer.generation,signal)
+  const activeSuperHandle = await ctx.agents.create({
+    sessionId: 'pet-super-agent-active-check',
+    agentOptions: { provider: 'pet-fixture-model', model: 'pet-fixture-model' },
+    meta: { cwd: process.cwd(), agentPreset: 'super-agent' },
+  })
+  try {
+    assert.notEqual(activeSuperHandle.agent.ctx.tools.get('avenlo_pet_action', activeSuperHandle.agent), undefined, 'super-agent created with an enabled ready pet must receive pet tools')
+  } finally {
+    await activeSuperHandle.dispose()
+  }
   const renderer=(async()=>{for await(const frame of owner.watch(signal)){if(frame.command?.status==='accepted' && frame.command.cancelRequestedAt===undefined){owner.report({...frame.command,status:'playing'},signal);owner.report({...frame.command,status:'ended'},signal);return}}})()
   const before=agent.session.snapshotEvents().length
   const receipt=await owner.sendInput(agent.session.id,'请桌宠招手','input-1',signal)

@@ -429,11 +429,14 @@ describe('observation tool audit P0/P1 regressions', () => {
       'avenlo_observe_l1',
     ] as const
 
-    // KV-Cache Static Tool Freeze: all read-only and control tools remain statically registered
-    // across enableControl toggles; runtime guards deny mutating calls when enableControl=false.
+    // Static Startup Tool Trim (KV-Cache frozen): sessions started while enableControl=false
+    // MUST omit mutating control tools while retaining read-only observation tools.
     const initialNames = ctx.tools.getAll(agent).map(s => s.name)
-    for (const toolName of [...readOnlyTools, ...controlTools]) {
-      expect(initialNames, `tool ${toolName} should remain statically registered`).toContain(toolName)
+    for (const toolName of readOnlyTools) {
+      expect(initialNames, `read-only tool ${toolName} should remain registered`).toContain(toolName)
+    }
+    for (const toolName of controlTools) {
+      expect(initialNames, `control tool ${toolName} must be omitted when enableControl=false`).not.toContain(toolName)
     }
 
     const sigCall = new AbortController().signal
@@ -455,31 +458,36 @@ describe('observation tool audit P0/P1 regressions', () => {
     })
     expect(blockedPtc.isError).toBe(true)
 
-    // Hot-enabling control via Settings Remote immediately permits mutating calls with zero tool mutation.
+    // Hot-enabling control keeps the existing session frozen (zero runtime tools[] mutation),
+    // while a newly created session registers all control tools and can execute them.
     const { remote, sig } = asOwnerRemote(ctx)
     await remote.setControlEnabled(true, sig)
-    const enabledNames = ctx.tools.getAll(agent).map(s => s.name)
-    expect(enabledNames).toEqual(initialNames)
+    expect(ctx.tools.getAll(agent).map(s => s.name)).toEqual(initialNames)
+
+    const enabledAgent = await loop.create(SessionId('obs-audit-ctrl-enabled'), { provider: 'mock', model: 'mock' })
+    const enabledNames = ctx.tools.getAll(enabledAgent).map(s => s.name)
+    for (const toolName of [...readOnlyTools, ...controlTools]) {
+      expect(enabledNames, `tool ${toolName} should register for sessions started with enableControl=true`).toContain(toolName)
+    }
 
     const allowedAct = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('obs-audit-enabled-act'),
       arguments: { action: 'press_key', key: 'Enter' },
-      agent,
+      agent: enabledAgent,
       signal: sigCall,
     })
     expect(allowedAct.isError, JSON.stringify(allowedAct)).toBe(false)
 
     // Hot-disabling control immediately blocks mutating calls while keeping static tool list frozen.
     await remote.setControlEnabled(false, sig)
-    const disabledAgainNames = ctx.tools.getAll(agent).map(s => s.name)
-    expect(disabledAgainNames).toEqual(initialNames)
+    expect(ctx.tools.getAll(enabledAgent).map(s => s.name)).toEqual(enabledNames)
 
     const blockedAgain = await executeSingleTool(ctx, {
       name: 'avenlo_observe_act',
       callId: ToolCallId('obs-audit-disabled-again'),
       arguments: { action: 'press_key', key: 'Enter' },
-      agent,
+      agent: enabledAgent,
       signal: sigCall,
     })
     expect(blockedAgain.isError).toBe(true)

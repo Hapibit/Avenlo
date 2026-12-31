@@ -1306,6 +1306,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract.',
   },
   {
+    key: 'avenloStudyVoice',
+    pkg: 'avenlo-voice',
+    title: 'Avenlo study voice Feynman bridge',
+    mode: 'service',
+    consumers: [],
+    note: 'Read-only Host bridge synthesizing spoken study prompts and transcribing single-utterance Feynman explanations while respecting active calls; packages/avenlo/voice/README.md owns the contract.',
+  },
+  {
     key: 'avenloDesktopPulse',
     pkg: 'avenlo-observation',
     title: 'Avenlo ambient desktop pulse',

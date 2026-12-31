@@ -3,6 +3,7 @@
  * Strictly acyclic: never imports `index.ts`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { isStudyPedagogyMode, type StudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
@@ -10,7 +11,7 @@ import {
   buildNextRootCoreProjection, normalizePetDigestCacheKey,
   renderVoiceAndRecentForSession, type PendingRootDelta, type RootCoreProjection,
 } from './index-prestep-helpers.ts'
-import { pickDefined, touchLruMap } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined, touchLruMap } from './internal-helpers.ts'
 import { enrichMemoryCardsWithModel, type ModelIndexRetryState } from './llm-index.ts'
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
 import { recallOwnerGlobalMemories } from './owner-global-recall.ts'
@@ -84,11 +85,26 @@ interface LaunchEnvReader {
 interface CompanionSilentProvider {
   silent(): boolean
 }
-function isLaunchEnvReader(value: unknown): value is LaunchEnvReader {
+interface CompanionStudyModeProvider {
+  studyMode(): unknown
+}
+interface ContextServiceGetter {
+  get(name: string): unknown
+}
+function isContextServiceGetter(value: unknown): value is ContextServiceGetter {
   return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
 }
+function readOptionalContextService(ctx: Context, name: string): unknown {
+  return isContextServiceGetter(ctx) ? ctx.get(name) : undefined
+}
+function isLaunchEnvReader(value: unknown): value is LaunchEnvReader {
+  return isPlainRecord(value) && typeof value['get'] === 'function'
+}
 function isCompanionSilentProvider(value: unknown): value is CompanionSilentProvider {
-  return typeof value === 'object' && value !== null && 'silent' in value && typeof value.silent === 'function'
+  return isPlainRecord(value) && typeof value['silent'] === 'function'
+}
+function isCompanionStudyModeProvider(value: unknown): value is CompanionStudyModeProvider {
+  return isPlainRecord(value) && typeof value['studyMode'] === 'function'
 }
 
 /**
@@ -98,7 +114,7 @@ function isCompanionSilentProvider(value: unknown): value is CompanionSilentProv
  * @returns 非空字符串值或 `undefined`。
  */
 export function readLaunchEnv(ctx: Context, envName: string): string | undefined {
-  const launchEnv: unknown = (ctx as { get(key: string): unknown }).get('launchEnvironment')
+  const launchEnv = readOptionalContextService(ctx, 'launchEnvironment')
   if (!isLaunchEnvReader(launchEnv)) return undefined
   const entry = launchEnv.get(envName)
   if (entry === undefined) return undefined
@@ -111,8 +127,25 @@ export function readLaunchEnv(ctx: Context, envName: string): string | undefined
  * @returns 搭子服务存在且处于静默态时返回 `true`。
  */
 export function isCompanionSilent(ctx: Context): boolean {
-  const svc: unknown = (ctx as { get(key: string): unknown }).get('avenloCompanion')
+  const svc = readOptionalContextService(ctx, 'avenloCompanion')
   return isCompanionSilentProvider(svc) && svc.silent()
+}
+
+/**
+ * 读取搭子服务当前的个性化伴学脚手架模式（`off` / `gentle-scaffold` / `strict-socratic`）。
+ * @param ctx - Cordis 上下文。
+ * @returns 搭子服务暴露合法伴学模式时返回对应枚举，否则返回 `undefined`。
+ */
+export function readCompanionStudyMode(ctx: Context): StudyPedagogyMode | undefined {
+  const svc = readOptionalContextService(ctx, 'avenloCompanion')
+  if (!isCompanionStudyModeProvider(svc)) return undefined
+  try {
+    const mode = svc.studyMode()
+    return isStudyPedagogyMode(mode) ? mode : undefined
+  } catch (error) {
+    ctx.logger.debug('avenlo-memory: avenloCompanion.studyMode() failed: %s', error)
+    return undefined
+  }
 }
 
 /**

@@ -46,8 +46,20 @@ export const SHARED_AUX_CALLS_WINDOW_PREFIX = 'bg:aux-calls'
 /** 伴侣子配额后台辅助模型日度 Token 预算窗口前缀（`bg:aux-companion:YYYY-MM-DD`）。 */
 export const SHARED_AUX_COMPANION_WINDOW_PREFIX = 'bg:aux-companion'
 
+/** 学习助手子配额后台辅助模型日度 Token 预算窗口前缀（`bg:aux-study:YYYY-MM-DD`）。 */
+export const SHARED_AUX_STUDY_WINDOW_PREFIX = 'bg:aux-study'
+
+/** 学习助手子配额后台辅助模型日度调用次数窗口前缀（`bg:aux-study-calls:YYYY-MM-DD`）。 */
+export const SHARED_AUX_STUDY_CALLS_WINDOW_PREFIX = 'bg:aux-study-calls'
+
 /** 共享 `am_budget` 窗口默认日度 Token 授信额度（150,000）。 */
 export const SHARED_AUX_DEFAULT_TOKEN_GRANT = 150_000
+
+/** 学习助手子配额默认日度 Token 上限（25,000，独立于记忆抽取与预压缩池）。 */
+export const SHARED_AUX_STUDY_DEFAULT_TOKEN_GRANT = 25_000
+
+/** 学习助手子配额默认日度后台调用次数上限（20 次）。 */
+export const SHARED_AUX_STUDY_DEFAULT_CALL_LIMIT = 20
 
 /**
  * 解析 UTC ISO 自然日键（`YYYY-MM-DD`），用于与 `am_budget` 滚动窗口严格对齐。

@@ -4,22 +4,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { CompanionStore } from './store.ts'
 import type {
-  BodyActionOutcome,
-  CompanionAmbientNow,
-  CompanionGenerationKind,
-  CompanionLifeHeroSnapshot,
-  CompanionLifestyleView,
-  CompanionSnapshot,
-  CompanionUserRhythmSummary,
-  GrowthEvolutionResult,
-  GrowthEvolutionScope,
-  GrowthId,
-  GrowthUpdate,
-  LifeHistoryTarget,
-  PersonaBaseline,
-  PersonaRecord,
-  PersonaTreeView,
-  PersonaUpdate,
+  BodyActionOutcome, CompanionAmbientNow, CompanionGenerationKind, CompanionLearningAnchorInput,
+  CompanionLifeHeroSnapshot, CompanionLifestyleView, CompanionSnapshot, CompanionUserRhythmSummary,
+  GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthUpdate, LifeHistoryTarget,
+  PersonaBaseline, PersonaRecord, PersonaTreeView, PersonaUpdate, StudyPedagogyMode,
 } from './types.ts'
 import { checkGrowthRetention } from './growth-retention.ts'
 import { normalizeAutoScheduleSettings } from './life.ts'
@@ -720,17 +708,58 @@ export class CompanionUiRemote extends TypertRemoteService {
     }))
   }
 
-  /** 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。
+  /**
+   * 同步带原文/图谱溯源锚点的学习反馈信号（保持 `recordLearningSignal` 6 参位置签名向后兼容）。
+   * @param sessionId - 目标存活根会话标识。
+   * @param kind - 学习信号类型。
+   * @param topic - 探索主题短标签。
+   * @param title - 可选微件标题。
+   * @param detail - 可选当前实验现场摘要。
+   * @param anchor - 可选溯源锚点。
+   * @param signal - 请求取消信号。
+   * @returns 是否成功记录到当前存活根会话。
+   */
+  @Remote
+  recordLearningSignalWithAnchor(
+    sessionId: string, kind: 'explored' | 'aha' | 'confused', topic: string, title: string | undefined,
+    detail: string | undefined, anchor: CompanionLearningAnchorInput | undefined, signal: AbortSignal,
+  ): Promise<{ recorded: boolean }> {
+    this.assertOwner(); this.globalControl(signal)
+    return Promise.resolve(recordLearningSignalOp({
+      ctx: this.ctx, store: this.store, assertLiveRootSession: (id) => { this.assertLiveRootSession(id) },
+      publish: () => { this.publish() }, sessionId, kind, topic, title, detail,
+      ...pickDefined({ graphFilePath: anchor?.graphFilePath, sourceDoc: anchor?.sourceDoc, sourceRef: anchor?.sourceRef }),
+    }))
+  }
+
+  /**
+   * 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。
    * @param style - 目标教学风格偏好。
    * @param signal - 可选请求取消信号。
    */
   @Remote
   async setTeachingStyle(style: 'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct', signal?: AbortSignal): Promise<void> {
-    this.assertOwner()
-    const combined = this.resolveOwnerSignal(signal)
-    await this.store.setTeachingStyle(style, combined)
-    this.publish()
-    emitCompanionUpdated(this.ctx, 'persona')
+    this.assertOwner(); await this.store.setTeachingStyle(style, this.resolveOwnerSignal(signal)); this.publish(); emitCompanionUpdated(this.ctx, 'persona')
+  }
+
+  /**
+   * 读取当前持久化的伴学互动脚手架模式（默认 `'gentle-scaffold'`）。
+   * @param signal - 可选请求取消信号。
+   * @returns 当前生效的伴学互动模式。
+   */
+  @Remote
+  getStudyMode(signal?: AbortSignal): StudyPedagogyMode {
+    this.resolveOwnerSignal(signal); return this.store.studyMode()
+  }
+
+  /**
+   * 持久化用户选择的伴学互动脚手架模式（`'off'` / `'gentle-scaffold'` / `'strict-socratic'`）。
+   * @param mode - 目标伴学互动模式。
+   * @param signal - 可选请求取消信号。
+   */
+  @Remote
+  async setStudyMode(mode: StudyPedagogyMode, signal?: AbortSignal): Promise<void> {
+    this.assertOwner(); await this.store.setStudyMode(mode, this.resolveOwnerSignal(signal)); this.publish(); emitCompanionUpdated(this.ctx, 'persona')
   }
 
   /** 只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。
@@ -781,112 +810,88 @@ export class CompanionUiRemote extends TypertRemoteService {
     return this.finishTodoMutation(await addPersonalTodoOp(this.ctx, this.store.coreDb(), input, ownerSignal))
   }
 
-  /** 按乐观锁版本更新个人待办正文、期限或完成态。
+  /**
+   * 按乐观锁版本更新个人待办正文、期限或完成态。
    * @param id - 目标待办标识。
-   * @param patch - 待修改的正文、期限或完成状态字段。
-   * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
-   * @param signal - 可选请求取消信号。
-   * @returns 更新后的个人待办记录。
+   * @param patch - 待修改字段。
+   * @param expectedUpdatedAt - 乐观锁版本。
+   * @param signal - 可选取消信号。
+   * @returns 更新后的待办记录。
    */
   @Remote
   async updatePersonalTodo(
-    id: string,
-    patch: PersonalTodoPatch,
-    expectedUpdatedAt: number,
-    signal?: AbortSignal,
+    id: string, patch: PersonalTodoPatch, expectedUpdatedAt: number, signal?: AbortSignal,
   ): Promise<PersonalTodoRecord> {
     this.assertOwner()
-    const ownerSignal = this.resolveOwnerSignal(signal)
-    return this.finishTodoMutation(
-      await updatePersonalTodoOp(this.ctx, this.store.coreDb(), id, patch, expectedUpdatedAt, ownerSignal),
-    )
+    const s = this.resolveOwnerSignal(signal)
+    return this.finishTodoMutation(await updatePersonalTodoOp(this.ctx, this.store.coreDb(), id, patch, expectedUpdatedAt, s))
   }
-
-  /** 按乐观锁版本切换个人待办完成状态。
+  /**
+   * 按乐观锁版本切换个人待办完成状态。
    * @param id - 目标待办标识。
    * @param done - 目标完成状态。
-   * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
-   * @param signal - 可选请求取消信号。
-   * @returns 更新后的个人待办记录。
+   * @param expectedUpdatedAt - 乐观锁版本。
+   * @param signal - 可选取消信号。
+   * @returns 更新后的待办记录。
    */
   @Remote
-  async togglePersonalTodo(
-    id: string,
-    done: boolean,
-    expectedUpdatedAt: number,
-    signal?: AbortSignal,
-  ): Promise<PersonalTodoRecord> {
+  async togglePersonalTodo(id: string, done: boolean, expectedUpdatedAt: number, signal?: AbortSignal): Promise<PersonalTodoRecord> {
     this.assertOwner()
-    const ownerSignal = this.resolveOwnerSignal(signal)
-    return this.finishTodoMutation(
-      await togglePersonalTodoOp(this.ctx, this.store.coreDb(), id, done, expectedUpdatedAt, ownerSignal),
-    )
+    const s = this.resolveOwnerSignal(signal)
+    return this.finishTodoMutation(await togglePersonalTodoOp(this.ctx, this.store.coreDb(), id, done, expectedUpdatedAt, s))
   }
-
-  /** 按乐观锁版本删除个人待办并写入墓碑。
+  /**
+   * 按乐观锁版本删除个人待办并写入墓碑。
    * @param id - 目标待办标识。
-   * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
-   * @param signal - 可选请求取消信号。
+   * @param expectedUpdatedAt - 乐观锁版本。
+   * @param signal - 可选取消信号。
    * @returns 实际删除的记录数。
    */
   @Remote
   async removePersonalTodo(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number> {
     this.assertOwner()
-    const ownerSignal = this.resolveOwnerSignal(signal)
-    return this.finishTodoMutation(
-      await removePersonalTodoOp(this.ctx, this.store.coreDb(), id, expectedUpdatedAt, ownerSignal),
-    )
+    const s = this.resolveOwnerSignal(signal)
+    return this.finishTodoMutation(await removePersonalTodoOp(this.ctx, this.store.coreDb(), id, expectedUpdatedAt, s))
   }
-
-  /** 只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。
-   * @param signal - 可选请求取消信号。
+  /**
+   * 只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。
+   * @param signal - 可选取消信号。
    * @returns 三层成长树与健康摘要视图。
    */
   @Remote
   getPersonaTree(signal?: AbortSignal): PersonaTreeView {
-    this.resolveOwnerSignal(signal)
-    return this.store.personaTree()
+    this.resolveOwnerSignal(signal); return this.store.personaTree()
   }
-
-  /** 拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。
-   * @param id - 目标成长条目稳定标识。
-   * @param action - 复核动作：`'confirm'` 确认保留或 `'remove'` 移除。
-   * @param signal - 可选请求取消信号。
+  /**
+   * 拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。
+   * @param id - 条目稳定标识。
+   * @param action - `'confirm'` 或 `'remove'`。
+   * @param signal - 可选取消信号。
    * @returns 更新后的人设副本与成长树视图。
    */
   @Remote
-  async resolveGrowthReview(
-    id: GrowthId,
-    action: 'confirm' | 'remove',
-    signal?: AbortSignal,
-  ): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }> {
-    this.assertOwner()
-    const combined = this.resolveOwnerSignal(signal)
-    await this.store.resolveGrowthReview(id, action, combined)
-    this.publish()
-    emitCompanionUpdated(this.ctx, 'growth')
-    void this.crossSurfaceGrowth?.recordFeedbackSignal('growth_review')
+  async resolveGrowthReview(id: GrowthId, action: 'confirm' | 'remove', signal?: AbortSignal): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }> {
+    this.assertOwner(); await this.store.resolveGrowthReview(id, action, this.resolveOwnerSignal(signal))
+    this.publish(); emitCompanionUpdated(this.ctx, 'growth'); void this.crossSurfaceGrowth?.recordFeedbackSignal('growth_review')
     return { persona: this.store.persona(), tree: this.store.personaTree() }
   }
-
-  /** 只读获取近 7 天本地脱敏桌面活跃节律摘要（零窗口标题与隐私明文）。
-   * @param signal - 可选请求取消信号。
+  /**
+   * 只读获取近 7 天本地脱敏桌面活跃节律摘要。
+   * @param signal - 可选取消信号。
    * @returns 脱敏后的 7 天活跃节律摘要。
    */
   @Remote
   getUserRhythmSummary(signal?: AbortSignal): CompanionUserRhythmSummary {
-    this.resolveOwnerSignal(signal)
-    return getUserRhythmSummaryOp(this.rhythmStore)
+    this.resolveOwnerSignal(signal); return getUserRhythmSummaryOp(this.rhythmStore)
   }
-
-  /** 清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。
-   * @param signal - 可选请求取消信号。
+  /**
+   * 清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。
+   * @param signal - 可选取消信号。
    * @returns 清理完成标记与删除的天数记录。
    */
   @Remote
   async clearUserRhythm(signal?: AbortSignal): Promise<{ cleared: boolean; removedDays: number }> {
     this.assertOwner()
-    const combined = this.resolveOwnerSignal(signal)
-    return clearUserRhythmOp(this.ctx, this.store, this.rhythmStore, () => { this.changed() }, combined)
+    return clearUserRhythmOp(this.ctx, this.store, this.rhythmStore, () => { this.changed() }, this.resolveOwnerSignal(signal))
   }
 }

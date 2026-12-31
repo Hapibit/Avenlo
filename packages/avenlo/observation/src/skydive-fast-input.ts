@@ -258,6 +258,9 @@ export class FastInputDispatcher {
       },
     })
 
+    if (envelope.riskTier !== 'R0' && envelope.riskTier !== 'R1') {
+      return failUnavailable('r2_requires_transactional')
+    }
     if (options.isReadOnly === true || options.isDryRun === true) return failUnavailable('read_only')
     if ((this.deps.platform ?? process.platform) !== 'win32') return failUnavailable('unsupported_platform')
     if (options.callerSignal?.aborted || this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId)) {

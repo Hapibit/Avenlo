@@ -24,6 +24,7 @@ import {
   type QqDesktopToolDefinition,
   type StructuralDesktopAgent,
 } from '../src/runtime.ts'
+import { PINNED_NAPCAT_SHA256, resolveRequiredNapcatSha256 } from '../src/napcat-digest.ts'
 import { isAgentInPlanMode, listEligibleDesktopRoots, type StructuralBridgeAgent } from '../src/qq-agent-bridge-helpers.ts'
 import { allocateClosedEphemeralPortPair } from './port-test-helper.ts'
 
@@ -508,7 +509,7 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
       prov.dispose()
     }
 
-    // 3. Fallback repo XingYunStar/NapCatQQ without digest -> fail-closed (same constraint!)
+    // 3. Fallback repo XingYunStar/NapCatQQ unpinned tag without digest -> fail-closed with friendly message
     {
       const stateDir = makeTempDir('avenlo-qq-missing-digest-fallback-')
       let downloaded = false
@@ -524,11 +525,11 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
           }
           if (url === 'https://api.github.com/repos/XingYunStar/NapCatQQ/releases/latest') {
             return new Response(JSON.stringify({
-              tag_name: 'v4.18.42',
+              tag_name: 'v9.99.99',
               assets: [{
                 name: 'NapCat.Shell.Windows.Node.zip',
                 size: validZipBuf.length,
-                browser_download_url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip',
+                browser_download_url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v9.99.99/NapCat.Shell.Windows.Node.zip',
               }],
             }), { status: 200 })
           }
@@ -538,7 +539,11 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
         execFileImpl: makeTarStub(),
       })
       await expect(prov.install()).rejects.toSatisfy(
-        (err: unknown) => err instanceof NapCatInstallError && err.code === 'MISSING_SHA256_DIGEST',
+        (err: unknown) => err instanceof NapCatInstallError
+          && err.code === 'MISSING_SHA256_DIGEST'
+          && err.message.includes('缺少安全校验摘要')
+          && !err.message.includes('pinnedDigests')
+          && !err.message.includes('expectedSha256'),
       )
       expect(downloaded).toBe(false)
       prov.dispose()
@@ -657,11 +662,11 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
           if (url === 'https://api.github.com/repos/XingYunStar/NapCatQQ/releases/latest') {
             return new Response(JSON.stringify({
               repo: 'NapNeko/NapCatQQ',
-              tag_name: 'v4.18.42',
+              tag_name: 'v9.99.99',
               assets: [{
                 name: 'NapCat.Shell.Windows.Node.zip',
                 size: validZipBuf.length,
-                browser_download_url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip',
+                browser_download_url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v9.99.99/NapCat.Shell.Windows.Node.zip',
                 digest: `sha256:${validHash}`,
               }],
             }), { status: 200 })
@@ -672,7 +677,11 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
         execFileImpl: makeTarStub(),
       })
       await expect(prov.install()).rejects.toSatisfy(
-        (err: unknown) => err instanceof NapCatInstallError && err.code === 'MISSING_SHA256_DIGEST',
+        (err: unknown) => err instanceof NapCatInstallError
+          && err.code === 'MISSING_SHA256_DIGEST'
+          && err.message.includes('缺少安全校验摘要')
+          && !err.message.includes('pinnedDigests')
+          && !err.message.includes('expectedSha256'),
       )
       expect(downloaded).toBe(false)
       prov.dispose()
@@ -956,7 +965,7 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
       prov.dispose()
     }
 
-    // 3. No expectedSha256, no sidecar, empty pinned table -> fail-closed with remediation hint
+    // 3. No expectedSha256, no sidecar, unpinned tag -> fail-closed with friendly message
     {
       const stateDir = makeTempDir('avenlo-qq-synthetic-missing-hint-')
       const prov = new NapCatProvisioner({
@@ -977,9 +986,53 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
       await expect(prov.install()).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError
           && err.code === 'MISSING_SHA256_DIGEST'
-          && err.message.includes('expectedSha256'),
+          && err.message.includes('缺少安全校验摘要')
+          && !err.message.includes('expectedSha256')
+          && !err.message.includes('pinnedDigests'),
       )
       prov.dispose()
     }
+  })
+
+  it('resolves pinned XingYunStar/NapCatQQ v4.18.42 digests without expectedSha256 while rejecting unpinned tags cleanly', () => {
+    expect(PINNED_NAPCAT_SHA256['XingYunStar/NapCatQQ/v4.18.42/NapCat.Shell.Windows.Node.zip'])
+      .toBe('77397ac38d66f46383e48f08f35d5f9d37ec575c22069f62d6c600e73b4521ed')
+    expect(PINNED_NAPCAT_SHA256['XingYunStar/NapCatQQ/v4.18.42/NapCat.Shell.zip'])
+      .toBe('02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d')
+
+    expect(resolveRequiredNapcatSha256({
+      isCustomAssetUrl: false,
+      url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.Windows.Node.zip',
+      repo: 'XingYunStar/NapCatQQ',
+      tag: 'v4.18.42',
+      assetName: 'NapCat.Shell.Windows.Node.zip',
+    })).toBe('77397ac38d66f46383e48f08f35d5f9d37ec575c22069f62d6c600e73b4521ed')
+
+    expect(resolveRequiredNapcatSha256({
+      isCustomAssetUrl: false,
+      url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.zip',
+      repo: 'XingYunStar/NapCatQQ',
+      tag: 'v4.18.42',
+      assetName: 'NapCat.Shell.zip',
+    })).toBe('02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d')
+
+    let caught: unknown
+    try {
+      resolveRequiredNapcatSha256({
+        isCustomAssetUrl: false,
+        url: 'https://github.com/XingYunStar/NapCatQQ/releases/download/v9.99.99/NapCat.Shell.Windows.Node.zip',
+        repo: 'XingYunStar/NapCatQQ',
+        tag: 'v9.99.99',
+        assetName: 'NapCat.Shell.Windows.Node.zip',
+      })
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(NapCatInstallError)
+    const err = caught as NapCatInstallError
+    expect(err.code).toBe('MISSING_SHA256_DIGEST')
+    expect(err.message).toContain('缺少安全校验摘要')
+    expect(err.message).not.toContain('pinnedDigests')
+    expect(err.message).not.toContain('expectedSha256')
   })
 })

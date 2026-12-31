@@ -57,7 +57,9 @@ interface CuesDocument {
 const emptyCuesDocument = (): CuesDocument => ({ format: 1, cues: [] })
 
 const SAFE_NONNEG_INT = z.number().int().nonnegative().refine(Number.isSafeInteger)
-const DAY_STAMP_STR = z.string().regex(/^\d{4}-\d{2}-\d{2}$/u)
+const DAY_STAMP_RE = /^\d{4}-\d{2}-\d{2}$/u
+const WS_RUN_RE = /\s+/gu
+const DAY_STAMP_STR = z.string().regex(DAY_STAMP_RE)
 const CUE_ENTRY_SCHEMA = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -142,9 +144,35 @@ function trimCueRing(cues: readonly MemoryCue[]): MemoryCue[] {
   return next
 }
 
-const KB_DIRECT_ECHO_RE = /\bavenlo_kb_(?:read|search)\b/iu
-const STUDY_BREAKTHROUGH_HINT_RE = /(?:搞懂了|弄懂了|想通了|豁然开朗|理顺了|彻底懂了|原来是这样|aha\s+moment)/iu
+const KB_DIRECT_ECHO_TOOLS = ['avenlo_kb_read', 'avenlo_kb_search'] as const
+const STUDY_BREAKTHROUGH_ZH_HINTS = ['搞懂了', '弄懂了', '想通了', '豁然开朗', '理顺了', '彻底懂了', '原来是这样'] as const
 const MIN_SEMANTIC_GATE_CHARS = 6
+
+function isAsciiWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || code === 95
+}
+
+function hasAnyBoundedAsciiWord(lowerText: string, words: readonly string[]): boolean {
+  for (const word of words) {
+    let pos = 0
+    while (pos <= lowerText.length - word.length) {
+      const idx = lowerText.indexOf(word, pos)
+      if (idx < 0) break
+      const before = idx > 0 ? lowerText.charCodeAt(idx - 1) : -1
+      const afterIdx = idx + word.length
+      const after = afterIdx < lowerText.length ? lowerText.charCodeAt(afterIdx) : -1
+      if ((before === -1 || !isAsciiWordCode(before)) && (after === -1 || !isAsciiWordCode(after))) return true
+      pos = idx + 1
+    }
+  }
+  return false
+}
+
+function hasStudyBreakthroughHint(text: string): boolean {
+  const lower = text.toLowerCase()
+  return STUDY_BREAKTHROUGH_ZH_HINTS.some(hint => lower.includes(hint))
+    || lower.replaceAll(WS_RUN_RE, ' ').includes('aha moment')
+}
 
 /** 安全与噪声门控判定结果：通过后即可交由回合后辅助模型做语义抽取。 */
 export interface SemanticSafetyGateResult {
@@ -169,7 +197,7 @@ export function passesSemanticSafetyGate(rawText: string): SemanticSafetyGateRes
     const msg = blocked instanceof Error ? blocked.message : ''
     return { ok: false, reason: msg.includes('取消') || msg.includes('不要记') ? 'denied-write' : 'secret' }
   }
-  if (isKnowledgeBaseDuplicateText(rawText) || KB_DIRECT_ECHO_RE.test(rawText)) {
+  if (isKnowledgeBaseDuplicateText(rawText) || hasAnyBoundedAsciiWord(rawText.toLowerCase(), KB_DIRECT_ECHO_TOOLS)) {
     return { ok: false, reason: 'kb-echo' }
   }
   const snippet = extractAssertionSnippet(rawText)
@@ -182,7 +210,7 @@ export function passesSemanticSafetyGate(rawText: string): SemanticSafetyGateRes
     return { ok: false, reason: 'secret' }
   }
   if (isSycophanticFiller(snippet)) return { ok: false, reason: 'noise' }
-  const nonWsLen = snippet.replace(/\s+/gu, '').length
+  const nonWsLen = snippet.replace(WS_RUN_RE, '').length
   if (nonWsLen < MIN_SEMANTIC_GATE_CHARS && !isUserCorrectionOrDissatisfaction(snippet)) {
     return { ok: false, reason: 'too-short' }
   }
@@ -201,7 +229,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
   const { snippet } = gate
   if (isUserCorrectionOrDissatisfaction(snippet)) return { kind: 'preference', salience: 0.90, snippet }
   if (isExplicitPromiseText(snippet)) return { kind: 'promise', salience: 0.88, snippet }
-  if (STUDY_BREAKTHROUGH_HINT_RE.test(snippet)) return { kind: 'experience', salience: 0.80, snippet }
+  if (hasStudyBreakthroughHint(snippet)) return { kind: 'experience', salience: 0.80, snippet }
   return { kind: 'experience', salience: 0.65, snippet }
 }
 
@@ -211,7 +239,13 @@ function extractSemanticFileStem(rawPath: unknown): string | undefined {
   if (normalizedPath.length === 0) return undefined
   const baseName = normalizedPath.split('/').filter(Boolean).pop()
   if (baseName === undefined || baseName.length === 0) return undefined
-  const withoutExt = baseName.replace(/\.graph\.json$/iu, '').replace(/\.[^.]+$/u, '').trim()
+  const baseWithoutGraph = baseName.toLowerCase().endsWith('.graph.json')
+    ? baseName.slice(0, -'.graph.json'.length)
+    : baseName
+  const dotIdx = baseWithoutGraph.lastIndexOf('.')
+  const withoutExt = (dotIdx >= 0 && dotIdx < baseWithoutGraph.length - 1
+    ? baseWithoutGraph.slice(0, dotIdx)
+    : baseWithoutGraph).trim()
   return withoutExt.length > 0 ? withoutExt : undefined
 }
 
@@ -263,7 +297,7 @@ export function classifyToolCollaborationCue(
   toolName: string,
   rawArgs: unknown,
 ): { kind: MemoryCueKind; salience: number; snippet: string } | undefined {
-  if (!/^avenlo_(?:graph|explain)_/u.test(toolName)) return undefined
+  if (!toolName.startsWith('avenlo_graph_') && !toolName.startsWith('avenlo_explain_')) return undefined
   let parsed: Record<string, unknown> | undefined
   if (typeof rawArgs === 'string') {
     try {
@@ -289,7 +323,7 @@ export function classifyToolCollaborationCue(
   }
 
   if (typeof titleCandidate !== 'string') return undefined
-  const cleanTitle = titleCandidate.replace(/\s+/gu, ' ').trim().slice(0, 80)
+  const cleanTitle = titleCandidate.replace(WS_RUN_RE, ' ').trim().slice(0, 80)
   if (cleanTitle.length < 2) return undefined
   const label = toolName.startsWith('avenlo_graph_')
     ? `一起共编了知识图：${cleanTitle}`
@@ -809,7 +843,7 @@ export class CueBuffer {
     const idSet = new Set(cueIds)
     await this.mutate((document) => {
       for (const cue of document.cues) if (idSet.has(cue.id)) (cue as { consolidated: boolean }).consolidated = true
-      if (options?.dreamDay !== undefined && /^\d{4}-\d{2}-\d{2}$/u.test(options.dreamDay)) {
+      if (options?.dreamDay !== undefined && DAY_STAMP_RE.test(options.dreamDay)) {
         document.lastDreamDay = options.dreamDay
         const cleanSession = typeof options.sessionId === 'string' && options.sessionId.trim().length > 0
           ? options.sessionId.trim() : undefined

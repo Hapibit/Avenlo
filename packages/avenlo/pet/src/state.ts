@@ -150,6 +150,9 @@ export function desktopInteractionSettings(
   }
 }
 
+/** 默认主动搭话总开关（未显式配置且非专注静音档位时默认开启）。 */
+export const DEFAULT_PROACTIVE_CHAT_ENABLED = true
+
 /** 默认桌宠语音快捷键组合。 */
 const DEFAULT_PET_VOICE_HOTKEY = 'Alt+Space'
 
@@ -189,7 +192,7 @@ export function proactiveChatSettings(profile: PetProfile): Required<PetProactiv
     : 'normal-buddy'
   const enabled = vibePreset === 'focus-silent'
     ? false
-    : (configured?.enabled !== false)
+    : (configured?.enabled ?? DEFAULT_PROACTIVE_CHAT_ENABLED)
   const rawTurns = configured?.dailyMaxTurns
   const dailyMaxTurns = rawTurns !== undefined && Number.isSafeInteger(rawTurns) && rawTurns >= 0
     ? rawTurns
@@ -228,7 +231,7 @@ export function setVibePreset(state: PetState, vibePreset: PetVibePreset, enable
       ? false
       : prev?.vibePreset === 'focus-silent'
         ? true
-        : (prev?.enabled ?? false)
+        : (prev?.enabled ?? DEFAULT_PROACTIVE_CHAT_ENABLED)
   const nextVoiceEnabled = vibePreset === 'focus-silent'
     ? false
     : prev?.vibePreset === 'focus-silent'

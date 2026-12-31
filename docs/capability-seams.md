@@ -408,6 +408,7 @@ flowchart LR
   svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
   pkg_client_ui_avenlo_memory["client-ui-avenlo-memory"]
   svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
+  svc_avenloStudyVoice["ctx.avenloStudyVoice<br/>Avenlo study voice Feynman bridge"]
   pkg_avenlo_observation["avenlo-observation"]
   svc_avenloDesktopPulse["ctx.avenloDesktopPulse<br/>Avenlo ambient desktop pulse"]
   svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
@@ -463,6 +464,7 @@ flowchart LR
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_qq --> svc_avenloQqUi
+  pkg_avenlo_voice --> svc_avenloStudyVoice
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -1041,6 +1043,7 @@ flowchart LR
 | `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Host memory consolidation and ephemeral cue recording service supporting post-turn cue precipitation and Dream consolidation. |
 | `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | Read-only Host memory digest and topic summary service consumed by companion generation, pet proactive briefings, and memory UI. |
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | Host UI service for the human memory book, review, scope filters, ledger verification, and corrections; the package README owns the contract. |
+| `ctx.avenloStudyVoice` | `service` | [`avenlo-voice`](../packages/avenlo/voice) | - | - | - | Read-only Host bridge synthesizing spoken study prompts and transcribing single-utterance Feynman explanations while respecting active calls; packages/avenlo/voice/README.md owns the contract. |
 | `ctx.avenloDesktopPulse` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | Privacy-filtered L0 foreground rhythm sensor providing sanitized activity category and focus duration without retaining raw private window titles. |
 | `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Optional Host capability seam for read-only desktop window/screen inspection and Tier 2 input execution; defaults to the built-in local inspector when unmounted. |
 | `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Host capability registry for plugging OCR, browser lane, vision grounder, L1 connector, platform adapter, and desktop skill store providers. |

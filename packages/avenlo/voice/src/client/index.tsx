@@ -38,6 +38,7 @@ export {
 
 interface ComposerVoiceControls {
   isActive(sessionId: string): boolean
+  hasError?(sessionId: string): boolean
   subscribe(listener: () => void): () => void
   hangUp(sessionId: string): void | Promise<void>
 }
@@ -313,18 +314,31 @@ export function apply(ctx: ClientContext): void {
     && session.snapshot.phase !== 'idle'
   const isSharedConversationCall = (session?: LiveClientSession): session is LiveClientSession =>
     session !== undefined && hasActiveSharedConversationCall(session)
+  const hasConversationVoiceError = (session?: LiveClientSession): boolean =>
+    session !== undefined
+    && (session.snapshot.errorOwner === undefined || isConversationCallOwner(session.snapshot.errorOwner))
+    && (session.snapshot.phase === 'error' || Boolean(session.snapshot.error))
   const activeCalls = () => [...owner.values()].filter(isSharedConversationCall)
+  const erroredCalls = () => [...owner.values()].filter(hasConversationVoiceError)
+  const sameSessions = (prev: readonly LiveClientSession[], next: readonly LiveClientSession[]): boolean =>
+    prev.length === next.length && prev.every((session, index) => session === next[index])
   const composerVoiceControls: ComposerVoiceControls = {
     isActive(sessionId) {
       const session = owner.get(sessionId)
       return isSharedConversationCall(session)
     },
+    hasError(sessionId: string) {
+      return hasConversationVoiceError(owner.get(sessionId))
+    },
     subscribe(listener) {
       let active = activeCalls()
+      let errored = erroredCalls()
       return owner.subscribeActivity(() => {
-        const next = activeCalls()
-        if (next.length === active.length && next.every((session, index) => session === active[index])) return
-        active = next
+        const nextActive = activeCalls()
+        const nextErrored = erroredCalls()
+        if (sameSessions(active, nextActive) && sameSessions(errored, nextErrored)) return
+        active = nextActive
+        errored = nextErrored
         listener()
       })
     },

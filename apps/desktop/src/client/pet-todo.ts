@@ -11,6 +11,7 @@ export interface PetTodoCallbacks {
   add: (draft: PetTodoDraft) => Promise<unknown>
   update: (id: string, patch: Partial<PetTodoDraft & { done: boolean }>, expectedUpdatedAt: number) => Promise<unknown>
   remove: (id: string, expectedUpdatedAt: number) => Promise<unknown>
+  onClose?: () => void
 }
 /** 可挂载面板及其生命周期。 */
 export interface PetTodoPanel {
@@ -22,6 +23,7 @@ export interface PetTodoPanel {
 
 interface PetTodoCopy {
   readonly heading: string
+  readonly closeAria: string
   readonly textLabel: string
   readonly textPlaceholder: string
   readonly dueLabel: string
@@ -51,6 +53,7 @@ interface PetTodoCopy {
 const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
   zh: {
     heading: '个人待办',
+    closeAria: '关闭待办',
     textLabel: '待办内容',
     textPlaceholder: '添加一件待办',
     dueLabel: '截止时间',
@@ -78,6 +81,7 @@ const TODO_COPY: Readonly<Record<DesktopPetLocale, PetTodoCopy>> = {
   },
   en: {
     heading: 'Personal Todos',
+    closeAria: 'Close todos',
     textLabel: 'Todo text',
     textPlaceholder: 'Add a todo',
     dueLabel: 'Due time',
@@ -126,7 +130,25 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
   const activeLocale = (): DesktopPetLocale => resolveDesktopPetLocale(root.ownerDocument)
   const activeCopy = (): PetTodoCopy => TODO_COPY[activeLocale()]
 
+  const head = document.createElement('div')
+  head.className = 'pet-todo-head'
   const heading = document.createElement('h3')
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'pet-todo-close'
+  closeBtn.dataset.petTodoClose = ''
+  closeBtn.textContent = '×'
+  closeBtn.addEventListener('click', () => {
+    if (callbacks.onClose !== undefined) {
+      callbacks.onClose()
+      return
+    }
+    const win = root.ownerDocument.defaultView
+    if (win !== null) {
+      root.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    }
+  })
+  head.append(heading, closeBtn)
   const form = document.createElement('form')
   const text = document.createElement('input')
   text.name = 'text'
@@ -155,7 +177,7 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
   const empty = document.createElement('p')
   empty.className = 'empty'
   const list = document.createElement('ul')
-  root.append(heading, form, error, empty, list)
+  root.append(head, form, error, empty, list)
 
   let editing: string | null = null
   let editingVersion: number | null = null
@@ -173,6 +195,8 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
   const syncStaticCopy = (): PetTodoCopy => {
     const copy = activeCopy()
     heading.textContent = copy.heading
+    closeBtn.setAttribute('aria-label', copy.closeAria)
+    closeBtn.title = copy.closeAria
     text.setAttribute('aria-label', copy.textLabel)
     text.placeholder = copy.textPlaceholder
     due.setAttribute('aria-label', copy.dueLabel)
@@ -364,7 +388,10 @@ export function createPetTodoPanel(callbacks: PetTodoCallbacks): PetTodoPanel {
     }
   }
   const setControlsDisabled = (disabled: boolean): void => {
-    for (const element of root.querySelectorAll<HTMLInputElement | HTMLButtonElement>('button,input')) element.disabled = disabled
+    for (const element of root.querySelectorAll<HTMLInputElement | HTMLButtonElement>('button,input')) {
+      if (element === closeBtn) continue
+      element.disabled = disabled
+    }
   }
   const refreshAfterFailure = async (): Promise<void> => {
     const current = ++generation

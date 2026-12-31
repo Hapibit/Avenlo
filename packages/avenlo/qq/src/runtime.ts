@@ -25,6 +25,7 @@ export * from './napcat-provisioner.ts'
 export * from './napcat-local-import.ts'
 export * from './login-coordinator.ts'
 export * from './remote.ts'
+export * from './study-micro-review.ts'
 export * from './turn-pipeline.ts'
 
 import { tmpdir } from 'node:os'

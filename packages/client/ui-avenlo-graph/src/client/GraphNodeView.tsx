@@ -9,9 +9,15 @@ import {
   type NodeFlowHighlightState,
 } from './flow-highlight-store.ts'
 import {
-  formatSourceRef, linkedGraphOfData,
-  type GraphNode, type GraphSourceRef, type NodeCertainty,
+  formatSourceRef, linkedGraphOfData, readNodeMemoryMeta,
+  type GraphNode, type GraphSourceRef, type MemoryGraphNodeMeta, type NodeCertainty,
 } from './graph.ts'
+import {
+  formatStudyMasteryAria,
+  resolveStudyMasterySummary,
+  studyMasteryStatusText,
+  type StudyMasteryTier,
+} from './study-mastery.ts'
 import { useZoomTier } from './useZoomTier.ts'
 import { getNodeViewLabels, setNodeViewLabels, type NodeViewLabels } from './view-labels.ts'
 import { firstClauseOf, firstSentenceOf, ZoomText } from './ZoomText.tsx'
@@ -81,6 +87,7 @@ interface NodeMetaFields {
   nodeId: string
   sources?: readonly GraphSourceRef[] | undefined
   certainty?: NodeCertainty | undefined
+  memoryMeta?: MemoryGraphNodeMeta | undefined
   childGraph?: string | undefined
   onOpenChildGraph?: ((path: string, parentNodeId: string) => void) | undefined
 }
@@ -153,16 +160,67 @@ function certaintyDotClass(certainty: NodeCertainty | undefined): string {
   }
 }
 
+function studyMasteryBadgeClass(tier: StudyMasteryTier): string {
+  switch (tier) {
+    case 'error': return css.studyMasteryError ?? ''
+    case 'review': return css.studyMasteryReview ?? ''
+    case 'consolidating': return css.studyMasteryConsolidating ?? ''
+    case 'solid': return css.studyMasterySolid ?? ''
+  }
+}
+
+function StudyMasteryGlyph({ tier }: { tier: StudyMasteryTier }): React.JSX.Element {
+  return (
+    <svg
+      className={css.studyMasteryIcon}
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      data-study-mastery-icon={tier}
+    >
+      {tier === 'solid' && <path d="m3.5 8.5 3 3 6-6.5" />}
+      {tier === 'consolidating' && (
+        <>
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5v3.2l2.2 1.3" />
+        </>
+      )}
+      {tier === 'review' && (
+        <>
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.7" />
+          <path d="M13.5 2.5v3.2h-3.2" />
+        </>
+      )}
+      {tier === 'error' && (
+        <>
+          <path d="M8 2.5 14 13H2L8 2.5Z" />
+          <path d="M8 6.5v2.8" />
+          <circle cx="8" cy="11.2" r="0.5" fill="currentColor" stroke="none" />
+        </>
+      )}
+    </svg>
+  )
+}
+
 function NodeMetaStrip({
   nodeId,
   sources,
   certainty,
+  memoryMeta,
   childGraph,
   onOpenChildGraph,
   floating = false,
 }: NodeMetaFields & { floating?: boolean }): React.JSX.Element | null {
   const count = sources?.length ?? 0
-  if (count === 0 && certainty === undefined && childGraph === undefined) return null
+  const mastery = resolveStudyMasterySummary(memoryMeta)
+  if (count === 0 && certainty === undefined && childGraph === undefined && mastery === undefined) return null
   const nodeLabels = getNodeViewLabels()
   const sourcesTooltip = count > 0
     ? (sources ?? []).map(item => `${item.label} (${formatSourceRef(item)})`).join('\n')
@@ -170,9 +228,38 @@ function NodeMetaStrip({
   const sourcesText = count > 0
     ? nodeLabels.sourcesCount().replace('{count}', String(count))
     : undefined
+  const masteryStatus = mastery === undefined ? undefined : studyMasteryStatusText(mastery.tier, nodeLabels)
+  const masteryAria = mastery === undefined ? undefined : formatStudyMasteryAria(mastery, nodeLabels)
 
   return (
     <div className={`${css.metaStrip ?? ''}${floating ? ` ${css.metaStripFloating ?? ''}` : ''}`}>
+      {mastery !== undefined && masteryStatus !== undefined && (
+        <>
+          <span
+            className={`${css.metaPill ?? ''} ${studyMasteryBadgeClass(mastery.tier)}`}
+            aria-label={masteryAria}
+            title={masteryAria}
+            data-study-mastery={mastery.tier}
+            data-study-retention={mastery.retentionPct === undefined ? undefined : String(mastery.retentionPct)}
+            data-study-error-tag={mastery.errorTag}
+          >
+            <StudyMasteryGlyph tier={mastery.tier} />
+            <span>{masteryStatus}</span>
+            {mastery.retentionPct !== undefined && (
+              <span className={css.studyMasteryPct}>{`${String(mastery.retentionPct)}%`}</span>
+            )}
+          </span>
+          {mastery.errorTag !== undefined && (
+            <span
+              className={`${css.metaPill ?? ''} ${css.studyErrorTagPill ?? ''}`}
+              title={mastery.errorTag}
+              data-study-error-chip={mastery.errorTag}
+            >
+              {mastery.errorTag}
+            </span>
+          )}
+        </>
+      )}
       {certainty !== undefined && (
         <span
           className={`${css.metaPill ?? ''} ${certaintyBadgeClass(certainty)}`}
@@ -372,11 +459,11 @@ function standardNodeClass(baseClass: string, certainty: NodeCertainty | undefin
 
 /** Process step, state bubble and start/end capsule: one centered label body. */
 function LabelledShape({
-  nodeId, shape, label, description, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, shape, label, description, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: LabelledShapeProps): React.JSX.Element {
   const showDescription = shape !== 'startend' && description !== ''
   const cls = standardNodeClass(`${css.shapeNode} ${CENTERED_SHAPE_CLASS[shape]}`, certainty, selected)
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.shapeBody ?? ''} meta={meta}>
       <div className={css.shapeTitle} title={label}>{label}</div>
@@ -387,10 +474,10 @@ function LabelledShape({
 
 /** Decision diamond: two clip-path layers draw the accent edge; the label stays upright. */
 function DecisionNode({
-  nodeId, label, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: ShapeProps): React.JSX.Element {
   const cls = `${css.decisionNode}${selected ? ` ${css.decisionSelected}` : ''}`
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame
       className={cls}
@@ -413,12 +500,13 @@ function DecisionNode({
 
 /** UML class card: tinted header, attribute section and method section. */
 function ClassNode({
-  nodeId, label, description, attributes, methods, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, methods, selected, dragging, flowState,
+  sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: ClassShapeProps): React.JSX.Element {
   const attributeRows = memberRows(attributes)
   const methodRows = memberRows(methods)
   const cls = standardNodeClass(`${css.shapeNode} ${css.shapeClass}`, certainty, selected)
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.memberBody ?? ''}>
       <MemberClassHeader label={label} description={description} meta={meta} />
@@ -438,11 +526,11 @@ function ClassNode({
 
 /** ER entity card: tinted header over monospace attribute rows. */
 function EntityNode({
-  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(`${css.shapeNode} ${css.shapeEntity}`, certainty, selected)
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.memberBody ?? ''}>
       <MemberClassHeader label={label} description={description} meta={meta} />
@@ -453,10 +541,10 @@ function EntityNode({
 
 /** Use-case actor: a stick figure over its label, with no card chrome at all. */
 function ActorNode({
-  nodeId, label, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: ShapeProps): React.JSX.Element {
   const cls = `${css.actorNode}${selected ? ` ${css.actorSelected}` : ''}`
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame
       className={cls}
@@ -494,11 +582,11 @@ function ActorNode({
 
 /** UML component: neutral card, top-right component icon and attribute rows. */
 function ComponentNode({
-  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(css.shapeComponent ?? '', certainty, selected)
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.componentBody ?? ''} meta={meta}>
       <div className={css.componentHeader}>
@@ -526,11 +614,11 @@ function ComponentNode({
 
 /** Database cylinder: full top lid ellipse over straight sides and a convex bottom arc. */
 function DatabaseNode({
-  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = `${css.databaseNode}${selected ? ` ${css.databaseSelected}` : ''}`
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame
       className={cls}
@@ -570,11 +658,11 @@ function DatabaseNode({
 
 /** Deployment server: crisp rack-mount chassis with top bezel vents and dual status LEDs. */
 function ServerNode({
-  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = standardNodeClass(`${css.shapeNode} ${css.serverNode}`, certainty, selected)
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame className={cls} label={label} dragging={dragging} flowState={flowState} bodyClassName={css.serverBody ?? ''}>
       <div className={css.serverTop} aria-hidden="true">
@@ -605,11 +693,11 @@ function ServerNode({
 
 /** Deployment cloud: rounded three-arc outline holding the centered label. */
 function CloudNode({
-  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, childGraph, onOpenChildGraph,
+  nodeId, label, description, attributes, selected, dragging, flowState, sources, certainty, memoryMeta, childGraph, onOpenChildGraph,
 }: MemberShapeProps): React.JSX.Element {
   const rows = memberRows(attributes)
   const cls = `${css.cloudNode}${selected ? ` ${css.cloudSelected}` : ''}`
-  const meta = { nodeId, sources, certainty, childGraph, onOpenChildGraph }
+  const meta = { nodeId, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
   return (
     <NodeFrame
       className={cls}
@@ -653,12 +741,14 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
   const shape = data.shape ?? 'card'
   const sources = data.sources
   const certainty = data.certainty
+  const memoryMeta = readNodeMemoryMeta(data)
+  const masterySummary = resolveStudyMasterySummary(memoryMeta)
   const childGraph = linkedGraphOfData(data)
   const onOpenChildGraph = actions?.openChildGraph
   const toggleCollapsed = useCallback((): void => {
     actions?.patchNode(id, { collapsed: !collapsed })
   }, [actions, collapsed, id])
-  const meta: NodeMetaFields = { nodeId: id, sources, certainty, childGraph, onOpenChildGraph }
+  const meta: NodeMetaFields = { nodeId: id, sources, certainty, memoryMeta, childGraph, onOpenChildGraph }
 
   if (tier === 'glyph') {
     const trimmed = label.trim()
@@ -748,6 +838,7 @@ export const GraphNodeView = memo(function GraphNodeView({ id, data, selected, d
   const compactCard = !collapsed
     && (sources === undefined || sources.length === 0)
     && certainty === undefined
+    && masterySummary === undefined
     && childGraph === undefined
     && description === ''
     && data.mathPlot === undefined

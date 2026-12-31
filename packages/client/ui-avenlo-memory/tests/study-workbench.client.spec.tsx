@@ -1,0 +1,742 @@
+// @vitest-environment jsdom
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
+import {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  AVENLO_OPEN_KNOWLEDGE_EVENT,
+  AVENLO_OPEN_MEMORY_EVENT,
+  AVENLO_STUDY_PANEL_ID,
+  AVENLO_STUDY_PROMPT_EVENT,
+  type StudyOpenKnowledgeDetail,
+  type StudyOpenMemoryDetail,
+  type StudyPedagogyMode,
+  type StudySourceRef,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import type {
+  MemoryId,
+  MemoryRecord,
+  StudyWorkbenchItem,
+  StudyWorkbenchOverview,
+} from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import { MemoryRecordRow } from '../src/client/MemoryRecordRow.tsx'
+import { zh as memoryZh, type MemoryKey } from '../src/client/locales.ts'
+import { inject, mountMemoryUi } from '../src/client/mount.ts'
+import { parseLifeHeroSnapshot } from '../src/client/mount-companion-remote.ts'
+import { registerStudyWorkbenchUi } from '../src/client/study/mount-study.ts'
+import {
+  en,
+  STUDY_PANEL_ID,
+  zh,
+  type StudyWorkbenchKey,
+} from '../src/client/study/study-locales.ts'
+import {
+  StudyWorkbenchPage,
+  type StudyWorkbenchPageInjected,
+  type StudyWorkbenchPageProps,
+} from '../src/client/study/StudyWorkbenchPage.tsx'
+
+afterEach(() => {
+  vi.useRealTimers()
+  cleanup()
+})
+
+function t(key: StudyWorkbenchKey, params?: Record<string, string | number>): string {
+  let text: string = zh[key]
+  if (params !== undefined) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{${k}}`, String(v))
+    }
+  }
+  return text
+}
+
+function provideMock(ctx: Context, name: string, value: unknown): void {
+  ;(ctx.provide as (key: string, service: unknown) => void)(name, value)
+}
+
+function registerRootSlots(ctx: Context): void {
+  const register = ctx.slots.register as (options: Record<string, unknown>, component: () => null) => () => void
+  register.call(ctx.slots, {
+    name: 'root',
+    children: {
+      'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+      'conversation.composer.dock': { kind: 'list', scope: 'session' },
+      main: { kind: 'keyed', scope: 'root' },
+      'sidebar.panellist': { kind: 'list', scope: 'root' },
+      'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+    },
+  }, () => null)
+}
+
+const SAMPLE_SOURCE_REF: StudySourceRef = {
+  libraryId: 'lib-calc',
+  path: 'notes/微积分讲义.pdf',
+  title: '微积分讲义.pdf',
+  page: 12,
+  startLine: 45,
+  expectedSha256: '0123456789abcdef0123456789abcdef',
+}
+
+function makeSampleItem(
+  overrides: Partial<StudyWorkbenchItem & { readonly retentionBand: 'critical' | 'fading' | 'consolidating' | 'strong' }> = {},
+): StudyWorkbenchItem {
+  const nowIso = new Date().toISOString()
+  const item = {
+    id: 'mem-study-1' as MemoryId,
+    topic: '链式求导法则',
+    kind: 'misconception' as const,
+    mastery: 'weak',
+    text: '复合函数求导时漏乘内层导数 g\'(x)',
+    retrievability: 0.58,
+    urgency: 0.72,
+    retentionBand: 'critical' as const,
+    stabilityDays: 1.5,
+    difficulty: 6.4,
+    reps: 2,
+    lapses: 1,
+    nextReviewAt: new Date(Date.now() - 3_600_000).toISOString(),
+    updatedAt: nowIso,
+    ...overrides,
+  }
+  return item
+}
+
+function makePopulatedOverview(): StudyWorkbenchOverview {
+  const dueItem = makeSampleItem({
+    errorTag: '漏乘内层导数',
+    sourceRef: SAMPLE_SOURCE_REF,
+    retentionBand: 'critical',
+  })
+  const fadingItem = makeSampleItem({
+    id: 'mem-study-2' as MemoryId,
+    topic: '二分查找边界',
+    kind: 'mistake',
+    mastery: 'reviewing',
+    text: '左闭右开区间收缩右边界应写 right = mid 而非 mid - 1',
+    retrievability: 0.79,
+    urgency: 0.14,
+    retentionBand: 'fading',
+    stabilityDays: 6,
+    reps: 4,
+    lapses: 1,
+    nextReviewAt: new Date(Date.now() + 26 * 3_600_000).toISOString(),
+    errorTag: '边界 off-by-one',
+  })
+  const masteredItem = makeSampleItem({
+    id: 'mem-study-3' as MemoryId,
+    topic: '贝叶斯定理',
+    kind: 'reviewed_concept',
+    mastery: 'mastered',
+    text: '后验概率正比于先验与似然之积',
+    retrievability: 0.96,
+    urgency: 0,
+    retentionBand: 'strong',
+    stabilityDays: 32,
+    reps: 6,
+    lapses: 0,
+    nextReviewAt: new Date(Date.now() + 14 * 24 * 3_600_000).toISOString(),
+  })
+  return {
+    generatedAt: new Date().toISOString(),
+    counts: {
+      dueNow: 1,
+      fadingSoon: 1,
+      weakOrMisconception: 2,
+      reviewing: 1,
+      mastered: 1,
+      totalTracked: 3,
+    },
+    buckets: {
+      critical: 1,
+      fading: 1,
+      consolidating: 0,
+      strong: 1,
+    },
+    dueItems: [dueItem],
+    misconceptions: [dueItem, fadingItem],
+    topics: [
+      { topic: '链式求导法则', total: 1, dueCount: 1, avgRetrievability: 0.58, weakCount: 1, masteredCount: 0 },
+      { topic: '二分查找边界', total: 1, dueCount: 0, avgRetrievability: 0.79, weakCount: 1, masteredCount: 0 },
+      { topic: '贝叶斯定理', total: 1, dueCount: 0, avgRetrievability: 0.96, weakCount: 0, masteredCount: 1 },
+    ],
+    allItems: [dueItem, fadingItem, masteredItem],
+  }
+}
+
+function makeEmptyOverview(): StudyWorkbenchOverview {
+  return {
+    generatedAt: new Date().toISOString(),
+    counts: {
+      dueNow: 0,
+      fadingSoon: 0,
+      weakOrMisconception: 0,
+      reviewing: 0,
+      mastered: 0,
+      totalTracked: 0,
+    },
+    buckets: { critical: 0, fading: 0, consolidating: 0, strong: 0 },
+    dueItems: [],
+    misconceptions: [],
+    topics: [],
+    allItems: [],
+  }
+}
+
+function makeBasePageProps(overrides: Partial<StudyWorkbenchPageProps> = {}): StudyWorkbenchPageProps {
+  return {
+    t,
+    available: true,
+    loadOverview: vi.fn(async () => makePopulatedOverview()),
+    getStudyMode: vi.fn(async (): Promise<StudyPedagogyMode> => 'gentle-scaffold'),
+    setStudyMode: vi.fn(async () => undefined),
+    recordReview: vi.fn(async () => ({ promotedToMastered: false })),
+    enqueueEscapeHatch: vi.fn(async () => ({
+      recordId: 'mem-study-1' as MemoryId,
+      nextReviewAt: new Date(Date.now() + 24 * 3_600_000).toISOString(),
+      retrievability: 0.8,
+      created: false,
+    })),
+    openKnowledgeSource: vi.fn(() => true),
+    openGraphFile: vi.fn(async () => true),
+    startStudyPrompt: vi.fn(async () => true),
+    subscribeChanges: vi.fn(),
+    ...overrides,
+  } as StudyWorkbenchPageProps
+}
+
+describe('registerStudyWorkbenchUi', () => {
+  it('registers sidebar.panellist (order 22) and main slot, dispatches exact knowledge source anchors, and cleans up on dispose', async () => {
+    const ctx = new Context()
+    try {
+      provideMock(ctx, 'locale', new LocaleRuntime(ctx))
+      await ctx.plugin(SlotRegistry)
+      registerRootSlots(ctx)
+
+      const getOwnerStudyOverview = vi.fn(async () => ({ ok: true as const, value: makePopulatedOverview() }))
+      const setStudyMode = vi.fn(async () => ({ ok: true as const, value: undefined }))
+      const getStudyMode = vi.fn(async () => ({ ok: true as const, value: 'gentle-scaffold' as StudyPedagogyMode }))
+      const selectPanel = vi.fn()
+      provideMock(ctx, 'remote:avenloMemory', { getOwnerStudyOverview })
+      provideMock(ctx, 'remote:avenloCompanion', { getStudyMode, setStudyMode })
+      provideMock(ctx, 'layout', { selectPanel })
+
+      const fiber = ctx.plugin({
+        inject: ['slots', 'locale'],
+        apply: (inner) => { registerStudyWorkbenchUi(inner) },
+      })
+      await fiber
+
+      const navEntry = ctx.slots.entriesOfSlot('sidebar.panellist')
+        .find(entry => entry.options.id === AVENLO_STUDY_PANEL_ID)
+      assert(navEntry !== undefined)
+      expect(navEntry.options.order).toBe(22)
+      const labelValue = typeof navEntry.options.label === 'function' ? navEntry.options.label() : navEntry.options.label
+      expect([zh.navigationLabel, en.navigationLabel]).toContain(labelValue)
+
+      const mainEntry = ctx.slots.entriesOfSlot('main')
+        .find(entry => entry.options.key === STUDY_PANEL_ID)
+      assert(mainEntry !== undefined && mainEntry.inject !== undefined)
+
+      const rawInjected: unknown = Reflect.apply(mainEntry.inject, undefined, [])
+      const isInjected = (value: unknown): value is StudyWorkbenchPageInjected => (
+        typeof value === 'object' && value !== null
+        && typeof Reflect.get(value, 'loadOverview') === 'function'
+        && typeof Reflect.get(value, 'openKnowledgeSource') === 'function'
+      )
+      assert(isInjected(rawInjected))
+      const injected = rawInjected
+      expect(injected.available).toBe(true)
+
+      // Unhandled knowledge deep-link returns false instead of unconditional true
+      expect(injected.openKnowledgeSource(SAMPLE_SOURCE_REF, '链式求导法则')).toBe(false)
+
+      const capturedDetails: StudyOpenKnowledgeDetail[] = []
+      const onOpenKnowledge = (event: Event): void => {
+        event.preventDefault()
+        capturedDetails.push((event as CustomEvent<StudyOpenKnowledgeDetail>).detail)
+      }
+      window.addEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge)
+      try {
+        expect(injected.openKnowledgeSource(SAMPLE_SOURCE_REF, '链式求导法则')).toBe(true)
+      } finally {
+        window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge)
+      }
+
+      const memoryEvents: StudyOpenMemoryDetail[] = []
+      const onOpenMemory = (event: Event): void => {
+        memoryEvents.push((event as CustomEvent<StudyOpenMemoryDetail>).detail)
+      }
+      window.addEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory)
+      try {
+        expect(injected.openMemoryBook?.('链式求导法则')).toBe(true)
+      } finally {
+        window.removeEventListener(AVENLO_OPEN_MEMORY_EVENT, onOpenMemory)
+      }
+      expect(selectPanel).toHaveBeenCalledWith('avenlo-companion')
+      expect(memoryEvents).toEqual([{ open: true, domain: 'study', query: '链式求导法则' }])
+
+      expect(capturedDetails).toHaveLength(1)
+      expect(capturedDetails[0]).toMatchObject({
+        open: true,
+        libraryId: 'lib-calc',
+        path: 'notes/微积分讲义.pdf',
+        page: 12,
+        startLine: 45,
+        expectedSha256: '0123456789abcdef0123456789abcdef',
+      })
+
+      await fiber.dispose()
+      expect(ctx.slots.entriesOfSlot('sidebar.panellist').some(e => e.options.id === AVENLO_STUDY_PANEL_ID)).toBe(false)
+      expect(ctx.slots.entriesOfSlot('main').some(e => e.options.key === STUDY_PANEL_ID)).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('StudyWorkbenchPage', () => {
+  it('renders empty state with 3 quick-start prompts and triggers startStudyPrompt on click', async () => {
+    const startStudyPrompt = vi.fn(async () => true)
+    render(
+      <StudyWorkbenchPage
+        {...makeBasePageProps({
+          loadOverview: vi.fn(async () => makeEmptyOverview()),
+          startStudyPrompt,
+        })}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(zh.emptyTitle)).toBeTruthy()
+    })
+    expect(screen.getByText(zh.emptyCardPdfTitle)).toBeTruthy()
+    expect(screen.getByText(zh.emptyCardSandboxTitle)).toBeTruthy()
+    expect(screen.getByText(zh.emptyCardMistakeTitle)).toBeTruthy()
+
+    fireEvent.click(screen.getByText(zh.emptyCardSandboxTitle))
+    await waitFor(() => {
+      expect(startStudyPrompt).toHaveBeenCalledWith({ prompt: zh.promptQuickSandbox })
+    })
+  })
+
+  it('renders 4 KPIs, 4 retention buckets, switches studyMode, runs StudyReviewModal rating, and dispatches exact knowledge & memory links', async () => {
+    const setStudyMode = vi.fn(async () => undefined)
+    const recordReview = vi.fn(async () => ({ promotedToMastered: true }))
+    const openMemoryBook = vi.fn(() => true)
+    const dispatchedKnowledge: StudyOpenKnowledgeDetail[] = []
+    const openKnowledgeSource = vi.fn((ref: StudySourceRef, fallbackQuery?: string) => {
+      const resolvedQuery = fallbackQuery ?? ref.path
+      const detail: StudyOpenKnowledgeDetail = {
+        open: true,
+        ...(resolvedQuery === undefined ? {} : { query: resolvedQuery }),
+        ...(ref.libraryId === undefined ? {} : { libraryId: ref.libraryId }),
+        ...(ref.path === undefined ? {} : { path: ref.path }),
+        ...(ref.title === undefined ? {} : { title: ref.title }),
+        ...(ref.page === undefined ? {} : { page: ref.page }),
+        ...(ref.startLine === undefined ? {} : { startLine: ref.startLine }),
+        ...(ref.expectedSha256 === undefined ? {} : { expectedSha256: ref.expectedSha256 }),
+      }
+      const event = new CustomEvent(AVENLO_OPEN_KNOWLEDGE_EVENT, { detail, cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    })
+    const onKnowledge = (event: Event): void => {
+      event.preventDefault()
+      dispatchedKnowledge.push((event as CustomEvent<StudyOpenKnowledgeDetail>).detail)
+    }
+    window.addEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onKnowledge)
+
+    try {
+      render(
+        <StudyWorkbenchPage
+          {...makeBasePageProps({
+            setStudyMode,
+            recordReview,
+            openKnowledgeSource,
+            openMemoryBook,
+          })}
+        />,
+      )
+
+      await waitFor(() => {
+        expect(screen.getAllByText(zh.kpiDueNow).length).toBeGreaterThanOrEqual(1)
+        expect(screen.getByText('链式求导法则')).toBeTruthy()
+      })
+
+      // Option 2A honest Feynman label and half-width parens review button
+      expect(screen.getByRole('button', { name: zh.voiceFeynmanBtn }).textContent).toBe('发起费曼复述（对话）')
+      expect(screen.getByRole('button', { name: t('startTodayReview', { count: 1 }) }).textContent).toBe('开始今日复测 (1)')
+
+      // 4 KPI labels & 4 retention buckets rendered with text labels (WCAG 1.4.1).
+      expect(screen.getAllByText(zh.kpiFadingSoon).length).toBeGreaterThanOrEqual(1)
+      expect(screen.getByText(zh.kpiMisconceptions)).toBeTruthy()
+      expect(screen.getByText(zh.kpiMastered)).toBeTruthy()
+      expect(screen.getAllByText(zh.bucketCritical).length).toBeGreaterThan(0)
+      expect(screen.getAllByText(zh.bucketFading).length).toBeGreaterThan(0)
+      expect(screen.getByText(zh.bucketConsolidating)).toBeTruthy()
+      expect(screen.getByText(zh.bucketStrong)).toBeTruthy()
+      expect(screen.getByRole('img').getAttribute('aria-label')).toContain('1 项 (33%)')
+
+      // Tab and tabpanel are programmatically linked.
+      const dueTab = screen.getByRole('tab', { name: /今日待复习/u })
+      const panel = screen.getByRole('tabpanel')
+      expect(dueTab.getAttribute('aria-controls')).toBe(panel.id)
+      expect(panel.getAttribute('aria-labelledby')).toBe(dueTab.id)
+
+      // Switch pedagogy mode -> calls setStudyMode('strict-socratic', AbortSignal) without disabling radio.
+      const strictRadio = screen.getByRole('radio', { name: zh.studyModeStrict })
+      fireEvent.click(strictRadio)
+      await waitFor(() => {
+        expect(setStudyMode).toHaveBeenCalledWith('strict-socratic', expect.any(AbortSignal))
+      })
+
+      // Memory Book header & per-card links.
+      fireEvent.click(screen.getByRole('button', { name: zh.openMemoryBook }))
+      expect(openMemoryBook).toHaveBeenCalledWith()
+      fireEvent.click(screen.getByRole('button', { name: t('openMemoryBookCardAria', { topic: '链式求导法则' }) }))
+      expect(openMemoryBook).toHaveBeenCalledWith('链式求导法则')
+
+      // Clicking clickable source badge dispatches AVENLO_OPEN_KNOWLEDGE_EVENT with exact fields.
+      const sourceBtn = screen.getByRole('button', { name: /微积分讲义\.pdf P\.12/u })
+      fireEvent.click(sourceBtn)
+      expect(dispatchedKnowledge).toHaveLength(1)
+      expect(dispatchedKnowledge[0]).toMatchObject({
+        libraryId: 'lib-calc',
+        path: 'notes/微积分讲义.pdf',
+        page: 12,
+        startLine: 45,
+        expectedSha256: '0123456789abcdef0123456789abcdef',
+      })
+      await waitFor(() => {
+        expect(document.body.querySelector('[data-avenlo-study-toast]')?.textContent).toContain('已定位原文')
+      })
+
+      // Open Misconceptions tab and verify grouping by errorTag.
+      fireEvent.click(screen.getByRole('tab', { name: /错因本/u }))
+      expect(screen.getByRole('heading', { name: '漏乘内层导数' })).toBeTruthy()
+      expect(screen.getByRole('heading', { name: '边界 off-by-one' })).toBeTruthy()
+
+      // Launch StudyReviewModal from primary CTA, reveal answer, and submit Good (3).
+      fireEvent.click(screen.getByRole('button', { name: t('startTodayReview', { count: 1 }) }))
+      const revealBtn = await screen.findByRole('button', { name: zh.studyReviewRevealBtn })
+      fireEvent.click(revealBtn)
+      const goodBtn = await screen.findByRole('button', { name: zh.studyReviewRateGood })
+      fireEvent.click(goodBtn)
+
+      await waitFor(() => {
+        expect(recordReview).toHaveBeenCalledWith('mem-study-1', 3, expect.any(AbortSignal))
+      })
+      await screen.findByText(zh.studyReviewCompleteTitle)
+    } finally {
+      window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onKnowledge)
+    }
+  })
+
+  it('uses neutral tone when mastered count is 0 and shows honest fallback toast when source preview is unhandled', async () => {
+    const overview = makePopulatedOverview()
+    const zeroMasteredOverview: StudyWorkbenchOverview = {
+      ...overview,
+      counts: { ...overview.counts, mastered: 0 },
+    }
+    render(
+      <StudyWorkbenchPage
+        {...makeBasePageProps({
+          loadOverview: vi.fn(async () => zeroMasteredOverview),
+          openKnowledgeSource: vi.fn(() => false),
+        })}
+      />,
+    )
+    await waitFor(() => {
+      expect(screen.getByText('链式求导法则')).toBeTruthy()
+    })
+    const kpiValues = document.body.querySelectorAll('[data-avenlo-study-kpis] strong')
+    expect(kpiValues[3]?.getAttribute('data-tone')).toBe('neutral')
+
+    fireEvent.click(screen.getByRole('button', { name: /微积分讲义\.pdf P\.12/u }))
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-avenlo-study-toast]')?.textContent).toContain('当前无法直接预览')
+    })
+  })
+
+  it('shows FSRS rating controls, errorTag, source anchor, and Study Workbench link on misconception/reviewed_concept MemoryRecordRow items', () => {
+    const openStudyWorkbench = vi.fn(() => true)
+    const recordStudyReview = vi.fn(async () => ({ promotedToMastered: false }))
+    const memT = (key: string, params?: Record<string, unknown>): string => {
+      let text: string = key in memoryZh ? memoryZh[key as MemoryKey] : key
+      if (params !== undefined) {
+        for (const [k, v] of Object.entries(params)) text = text.replaceAll(`{${k}}`, String(v))
+      }
+      return text
+    }
+    const record: MemoryRecord = {
+      id: 'mem-misc-1' as MemoryId,
+      factId: 'mem-misc-1' as MemoryId,
+      category: 'user_fact',
+      domain: 'study',
+      kind: 'misconception',
+      topic: 'Softmax 数值稳定',
+      mastery: 'weak',
+      errorTag: '指数溢出',
+      sourceRef: SAMPLE_SOURCE_REF,
+      text: '直接计算 exp(z) 容易上溢',
+      scope: { kind: 'global' },
+      status: 'active',
+      approvedBy: 'owner',
+      createdAt: new Date().toISOString(),
+      lastUsedAt: new Date().toISOString(),
+      useCount: 1,
+      source: { kind: 'owner-ui', operationId: 'test', detail: 'test', nature: 'reported' },
+    }
+    render(
+      <ul>
+        <MemoryRecordRow
+          record={record}
+          ready
+          draft={undefined}
+          t={memT}
+          correct={vi.fn(async () => ({}))}
+          forget={vi.fn(async () => ({}))}
+          changeScope={vi.fn(async () => ({}))}
+          perform={vi.fn(async () => undefined)}
+          recordStudyReview={recordStudyReview}
+          openStudyWorkbench={openStudyWorkbench}
+        />
+      </ul>,
+    )
+    expect(screen.getByRole('group', { name: memoryZh.studyReviewLabel })).toBeTruthy()
+    expect(document.body.querySelector('[data-avenlo-record-error-tag]')?.textContent).toContain('指数溢出')
+    expect(document.body.querySelector('[data-avenlo-study-source]')?.textContent).toContain('微积分讲义.pdf P.12')
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-record-open-study]')!)
+    expect(openStudyWorkbench).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps StudyWorkbench.module.css free of oklch, backdrop-filter, transition:all, and keeps zh/en key parity', () => {
+    expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
+    const cssText = readFileSync(
+      resolve(process.cwd(), 'packages/client/ui-avenlo-memory/src/client/study/StudyWorkbench.module.css'),
+      'utf8',
+    )
+    expect(cssText).not.toContain('in oklch')
+    expect(cssText).not.toContain('backdrop-filter')
+    expect(cssText).not.toContain('transition: all')
+    expect(cssText).not.toContain('11.5px')
+    expect(cssText).toContain('color-mix(in srgb,')
+    expect(cssText).toContain('env(safe-area-inset-bottom')
+    expect(cssText).toContain('min-height: 40px')
+    expect(cssText).toContain('@media (forced-colors: active)')
+    expect(cssText).toContain('@media (prefers-reduced-motion: reduce)')
+    expect(cssText).toContain('tabular-nums')
+  })
+})
+
+describe('mount.ts study reaction & prompt bridges + hero snapshot parsing', () => {
+  async function createMountFixture(withAnchoredCompanion = true) {
+    const ctx = new Context()
+    const recordLearningSignal = vi.fn(async () => ({ ok: true as const, value: { recorded: true } }))
+    const recordLearningSignalWithAnchor = vi.fn(async () => ({ ok: true as const, value: { recorded: true } }))
+    const recordExplainReaction = vi.fn(async () => ({ ok: true as const, value: { updatedRecordId: 'mem-1', queuedCue: false } }))
+
+    class MockRemote extends Service {
+      constructor() { super(ctx, 'remote') }
+      async $mount() { return async () => {} }
+    }
+    new MockRemote()
+
+    provideMock(ctx, 'remote:avenloMemory', {
+      review: vi.fn(),
+      overview: vi.fn(),
+      ownerOverview: vi.fn(),
+      prepareOwner: vi.fn(),
+      commitOwner: vi.fn(),
+      cancelOwner: vi.fn(),
+      requestReview: vi.fn(),
+      recordExplainReaction,
+    })
+    provideMock(
+      ctx,
+      'remote:avenloCompanion',
+      withAnchoredCompanion
+        ? { persona: vi.fn(), recordLearningSignal, recordLearningSignalWithAnchor }
+        : { persona: vi.fn(), recordLearningSignal },
+    )
+    provideMock(ctx, 'locale', new LocaleRuntime(ctx))
+    class MockResources extends Service {
+      constructor() { super(ctx, 'resources') }
+      register = vi.fn(() => vi.fn())
+    }
+    new MockResources()
+    const selectPanel = vi.fn()
+    const openSession = vi.fn()
+    const requestDraftInitialization = vi.fn(() => 'applied')
+    const focus = vi.fn()
+    const binding = { ctx: { id: 'sess-ctx' } }
+    provideMock(ctx, 'layout', { selectPanel })
+    provideMock(ctx, 'uiWorkspace', { openSession })
+    provideMock(ctx, 'conversation', {
+      input: { requestDraftInitialization, for: () => ({ focus }) },
+    })
+    provideMock(ctx, 'sessions', {
+      list: {
+        getSnapshot: () => ({
+          byId: {
+            'study-root-1': { id: 'study-root-1', updatedAt: 100, retainedBy: { mainView: 1 } },
+          },
+        }),
+        subscribe: () => () => {},
+      },
+      using: vi.fn(async (_id: string, _opts: unknown, fn: (ref: { binding: typeof binding }) => unknown) => fn({ binding })),
+    })
+    await ctx.plugin(SlotRegistry)
+    registerRootSlots(ctx)
+
+    const contributions: TypertRemoteContribution[] = [
+      { package: '@deepseek-ai/dsh-avenlo-memory', descriptors: [] },
+      { package: '@deepseek-ai/dsh-avenlo-companion', descriptors: [] },
+    ]
+    return {
+      ctx,
+      contributions,
+      recordLearningSignal,
+      recordLearningSignalWithAnchor,
+      recordExplainReaction,
+      selectPanel,
+      openSession,
+      requestDraftInitialization,
+    }
+  }
+
+  it('forwards anchored avenlo-explain:reaction to recordLearningSignalWithAnchor and structured payload to recordExplainReaction', async () => {
+    const f = await createMountFixture(true)
+    try {
+      const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, f.contributions) })
+      await fiber
+
+      window.dispatchEvent(new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, {
+        detail: {
+          sessionId: 'study-root-1',
+          callId: 'call-study-1',
+          kind: 'explored',
+          topic: '贝叶斯更新',
+          title: '贝叶斯直觉实验台',
+          detail: '混淆了先验与似然',
+          conceptId: 'mem-study-1',
+          outcome: 'wrong',
+          errorTag: '先验与似然倒置',
+          escapeHatch: true,
+          graphFilePath: 'study/probability.graph.json',
+          sourceRef: SAMPLE_SOURCE_REF,
+        },
+      }))
+
+      expect(f.recordLearningSignalWithAnchor).toHaveBeenCalledTimes(1)
+      expect(f.recordLearningSignalWithAnchor).toHaveBeenCalledWith(
+        'study-root-1',
+        'explored',
+        '贝叶斯更新',
+        '贝叶斯直觉实验台',
+        '混淆了先验与似然',
+        {
+          graphFilePath: 'study/probability.graph.json',
+          sourceRef: SAMPLE_SOURCE_REF,
+        },
+        expect.any(AbortSignal),
+      )
+      expect(f.recordLearningSignal).not.toHaveBeenCalled()
+
+      expect(f.recordExplainReaction).toHaveBeenCalledTimes(1)
+      expect(f.recordExplainReaction).toHaveBeenCalledWith(
+        'study-root-1',
+        {
+          kind: 'explored',
+          topic: '贝叶斯更新',
+          title: '贝叶斯直觉实验台',
+          detail: '混淆了先验与似然',
+          conceptId: 'mem-study-1',
+          outcome: 'wrong',
+          errorTag: '先验与似然倒置',
+          escapeHatch: true,
+          graphFilePath: 'study/probability.graph.json',
+          sourceRef: SAMPLE_SOURCE_REF,
+        },
+        expect.any(AbortSignal),
+      )
+
+      // AVENLO_STUDY_PROMPT_EVENT prefills the active root session composer and returns to Conversation.
+      window.dispatchEvent(new CustomEvent(AVENLO_STUDY_PROMPT_EVENT, {
+        detail: { prompt: '帮我出一道链式求导变式题' },
+      }))
+      await waitFor(() => {
+        expect(f.requestDraftInitialization).toHaveBeenCalledWith(
+          expect.objectContaining({ ctx: { id: 'sess-ctx' } }),
+          { prompt: '帮我出一道链式求导变式题', whenDraftExists: 'append' },
+        )
+        expect(f.openSession).toHaveBeenCalledWith('study-root-1')
+        expect(f.selectPanel).toHaveBeenCalledWith(null)
+      })
+
+      await fiber.dispose()
+    } finally {
+      await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('falls back to recordLearningSignal on older hosts lacking recordLearningSignalWithAnchor', async () => {
+    const f = await createMountFixture(false)
+    try {
+      const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, f.contributions) })
+      await fiber
+
+      window.dispatchEvent(new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, {
+        detail: {
+          sessionId: 'study-root-1',
+          callId: 'call-legacy-1',
+          kind: 'confused',
+          topic: '动态规划状态转移',
+          sourceRef: SAMPLE_SOURCE_REF,
+        },
+      }))
+
+      expect(f.recordLearningSignal).toHaveBeenCalledTimes(1)
+      expect(f.recordExplainReaction).toHaveBeenCalledTimes(1)
+      await fiber.dispose()
+    } finally {
+      await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('parses optional studyMode and sanitized sourceRef inside parseLifeHeroSnapshot', () => {
+    const snapshot = parseLifeHeroSnapshot({
+      name: '小满',
+      silent: false,
+      moodLabel: '平静',
+      studyMode: 'strict-socratic',
+      recentLearningHighlights: [
+        {
+          topic: '链式求导法则',
+          kind: 'confused',
+          at: 1700000000000,
+          sourceRef: {
+            libraryId: 'lib-calc',
+            path: 'notes/微积分讲义.pdf',
+            page: 12,
+            expectedSha256: '0123456789abcdef0123456789abcdef',
+          },
+        },
+      ],
+    })
+    expect(snapshot.studyMode).toBe('strict-socratic')
+    expect(snapshot.recentLearningHighlights?.[0]?.sourceRef).toEqual({
+      libraryId: 'lib-calc',
+      path: 'notes/微积分讲义.pdf',
+      page: 12,
+      expectedSha256: '0123456789abcdef0123456789abcdef',
+    })
+  })
+})

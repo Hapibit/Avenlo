@@ -958,12 +958,13 @@ export class ProactiveEngine {
       if (this.allRootsIdle() && hour >= 1 && hour < 5 && settings.enabled && canTriggerTierB && this.canEmitTierB('late-night-anger', nowMs, settings)) {
         const prevLastAnyEmitAt = this.lastAnyEmitAt
         void this.triggerTierB('late-night-anger', rootAgent, nowMs, settings).then((outcome) => {
-          if (outcome === 'emitted' || this.disposed) return
+          const atMs = Math.max(nowMs, this.now())
+          if (outcome === 'emitted' || outcome === 'aborted' || this.disposed || !this.allRootsIdle() || this.isFocusBlocked(atMs)) return
           const freshSettings = this.effectiveSettings()
           if (freshSettings.vibePreset === 'focus-silent' || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return
           const livePulse = this.readDesktopPulse() ?? pulse
           if ((livePulse.enabled && livePulse.paused) || this.readCompanionSnapshot()?.userSleeping === true) return
-          emitOrDeferLateNightGrind(Math.max(nowMs, this.now()), freshSettings, livePulse, prevLastAnyEmitAt)
+          emitOrDeferLateNightGrind(atMs, freshSettings, livePulse, prevLastAnyEmitAt)
         }, (error: unknown) => {
           console.warn('pet: proactive late-night tier-b failed:', error instanceof Error ? error.message : String(error))
         })

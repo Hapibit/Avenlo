@@ -5,6 +5,13 @@
 import type { Rect } from './types.ts'
 
 export const PET_VIDEO_ASPECT = 16 / 9
+/** 16:9 视频画面内的默认身体命中区比例（与 `pet-document-layout.ts` `bodyHitRect` 对齐：200/640 × 50/360 起，240/640 × 285/360 宽高）。 */
+export const BODY_HIT_INSETS = {
+  left: 200 / 640,
+  width: 240 / 640,
+  top: 50 / 360,
+  height: 285 / 360,
+} as const
 export const WORK_AREA_SEAM_TOLERANCE = 2
 export const VIEWPORT_HORIZONTAL_MARGIN = 700
 export const VIEWPORT_VERTICAL_MARGIN = 480

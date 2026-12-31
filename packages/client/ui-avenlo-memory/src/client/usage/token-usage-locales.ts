@@ -9,8 +9,8 @@ export const TOKEN_USAGE_PANEL_ID = 'avenlo-token-usage' as MainPanelId
 
 /** Simplified Chinese copy table (all UI strings live here for `verify-client-ui-i18n`). */
 export const zh = {
-  navigationLabel: 'Token 用量',
-  pageTitle: 'Token 用量',
+  navigationLabel: '对话用量',
+  pageTitle: '对话用量',
   rangeLabel: '统计周期',
   range90: '近 90 天',
   range180: '近 180 天',
@@ -122,8 +122,8 @@ export const zh = {
 
 /** English copy table (exact key parity with `zh`). */
 export const en: Record<keyof typeof zh, string> = {
-  navigationLabel: 'Token Usage',
-  pageTitle: 'Token Usage',
+  navigationLabel: 'Usage',
+  pageTitle: 'Usage',
   rangeLabel: 'Time range',
   range90: '90 days',
   range180: '180 days',

@@ -16,18 +16,9 @@ import {
 } from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
 import {
-  assertIntBounds,
-  clampBoundsToArea,
-  clampBoundsToWorkAreaUnion,
-  collectActiveWorkAreas,
-  computeCursorGaze,
-  computeEffectiveBounds,
-  computeViewportForBounds,
-  constrainPetBounds,
-  evaluateViewportKeep,
-  rectContainsPoint,
-  rectsEqualArea,
-  resolveTargetWorkArea,
+  assertIntBounds, BODY_HIT_INSETS, bodyVerticalInset, clampBoundsToArea, clampBoundsToWorkAreaUnion,
+  collectActiveWorkAreas, computeCursorGaze, computeEffectiveBounds, computeViewportForBounds,
+  constrainPetBounds, evaluateViewportKeep, rectContainsPoint, rectsEqualArea, resolveTargetWorkArea,
   VIEWPORT_DPI_TOLERANCE,
 } from './client/pet-motion/work-area.ts'
 
@@ -105,14 +96,10 @@ export interface PetWindowHandle {
 }
 
 /**
- * 身体命中区与 `pet.css` 的 `.pet-body` 保持一致：
- * left/right 24%、top 8%、bottom 10%。兜底只覆盖真正可点击的身体区域，
+ * 身体命中区兜底与 `pet-document-layout.ts` 的 `bodyHitRect` 共享 `BODY_HIT_INSETS`
+ * （16:9 视频内 200/640 × 50/360 起，240/640 × 285/360 宽高）。
  * 透明边距继续穿透，避免与渲染端 pointerenter/pointerleave 状态来回打架。
  */
-const BODY_LEFT = 0.24
-const BODY_RIGHT = 0.76
-const BODY_TOP = 0.08
-const BODY_BOTTOM = 0.9
 const EXTERNAL_DRAG_MAGNET_MARGIN = 20
 const EXTERNAL_DRAG_LEASE_MS = 1000
 const POINTER_INTERVAL_MS = 60
@@ -122,6 +109,8 @@ const TOPMOST_REASSERT_MS = 5000
 const WINDOW_SUPERVISOR_POLL_MS = 250
 const DRAG_WATCHDOG_INTERVAL_MS = 150
 const DRAG_WATCHDOG_RELEASE_TICKS = 2
+/** Hard inactivity ceiling (ms) when native drag-button probing is unavailable (macOS/Linux or missing koffi). */
+const DRAG_WATCHDOG_UNKNOWN_MAX_IDLE_MS = 4_000
 const POINTER_TICK_WARN_THROTTLE_MS = 30_000
 
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
@@ -475,10 +464,16 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     const localY = cursor.y - viewport.y
     const hasRegions = inputState.body !== undefined || inputState.rects !== undefined
     const hasBody = !hasRegions || inputState.body !== undefined
-    const bodyLeft = inputState.body !== undefined ? inputState.body.x : bounds.x + bounds.width * BODY_LEFT
-    const bodyRight = inputState.body !== undefined ? inputState.body.x + inputState.body.width : bounds.x + bounds.width * BODY_RIGHT
-    const bodyTop = inputState.body !== undefined ? inputState.body.y : bounds.y + bounds.height * BODY_TOP
-    const bodyBottom = inputState.body !== undefined ? inputState.body.y + inputState.body.height : bounds.y + bounds.height * BODY_BOTTOM
+    const videoOffsetY = bodyVerticalInset(bounds.width, bounds.height)
+    const videoHeight = Math.max(1, bounds.height - videoOffsetY * 2)
+    const bodyLeft = inputState.body !== undefined ? inputState.body.x : bounds.x + bounds.width * BODY_HIT_INSETS.left
+    const bodyRight = inputState.body !== undefined
+      ? inputState.body.x + inputState.body.width
+      : bounds.x + bounds.width * (BODY_HIT_INSETS.left + BODY_HIT_INSETS.width)
+    const bodyTop = inputState.body !== undefined ? inputState.body.y : bounds.y + videoOffsetY + videoHeight * BODY_HIT_INSETS.top
+    const bodyBottom = inputState.body !== undefined
+      ? inputState.body.y + inputState.body.height
+      : bounds.y + videoOffsetY + videoHeight * (BODY_HIT_INSETS.top + BODY_HIT_INSETS.height)
     const probeX = inputState.body !== undefined ? localX : cursor.x
     const probeY = inputState.body !== undefined ? localY : cursor.y
     const bodyHit = hasBody && probeX >= bodyLeft && probeX < bodyRight && probeY >= bodyTop && probeY < bodyBottom
@@ -544,6 +539,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   }
   let dragWatchdogTimer: ReturnType<typeof setInterval> | undefined
   let dragReleasedTicks = 0
+  let lastDragActivityAt = 0
   const stopDragWatchdog = (): void => {
     dragReleasedTicks = 0
     if (dragWatchdogTimer === undefined) return
@@ -554,12 +550,18 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const startDragWatchdog = (): void => {
     if (dragWatchdogTimer !== undefined || !alive()) return
     dragReleasedTicks = 0
+    lastDragActivityAt = Date.now()
     const timer = setInterval(() => {
       if (!alive() || !inputState.dragging) { stopDragWatchdog(); return }
       const down = readExternalDragButtonDown()
-      if (down !== false) { dragReleasedTicks = 0; return }
-      dragReleasedTicks += 1
-      if (dragReleasedTicks < DRAG_WATCHDOG_RELEASE_TICKS) return
+      if (down === true) { dragReleasedTicks = 0; return }
+      if (down === undefined) {
+        dragReleasedTicks = 0
+        if (Date.now() - lastDragActivityAt < DRAG_WATCHDOG_UNKNOWN_MAX_IDLE_MS) return
+      } else {
+        dragReleasedTicks += 1
+        if (dragReleasedTicks < DRAG_WATCHDOG_RELEASE_TICKS) return
+      }
       stopDragWatchdog()
       inputState = { ...inputState, dragging: false, interactive: false }
       inputSyncRevision += 1
@@ -595,11 +597,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const preventNavigation = (event: { preventDefault(): void }): void => { event.preventDefault() }
   const petContents = window.webContents
   const onShow = (): void => { invalidateViewport(); syncPointerSchedule() }
-  const onRestore = (): void => {
-    invalidateViewport()
-    syncPointerSchedule()
-    syncInput()
-  }
+  const onRestore = (): void => { invalidateViewport(); syncPointerSchedule(); syncInput() }
 
   const cleanup = (): void => {
     if (disposed) return
@@ -726,14 +724,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     ready,
     show: () => runWindowAction(() => { wantsVisible = true; showIfReady() }),
     hide: () => runWindowAction(() => { wantsVisible = false; window.hide() }),
-    close: () => runWindowAction(() => {
-      allowNativeClose = true
-      try { window.close() } finally { allowNativeClose = false }
-    }),
-    destroy: () => runWindowAction(() => {
-      allowNativeClose = true
-      try { window.destroy() } finally { allowNativeClose = false }
-    }),
+    close: () => runWindowAction(() => { allowNativeClose = true; try { window.close() } finally { allowNativeClose = false } }),
+    destroy: () => runWindowAction(() => { allowNativeClose = true; try { window.destroy() } finally { allowNativeClose = false } }),
     dispose: () => {
       if (disposed) return
       cleanup()
@@ -742,6 +734,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     setBounds: (nextBounds) => {
       if (!alive()) return false
       assertIntBounds(nextBounds)
+      if (inputState.dragging) lastDragActivityAt = Date.now()
       if (lockScreen) {
         const lockedArea = resolveTargetWorkArea(bounds, screen)
         const effective = computeEffectiveBounds(nextBounds, sizePercent, screen, lockedArea)
@@ -791,8 +784,17 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       if (fullscreenSuppressed === suppressed) return true
       fullscreenSuppressed = suppressed
       if (suppressed) {
+        stopDragWatchdog()
+        if (inputState.dragging) {
+          inputState = { ...inputState, dragging: false, interactive: false }
+          inputSyncRevision += 1
+          options.onDragCancel?.()
+        }
+        externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
+        lastCursorScreen = undefined; lastEmittedGaze = undefined
         cancelOverlay()
         if (typeof window.setAlwaysOnTop === 'function') window.setAlwaysOnTop(false)
+        applyInput(false)
         syncPointerSchedule()
       } else {
         inputSyncRevision += 1
@@ -870,8 +872,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         || (state.panelOpen === true) !== wasPanel
       inputState = { ...state }
       inputSyncRevision += 1
-      if (state.dragging && !inputSuppressed()) startDragWatchdog()
-      else stopDragWatchdog()
+      if (state.dragging && !inputSuppressed()) {
+        lastDragActivityAt = Date.now()
+        startDragWatchdog()
+      } else stopDragWatchdog()
       if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = 'none' }
       else if ((state.panelOpen === true) !== wasPanel) { overlayCancelled = 'none' }
       if (supervisorStateChanged) syncWindowSupervisor(true)

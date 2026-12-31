@@ -1,5 +1,5 @@
 import type * as React from 'react'
-import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isLiveFailureKind } from '../kinds.js'
@@ -122,9 +122,24 @@ export function LiveChip({
   const retryingSessionRef = useRef<LiveChipSession | null>(null)
   const startingSessionRef = useRef<LiveChipSession | null>(null)
 
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [hostHandlesHangUp, setHostHandlesHangUp] = useState(false)
   const active = state.phase !== 'idle'
   const isSkydiveSessionCall = active && !isConversationCallOwner(live.callOwner)
   const skydiveLocked = isSkydiveSessionCall || (!active && globalSkydiveActive)
+  useLayoutEffect(() => {
+    const seat = rootRef.current?.closest('[data-voice-seat]')
+    if (seat == null) {
+      setHostHandlesHangUp(false)
+      return
+    }
+    const sync = (): void => { setHostHandlesHangUp(seat.hasAttribute('data-primary-hangs-up')) }
+    sync()
+    if (typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(sync)
+    observer.observe(seat, { attributes: true, attributeFilter: ['data-primary-hangs-up'] })
+    return () => { observer.disconnect() }
+  }, [skydiveLocked])
   const errorVisible = state.errorOwner === undefined || isConversationCallOwner(state.errorOwner)
   const label = t(active ? 'chip.ariaActive' : 'chip.aria')
   const baseError = !isSkydiveSessionCall && errorVisible && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
@@ -218,32 +233,40 @@ export function LiveChip({
     )
   }
   return (
-    <div className={css.root} data-live-voice-chip="">
+    <div ref={rootRef} className={css.root} data-live-voice-chip="">
       <Tooltip label={tooltip} side="top" portal>
-        <button
-          type="button"
-          className={css.trigger}
-          data-live={active ? '' : undefined}
-          data-live-voice-trigger={active ? sessionId : undefined}
-          data-error={error === undefined ? undefined : ''}
-          aria-pressed={active}
-          aria-label={label}
-          title={label}
-          aria-keyshortcuts={active ? 'Escape' : undefined}
-          onClick={() => { void (active ? live.stop() : startCall(live)) }}
-        >
-          {active ? <LiveChipOrb live={live} phase={state.phase} /> : <IdleGlyph />}
-        </button>
+        {active && hostHandlesHangUp ? (
+          <span
+            className={`${css.trigger} ${css.orbIndicator}`}
+            data-live=""
+            data-error={error === undefined ? undefined : ''}
+            role="img"
+            aria-label={status || label}
+            title={tooltip}
+          >
+            <LiveChipOrb live={live} phase={state.phase} />
+          </span>
+        ) : (
+          <button
+            type="button"
+            className={css.trigger}
+            data-live={active ? '' : undefined}
+            data-live-voice-trigger={active ? sessionId : undefined}
+            data-error={error === undefined ? undefined : ''}
+            aria-pressed={active}
+            aria-label={label}
+            title={label}
+            aria-keyshortcuts={active ? 'Escape' : undefined}
+            onClick={() => { void (active ? live.stop() : startCall(live)) }}
+          >
+            {active ? <LiveChipOrb live={live} phase={state.phase} /> : <IdleGlyph />}
+          </button>
+        )}
       </Tooltip>
 
       <span className={css.announcedStatus} role="status">{active && error === undefined ? status : ''}</span>
       {textOnlyNotice !== undefined && error === undefined && (
         <span className={css.replyNoticeMessage} aria-hidden="true">{textOnlyNotice}</span>
-      )}
-      {error !== undefined && (
-        <Tooltip label={error} side="top" portal>
-          <span className={css.errorNoticeMessage} role="alert">{error}</span>
-        </Tooltip>
       )}
       {active && (
         <Tooltip label={muteLabel} side="top" portal>
@@ -280,25 +303,34 @@ export function LiveChip({
           {t('action.resumeAudio')}
         </button>
       )}
-      {!active && error !== undefined && (
-        <>
-          <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
-            {t('action.retry')}
-          </button>
-          <button
-            type="button"
-            className={css.callAction}
-            onClick={() => { setRetryStopError(undefined); live.dismissError() }}
-          >
-            {t('action.dismiss')}
-          </button>
-        </>
-      )}
-      {error !== undefined && state.microphoneBlocked && (
-        <details className={css.microphoneDetails}>
-          <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
-          <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
-        </details>
+      {error !== undefined && (
+        <div className={css.errorPopover} data-live-voice-error-popover="">
+          <span className={css.errorNoticeMessage} role="alert">{error}</span>
+          {(!active || state.microphoneBlocked) && (
+            <div className={css.errorPopoverActions}>
+              {!active && (
+                <>
+                  <button type="button" className={css.callAction} disabled={retryingStop} onClick={() => { void onRetry() }}>
+                    {t('action.retry')}
+                  </button>
+                  <button
+                    type="button"
+                    className={css.callAction}
+                    onClick={() => { setRetryStopError(undefined); live.dismissError() }}
+                  >
+                    {t('action.dismiss')}
+                  </button>
+                </>
+              )}
+              {state.microphoneBlocked && (
+                <details className={css.microphoneDetails}>
+                  <summary className={css.callAction} tabIndex={0}>{t('recovery.help')}</summary>
+                  <MicrophoneRecovery hostIssue={state.status?.microphone} t={t} />
+                </details>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   )

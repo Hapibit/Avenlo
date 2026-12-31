@@ -252,6 +252,25 @@ export interface CompanionRecentPetMoment {
 export type CompanionLearningReactionKind = 'explored' | 'aha' | 'confused'
 /** 搭子在讲解与问题拆解时优先采用的用户教学风格偏好。 */
 export type CompanionTeachingStyle = 'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct'
+/** 伴学脚手架互动模式：关闭 / 温柔脚手架（默认）/ 严格苏格拉底（与 `@deepseek-ai/dsh-avenlo-contracts` 严格同构）。 */
+export type StudyPedagogyMode = 'off' | 'gentle-scaffold' | 'strict-socratic'
+/** 学习概念或错因条目的精准原文/知识图谱溯源锚点（与 `@deepseek-ai/dsh-avenlo-contracts` 严格同构）。 */
+export interface StudySourceRef {
+  readonly libraryId?: string
+  readonly path?: string
+  readonly title?: string
+  readonly page?: number
+  readonly startLine?: number
+  readonly expectedSha256?: string
+  readonly graphFilePath?: string
+  readonly nodeId?: string
+}
+/** 交互式讲解微件回传的可选学习溯源锚点输入（支持工作区图路径、来源文档或结构化 `StudySourceRef`）。 */
+export interface CompanionLearningAnchorInput {
+  readonly graphFilePath?: string
+  readonly sourceDoc?: string | { readonly path: string; readonly page?: number }
+  readonly sourceRef?: StudySourceRef
+}
 /** 语音通话挂断沉淀的口头约定输入。 */
 export interface CompanionVoiceCommitmentInput {
   readonly sessionId: string
@@ -272,7 +291,7 @@ export interface CompanionOwnerChatPromiseInput {
   readonly role?: 'owner' | 'assistant'
 }
 
-/** 搭子主页展示的近期共学亮点印记（持久化保存于 persona.json，独立于基础人设与事实记忆库）。 */
+/** 搭子主页展示的近期共学亮点印记（持久化保存于 companion_kv，独立于基础人设与事实记忆库）。 */
 export interface CompanionLearningHighlight {
   readonly topic: string
   readonly title?: string
@@ -281,6 +300,7 @@ export interface CompanionLearningHighlight {
   readonly sessionId?: string
   readonly graphFilePath?: string
   readonly sourceDoc?: { readonly path: string; readonly page?: number }
+  readonly sourceRef?: StudySourceRef
 }
 /** 纯内存按根会话隔离的学习探索反馈信号（20 分钟过期，不写入持久人设或记忆库）。 */
 export interface CompanionLearningSignal {
@@ -288,6 +308,9 @@ export interface CompanionLearningSignal {
   readonly topic: string
   readonly title?: string
   readonly detail?: string
+  readonly graphFilePath?: string
+  readonly sourceDoc?: { readonly path: string; readonly page?: number }
+  readonly sourceRef?: StudySourceRef
   readonly at: number
   readonly expiresAt: number
 }
@@ -381,6 +404,7 @@ export interface CompanionLifeHeroSnapshot {
   readonly diaryHour: number
   readonly vibePreset: CompanionVibePreset
   readonly teachingStyle: CompanionTeachingStyle
+  readonly studyMode: StudyPedagogyMode
   readonly recentLearningHighlights?: readonly CompanionLearningHighlight[]
   readonly latestDiary?: CompanionHeroLatestDiary
   readonly diaryCount: number
@@ -522,6 +546,10 @@ export interface CompanionService {
   teachingStyle?(): CompanionTeachingStyle
   /** 设置并持久化用户的教学风格偏好。 */
   setTeachingStyle?(style: CompanionTeachingStyle, signal?: AbortSignal): Promise<void>
+  /** 读取当前全局伴学互动模式（`'off'` / `'gentle-scaffold'` / `'strict-socratic'`，默认 `'gentle-scaffold'`）。 */
+  studyMode?(): StudyPedagogyMode
+  /** 设置并持久化用户的伴学互动模式。 */
+  setStudyMode?(mode: StudyPedagogyMode, signal?: AbortSignal): Promise<void>
   /** 纯只读构建当前 PersonaTree 三层成长树与 DualMem 主观洞察视图。 */
   personaTree?(): import('./persona-tree.ts').PersonaTreeView
   /** 按当前话题查询条件化下钻 PersonaTree，返回相关特质/洞察及支撑证据链。 */

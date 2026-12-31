@@ -341,7 +341,7 @@ describe('UX enhancements: speech chunking, autoplay detection, web carrier ergo
     expect(screen.getByRole('checkbox', { name: zh.voiceBroadcast })).toHaveProperty('disabled', false)
     expect(screen.getByRole('checkbox', { name: zh.clickSound })).toHaveProperty('disabled', false)
     expect(screen.getByRole('checkbox', { name: zh.systemNotify })).toHaveProperty('disabled', false)
-    expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('checkbox', { name: zh.lockScreen })).toHaveProperty('disabled', true)
     expect(screen.getByRole('spinbutton', { name: zh.x })).toBeTruthy()
     expect(screen.getByRole('spinbutton', { name: zh.y })).toBeTruthy()
     expect(screen.getByRole('button', { name: zh.savePlacement })).toBeTruthy()

@@ -33,6 +33,7 @@ import { initialState } from '../src/state.ts'
 import { PetStore } from '../src/store.ts'
 import { normalizeCommitmentKey, TodoStore } from '../src/todo-store.ts'
 import type { PetId, PetProfile } from '../src/types.ts'
+import { installMockPetAuxiliaryModel } from './test-llm-mock.ts'
 
 class CountingAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
@@ -302,6 +303,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     ctx.provide(defaultModelKey, {
       currentSelection: () => ({ provider: 'w3a-provider', model: currentModelId }),
     })
+    installMockPetAuxiliaryModel(ctx)
     const llmOrigResolve = ctx.llm.resolveModelInfo?.bind(ctx.llm)
     vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementation(async (provider, model, signal) => {
       if (provider === 'w3a-provider') {
@@ -649,6 +651,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     let defaultSelection: { provider?: string; model?: string } = { provider: 'w3a-provider', model: 'deepseek-r1:14b' }
     const defaultModelKey: string = 'agentDefaultModel'
     ctx.provide(defaultModelKey, { currentSelection: () => defaultSelection })
+    installMockPetAuxiliaryModel(ctx)
 
     const loop = await mountAgentLoopTestHarness(ctx)
     const sig = new AbortController().signal
@@ -856,6 +859,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     ctxP.provide('agentDefaultModel' as string, {
       currentSelection: () => ({ provider: 'w4-provider', model: 'deepseek-chat' }),
     })
+    installMockPetAuxiliaryModel(ctxP)
     const unavailableAgent = {
       status: 'idle' as const,
       session: { id: SessionId('w4-proactive-root') },
@@ -986,6 +990,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     ctxW.provide('agentDefaultModel' as string, {
       currentSelection: () => ({ provider: 'w4-provider', model: 'deepseek-chat' }),
     })
+    installMockPetAuxiliaryModel(ctxW)
     const loop = await mountAgentLoopTestHarness(ctxW)
     const sig = new AbortController().signal
     const manifest = JSON.stringify({ id: 'w4-fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
@@ -1099,6 +1104,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     ctx.provide('agentDefaultModel' as string, {
       currentSelection: () => ({ provider: 'ar2-provider', model: 'deepseek-chat' }),
     })
+    installMockPetAuxiliaryModel(ctx)
 
     const mutableAgent = {
       status: 'idle' as 'idle' | 'running',
@@ -1160,6 +1166,7 @@ describe('Wave 3A: single avenlo-core.sqlite, causal commitments/tombstones, and
     ctxW.provide('agentDefaultModel' as string, {
       currentSelection: () => ({ provider: 'ar2-provider', model: 'deepseek-chat' }),
     })
+    installMockPetAuxiliaryModel(ctxW)
     const loop = await mountAgentLoopTestHarness(ctxW)
     const sig = new AbortController().signal
     const manifest = JSON.stringify({ id: 'ar2-fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })

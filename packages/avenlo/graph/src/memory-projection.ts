@@ -10,10 +10,12 @@ import type {
   AvenloGraphEdgeRecord,
   AvenloGraphNodeRecord,
   FrameColor,
+  GraphSourceRef,
   MemoryGraphLaidOutBox,
   MemoryGraphNodeMeta,
   MemoryProjectionEntryDto,
   MemoryProjectionRelationDto,
+  MemoryProjectionSourceRef,
   MemoryTrustTier,
   NodeCertainty,
   PreparedMemoryGraphProjection,
@@ -28,6 +30,7 @@ export type {
   MemoryGraphNodeMeta,
   MemoryProjectionEntryDto,
   MemoryProjectionRelationDto,
+  MemoryProjectionSourceRef,
   MemoryTrustTier,
   PreparedMemoryGraphProjection,
   ProjectMemoriesToGraphOptions,
@@ -41,6 +44,12 @@ const MEMORY_PROJECTION_MAX_EXCERPT = 400
 const MEMORY_PROJECTION_DEFAULT_SCENE = '默认场景'
 const MEMORY_PROJECTION_DEFAULT_NAME = '记忆拓扑图'
 const MEMORY_PROJECTION_DEFAULT_UNTITLED = '未命名记忆'
+const MEMORY_PROJECTION_MAX_SOURCE_PATH = 320
+const FSRS6_DEFAULT_DECAY = 0.1542
+const FSRS_DEFAULT_TARGET_RETENTION = 0.85
+const MS_PER_DAY = 86_400_000
+const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/]{1,2}[?]{2}[\\/]|\\[?][\\/])/u
+const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
 
 function clampBoundedInt(value: number | undefined, fallback: number, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
@@ -51,6 +60,116 @@ function normalizeLabelSegment(raw: string | undefined): string | undefined {
   if (typeof raw !== 'string') return undefined
   const collapsed = raw.replaceAll(/\s+/gu, ' ').trim()
   return collapsed.length > 0 ? collapsed : undefined
+}
+
+function clampBoundedNumber(value: number | undefined, min: number, max: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  if (value <= min) return min
+  if (value >= max) return max
+  return value
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = text.charCodeAt(i + 1)
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return true
+      i += 1
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return true
+    }
+  }
+  return false
+}
+
+function isSafeRelativeKbPath(path: string): boolean {
+  if (path.length === 0 || ASCII_CONTROL_CHAR_RE.test(path) || hasLoneSurrogate(path)) return false
+  const trimmed = path.trim()
+  if (trimmed === '' || WINDOWS_DEVICE_PREFIX_RE.test(trimmed)) return false
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false
+  if (/^[a-zA-Z]:/.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false
+  return trimmed.split(/[\\/]+/).every(segment => segment !== '..')
+}
+
+function sanitizePositiveSafeInt(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+function sanitizeProjectionSourceRef(raw: MemoryProjectionSourceRef | undefined): MemoryProjectionSourceRef | undefined {
+  if (raw === undefined) return undefined
+  const libraryIdRaw = normalizeLabelSegment(raw.libraryId)
+  const libraryId = libraryIdRaw === undefined ? undefined : sliceUtf16Safe(libraryIdRaw, 96)
+  const rawPath = typeof raw.path === 'string' ? raw.path : undefined
+  const path = rawPath !== undefined
+    && rawPath.length <= MEMORY_PROJECTION_MAX_SOURCE_PATH
+    && isSafeRelativeKbPath(rawPath)
+    ? normalizeLabelSegment(rawPath)
+    : undefined
+  const safePath = path !== undefined && isSafeRelativeKbPath(path) ? path : undefined
+  const titleRaw = normalizeLabelSegment(raw.title)
+  const title = titleRaw === undefined ? undefined : sliceUtf16Safe(titleRaw, 140)
+  const page = sanitizePositiveSafeInt(raw.page)
+  const startLine = sanitizePositiveSafeInt(raw.startLine)
+  const shaRaw = normalizeLabelSegment(raw.expectedSha256)
+  const expectedSha256 = shaRaw !== undefined && /^[0-9a-f]{16,64}$/iu.test(shaRaw) ? shaRaw.toLowerCase() : undefined
+  if (
+    libraryId === undefined && safePath === undefined && title === undefined
+    && page === undefined && startLine === undefined && expectedSha256 === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(libraryId === undefined ? {} : { libraryId }),
+    ...(safePath === undefined ? {} : { path: safePath }),
+    ...(title === undefined ? {} : { title }),
+    ...(page === undefined ? {} : { page }),
+    ...(startLine === undefined ? {} : { startLine }),
+    ...(expectedSha256 === undefined ? {} : { expectedSha256 }),
+  }
+}
+
+/**
+ * Compute FSRS-6 power-law retrievability `R(t, S)` in `[0, 1]`, guarding non-finite `stabilityDays`
+ * and timestamps so browser-isomorphic graph projections never emit `NaN`.
+ * @param state - Minimal FSRS state carrying `stabilityDays` and ISO `lastReviewedAt`.
+ * @param nowMs - Evaluation timestamp in Unix milliseconds (defaults to `Date.now()`).
+ * @param decayExponent - FSRS-6 decay exponent `w20` (defaults to `0.1542`).
+ * @returns Retrievability clamped to `[0, 1]`, or `0.5` when `lastReviewedAt` or `stabilityDays` is non-finite.
+ */
+export function computeProjectionFsrsRetrievability(
+  state: { readonly stabilityDays: number; readonly lastReviewedAt: string },
+  nowMs: number = Date.now(),
+  decayExponent: number = FSRS6_DEFAULT_DECAY,
+): number {
+  const lastMs = Date.parse(state.lastReviewedAt)
+  if (!Number.isFinite(lastMs) || !Number.isFinite(state.stabilityDays)) return 0.5
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
+  const elapsedDays = Math.max(0, (safeNowMs - lastMs) / MS_PER_DAY)
+  const stability = Math.max(0.1, state.stabilityDays)
+  const decay = Number.isFinite(decayExponent) ? Math.max(0.05, decayExponent) : FSRS6_DEFAULT_DECAY
+  const factor = Math.pow(0.9, -1 / decay) - 1
+  return Math.min(1, Math.max(0, Math.pow(1 + factor * (elapsedDays / stability), -decay)))
+}
+
+/**
+ * Compute FSRS-6 review urgency aligned with host memory (`(1 - R) + max(0, targetRetention - R) * 1.5`)
+ * clamped to `[0, 2]`.
+ * @param retrievability - FSRS-6 retrievability in `[0, 1]`.
+ * @param targetRetention - Target retention threshold (defaults to `0.85`).
+ * @returns Review urgency clamped to `[0, 2]`, or `0` when `retrievability` is non-finite.
+ */
+export function computeProjectionFsrsUrgency(
+  retrievability: number,
+  targetRetention: number = FSRS_DEFAULT_TARGET_RETENTION,
+): number {
+  if (!Number.isFinite(retrievability)) return 0
+  const r = Math.min(1, Math.max(0, retrievability))
+  const safeTarget = Number.isFinite(targetRetention)
+    ? Math.min(0.99, Math.max(0.5, targetRetention))
+    : FSRS_DEFAULT_TARGET_RETENTION
+  const deficit = Math.max(0, safeTarget - r)
+  return Math.min(2, Math.max(0, (1 - r) + deficit * 1.5))
 }
 
 function sliceUtf16Safe(text: string, maxCodeUnits: number): string {
@@ -267,6 +386,28 @@ export function prepareMemoryGraphProjection(
     const finiteUpdatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
       ? entry.updatedAt
       : undefined
+    const domain = normalizeLabelSegment(entry.domain)
+    const mastery = normalizeLabelSegment(entry.mastery)
+    const fsrsRetrievability = clampBoundedNumber(entry.fsrsRetrievability, 0, 1)
+    const fsrsUrgency = clampBoundedNumber(entry.fsrsUrgency, 0, 2)
+    const nextReviewAt = normalizeLabelSegment(entry.nextReviewAt)
+    const errorTag = normalizeLabelSegment(entry.errorTag)
+    const sourceRef = sanitizeProjectionSourceRef(entry.sourceRef)
+    const sources: GraphSourceRef[] = []
+    if (sourceLabel !== undefined) {
+      sources.push({ kind: 'session', label: sourceLabel })
+    }
+    if (sourceRef?.path !== undefined) {
+      sources.push({
+        kind: 'kb',
+        label: sourceRef.title ?? sourceRef.path,
+        path: sourceRef.path,
+        ...(sourceRef.libraryId === undefined ? {} : { libraryId: sourceRef.libraryId }),
+        ...(sourceRef.page === undefined ? {} : { page: sourceRef.page }),
+        ...(sourceRef.startLine === undefined ? {} : { startLine: sourceRef.startLine }),
+        ...(sourceRef.expectedSha256 === undefined ? {} : { expectedSha256: sourceRef.expectedSha256 }),
+      })
+    }
 
     nodes.push({
       id,
@@ -278,7 +419,7 @@ export function prepareMemoryGraphProjection(
       shape: 'card',
       certainty,
       ...(options.collapseStale === true && stale ? { collapsed: true } : {}),
-      ...(sourceLabel === undefined ? {} : { sources: [{ kind: 'session' as const, label: sourceLabel }] }),
+      ...(sources.length > 0 ? { sources } : {}),
       memoryMeta: {
         memoryId: id,
         scene,
@@ -288,6 +429,13 @@ export function prepareMemoryGraphProjection(
         freshness: stale ? 'stale' : 'fresh',
         stale,
         ...(finiteUpdatedAt === undefined ? {} : { updatedAt: finiteUpdatedAt }),
+        ...(domain === undefined ? {} : { domain }),
+        ...(mastery === undefined ? {} : { mastery }),
+        ...(fsrsRetrievability === undefined ? {} : { fsrsRetrievability }),
+        ...(fsrsUrgency === undefined ? {} : { fsrsUrgency }),
+        ...(nextReviewAt === undefined ? {} : { nextReviewAt }),
+        ...(errorTag === undefined ? {} : { errorTag }),
+        ...(sourceRef === undefined ? {} : { sourceRef }),
       },
     })
   }

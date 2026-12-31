@@ -21,6 +21,7 @@ import {
   runPetLlmFallbackStream,
   sanitizeModelFailureReason,
 } from '../src/ephemeral-chat.ts'
+import { installMockPetAuxiliaryModel } from './test-llm-mock.ts'
 
 describe('ephemeral-chat temporal grounding and error sanitization', () => {
   it('formats local clock, period, and elapsed gap while guarding negative clock jumps', () => {
@@ -362,6 +363,7 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
       ctx.reflect.provide('agentDefaultModel', {
         currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
       })
+      installMockPetAuxiliaryModel(ctx, { provider: 'deepseek', model: 'deepseek-chat' })
       ctx.reflect.provide('llm', {
         prepareCall: vi.fn(async () => ({
           config: {},
@@ -420,6 +422,7 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
         readonly messages?: unknown
       }> = []
       let forceNoAdapter = false
+      installMockPetAuxiliaryModel(ctx, { provider: 'deepseek', model: 'deepseek-chat' })
       ctx.reflect.provide('llm', {
         prepareCall: vi.fn(async () => {
           if (forceNoAdapter) {
@@ -492,6 +495,69 @@ describe('ephemeral-chat temporal grounding and error sanitization', () => {
       )
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('refuses primaryRoute fallback when auxiliaryModel is absent or rejects (P4)', async () => {
+    const absentCtx = new Context()
+    try {
+      const prepareCall = vi.fn(async () => ({
+        config: {},
+        async *stream() {
+          yield { type: 'text-delta', text: 'must-not-run' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }))
+      absentCtx.reflect.provide('agentDefaultModel', {
+        currentSelection: () => ({ provider: 'expensive-primary', model: 'heavy-model' }),
+      })
+      absentCtx.reflect.provide('llm', { prepareCall })
+      const absentRes = await runPetLlmFallbackStream({
+        ctx: absentCtx,
+        system: 'sys',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        budgets: [128],
+        signal: new AbortController().signal,
+      })
+      expect(absentRes).toMatchObject({ attempts: 0, missingModel: true })
+      expect(prepareCall).not.toHaveBeenCalled()
+    } finally {
+      await absentCtx.fiber.dispose()
+    }
+
+    for (const thrown of [
+      Object.assign(new Error('aux unavailable'), { code: 'AUXILIARY_MODEL_UNAVAILABLE' }),
+      new Error('daily budget exhausted'),
+    ]) {
+      const failCtx = new Context()
+      try {
+        const prepareCall = vi.fn(async () => ({
+          config: {},
+          async *stream() {
+            yield { type: 'text-delta', text: 'must-not-run' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }))
+        const select = vi.fn<(...args: unknown[]) => Promise<never>>(async () => { throw thrown })
+        failCtx.reflect.provide('agentDefaultModel', {
+          currentSelection: () => ({ provider: 'expensive-primary', model: 'heavy-model' }),
+        })
+        installMockPetAuxiliaryModel(failCtx, { select })
+        failCtx.reflect.provide('llm', { prepareCall })
+        const res = await runPetLlmFallbackStream({
+          ctx: failCtx,
+          system: 'sys',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          budgets: [128],
+          signal: new AbortController().signal,
+        })
+        expect(res).toMatchObject({ attempts: 0, missingModel: true })
+        expect(select).toHaveBeenCalledTimes(1)
+        expect(select.mock.calls[0]?.[4]).toEqual({ allowPrimaryFallback: false })
+        expect(prepareCall).not.toHaveBeenCalled()
+      } finally {
+        await failCtx.fiber.dispose()
+      }
     }
   })
 })

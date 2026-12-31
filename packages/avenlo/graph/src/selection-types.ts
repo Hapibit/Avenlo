@@ -68,6 +68,9 @@ export interface GraphSourceRef {
   readonly line?: number
   readonly page?: number
   readonly href?: string
+  readonly libraryId?: string
+  readonly startLine?: number
+  readonly expectedSha256?: string
 }
 
 /** 节点内容的确定性等级枚举。 */
@@ -208,6 +211,16 @@ export interface MemoryProjectionRelationDto {
   readonly kind?: EdgeKind | undefined
 }
 
+/** Browser-safe source anchor carried on projected study/memory entries and graph node metadata. */
+export interface MemoryProjectionSourceRef {
+  readonly libraryId?: string | undefined
+  readonly path?: string | undefined
+  readonly title?: string | undefined
+  readonly page?: number | undefined
+  readonly startLine?: number | undefined
+  readonly expectedSha256?: string | undefined
+}
+
 /** Plain memory snapshot DTO accepted by memory-to-graph visual projection. */
 export interface MemoryProjectionEntryDto {
   readonly id: string
@@ -220,6 +233,13 @@ export interface MemoryProjectionEntryDto {
   readonly relations?: readonly MemoryProjectionRelationDto[] | undefined
   readonly updatedAt?: number | undefined
   readonly sourceLabel?: string | undefined
+  readonly domain?: string | undefined
+  readonly mastery?: string | undefined
+  readonly fsrsRetrievability?: number | undefined
+  readonly fsrsUrgency?: number | undefined
+  readonly nextReviewAt?: string | undefined
+  readonly errorTag?: string | undefined
+  readonly sourceRef?: MemoryProjectionSourceRef | undefined
 }
 
 /** Options controlling compound grouping, node compactness, and layout direction for memory projection. */
@@ -235,7 +255,7 @@ export interface ProjectMemoriesToGraphOptions {
   readonly collapseStale?: boolean | undefined
 }
 
-/** Freshness and trust metadata preserved on each projected memory node for visualization. */
+/** Freshness, trust, and optional FSRS mastery metadata preserved on each projected memory node for visualization. */
 export interface MemoryGraphNodeMeta {
   readonly memoryId: string
   readonly scene: string
@@ -245,6 +265,13 @@ export interface MemoryGraphNodeMeta {
   readonly freshness: 'fresh' | 'stale'
   readonly stale: boolean
   readonly updatedAt?: number | undefined
+  readonly domain?: string | undefined
+  readonly mastery?: string | undefined
+  readonly fsrsRetrievability?: number | undefined
+  readonly fsrsUrgency?: number | undefined
+  readonly nextReviewAt?: string | undefined
+  readonly errorTag?: string | undefined
+  readonly sourceRef?: MemoryProjectionSourceRef | undefined
 }
 
 /** JSON-serializable node record emitted in a projected {@link AvenloGraphDocument}. */

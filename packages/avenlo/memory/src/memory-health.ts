@@ -2,10 +2,15 @@
  * 零 LLM、确定性、纯本地记忆健康度与抗腐化审计引擎（<5ms）。
  * 严格无环：仅复用词法分词、演化规范化、确定性槽位/实体抽取与艾宾浩斯评分原语，绝不导入 `store.ts`。
  */
-import { prepareBM25Tokens } from './bm25.ts'
 import { canonicalFact, refuseSecrets } from './evolution.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { pickDefined, sameMemoryScope, trustRankOf } from './internal-helpers.ts'
+import {
+  addBucketItem, bm25TokenSet, classifySlotRelation, CLAUSE_SPLIT_RE, computeJaccard,
+  extractKnownSlotValues, extractPolarityClauses, findPolarityConflictSignal, formatPreviewText,
+  type PolarityClause, stripEntityNamespacePrefix, stripTrailingChars, stripXmlTags,
+  truncateUtf8Graphemes, UnionFind,
+} from './memory-health-helpers.ts'
 import { computeEbbinghausScore, effectiveRecordDomain, isInvariantRecord } from './store-evolution.ts'
 import type {
   MemoryAttentionItem,
@@ -25,7 +30,6 @@ import type {
 
 const DAY_MS = 86_400_000
 const MAX_MERGE_PROPOSAL_BYTES = 4096
-const MAX_PREVIEW_CHARS = 160
 const MAX_TOPIC_BUCKETS = 12
 const DEFAULT_MAX_DUPLICATES = 12
 const DEFAULT_MAX_CONTRADICTIONS = 12
@@ -35,49 +39,12 @@ const DEFAULT_MAX_CODE_DRIFTED = 20
 const NEAR_DUPLICATE_JACCARD = 0.72
 const SLOT_DUPLICATE_JACCARD = 0.55
 const MERGE_CLAUSE_OVERLAP_THRESHOLD = 0.85
-const POLARITY_TOPIC_JACCARD = 0.32
 const POLARITY_INDEX_MIN_PRODUCT = 64
 const ROT_LOW_RETENTION_THRESHOLD = 0.28
 const ROT_LOW_RETENTION_MIN_IDLE_DAYS = 45
 const ROT_STALE_SESSION_MIN_IDLE_DAYS = 30
 
-const XML_TAG_RE = /<\/?[A-Za-z][\w:-]*(?:\s[^<>]*?)?\/?>/gu
-const CLAUSE_SPLIT_RE = /[。；;！!？?\n，]+|,\s+/u
-const CONTRAST_SPLIT_RE = /[。；;！!？?\n，,]+|\s*(?:但是|但|不过|然而|而是|转而)\s*|\b(?:but|however|instead|whereas)\b/iu
-const PAST_TENSE_PREFIX_RE = /^(?:(?:用户|我)?(?:以前|曾经|原来|过去|此前|早先|之前)|(?:user\s+|i\s+)?(?:previously|formerly|used\s+to)\b)/iu
-const NEGATED_SLOT_CLAUSE_RE = new RegExp([
-  String.raw`(?:禁止|严禁|切勿|切忌|勿用|禁用|停用|弃用|`,
-  String.raw`(?:避免|不要|别|不能|不再|暂不|不建议|不推荐)(?:再|继续|直接|随便|轻易)?`,
-  String.raw`(?:使用|用|采用|改用|改为|选|监听|开放|暴露)|`,
-  String.raw`\b(?:never|avoid|stop|don't|do\s+not|disable|disabled)\s+(?:use|using)\b)`,
-].join(''), 'iu')
-
-const NEGATIVE_POLARITY_RE = new RegExp([
-  String.raw`(?:(?:不|不太|并不|不再|绝不|从不|千万别|千万不要|切勿|勿|禁止|严禁|避免|不要|别)(?:再|继续|随意|随便)?`,
-  String.raw`(?:喜欢|偏好|偏爱|爱吃|爱喝|习惯|使用|采用|启用|用|吃|喝))`,
-  String.raw`|不喜欢|讨厌|反感|厌恶|不吃|不喝|忌口|过敏|避免|不要|别用|禁止|严禁|禁用|停用|弃用|不再|戒掉|戒(?:烟|酒|糖|辣|咖啡|茶|奶|宵夜|熬夜|游戏|手机|碳水)`,
-  String.raw`|\b(?:do\s+not|don't|does\s+not|doesn't|never|stop|avoid|refuse\s+to)\s+(?:prefer|like|love|use|using|enable|enabling|eat|drink)\b`,
-  String.raw`|\b(?:dislikes?|hates?|avoids?|never|disables?|disabled|stop\s+using|allergic(?:\s+to)?|prohibit(?:ed|s)?|forbid(?:den|s)?|ban(?:ned|s)?)\b`,
-].join(''), 'giu')
-
-const AFFIRMATIVE_POLARITY_RE = new RegExp([
-  String.raw`(?:(?:总是|必须|优先|固定|统一|始终)(?:使用|采用|启用|用)?`,
-  String.raw`|喜欢|爱吃|爱喝|偏好|偏爱|习惯|使用|采用|启用|改用)`,
-  String.raw`|\b(?:prefers?|preferred|likes?|loves?|always|uses?|using|enables?|enabled|must(?:\s+use)?)\b`,
-].join(''), 'giu')
-
-const POLARITY_FILLER_RE = new RegExp([
-  String.raw`(?:用户|最近|现在|目前|当前|以后|平时|平常|经常|已经|一直|非常|特别|比较|有点|尽量|一定|还是|其实|本来|如今|再|都|也)`,
-  String.raw`|[了啦呀哦呢吧嘛啊]+(?=$|\s)`,
-  String.raw`|\b(?:user|users|currently|recently|now|usually|generally|really|very|please|just|still|anymore)\b`,
-].join(''), 'giu')
-
-interface PolarityClause {
-  readonly polarity: 1 | -1
-  readonly stripped: string
-  readonly tokens: ReadonlySet<string>
-  readonly entities: ReadonlySet<string>
-}
+const HAN_TEST_RE = /\p{Script_Extensions=Han}/u
 
 interface PreparedRecord {
   readonly record: MemoryRecord
@@ -140,52 +107,6 @@ function compareCreatedAtDesc(a: string, b: string): number {
   return diff !== 0 ? diff : b.localeCompare(a)
 }
 
-function stripXmlTags(text: string): string {
-  return text.replaceAll(XML_TAG_RE, ' ').replaceAll(/\s+/gu, ' ').trim()
-}
-
-function formatPreviewText(text: string, maxChars = MAX_PREVIEW_CHARS): string {
-  const cleaned = stripXmlTags(text)
-  if (cleaned.length <= maxChars) return cleaned
-  return `${cleaned.slice(0, maxChars - 1)}…`
-}
-
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-
-function truncateUtf8Graphemes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  const graphemes = Array.from(GRAPHEME_SEGMENTER.segment(text), seg => seg.segment)
-  let lo = 0
-  let hi = graphemes.length
-  let best = 0
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    const candidate = graphemes.slice(0, mid).join('')
-    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
-      best = mid
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-  return graphemes.slice(0, best).join('').trimEnd()
-}
-
-function bm25TokenSet(text: string): Set<string> {
-  return new Set(prepareBM25Tokens(text).map(tok => tok.term))
-}
-
-function computeJaccard(first: ReadonlySet<string>, second: ReadonlySet<string>): number {
-  if (first.size === 0 || second.size === 0) return 0
-  let overlap = 0
-  const [smaller, larger] = first.size <= second.size ? [first, second] : [second, first]
-  for (const term of smaller) {
-    if (larger.has(term)) overlap += 1
-  }
-  const union = first.size + second.size - overlap
-  return union === 0 ? 0 : overlap / union
-}
-
 function hasOverlappingScope(a: MemoryScope, b: MemoryScope): boolean {
   return sameMemoryScope(a, b)
 }
@@ -194,242 +115,7 @@ function isClosedMastery(record: Pick<MemoryRecord, 'mastery'>): boolean {
   return record.mastery === 'mastered' || record.mastery === 'resolved'
 }
 
-function positiveTextForSlotValue(text: string): string {
-  const norm = text.normalize('NFKC').toLowerCase()
-  const kept: string[] = []
-  for (const rawClause of norm.split(/[，,。；;！!？?\n]+/u)) {
-    const clause = rawClause.trim()
-    if (clause.length === 0) continue
-    if (!NEGATED_SLOT_CLAUSE_RE.test(clause)) {
-      kept.push(clause)
-      continue
-    }
-    const pivot = /(?:转?而(?:是)?\s*((?:统一|正式)?(?:改用|改为|换用|换成|迁移到)[\s\S]+))$/iu.exec(clause)
-    if (pivot?.[1] !== undefined && !NEGATED_SLOT_CLAUSE_RE.test(pivot[1])) {
-      kept.push(pivot[1].trim())
-    }
-  }
-  return kept.join(' ')
-}
-
-const SLOT_VALUE_EXTRACTORS: Readonly<Record<string, { readonly re: RegExp; readonly normalize?: (raw: string) => string }>> = {
-  'project:pkg-manager': { re: /\b(pnpm|npm|yarn|bun)\b/giu },
-  'project:build-tool': { re: /\b(vite|webpack|tsdown|esbuild|turbopack|rspack|rollup)\b/giu },
-  'project:database': { re: /\b(postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)\b/giu, normalize: v => (v === 'postgres' ? 'postgresql' : v) },
-  'project:orm': { re: /\b(drizzle|prisma|typeorm|sequelize|sqlalchemy|mybatis)\b/giu },
-  'project:framework:frontend': { re: /\b(next\.?js|nuxt|remix|sveltekit|astro|react|vue|angular)\b/giu, normalize: v => v.replaceAll('.', '') },
-  'project:framework:backend': { re: /\b(express|fastify|hono|nestjs|koa|spring\s*boot|fastapi|flask|django|gin)\b/giu, normalize: v => v.replaceAll(/\s+/gu, '') },
-  'project:test-runner:e2e': { re: /\b(playwright|cypress)\b/giu },
-  'project:test-runner:unit': { re: /\b(vitest|jest|pytest|junit)\b/giu },
-  'project:auth-impl': {
-    re: /\b(jwt|oauth2?|oidc|session|cookie|passkey|sso|saml|basic\s*auth|bearer|keycloak|auth0|clerk)\b/giu,
-    normalize: v => v.replaceAll(/\s+/gu, ''),
-  },
-}
-
-function addBucketItem<K, V>(map: Map<K, V[]>, key: K, item: V): void {
-  const list = map.get(key)
-  if (list === undefined) map.set(key, [item])
-  else list.push(item)
-}
-
-function extractKnownSlotValues(slotKey: string, text: string): ReadonlySet<string> | undefined {
-  const positive = positiveTextForSlotValue(text)
-  if (positive.length === 0) return undefined
-  const spec = SLOT_VALUE_EXTRACTORS[slotKey]
-    ?? (slotKey.startsWith('project:port:')
-      ? { re: /(?:端口|port|:)\s*(\d{2,5})\b/giu }
-      : slotKey.startsWith('project:runtime:')
-        ? { re: /(?:>=?|==|v)?(\d+(?:\.\d+)*)\b/gu }
-        : undefined)
-  if (spec === undefined) return undefined
-  const values = new Set<string>()
-  for (const match of positive.matchAll(spec.re)) {
-    const cleaned = (match[1] ?? match[0]).trim().toLowerCase()
-    if (cleaned.length > 0) values.add(spec.normalize ? spec.normalize(cleaned) : cleaned)
-  }
-  return values.size > 0 ? values : undefined
-}
-
-function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  if (a.size !== b.size) return false
-  for (const item of a) {
-    if (!b.has(item)) return false
-  }
-  return true
-}
-
-function hasPrefixMismatch(a: ReadonlySet<string>, b: ReadonlySet<string>, prefix: string): boolean {
-  const valsA: string[] = []
-  const valsB: string[] = []
-  for (const item of a) if (item.startsWith(prefix)) valsA.push(item)
-  for (const item of b) if (item.startsWith(prefix)) valsB.push(item)
-  if (valsA.length === 0 || valsB.length === 0) return false
-  const setB = new Set(valsB)
-  return !valsA.some(item => setB.has(item))
-}
-
-function classifySlotRelation(a: PreparedRecord, b: PreparedRecord): 'same-value' | 'conflict-value' | 'unknown' {
-  if (a.slotKey === undefined || a.slotKey !== b.slotKey) return 'unknown'
-  if (a.knownSlotValues !== undefined && b.knownSlotValues !== undefined) {
-    return setsEqual(a.knownSlotValues, b.knownSlotValues) ? 'same-value' : 'conflict-value'
-  }
-  if (hasPrefixMismatch(a.entities, b.entities, 'tech:') || hasPrefixMismatch(a.entities, b.entities, 'port:')) {
-    return 'conflict-value'
-  }
-  const numsA = new Set(a.record.text.normalize('NFKC').match(/\b\d+(?:\.\d+)?\b/gu) ?? [])
-  const numsB = new Set(b.record.text.normalize('NFKC').match(/\b\d+(?:\.\d+)?\b/gu) ?? [])
-  if (numsA.size > 0 && numsB.size > 0) {
-    let anyShared = false
-    for (const num of numsA) {
-      if (numsB.has(num)) {
-        anyShared = true
-        break
-      }
-    }
-    if (!anyShared) return 'conflict-value'
-  }
-  return 'unknown'
-}
-
-function extractPolarityClauses(record: MemoryRecord): readonly PolarityClause[] {
-  const cleaned = stripXmlTags(record.text).normalize('NFKC')
-  const rawClauses = cleaned
-    .split(CONTRAST_SPLIT_RE)
-    .map(part => part.trim())
-    .filter(part => part.length > 0)
-  if (rawClauses.length === 0) return []
-
-  const hasCurrentClause = rawClauses.some(clause => !PAST_TENSE_PREFIX_RE.test(clause))
-  const activeClauses = hasCurrentClause
-    ? rawClauses.filter(clause => !PAST_TENSE_PREFIX_RE.test(clause))
-    : rawClauses
-
-  const result: PolarityClause[] = []
-  for (const clause of activeClauses) {
-    const withoutNegative = clause.replaceAll(NEGATIVE_POLARITY_RE, ' ')
-    const hasNegative = withoutNegative !== clause
-    const withoutPolarity = withoutNegative.replaceAll(AFFIRMATIVE_POLARITY_RE, ' ')
-    const hasAffirmative = withoutPolarity !== withoutNegative
-    if (!hasNegative && !hasAffirmative) continue
-    // 单子句内否定词主导极性（避免“不再用 X”等残余片段误判为肯定）。
-    const polarity: 1 | -1 = hasNegative ? -1 : 1
-    const stripped = withoutPolarity.replaceAll(POLARITY_FILLER_RE, ' ').replaceAll(/\s+/gu, ' ').trim()
-    const tokens = bm25TokenSet(stripped)
-    // 仅提取正文内具体实体（tech/port/path），避免同宽泛 topic/tag 造成不相关条目误报冲突。
-    const entities = new Set(extractEntityKeys({ text: stripped }))
-    if (tokens.size === 0 && entities.size === 0) continue
-    result.push({ polarity, stripped, tokens, entities })
-  }
-  return result
-}
-
-const PHRASE_BOUNDARY_RE = /[,，。；;！!？?、/\\|()（）「」『』《》"':：]+|(?:以及|还有|或者|[和与及跟或的了着过在把被给向对从])/gu
-const ASCII_WORD_CHAR_RE = /[a-z0-9_]/iu
-
-function longestCommonSegment(a: string, b: string): string {
-  if (a.length < 2 || b.length < 2) return ''
-  let bestLen = 0
-  let bestEnd = 0
-  const prev = new Int32Array(b.length + 1)
-  for (let i = 1; i <= a.length; i++) {
-    const chA = a.charCodeAt(i - 1)
-    let diag = 0
-    for (let j = 1; j <= b.length; j++) {
-      const saved = prev[j] ?? 0
-      if (chA === b.charCodeAt(j - 1)) {
-        const next = diag + 1
-        prev[j] = next
-        if (next > bestLen) {
-          bestLen = next
-          bestEnd = i
-        }
-      } else {
-        prev[j] = 0
-      }
-      diag = saved
-    }
-  }
-  if (bestLen < 2) return ''
-  let start = bestEnd - bestLen
-  let end = bestEnd
-  while (start < end && a.charAt(start) === ' ') start += 1
-  while (end > start && a.charAt(end - 1) === ' ') end -= 1
-  if (start > 0 && ASCII_WORD_CHAR_RE.test(a.charAt(start)) && ASCII_WORD_CHAR_RE.test(a.charAt(start - 1))) return ''
-  if (end < a.length && ASCII_WORD_CHAR_RE.test(a.charAt(end - 1)) && ASCII_WORD_CHAR_RE.test(a.charAt(end))) return ''
-  return a.slice(start, end).trim()
-}
-
-function extractCommonReadablePhrases(strippedA: string, strippedB: string): string[] {
-  const segsA = strippedA.split(PHRASE_BOUNDARY_RE).map(s => s.trim()).filter(s => s.length >= 2)
-  const segsB = strippedB.split(PHRASE_BOUNDARY_RE).map(s => s.trim()).filter(s => s.length >= 2)
-  if (segsA.length === 0 || segsB.length === 0) return []
-  const candidates: string[] = []
-  for (const segA of segsA) {
-    for (const segB of segsB) {
-      const match = longestCommonSegment(segA, segB)
-      if (match.length >= 2) candidates.push(match)
-    }
-  }
-  const unique = [...new Set(candidates)].sort((x, y) => y.length - x.length || x.localeCompare(y))
-  const maximal: string[] = []
-  for (const phrase of unique) {
-    if (!maximal.some(longer => longer.includes(phrase))) {
-      maximal.push(phrase)
-    }
-  }
-  return maximal
-}
-
-function formatSignalTerms(
-  sharedEntities: readonly string[],
-  sharedTokens: readonly string[],
-  strippedA = '',
-  strippedB = '',
-): string {
-  if (sharedEntities.length > 0) {
-    const cleanEntities = [...new Set(sharedEntities.map(key => key.replace(/^[a-z]+:/u, '')))]
-      .sort((a, b) => b.length - a.length || a.localeCompare(b))
-    return cleanEntities.slice(0, 3).join(', ')
-  }
-  const phrases = extractCommonReadablePhrases(strippedA, strippedB)
-  if (phrases.length > 0) {
-    return phrases.slice(0, 3).join(', ')
-  }
-  const nonUnigrams = sharedTokens.filter(term => !term.startsWith('u:') && !term.startsWith('sym:'))
-  const picked = (nonUnigrams.length > 0 ? nonUnigrams : sharedTokens.map(term => term.replace(/^u:|^sym:/u, '')))
-    .filter(term => term.length > 0)
-  const unique = [...new Set(picked)].sort((a, b) => b.length - a.length || a.localeCompare(b))
-  return unique.slice(0, 3).join(', ')
-}
-
-function findPolarityConflictSignal(a: PreparedRecord, b: PreparedRecord): string | undefined {
-  if (a.polarityClauses.length === 0 || b.polarityClauses.length === 0) return undefined
-  let bestScore = -1
-  let bestSignal: string | undefined
-
-  for (const clauseA of a.polarityClauses) {
-    for (const clauseB of b.polarityClauses) {
-      if (clauseA.polarity === clauseB.polarity) continue
-      const sharedEntities: string[] = []
-      for (const entity of clauseA.entities) {
-        if (clauseB.entities.has(entity)) sharedEntities.push(entity)
-      }
-      const jaccard = computeJaccard(clauseA.tokens, clauseB.tokens)
-      if (jaccard < POLARITY_TOPIC_JACCARD && sharedEntities.length === 0) continue
-      const sharedTokens: string[] = []
-      for (const term of clauseA.tokens) {
-        if (clauseB.tokens.has(term)) sharedTokens.push(term)
-      }
-      const score = sharedEntities.length * 2 + jaccard
-      if (score > bestScore) {
-        bestScore = score
-        bestSignal = formatSignalTerms(sharedEntities, sharedTokens, clauseA.stripped, clauseB.stripped)
-      }
-    }
-  }
-  return bestSignal !== undefined && bestSignal.length > 0 ? bestSignal : undefined
-}
+const MERGE_TRAILING_PUNCT = new Set(['。', '；', ';', '，', ','])
 
 function compareCanonicalRecords(
   a: MemoryRecord,
@@ -481,7 +167,7 @@ export function buildSafeMergeProposalText(
   if (primaryCanonical.length > 0) coveredCanonicals.add(primaryCanonical)
 
   let merged = truncateUtf8Graphemes(primary, MAX_MERGE_PROPOSAL_BYTES)
-  const useHanSeparator = /\p{Script_Extensions=Han}/u.test(merged)
+  const useHanSeparator = HAN_TEST_RE.test(merged)
   const separator = useHanSeparator ? '；' : '; '
 
   for (let idx = 1; idx < cleanedTexts.length; idx += 1) {
@@ -507,7 +193,7 @@ export function buildSafeMergeProposalText(
       if (clauseTokens.size === 0) continue
       if (clauseTokenCoverage(clauseTokens, coveredTokens) >= MERGE_CLAUSE_OVERLAP_THRESHOLD) continue
 
-      const trimmedBase = merged.replace(/[。；;，,]+$/u, '')
+      const trimmedBase = stripTrailingChars(merged, MERGE_TRAILING_PUNCT)
       const candidate = `${trimmedBase}${separator}${clause}`
       if (Buffer.byteLength(candidate, 'utf8') > MAX_MERGE_PROPOSAL_BYTES) continue
       merged = candidate
@@ -556,7 +242,7 @@ function buildFallbackTopicBuckets(
       group.hints.set(clean, (group.hints.get(clean) ?? 0) + weight)
     }
     for (const tag of item.record.tags ?? []) addHint(tag, 3)
-    for (const entity of item.entities) addHint(entity.replace(/^[a-z]+:/u, ''), 2)
+    for (const entity of item.entities) addHint(stripEntityNamespacePrefix(entity), 2)
     if (group.hints.size < 4) {
       for (const term of item.tokens) {
         if (!term.startsWith('u:') && !term.startsWith('sym:')) addHint(term, 1)
@@ -581,33 +267,6 @@ function buildFallbackTopicBuckets(
   }
   summaries.sort((a, b) => b.count - a.count || b.coreCount - a.coreCount || a.bucket.localeCompare(b.bucket))
   return summaries
-}
-
-class UnionFind {
-  private readonly parent: number[]
-
-  constructor(size: number) {
-    this.parent = Array.from({ length: size }, (_, idx) => idx)
-  }
-
-  find(index: number): number {
-    let curr = index
-    while (true) {
-      const next = this.parent[curr]
-      if (next === undefined || next === curr) return curr
-      const grand = this.parent[next]
-      if (grand !== undefined) this.parent[curr] = grand
-      curr = next
-    }
-  }
-
-  union(a: number, b: number): void {
-    const rootA = this.find(a)
-    const rootB = this.find(b)
-    if (rootA === rootB) return
-    if (rootA < rootB) this.parent[rootB] = rootA
-    else this.parent[rootA] = rootB
-  }
 }
 
 function orderOlderNewer(a: MemoryRecord, b: MemoryRecord): readonly [MemoryRecord, MemoryRecord] {

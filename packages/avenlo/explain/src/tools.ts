@@ -99,13 +99,13 @@ export function registerExplainTools(
       '用于可交互动画/滑块/实验台/图解；需要持久化可编辑脑图/结构图/流程图改用 avenlo_graph_write（勿回退纯 Mermaid）。'
       + '当讲解涉及多变量交互、状态流转、算法推演或公式直觉（且非极简直答场景）时，在对话流内渲染自包含自由交互探索实验台（带默认参数、滑块/步进器，不写工作区文件）。'
       + '支持 action:"create"（默认，自动签发稳定 widget_id）与 action:"update"（传 widget_id、old_str、new_str 对已渲染微件做原地精确补丁，避免整段重写）。'
-      + '禁止强行插入测验或打分（仅用户要求自测时例外），仅在已获准记忆内构造类比并严禁臆测背景。'
+      + '禁止强行插入测验或打分（当用户要求自测，或当前会话处于开启的伴学模式 gentle-scaffold / strict-socratic 时，可创建交互式渐进提示梯、变式小练或费曼诊断实验台），仅在已获准记忆内构造类比并严禁臆测背景。'
       + '约束：离线内联 HTML/CSS/SVG/Canvas/JS <= 128 KiB，禁外部 CDN 与嵌套 iframe；'
       + '配色用 --avenlo-explain-{fg,bg,surface,muted,border,primary,primary-fg} 并适配 [data-ds-dark-theme]（禁硬编码白底黑字）；'
       + '容器自适应（宿主自动撑高至 960px 并带全屏），禁写 height: 100vh; overflow-y: auto 内部滚动陷阱；'
       + '宿主已内置反馈/追问/沉淀到图底栏，禁止在微件 HTML 底部重复手写通用反馈或追问按钮。'
       + 'API：window.avenloExplain.{setState({step?,summary,params?})<=500字, fillPrompt(text), sendPrompt(text), '
-      + 'reportReaction({kind:\'explored\'|\'aha\'|\'confused\',topic<=32,detail?<=160})}；'
+      + 'reportReaction({kind:\'explored\'|\'aha\'|\'confused\',topic<=32,detail?<=160,outcome?:\'correct\'|\'partial\'|\'wrong\'|\'skipped\',errorTag?,conceptId?,escapeHatch?})}；'
       + '数学/物理用 window.avenloMath.{render2D,render3D}(el, spec)。',
     isConcurrencySafe: args => (args.action ?? 'create') === 'create',
     parameters: {

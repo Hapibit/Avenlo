@@ -84,28 +84,43 @@ export function normalizeMemoryIndexArgs(
 /**
  * Normalize camelCase aliases and reject unknown keys on `avenlo_memory_search`.
  * @param args - Raw `avenlo_memory_search` tool arguments.
- * @returns Normalized arguments with canonical `cross_workspace` and `limit` fields.
+ * @returns Normalized arguments with canonical `cross_workspace`, `due_study_only`, `query`, and `limit` fields.
  */
 export function normalizeMemorySearchArgs<T extends {
-  readonly query: string
+  readonly query?: string | undefined
   readonly category?: 'user_fact' | 'ai_background' | 'shared_experience' | undefined
   readonly domain?: MemoryDomain | undefined
   readonly topic?: string | undefined
   readonly cross_workspace?: boolean | undefined
+  readonly due_study_only?: boolean | undefined
   readonly limit?: number | undefined
-}>(args: T): T {
+}>(args: T): T & { readonly query: string; readonly due_study_only?: boolean | undefined } {
   const raw: Record<string, unknown> = { ...args }
   assertNoUnknownKeys(
     raw,
-    new Set(['query', 'category', 'domain', 'topic', 'cross_workspace', 'crossWorkspace', 'limit', 'top_k', 'topK']),
-    ['query', 'category', 'domain', 'topic', 'cross_workspace', 'limit'],
+    new Set([
+      'query', 'category', 'domain', 'topic',
+      'cross_workspace', 'crossWorkspace',
+      'due_study_only', 'dueStudyOnly',
+      'limit', 'top_k', 'topK',
+    ]),
+    ['query', 'category', 'domain', 'topic', 'cross_workspace', 'due_study_only', 'limit'],
     'avenlo_memory_search',
   )
   const crossWorkspace = readStrictBoolean(raw, 'cross_workspace', ['crossWorkspace'])
+  const dueStudyOnly = readStrictBoolean(raw, 'due_study_only', ['dueStudyOnly'])
   const limit = readStrictInteger(raw, 'limit', ['top_k', 'topK'])
+  const query = typeof raw['query'] === 'string'
+    ? raw['query']
+    : (dueStudyOnly === true && raw['query'] === undefined ? '' : undefined)
+  if (query === undefined) {
+    throw new ToolArgsError(['memory: 参数 query 必须为字符串。'])
+  }
   return {
     ...args,
+    query,
     ...(crossWorkspace === undefined ? {} : { cross_workspace: crossWorkspace }),
+    ...(dueStudyOnly === undefined ? {} : { due_study_only: dueStudyOnly }),
     ...(limit === undefined ? {} : { limit }),
   }
 }

@@ -82,18 +82,164 @@ export function refuseSecrets(text: string): void {
   }
   if (secret) throw new Error('memory: 拒绝保存密钥、密码、证件或银行卡等敏感内容。')
 }
-const FACT_PREFERENCE_RE = new RegExp([
-  String.raw`^(?:(?:(?:其实|本来|现在|目前|当前|已经|最近)?(?:不|不太|并不|不再)|很|挺|非常|超|特别)?喜欢|`,
-  String.raw`(?:很|挺|非常|比较)?(?:讨厌|反感|厌恶)|忌口|戒掉|戒|爱吃|爱喝|常喝|常吃|不吃|不喝)(.+)$`,
-].join(''), 'u')
+const WS_RUN_RE = /\s+/gu
+const TRAILING_PUNCT_RE = /[，。！？、；：,.!?;:]+$/u
 const MAX_CANONICAL_FACT_CACHE = 2048
 const canonicalFactCache = new Map<string, string>()
+
+const USER_PREFIXES = ['用户', '我'] as const
+const TEMPORAL_PREFIXES = ['其实', '本来', '现在', '目前', '当前', '已经', '最近', '平时', '平常', '以后', '从此', '还是'] as const
+const PREF_TEMPORAL_PREFIXES = ['其实', '本来', '现在', '目前', '当前', '已经', '最近'] as const
+const PREF_NEG_PREFIXES = ['不太', '并不', '不再', '不'] as const
+const PREF_INTENSIFIERS = ['很', '挺', '非常', '超', '特别'] as const
+const DISLIKE_INTENSIFIERS = ['很', '挺', '非常', '比较'] as const
+const DISLIKE_VERBS = ['讨厌', '反感', '厌恶'] as const
+const DIRECT_PREF_VERBS = ['忌口', '戒掉', '戒', '爱吃', '爱喝', '常喝', '常吃', '不吃', '不喝'] as const
+const TRAILING_PARTICLES = new Set(['了', '啦', '呀', '哦', '呢', '吧', '嘛', '啊'])
+const CLAUSE_PUNCT = new Set([',', '，', '。', '；', ';', ':', '：', '!', '?', '！', '？'])
+const RESIDENCE_VERBS = ['居住在', '定居在', '生活在', '搬到了', '搬去了', '住在', '搬到', '搬去'] as const
+const UPDATE_VERBS = ['改成', '换成', '改为', '改用', '换用', '切到', '是', '为'] as const
+const LANG_SET_VERBS = ['主要使用', '主力用', '主要用', '改用', '换用', '切到'] as const
+const LANG_SET_SUFFIXES = ['写代码', '开发', '编程'] as const
+const EDITOR_MODS = ['常用', '主力', '主要'] as const
+const EDITOR_NOUNS = ['编辑器', 'ide'] as const
+const EDITOR_USE_VERBS = ['改成', '换成', '改为', '改用', '换用', '切到', '是', '为', '用'] as const
+const EDITOR_ALT_PREFIXES = ['平时', '主要', '常用', '改用', '换用', '切到'] as const
+const OCCUPATION_VERBS = ['是一名', '是个', '担任', '是', '做'] as const
+const OCCUPATION_DOMAINS = ['全栈', '后端', '前端', '算法', '测试', '运维', '架构', '产品', '设计'] as const
+const OCCUPATION_TITLES = ['工程师', '开发者', '程序员', '架构师', '产品经理', '设计师', '研究员', '学生'] as const
+const PKG_SUBJECTS = ['项目', '前端', '后端', '团队', '仓库', '工作区'] as const
+const PKG_MODS = ['统一', '默认', '主要', '改', '换'] as const
+const PKG_VERBS = ['使用', '改用', '换用', '切到', '用'] as const
+const PKG_TOOLS = ['pnpm', 'npm', 'yarn', 'bun', 'uv', 'poetry', 'pip', 'cargo', 'maven', 'gradle'] as const
+const PKG_MGMT_VERBS = ['统一用', '改用', '换用', '是', '为', '用'] as const
+const THEME_PREFIXES = ['默认', '平时', '界面', '外观'] as const
+const THEME_VERBS = ['喜欢', '偏好', '使用', '切到', '改用', '用'] as const
+const THEME_VALUES = ['深色', '浅色', '暗黑', '亮色', '夜间', 'dark', 'light'] as const
+const THEME_SUFFIXES = ['模式', '主题', '外观'] as const
+const REPLY_PREFIXES = ['默认', '以后', '回复', '交流', '回答'] as const
+const REPLY_MODS = ['请', '都', '尽量'] as const
+const REPLY_VERBS = ['使用', '用'] as const
+const REPLY_LANGUAGES = ['简体中文', '繁体中文', 'chinese', 'english', '中文', '英文', '日语'] as const
+const PLAN_DAYS = ['今天', '明天', '今晚', '本周', '这周', '下周', '本月', '这两天', '这几天'] as const
+const PLAN_INTENTS = ['准备', '计划'] as const
+const PLAN_NEG_TOKENS = ['不', '取消', '放弃'] as const
+const PLAN_SEPARATORS = ['与', '和', '及', '、'] as const
+
+function stripLeadingOnce(text: string, prefixes: readonly string[]): string {
+  for (const prefix of prefixes) {
+    if (text.startsWith(prefix)) return text.slice(prefix.length)
+  }
+  return text
+}
+
+function stripLeadingRepeated(text: string, prefixes: readonly string[]): string {
+  let rest = text
+  while (true) {
+    const next = stripLeadingOnce(rest, prefixes)
+    if (next === rest) return rest
+    rest = next
+  }
+}
+
+function stripTrailingChars(text: string, chars: ReadonlySet<string>): string {
+  let end = text.length
+  while (end > 0 && chars.has(text[end - 1] ?? '')) end -= 1
+  return end === text.length ? text : text.slice(0, end)
+}
+
+function hasAnyChar(text: string, chars: ReadonlySet<string>): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    if (chars.has(text[i] ?? '')) return true
+  }
+  return false
+}
+
+function stripOptionalColon(text: string): string {
+  return text.startsWith(':') || text.startsWith('：') ? text.slice(1) : text
+}
+
+function matchPrefix(text: string, prefixes: readonly string[]): string | undefined {
+  for (const prefix of prefixes) {
+    if (text.startsWith(prefix)) return text.slice(prefix.length)
+  }
+  return undefined
+}
+
+function matchSuffix(text: string, suffixes: readonly string[]): string | undefined {
+  for (const suffix of suffixes) {
+    if (text.endsWith(suffix)) return text.slice(0, -suffix.length)
+  }
+  return undefined
+}
+
+function hasClauseFreeValue(text: string): boolean {
+  return text.length > 0 && !hasAnyChar(text, CLAUSE_PUNCT)
+}
+
+function stripPreferenceVerb(value: string): string | undefined {
+  const afterPrefTemporal = stripLeadingOnce(value, PREF_TEMPORAL_PREFIXES)
+  const afterPrefNeg = stripLeadingOnce(afterPrefTemporal, PREF_NEG_PREFIXES)
+  if (afterPrefNeg !== value && afterPrefNeg.startsWith('喜欢')) {
+    const rest = afterPrefNeg.slice(2)
+    return rest.length > 0 ? rest : undefined
+  }
+  const afterPrefInt = stripLeadingOnce(value, PREF_INTENSIFIERS)
+  if (afterPrefInt.startsWith('喜欢')) {
+    const rest = afterPrefInt.slice(2)
+    return rest.length > 0 ? rest : undefined
+  }
+  const afterDislikeInt = stripLeadingOnce(value, DISLIKE_INTENSIFIERS)
+  const afterDislike = matchPrefix(afterDislikeInt, DISLIKE_VERBS)
+  if (afterDislike !== undefined) return afterDislike.length > 0 ? afterDislike : undefined
+  const afterDirect = matchPrefix(value, DIRECT_PREF_VERBS)
+  if (afterDirect !== undefined) return afterDirect.length > 0 ? afterDirect : undefined
+  return undefined
+}
+
+function matchesLabeledUpdateSlot(
+  text: string,
+  verbs: readonly string[],
+): boolean {
+  const afterVerb = matchPrefix(text, verbs)
+  if (afterVerb === undefined) return false
+  return hasClauseFreeValue(stripOptionalColon(afterVerb))
+}
+
+function matchesNicknameSlot(raw: string, value: string): boolean {
+  const rawAfter = stripLeadingOnce(raw, ['以后'])
+  if (rawAfter.startsWith('叫我') && hasClauseFreeValue(rawAfter.slice(2))) return true
+  return value.startsWith('叫我') && hasClauseFreeValue(value.slice(2))
+}
+
+function matchesPackageManagerSlot(value: string): boolean {
+  const afterPkgSubj = stripLeadingOnce(value, PKG_SUBJECTS)
+  const afterPkgMod = stripLeadingOnce(afterPkgSubj, PKG_MODS)
+  const afterPkgVerb = stripLeadingOnce(afterPkgMod, PKG_VERBS)
+  if (PKG_TOOLS.some(tool => afterPkgVerb.startsWith(tool))) return true
+  for (const label of ['包管理器', '依赖管理'] as const) {
+    const idx = value.indexOf(label)
+    if (idx >= 0 && matchesLabeledUpdateSlot(value.slice(idx + label.length), PKG_MGMT_VERBS)) return true
+  }
+  return false
+}
+
+function matchesOccupationSlot(value: string): boolean {
+  const occHead = stripLeadingOnce(value, ['目前', '当前', '现在'])
+  const occLabel = stripLeadingOnce(occHead, ['的'])
+  const afterOccLabel = matchPrefix(occLabel, ['职业', '岗位', '职位', '角色'])
+  if (afterOccLabel !== undefined && matchesLabeledUpdateSlot(afterOccLabel, ['改成', '换成', '改为', '是', '为'])) return true
+  const afterOccVerb = matchPrefix(occHead, OCCUPATION_VERBS)
+  if (afterOccVerb === undefined) return false
+  const roleBody = stripLeadingOnce(afterOccVerb, OCCUPATION_DOMAINS)
+  return OCCUPATION_TITLES.some(title => title === roleBody)
+}
 
 /** 稳定的有限文字匹配，不声称理解任意语义改写。
  * @param text - 待匹配或保留的完整正文；不在此截断。
  * @returns 保留C++等有效标识差异的文字比较值。
  */
-export function literal(text: string): string { return text.normalize('NFKC').toLocaleLowerCase().replace(/\s+/gu, '').replace(/[，。！？、；：,.!?;:]+$/u, '') }
+export function literal(text: string): string { return text.normalize('NFKC').toLocaleLowerCase().replace(WS_RUN_RE, '').replace(TRAILING_PUNCT_RE, '') }
 /** 完整事实的有限同义规范化，不删除标识符或否定词。
  * @param text - 待比较的完整事实。
  * @returns 仅统一用户/我和喜欢/偏好后的完整值。
@@ -101,7 +247,12 @@ export function literal(text: string): string { return text.normalize('NFKC').to
 export function canonicalFact(text: string): string {
   const cached = canonicalFactCache.get(text)
   if (cached !== undefined) return cached
-  const built = literal(text).replace(/^(?:用户|我)/u, '').replace(/^不偏好/u, '不喜欢').replace(/^偏好/u, '喜欢')
+  const stripped = stripLeadingOnce(literal(text), USER_PREFIXES)
+  const built = stripped.startsWith('不偏好')
+    ? `不喜欢${stripped.slice(3)}`
+    : stripped.startsWith('偏好')
+      ? `喜欢${stripped.slice(2)}`
+      : stripped
   if (canonicalFactCache.size >= MAX_CANONICAL_FACT_CACHE) {
     const oldest = canonicalFactCache.keys().next().value
     if (oldest !== undefined) canonicalFactCache.delete(oldest)
@@ -111,51 +262,71 @@ export function canonicalFact(text: string): string {
 }
 function factSlot(text: string): string | undefined {
   const raw = canonicalFact(text)
-  const value = raw
-    .replace(/^(?:其实|本来|现在|目前|当前|已经|最近|平时|平常|以后|从此|还是)+/u, '')
-    .replace(/[了啦呀哦呢吧嘛啊]+$/u, '')
-  if (/^(?:以后)?叫我[^,，。；;:：!?！？]+$/u.test(raw) || /^叫我[^,，。；;:：!?！？]+$/u.test(value)) return 'nickname'
-  const preference = FACT_PREFERENCE_RE.exec(value)
-  if (preference?.[1] !== undefined) {
-    const rawTarget = preference[1].trim()
-    if (rawTarget.length > 0 && !/[,，。；;:：!?！？]/u.test(rawTarget)) {
-      const target = rawTarget.replace(/^(?:吃|喝)/u, '')
-      return `preference:${target.length > 0 ? target : rawTarget}`
-    }
+  const value = stripTrailingChars(stripLeadingRepeated(raw, TEMPORAL_PREFIXES), TRAILING_PARTICLES)
+  if (matchesNicknameSlot(raw, value)) return 'nickname'
+  const rawTarget = stripPreferenceVerb(value)?.trim()
+  if (rawTarget !== undefined && rawTarget.length > 0 && !hasAnyChar(rawTarget, CLAUSE_PUNCT)) {
+    const target = stripLeadingOnce(rawTarget, ['吃', '喝'])
+    return `preference:${target.length > 0 ? target : rawTarget}`
   }
-  const normalizedLiteral = literal(text).replace(/[了啦呀哦呢吧嘛啊]+$/u, '')
-  if (/^(?:用户|我)?(?:其实|本来|现在|目前|当前|已经|最近)?(?:住在|居住在|定居在|生活在|搬到(?:了)?|搬去(?:了)?)[^,，。；;:：!?！？]+$/u.test(normalizedLiteral)) return 'residence'
-  if (/^(?:的)?(?:主力|主要|常用)?(?:编程)?语言(?:是|为|改成|换成|改为|改用|换用|切到)[:：]?[^,，。；;:：!?！？]+$/u.test(value)
-    || /^(?:目前|当前|现在|平时|已经)?(?:主要使用|主力用|主要用|改用|换用|切到)[^,，。；;:：!?！？]+(?:写代码|开发|编程)$/u.test(value)) {
-    return 'primary-language'
+  const normalizedLiteral = stripTrailingChars(literal(text), TRAILING_PARTICLES)
+  const resBody = stripLeadingOnce(stripLeadingOnce(normalizedLiteral, USER_PREFIXES), PREF_TEMPORAL_PREFIXES)
+  const resTarget = matchPrefix(resBody, RESIDENCE_VERBS)
+  if (resTarget !== undefined && hasClauseFreeValue(resTarget)) return 'residence'
+
+  const afterDe = stripLeadingOnce(value, ['的'])
+  const langLabel = stripLeadingOnce(stripLeadingOnce(afterDe, ['主力', '主要', '常用']), ['编程'])
+  if (langLabel.startsWith('语言') && matchesLabeledUpdateSlot(langLabel.slice(2), UPDATE_VERBS)) return 'primary-language'
+  const langAltVerb = matchPrefix(stripLeadingOnce(value, ['目前', '当前', '现在', '平时', '已经']), LANG_SET_VERBS)
+  if (langAltVerb !== undefined) {
+    const langMid = matchSuffix(langAltVerb, LANG_SET_SUFFIXES)
+    if (langMid !== undefined && hasClauseFreeValue(langMid)) return 'primary-language'
   }
-  if (/^(?:的)?(?:常用|主力|主要)?(?:编辑器|ide)(?:是|为|用|改成|换成|改为|改用|换用|切到)[:：]?[^,，。；;:：!?！？]+$/iu.test(value)
-    || /^(?:平时|主要|常用|改用|换用|切到)(?:用|使用)?[^,，。；;:：!?！？]+(?:编辑器|ide)$/iu.test(value)) {
-    return 'editor'
+
+  const editorLabel = stripLeadingOnce(afterDe, EDITOR_MODS)
+  const afterEditorNoun = matchPrefix(editorLabel, EDITOR_NOUNS)
+  if (afterEditorNoun !== undefined && matchesLabeledUpdateSlot(afterEditorNoun, EDITOR_USE_VERBS)) return 'editor'
+  const afterEditorAlt = matchPrefix(value, EDITOR_ALT_PREFIXES)
+  if (afterEditorAlt !== undefined) {
+    const editorMid = matchSuffix(stripLeadingOnce(afterEditorAlt, ['使用', '用']), EDITOR_NOUNS)
+    if (editorMid !== undefined && hasClauseFreeValue(editorMid)) return 'editor'
   }
-  if (/^(?:的)?(?:所在)?时区(?:是|为|在|改成|换成|改为|切到)[:：]?[^,，。；;:：!?！？]+$/u.test(value)) return 'timezone'
-  if (/^(?:的)?(?:平时|日常)?作息(?:是|为|改成|换成|改为)[:：]?[^,，。；;:：!?！？]+$/u.test(value)) return 'schedule'
-  if (/^(?:目前|当前|现在)?(?:的)?(?:职业|岗位|职位|角色)(?:是|为|改成|换成|改为)[:：]?[^,，。；;:：!?！？]+$/u.test(value)
-    || /^(?:目前|当前|现在)?(?:是一名|是个|是|做|担任)(?:全栈|后端|前端|算法|测试|运维|架构|产品|设计)?(?:工程师|开发者|程序员|架构师|产品经理|设计师|研究员|学生)$/u.test(value)) {
-    return 'occupation'
-  }
-  if (/^(?:项目|前端|后端|团队|仓库|工作区)?(?:统一|默认|主要|改|换)?(?:使用|用|改用|换用|切到)?(?:pnpm|npm|yarn|bun|uv|poetry|pip|cargo|maven|gradle)/iu.test(value)
-    || /(?:包管理器|依赖管理)(?:是|为|用|改用|换用|统一用)[:：]?[^,，。；;:：!?！？]+$/iu.test(value)) {
-    return 'package-manager'
-  }
-  if (/^(?:默认|平时|界面|外观)?(?:喜欢|偏好|使用|用|切到|改用)?(?:深色|浅色|暗黑|亮色|夜间|dark|light)(?:模式|主题|外观)?$/iu.test(value)) {
-    return 'ui-theme'
-  }
-  if (/^(?:默认|以后|回复|交流|回答)(?:请|都|尽量)?(?:用|使用)(?:中文|英文|简体中文|繁体中文|日语|chinese|english)/iu.test(value)) {
-    return 'reply-language'
-  }
+
+  const tzLabel = stripLeadingOnce(afterDe, ['所在'])
+  if (tzLabel.startsWith('时区') && matchesLabeledUpdateSlot(tzLabel.slice(2), ['改成', '换成', '改为', '切到', '是', '为', '在'])) return 'timezone'
+  const schedLabel = stripLeadingOnce(afterDe, ['平时', '日常'])
+  if (schedLabel.startsWith('作息') && matchesLabeledUpdateSlot(schedLabel.slice(2), ['改成', '换成', '改为', '是', '为'])) return 'schedule'
+  if (matchesOccupationSlot(value)) return 'occupation'
+  if (matchesPackageManagerSlot(value)) return 'package-manager'
+
+  const themeBody = stripLeadingOnce(stripLeadingOnce(value, THEME_PREFIXES), THEME_VERBS)
+  const themeVal = matchPrefix(themeBody, THEME_VALUES)
+  if (themeVal !== undefined && (themeVal.length === 0 || THEME_SUFFIXES.some(suffix => suffix === themeVal))) return 'ui-theme'
+
+  const replyBody = stripLeadingOnce(stripLeadingOnce(value, REPLY_PREFIXES), REPLY_MODS)
+  const replyAfterVerb = matchPrefix(replyBody, REPLY_VERBS)
+  if (replyAfterVerb !== undefined && REPLY_LANGUAGES.some(lang => replyAfterVerb.startsWith(lang))) return 'reply-language'
   return undefined
 }
 function planParts(text: string): { key: string; items: string[] } | undefined {
-  const match = /^(今天|明天|今晚|本周|这周|下周|本月|这两天|这几天)(准备|计划)([^。；;！？!?]+)$/u.exec(canonicalFact(text))
-  const [, day, intent, details] = match ?? []
-  if (day === undefined || intent === undefined || details === undefined || /不|取消|放弃/u.test(details)) return undefined
-  const items = details.split(/与|和|及|、/u)
+  const canonical = canonicalFact(text)
+  const day = PLAN_DAYS.find(item => canonical.startsWith(item))
+  if (day === undefined) return undefined
+  const afterDay = canonical.slice(day.length)
+  const intent = PLAN_INTENTS.find(item => afterDay.startsWith(item))
+  if (intent === undefined) return undefined
+  const details = afterDay.slice(intent.length)
+  if (details.length === 0 || hasAnyChar(details, new Set(['。', '；', ';', '！', '？', '!', '?']))) return undefined
+  if (PLAN_NEG_TOKENS.some(token => details.includes(token))) return undefined
+  const items: string[] = []
+  let start = 0
+  for (let i = 0; i < details.length; i += 1) {
+    if (PLAN_SEPARATORS.includes(details[i] as (typeof PLAN_SEPARATORS)[number])) {
+      items.push(details.slice(start, i))
+      start = i + 1
+    }
+  }
+  items.push(details.slice(start))
   if (items.some(item => item.length === 0)) return undefined
   return { key: `${day}:${intent}`, items: [...new Set(items)] }
 }

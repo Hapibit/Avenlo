@@ -401,7 +401,7 @@ describe('memory nine verified bugs regression suite', () => {
     expect(bjRerank.rerankedBy).toBe('bailian-rerank')
     expect(fetchedUrls[1]).toBe('https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank')
 
-    const defaultBailianRerank = await rerankRecallCandidates({
+    const unconfiguredBailianRerank = await rerankRecallCandidates({
       ctx: fakeCtx,
       query: '部署区域',
       records: candidates,
@@ -413,8 +413,8 @@ describe('memory nine verified bugs regression suite', () => {
       isScopeAuthorized: () => true,
       signal: new AbortController().signal,
     })
-    expect(defaultBailianRerank.rerankedBy).toBe('bailian-rerank')
-    expect(fetchedUrls[2]).toBe('https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank')
+    expect(unconfiguredBailianRerank.rerankedBy).toBe('none')
+    expect(fetchedUrls).toHaveLength(2)
 
     const nonBailianRerank = await rerankRecallCandidates({
       ctx: fakeCtx,
@@ -429,7 +429,7 @@ describe('memory nine verified bugs regression suite', () => {
       signal: new AbortController().signal,
     })
     expect(nonBailianRerank.rerankedBy).toBe('none')
-    expect(fetchedUrls).toHaveLength(3)
+    expect(fetchedUrls).toHaveLength(2)
 
     // End-to-end avenlo_memory_search tool with Bailian Singapore config forwards bailianRegion -> dashscope-intl
     const home = await makeTempDir('avenlo-bug4-tool-')
@@ -482,7 +482,8 @@ describe('memory nine verified bugs regression suite', () => {
       signal: sig,
     })
     expect(searchRes.isError).toBe(false)
-    expect(toolUrls).toContain('https://dashscope-intl.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank')
+    expect(toolUrls).toContain('https://dashscope-intl.aliyuncs.com/compatible-mode/v1/embeddings')
+    expect(toolUrls.some(url => url.includes('/text-rerank'))).toBe(false)
     expect(toolUrls.some(url => url.startsWith('https://dashscope.aliyuncs.com/'))).toBe(false)
   })
 

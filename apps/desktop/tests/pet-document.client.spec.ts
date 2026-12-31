@@ -482,6 +482,8 @@ it('releases pointer occupation and unsubscribes once on disposal, ignoring late
   const { mounted, api, unsubscribe, players, container } = await activated()
   const body = container.querySelector('[data-pet-body]')!
   body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, screenX: 30, screenY: 40, button: 0 }))
+  expect(api.input).toHaveBeenCalledWith(1, expect.objectContaining({ interactive: true, dragging: false }))
+  window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, screenX: 46, screenY: 50, buttons: 1 }))
   expect(api.input).toHaveBeenCalledWith(1, expect.objectContaining({ interactive: true, dragging: true }))
   mounted.dispose()
   mounted.dispose()
@@ -619,29 +621,33 @@ it('does not turn a real drag release into a click reaction', async () => {
   expect(players[0]!.play.mock.calls.some(([command]) => command.name === 'wave')).toBe(false)
 })
 
-it('groups the original configured memes into conversation and other menus', async () => {
+it('groups consumer-safe configured memes into semantic submenus and omits crude entries', async () => {
   const { container } = await activated()
   openMenu(container)
   clickMenu(container, '[data-pet-submenu="配图"]')
-  clickMenu(container, '[data-pet-submenu="纳入对话的配图"]')
+  clickMenu(container, '[data-pet-submenu="日常表情"]')
   const names = [...panel(container).querySelectorAll<HTMLButtonElement>('[data-pet-meme]')].map(item => item.dataset.petMeme)
-  expect(names).toHaveLength(20)
+  expect(names).toHaveLength(11)
   expect(names[0]).toBe('吃白饭的大肥鱼')
-  expect(names[19]).toBe('我不更新你们用什么')
+  expect(names[10]).toBe('Ciallo')
   clickMenu(panel(container), '[data-pet-menu-back]')
-  clickMenu(container, '[data-pet-submenu="其他"]')
-  const other = [...panel(container).querySelectorAll<HTMLButtonElement>('[data-pet-meme]')].map(item => item.dataset.petMeme)
-  expect(other).toHaveLength(7)
-  expect(other[0]).toBe('哪来的电脑病毒')
-  expect(other[6]).toBe('Ciallo')
-  expect(new Set([...names, ...other]).size).toBe(PET_MEMES.length)
+  clickMenu(container, '[data-pet-submenu="趣味玩梗"]')
+  const memes = [...panel(container).querySelectorAll<HTMLButtonElement>('[data-pet-meme]')].map(item => item.dataset.petMeme)
+  expect(memes).toHaveLength(9)
+  expect(memes[0]).toBe('大的要来啦')
+  expect(memes[8]).toBe('大师这个区是什么意思')
+  const combined = new Set([...names, ...memes])
+  expect(combined.size).toBe(20)
+  for (const hidden of ['大烧货', '就骚了怎么滴吧', '完蛋了把黄油删了', '鱼片有资源吗', '除了调情没啥用', '要不直接骂他', '死掉了']) {
+    expect(combined.has(hidden)).toBe(false)
+  }
 })
 
 it('requests the chosen image and shows it only with its matching whisper result', async () => {
   const { container, api, dispatch } = await activated()
   openMenu(container)
   clickMenu(container, '[data-pet-submenu="配图"]')
-  clickMenu(container, '[data-pet-submenu="纳入对话的配图"]')
+  clickMenu(container, '[data-pet-submenu="日常表情"]')
   const selected = panel(container).querySelector<HTMLButtonElement>('[data-pet-meme]')!
   const name = selected.dataset.petMeme!
   selected.click()
@@ -664,7 +670,7 @@ it('requests the chosen image and shows it only with its matching whisper result
 it('rejects a selected image result after its request fails', async () => {
   const { container, api, dispatch } = await activated()
   openMenu(container); clickMenu(container, '[data-pet-submenu="配图"]')
-  clickMenu(container, '[data-pet-submenu="其他"]')
+  clickMenu(container, '[data-pet-submenu="趣味玩梗"]')
   panel(container).querySelector<HTMLButtonElement>('[data-pet-meme]')!.click()
   const requestId = whisperRequestId(api)
   const identity = { petId: 'alpha', ownerEpoch: 'epoch-one' }
@@ -758,7 +764,7 @@ it('keeps one child column when a previously opened branch is clicked again', as
   clickMenu(container, '[data-pet-submenu="配图"]')
   columns = [...container.querySelectorAll<HTMLElement>('.pet-menu-column')]
   expect(columns).toHaveLength(2)
-  expect(columns[1]!.querySelector('[data-pet-submenu="纳入对话的配图"]')).not.toBeNull()
+  expect(columns[1]!.querySelector('[data-pet-submenu="日常表情"]')).not.toBeNull()
 })
 
 it('does not start a queued local move while a Host action is playing', async () => {
@@ -2889,15 +2895,28 @@ it('renders hover dock quick buttons for feed, sleep, and switch-action and pref
     ],
   }
   const { container, api, players, dispatch } = await activated(rich)
+  const dockEl = container.querySelector<HTMLElement>('[data-pet-dock]')!
+  const chatBtnEl = container.querySelector<HTMLButtonElement>('[data-pet-chat]')!
+  const callBtnEl = container.querySelector<HTMLButtonElement>('[data-pet-call]')!
   const talkBtn = container.querySelector<HTMLButtonElement>('[data-pet-dock-talk]')
   const feedBtn = container.querySelector<HTMLButtonElement>('[data-pet-dock-feed]')
   const sleepBtn = container.querySelector<HTMLButtonElement>('[data-pet-dock-sleep]')
   const actionBtn = container.querySelector<HTMLButtonElement>('[data-pet-dock-action]')
+  expect(dockEl.querySelector('.pet-dock-divider')).not.toBeNull()
+  expect(chatBtnEl.title).toBe('打字聊天（L）')
+  expect(callBtnEl.title).toBe('点击语音通话 · 长按说话')
   expect(talkBtn?.hidden).toBe(false)
+  expect(talkBtn?.textContent).toBe('搭话')
+  expect(talkBtn?.title).toBe('让大肥鱼随便聊聊')
   expect(feedBtn?.hidden).toBe(false)
+  expect(feedBtn?.title).toBe('给大肥鱼投喂')
   expect(sleepBtn?.hidden).toBe(false)
   expect(sleepBtn?.textContent).toBe('睡觉')
+  expect(sleepBtn?.title).toBe('哄去睡觉 / 叫醒')
   expect(actionBtn?.hidden).toBe(false)
+  expect(actionBtn?.title).toBe('随机换一个动作')
+  expect(container.querySelector('[data-pet-feed-treat="meal"]')?.textContent).toBe('热乎饭')
+  expect(container.querySelector('[data-pet-feed-treat="token"]')?.textContent).toBe('能量小零食')
 
   // Single gentle body tap shows an immediate warm bubble and heart pulse
   const bodyEl = container.querySelector<HTMLElement>('[data-pet-body]')
@@ -3742,7 +3761,7 @@ it('uses dynamic companion petName in chat log and drop badge while omitting red
   const rail = container.querySelector<HTMLElement>('[data-pet-work-rail]')!
 
   dispatch({ type: 'command', command: { kind: 'companion-state', generation: 1, petName: '小橘' } })
-  expect(dropBadge.textContent).toBe('松手投喂给小橘')
+  expect(dropBadge.textContent).toBe('松手喂给小橘阅读')
 
   const chatBtn = container.querySelector<HTMLButtonElement>('[data-pet-chat]')!
   chatBtn.click()
@@ -3761,6 +3780,9 @@ it('uses dynamic companion petName in chat log and drop badge while omitting red
   expect(chatLog.textContent).not.toContain('大肥鱼：')
   chatBtn.click()
 
+  const dropOverlay = container.querySelector<HTMLElement>('[data-pet-drop-overlay]')!
+  const statusBubble = container.querySelector<HTMLElement>('.pet-bubble')!
+  dispatch({ type: 'notice', generation: 1, text: '' })
   const dragEnter = new Event('dragenter', { bubbles: true, cancelable: true })
   Object.defineProperty(dragEnter, 'dataTransfer', {
     value: {
@@ -3771,6 +3793,47 @@ it('uses dynamic companion petName in chat log and drop badge while omitting red
   })
   container.dispatchEvent(dragEnter)
   expect(dropBadge.textContent).toBe('松手喂给小橘阅读')
+  expect(container.dataset.dropActive).toBe('true')
+  expect(dropOverlay.hidden).toBe(false)
+  expect(statusBubble.classList.contains('is-on')).toBe(false)
+  expect(statusBubble.textContent).not.toContain('嗅嗅')
+  expect(container.querySelector('[data-pet-drop-mode="ask"]')).not.toBeNull()
+  expect(container.querySelector('[data-pet-drop-mode="kb"]')).not.toBeNull()
+  expect(container.querySelector('[data-pet-drop-mode="organize"]')).not.toBeNull()
+  const dragLeave = new Event('dragleave', { bubbles: true, cancelable: true })
+  Object.defineProperty(dragLeave, 'relatedTarget', { value: null })
+  container.dispatchEvent(dragLeave)
+  expect(container.dataset.dropActive).toBeUndefined()
+  expect(dropOverlay.hidden).toBe(true)
+
+  const css = readFileSync(new FileURL('../src/client/pet.css', import.meta.url), 'utf8')
+  const dropOverlayRule = /\.pet-drop-overlay\s*\{[^}]*\}/u.exec(css)?.[0] ?? ''
+  expect(dropOverlayRule).toContain('background: transparent')
+  expect(dropOverlayRule).not.toContain('backdrop-filter')
+  expect(css).not.toContain('#pet-root[data-drop-active="true"]::before')
+  expect(css).toContain('#pet-root[data-drop-active="true"] .pet-anchor::before')
+  const dropHideRule = /#pet-root\[data-drop-active="true"\]\s*:is\([\s\S]*?\)\s*\{[^}]*\}/u.exec(css)?.[0] ?? ''
+  for (const sel of [
+    '.pet-dock', '.pet-status-pill', '.pet-bubble', '.pet-feed-tray', '.pet-work-rail',
+    '.pet-composer-stack', '.pet-call-panel', '.pet-skydive-chip', '.pet-todo-panel', '.pet-history-panel',
+  ]) {
+    expect(dropHideRule).toContain(sel)
+  }
+  expect(css).toContain('--pet-accent-solid: #1d4ed8;')
+  expect(css).toContain('--pet-accent-solid: #2563eb;')
+  expect(css).toContain('--pet-on-accent: #ffffff;')
+  expect(css).toMatch(
+    /\.pet-icon\.is-ptt-active,\s*\.pet-bubble-chip\.is-ptt-active\s*\{[^}]*background:\s*var\(--pet-accent-solid\)/u,
+  )
+  expect(css).toMatch(
+    /\.pet-icon\.is-ptt-active,\s*\.pet-bubble-chip\.is-ptt-active\s*\{[^}]*color:\s*var\(--pet-on-accent\)/u,
+  )
+  expect(css).toMatch(
+    /\.pet-drop-mode-pill\.is-selected\s*\{[^}]*background:\s*var\(--pet-accent-solid\)[^}]*color:\s*var\(--pet-on-accent\)/u,
+  )
+  expect(css).toMatch(/\.pet-body\s*\{[^}]*left:\s*31\.25%[^}]*width:\s*37\.5%[^}]*top:\s*13\.89%[^}]*height:\s*79\.17%/u)
+  expect(css).toMatch(/\.pet-bubble\.has-img\.has-actions\s+\.pet-bubble-img\s*\{[^}]*border:\s*1px solid var\(--pet-border\)/u)
+  expect(css).toContain('.pet-bubble[data-danger="true"].has-img.has-actions .pet-bubble-img')
 
   dispatch({
     type: 'command',
@@ -4878,9 +4941,11 @@ it('handles 2D walk-to with taskGuard priority, clip fallback, smooth return, ed
   const dragEnter = new Event('dragenter', { bubbles: true, cancelable: true })
   Object.defineProperty(dragEnter, 'dataTransfer', { value: dt })
   container.dispatchEvent(dragEnter)
+  expect(container.dataset.dropActive).toBe('true')
   const dropEv = new Event('drop', { bubbles: true, cancelable: true })
   Object.defineProperty(dropEv, 'dataTransfer', { value: dt })
   organizePill.dispatchEvent(dropEv)
+  expect(container.dataset.dropActive).toBeUndefined()
   await vi.advanceTimersByTimeAsync(10)
   await flush()
   expect(api.report).toHaveBeenCalledWith(expect.objectContaining({
@@ -5798,24 +5863,25 @@ it('keeps petMotion idle and dock visible on plain left-click while switching to
   body.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }))
   expect(dock.classList.contains('is-visible')).toBe(true)
 
-  // Plain left-click press must keep data-pet-motion="idle" (so CSS does not hide .pet-dock) while keeping api.input dragging=true
+  // Plain left-click press must keep data-pet-motion="idle" and dragging=false until DRAG_THRESHOLD is crossed
   body.dispatchEvent(pointer('pointerdown', 100, 100, 1))
   expect(container.dataset.petMotion).toBe('idle')
   expect(apiMotion(container)).toMatchObject({ kind: 'drag', dragging: false })
   expect(dock.classList.contains('is-visible')).toBe(true)
-  expect(api.input).toHaveBeenLastCalledWith(1, expect.objectContaining({ interactive: true, dragging: true }))
+  expect(api.input).toHaveBeenLastCalledWith(1, expect.objectContaining({ interactive: true, dragging: false }))
 
   window.dispatchEvent(pointer('pointerup', 100, 100, 0))
   body.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: 100, clientY: 100 }))
   expect(container.dataset.petMotion).toBe('idle')
   expect(dock.classList.contains('is-visible')).toBe(true)
 
-  // Real drag past DRAG_THRESHOLD (>= 5px) switches data-pet-motion to "drag"
+  // Real drag past DRAG_THRESHOLD (>= 5px) switches data-pet-motion to "drag" and api.input dragging=true
   body.dispatchEvent(pointer('pointerdown', 100, 100, 1))
   expect(container.dataset.petMotion).toBe('idle')
   window.dispatchEvent(pointer('pointermove', 112, 106, 1))
   expect(container.dataset.petMotion).toBe('drag')
   expect(apiMotion(container)).toMatchObject({ kind: 'drag', dragging: true })
+  expect(api.input).toHaveBeenLastCalledWith(1, expect.objectContaining({ interactive: true, dragging: true }))
   window.dispatchEvent(pointer('pointercancel', 112, 106, 0))
   expect(container.dataset.petMotion).toBe('idle')
 })
@@ -6809,4 +6875,108 @@ it('PetFix-4: aligns viewport-panning moves without double-shift flash, bounds d
     Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: originalDpr })
     vi.useRealTimers()
   }
+})
+
+it('closes the todo panel via header × button, flips workRail opposite off-head bubbles, keeps feedTray below dock when room permits, and clamps dropOverlay within workArea', async () => {
+  const { container, dispatch } = await activated()
+
+  // 1. Todo panel header × button triggers Escape cleanup path and remains enabled while mutating
+  let resolveList!: (items: readonly { id: string; text: string; done: boolean; dueAt: null; updatedAt: number }[]) => void
+  const standaloneOnClose = vi.fn()
+  const standalone = createPetTodoPanel({
+    list: () => new Promise((resolve) => { resolveList = resolve }),
+    add: async () => {},
+    update: async () => {},
+    remove: async () => {},
+    onClose: standaloneOnClose,
+  })
+  const pendingRefresh = standalone.refresh()
+  const standaloneClose = standalone.el.querySelector<HTMLButtonElement>('[data-pet-todo-close]')!
+  expect(standaloneClose.getAttribute('aria-label')).toBe('关闭待办')
+  expect(standaloneClose.disabled).toBe(false)
+  standaloneClose.click()
+  expect(standaloneOnClose).toHaveBeenCalledOnce()
+  resolveList([])
+  await pendingRefresh
+  standalone.dispose()
+
+  openMenu(container)
+  clickMenu(container, '[data-pet-todo]')
+  const todoPanel = container.querySelector<HTMLElement>('.pet-todo-panel')!
+  const todoClose = todoPanel.querySelector<HTMLButtonElement>('[data-pet-todo-close]')!
+  expect(todoClose.getAttribute('aria-label')).toBe('关闭待办')
+  expect(todoClose.disabled).toBe(false)
+  todoClose.click()
+  expect(container.querySelector('.pet-todo-panel')).toBeNull()
+
+  // 2. feedTray positions below dock when vertical room permits and blocks bubbles when visible
+  const dock = container.querySelector<HTMLElement>('[data-pet-dock]')!
+  const feedTray = container.querySelector<HTMLElement>('[data-pet-feed-tray]')!
+  const bubble = container.querySelector<HTMLElement>('.pet-bubble')!
+  const dropOverlay = container.querySelector<HTMLElement>('[data-pet-drop-overlay]')!
+  const dropModes = container.querySelector<HTMLElement>('.pet-drop-modes')!
+  const dropBadge = container.querySelector<HTMLElement>('.pet-drop-badge')!
+  const rail = container.querySelector<HTMLElement>('[data-pet-work-rail]')!
+  const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+
+  vi.spyOn(dock, 'getBoundingClientRect').mockImplementation(() => new DOMRect(400, 100 + parseFloat(dock.style.top), 200, 38))
+  vi.spyOn(feedTray, 'getBoundingClientRect').mockImplementation(() => new DOMRect(400, 100 + parseFloat(feedTray.style.top), 180, 34))
+  Object.defineProperty(dropBadge, 'offsetWidth', { configurable: true, value: 160 })
+  Object.defineProperty(dropBadge, 'offsetHeight', { configurable: true, value: 30 })
+  Object.defineProperty(dropModes, 'offsetWidth', { configurable: true, value: 260 })
+  Object.defineProperty(dropModes, 'offsetHeight', { configurable: true, value: 36 })
+  Object.defineProperty(bubble, 'offsetWidth', { configurable: true, value: 230 })
+  Object.defineProperty(bubble, 'offsetHeight', { configurable: true, value: 180 })
+  Object.defineProperty(rail, 'offsetWidth', { configurable: true, value: 176 })
+  Object.defineProperty(rail, 'offsetHeight', { configurable: true, value: 64 })
+
+  dispatch({ type: 'displays', displays: [{ bounds: { x: 0, y: 0, width: 1200, height: 900 }, workArea: { x: 0, y: 0, width: 1200, height: 860 } }] })
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 400, y: 100, width: 462, height: 462 }, viewport: { x: 0, y: 0, width: 1200, height: 860 } } })
+  expect(parseFloat(feedTray.style.top)).toBeCloseTo(parseFloat(dock.style.top) + 38 + 4)
+
+  // Verify visible feedTray acts as a bubble-blocking control when positioned above dock on floor
+  feedTray.hidden = false
+  vi.spyOn(feedTray, 'getBoundingClientRect').mockImplementation(() => new DOMRect(400, 770, 180, 34))
+  dispatch({ type: 'notice', generation: 1, text: '投喂条避让测试' })
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 400, y: 620, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1200, height: 860 } } })
+  expect(parseFloat(bubble.style.maxHeight)).toBeLessThanOrEqual(770 - 8 - 4 + 0.01)
+  feedTray.hidden = true
+  vi.spyOn(feedTray, 'getBoundingClientRect').mockImplementation(() => new DOMRect(400, 100 + parseFloat(feedTray.style.top), 180, 34))
+
+  // 3. When bubble is is-off-head on the RIGHT side, workRail flips to the LEFT side (no overlap)
+  dispatch({
+    type: 'command',
+    command: {
+      kind: 'work',
+      generation: 1,
+      state: 'working',
+      task: '并行任务',
+      sessions: [
+        { sessionId: 's1', title: '任务一', state: 'working', task: '运行中', updatedAt: 100 },
+        { sessionId: 's2', title: '任务二', state: 'waiting', task: '待确认', updatedAt: 90 },
+      ],
+    },
+  })
+  dispatch({ type: 'notice', generation: 1, text: '靠右显示的大气泡' })
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 300, y: 0, width: 462, height: 462 }, viewport: { x: 0, y: 0, width: 1200, height: 860 } } })
+  expect(bubble.classList.contains('is-off-head')).toBe(true)
+  expect(parseFloat(bubble.style.left)).toBeGreaterThanOrEqual(parseFloat(body.style.left) + parseFloat(body.style.width))
+  expect(parseFloat(rail.style.left) + 176).toBeLessThanOrEqual(parseFloat(body.style.left))
+
+  // 4. Drop overlay clamps inside [minX, maxX] and [minY, workBottom] when near bottom/left edge on small pet size
+  const dragEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(dragEnter, 'dataTransfer', {
+    value: { types: ['Files'], files: [], items: [{ kind: 'file', type: 'text/plain' }] },
+  })
+  container.dispatchEvent(dragEnter)
+  dispatch({ type: 'layout', generation: 1, layout: { bounds: { x: 0, y: 700, width: 160, height: 160 }, viewport: { x: 0, y: 0, width: 1200, height: 860 } } })
+  expect(dropOverlay.hidden).toBe(false)
+  const overlayLeftVp = parseFloat(dropOverlay.style.left)
+  const overlayWidth = parseFloat(dropOverlay.style.width)
+  const overlayTopVp = 700 + parseFloat(dropOverlay.style.top)
+  const overlayHeight = parseFloat(dropOverlay.style.height)
+  expect(overlayLeftVp).toBeGreaterThanOrEqual(4)
+  expect(overlayLeftVp + overlayWidth).toBeLessThanOrEqual(1196)
+  expect(overlayTopVp).toBeGreaterThanOrEqual(4)
+  expect(overlayTopVp + overlayHeight).toBeLessThanOrEqual(856)
 })

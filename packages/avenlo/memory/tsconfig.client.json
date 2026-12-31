@@ -9,7 +9,8 @@
     "src/types.ts",
     "src/confirmation-policy.ts",
     "src/prospective-memory-types.ts",
-    "src/backup-types.ts"
+    "src/backup-types.ts",
+    "src/study-types.ts"
   ],
   "references": [
     { "path": "../../util/brand" },

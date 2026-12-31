@@ -4,6 +4,7 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
+import { AVENLO_EXPLAIN_REACTION_EVENT } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { RemoteError, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { expect, it, vi } from 'vitest'
 import { inject, mountMemoryUi } from '../src/client/mount.ts'
@@ -121,6 +122,7 @@ it('mounts the human header entry and routes its action to the current Session w
     expect(f.resources.register).toHaveBeenCalledTimes(3)
     expect(f.ctx.slots.entries('conversation.input.left')).toEqual([])
     expect(f.ctx.slots.entries('conversation.input.right')).toEqual([])
+    expect(f.ctx.slots.entries('conversation.composer.dock')).toEqual([])
     await fiber.dispose()
     expect(f.ctx.slots.entries('conversation.session.header.utilities').some(entry => entry.component === MemoryEntry)).toBe(false)
     expect(f.unregisterResource).toHaveBeenCalledTimes(3)
@@ -1009,4 +1011,124 @@ it('gates optional companion and QQ remote mounts using pluginInventory exact ro
     expect(actions?.qqPane).toBe(QqCompanionPane)
     await fiber.dispose()
   } finally { await fullCtx.fiber.dispose() }
+})
+
+it('routes sessionless escape-hatch window reactions to enqueueStudyEscapeHatch and cancels event only when accepted', async () => {
+  const win = new EventTarget()
+  vi.stubGlobal('window', win)
+  const f = await fixture()
+  try {
+    const enqueueStudyEscapeHatch = vi.fn(async () => ({ ok: true as const, value: { id: 'card-1' } }))
+    Object.assign(f.ctx.get('remote:avenloMemory') as object, { enqueueStudyEscapeHatch })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    // 1. Accepted sessionless escape hatch -> calls owner RPC and marks event defaultPrevented
+    const acceptedEvent = new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, {
+      cancelable: true,
+      detail: {
+        kind: 'confused',
+        topic: 'Bayes theorem',
+        detail: 'Posterior update formula',
+        escapeHatch: true,
+        sourceRef: { libraryId: 'lib-1', path: 'notes/bayes.md', page: 4 },
+      },
+    })
+    win.dispatchEvent(acceptedEvent)
+    expect(acceptedEvent.defaultPrevented).toBe(true)
+    expect(enqueueStudyEscapeHatch).toHaveBeenCalledTimes(1)
+    expect(enqueueStudyEscapeHatch).toHaveBeenCalledWith(
+      {
+        topic: 'Bayes theorem',
+        detail: 'Posterior update formula',
+        sourceRef: { libraryId: 'lib-1', path: 'notes/bayes.md', page: 4 },
+      },
+      expect.any(AbortSignal),
+    )
+
+    // 2. Non-escape-hatch reaction without sessionId -> rejected, defaultPrevented stays false
+    const rejectedEvent = new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, {
+      cancelable: true,
+      detail: { kind: 'confused', topic: 'Unscoped topic' },
+    })
+    win.dispatchEvent(rejectedEvent)
+    expect(rejectedEvent.defaultPrevented).toBe(false)
+    expect(enqueueStudyEscapeHatch).toHaveBeenCalledTimes(1)
+
+    await fiber.dispose()
+  } finally {
+    vi.unstubAllGlobals()
+    await f.ctx.fiber.dispose()
+  }
+})
+
+it('reports true async onAck persistence receipts for sessionless and with-session escape hatches and clears dedup on failure', async () => {
+  type Ack = { readonly ok: boolean; readonly error?: string }
+  const win = new EventTarget()
+  vi.stubGlobal('window', win)
+  const f = await fixture()
+  try {
+    const enqueueStudyEscapeHatch = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false as const,
+        error: new RemoteError('avenlo-memory/read-failed', 'memory: 拒绝保存密钥', {}),
+      })
+      .mockResolvedValueOnce({ ok: true as const, value: { recordId: 'card-ok' } })
+    const recordExplainReaction = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false as const,
+        error: new RemoteError('avenlo-memory/read-failed', 'memory: 拒绝保存敏感内容', {}),
+      })
+      .mockResolvedValueOnce({ ok: true as const, value: { updatedRecordId: 'card-s1', queuedCue: false } })
+    Object.assign(f.ctx.get('remote:avenloMemory') as object, { enqueueStudyEscapeHatch, recordExplainReaction })
+
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+
+    const dispatchWithAck = async (detail: Record<string, unknown>): Promise<{ prevented: boolean; ack?: Ack | undefined }> => {
+      let ackPromise: Promise<Ack> | undefined
+      const ev = new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, {
+        cancelable: true,
+        detail: { ...detail, onAck: (promise: Promise<Ack>) => { ackPromise = promise } },
+      })
+      win.dispatchEvent(ev)
+      const ack = ackPromise === undefined ? undefined : await ackPromise
+      return { prevented: ev.defaultPrevented, ack }
+    }
+
+    // Sessionless failure returns { ok: false, error } and releases dedup for immediate retry
+    const first = await dispatchWithAck({ kind: 'confused', topic: 'Retry topic', escapeHatch: true })
+    expect(first.prevented).toBe(true)
+    expect(first.ack).toEqual({ ok: false, error: 'memory: 拒绝保存密钥' })
+
+    const retried = await dispatchWithAck({ kind: 'confused', topic: 'Retry topic', escapeHatch: true })
+    expect(retried.prevented).toBe(true)
+    expect(retried.ack).toEqual({ ok: true })
+    expect(enqueueStudyEscapeHatch).toHaveBeenCalledTimes(2)
+    expect(enqueueStudyEscapeHatch.mock.calls[0]?.[0]).not.toHaveProperty('onAck')
+
+    // With-session escape hatch returns real RemoteResult receipt and releases dedup on failure
+    const sessFail = await dispatchWithAck({ sessionId: 'sess-ack', kind: 'confused', topic: 'Session topic', escapeHatch: true })
+    expect(sessFail.prevented).toBe(true)
+    expect(sessFail.ack).toEqual({ ok: false, error: 'memory: 拒绝保存敏感内容' })
+
+    const sessOk = await dispatchWithAck({ sessionId: 'sess-ack', kind: 'confused', topic: 'Session topic', escapeHatch: true })
+    expect(sessOk.prevented).toBe(true)
+    expect(sessOk.ack).toEqual({ ok: true })
+    expect(recordExplainReaction).toHaveBeenCalledTimes(2)
+    expect(recordExplainReaction.mock.calls[0]?.[1]).not.toHaveProperty('onAck')
+
+    // Missing recordExplainReaction method reports { ok: false } instead of faking success
+    delete (f.ctx.get('remote:avenloMemory') as Record<string, unknown>).recordExplainReaction
+    const missing = await dispatchWithAck({ sessionId: 'sess-ack', kind: 'confused', topic: 'Missing RPC topic', escapeHatch: true })
+    expect(missing.prevented).toBe(true)
+    expect(missing.ack?.ok).toBe(false)
+    expect(missing.ack?.error).toContain('recordExplainReaction unavailable')
+
+    await fiber.dispose()
+  } finally {
+    vi.unstubAllGlobals()
+    await f.ctx.fiber.dispose()
+  }
 })

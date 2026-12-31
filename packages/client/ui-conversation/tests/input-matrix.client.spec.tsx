@@ -97,6 +97,7 @@ function mountBar(shell: SessionInputShell, over?: { running?: boolean; disabled
     useMenuLauncher: bindSnapshotSelector(createSnapshotStore<string | null>(null)),
     useVoiceActive: select => select(false),
     useVoiceAvailable: select => select(false),
+    useVoiceHasError: select => select(false),
     renderSlot: (() => null) as InputBarProps['renderSlot'],
     renderSlotChain: (_key, _owner, options) => options?.fallback,
     stop: vi.fn(),

@@ -123,6 +123,17 @@ function normalizeErrorCode(raw: string | undefined): ObservationErrorCode {
   return 'BACKEND_FAILED'
 }
 
+function resolveUnpackedWorkerPath(candidates: readonly string[]): string {
+  for (const candidate of candidates) {
+    const unpacked = candidate.replace(/app\.asar([\\/])/iu, 'app.asar.unpacked$1')
+    if (unpacked !== candidate && existsSync(unpacked)) return unpacked
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return candidates[0] ?? ''
+}
+
 /**
  * Resolve the subprocess command, arguments, and environment for spawning `cua-worker-entry`.
  * In compiled builds (`import.meta.url` ending in `.js`), executes `./cua-worker-entry.js` directly
@@ -141,11 +152,12 @@ export function resolveCuaWorkerLaunchSpec(options: {
     ELECTRON_RUN_AS_NODE: '1',
   }
   if (options.workerScriptPath !== undefined) {
-    const isTs = options.workerScriptPath.endsWith('.ts')
+    const scriptPath = resolveUnpackedWorkerPath([options.workerScriptPath])
+    const isTs = scriptPath.endsWith('.ts')
     const args = isTs
-      ? ['--import', import.meta.resolve('tsx/esm'), options.workerScriptPath, '--cua-worker']
-      : [options.workerScriptPath, '--cua-worker']
-    return { command, args, env, scriptPath: options.workerScriptPath }
+      ? ['--import', import.meta.resolve('tsx/esm'), scriptPath, '--cua-worker']
+      : [scriptPath, '--cua-worker']
+    return { command, args, env, scriptPath }
   }
 
   const selfUrl = import.meta.url
@@ -153,7 +165,7 @@ export function resolveCuaWorkerLaunchSpec(options: {
   if (!isSourceTs) {
     const primaryJsPath = fileURLToPath(new URL('./cua-worker-entry.js', selfUrl))
     const typesJsPath = fileURLToPath(new URL('./types/cua-worker-entry.js', selfUrl))
-    const jsPath = [primaryJsPath, typesJsPath].find(candidate => existsSync(candidate)) ?? primaryJsPath
+    const jsPath = resolveUnpackedWorkerPath([primaryJsPath, typesJsPath])
     return {
       command,
       args: [jsPath, '--cua-worker'],
@@ -173,7 +185,9 @@ export function resolveCuaWorkerLaunchSpec(options: {
     }
   } catch (error) {
     reportObservationUnexpectedFallback('tsx/esm resolve fallback to built worker', error, 'module')
-    const fallbackJsPath = fileURLToPath(new URL('../lib/types/cua-worker-entry.js', selfUrl))
+    const fallbackJsPath = resolveUnpackedWorkerPath([
+      fileURLToPath(new URL('../lib/types/cua-worker-entry.js', selfUrl)),
+    ])
     if (existsSync(fallbackJsPath)) {
       return {
         command,

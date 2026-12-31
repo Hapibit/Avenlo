@@ -9,6 +9,7 @@ import type {
   GrowthId, GrowthNodeLayer, GrowthStreamKind, GrowthTrait, GrowthUpdate, PersonaBaseline, PersonaRecord, PersonaUpdate,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { StudyOpenMemoryDetail, StudyPedagogyMode, StudySourceRef } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { MemoryPreference, MemoryPreferenceUpdate } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { DayPlan, LifeCommand, LifeHistoryTarget, BodyUpdate, BodyAction, CompanionGenerationKind, CompanionLifestyleView, CompanionAmbientNow } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { CompanionConsolidateResult, CompanionProactiveBudget, CompanionVibePreset } from './CompanionCapsule.tsx'
@@ -102,6 +103,7 @@ export interface CompanionLearningHighlight {
   readonly sessionId?: string | undefined
   readonly graphFilePath?: string | undefined
   readonly sourceDoc?: { readonly path: string; readonly page?: number | undefined } | undefined
+  readonly sourceRef?: StudySourceRef | undefined
 }
 
 /** Approved idle media returned by the owner's optional pet service. */
@@ -127,6 +129,7 @@ export interface CompanionLifeHeroSnapshot {
   readonly diaryHour: number
   readonly vibePreset: CompanionVibePreset
   readonly teachingStyle?: CompanionTeachingStyle | undefined
+  readonly studyMode?: StudyPedagogyMode | undefined
   readonly recentLearningHighlights?: readonly CompanionLearningHighlight[] | undefined
   readonly latestDiary?: CompanionHeroLatestDiary | undefined
   readonly diaryCount?: number | undefined
@@ -387,9 +390,16 @@ export interface MemoryOwnerBackupImportPayload {
   readonly expiresAt?: string | undefined
 }
 
+/** Pending cross-panel filter dispatched when navigating from Study Workbench into Memory Book. */
+export interface PendingMemoryFilterRequest {
+  readonly seq: number
+  readonly detail: StudyOpenMemoryDetail
+}
+
 /** The selected Session supplies question routing; writes stay in the Host. */
 export interface MemoryEntryInjected {
   subscribeChanges?: MemoryChangeSubscription
+  openStudyWorkbench?: (() => boolean) | undefined
   listEscalations?: (sessionId: string | undefined, signal: AbortSignal) => Promise<readonly CompanionAttentionEscalation[]>
   acknowledgeEscalation?: (id: string, signal: AbortSignal) => Promise<boolean>
   setPreference?: (id: MemoryId, update: MemoryPreferenceUpdate, expected: MemoryPreference | null, signal: AbortSignal) => Promise<void>
@@ -466,6 +476,9 @@ export interface PersonalTodoActions {
 /** Only the authenticated user page can prepare and commit its exact Host preview. */
 export interface MemoryOwnerInjected {
   subscribeChanges?: MemoryChangeSubscription
+  openStudyWorkbench?: (() => boolean) | undefined
+  getPendingMemoryFilter?: (() => PendingMemoryFilterRequest | null) | undefined
+  clearPendingMemoryFilter?: ((seq: number) => void) | undefined
   listEscalations?: MemoryEntryInjected['listEscalations']
   acknowledgeEscalation?: MemoryEntryInjected['acknowledgeEscalation']
   setMemoryPreference?: MemoryEntryInjected['setPreference']

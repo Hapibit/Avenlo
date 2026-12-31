@@ -15,6 +15,15 @@ import {
   DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET,
   estimateMemoryTokenCount,
 } from './prestep-token-budget.ts'
+import {
+  runMemoryBatchRefund,
+  runMemoryBatchReserve,
+  runSqliteBatchRefund,
+  runSqliteBatchReserve,
+  type BudgetBatchRefundSpec,
+  type BudgetBatchReserveOutcome,
+  type BudgetBatchReserveSpec,
+} from './budget-batch-ops.ts'
 
 /** 全站共享后台辅助模型日度预算窗口前缀（按 UTC 日期滚动：`bg:aux:YYYY-MM-DD`）。 */
 export const DEFAULT_AUX_BUDGET_WINDOW_PREFIX = SHARED_AUX_BUDGET_WINDOW_PREFIX
@@ -171,6 +180,7 @@ export class BudgetLedger {
   private pendingFallbackGenerationBumps = 0
   private readonly memBudgets = new Map<string, { granted: number; used: number }>()
   private readonly memCredits = new Set<string>()
+  private readonly memBatchSpecs = new Map<string, ReadonlyMap<string, number>>()
   private readonly dirtyMemBudgets = new Set<string>()
   private readonly dirtyMemCredits = new Set<string>()
   private readonly explicitGrantedWindows = new Set<string>()
@@ -552,6 +562,83 @@ export class BudgetLedger {
   }
 
   /**
+   * 在单次 `BEGIN IMMEDIATE` 事务中原子预占多个预算窗口（全成功或全零变更，按单一 `creditId` 幂等去重）。
+   * @param items - 待同时校验与扣减的窗口列表。
+   * @param creditId - 可选复合幂等消费键。
+   * @returns 原子多窗口预占结果与各窗口余额快照。
+   */
+  reserveBatch(items: readonly BudgetBatchReserveSpec[], creditId?: string): BudgetBatchReserveOutcome {
+    const normalized: BudgetBatchReserveSpec[] = []
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]
+      if (item === undefined) continue
+      const w = item.window.trim(), c = normalizePositiveInt(item.cost)
+      const g = item.defaultGrant === undefined ? undefined : normalizeNonNegativeInt(item.defaultGrant)
+      if (w.length === 0 || c === undefined) {
+        return { allowed: false, deduplicated: false, failedIndex: i, backend: 'memory', results: items.map(x => makeReserveResult(x.window, false, false, 0, 0)) }
+      }
+      normalized.push({ window: w, cost: c, ...(g === undefined ? {} : { defaultGrant: g }) })
+    }
+    const unavailable = (): BudgetBatchReserveOutcome => ({
+      allowed: false, deduplicated: false, failedIndex: 0, reason: 'ledger-unavailable', backend: 'memory',
+      results: normalized.map(x => makeReserveResult(x.window, false, false, 0, 0, 'memory', 'ledger-unavailable')),
+    })
+    if (normalized.length === 0 || this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) return unavailable()
+    const creditKey = creditId === undefined ? undefined : `reserve-batch:${creditId}`
+    const mem = {
+      budgets: this.memBudgets, dirtyBudgets: this.dirtyMemBudgets,
+      credits: this.memCredits, dirtyCredits: this.dirtyMemCredits,
+      batchSpecs: this.memBatchSpecs,
+    }
+    const outcome = this.withDb<BudgetBatchReserveOutcome>(
+      true,
+      () => (this.inMemoryOnly ? runMemoryBatchReserve(mem, normalized, creditKey) : unavailable()),
+      db => this.runInTx(db, true, () => runSqliteBatchReserve(db, normalized, creditKey)),
+    )
+    if (outcome.backend === 'sqlite' && outcome.allowed && !outcome.deduplicated) {
+      for (const r of outcome.results) this.memBudgets.set(r.window, { granted: r.granted, used: r.used })
+    }
+    return outcome
+  }
+
+  /**
+   * 在单次 `BEGIN IMMEDIATE` 事务中原子退还多个预算窗口（严格要求匹配已提交的 `creditId` 且不重复退还）。
+   * @param items - 待退还窗口与正整数额度列表。
+   * @param creditId - 可选复合幂等键。
+   * @returns 至少一个窗口实际完成退还时返回 `true`。
+   */
+  refundBatch(items: readonly BudgetBatchRefundSpec[], creditId?: string): boolean {
+    const normalized: BudgetBatchRefundSpec[] = []
+    for (const item of items) {
+      const w = item.window.trim(), a = normalizePositiveInt(item.amount)
+      if (w.length === 0 || a === undefined) return false
+      normalized.push({ window: w, amount: a })
+    }
+    if (normalized.length === 0 || this.closed || (!this.inMemoryOnly && this.isSqliteCoolingDown())) return false
+    const reserveKey = creditId === undefined ? undefined : `reserve-batch:${creditId}`
+    const refundKey = creditId === undefined ? undefined : `refund-batch:${creditId}`
+    const mem = {
+      budgets: this.memBudgets, dirtyBudgets: this.dirtyMemBudgets,
+      credits: this.memCredits, dirtyCredits: this.dirtyMemCredits,
+      batchSpecs: this.memBatchSpecs,
+    }
+    type BatchRefundTxResult = {
+      readonly applied: boolean
+      readonly backend: 'sqlite' | 'memory'
+      readonly updates: readonly { window: string; granted: number; used: number }[]
+    }
+    const res = this.withDb<BatchRefundTxResult>(
+      true,
+      () => ({ applied: this.inMemoryOnly ? runMemoryBatchRefund(mem, normalized, reserveKey, refundKey) : false, backend: 'memory', updates: [] }),
+      db => this.runInTx(db, true, () => ({ ...runSqliteBatchRefund(db, normalized, reserveKey, refundKey), backend: 'sqlite' })),
+    )
+    if (res.backend === 'sqlite') {
+      for (const u of res.updates) this.memBudgets.set(u.window, { granted: u.granted, used: u.used })
+    }
+    return res.applied
+  }
+
+  /**
    * 仅当指定窗口尚未建账时，为其初始化默认基线额度，避免覆盖测试或宿主显式配额。
    * @param window - 预算窗口标识。
    * @param defaultGrant - 默认初始授信额度。
@@ -703,17 +790,20 @@ export function configureBackgroundBudgetLedger(ledger: BudgetLedger | undefined
   }
 }
 
+/** 后台预算账本定位源参数。 */
+export interface BackgroundBudgetLedgerSource {
+  readonly ledger?: BudgetLedger
+  readonly storeDirectory?: string
+  readonly store?: object
+  readonly ctx?: object
+}
+
 /**
  * 解析后台额外模型调用当前适用的预算账本（按显式覆盖 -> Store 目录 -> Context 绑定 -> 进程默认）。
  * @param options - 可选 Store、目录路径、Context 或显式账本。
  * @returns 解析到的 `BudgetLedger` 实例。
  */
-export function resolveActiveBackgroundBudgetLedger(options?: {
-  readonly ledger?: BudgetLedger
-  readonly storeDirectory?: string
-  readonly store?: object
-  readonly ctx?: object
-}): BudgetLedger {
+export function resolveActiveBackgroundBudgetLedger(options?: BackgroundBudgetLedgerSource): BudgetLedger {
   if (options?.ledger !== undefined) return options.ledger
   if (activeBackgroundLedgerOverride !== undefined) return activeBackgroundLedgerOverride
   if (options?.storeDirectory !== undefined) return getOrCreateStoreBudgetLedger(options.storeDirectory)
@@ -728,6 +818,12 @@ export function resolveActiveBackgroundBudgetLedger(options?: {
   return defaultBackgroundLedger
 }
 
+/**
+ * 解析当前生效的后台模型调用预算窗口（优先显式窗口，其次兼容已显式授额的遗留默认窗口，否则按 UTC 日切窗口）。
+ * @param ledger - 目标预算账本实例。
+ * @param explicitWindow - 调用方显式指定的窗口名（未指定时自动解析）。
+ * @returns 解析后用于扣减或退还的预算窗口名称。
+ */
 function resolveEffectiveBackgroundWindow(ledger: BudgetLedger, explicitWindow: string | undefined): string {
   if (explicitWindow !== undefined) return explicitWindow
   const dailyWindow = resolveDailyBackgroundBudgetWindow()
@@ -742,27 +838,17 @@ function resolveEffectiveBackgroundWindow(ledger: BudgetLedger, explicitWindow: 
  * @param options - 账本来源、窗口名、消费估值及可选幂等键配置。
  * @returns 预算扣减结果；配额耗尽时返回 `allowed: false`。
  */
-export function reserveBackgroundExtraCall(options: {
-  readonly ledger?: BudgetLedger
-  readonly storeDirectory?: string
-  readonly store?: object
-  readonly ctx?: object
+export function reserveBackgroundExtraCall(options: BackgroundBudgetLedgerSource & {
   readonly window?: string
   readonly estimatedCost: number
   readonly creditId?: string
   readonly defaultGrant?: number
 }): BudgetReserveResult {
-  const ledger = resolveActiveBackgroundBudgetLedger({
-    ...pickDefined({
-      ledger: options.ledger,
-      storeDirectory: options.storeDirectory,
-      store: options.store,
-      ctx: options.ctx,
-    }),
-  })
+  const ledger = resolveActiveBackgroundBudgetLedger(pickDefined({
+    ledger: options.ledger, storeDirectory: options.storeDirectory, store: options.store, ctx: options.ctx,
+  }))
   const window = resolveEffectiveBackgroundWindow(ledger, options.window)
-  const defaultGrant = options.defaultGrant ?? DEFAULT_BACKGROUND_TOKEN_BUDGET
-  ledger.ensureDefaultWindowGrant(window, defaultGrant)
+  ledger.ensureDefaultWindowGrant(window, options.defaultGrant ?? DEFAULT_BACKGROUND_TOKEN_BUDGET)
   return ledger.reserve(window, Math.max(1, Math.ceil(options.estimatedCost)), options.creditId)
 }
 
@@ -771,24 +857,16 @@ export function reserveBackgroundExtraCall(options: {
  * @param options - 账本来源、窗口名、退还额度及可选幂等键配置。
  * @returns 若实际减少了已用额度则返回 `true`，否则返回 `false`。
  */
-export function refundBackgroundExtraCall(options: {
-  readonly ledger?: BudgetLedger
-  readonly storeDirectory?: string
-  readonly store?: object
-  readonly ctx?: object
+export function refundBackgroundExtraCall(options: BackgroundBudgetLedgerSource & {
   readonly window?: string
   readonly amount: number
   readonly creditId?: string
 }): boolean {
   if (!Number.isFinite(options.amount) || options.amount <= 0) return false
-  const ledger = resolveActiveBackgroundBudgetLedger({
-    ...pickDefined({
-      ledger: options.ledger,
-      storeDirectory: options.storeDirectory,
-      store: options.store,
-      ctx: options.ctx,
-    }),
-  })
-  const window = resolveEffectiveBackgroundWindow(ledger, options.window)
-  return ledger.refund(window, Math.ceil(options.amount), options.creditId)
+  const ledger = resolveActiveBackgroundBudgetLedger(pickDefined({
+    ledger: options.ledger, storeDirectory: options.storeDirectory, store: options.store, ctx: options.ctx,
+  }))
+  return ledger.refund(resolveEffectiveBackgroundWindow(ledger, options.window), Math.ceil(options.amount), options.creditId)
 }
+
+export { resolveEffectiveBackgroundWindow }

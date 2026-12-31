@@ -344,7 +344,7 @@ type VolatileOrValue<T> = T | { readonly get: () => T }
 export interface MemoryLiveEmbeddingOptions {
   /** 兼容旧版静态嵌入配置。 */
   readonly embedding?: MemoryEmbeddingConfig
-  /** 热更新模式选择（缺省且无旧版 `embedding` 时默认 `'lexical'`）。 */
+  /** 热更新模式选择（缺省且无旧版 `embedding` 时优先 `'builtin-local'`，本地 ONNX 资源不可用时透明降级为 `'lexical'`）。 */
   readonly embeddingMode?: VolatileOrValue<MemoryEmbeddingMode | undefined>
   /** 热更新本机环回嵌入配置。 */
   readonly localEmbedding?: VolatileOrValue<Partial<MemoryLocalEmbeddingSettings> | undefined>

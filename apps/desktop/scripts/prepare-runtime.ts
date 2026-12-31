@@ -20,7 +20,8 @@ export const BUNDLED_OCR_MODE_ENV = 'AVENLO_BUNDLED_OCR'
 
 /**
  * Bundled OCR packaging mode.
- * - `'bundled'`: default full mode, provisioning CPU PP-OCRv5 runtime and models for `win-x64`.
+ * - `'bundled'`: default full mode, provisioning CPU PP-OCRv5 runtime/models and pinned `bge-small-zh-v1.5` embedding weights
+ *   for `win-x64` (opt out of embedding via `AVENLO_BUNDLE_EMBEDDING=0`).
  * - `'lite'`: opt-out lightweight mode, skipping OCR preparation and clearing stale `runtime/ocr`.
  */
 export type BundledOcrMode = 'bundled' | 'lite'

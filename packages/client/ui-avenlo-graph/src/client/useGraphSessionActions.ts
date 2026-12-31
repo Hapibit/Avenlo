@@ -1,4 +1,5 @@
 /** Session prompt/draft actions, explain-distill sync, learning signals, and offline/image export handlers for `GraphTab`. */
+import type { StudyPromptEventDetail } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 import type * as React from 'react'
 import {
@@ -81,6 +82,7 @@ export interface GraphSessionActionsController {
   readonly expandSubgraphWithAi: (explicitNodeId?: string) => Promise<void>
   readonly explainSelectionInteractive: (explicitNodeId?: string) => Promise<void>
   readonly askAboutSource: (nodeId: string, source: GraphSourceRef) => Promise<void>
+  readonly draftStudyPrompt: (detail: StudyPromptEventDetail) => Promise<void>
   readonly applyPendingDistillMerge: () => Promise<void>
   readonly copyForAi: () => Promise<void>
   readonly handleExportAction: (action: GraphExportAction) => Promise<void>
@@ -649,6 +651,16 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     }
   }, [sessionId, store, t])
 
+  const draftStudyPrompt = useCallback(async (detail: StudyPromptEventDetail) => {
+    try {
+      const mode = await draftInSession(sessionId, detail.prompt)
+      store.setStatus({ key: mode === 'drafted' ? 'studyPromptDrafted' : 'sentToSession' })
+    } catch (error: unknown) {
+      reportOptionalGraphError('draftStudyPrompt', error)
+      store.setStatus({ key: 'sendFailed' })
+    }
+  }, [sessionId, store])
+
   return {
     pendingDistill,
     dismissPendingDistill,
@@ -658,6 +670,7 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     expandSubgraphWithAi,
     explainSelectionInteractive,
     askAboutSource,
+    draftStudyPrompt,
     applyPendingDistillMerge,
     copyForAi,
     handleExportAction,

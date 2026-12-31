@@ -252,14 +252,17 @@ describe('AppFrame', () => {
     expect(getByTestId('rightbar-content')).toBeTruthy()
   })
 
-  it.each([1920, 390])('keeps Windows caption controls mounted at %ipx with a zero-width collapsed column', (width) => {
+  it.each([
+    [1920, 56],
+    [390, 0],
+  ])('keeps Windows caption controls mounted at %ipx with collapsed rail width %ipx', (width, expectedWidth) => {
     document.documentElement.setAttribute('data-windows-titlebar', '')
     try {
       const { frame, instance, sidebarOwner, getByTestId, queryByTestId } = mountFrame()
       if (width < 1024) resize(width)
       else act(() => { instance.actions.toggleSidebar() })
-      expect(tracks(frame)[0]).toBe(0)
-      expect(sidebarOwner()).toMatchObject({ collapsed: true, width: 0, drawer: false })
+      expect(tracks(frame)[0]).toBe(expectedWidth)
+      expect(sidebarOwner()).toMatchObject({ collapsed: true, width: expectedWidth, drawer: false })
       expect(getByTestId('sidebar-content')).toBeTruthy()
       expect(getByTestId('sidebar-content').closest('[inert]')).toBeNull()
       // The caption row keeps the reopen controls; the darwin-only

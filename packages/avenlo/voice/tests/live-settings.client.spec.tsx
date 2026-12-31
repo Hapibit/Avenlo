@@ -127,7 +127,7 @@ it('shows the active connection prerequisite in the settings header', async () =
   expect(zh['connection.error.WORKSPACE_ID_REQUIRED']).not.toMatch(/qwen3\.8-omni-flash|Omni|独立流式识别/u)
   expect(en['connection.error.WORKSPACE_ID_REQUIRED']).not.toMatch(/qwen3\.8-omni-flash|Omni|Streaming ASR/u)
   expect(screen.getByText(zh['settings.connection.workspaceHint'])).toBeTruthy()
-  expect(zh['settings.connection.workspaceHint']).toBe('控屏与实时语音必填')
+  expect(zh['settings.connection.workspaceHint']).toBe('仅部分云服务在实时对话或控屏时需要')
   expect(en['settings.connection.workspaceHint']).toBe('Required for desktop control and realtime voice')
   expect(zh['settings.provider.keyConfigured']).toBe('API Key 已配置')
   expect(en['settings.provider.keyConfigured']).toBe('API key configured')

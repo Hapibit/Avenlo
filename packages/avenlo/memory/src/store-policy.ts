@@ -1,5 +1,6 @@
 /** 会话临时记忆策略、工作区代码锚点活性/槽位缓存、变更订阅中心与写校验辅助。 */
 
+import { sanitizeStudySourceRef, STUDY_FIELD_LIMITS, type StudySourceRef } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
@@ -16,6 +17,7 @@ import {
   type CanonicalTechSlot,
 } from './slot-firewall.ts'
 import { boundedText } from './store-evolution.ts'
+import { assertSafeStudySourceRef } from './study-overview.ts'
 import {
   loadPersistedSessionMutedIds, MAX_MUTED_RECORDS_PER_SESSION,
   persistSessionMutedIdsSafely, type SessionLensPersistence,
@@ -96,6 +98,8 @@ export function validateProposalMetadataFields(fields: {
   readonly anchoredPaths?: readonly string[]
   readonly artifactRef?: string
   readonly facets?: readonly string[]
+  readonly errorTag?: string
+  readonly sourceRef?: StudySourceRef
 }): void {
   if (fields.topic !== undefined) {
     boundedText(fields.topic, 128, 'topic')
@@ -104,6 +108,20 @@ export function validateProposalMetadataFields(fields: {
   if (fields.artifactRef !== undefined) {
     boundedText(fields.artifactRef, 512, 'artifactRef')
     refuseSecrets(fields.artifactRef)
+  }
+  if (fields.errorTag !== undefined) {
+    if (fields.errorTag.length > STUDY_FIELD_LIMITS.errorTagMaxChars) {
+      throw /* plain-error: errorTag exceeds shared char limit */ new RangeError(
+        `memory: errorTag exceeds ${String(STUDY_FIELD_LIMITS.errorTagMaxChars)} chars`,
+      )
+    }
+    boundedText(fields.errorTag, STUDY_FIELD_LIMITS.errorTagMaxChars * 4, 'errorTag')
+    refuseSecrets(fields.errorTag)
+  }
+  if (fields.sourceRef !== undefined) {
+    const sanitized = sanitizeStudySourceRef(fields.sourceRef)
+    if (sanitized === undefined) throw /* plain-error: invalid study sourceRef metadata */ new Error('memory: invalid sourceRef')
+    assertSafeStudySourceRef(sanitized)
   }
   validateBoundedSecretStringList(fields.tags, 16, 64, 'tags')
   validateBoundedSecretStringList(fields.globs, 16, 128, 'globs')
@@ -146,6 +164,8 @@ export function validateProposalWriteInputs(params: {
     anchoredPaths: input.anchoredPaths,
     artifactRef: input.artifactRef,
     facets: input.facets,
+    errorTag: input.errorTag,
+    sourceRef: input.sourceRef,
   }))
   validateProposalProceduralSkill(input.proceduralSkill)
   assertSafeWorkspaceMetadataPaths(

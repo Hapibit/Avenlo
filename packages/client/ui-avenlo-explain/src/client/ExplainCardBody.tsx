@@ -296,9 +296,11 @@ export interface ExplainExploreBarProps {
   readonly recentReaction: ExplainReactionKind | null
   readonly liveState: string
   readonly footerReceipt: ExplainUiKey | null
+  readonly escapeHatchBusy?: boolean
   readonly onActionAha: () => void
   readonly onActionConfused: (triggerEl: HTMLButtonElement) => void
   readonly onActionAskState: (triggerEl: HTMLButtonElement) => void
+  readonly onActionEscapeHatch: () => void
   readonly onActionDistillGraph: () => void
   readonly onActionBoundaryVariant: () => void
   readonly onActionRememberBreakthrough: () => void
@@ -315,9 +317,11 @@ export const ExplainExploreBar = memo(function ExplainExploreBar({
   recentReaction,
   liveState,
   footerReceipt,
+  escapeHatchBusy = false,
   onActionAha,
   onActionConfused,
   onActionAskState,
+  onActionEscapeHatch,
   onActionDistillGraph,
   onActionBoundaryVariant,
   onActionRememberBreakthrough,
@@ -372,6 +376,19 @@ export const ExplainExploreBar = memo(function ExplainExploreBar({
           </svg>
           {t('actionAskState')}
         </button>
+        <button
+          type="button"
+          className={css.exploreChip}
+          data-avenlo-explain-action="escape-hatch"
+          disabled={escapeHatchBusy}
+          onClick={onActionEscapeHatch}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+          </svg>
+          {t('actionEscapeHatch')}
+        </button>
         <Menu
           open={moreOpen}
           onClose={handleCloseMore}
@@ -397,40 +414,43 @@ export const ExplainExploreBar = memo(function ExplainExploreBar({
           )}
         />
       </div>
-      {(liveState.length > 0 || footerReceipt !== null) && (
-        <div className={css.exploreMeta}>
-          {liveState.length > 0 && (
-            <span className={css.liveStateChip} title={liveState} data-avenlo-explain-live-state="">
-              {t('liveStateBadge', { state: liveState })}
-            </span>
-          )}
-          {footerReceipt !== null && (
-            <span className={css.receiptNote} role="status" data-avenlo-explain-receipt="">
-              {t(footerReceipt)}
-            </span>
-          )}
-          {footerReceipt === 'receiptAha' && (
-            <span className={css.ahaNextActions} data-avenlo-explain-aha-next="">
-              <button
-                type="button"
-                className={css.ahaNextBtn}
-                data-avenlo-explain-aha-action="boundary"
-                onClick={onActionBoundaryVariant}
-              >
-                {t('ahaNextBoundaryVariant')}
-              </button>
-              <button
-                type="button"
-                className={css.ahaNextBtn}
-                data-avenlo-explain-aha-action="remember"
-                onClick={onActionRememberBreakthrough}
-              >
-                {t('ahaNextRememberBreakthrough')}
-              </button>
-            </span>
-          )}
-        </div>
-      )}
+      <div className={css.exploreMeta}>
+        {liveState.length > 0 && (
+          <span className={css.liveStateChip} title={liveState} data-avenlo-explain-live-state="">
+            {t('liveStateBadge', { state: liveState })}
+          </span>
+        )}
+        {footerReceipt !== null && (
+          <span
+            className={css.receiptNote}
+            role="status"
+            title={t(footerReceipt)}
+            data-avenlo-explain-receipt=""
+          >
+            {t(footerReceipt)}
+          </span>
+        )}
+        {footerReceipt === 'receiptAha' && (
+          <span className={css.ahaNextActions} data-avenlo-explain-aha-next="">
+            <button
+              type="button"
+              className={css.ahaNextBtn}
+              data-avenlo-explain-aha-action="boundary"
+              onClick={onActionBoundaryVariant}
+            >
+              {t('ahaNextBoundaryVariant')}
+            </button>
+            <button
+              type="button"
+              className={css.ahaNextBtn}
+              data-avenlo-explain-aha-action="remember"
+              onClick={onActionRememberBreakthrough}
+            >
+              {t('ahaNextRememberBreakthrough')}
+            </button>
+          </span>
+        )}
+      </div>
     </section>
   )
 })

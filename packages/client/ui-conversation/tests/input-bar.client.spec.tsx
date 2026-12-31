@@ -122,6 +122,7 @@ interface BenchOptions {
   busyEnter?: 'queue' | 'steer'
   voiceActive?: boolean
   voiceAvailable?: boolean
+  voiceHasError?: boolean
   hangUpVoice?: () => Promise<void>
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
   /** The page's `useMobile` answer (absent = a desktop device). */
@@ -183,6 +184,7 @@ function bench(over?: BenchOptions) {
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
   const voiceActive = createSnapshotStore(over?.voiceActive ?? false)
   const voiceAvailable = createSnapshotStore(over?.voiceAvailable ?? false)
+  const voiceHasError = createSnapshotStore(over?.voiceHasError ?? false)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
     slotCalls.push({ key, owner })
@@ -246,6 +248,7 @@ function bench(over?: BenchOptions) {
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
     useVoiceActive: bindSnapshotSelector(voiceActive),
     useVoiceAvailable: bindSnapshotSelector(voiceAvailable),
+    useVoiceHasError: bindSnapshotSelector(voiceHasError),
     stop,
     hangUpVoice: over?.hangUpVoice,
     // Mirrors the real lookup chain (conversation namespace, then common).
@@ -296,7 +299,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    voiceActive, voiceAvailable,
+    voiceActive, voiceAvailable, voiceHasError,
     menuLauncher, busyEnter, stopShortcut, retry, resumeQueue,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
@@ -2494,19 +2497,19 @@ describe('composer voice controls', () => {
     expect(send.disabled).toBe(false)
   })
 
-  it('keeps the voice chip visible while drafting, running, and sending', () => {
+  it('hides the idle voice trigger while drafting, running, and sending unless voice has an error', () => {
     const drafted = voiceBench({ draft: 'hello' })
-    expect(drafted.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(drafted.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
     expect((drafted.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
     cleanup()
 
     const running = voiceBench({ running: true })
-    expect(running.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(running.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
     expect(running.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
     cleanup()
 
     const runningDraft = voiceBench({ running: true, draft: 'follow up' })
-    expect(runningDraft.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(runningDraft.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
     expect(runningDraft.view.getByRole('button', { name: '排队发送' })).toBeTruthy()
     expect(runningDraft.view.getByRole('button', { name: '停止生成' })).toBeTruthy()
     cleanup()
@@ -2515,8 +2518,13 @@ describe('composer voice controls', () => {
     act(() => {
       sending.shell.submit('queue')
     })
-    expect(sending.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect(sending.view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
     expect(sending.view.getByRole('button', { name: '正在发送消息' })).toBeTruthy()
+    cleanup()
+
+    const erroredDraft = voiceBench({ draft: 'hello', voiceHasError: true })
+    expect(erroredDraft.view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+    expect((erroredDraft.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('hangs up the active call from the primary button while keeping the task Stop action available', () => {
@@ -2594,14 +2602,14 @@ describe('composer voice controls', () => {
     expect(runningDraftCall.view.queryByRole('button', { name: '挂断语音通话' })).toBeNull()
   })
 
-  it('keeps the voice chip while disabled, blocked, or denied, and hides the toolbar during dictation activity', () => {
+  it('hides the idle voice chip while disabled, blocked, denied, or during dictation activity unless errored', () => {
     for (const opts of [
       { disabled: true },
       { blocked: { reason: 'select model' } },
       { deniedEndpoints: ['session/prompt'] },
     ]) {
       const { view } = voiceBench(opts)
-      expect(view.getByRole('button', { name: '开始语音通话' })).toBeTruthy()
+      expect(view.queryByRole('button', { name: '开始语音通话' })).toBeNull()
       cleanup()
     }
 
@@ -2633,9 +2641,24 @@ describe('composer voice controls', () => {
       cleanup()
     }
 
-    // When voiceAvailable is false (e.g., conversation.input.right has no registered entry), Send remains visible.
-    const unavailable = voiceBench({ voiceAvailable: false, rightItems: null })
+    // When voiceAvailable is false (e.g., startup before composerVoiceControls binds or no registered entry),
+    // the right slot stays hidden so no duplicate circle renders beside Send.
+    const unavailable = voiceBench({ voiceAvailable: false })
+    expect(unavailable.view.container.querySelector('[data-voice-seat]')?.hasAttribute('hidden')).toBe(true)
     expect((unavailable.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
+    cleanup()
+
+    const noEntry = voiceBench({ voiceAvailable: false, rightItems: null })
+    expect((noEntry.view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('marks the voice seat with data-primary-hangs-up only while the primary button hangs up', () => {
+    const emptyCall = voiceBench({ voiceActive: true })
+    expect(emptyCall.view.container.querySelector('[data-voice-seat]')?.hasAttribute('data-primary-hangs-up')).toBe(true)
+    cleanup()
+
+    const draftedCall = voiceBench({ voiceActive: true, draft: 'hello' })
+    expect(draftedCall.view.container.querySelector('[data-voice-seat]')?.hasAttribute('data-primary-hangs-up')).toBe(false)
   })
 
 })

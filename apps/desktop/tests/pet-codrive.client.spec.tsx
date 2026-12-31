@@ -281,7 +281,7 @@ describe('Pet Co-Driving HUD & R2 confirmation card (client)', () => {
       expect(bubble.querySelector<HTMLImageElement>('.pet-bubble-img')?.src).toBe(previewDataUrl)
       expect(bubble.querySelector('.pet-bubble-title')?.textContent).toBe('点击「发送」')
       expect(bubble.querySelector('.pet-bubble-detail')?.textContent).toBe('WeChat · 发送给张三')
-      expect(bubble.querySelector('[data-pet-bubble-capsule]')?.textContent).toBe('R2 高风险确认')
+      expect(bubble.querySelector('[data-pet-bubble-capsule]')?.textContent).toBe('危险操作确认')
       expect(bubble.querySelectorAll('.pet-bubble-chip')).toHaveLength(3)
 
       bubble.querySelector<HTMLButtonElement>('[data-pet-bubble-action="r2-approve-once"]')!.click()

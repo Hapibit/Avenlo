@@ -4,7 +4,8 @@ import { Socket } from 'node:net'
 import { Duplex } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket, WebSocketServer, type WebSocket as WsSocket } from 'ws'
-import { createAssistantMessage, LlmAttemptId } from '@deepseek-ai/dsh-llm'
+import type { Context } from '@deepseek-ai/cordis'
+import { createAssistantMessage, LlmAttemptId, type LlmCallControls } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { AliyunSocketCloseTimeoutError, trackClose, type VoiceSocket } from '../src/aliyun/asr.ts'
 import { AliyunVoiceProvider } from '../src/aliyun/client.ts'
@@ -32,6 +33,33 @@ afterEach(async () => {
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 30; i += 1) await Promise.resolve()
+}
+
+type MockAuxRoute = { readonly provider: string; readonly model: string }
+type MockAuxPrimary = MockAuxRoute | (() => MockAuxRoute | undefined | Promise<MockAuxRoute | undefined>) | undefined
+
+function installMockVoiceAuxiliaryModel(ctx: Context, fallbackRoute: MockAuxRoute = { provider: 'mock', model: 'mock' }): void {
+  if (ctx.get('auxiliaryModel') !== undefined) return
+  const tasks = new Map<string, object[]>()
+  ctx.reflect.provide('auxiliaryModel', {
+    tasks,
+    preferences: new Map<string, () => object>(),
+    checkDeclaration: () => {},
+    register: (descriptor: { readonly id: string }) => {
+      const list = tasks.get(descriptor.id) ?? []
+      list.push(descriptor)
+      tasks.set(descriptor.id, list)
+      return () => {
+        const current = tasks.get(descriptor.id)
+        if (current !== undefined) tasks.set(descriptor.id, current.filter(item => item !== descriptor))
+      }
+    },
+    select: async (_descriptor: unknown, _warn: unknown, primary: MockAuxPrimary) => {
+      const raw = typeof primary === 'function' ? await primary() : primary
+      const route = raw !== undefined ? { provider: raw.provider, model: raw.model } : fallbackRoute
+      return { route, configure: (controls: LlmCallControls) => controls }
+    },
+  })
 }
 
 async function waitFor<T>(check: () => T | undefined, timeoutMs = 4_000): Promise<T> {
@@ -548,6 +576,7 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     const longAnswer = '第一段背景说明。\n\n第二段确认结果是四十二。\n\n来源：手册.md'
     const ephemeralGate = Promise.withResolvers<string>()
     let nextReply: () => Promise<string> = () => ephemeralGate.promise
+    installMockVoiceAuxiliaryModel(built.ctx)
     installMockVoiceEphemeralLlm(built, () => nextReply())
 
     events.onFinalTranscript?.('u-pre-1', '结果是多少？')

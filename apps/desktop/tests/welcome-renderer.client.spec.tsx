@@ -25,10 +25,11 @@ function mount(
     : vi.fn<(input: WelcomeProviderSavePayload) => Promise<WelcomeSaveResult>>().mockResolvedValue({ ok: true })
   const saveApiKey = vi.fn<(value: string) => Promise<WelcomeSaveResult>>().mockResolvedValue({ ok: true })
   const skip = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  const analytics = vi.fn(async (_event: string, _attributes: object) => {})
   const onAccountState = vi.fn((_listener: (state: AccountView) => void) => stopAccount)
   const api: ExtendedWelcomeApi = {
     takeNotice: options.takeNotice ?? vi.fn<() => Promise<WelcomeNotice | undefined>>().mockResolvedValue(undefined),
-    analytics: vi.fn(async (_event: string, _attributes: object) => {}),
+    analytics,
     analyticsEnabled: async () => true,
     onAccountState,
     startSignIn: vi.fn(async (): Promise<AccountView> => ({ links: { usageUrl: 'http://localhost/usage', topUpUrl: 'http://localhost/top_up' }, status: 'signed-out', attempt: null })),
@@ -47,24 +48,36 @@ function mount(
   }
   const submit = () => fireEvent.submit(document.querySelector('form')!)
   return {
-    document, api, saveProvider, saveApiKey, skip, onAccountState,
+    document, api, analytics, saveProvider, saveApiKey, skip, onAccountState,
     input, button, enterKey, submit, unmount: mounted.unmount, stopAccount,
   }
 }
 
 describe('desktop single-step equal-parity welcome presentation', () => {
-  it.each(['zh-CN', 'en'])('renders all eight providers directly without DeepSeek-only copy (%s)', (language) => {
+  it.each(['zh-CN', 'en'])('renders all eight providers directly in neutral order without DeepSeek-first bias (%s)', (language) => {
     const view = mount(language)
     expect(view.document.documentElement.lang).toBe(language)
     expect(view.document.querySelector('img')!.getAttribute('src')).toBe('assets/welcome-brand.svg')
-    expect(screen.getAllByRole('radio')).toHaveLength(8)
+    const radios = screen.getAllByRole('radio')
+    expect(radios).toHaveLength(8)
+    expect(radios[0]!.id).toBe('provider-anthropic')
+    expect(radios.map(el => el.id)).toEqual([
+      'provider-anthropic',
+      'provider-bailian',
+      'provider-deepseek',
+      'provider-gemini',
+      'provider-openai',
+      'provider-zhipu',
+      'provider-ollama',
+      'provider-custom',
+    ])
     expect(view.document.querySelector('#key-description')!.textContent).not.toContain('DeepSeek 官方')
     expect(view.document.querySelector('#key-description')!.textContent).not.toContain('official DeepSeek')
   })
 
   it('supports keyboard navigation across providers and keyless Ollama submission', async () => {
     const view = mount('zh-CN')
-    const first = view.button('#provider-deepseek')
+    const first = view.button('#provider-anthropic')
     first.focus()
     fireEvent.keyDown(first, { key: 'ArrowLeft' })
     expect(view.document.activeElement).toBe(view.button('#provider-custom'))
@@ -93,16 +106,19 @@ describe('desktop single-step equal-parity welcome presentation', () => {
     expect(view.saveProvider).toHaveBeenCalledExactlyOnceWith({ provider: 'openai', apiKey: 'sk-openai-example' })
     expect(view.skip).not.toHaveBeenCalled()
     expect(view.button('#save-key').disabled).toBe(true)
+    expect(view.analytics).not.toHaveBeenCalled()
     saved.resolve({ ok: true })
     await vi.waitFor(() => { expect(view.input().value).toBe('') })
     expect(view.document.body.textContent).not.toContain('sk-openai-example')
   })
 
-  it('shows unavailable status for non-DeepSeek providers when legacy IPC omits saveProvider', () => {
+  it('shows unavailable status uniformly across all providers when legacy IPC omits saveProvider', () => {
     const view = mount('zh-CN', { withSaveProvider: false })
-    fireEvent.click(view.button('#provider-anthropic'))
-    expect(view.button('#save-key').disabled).toBe(true)
-    expect(view.document.querySelector('#key-unavailable')!.textContent).toBe(view.api.messages.welcomeProviderBridgeUnavailable)
+    for (const selector of ['#provider-anthropic', '#provider-deepseek', '#provider-openai']) {
+      fireEvent.click(view.button(selector))
+      expect(view.button('#save-key').disabled).toBe(true)
+      expect(view.document.querySelector('#key-unavailable')!.textContent).toBe(view.api.messages.welcomeProviderBridgeUnavailable)
+    }
   })
 
   it.each(['', 'bad key', '密钥', 'DEEPSEEK_API_KEY=sk-example', '"sk-example"', '`sk-example`'])(
@@ -160,14 +176,15 @@ describe('desktop single-step equal-parity welcome presentation', () => {
   })
 })
 
-it('shows account waiting/timeout views and returns to the 8-provider setup form cleanly', async () => {
+it('omits dead DeepSeek OAuth views and never emits analytics events even on account state updates', async () => {
   const view = mount('en')
+  expect(view.document.querySelector('#auth-page')).toBeNull()
+  expect(view.document.querySelector('#auth-actions')).toBeNull()
   const receive = (state: AccountView) => { act(() => { view.onAccountState.mock.calls[0]![0](state) }) }
   receive({ status: 'signed-out', links: { usageUrl: '', topUpUrl: '' }, attempt: { id: 'expired' as NonNullable<AccountView['attempt']>['id'], phase: 'expired' } })
-  expect(view.button('#auth-retry').hidden).toBe(false)
-  fireEvent.click(view.button('#auth-api-key'))
-  expect(view.document.querySelector<HTMLElement>('#auth-page')!.hidden).toBe(true)
+  expect(view.document.querySelector('#auth-page')).toBeNull()
   expect(view.document.querySelector<HTMLElement>('#key-form')!.hidden).toBe(false)
+  expect(view.analytics).not.toHaveBeenCalled()
 })
 
 it('keeps the one-time notice toast usable and releases the account subscription on unmount', async () => {

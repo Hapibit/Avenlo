@@ -1338,7 +1338,6 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'an entry in \'conversation.composer.bar\' (client-ui-conversation), so it exists while that entry is mounted',
     occupants: [
-      'client-ui-avenlo-memory MemoryTurnCapsule id \'avenlo-memory-turn-capsule\'',
       'client-ui-chat ActivityPill id \'activity\'',
       'client-ui-chat UsagePill id \'usage\'',
     ],
@@ -4364,6 +4363,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [
       'client-ui-avenlo-graph GraphPanelEntry',
       'client-ui-avenlo-memory CompanionPage',
+      'client-ui-avenlo-memory LazyStudyWorkbenchPage',
       'client-ui-avenlo-memory LazyTokenUsagePage',
       'client-ui-conversation ConversationPanel key \'conversation\'',
       'client-ui-plugin-manager PluginManagerPage',
@@ -6534,6 +6534,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [
       'client-ui-avenlo-graph GraphIcon',
       'client-ui-avenlo-memory CompanionIcon',
+      'client-ui-avenlo-memory StudyWorkbenchIcon',
       'client-ui-avenlo-memory TokenUsageIcon',
       'client-ui-plugin-manager PluginsPanelIcon',
       'client-ui-schedule TaskManagerIcon',

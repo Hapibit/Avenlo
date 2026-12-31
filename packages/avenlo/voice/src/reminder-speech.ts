@@ -17,6 +17,18 @@ const SECRET_OUTBOUND_REGEX = new RegExp([
   String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`,
 ].join('|'), 'giu')
 
+/** 单次播报文本经脱敏清洗后为空（仅含敏感凭据）时抛出的类型化错误。 */
+export class ReminderSensitiveCredentialError extends /* plain-error: domain sentinel */ Error {
+  /**
+   * 构造敏感凭据阻断错误实例。
+   * @param message - 错误说明文案。
+   */
+  constructor(message = 'Reminder speech blocked sensitive credential') {
+    super(message)
+    this.name = 'ReminderSensitiveCredentialError'
+  }
+}
+
 /**
  * 清洗单次播报文本中的潜在密钥形态并归一化空白字符。
  * @param raw - 原始待播报文本。
@@ -24,7 +36,7 @@ const SECRET_OUTBOUND_REGEX = new RegExp([
  */
 export function scrubReminderSecrets(raw: string): string {
   const scrubbed = raw.normalize('NFKC').replace(SECRET_OUTBOUND_REGEX, ' ').replace(/\s+/gu, ' ').trim()
-  if (!scrubbed) throw new Error('Reminder speech blocked sensitive credential')
+  if (!scrubbed) throw new ReminderSensitiveCredentialError()
   return scrubbed
 }
 

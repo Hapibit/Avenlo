@@ -427,7 +427,7 @@
 /* Arrowless 16px rounded two-line dark activity tooltip. */
 .activityTooltip {
   position: fixed;
-  z-index: 1100;
+  z-index: 900;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;

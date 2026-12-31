@@ -16,11 +16,13 @@ import type { PersonalTodos } from './PersonalTodos.tsx'
 import type { StudyReviewModal } from './StudyReviewModal.tsx'
 import type { QqCompanionPane } from './qq/QqCompanionPane.tsx'
 import type { TokenUsagePage } from './usage/TokenUsagePage.tsx'
+import type { StudyWorkbenchPageProps } from './contract/study-contract.ts'
 import css from './MemoryEntry.module.css'
 
 const PANEL_LOADERS = {
   qq: () => import('./qq/QqCompanionPane.tsx').then(m => ({ default: m.QqCompanionPane })),
   tokenUsage: () => import('./usage/TokenUsagePage.tsx').then(m => ({ default: m.TokenUsagePage })),
+  studyWorkbench: () => import('./study/StudyWorkbenchPage.tsx').then(m => ({ default: m.StudyWorkbenchPage })),
   memorySettings: () => import('./MemorySettingsPage.tsx').then(m => ({ default: m.MemorySettingsPage })),
   companionLifestyle: () => import('./CompanionLifestyle.tsx').then(m => ({ default: m.CompanionLifestyle })),
   companionLifeHero: () => import('./CompanionLifeHero.tsx').then(m => ({ default: m.CompanionLifeHero })),
@@ -90,6 +92,7 @@ export function MemoryLazyFallback({ variant = 'page' }: { readonly variant?: La
 
 const QqCompanionPaneLazy = lazy(PANEL_LOADERS.qq)
 const TokenUsagePageLazy = lazy(PANEL_LOADERS.tokenUsage)
+const StudyWorkbenchPageLazy = lazy(PANEL_LOADERS.studyWorkbench)
 const MemorySettingsPageLazy = lazy(PANEL_LOADERS.memorySettings)
 const CompanionLifestyleLazy = lazy(PANEL_LOADERS.companionLifestyle)
 const CompanionLifeHeroLazy = lazy(PANEL_LOADERS.companionLifeHero)
@@ -109,6 +112,11 @@ export function LazyQqCompanionPane(props: ComponentProps<typeof QqCompanionPane
 /** Lazy-loaded wrapper for {@link TokenUsagePage}. */
 export function LazyTokenUsagePage(props: ComponentProps<typeof TokenUsagePage>): React.JSX.Element {
   return <Suspense fallback={<MemoryLazyFallback variant="page" />}><TokenUsagePageLazy {...props} /></Suspense>
+}
+
+/** Lazy-loaded wrapper for `StudyWorkbenchPage`. */
+export function LazyStudyWorkbenchPage(props: StudyWorkbenchPageProps): React.JSX.Element {
+  return <Suspense fallback={<MemoryLazyFallback variant="page" />}><StudyWorkbenchPageLazy {...props} /></Suspense>
 }
 
 /** Lazy-loaded wrapper for {@link MemorySettingsPage}. */

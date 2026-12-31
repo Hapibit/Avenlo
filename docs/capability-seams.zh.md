@@ -410,6 +410,7 @@ flowchart LR
   svc_avenloMemoryDigest["ctx.avenloMemoryDigest<br/>Avenlo memory digest service"]
   pkg_client_ui_avenlo_memory["client-ui-avenlo-memory"]
   svc_avenloMemoryUi["ctx.avenloMemoryUi<br/>Avenlo memory UI remote"]
+  svc_avenloStudyVoice["ctx.avenloStudyVoice<br/>Avenlo study voice Feynman bridge"]
   pkg_avenlo_observation["avenlo-observation"]
   svc_avenloDesktopPulse["ctx.avenloDesktopPulse<br/>Avenlo ambient desktop pulse"]
   svc_avenloObservationBackend["ctx.avenloObservationBackend<br/>Avenlo desktop observation backend"]
@@ -465,6 +466,7 @@ flowchart LR
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_qq --> svc_avenloQqUi
+  pkg_avenlo_voice --> svc_avenloStudyVoice
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -1043,6 +1045,7 @@ flowchart LR
 | `ctx.avenloMemoryConsolidate` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 支持回合后线索沉淀与 Dream 整合的宿主记忆整合及临时线索记录服务。 |
 | `ctx.avenloMemoryDigest` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`client-ui-avenlo-memory`](../packages/client/ui-avenlo-memory) | - | 供搭子生成、桌宠主动简报与记忆界面消费的只读宿主记忆摘要与主题汇总服务。 |
 | `ctx.avenloMemoryUi` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | - | - | 面向人类记忆簿、复习、作用域筛选、账本校验与更正的宿主 UI 服务；契约由包 README 拥有。 |
+| `ctx.avenloStudyVoice` | `service` | [`avenlo-voice`](../packages/avenlo/voice) | - | - | - | 在避让活跃实时通话的前提下合成口语复习提问并转写单句费曼口述复述的只读宿主桥接服务；契约由 `packages/avenlo/voice/README.md` 拥有。 |
 | `ctx.avenloDesktopPulse` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-voice`](../packages/avenlo/voice) | - | 经隐私过滤的 L0 前台节律传感器，提供脱敏活动类别与专注时长而不保留原始私有窗口标题。 |
 | `ctx.avenloObservationBackend` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 只读桌面窗口/屏幕检查与 Tier 2 输入执行的可选宿主能力 seam；未挂载时默认使用内置本地检查器。 |
 | `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 用于接入 OCR、浏览器通道、视觉定位、L1 连接器、平台适配器与桌面技能库提供方的宿主能力注册表。 |

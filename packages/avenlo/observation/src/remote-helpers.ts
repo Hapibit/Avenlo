@@ -24,7 +24,7 @@ import { isPlainObject } from './ui-tree-utils.ts'
 export interface ObservationUiRemoteOptions {
   /** Read the live `enableControl` flag. */
   readonly isControlEnabled?: () => boolean
-  /** Synchronously apply `enableControl` in memory (and refresh root Agent tools) before persisting to disk. */
+  /** Synchronously apply `enableControl` in memory before persisting to disk (existing sessions keep frozen tool lists). */
   readonly applyControlEnabledSync?: (enabled: boolean) => void
   /** Persist `enableControl` to `$DSH_HOME/avenlo/observation/settings.json`. */
   readonly persistControlEnabled?: (enabled: boolean) => Promise<void>

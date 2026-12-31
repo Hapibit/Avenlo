@@ -5,17 +5,8 @@ import { isIP } from 'node:net'
 import { sanitizeRedirectHopHeaders } from './qq-shared-utils.ts'
 import type { LoggerLike } from './types.ts'
 
-/** Allowlisted media CDN host suffixes for QQ, Bilibili, and Douyin downloads. */
+/** Allowlisted media CDN host suffixes for QQ media downloads. */
 export const ALLOWED_MEDIA_HOST_SUFFIXES = [
-  '.bilibili.com',
-  'b23.tv',
-  '.hdslb.com',
-  '.biliimg.com',
-  '.bilivideo.com',
-  '.bilivideo.cn',
-  '.douyin.com',
-  '.iesdouyin.com',
-  '.douyinvod.com',
   'multimedia.nt.qq.com.cn',
   'gchat.qpic.cn',
   'c2cpicdw.qpic.cn',

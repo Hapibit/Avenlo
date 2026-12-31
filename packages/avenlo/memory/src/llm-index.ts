@@ -1,8 +1,8 @@
 /**
  * Model-First 索引与按需语义精排（无外置 Embedding 也能跨语种/同义召回）：
  * - 写入/巩固后后台异步生成双语同义词别名、标签与压缩摘要，写回 `model_index` 加速 `pre-step` 零在线耗时召回；
- * - 按需工具检索（`avenlo_memory_search`）仅在用户显式启用 `embeddingMode: 'bailian'` 且全部候选均已授权并持有百炼 Key 时
- *   调用百炼精排（默认 `gte-rerank-v2`，可通过 `rerankModel` 覆盖并严格校验 `rerankEndpoint` 防 SSRF）；
+ * - 按需工具检索（`avenlo_memory_search`）仅在用户显式启用 `embeddingMode: 'bailian'`、显式配置 `rerankModel` 且全部候选均已授权并持有百炼 Key 时
+ *   调用百炼精排（严格校验 `rerankEndpoint` 防 SSRF；未配置 `rerankModel` 时不发送硬编码默认模型名）；
  *   对其他所有厂商默认走同族 `AuxiliaryModel` Listwise 语义精排（严格 2.5s 超时回退，绝不静默跨厂商或回退主模型）。
  */
 import { randomUUID } from 'node:crypto'
@@ -34,7 +34,6 @@ import type {
 
 const BAILIAN_BEIJING_RERANK_URL = 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank'
 const BAILIAN_SINGAPORE_RERANK_URL = 'https://dashscope-intl.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank'
-const DEFAULT_BAILIAN_RERANK_MODEL = 'gte-rerank-v2'
 const OFFICIAL_BAILIAN_HOST_PATTERN =
   /^(?:dashscope(?:-intl)?\.aliyuncs\.com|[a-z0-9][a-z0-9-]*\.(?:cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com)$/iu
 
@@ -337,8 +336,8 @@ export async function enrichMemoryCardsWithModel(options: {
 
 /**
  * 按需工具召回精排（仅用于 `avenlo_memory_search`，绝不阻塞 `pre-step`）：
- * - 当且仅当用户显式选择 `embeddingMode: 'bailian'`、全部候选均已授权且持有百炼 Key 时启用百炼精排
- *   （模型缺省为 `'gte-rerank-v2'`，可由 `rerankModel` 覆盖；自定义 `rerankEndpoint` 须通过官方 DashScope HTTPS 防 SSRF 校验）；
+ * - 当且仅当用户显式选择 `embeddingMode: 'bailian'`、显式配置 `rerankModel`、全部候选均已授权且持有百炼 Key 时启用百炼精排
+ *   （自定义 `rerankEndpoint` 须通过官方 DashScope HTTPS 防 SSRF 校验；未配置 `rerankModel` 时跳过百炼云端精排）；
  * - 对其他所有厂商默认走同族 `AuxiliaryModel` 有界 Listwise 语义精排（严格 2.5s 超时平滑回退原序，绝不静默跨厂商或回退主模型）。
  * @param options - 查询词、候选记录、数量上限、召回/嵌入策略、可选云端精排模型、预算账本与密钥读取配置。
  * @returns 截断至 `limit` 的精排结果列表、命中通道标识与可选结构化诊断原因。
@@ -411,6 +410,7 @@ export async function rerankRecallCandidates(options: {
   // 其他所有厂商（DeepSeek/OpenAI/Anthropic/Gemini/Ollama/lexical/local/remote）绝不触发百炼精排。
   if (
     embeddingMode === 'bailian'
+    && configuredRerankModel !== undefined
     && readBailianKey !== undefined
     && isScopeAuthorized !== undefined
     && pool.every(row => isScopeAuthorized(row.scope))
@@ -421,7 +421,7 @@ export async function rerankRecallCandidates(options: {
       pool,
       records,
       limit,
-      rerankModel: configuredRerankModel ?? DEFAULT_BAILIAN_RERANK_MODEL,
+      rerankModel: configuredRerankModel,
       rerankEndpoint,
       bailianRegion,
       readBailianKey,

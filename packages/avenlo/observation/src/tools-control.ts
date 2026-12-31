@@ -798,38 +798,53 @@ export async function executeControlActionFlow(
 
   if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
     && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
-    if (runtime.capabilities.get(sessionId) === undefined) {
-      const canPrepare = !isScreenTarget
-        || runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')
-        || runtime.consent.grantTarget(sessionId, 'control', 'screen')
-      if (canPrepare) runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
-    }
-    const fastAttempt = await tryExecuteSkydiveFastToolAction({
-      sessionId,
-      fastInput: runtime.fastInput,
-      capabilities: runtime.capabilities,
+    const preFastRisk = runtime.guardStore.buildControlRiskContext({
       captureStore: runtime.captureStore,
-      guardStore: runtime.guardStore,
       states: runtime.states,
+      sessionId,
       raw,
-      preliminary,
-      preliminaryTarget,
       stepMeta: preResolved.stepMeta,
-      fastControl: initialControl,
-      onRecordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
-      ...pickDefined({
-        actionSource: runtime.actionSource,
-        callId: runtime.callId,
-        fusedScreenshotMode: runtime.fusedScreenshotMode,
-        awaitVerification: runtime.awaitVerification,
-        beforeInput: runtime.beforeInput,
-        onVerifyTrace: runtime.onVerifyTrace,
-        getSpeedGear: runtime.getSpeedGear,
-      }),
+      fallbackTargetLabel: preliminaryTarget,
     })
-    if (fastAttempt.kind === 'handled') {
-      runtime.onFastHandled?.(fastAttempt.screenshotRef)
-      return fastAttempt.receipt
+    const preFastRiskTier = classifyObservationRisk({
+      ...preFastRisk.riskInput,
+      tier: 'control',
+      rawTarget: preliminary.target ?? preliminaryTarget,
+    }).rule.tier
+    if (preFastRiskTier === 'R0' || preFastRiskTier === 'R1') {
+      if (runtime.capabilities.get(sessionId) === undefined) {
+        const canPrepare = !isScreenTarget
+          || runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')
+          || runtime.consent.grantTarget(sessionId, 'control', 'screen')
+        if (canPrepare) runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
+      }
+      const fastAttempt = await tryExecuteSkydiveFastToolAction({
+        sessionId,
+        fastInput: runtime.fastInput,
+        capabilities: runtime.capabilities,
+        captureStore: runtime.captureStore,
+        guardStore: runtime.guardStore,
+        states: runtime.states,
+        raw,
+        preliminary,
+        preliminaryTarget,
+        stepMeta: preResolved.stepMeta,
+        fastControl: initialControl,
+        onRecordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
+        ...pickDefined({
+          actionSource: runtime.actionSource,
+          callId: runtime.callId,
+          fusedScreenshotMode: runtime.fusedScreenshotMode,
+          awaitVerification: runtime.awaitVerification,
+          beforeInput: runtime.beforeInput,
+          onVerifyTrace: runtime.onVerifyTrace,
+          getSpeedGear: runtime.getSpeedGear,
+        }),
+      })
+      if (fastAttempt.kind === 'handled') {
+        runtime.onFastHandled?.(fastAttempt.screenshotRef)
+        return fastAttempt.receipt
+      }
     }
   }
 

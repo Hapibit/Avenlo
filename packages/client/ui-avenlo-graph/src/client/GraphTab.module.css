@@ -188,7 +188,7 @@
 .graphMenu,
 .moreMenu {
   position: fixed;
-  z-index: 1100;
+  z-index: 900;
   box-sizing: border-box;
   max-width: calc(100vw - 16px);
   overflow-y: auto;
@@ -798,6 +798,187 @@
 .sourcesBlock { width: 100%; gap: 6px; min-width: 0; }
 .sourcesHeading { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; }
 .sourcesList { gap: 6px; margin: 0; padding: 0; list-style: none; }
+
+/* Study mastery inspector panel */
+.studyMasteryPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 0 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+  background: transparent;
+}
+
+.studyMasteryHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studyBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.studyBadgeIcon { flex: none; }
+.studyBadgePct { font-variant-numeric: tabular-nums; }
+
+.studyBadgeError {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 34%, transparent);
+}
+
+.studyBadgeReview {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 13%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 36%, transparent);
+}
+
+.studyBadgeConsolidating {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent);
+}
+
+.studyBadgeSolid {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent);
+}
+
+.studyMetaGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.studyMetaRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.studyMetaRow:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.studyMetaTerm {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 500;
+}
+
+.studyMetaValue {
+  margin: 0;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.studyMetaNumeric { font-variant-numeric: tabular-nums; }
+
+.studyErrorTagBadge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 148px;
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-xs);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studyDirectSourceBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 32%, var(--dsw-alias-border-l3));
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.studyDirectSourceBtn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.studyDirectSourceAction { font-weight: 600; line-height: 16px; }
+
+.studyDirectSourcePath {
+  width: 100%;
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .studyDirectSourceBtn:hover {
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);
+    border-color: var(--dsw-alias-state-business-primary);
+  }
+}
+
+@media (forced-colors: active) {
+  .studyBadgeError,
+  .studyBadgeReview,
+  .studyBadgeConsolidating,
+  .studyBadgeSolid,
+  .studyErrorTagBadge,
+  .studyDirectSourceBtn {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    forced-color-adjust: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studyDirectSourceBtn { transition: none; }
+}
 
 .sourceItem {
   display: flex;

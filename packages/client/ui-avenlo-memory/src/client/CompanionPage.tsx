@@ -92,6 +92,9 @@ export function CompanionPage({
   dismissPendingSuggestions,
   rollbackCausalClosure,
   subscribeChanges,
+  openStudyWorkbench,
+  getPendingMemoryFilter,
+  clearPendingMemoryFilter,
   listEscalations,
   acknowledgeEscalation,
   prepareMemory,
@@ -290,6 +293,9 @@ export function CompanionPage({
         setGrowthEnabled: handleSetGrowthEnabled,
       }}
       {...subscribeChanges === undefined ? {} : { subscribeChanges }}
+      {...openStudyWorkbench === undefined ? {} : { openStudyWorkbench }}
+      {...getPendingMemoryFilter === undefined ? {} : { getPendingMemoryFilter }}
+      {...clearPendingMemoryFilter === undefined ? {} : { clearPendingMemoryFilter }}
       {...listEscalations === undefined ? {} : { listEscalations }}
       {...acknowledgeEscalation === undefined ? {} : { acknowledgeEscalation }}
       {...todoActions === undefined ? {} : { todoActions }}

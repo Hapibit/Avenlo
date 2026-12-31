@@ -1069,9 +1069,9 @@ describe('pet freeze recovery regressions', () => {
     expect(carrierVideo.src).toBe(idleSrc)
   })
 
-  it('player.ts caps repeated idle recoveries at 5 per appearance across 5s stability windows and emits onDiagnostic', async () => {
+  it('player.ts resets healthy idle recoveries after 5s and uses bounded exponential backoff with one onDiagnostic per failure streak', async () => {
     let urlSeq = 0
-    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:cap-${++urlSeq}`)
+    const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:cap-${++urlSeq}`)
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
     const front = new MockPlayerVideo()
     const back = new MockPlayerVideo()
@@ -1086,7 +1086,7 @@ describe('pet freeze recovery regressions', () => {
     await commitVideo(back)
     await init
 
-    // 5 spaced idle failures (>5s apart) succeed via front <-> back recovery without emitting diagnostic
+    // Spaced idle failures (>5s apart) reset the streak and recover immediately without diagnostics
     let active: MockPlayerVideo = back
     let standby: MockPlayerVideo = front
     for (let retry = 0; retry < 5; retry += 1) {
@@ -1098,10 +1098,28 @@ describe('pet freeze recovery regressions', () => {
       ;[active, standby] = [standby, active]
     }
 
-    // 6th idle failure hits MAX_IDLE_RECOVERIES_PER_APPEARANCE = 5 -> stops retrying and emits decode-error diagnostic
+    // Consecutive idle failures enter bounded backoff (1s -> 3s -> 10s -> 30s -> 30s) with one diagnostic per streak
     active.emit('error')
-    expect(standby.src).toBe('')
-    expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+    expect(standby.src).not.toBe('')
+    expect(diagnostics).toHaveLength(0)
+    let expectedUrls = createObjectUrl.mock.calls.length
+    for (const [failing, delayMs] of [
+      [standby, 1_000],
+      [active, 3_000],
+      [standby, 10_000],
+      [active, 30_000],
+      [standby, 30_000],
+    ] as const) {
+      failing.emit('error')
+      expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+      expect(createObjectUrl).toHaveBeenCalledTimes(expectedUrls)
+      vi.advanceTimersByTime(delayMs - 1)
+      expect(createObjectUrl).toHaveBeenCalledTimes(expectedUrls)
+      vi.advanceTimersByTime(1)
+      expectedUrls += 1
+      expect(createObjectUrl).toHaveBeenCalledTimes(expectedUrls)
+    }
+
     player.dispose()
   })
 })

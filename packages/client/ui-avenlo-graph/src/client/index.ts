@@ -335,6 +335,14 @@ function registerGraphUi(ctx: Context): void {
     expand: () => t('expand'),
     subgraphBadge: () => t('subgraphBadge'),
     openSubgraph: () => t('openLinkedGraph'),
+    studyMasteryError: () => t('studyMasteryError'),
+    studyMasteryReview: () => t('studyMasteryReview'),
+    studyMasteryConsolidating: () => t('studyMasteryConsolidating'),
+    studyMasterySolid: () => t('studyMasterySolid'),
+    studyMasteryAria: () => t('studyMasteryAria'),
+    studyMasteryAriaWithError: () => t('studyMasteryAriaWithError'),
+    studyMasteryAriaNoPct: () => t('studyMasteryAriaNoPct'),
+    studyMasteryAriaErrorNoPct: () => t('studyMasteryAriaErrorNoPct'),
   })
   setMathViewLabels({
     surfaceZRange: () => t('mathSurfaceZRange'),

@@ -23,7 +23,7 @@ import { TodoStore } from '../src/todo-store.ts'
 import { TodoReminderLeases } from '../src/todo-reminder-lease.ts'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
 import type { PetId } from '../src/types.ts'
-import { installMockPetLlm } from './test-llm-mock.ts'
+import { installMockPetAuxiliaryModel, installMockPetLlm } from './test-llm-mock.ts'
 declare module '@deepseek-ai/dsh-typert-protocol' { interface PrincipalMap { 'pet-test-guest': { readonly kind: 'pet-test-guest' } } }
 const cleanups: (() => Promise<void>)[] = []
 // Cordis反射层允许注册窄外部能力，并按fiber回收；这里只替换resolver，不声称构造完整SessionController。
@@ -214,6 +214,7 @@ async function routingFixture() {
     }
   }
   const adapter = new Adapter()
+  installMockPetAuxiliaryModel(fixtureValue.ctx, { provider: 'pet-route-test', model: 'pet-route-test' })
   fixtureValue.ctx.llm.registerAdapter(['pet-route-test'], adapter)
   const loop = await mountAgentLoopTestHarness(fixtureValue.ctx)
   const create = (id: ReturnType<typeof SessionId>) => loop.create(id, { provider: 'pet-route-test', model: 'pet-route-test' })
@@ -913,6 +914,7 @@ it('persists voiceEnabled and voiceHotkey in proactive settings and runs sendEph
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
+  installMockPetAuxiliaryModel(ctx)
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloMemoryConsolidate', {
     recordEphemeralCue: cueSpy,
   }])
@@ -1074,6 +1076,7 @@ it('aborts sendEphemeralChat after generation without saving history, memory cue
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => activeDefaultSelection,
   }])
+  installMockPetAuxiliaryModel(ctx)
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
     prepareCall: async (
       cfg: { provider: string; model: string; maxTokens?: number },
@@ -1583,6 +1586,7 @@ it('preserves max-tokens replies, drains blocked turns, skips synthetic cues, an
   Reflect.apply(bareCtx.reflect.provide.bind(bareCtx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
+  installMockPetAuxiliaryModel(bareCtx)
   Reflect.apply(bareCtx.reflect.provide.bind(bareCtx.reflect), undefined, ['llm', {
     prepareCall: vi.fn(async () => ({
       config: {},
@@ -2214,6 +2218,7 @@ it('preserves static KV-cache system prompt across minutes, maintains bounded 4-
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
+  installMockPetAuxiliaryModel(ctx)
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['avenloCompanion', {
     silent: () => false,
     snapshotFor: () => ({
@@ -2321,6 +2326,7 @@ it('preserves static KV-cache system prompt across minutes, maintains bounded 4-
   Reflect.apply(ctx2.reflect.provide.bind(ctx2.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
+  installMockPetAuxiliaryModel(ctx2)
   Reflect.apply(ctx2.reflect.provide.bind(ctx2.reflect), undefined, ['llm', {
     prepareCall: vi.fn(async () => ({
       config: {},
@@ -2378,6 +2384,7 @@ it('scopes pet bubble rolling history and lastTurnAt by (petKey, sessionId) so S
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
   }])
+  installMockPetAuxiliaryModel(ctx)
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
     prepareCall: vi.fn(async () => ({
       config: {},

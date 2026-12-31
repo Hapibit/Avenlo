@@ -14,56 +14,29 @@ import {
   setShapeFacing,
 } from './pet-document-types.ts'
 import {
-  DRAG_THRESHOLD,
-  JUST_DRAGGED_MS,
-  MAX_STEP_DT,
-  PET_REF_WIDTH,
-  SLINGSHOT_DOUBLE_MS,
-  SQ_DURATION_MS,
-  SQ_SQUASH,
-  clampBoxToSpace,
-  estimateReleaseVelocity,
-  landingSquash,
-  planBidirectionalTravel,
-  pullAngle,
-  screenOfBox,
-  slingshotPower,
-  slingshotVelocity,
-  throwSpace,
-  toPhysicsParams,
-  trimTrail,
-  type Rect,
-  type ThrowSpace,
-  type TravelPlan,
+  DRAG_THRESHOLD, JUST_DRAGGED_MS, MAX_STEP_DT, PET_REF_WIDTH, SLINGSHOT_DOUBLE_MS, SQ_DURATION_MS, SQ_SQUASH,
+  clampBoxToSpace, estimateReleaseVelocity, landingSquash, planBidirectionalTravel, pullAngle, screenOfBox,
+  slingshotPower, slingshotVelocity, throwSpace, toPhysicsParams, trimTrail, type Rect, type ThrowSpace, type TravelPlan,
 } from './pet-motion/index.ts'
 import {
-  clampDragBoxWithPeek,
-  createPeekDragAllowance,
-  filterDragPointerStep,
-  integrateFlightSubsteps,
-  resolveDragLockScreen,
+  clampDragBoxWithPeek, createDipDragSyncController, createPeekDragAllowance,
+  filterDragPointerStep, integrateFlightSubsteps, resolveDragLockScreen,
 } from './pet-motion/drag-guard.ts'
 import {
-  buildSquashKeyframes,
-  computeBodyBox,
-  computeHomeTarget,
-  computeMoveProgress,
-  computeWalkToProgress,
-  createElementVideoTracker,
+  buildSquashKeyframes, computeBodyBox, computeHomeTarget,
+  computeMoveProgress, computeWalkToProgress, createElementVideoTracker,
 } from './pet-motion/video-sync.ts'
-import type {
-  Behavior,
-  BodyBox,
-  Motion,
-  PetMotionHost,
-  PetMotionShape,
-  WalkToTarget,
-} from './pet-motion/runner-types.ts'
+import type { Behavior, BodyBox, Motion, PetMotionHost, PetMotionShape, WalkToTarget } from './pet-motion/runner-types.ts'
 
 export type { Behavior, BodyBox, Motion, PetMotionHost, PetMotionShape, WalkToTarget }
 
 const SQUASH_ORIGINS: Readonly<Record<'floor' | 'ceiling' | 'left' | 'right', string>> = {
   floor: '50% 100%', ceiling: '50% 0%', left: '0% 50%', right: '100% 50%',
+}
+
+/** Optional renderer-bridge hooks supplied by `pet-document.ts` without widening shared `PetMotionHost`. */
+export interface PetMotionRunnerOptions {
+  readonly getCursorScreenPoint?: (generation: number) => Promise<{ x: number; y: number } | undefined>
 }
 
 /** Minimum impact speed (px/s) on side walls or ceiling to trigger dizzy bounce feedback. */
@@ -83,7 +56,10 @@ export const isDizzyImpact = (
   hit.edge === 'floor' ? hit.speed >= FLOOR_DIZZY_IMPACT_SPEED : hit.speed >= WALL_DIZZY_IMPACT_SPEED
 )
 
-export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMotionHost<TShape>) {
+export function createPetMotionRunner<TShape extends PetMotionShape>(
+  host: PetMotionHost<TShape>,
+  runnerOptions?: PetMotionRunnerOptions,
+) {
   const {
     view, container, body, getCurrent, getDisplays, getNormalScreen, getCurrentScreen, getNormalWindow, getViewport,
     setNormalScreen, workAreas, syncLivingRigState, stopAmbient, cancelHostCommands, playLocal, resumeWork,
@@ -99,6 +75,15 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   let lastPublishedMotionKey: string | undefined
   let lastCommittedClipShape: TShape | undefined
   let lastCommittedClipId: string | undefined
+  const dipDragSync = createDipDragSyncController<TShape, Extract<Motion, { kind: 'drag' }>>({
+    getCursorScreenPoint: runnerOptions?.getCursorScreenPoint,
+    isActive: (shape, motion) => !shape.disposed && shape === getCurrent() && shape.motion === motion,
+    onCorrected: (shape, motion, sampleNow) => {
+      if (shape.motionFrame !== undefined) return
+      if (sampleNow - motion.last > 32) motion.last = sampleNow - 16.67
+      shape.motionFrame = view.requestAnimationFrame((time) => { dragStep(shape, motion, time) })
+    },
+  })
   const inputSync = { perf: Number.NEGATIVE_INFINITY, frame: Number.NaN, x: Number.NaN, y: Number.NaN }
   const videos = createElementVideoTracker()
 
@@ -138,6 +123,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     if (squashTimer !== undefined) { clearTimeout(squashTimer); squashTimer = undefined }
     clearWalkReturn(false)
     clearDragWatchdog()
+    dipDragSync.reset()
     lastPublishedMotionKey = undefined
     lastCommittedClipShape = undefined
     lastCommittedClipId = undefined
@@ -207,6 +193,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     cancelMotionFrame(shape)
     clearWalkReturn(true)
     clearDragWatchdog()
+    dipDragSync.reset()
     shape.motion = undefined
     if (motion?.kind === 'drag') { clearDragTilt(shape, true); setSlingshotLine?.(null) }
     if (motion && motion.kind !== 'move') clearClipAmbient(shape, motion.clipCommandId)
@@ -776,7 +763,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       } else console.log('[avenlo-pet] release place')
     }
     if (velocity !== null && Math.hypot(velocity.vx, velocity.vy) >= 1) {
-      cancelMotionFrame(shape); shape.motion = undefined; clearDragTilt(shape, true); setSlingshotLine?.(null)
+      cancelMotionFrame(shape); dipDragSync.reset(); shape.motion = undefined; clearDragTilt(shape, true); setSlingshotLine?.(null)
       releasePointerCapture(); clearDragPointer()
       if (startFlight(shape, velocity.vx, velocity.vy, { x: motion.x, y: motion.y }, preservedClipCommandId)) {
         syncInput(); return
@@ -816,6 +803,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       pointerX: event.screenX, pointerY: event.screenY,
     }
     shape.motion = motion
+    dipDragSync.begin(shape, motion, shape.appearance.generation)
     publishMotion()
     if (pointerId !== undefined && typeof body.setPointerCapture === 'function') {
       runPetClientBestEffort('motion-set-pointer-capture', () => {
@@ -824,11 +812,12 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         onPointerCaptured(pointerId)
       })
     }
-    if (motion.pointerCaptured !== true) armDragInactivityWatchdog(shape, motion)
+    armDragInactivityWatchdog(shape, motion)
+    dipDragSync.poll(shape, motion, true)
   }
 
   const stepDragPointerMove = (shape: TShape, motion: Extract<Motion, { kind: 'drag' }>, event: MouseEvent): void => {
-    if (motion.pointerCaptured !== true) armDragInactivityWatchdog(shape, motion)
+    armDragInactivityWatchdog(shape, motion)
     const now = performance.now()
     const filtered = filterDragPointerStep(motion, {
       screenX: event.screenX,
@@ -847,6 +836,8 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     motion.lastDpr = filtered.curDpr
     motion.pointerX += filtered.stepX
     motion.pointerY += filtered.stepY
+    if (filtered.isDpiSpike) dipDragSync.markDpiSpike(motion)
+    dipDragSync.poll(shape, motion, filtered.isDpiSpike)
 
     const dx = motion.pointerX - motion.startScreenX
     const dy = motion.pointerY - motion.startScreenY

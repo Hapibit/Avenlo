@@ -1,5 +1,6 @@
 /** `HomeLifeStore` 共享的纯校验与序列化解析辅助（零磁盘/数据库副作用）。 */
 import { isDeepStrictEqual } from 'node:util'
+import { isStudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { GenerationExpected } from './generation.ts'
 import {
   builtinLifeSource,
@@ -112,6 +113,7 @@ export const OPTIONAL_SETTING_KEYS = new Set([
   'autoScheduleEnabled',
   'autoScheduleSessionId',
   'teachingStyle',
+  'studyMode',
   'proactiveEnabled',
   'proactiveVoiceEnabled',
   'proactiveVoiceHotkey',
@@ -150,6 +152,10 @@ export function validSettings(settings: LifeSettings): void {
     && teachingStyle !== 'hands-on-lab' && teachingStyle !== 'concise-direct'
   ) {
     throw new Error('companion life: invalid teachingStyle')
+  }
+  const studyMode: unknown = settings.studyMode
+  if (studyMode !== undefined && !isStudyPedagogyMode(studyMode)) {
+    throw /* plain-error: Validates persisted studyMode enum in companion life settings. */ new Error('companion life: invalid studyMode')
   }
   const hotkey: unknown = settings.proactiveVoiceHotkey
   if (hotkey !== undefined && (typeof hotkey !== 'string' || Array.from(hotkey).length > 64 || /[\x00-\x1f\x7f]/u.test(hotkey))) {

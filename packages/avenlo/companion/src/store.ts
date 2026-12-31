@@ -1,5 +1,6 @@
 /** 持久全局人设、心情与独立模拟生理；根会话表达姿态由本实例拥有。 */
 import type { StatementSync } from 'node:sqlite'
+import { DEFAULT_STUDY_PEDAGOGY_MODE, isStudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { HomeLifeStore, LifeOverviewSliceOptions, LifeSchedulerSnapshot } from './life-store.ts'
 import type { AmbientBodyInput, AmbientLifeInput } from './ambient.ts'
@@ -30,7 +31,7 @@ import {
   type StoreMoodVitalsHost,
 } from './store-promise-mood.ts'
 import {
-  assertValidTeachingStyle, buildAmbientNow, buildBodyOverview, buildLifeHeroSnapshot, buildRelationshipSummary,
+  assertValidStudyMode, assertValidTeachingStyle, buildAmbientNow, buildBodyOverview, buildLifeHeroSnapshot, buildRelationshipSummary,
   buildSetSilentMutation, buildUpdatePersonaMutation, executeApplyLife, executeReconcileMemoryChange,
   executeRecordVoiceCommitment, executeRestorePersonaBaseline, executeSetVibePreset, executeUpdateGrowthAutoEvolution,
   removeGrowthEntryInRecord, syncCompanionFromCoreDb, type PromiseFulfilledEvent, type VibeRuntimeRef,
@@ -43,11 +44,11 @@ import {
 import { pickDefined } from './shared.ts'
 import type {
   BodyActionOutcome, CompanionAmbientNow, CompanionExtendedPetAction, CompanionGenerationKind,
-  CompanionLearningHighlight, CompanionLearningReactionKind, CompanionLearningSignal, CompanionLifeHeroSnapshot,
-  CompanionLifeSchedulerStatus, CompanionLimits, CompanionRecentPetMoment, CompanionRelationshipChangedEvent,
-  CompanionRelationshipSummary, CompanionTeachingStyle, CompanionVibePreset, CompanionVoiceCommitmentInput, GrowthId,
-  GrowthInput, GrowthUpdate, MoodChange, MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate, SessionPosture,
-  VitalsChange, VitalsSnapshot, VitalsState,
+  CompanionLearningAnchorInput, CompanionLearningHighlight, CompanionLearningReactionKind, CompanionLearningSignal,
+  CompanionLifeHeroSnapshot, CompanionLifeSchedulerStatus, CompanionLimits, CompanionRecentPetMoment,
+  CompanionRelationshipChangedEvent, CompanionRelationshipSummary, CompanionTeachingStyle, CompanionVibePreset,
+  CompanionVoiceCommitmentInput, GrowthId, GrowthInput, GrowthUpdate, MoodChange, MoodState, PersonaBaseline,
+  PersonaRecord, PersonaUpdate, SessionPosture, StudyPedagogyMode, VitalsChange, VitalsSnapshot, VitalsState,
 } from './types.ts'
 
 export type { CompanionExtendedPetAction, CompanionVibePreset } from './types.ts'
@@ -449,9 +450,7 @@ export class CompanionStore {
       readonly topic: string
       readonly title?: string
       readonly detail?: string
-      readonly graphFilePath?: string
-      readonly sourceDoc?: { readonly path: string; readonly page?: number }
-    },
+    } & CompanionLearningAnchorInput,
     now = Date.now(),
   ): CompanionLearningSignal | undefined {
     return this.postures.has(session) ? this.learningTracker.recordSignal(session, input, now) : undefined
@@ -875,20 +874,25 @@ export class CompanionStore {
     })
   }
 
-  /**
-   * 读取当前持久化的用户教学风格偏好（默认 `'balanced'`）。
-   * @returns 当前生效的教学风格枚举值。
-   */
+  /** 读取当前持久化的用户教学风格偏好（默认 `'balanced'`）。 */
   getTeachingStyle(): CompanionTeachingStyle { return this.life.currentSettings().teachingStyle ?? 'balanced' }
 
-  /**
-   * 校验并持久化用户的教学风格偏好。
-   * @param style - 用户明确选择的教学风格枚举值。
-   * @param signal - 可选的持久化前取消信号。
-   */
+  /** 校验并持久化用户的教学风格偏好。 */
   setTeachingStyle(style: CompanionTeachingStyle, signal?: AbortSignal): Promise<void> {
     assertValidTeachingStyle(style)
     return this.applyLife({ kind: 'settings', settings: { teachingStyle: style } }, { human: true }, signal ?? new AbortController().signal)
+  }
+
+  /** 读取当前持久化的伴学互动脚手架模式（默认 `'gentle-scaffold'`）。 */
+  studyMode(): StudyPedagogyMode {
+    const persisted = this.life.currentSettings().studyMode
+    return isStudyPedagogyMode(persisted) ? persisted : DEFAULT_STUDY_PEDAGOGY_MODE
+  }
+
+  /** 校验并持久化用户的伴学互动脚手架模式。 */
+  async setStudyMode(mode: StudyPedagogyMode, signal?: AbortSignal): Promise<void> {
+    assertValidStudyMode(mode)
+    return this.applyLife({ kind: 'settings', settings: { studyMode: mode } }, { human: true }, signal ?? new AbortController().signal)
   }
 
   /** 提交搭子的显式生活记录，模型写入前重验对应开关。

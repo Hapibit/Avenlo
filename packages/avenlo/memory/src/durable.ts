@@ -1,4 +1,5 @@
 /** 记忆持久化边界的完整数据校验（用于 SQLite 载荷解析与参数校验）。 */
+import { sanitizeStudySourceRef, STUDY_FIELD_LIMITS, type StudySourceRef } from '@deepseek-ai/dsh-avenlo-contracts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import {
@@ -256,6 +257,11 @@ export function parseBeliefState(value: unknown): MemoryBeliefState {
     }),
   }
 }
+function parseStudySourceRefField(value: unknown): StudySourceRef {
+  const sanitized = sanitizeStudySourceRef(value)
+  if (sanitized === undefined) throw /* plain-error: persisted sourceRef failed schema validation */ new Error('memory: invalid sourceRef')
+  return sanitized
+}
 const VALID_DRAFT_REASONS = new Set([
   'sensitive', 'conflict', 'scope-upgrade', 'unverified-paraphrase', 'cautious',
   'concurrent-conflict', 'subagent-proposal', 'oscillation-frozen', 'tool-derived', 'dream-hygiene',
@@ -290,6 +296,8 @@ export function parseMemoryDraft(value: unknown): MemoryDraft {
       bodyRef: raw.bodyRef === undefined ? undefined : boundedString(raw.bodyRef, 256),
       bodySha256: raw.bodySha256 === undefined ? undefined : boundedString(raw.bodySha256, 64),
       fsrs: raw.fsrs === undefined ? undefined : fsrsState(raw.fsrs),
+      sourceRef: raw.sourceRef === undefined ? undefined : parseStudySourceRefField(raw.sourceRef),
+      errorTag: raw.errorTag === undefined ? undefined : boundedString(raw.errorTag, STUDY_FIELD_LIMITS.errorTagMaxChars * 4),
       proceduralSkill: raw.proceduralSkill === undefined ? undefined : parseProceduralSkillSpec(raw.proceduralSkill),
       beliefState: raw.beliefState === undefined ? undefined : parseBeliefState(raw.beliefState),
       draftReason,

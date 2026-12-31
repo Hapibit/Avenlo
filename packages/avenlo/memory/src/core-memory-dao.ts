@@ -534,9 +534,9 @@ const MEMORY_RECORD_EXHAUSTIVE_CHECK = {
   expiresAt: true, validFrom: true, validTo: true, serialNo: true, txId: true, bodyRef: true, bodySha256: true,
   contextCondition: true, trustTier: true, tier: true, transferability: true, artifactRef: true, slotKey: true, scene: true,
   occurredFrom: true, occurredTo: true, reusableKind: true, reuseCount: true, valueScore: true, conflictGroupId: true,
-  evolutionIntent: true, draftReason: true, effectClosureHash: true, supersededAt: true, scope: true, source: true,
+  evolutionIntent: true, draftReason: true, effectClosureHash: true, supersededAt: true, errorTag: true, scope: true, source: true,
   sourceIds: true, tags: true, globs: true, facets: true, anchoredPaths: true, derivedFrom: true, historyFrom: true,
-  merge: true, conflictPeerIds: true, fsrs: true, proceduralSkill: true, beliefState: true,
+  merge: true, conflictPeerIds: true, fsrs: true, sourceRef: true, proceduralSkill: true, beliefState: true,
 } as const satisfies Record<keyof MemoryRecord, true>
 void MEMORY_RECORD_EXHAUSTIVE_CHECK
 
@@ -559,14 +559,15 @@ export function sameMemoryRecordContent(a: MemoryRecord, b: MemoryRecord): boole
     || a.occurredFrom !== b.occurredFrom || a.occurredTo !== b.occurredTo || a.reusableKind !== b.reusableKind
     || a.reuseCount !== b.reuseCount || a.valueScore !== b.valueScore || a.conflictGroupId !== b.conflictGroupId
     || a.evolutionIntent !== b.evolutionIntent || a.draftReason !== b.draftReason || a.effectClosureHash !== b.effectClosureHash
-    || a.supersededAt !== b.supersededAt
+    || a.supersededAt !== b.supersededAt || a.errorTag !== b.errorTag
   ) return false
   return sameOptionalDeep(a.scope, b.scope) && sameOptionalDeep(a.source, b.source) && sameOptionalDeep(a.sourceIds, b.sourceIds)
     && sameOptionalDeep(a.tags, b.tags) && sameOptionalDeep(a.globs, b.globs) && sameOptionalDeep(a.facets, b.facets)
     && sameOptionalDeep(a.anchoredPaths, b.anchoredPaths) && sameOptionalDeep(a.derivedFrom, b.derivedFrom)
     && sameOptionalDeep(a.historyFrom, b.historyFrom) && sameOptionalDeep(a.merge, b.merge)
     && sameOptionalDeep(a.conflictPeerIds, b.conflictPeerIds) && sameOptionalDeep(a.fsrs, b.fsrs)
-    && sameOptionalDeep(a.proceduralSkill, b.proceduralSkill) && sameOptionalDeep(a.beliefState, b.beliefState)
+    && sameOptionalDeep(a.sourceRef, b.sourceRef) && sameOptionalDeep(a.proceduralSkill, b.proceduralSkill)
+    && sameOptionalDeep(a.beliefState, b.beliefState)
 }
 
 /**

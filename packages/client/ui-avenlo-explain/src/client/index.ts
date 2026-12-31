@@ -11,7 +11,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { callOptionalMethod, getOptionalMethod, isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  callOptionalMethod,
+  getOptionalMethod,
+  isPlainRecord,
+  type StudyReactionOutcome,
+  type StudySourceRef,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import {
   applyPromptToSessionDraft,
   buildExplainFixPrompt,
@@ -300,6 +307,8 @@ export type {
   PartialArgsReaderLike,
   PartialExplainArgs,
   ReadonlyPtcToolCardProps,
+  StudyReactionOutcome,
+  StudySourceRef,
   ValidatedExplainMessage,
 }
 
@@ -314,7 +323,7 @@ export const inject = ['slots', 'locale', 'uiConversation']
 function dispatchExplainReaction(ctx: Context, event: ExplainReactionEvent): void {
   ctx.emit('avenlo/explain-reaction', event)
   if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(EXPLAIN_REACTION_WIRE_KIND, { detail: event }))
+    window.dispatchEvent(new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, { detail: event }))
   }
 }
 

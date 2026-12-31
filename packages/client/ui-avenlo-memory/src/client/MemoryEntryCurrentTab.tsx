@@ -64,6 +64,7 @@ export interface MemoryEntryCapabilities {
   readonly changeScope: MemoryEntryInjected['changeScope']
   readonly promoteToGlobal: MemoryEntryInjected['promoteToGlobal']
   readonly recordStudyReview: MemoryEntryInjected['recordStudyReview']
+  readonly openStudyWorkbench?: MemoryEntryInjected['openStudyWorkbench']
   readonly listProspectiveTriggers: MemoryEntryInjected['listProspectiveTriggers']
   readonly addProspectiveTrigger: MemoryEntryInjected['addProspectiveTrigger']
   readonly resolveProspectiveTrigger: MemoryEntryInjected['resolveProspectiveTrigger']
@@ -255,6 +256,7 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
                 forget={capabilities.forget} changeScope={capabilities.changeScope} perform={actions.performStable} owner={owner}
                 {...capabilities.promoteToGlobal === undefined ? {} : { promoteToGlobal: capabilities.promoteToGlobal }}
                 {...capabilities.recordStudyReview === undefined ? {} : { recordStudyReview: capabilities.recordStudyReview }}
+                {...capabilities.openStudyWorkbench === undefined ? {} : { openStudyWorkbench: capabilities.openStudyWorkbench }}
                 {...actionWorkspaceId === undefined ? {} : { actionWorkspaceId }}
                 {...currentSessionId === undefined ? {} : { currentSessionId }} />
             ))}

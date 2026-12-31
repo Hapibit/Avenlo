@@ -1,4 +1,5 @@
 /** 记忆存储的近期要点、语音摘要、桌宠短摘与学习到期复习纯渲染器（严格单向无环，供 `store-context.ts` 复用并重导出）。 */
+import { STUDY_FIELD_LIMITS } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
@@ -292,19 +293,23 @@ export function buildPetDigestSnapshot(params: {
 
 /**
  * 按 FSRS-6 反向紧迫度（`1 - R(t)`）从有效记录中筛出已到期或濒临遗忘的学习域错题/薄弱点。
+ * 提供 `filter` 时在排序与截取 `limit` 之前对完整到期集合执行过滤。
  * @param approvedRecords - 当前视图下可见的有效记录列表。
  * @param limit - 最多返回的条目数（钳制在 1–20）。
  * @param nowMs - 当前时间戳（毫秒），默认取系统当前时间。
+ * @param filter - 可选记录过滤谓词（在截取 `limit` 前应用）。
  * @returns 按紧迫度降序排列的学习域待复习条目列表。
  */
 export function selectDueStudyReviews(
   approvedRecords: readonly MemoryRecord[],
   limit = 5,
   nowMs = Date.now(),
+  filter?: (record: MemoryRecord) => boolean,
 ): DueStudyReviewItem[] {
   const due: DueStudyReviewItem[] = []
   for (const row of approvedRecords) {
     if (!isFsrsTrackedStudyRecord(row)) continue
+    if (filter !== undefined && !filter(row)) continue
     const fsrs = row.fsrs ?? createInitialFsrsState(row.createdAt, row.mastery === 'weak')
     const dueMs = Date.parse(fsrs.nextReviewAt)
     const urgency = computeStudyReviewUrgency(fsrs, nowMs)
@@ -328,6 +333,9 @@ export function formatDueStudyContext(items: readonly DueStudyReviewItem[]): str
     kind: record.kind ?? 'weak_concept',
     mastery: record.mastery ?? 'weak',
     urgency: Math.round(urgency * 100) / 100,
+    ...(record.errorTag === undefined
+      ? {}
+      : { errorTag: sliceSafeUtf16(stripUnsafeControlChars(record.errorTag), STUDY_FIELD_LIMITS.errorTagMaxChars) }),
     text: sliceSafeUtf16(stripUnsafeControlChars(record.text), 180),
   }))
   return `<study_review_due>\n${safeXmlJson(payload)}\n</study_review_due>`

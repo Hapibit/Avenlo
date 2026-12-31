@@ -350,8 +350,7 @@ async function syntheticAttemptForTag(
   if (synthetic && findReleaseAsset(synthetic.assets, wantedAsset)) return { release: synthetic }
   return {
     error: new NapCatInstallError(
-      `无法验证 ${repo} ${tag} 的 SHA-256 摘要（未命中本地 pinned SHA-256 表，且未找到有效的 .sha256/SHA256SUMS 校验文件）；`
-      + '请显式传入 expectedSha256、pinnedDigests 或改用本地 .zip 导入',
+      '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。',
       { stage: 'resolve', code: 'MISSING_SHA256_DIGEST' },
     ),
   }

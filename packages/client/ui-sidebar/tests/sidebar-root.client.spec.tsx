@@ -184,17 +184,21 @@ describe('SidebarRoot shell', () => {
     fireEvent.click(home)
     expect(selectPanel).toHaveBeenCalledWith(null)
     const nav = screen.getByRole('navigation', { name: 'Global panels' })
-    expect(nav.querySelector('button[aria-label="Plugins"]')).not.toBeNull()
-    expect(nav.querySelector('button[aria-label="Companion"]')).toBeNull()
-    const companion = screen.getByRole('button', { name: 'Companion' })
-    expect(companion.textContent).toBe('Companion')
-    fireEvent.click(companion)
+    const expandedOrder = Array.from(nav.querySelectorAll('button[aria-label]'), btn => btn.getAttribute('aria-label'))
+    expect(expandedOrder).toEqual(['Plugins', 'Companion'])
+    expect(screen.getAllByRole('button', { name: 'Companion' })).toHaveLength(1)
+    const companion = nav.querySelector<HTMLButtonElement>('button[aria-label="Companion"]')
+    expect(companion?.textContent).toBe('')
+    expect(companion?.querySelector('svg')).not.toBeNull()
+    fireEvent.click(companion!)
     expect(selectPanel).toHaveBeenLastCalledWith('avenlo-companion')
 
     // Collapse and advance timers past COLLAPSE_SETTLE_MS (150ms) so wide content unmounts.
     view.rerender(renderSidebar(true, 56))
     act(() => { vi.advanceTimersByTime(200) })
     const collapsedNav = screen.getByRole('navigation', { name: 'Global panels' })
+    const collapsedOrder = Array.from(collapsedNav.querySelectorAll('button[aria-label]'), btn => btn.getAttribute('aria-label'))
+    expect(collapsedOrder).toEqual(['Plugins', 'Companion'])
     const collapsedCompanion = collapsedNav.querySelector<HTMLButtonElement>('button[aria-label="Companion"]')
     expect(collapsedCompanion).not.toBeNull()
     expect(collapsedCompanion?.textContent).toBe('')
@@ -202,11 +206,12 @@ describe('SidebarRoot shell', () => {
     fireEvent.click(collapsedCompanion!)
     expect(selectPanel).toHaveBeenLastCalledWith('avenlo-companion')
 
-    // Cold-start collapsed mount must also expose Companion in the rail nav.
+    // Cold-start collapsed mount must also expose Companion in the exact same rail order.
     view.unmount()
     render(renderSidebar(true, 56))
     const coldNav = screen.getByRole('navigation', { name: 'Global panels' })
-    expect(coldNav.querySelector('button[aria-label="Companion"]')).not.toBeNull()
+    const coldOrder = Array.from(coldNav.querySelectorAll('button[aria-label]'), btn => btn.getAttribute('aria-label'))
+    expect(coldOrder).toEqual(['Plugins', 'Companion'])
   })
 
   it('marks its column while the frame reports that its tracks ease', () => {
@@ -579,6 +584,24 @@ it.each([undefined, 'darwin', 'win32'] as const)('shows the collapsed-header New
 
 describe('Windows caption New Session analytics', () => {
   afterEach(() => { document.documentElement.removeAttribute('data-windows-titlebar') })
+
+  it('keeps the persistent icon rail, panels, and settings gear mounted when collapsed under Windows titlebar', () => {
+    document.documentElement.setAttribute('data-windows-titlebar', '')
+    const panels: SidebarPanelMetadata[] = [
+      { id: 'plugins' as SidebarPanelMetadata['id'], order: 1, label: 'Plugins' },
+      { id: 'avenlo-companion' as SidebarPanelMetadata['id'], order: 2, label: 'Companion' },
+    ]
+    mountShell({ collapsed: true, width: 0, panels })
+    expect(screen.getByRole('button', { name: 'Open sidebar' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'New session' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Home' })).toBeTruthy()
+    const nav = screen.getByRole('navigation', { name: 'Global panels' })
+    expect(nav.querySelector('button[aria-label="Plugins"]')).not.toBeNull()
+    expect(nav.querySelector('button[aria-label="Companion"]')).not.toBeNull()
+    expect(screen.getByTestId('footer-action-seat').getAttribute('data-wide')).toBe('false')
+    expect(screen.getByTestId('settings-seat').getAttribute('data-wide')).toBe('false')
+    expect(screen.queryByTestId('region')).toBeNull()
+  })
 
   it('reports the collapsed caption New Session as a titlebar click', () => {
     document.documentElement.setAttribute('data-windows-titlebar', '')

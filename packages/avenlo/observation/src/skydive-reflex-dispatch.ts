@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ObservationCaptureStore } from './capture-store.ts'
-import type { ObservationConsentManager } from './consent.ts'
+import { classifyObservationRisk, type ObservationConsentManager } from './consent.ts'
 import type { InFlightControlRedirector } from './in-flight-redirect.ts'
 import type { ObservationUiRemote } from './remote.ts'
 import type { SkydiveControlKernel } from './skydive-control-kernel.ts'
@@ -106,6 +106,20 @@ export async function executeSkydiveReflexDispatch(
     const action = isScroll
       ? { kind: 'scroll' as const, deltaY: req.deltaY ?? 0, target }
       : { kind: 'press_key' as const, key: req.key ?? '', target }
+    const classifyReflexRisk = () => {
+      const fgWin = deps.getCaptureStore()?.getLastWindows(sid).find(w => w.isForeground === true)
+      return classifyObservationRisk({
+        tier: 'control',
+        rawTarget: target,
+        actionKind: action.kind,
+        ...(fgWin?.title ? { windowTitle: fgWin.title } : {}),
+        ...(fgWin?.processName ? { processName: fgWin.processName } : {}),
+      }).rule.tier
+    }
+    const initialRiskTier = classifyReflexRisk()
+    if (initialRiskTier !== 'R0' && initialRiskTier !== 'R1') {
+      return { handled: false, reason: 'r2_requires_transactional' }
+    }
     const prepPlan = deps.redirector.begin(sid, 'plan')
     const prepSignal = AbortSignal.any([
       deps.consent.getControlSignal(sid),
@@ -155,11 +169,15 @@ export async function executeSkydiveReflexDispatch(
     } finally {
       prepPlan.done()
     }
+    const riskTier = classifyReflexRisk()
+    if (riskTier !== 'R0' && riskTier !== 'R1') {
+      return { handled: false, reason: 'r2_requires_transactional' }
+    }
     const budgetMs = resolveFastActionHardBudgetMs(action.kind)
     const res = await deps.threePlane.fastInput.dispatchFast({
       requestId: randomUUID(), sessionId: sid, leaseId: cap.leaseId, targetLabel: target,
       targetIdentity: cap.target, perceptionGeneration: cap.perceptionGeneration,
-      securityGeneration: cap.securityGeneration, action, riskTier: 'R0',
+      securityGeneration: cap.securityGeneration, action, riskTier,
       deadlineAt: performance.now() + budgetMs, source: 'voice-reflex', requiresVerification: false,
     }, cap, callerSignal ? { callerSignal } : undefined)
     if (res.status === 'input_ack') {

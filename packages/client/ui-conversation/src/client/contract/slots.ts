@@ -713,6 +713,8 @@ export interface ComposerBarInjected {
     voiceActive: ObservableSnapshot<boolean>
     /** True while the composer's voice-call controls are provided for the addressed Session. */
     voiceAvailable: ObservableSnapshot<boolean>
+    /** True while the addressed Session has a visible conversation-owned voice error. */
+    voiceHasError: ObservableSnapshot<boolean>
   }
 }
 

@@ -245,9 +245,6 @@ export function createPetDocumentDropController(deps: {
           deps.cancelHostCommands(state.current); deps.stopMoveOnly(state.current); deps.playLocal(state.current, previewClip, true)
         }
       }
-      if (!deps.isInteractiveLock()) {
-        setStatus(isMedia ? '哇！是图片或视频小礼物吗？松手喂给我看~' : '嗅嗅~ 是文件！松手即问、存知识库或整理到仓库~', 6000)
-      }
     },
     onDragAbandoned: () => {
       if (state.current?.sleep === 'awake') { deps.stopAmbient(state.current); deps.resumeWork(state.current) }

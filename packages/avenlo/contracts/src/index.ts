@@ -10,8 +10,29 @@ export {
   SHARED_AUX_CALLS_WINDOW_PREFIX,
   SHARED_AUX_COMPANION_WINDOW_PREFIX,
   SHARED_AUX_DEFAULT_TOKEN_GRANT,
+  SHARED_AUX_STUDY_CALLS_WINDOW_PREFIX,
+  SHARED_AUX_STUDY_DEFAULT_CALL_LIMIT,
+  SHARED_AUX_STUDY_DEFAULT_TOKEN_GRANT,
+  SHARED_AUX_STUDY_WINDOW_PREFIX,
   utcDay,
 } from './schema.ts'
+
+export {
+  DEFAULT_STUDY_PEDAGOGY_MODE,
+  isStudyPedagogyMode,
+  isStudyReactionOutcome,
+  sanitizeStudyEventId,
+  sanitizeStudySourceRef,
+  scrubStudyOutboundText,
+  STUDY_FIELD_LIMITS,
+  STUDY_PEDAGOGY_MODES,
+  STUDY_REACTION_OUTCOMES,
+  type ExplainStructuredReactionPayload,
+  type StudyPedagogyMode,
+  type StudyReactionOutcome,
+  type StudyRetentionBand,
+  type StudySourceRef,
+} from './study.ts'
 
 export {
   canonicalFactText,
@@ -39,5 +60,6 @@ export {
 export {
   hasBlockedWindowsDevicePrefix,
   isPlainRecord,
+  isSafeRelativeStudyPath,
   sliceUtf16Safe,
 } from './guards.ts'

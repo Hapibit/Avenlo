@@ -205,7 +205,8 @@ describe('avenlo-companion living companion extensions', () => {
     expect(rootSystem).toContain('avenlo_companion_posture')
     expect(rootSystem).toContain('recentPetMoment')
     const rootContext = runtimeContextText(rootRequest)
-    expect(rootContext).not.toContain('<companion_tutoring_affect>')
+    expect(rootContext).toContain('<companion_tutoring_affect>')
+    expect(rootContext).toContain('温柔脚手架')
 
     subAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '子任务分析' }] }))
     await subAgent.whenIdle()
@@ -617,6 +618,7 @@ describe('avenlo-companion living companion extensions', () => {
     const hero = await owner.getLifeHeroSnapshot(rootA, sig)
     expect(hero.recentPetMoment).toBeUndefined()
     expect(hero.teachingStyle).toBe('balanced')
+    expect(hero.studyMode).toBe('gentle-scaffold')
     expect(hero.recentLearningHighlights?.some(item => item.topic === '循环不变量' && item.kind === 'aha')).toBe(true)
 
     // Repeated confusion + teachingStyle preference persist and project into tutoring context

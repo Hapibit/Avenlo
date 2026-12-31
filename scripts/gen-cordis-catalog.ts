@@ -203,6 +203,7 @@ export const SERVICE_PAGE: Record<string, string> = {
   workspaceChanges: 'deliverables.md',
   terminalController: 'workspace.md',
   directoryPickerController: 'workspace.md',
+  avenloStudyVoice: 'avenlo-services.md',
 }
 
 /**
@@ -1713,6 +1714,16 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   ConflictArbitrationAction: 'memory conflict arbitration action is owned by packages/avenlo/memory/README.md',
   CreateProspectiveTriggerInput: 'prospective memory trigger creation input is owned by packages/avenlo/memory/README.md',
   ProspectiveTrigger: 'prospective memory trigger record is owned by packages/avenlo/memory/README.md',
+  CompanionLearningAnchorInput: 'companion learning highlight source anchor input is owned by packages/avenlo/companion/README.md',
+  StudyPedagogyMode: 'companion study pedagogy scaffold mode is owned by packages/avenlo/companion/README.md',
+  ExplainStructuredReactionPayload: 'structured explain reaction payload is owned by packages/avenlo/memory/README.md',
+  StudyWorkbenchOverview: 'owner study workbench overview snapshot is owned by packages/avenlo/memory/README.md',
+  StudyEscapeHatchInput: 'study escape hatch enqueue input is owned by packages/avenlo/memory/README.md',
+  StudyEscapeHatchResult: 'study escape hatch enqueue receipt is owned by packages/avenlo/memory/README.md',
+  StudyVoicePromptItem: 'voice Feynman study prompt item is owned by packages/avenlo/voice/README.md',
+  SpeakStudyQuestionResult: 'voice spoken study question result is owned by packages/avenlo/voice/README.md',
+  TranscribeFeynmanOptions: 'voice single-utterance Feynman ASR options are owned by packages/avenlo/voice/README.md',
+  TranscribeFeynmanResult: 'voice single-utterance Feynman ASR result is owned by packages/avenlo/voice/README.md',
   ResolveConflictResult: 'memory conflict resolution result is owned by packages/avenlo/memory/README.md',
   CoDriveInterruptInput: 'desktop observation co-drive interrupt request is owned by packages/avenlo/observation/README.md',
   CoDriveInterruptReceipt: 'desktop observation co-drive interrupt receipt is owned by packages/avenlo/observation/README.md',

@@ -104,9 +104,18 @@ const pickLowReasoningEffort: ConfigureCall = (
   return firstId === undefined ? { ...controls } : { ...controls, reasoningEffort: firstId }
 }
 
+function logVoiceOralDebug(hostCtx: Context | undefined, agent: Agent, message: string, detail?: unknown): void {
+  const logger = hostCtx?.logger ?? agent.ctx.logger
+  if (typeof logger.debug === 'function') {
+    if (detail === undefined) logger.debug(message)
+    else logger.debug(message, detail)
+  }
+}
+
 /**
- * Invoke the voice oral-selection auxiliary route (falling back to the primary route when unbound)
- * to pick a concise spoken excerpt from a long assistant reply.
+ * Invoke the voice oral-selection auxiliary route strictly via `AuxiliaryModel`
+ * (`allowPrimaryFallback: false`) to pick a concise spoken excerpt from a long assistant reply.
+ * Never silently falls back to `primaryRoute` when the auxiliary slot is unavailable or errors.
  */
 export async function runVoiceOralSelectionCall(options: {
   readonly hostCtx?: Context
@@ -123,30 +132,28 @@ export async function runVoiceOralSelectionCall(options: {
     ? { provider: agent.options.provider, model: agent.options.model }
     : undefined
   const slot = bindVoiceOralAuxiliarySlot(hostCtx) ?? bindVoiceOralAuxiliarySlot(agent.ctx)
-  let route = primaryRoute
-  let configureCall: ConfigureCall = (controls, modelInfo) => ({
-    ...pickLowReasoningEffort(controls, modelInfo),
-    maxTokens: maxOutputTokens,
-  })
-  if (slot !== undefined) {
-    try {
-      const selection = await slot.resolve(primaryRoute, signal)
-      route = selection.route
-      configureCall = (controls, modelInfo) => {
-        const configured = selection.configure(controls, modelInfo)
-        return {
-          ...(configured.reasoningEffort === undefined ? pickLowReasoningEffort(configured, modelInfo) : configured),
-          maxTokens: maxOutputTokens,
-        }
-      }
-    } catch (resolveError: unknown) {
-      signal.throwIfAborted()
-      if (isErrorCode(resolveError, 'AUXILIARY_MODEL_UNAVAILABLE')) {
-        return { kind: 'unavailable' }
+  if (slot === undefined) {
+    logVoiceOralDebug(hostCtx, agent, '[avenlo-voice] oral selection skipped: auxiliaryModel slot unavailable')
+    return { kind: 'unavailable' }
+  }
+  let route: { readonly provider: string; readonly model: string }
+  let configureCall: ConfigureCall
+  try {
+    const selection = await slot.resolve(primaryRoute, signal, { allowPrimaryFallback: false })
+    route = selection.route
+    configureCall = (controls, modelInfo) => {
+      const configured = selection.configure(controls, modelInfo)
+      return {
+        ...(configured.reasoningEffort === undefined ? pickLowReasoningEffort(configured, modelInfo) : configured),
+        maxTokens: maxOutputTokens,
       }
     }
+  } catch (resolveError: unknown) {
+    signal.throwIfAborted()
+    const detail = resolveError instanceof Error ? resolveError.message : String(resolveError)
+    logVoiceOralDebug(hostCtx, agent, '[avenlo-voice] oral selection skipped: auxiliaryModel resolve failed (%s)', detail)
+    return { kind: 'unavailable' }
   }
-  if (route === undefined) return { kind: 'unavailable' }
 
   const messages = [
     buildVoiceUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] }),

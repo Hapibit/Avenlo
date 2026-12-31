@@ -174,7 +174,7 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
     expect(ptt).toEqual({ ok: true, text: '嗯嗯', engine: 'avenlo_asr' })
   })
 
-  it('guards SSRF NAT64/6to4, .bilivideo.com CDN, JPEG SOF aspect ratio, group reply hijack, 3.5s flush, and zero-recursion silent sync', async () => {
+  it('guards SSRF NAT64/6to4, removed video-platform CDN rejection & QQ CDN allowlist, JPEG SOF aspect ratio, group reply hijack, 3.5s flush, and zero-recursion silent sync', async () => {
     clearVisionRouteCache()
     const vis = await askVisionModel(
       {
@@ -190,19 +190,41 @@ describe('@deepseek-ai/dsh-avenlo-qq end-to-end suite', () => {
     expect(vis.route.supportsImage).toBe(false)
     expect(vis.text).toBe('')
 
-    expect(isAllowedMediaHost('upos-sz-mirrorcos.bilivideo.com')).toBe(true)
+    for (const removedHost of [
+      'www.bilibili.com',
+      'b23.tv',
+      'i0.hdslb.com',
+      'i0.biliimg.com',
+      'upos-sz-mirrorcos.bilivideo.com',
+      'upos-sz-mirrorcos.bilivideo.cn',
+      'www.douyin.com',
+      'v.iesdouyin.com',
+      'v5.douyinvod.com',
+    ]) {
+      expect(isAllowedMediaHost(removedHost), removedHost).toBe(false)
+    }
+    for (const qqHost of ['multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn']) {
+      expect(isAllowedMediaHost(qqHost), qqHost).toBe(true)
+    }
     expect(isPrivateOrLoopbackIp('::ffff:127.0.0.1')).toBe(true)
     expect(isPrivateOrLoopbackIp('64:ff9b::10.0.0.1')).toBe(true)
     expect(isPrivateOrLoopbackIp('2002:7f00:0001::')).toBe(true)
-    const shortBili = ['https:', '', 'b23.tv', 'x'].join('/')
-    const redirBili = ['https:', '', 'www.bilibili.com', 'v.mp4'].join('/')
+    const qqStart = 'https://gchat.qpic.cn/x'
+    const qqRedir = 'https://multimedia.nt.qq.com.cn/v.jpg'
     await expect(
-      safeFetchMediaBuffer(shortBili, {
+      safeFetchMediaBuffer(qqStart, {
         maxBytes: 512,
-        resolveHostIps: async h => (h === 'b23.tv' ? ['1.1.1.1'] : ['10.0.0.1']),
-        fetchImpl: async () => new Response(null, { status: 302, headers: { location: redirBili } }),
+        resolveHostIps: async h => (h === 'gchat.qpic.cn' ? ['1.1.1.1'] : ['10.0.0.1']),
+        fetchImpl: async () => new Response(null, { status: 302, headers: { location: qqRedir } }),
       }),
-    ).rejects.toThrow(/Blocked/)
+    ).rejects.toThrow(/Blocked SSRF/)
+    await expect(
+      safeFetchMediaBuffer(['https:', '', 'b23.tv', 'x'].join('/'), {
+        maxBytes: 512,
+        resolveHostIps: async () => ['1.1.1.1'],
+        fetchImpl: async () => new Response('blocked'),
+      }),
+    ).rejects.toThrow(/Blocked untrusted media host/)
 
     const port = wrapAsCoreDbPort(new DatabaseSync(':memory:'))
     const mem = new QqMemoryAdapter(port)

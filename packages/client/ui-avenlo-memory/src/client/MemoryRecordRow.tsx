@@ -19,12 +19,21 @@ import {
   Tag,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { ActionMenu, type ActionMenuItem } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  ActionMenu,
+  sanitizeClientStudySourceRef,
+  type ActionMenuItem,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  formatStudySourceRefLabel,
+  hasStudyKnowledgeAnchor,
+  StudySourceAnchorButton,
+} from './StudySourceAnchorButton.tsx'
 import row from './MemoryRecordRow.module.css'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 
-type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' | 'correctWithIntent' | 'forget' | 'changeScope' | 'promoteToGlobal' | 'recordStudyReview'> & {
+type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' | 'correctWithIntent' | 'forget' | 'changeScope' | 'promoteToGlobal' | 'recordStudyReview' | 'openStudyWorkbench'> & {
   preference?: MemoryPreference | undefined
   setPreference?: MemoryEntryInjected['setPreference']
   record: MemoryRecord
@@ -108,10 +117,17 @@ function formatFriendlyCardRef(bodyRef: string): string {
   return fileName.replace(/\.md$/iu, '')
 }
 
+const STUDY_REVIEWABLE_KINDS: ReadonlySet<NonNullable<MemoryRecord['kind']>> = new Set([
+  'mistake',
+  'weak_concept',
+  'misconception',
+  'reviewed_concept',
+])
+
 /** Render correction, forgetting and safe scope controls across both session and owner views. */
 export const MemoryRecordRow = memo(function MemoryRecordRow({
   record, ready, draft, edit, changeDraft, cancelDraft, onEdit, onChangeDraft, onCancelDraft,
-  t, correct, correctWithIntent, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
+  t, correct, correctWithIntent, forget, changeScope, promoteToGlobal, recordStudyReview, openStudyWorkbench, perform,
   owner = false, currentSessionId, actionWorkspaceId, sessionPolicy, onUnmuteFromSession, preference, setPreference,
 }: Props): React.JSX.Element {
   const handleEdit = useCallback((): void => {
@@ -152,9 +168,22 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
           : undefined
   const showStudyReview = recordStudyReview !== undefined
     && record.domain === 'study'
-    && (record.kind === 'mistake' || record.kind === 'weak_concept')
+    && record.kind !== undefined
+    && STUDY_REVIEWABLE_KINDS.has(record.kind)
     && record.mastery !== 'mastered'
     && record.mastery !== 'resolved'
+  const errorTagText = record.errorTag?.trim() ?? ''
+  const cleanSourceRef = sanitizeClientStudySourceRef(record.sourceRef)
+  const sourceAnchorLabel = hasStudyKnowledgeAnchor(cleanSourceRef)
+    ? formatStudySourceRefLabel(cleanSourceRef, {
+      defaultName: t('studySourceDefaultName'),
+      formatPage: (name, page) => t('studySourceBadgePage', { name, page }),
+      formatLine: (name, line) => t('studySourceBadgeLine', { name, line }),
+    })
+    : undefined
+  const handleOpenStudyWorkbench = useCallback((): void => {
+    openStudyWorkbench?.()
+  }, [openStudyWorkbench])
   const skill = record.proceduralSkill
   const mutedInSession = !owner && sessionPolicy !== undefined && sessionPolicy.mutedIds.includes(record.id)
   const handleUnmuteFromSession = useCallback(() => {
@@ -253,6 +282,28 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
         <span>{skill ? t(skill.outcome === 'failure_recovery' ? 'skillBadgeRecovery' : 'skillBadgeSuccess') : t(record.category)}</span>
         <span>{t(scopeBadgeKey)}</span>
         {masteryBadgeKey !== undefined && <span>{t(masteryBadgeKey)}</span>}
+        {errorTagText.length > 0 && (
+          <span data-avenlo-record-error-tag=""><Tag tone="warning">{t('studyErrorTagLabel', { tag: errorTagText })}</Tag></span>
+        )}
+        {cleanSourceRef !== undefined && sourceAnchorLabel !== undefined && (
+          <StudySourceAnchorButton
+            sourceRef={cleanSourceRef}
+            label={sourceAnchorLabel}
+            ariaLabel={t('studySourceOpenAria', { label: sourceAnchorLabel })}
+            className={row.unmuteBtn}
+            sessionId={currentSessionId}
+          />
+        )}
+        {record.domain === 'study' && openStudyWorkbench !== undefined && (
+          <button
+            type="button"
+            className={row.unmuteBtn}
+            data-avenlo-record-open-study=""
+            onClick={handleOpenStudyWorkbench}
+          >
+            {t('openStudyWorkbench')}
+          </button>
+        )}
         {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
         {mutedInSession && (
           <>

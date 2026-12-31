@@ -5,6 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  BUNDLED_EMBEDDING_ENV,
+  EMBEDDING_MODEL_SPECS,
+  prepareBundledEmbeddingModels,
+  shouldBundleEmbeddingModels,
+} from '../scripts/prepare-bundled-ocr.ts'
+import {
   applyBundledOcrMode,
   BUNDLED_OCR_MODE_ENV,
   resolveBundledOcrMode,
@@ -243,5 +249,57 @@ describe('package-target AVENLO_BUNDLED_OCR passthrough', () => {
     )
     expect(scrubbed[BUNDLED_OCR_MODE_ENV]).toBeUndefined()
     expect(resolveBundledOcrMode(scrubbed)).toBe<BundledOcrMode>('bundled')
+  })
+})
+
+describe('bundled embedding model pins and default policy', () => {
+  it('pins exact byte sizes and SHA-256 digests for bge-small-zh-v1.5 INT8 ONNX and vocab', () => {
+    expect(EMBEDDING_MODEL_SPECS).toHaveLength(2)
+    const [onnx, vocab] = EMBEDDING_MODEL_SPECS
+    expect(onnx).toMatchObject({
+      filename: 'bge-small-zh-v1.5-int8.onnx',
+      size: 24_010_842,
+      sha256: '15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc',
+    })
+    expect(vocab).toMatchObject({
+      filename: 'bge-small-zh-v1.5-vocab.txt',
+      size: 109_540,
+      sha256: '45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c',
+    })
+  })
+
+  it('defaults shouldBundleEmbeddingModels to true and honors explicit opt-out and invalid values', () => {
+    expect(shouldBundleEmbeddingModels(undefined, {})).toBe(true)
+    expect(shouldBundleEmbeddingModels(true, { [BUNDLED_EMBEDDING_ENV]: '0' })).toBe(true)
+    expect(shouldBundleEmbeddingModels(false, { [BUNDLED_EMBEDDING_ENV]: '1' })).toBe(false)
+    expect(shouldBundleEmbeddingModels(undefined, { [BUNDLED_EMBEDDING_ENV]: '1' })).toBe(true)
+    expect(shouldBundleEmbeddingModels(undefined, { [BUNDLED_EMBEDDING_ENV]: ' TRUE ' })).toBe(true)
+    expect(shouldBundleEmbeddingModels(undefined, { [BUNDLED_EMBEDDING_ENV]: '0' })).toBe(false)
+    expect(shouldBundleEmbeddingModels(undefined, { [BUNDLED_EMBEDDING_ENV]: ' false ' })).toBe(false)
+    expect(() => shouldBundleEmbeddingModels(undefined, { [BUNDLED_EMBEDDING_ENV]: 'maybe' }))
+      .toThrow(/invalid AVENLO_BUNDLE_EMBEDDING value/u)
+  })
+
+  it('skips cleanly when opted out via env and rejects unpinned or empty artifact overrides', async () => {
+    const root = createTempDir('desktop-embed-policy-')
+    vi.stubEnv(BUNDLED_EMBEDDING_ENV, '0')
+    expect(await prepareBundledEmbeddingModels({
+      downloadsRoot: join(root, 'downloads'),
+      modelsDest: join(root, 'models'),
+    })).toEqual({ provisioned: false, files: [] })
+
+    await expect(prepareBundledEmbeddingModels({
+      downloadsRoot: join(root, 'downloads'),
+      modelsDest: join(root, 'models'),
+      enabled: true,
+      artifacts: [],
+    })).rejects.toThrow(/no embedding model artifacts are configured/u)
+
+    await expect(prepareBundledEmbeddingModels({
+      downloadsRoot: join(root, 'downloads'),
+      modelsDest: join(root, 'models'),
+      enabled: true,
+      artifacts: [{ filename: 'unpinned.onnx', size: null, sha256: null, urls: ['https://example.com/a.onnx'] }],
+    })).rejects.toThrow(/cannot provision unpinned artifacts/u)
   })
 })

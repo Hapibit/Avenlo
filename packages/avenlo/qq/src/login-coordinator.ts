@@ -1,6 +1,6 @@
 /**
  * Coordinator orchestrating managed/external NapCat QQ login (install, start, QR SVG/PNG,
- * quick-login, OneBot auto-wiring) and Bilibili Passport QR login.
+ * quick-login, and OneBot auto-wiring).
  * Adapted from `xingzhu/dsh-dafeiyu-home/lib/bridge.mjs` (MIT).
  *
  * @module packages/avenlo/qq/src/login-coordinator.ts
@@ -163,7 +163,7 @@ export class QqLoginCoordinator implements QqLoginController {
     })
   }
 
-  /** Execute one owner-triggered QQ or Bilibili login action and return the updated snapshot. */
+  /** Execute one owner-triggered QQ login action and return the updated snapshot. */
   async performLoginAction(
     input: QqLoginActionInput,
   ): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'VALIDATION_ERROR' | 'UNAVAILABLE'>> {

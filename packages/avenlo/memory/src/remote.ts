@@ -26,7 +26,8 @@ import type {
   MemoryLedgerReport, MemoryMastery, MemoryOverview, MemoryOwnerBackupImportInput, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan,
   MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal,
   MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryScope, MemoryView, MemoryWriteResult,
-  ResolveConflictResult, SessionMemoryPolicy,
+  ResolveConflictResult, SessionMemoryPolicy, ExplainStructuredReactionPayload,
+  StudyEscapeHatchInput, StudyEscapeHatchResult, StudyWorkbenchOverview,
 } from './types.ts'
 import { memoryView } from './workspace.ts'
 import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
@@ -899,13 +900,29 @@ export class MemoryUiRemote extends TypertRemoteService {
    * @returns 已更新记忆 ID（若命中或落盘）及是否进入待审草稿。
    */
   @Remote async recordExplainReaction(
-    agent: Agent,
-    payload: { readonly kind: 'aha' | 'confused'; readonly topic?: string; readonly title?: string; readonly detail?: string },
-    signal: AbortSignal,
+    agent: Agent, payload: ExplainStructuredReactionPayload, signal: AbortSignal,
   ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }> {
-    this.requireOwner()
-    const { combined, view } = this.control(agent, signal)
+    this.requireOwner(); const { combined, view } = this.control(agent, signal)
     return executeExplainReaction({ agent, payload, view, combined, store: this.store })
+  }
+  /**
+   * Owner 全局视角读取个性化学习工作台只读总览（FSRS-6 分桶、到期队列、错因与主题汇总）。
+   * @param limit - 可选条目上限。
+   * @param signal - 取消调用的中止信号。
+   * @returns 学习工作台只读总览快照。
+   */
+  @Remote async getOwnerStudyOverview(limit: number | undefined, signal: AbortSignal): Promise<StudyWorkbenchOverview> {
+    this.requireOwner(); const combined = this.ownerControl(signal)
+    await this.syncStaleSafely(true); combined.throwIfAborted(); return this.store.getOwnerStudyOverview(limit)
+  }
+  /**
+   * Owner 学习逃生舱快捷入队：校验并合并或新建明日（约 24h 后）FSRS-6 复习条目。
+   * @param input - 主题、摘要、错因标签与来源锚点载荷。
+   * @param signal - 取消调用的中止信号。
+   * @returns 落盘记录 ID 与下次复习时间回执。
+   */
+  @Remote async enqueueStudyEscapeHatch(input: StudyEscapeHatchInput, signal: AbortSignal): Promise<StudyEscapeHatchResult> {
+    this.requireOwner(); return this.store.enqueueStudyEscapeHatch(input, this.ownerControl(signal))
   }
 
   /**

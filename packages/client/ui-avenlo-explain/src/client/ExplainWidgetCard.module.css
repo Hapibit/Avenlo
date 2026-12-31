@@ -10,17 +10,12 @@
   max-width: 100%;
 }
 
-.header,
-.exploreBar {
+.header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.header {
-  align-items: flex-start;
   padding: 8px 12px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l3);
   font-size: 12px;
@@ -261,6 +256,7 @@
   justify-content: center;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   max-width: none;
   max-height: none;
   margin: 0;
@@ -340,9 +336,14 @@
 }
 
 .exploreBar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
   box-sizing: border-box;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: 76px;
+  padding: 8px 12px 6px;
   border-top: 0.5px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-layer-1);
   flex-shrink: 0;
@@ -362,13 +363,21 @@
 .exploreChip {
   gap: 5px;
   min-height: 30px;
-  padding: 0 6px;
+  padding: 4px 8px;
   border: 0;
   background: transparent;
   white-space: normal;
 }
 
 .exploreChip[data-avenlo-explain-action='ask'] { color: var(--dsw-alias-state-business-primary); }
+
+.exploreChip[data-avenlo-explain-action='escape-hatch'] {
+  padding: 3px 9px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+  max-width: 100%;
+}
 
 .exploreChip[data-active='true'],
 .exploreChip[aria-expanded='true'] {
@@ -377,18 +386,23 @@
 }
 
 .exploreMeta {
-  flex-wrap: wrap;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 8px;
+  height: 28px;
+  flex: 0 0 28px;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
 }
 
 .liveStateChip {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 260px;
   padding: 1px 7px;
   border-radius: var(--dsw-radius-xs, 4px);
@@ -399,8 +413,15 @@
   white-space: nowrap;
 }
 
-.receiptNote { color: var(--dsw-alias-label-secondary); white-space: nowrap; }
-.ahaNextActions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.receiptNote {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ahaNextActions { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; flex-wrap: nowrap; }
 
 .ahaNextBtn,
 .quickBreakChip {
@@ -446,6 +467,7 @@
   box-shadow: var(--dsw-elevation-soft);
 }
 
+.exploreChip:disabled,
 .teachingStyleBtn:disabled,
 .confirmBtn:disabled { opacity: 0.6; cursor: default; }
 
@@ -613,6 +635,11 @@
     flex: 0 0 auto;
     width: 100%;
   }
+
+  .exploreBar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
 }
 
 .confirmError,
@@ -650,10 +677,14 @@
   }
 
   .companionPill[data-tone]:hover,
-  .exploreChip:hover,
+  .exploreChip:hover:not(:disabled),
   .styleReplayDismissBtn:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
+  }
+
+  .exploreChip[data-avenlo-explain-action='escape-hatch']:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3));
   }
 
   .ahaNextBtn:hover {
@@ -712,4 +743,56 @@
   .sleepResumeBtn:active:not(:disabled),
   .styleReplayBtn:active:not(:disabled) { transform: none; }
 }
+@media (pointer: coarse) {
+  .actionBtn,
+  .exploreChip,
+  .ahaNextBtn,
+  .teachingStyleBtn,
+  .styleReplayBtn,
+  .styleReplayDismissBtn,
+  .quickBreakChip,
+  .confirmBtn,
+  .sleepResumeBtn,
+  .overflowExpandBtn { min-height: 40px; }
+
+  .iconActionBtn { min-width: 40px; min-height: 40px; }
+
+  .exploreMeta {
+    height: 40px;
+    flex-basis: 40px;
+  }
+}
+
+@media (forced-colors: active) {
+  .card,
+  .labDialogExpanded,
+  .exploreChip,
+  .exploreChip[data-avenlo-explain-action='escape-hatch'],
+  .ahaNextBtn,
+  .teachingStyleBtn[aria-checked='true'],
+  .companionPill { border: 1px solid ButtonText; }
+
+  .exploreChip[data-active='true'],
+  .exploreChip[aria-expanded='true'],
+  .teachingStyleBtn[aria-checked='true'],
+  .confirmBtnPrimary {
+    border-color: Highlight;
+    forced-color-adjust: auto;
+  }
+
+  .actionBtn:focus-visible,
+  .iconActionBtn:focus-visible,
+  .companionPill:focus-visible,
+  .overflowExpandBtn:focus-visible,
+  .sleepResumeBtn:focus-visible,
+  .exploreChip:focus-visible,
+  .ahaNextBtn:focus-visible,
+  .styleReplayBtn:focus-visible,
+  .styleReplayDismissBtn:focus-visible,
+  .quickBreakChip:focus-visible,
+  .confirmBtn:focus-visible,
+  .teachingStyleBtn:focus-visible,
+  .inlineAskInput:focus-visible { outline: 2px solid Highlight; }
+}
+
 /* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

@@ -754,6 +754,7 @@ export function KnowledgeIndexSearch({
           request={citationRequest}
           readCitationPreview={readCitationPreview}
           onClose={closeCitationPreview}
+          {...(sessionId === undefined ? {} : { sessionId })}
           {...(onResyncCitation === undefined ? {} : { onResync: onResyncCitation })}
           t={t}
         />

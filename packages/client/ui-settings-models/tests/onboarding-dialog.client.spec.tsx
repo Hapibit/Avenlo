@@ -175,12 +175,23 @@ function harness(options: {
 }
 
 describe('ProviderOnboardingDialog', () => {
-  it('renders all eight equal-parity providers directly, inerts the root, and focuses the input', async () => {
+  it('renders all eight equal-parity providers in neutral order, inerts the root, and focuses the input', async () => {
     const h = harness({ includePiAi: true })
     render(<ProviderOnboardingDialog {...h.props} />)
     expect(await screen.findByRole('dialog', { name: en.onboardingTitle })).toBeTruthy()
     expect(document.getElementById('root')?.inert).toBe(true)
-    expect(screen.getAllByRole('radio')).toHaveLength(8)
+    const radios = screen.getAllByRole('radio')
+    expect(radios).toHaveLength(8)
+    expect(radios.map(el => el.id)).toEqual([
+      'onboarding-provider-anthropic',
+      'onboarding-provider-bailian',
+      'onboarding-provider-deepseek',
+      'onboarding-provider-gemini',
+      'onboarding-provider-openai',
+      'onboarding-provider-zhipu',
+      'onboarding-provider-ollama',
+      'onboarding-provider-custom',
+    ])
     expect(screen.getByText(en.onboardingDescription)).toBeTruthy()
     const key = screen.getByLabelText<HTMLInputElement>(en.keyInput)
     await waitFor(() => { expect(document.activeElement).toBe(key) })
@@ -204,9 +215,10 @@ describe('ProviderOnboardingDialog', () => {
     expect(h.set).not.toHaveBeenCalled()
   })
 
-  it('saves cloud provider credentials (e.g. OpenAI) and completes directly into chat', async () => {
+  it('saves cloud provider credentials (e.g. OpenAI) without invoking dead analytics and completes directly into chat', async () => {
     const h = harness({ includePiAi: true })
-    render(<ProviderOnboardingDialog {...h.props} />)
+    const track = vi.fn()
+    render(<ProviderOnboardingDialog {...h.props} track={track} />)
     await screen.findByRole('dialog')
     fireEvent.click(screen.getByRole('radio', { name: en.onboardingProviderOpenai }))
     fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-openai-live' } })
@@ -218,6 +230,7 @@ describe('ProviderOnboardingDialog', () => {
       0,
     )
     expect(h.set).toHaveBeenCalledWith('OPENAI_API_KEY', 'sk-openai-live')
+    expect(track).not.toHaveBeenCalled()
   })
 
   it('cannot be dismissed implicitly and restores the previous inert state', async () => {

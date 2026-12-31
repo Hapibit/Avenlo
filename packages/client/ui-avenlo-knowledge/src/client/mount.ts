@@ -1,5 +1,6 @@
 /** Mount the workspace knowledge controls in the Session header and system settings. */
 import { createElement, type ComponentProps } from 'react'
+import { createRoot } from 'react-dom/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
@@ -12,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { getOptionalMethod, isPlainRecord, pickDefined, registerAvenloToolViews } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import { KnowledgeCitationOverlay } from './KnowledgeCitationOverlay.tsx'
 import { KnowledgeEntry } from './KnowledgeEntry.tsx'
 import { KnowledgeSettings } from './KnowledgeSettingsLazy.tsx'
 import { en, NS, zh } from './locales.ts'
@@ -187,31 +189,36 @@ function registerKnowledgeUi(innerCtx: Context): void {
     for (const controller of resyncControllers) controller.abort()
     resyncControllers.clear()
   }, 'avenlo-knowledge: abort active citation resyncs')
-  const resyncTurnCitation: ComponentProps<typeof KnowledgeTurnCitations>['onResync'] =
-    libraries !== undefined || syncWorkspaceRemote !== undefined || syncSession !== undefined
-      ? async (citation, citationSessionId) => {
-        const controller = new AbortController()
-        resyncControllers.add(controller)
-        try {
-          if (citation.libraryId !== undefined && libraries !== undefined) {
-            await libraries.syncLibrary(
-              citation.libraryId,
-              citation.workspaceId !== '' ? citation.workspaceId : undefined,
-              controller.signal,
-            )
-            return
-          }
-          if (citation.workspaceId !== '' && syncWorkspaceRemote !== undefined) {
-            await syncWorkspaceRemote(citation.workspaceId, undefined, controller.signal)
-            return
-          }
-          if (citationSessionId !== undefined && syncSession !== undefined) {
-            await syncSession(citationSessionId, controller.signal)
-          }
-        } finally {
-          resyncControllers.delete(controller)
-        }
+  const hasResyncTarget = libraries !== undefined || syncWorkspaceRemote !== undefined || syncSession !== undefined
+  const resyncByTarget = async (
+    target: { readonly libraryId?: string; readonly workspaceId?: string },
+    citationSessionId?: string,
+  ): Promise<void> => {
+    const controller = new AbortController()
+    resyncControllers.add(controller)
+    try {
+      if (target.libraryId !== undefined && libraries !== undefined) {
+        await libraries.syncLibrary(
+          target.libraryId,
+          target.workspaceId !== undefined && target.workspaceId !== '' ? target.workspaceId : undefined,
+          controller.signal,
+        )
+        return
       }
+      if (target.workspaceId !== undefined && target.workspaceId !== '' && syncWorkspaceRemote !== undefined) {
+        await syncWorkspaceRemote(target.workspaceId, undefined, controller.signal)
+        return
+      }
+      if (citationSessionId !== undefined && syncSession !== undefined) {
+        await syncSession(citationSessionId, controller.signal)
+      }
+    } finally {
+      resyncControllers.delete(controller)
+    }
+  }
+  const resyncTurnCitation: ComponentProps<typeof KnowledgeTurnCitations>['onResync'] =
+    hasResyncTarget
+      ? (citation, citationSessionId) => resyncByTarget(citation, citationSessionId)
       : undefined
   const openSettings = (): void => {
     try {
@@ -279,6 +286,52 @@ function registerKnowledgeUi(innerCtx: Context): void {
   const settingsSession = {
     getSnapshot: () => current.getSnapshot().key,
     subscribe: (listener: () => void) => current.subscribe(listener),
+  }
+  const getActiveWorkspaceId = (): string | undefined => {
+    const activeSid = current.getSnapshot().key
+    if (activeSid === undefined) return undefined
+    const sessions = innerCtx.get('sessions')
+    const getSnapshot = getOptionalMethod(sessions, 'getSnapshot')
+    if (getSnapshot === undefined) return undefined
+    try {
+      const snap: unknown = getSnapshot.call(sessions)
+      if (!isPlainRecord(snap) || !isPlainRecord(snap.byId)) return undefined
+      const row: unknown = snap.byId[activeSid]
+      if (!isPlainRecord(row)) return undefined
+      const ws = row.workspaceId
+      return typeof ws === 'string' && ws.trim() !== '' ? ws.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof document !== 'undefined') {
+    innerCtx.effect(() => {
+      const host = document.createElement('div')
+      host.dataset.avenloKnowledgeOverlay = 'true'
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      const renderOverlay = () => {
+        root.render(createElement(KnowledgeCitationOverlay, {
+          prefillDraft,
+          getActiveSessionId: () => current.getSnapshot().key,
+          getActiveWorkspaceId,
+          t: innerCtx.locale.bind(NS),
+          ...pickDefined({
+            readCitationPreview,
+            onResync: hasResyncTarget ? resyncByTarget : undefined,
+          }),
+        }))
+      }
+      renderOverlay()
+      const unsubLocale = typeof innerCtx.locale.subscribe === 'function'
+        ? innerCtx.locale.subscribe(renderOverlay)
+        : undefined
+      return () => {
+        unsubLocale?.()
+        root.unmount()
+        host.remove()
+      }
+    }, 'avenlo-knowledge: global citation preview overlay')
   }
   innerCtx.slots.inject('conversation.chat.turnTail', () => innerCtx.slots.register({
     name: 'conversation.chat.turnTail',

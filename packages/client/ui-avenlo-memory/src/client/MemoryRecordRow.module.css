@@ -79,6 +79,15 @@ ul > li.record {
   .unmuteBtn:hover:not(:disabled) { text-decoration: underline; }
 }
 
+@media (pointer: coarse) {
+  .unmuteBtn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding-inline: 8px;
+  }
+}
+
 .controls,
 .confirmation {
   display: flex;

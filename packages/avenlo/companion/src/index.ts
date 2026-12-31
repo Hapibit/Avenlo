@@ -157,6 +157,7 @@ export type {
   CompanionAmbientNow,
   CompanionAmbientPromiseItem,
   CompanionAmbientTimelineItem,
+  CompanionLearningAnchorInput,
   CompanionLearningHighlight,
   CompanionLearningReactionKind,
   CompanionLearningSignal,
@@ -170,6 +171,8 @@ export type {
   CompanionLifeSchedulerReason,
   CompanionLifeSchedulerStatus,
   CompanionTeachingStyle,
+  StudyPedagogyMode,
+  StudySourceRef,
   CompanionUserRhythmSummary,
   PersonalTodoCreateInput,
   PersonalTodoPatch,
@@ -220,6 +223,46 @@ export const Config: z<Config> = z.object({
   maxGrowthEntries: z.number().step(1).min(1).max(30).default(12),
   maxVisibleGrowthEntries: z.number().step(1).min(1).max(12).default(8),
 })
+/** Optional companion simulation/lifestyle tools statically omitted from default `super-agent` sessions. */
+export const SUPER_AGENT_PRUNED_COMPANION_TOOLS: ReadonlySet<string> = new Set([
+  'avenlo_companion_growth',
+  'avenlo_companion_mood',
+  'avenlo_companion_vitals',
+  'avenlo_companion_life',
+  'avenlo_companion_body',
+])
+
+function bindContextTargetMethod(value: unknown, target: object): unknown {
+  if (typeof value !== 'function') return value
+  const fn = value as (this: object, ...args: unknown[]) => unknown
+  return (...args: unknown[]): unknown => fn.call(target, ...args)
+}
+
+function scopeCompanionToolRegistration(owner: Context, excluded: ReadonlySet<string>): Context {
+  if (excluded.size === 0) return owner
+  const baseTools = owner.tools
+  const registerTool: Context['tools']['register'] = (definition) => {
+    if (excluded.has(definition.name)) return () => {}
+    return baseTools.register(definition)
+  }
+  const filteredTools = new Proxy(baseTools, {
+    get(target, prop) {
+      if (prop === 'register') return registerTool
+      return bindContextTargetMethod(Reflect.get(target, prop, target), target)
+    },
+  })
+  return new Proxy(owner, {
+    get(target, prop) {
+      if (prop === 'tools') return filteredTools
+      const value: unknown = Reflect.get(target, prop, target)
+      if (prop === 'get' || prop === 'effect' || prop === 'inject' || prop === 'on') {
+        return bindContextTargetMethod(value, target)
+      }
+      return value
+    },
+  })
+}
+
 export const name = 'avenlo-companion'
 export const inject = ['pluginState', 'systemPrompt']
 
@@ -620,6 +663,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       publish()
       emitCompanionUpdated(ctx, 'persona')
     },
+    studyMode: () => store.studyMode(),
+    async setStudyMode(mode, signal) {
+      const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      combined.throwIfAborted()
+      await store.setStudyMode(mode, combined)
+      publish()
+      emitCompanionUpdated(ctx, 'persona')
+    },
     async recordVoiceCommitment(input, signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
       if (combined.aborted || store.silent() || store.proactivity() === 0) return false
@@ -710,9 +761,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             const sessionId = target.session.id
             const learningTrail = store.getLearningTrail(sessionId, now)
             const teachingStyle = store.getTeachingStyle()
+            const studyMode = store.studyMode()
             const revisions = store.contextRevisions(sessionId)
             const fingerprint = buildTutoringSemanticFingerprint({
               teachingStyle,
+              studyMode,
               learningTrailRevision: revisions.learningTrail,
               learningTrail,
               now,
@@ -721,7 +774,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
               sessionId,
               fingerprint,
               now,
-              () => renderTutoringAffectDynamicContext(learningTrail, teachingStyle, now),
+              () => renderTutoringAffectDynamicContext(learningTrail, teachingStyle, now, studyMode),
             ).text
           },
         })
@@ -752,7 +805,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           scope: { kind: 'session', id: agent.session.id }, maxBytes: store.maxSnapshotBytes,
         })
         postures.set(agent, posture)
-        registerCompanionTools(owner, agent, store, publish, lifetime.signal, generation, (kind) => {
+        const toolOwner = agent.session.header.agentPreset === 'super-agent'
+          ? scopeCompanionToolRegistration(owner, SUPER_AGENT_PRUNED_COMPANION_TOOLS)
+          : owner
+        registerCompanionTools(toolOwner, agent, store, publish, lifetime.signal, generation, (kind) => {
           emitCompanionUpdated(ctx, kind)
         })
         await store.attachSession(agent.session.id)

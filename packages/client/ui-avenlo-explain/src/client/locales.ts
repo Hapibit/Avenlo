@@ -55,23 +55,31 @@ export const zh = {
   actionAha: '豁然开朗',
   actionConfused: '这步没看懂',
   actionAskState: '围绕当前状态追问',
+  actionEscapeHatch: '看解析并加入明日复习',
   exploreMore: '更多',
   actionDistillGraph: '沉淀到图',
   liveStateBadge: '当前状态：{state}',
   receiptAha: '已同步给搭子：这块豁然开朗',
   receiptConfused: '已为你准备好拆解追问',
   receiptAsk: '已带入当前状态到追问框',
+  receiptEscapeHatch: '已请求完整解析，并加入明日复习队列',
+  receiptEscapeHatchDrafted: '解析提问已填入草稿，并加入明日复习队列',
+  escapeHatchDetail: '已请求完整解析并加入明日复习',
   askWithStatePrompt: '关于实验台「{title}」（当前状态：{state}）：',
   askPlainPrompt: '关于实验台「{title}」：',
   confusedWithStatePrompt:
     '关于实验台「{title}」（当前状态：{state}），这一步我还没完全看懂，能结合当前状态拆细讲讲吗？',
   confusedPlainPrompt: '关于实验台「{title}」，这里有一步我还没看懂，能换个直观例子拆细讲讲吗？',
+  escapeHatchWithStatePrompt:
+    '关于实验台「{title}」（当前状态：{state}），我先跳过追问，请结合当前状态直接给出清晰完整的推导与解析，并把关键易错点标出来。',
+  escapeHatchPlainPrompt:
+    '关于实验台「{title}」，我先跳过追问，请直接给出清晰完整的推导与解析，并把关键易错点标出来。',
   distillWithStatePrompt:
     '请将实验台「{title}」（当前状态：{state}）理清的核心机制与关键结论沉淀到右侧图谱'
-    + '（已有图谱用 avenlo_graph_patch 增量更新，未建图谱用 avenlo_graph_write 创建）。',
+    + '（已有图谱请增量更新并保留现有节点，尚未建图则创建新图谱）。',
   distillPlainPrompt:
     '请将实验台「{title}」理清的核心机制与关键结论沉淀到右侧图谱'
-    + '（已有图谱用 avenlo_graph_patch 增量更新，未建图谱用 avenlo_graph_write 创建）。',
+    + '（已有图谱请增量更新并保留现有节点，尚未建图则创建新图谱）。',
   inlineAskLabel: '快捷追问',
   inlineAskPlaceholder: '围绕当前实验状态直接向搭子追问…',
   inlineAskSent: '追问已发送给搭子',
@@ -189,24 +197,32 @@ export const en: Record<ExplainUiKey, string> = {
   actionAha: 'Makes sense',
   actionConfused: 'Still unclear',
   actionAskState: 'Ask with current state',
+  actionEscapeHatch: 'Full explanation + queue tomorrow',
   exploreMore: 'More',
   actionDistillGraph: 'Save to graph',
   liveStateBadge: 'Current state: {state}',
   receiptAha: 'Shared with companion: makes sense',
   receiptConfused: 'Prepared a gentle breakdown prompt',
   receiptAsk: 'Pre-filled prompt with current state',
+  receiptEscapeHatch: 'Full explanation requested & queued for tomorrow',
+  receiptEscapeHatchDrafted: 'Explanation prompt added to draft & queued for tomorrow',
+  escapeHatchDetail: 'Requested full explanation and queued tomorrow review',
   askWithStatePrompt: 'Regarding lab "{title}" (current state: {state}): ',
   askPlainPrompt: 'Regarding lab "{title}": ',
   confusedWithStatePrompt:
     'In lab "{title}" (current state: {state}), this step is still unclear—could we break it down from the current state?',
   confusedPlainPrompt:
     'In lab "{title}", one step is still unclear—could we walk through a concrete example?',
+  escapeHatchWithStatePrompt:
+    'For lab "{title}" (current state: {state}), please skip the hints and give me the clear, complete derivation and solution from this state, highlighting the key pitfalls.',
+  escapeHatchPlainPrompt:
+    'For lab "{title}", please skip the hints and give me the clear, complete derivation and solution, highlighting the key pitfalls.',
   distillWithStatePrompt:
     'Please distill the core mechanism and key takeaways from lab "{title}" (current state: {state}) '
-    + 'into the right-pane graph (use avenlo_graph_patch to update or avenlo_graph_write to create).',
+    + 'into the right-pane graph (update incrementally if a graph exists, or create a new one otherwise).',
   distillPlainPrompt:
     'Please distill the core mechanism and key takeaways from lab "{title}" '
-    + 'into the right-pane graph (use avenlo_graph_patch to update or avenlo_graph_write to create).',
+    + 'into the right-pane graph (update incrementally if a graph exists, or create a new one otherwise).',
   inlineAskLabel: 'Quick follow-up',
   inlineAskPlaceholder: 'Ask your companion about the current lab state…',
   inlineAskSent: 'Follow-up sent to companion',

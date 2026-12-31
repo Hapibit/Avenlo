@@ -28,6 +28,21 @@ const COMPANION_TOOL_NAMES = [
   'avenlo_companion_todo',
 ] as const
 
+const SUPER_AGENT_CORE_COMPANION_TOOLS = [
+  'avenlo_companion_get',
+  'avenlo_companion_profile_set',
+  'avenlo_companion_posture',
+  'avenlo_companion_todo',
+] as const
+
+const SUPER_AGENT_PRUNED_COMPANION_TOOLS = [
+  'avenlo_companion_growth',
+  'avenlo_companion_mood',
+  'avenlo_companion_vitals',
+  'avenlo_companion_life',
+  'avenlo_companion_body',
+] as const
+
 class CapturingEchoAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
 
@@ -260,7 +275,7 @@ describe('preset static tool & prompt immutability across 5 consecutive turns', 
     expect(systemMessageEvents).toHaveLength(1)
   })
 
-  it('[R4 P0-2] super-agent root preset receives companion tools/sections synchronously while minimal and subagent presets remain blocked', async () => {
+  it('[R4 P0-2] super-agent root preset receives core companion tools statically, omits optional lifestyle tools, and blocks minimal/subagent', async () => {
     const { ctx, adapter } = await setupHarness()
 
     const superHandle = await ctx.agents.create({
@@ -270,8 +285,11 @@ describe('preset static tool & prompt immutability across 5 consecutive turns', 
     })
     cleanups.push(() => superHandle.dispose())
 
-    for (const toolName of COMPANION_TOOL_NAMES) {
+    for (const toolName of SUPER_AGENT_CORE_COMPANION_TOOLS) {
       expect(superHandle.agent.ctx.tools.get(toolName, superHandle.agent), `super-agent should expose ${toolName}`).toBeDefined()
+    }
+    for (const toolName of SUPER_AGENT_PRUNED_COMPANION_TOOLS) {
+      expect(superHandle.agent.ctx.tools.get(toolName, superHandle.agent), `super-agent should omit ${toolName}`).toBeUndefined()
     }
 
     for (const text of ['你好呀', '帮我记一下今天状态']) {
@@ -281,8 +299,11 @@ describe('preset static tool & prompt immutability across 5 consecutive turns', 
     expect(adapter.requests).toHaveLength(2)
     expect(serializeToolsBytes(adapter.requests[1]!).equals(serializeToolsBytes(adapter.requests[0]!))).toBe(true)
     const superToolNames = (adapter.requests[0]?.tools ?? []).map(tool => tool.name)
-    for (const toolName of COMPANION_TOOL_NAMES) {
+    for (const toolName of SUPER_AGENT_CORE_COMPANION_TOOLS) {
       expect(superToolNames).toContain(toolName)
+    }
+    for (const toolName of SUPER_AGENT_PRUNED_COMPANION_TOOLS) {
+      expect(superToolNames).not.toContain(toolName)
     }
     expect(serializedRuntimeText(adapter.requests[0]!)).toContain('"domain":"avenlo-companion"')
 

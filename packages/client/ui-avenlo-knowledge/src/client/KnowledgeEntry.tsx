@@ -6,16 +6,26 @@ import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/cl
 import type { KnowledgeLocalPdfOcrStatus, KnowledgeStatus, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
+  AVENLO_OPEN_KNOWLEDGE_EVENT,
   isImeComposing,
   pickDefined,
   useAbortableResource,
   useAnchoredPosition,
+  type StudyOpenKnowledgeDetail,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import {
+  extractFallbackKnowledgeQuery,
+  parseDeepLinkCitationPreview,
+  type DeepLinkCitationPreview,
+} from './deep-link-citation.ts'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
 const LazyKnowledgeIndexSearch = lazy(() => import('./KnowledgeIndexSearch.tsx').then(m => ({ default: m.KnowledgeIndexSearch })))
+const LazyCitationPreviewModal = lazy(() =>
+  import('./CitationPreviewModal.tsx').then(m => ({ default: m.CitationPreviewModal })),
+)
 import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
 import type { KnowledgeEntryInjected } from './remote.ts'
@@ -142,6 +152,7 @@ function WorkspaceKnowledgeEntry({
   const [bindingBusy, setBindingBusy] = useState(false)
   const [bindingMutationError, setBindingMutationError] = useState<string | null>(null)
   const [externalSearchQuery, setExternalSearchQuery] = useState<{ readonly query: string; readonly seq: number } | null>(null)
+  const [directCitationPreview, setDirectCitationPreview] = useState<(DeepLinkCitationPreview & { readonly seq: number }) | null>(null)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadRequest = useRef<AbortController | undefined>(undefined)
   const bindingRequest = useRef<AbortController | undefined>(undefined)
@@ -157,6 +168,9 @@ function WorkspaceKnowledgeEntry({
   const resetTransientPopoverState = useCallback((): void => {
     setExternalStyle(null)
     setExternalSearchQuery(null)
+  }, [])
+  const handleCloseDirectCitationPreview = useCallback((): void => {
+    setDirectCitationPreview(null)
   }, [])
 
   const handleOpenChange = useCallback((nextOpen: boolean): void => {
@@ -478,22 +492,25 @@ function WorkspaceKnowledgeEntry({
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onOpenKnowledge = (event: Event): void => {
-      const detail = (event as CustomEvent<{
-        readonly sessionId?: unknown
-        readonly open?: unknown
-        readonly query?: unknown
-        readonly anchorRect?: { readonly top?: number; readonly left?: number }
-      } | undefined>).detail
+      if (event.defaultPrevented) return
+      const detail = (event as CustomEvent<StudyOpenKnowledgeDetail | undefined>).detail
       if (typeof detail?.sessionId === 'string' && detail.sessionId !== sessionId) return
       if (detail?.open === false) {
         setOpen(false)
+        setDirectCitationPreview(null)
         resetTransientPopoverState()
         return
       }
+      const deepLink = parseDeepLinkCitationPreview(detail, citationWorkspaceId)
+      if (deepLink !== null && readCitationPreview !== undefined && remote === undefined) {
+        event.preventDefault()
+        setDirectCitationPreview(prev => ({ ...deepLink, seq: (prev?.seq ?? 0) + 1 }))
+        return
+      }
       if (detail?.open === undefined && Date.now() - lastDismissedAt.current < 180) return
-      const hasQuery = typeof detail?.query === 'string' && detail.query.trim() !== ''
-      if (hasQuery) {
-        setExternalSearchQuery(prev => ({ query: detail.query as string, seq: (prev?.seq ?? 0) + 1 }))
+      const fallbackQuery = extractFallbackKnowledgeQuery(detail)
+      if (fallbackQuery !== '') {
+        setExternalSearchQuery(prev => ({ query: fallbackQuery, seq: (prev?.seq ?? 0) + 1 }))
       }
       const vw = window.innerWidth
       const vh = window.innerHeight
@@ -509,9 +526,9 @@ function WorkspaceKnowledgeEntry({
       setExternalStyle({ left, top, maxHeight, overflowY: 'auto' })
       setOpen(previous => (typeof detail?.open === 'boolean' ? detail.open : !previous))
     }
-    window.addEventListener('avenlo:open-knowledge-entry', onOpenKnowledge)
-    return () => { window.removeEventListener('avenlo:open-knowledge-entry', onOpenKnowledge) }
-  }, [resetTransientPopoverState, sessionId])
+    window.addEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge)
+    return () => { window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge) }
+  }, [citationWorkspaceId, readCitationPreview, remote, resetTransientPopoverState, sessionId])
   const capsuleLabel = statusError !== null || (streamDisconnected && kbStatus === null)
     ? t('statusUnavailable')
     : hasCount ? t('capsuleIndexed', { count: indexedCount }) : t('capsuleLabel')
@@ -840,6 +857,21 @@ function WorkspaceKnowledgeEntry({
       </button>
 
       {open && typeof document !== 'undefined' && createPortal(panel, document.body)}
+      {directCitationPreview !== null && readCitationPreview !== undefined && (
+        <Suspense fallback={null}>
+          <LazyCitationPreviewModal
+            key={directCitationPreview.seq}
+            request={directCitationPreview.request}
+            sessionId={sessionId}
+            {...(prefillDraft === undefined ? {} : { prefillDraft })}
+            {...(directCitationPreview.title === undefined ? {} : { title: directCitationPreview.title })}
+            readCitationPreview={readCitationPreview}
+            onClose={handleCloseDirectCitationPreview}
+            {...(canOperate ? { onResync: handleSync } : {})}
+            t={t}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

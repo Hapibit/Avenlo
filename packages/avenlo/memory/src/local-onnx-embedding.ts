@@ -121,6 +121,8 @@ function resolveDefaultWorkerScriptPath(): string {
     fileURLToPath(new URL('../../assets/local-onnx-embed-worker.mjs', import.meta.url)),
   ]
   for (const candidate of candidates) {
+    const unpacked = candidate.replace(/app\.asar([\\/])/iu, 'app.asar.unpacked$1')
+    if (unpacked !== candidate && existsSync(unpacked)) return unpacked
     if (existsSync(candidate)) return candidate
   }
   return candidates[0] ?? ''

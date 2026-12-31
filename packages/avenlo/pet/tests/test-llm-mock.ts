@@ -42,6 +42,59 @@ async function* streamMockReply(
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
+type MockAuxRoute = { readonly provider: string; readonly model: string }
+type MockAuxPrimary = MockAuxRoute | (() => MockAuxRoute | undefined | Promise<MockAuxRoute | undefined>) | undefined
+
+/**
+ * Install a mock `auxiliaryModel` service on `ctx` matching `AuxiliaryModel.bindSlot`'s contract
+ * for tests that exercise happy-path pet background/ephemeral LLM flows.
+ */
+export function installMockPetAuxiliaryModel(
+  ctx: Context,
+  options?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly select?: (
+      descriptor: unknown,
+      warn: unknown,
+      primary: MockAuxPrimary,
+      signal: AbortSignal | undefined,
+      resolveOptions: { readonly allowPrimaryFallback?: boolean } | undefined,
+    ) => Promise<{
+      readonly route: MockAuxRoute
+      readonly configure: (controls: LlmCallControls, modelInfo?: unknown) => LlmCallControls
+    }>
+  },
+): void {
+  if (ctx.get('auxiliaryModel') !== undefined) return
+  const tasks = new Map<string, object[]>()
+  const fallbackRoute: MockAuxRoute | undefined = options?.provider !== undefined && options?.model !== undefined
+    ? { provider: options.provider, model: options.model }
+    : undefined
+  ctx.reflect.provide('auxiliaryModel', {
+    tasks,
+    preferences: new Map<string, () => object>(),
+    checkDeclaration: () => {},
+    register: (descriptor: { readonly id: string }) => {
+      const list = tasks.get(descriptor.id) ?? []
+      list.push(descriptor)
+      tasks.set(descriptor.id, list)
+      return () => {
+        const current = tasks.get(descriptor.id)
+        if (current !== undefined) tasks.set(descriptor.id, current.filter(item => item !== descriptor))
+      }
+    },
+    select: options?.select ?? (async (_descriptor: unknown, _warn: unknown, primary: MockAuxPrimary) => {
+      const raw: MockAuxRoute | undefined = typeof primary === 'function' ? await primary() : primary
+      const candidate = raw !== undefined ? { provider: raw.provider, model: raw.model } : fallbackRoute
+      if (candidate === undefined) {
+        throw Object.assign(new Error('No auxiliary model available'), { code: 'AUXILIARY_MODEL_UNAVAILABLE' })
+      }
+      return { route: candidate, configure: (controls: LlmCallControls) => controls }
+    }),
+  })
+}
+
 /**
  * Install a 0.4 `llm.prepareCall -> prepared.stream` mock and default model selection on `ctx`.
  */
@@ -66,6 +119,7 @@ export function installMockPetLlm(
   ctx.reflect.provide('agentDefaultModel', {
     currentSelection: () => ({ provider, model }),
   })
+  installMockPetAuxiliaryModel(ctx, { provider, model })
   ctx.reflect.provide('llm', {
     prepareCall: async (
       config: { readonly provider: string; readonly model: string; readonly maxTokens?: number },

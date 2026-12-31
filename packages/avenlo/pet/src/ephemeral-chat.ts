@@ -385,22 +385,21 @@ export async function runPetLlmFallbackStream(
   if (llm === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingLlm: true }
   const primaryRoute = resolveModelSelection(ctx, agent)
   const slot = bindPetAuxiliarySlot(ctx)
-  let resolved = primaryRoute
-  let slotConfigure: ConfigureCall | undefined
-  if (slot !== undefined) {
-    try {
-      const selection = await slot.resolve(primaryRoute, signal)
-      resolved = selection.route
-      slotConfigure = selection.configure
-    } catch (resolveError: unknown) {
-      if (isAborted()) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false }
-      if (isLlmErrorCode(resolveError, 'AUXILIARY_MODEL_UNAVAILABLE')) {
-        return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
-      }
-      debugPetOptionalError(ctx, 'pet-auxiliary-slot-resolve', resolveError)
-    }
+  if (slot === undefined) {
+    debugPetOptionalError(ctx, 'pet-auxiliary-slot-unavailable', new Error('auxiliaryModel slot unavailable'))
+    return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
   }
-  if (resolved === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
+  let resolved: { readonly provider: string; readonly model: string }
+  let slotConfigure: ConfigureCall
+  try {
+    const selection = await slot.resolve(primaryRoute, signal, { allowPrimaryFallback: false })
+    resolved = selection.route
+    slotConfigure = selection.configure
+  } catch (resolveError: unknown) {
+    if (isAborted()) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false }
+    debugPetOptionalError(ctx, 'pet-auxiliary-slot-resolve', resolveError)
+    return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
+  }
   let ownedReservationId: string | undefined
   if (options.backgroundPermit !== undefined && options.backgroundPermit.alreadyAcquired !== true) {
     const permit = await checkPetBackgroundLlmPermit({
@@ -441,7 +440,7 @@ export async function runPetLlmFallbackStream(
             blockState.blocked = true
           }
         }
-        const fromSlot = slotConfigure !== undefined && typeof modelInfo === 'object'
+        const fromSlot = typeof modelInfo === 'object'
           ? slotConfigure(controls, modelInfo)
           : controls
         return fromSlot.reasoningEffort === undefined ? pickLowReasoningEffort(fromSlot, modelInfo) : fromSlot

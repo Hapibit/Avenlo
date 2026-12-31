@@ -1,5 +1,5 @@
 ---
-description: "Avenlo QQ 分身通道组合包：三层 MemoryLens 记忆隔离、纯 WASM SILK 原生语音条、无白边表情包金库与 DeepSeek-V4.1-Flash 视觉回退。"
+description: "Avenlo QQ 分身通道组合包：三层 MemoryLens 记忆隔离、纯 WASM SILK 原生语音条、无白边表情包金库与厂商中立视觉能力路由。"
 kind: "package-bundle"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-通过共享 `$DSH_HOME/avenlo/avenlo-core.sqlite` WAL 数据库（`AvenloCoreDbPort`）为 profile 接入运行于 Host 侧的 OneBot v11 WebSocket QQ 分身通道。profile 可获得三层记忆隔离（`owner_main`、`social_dm`、`social_group`）、四引擎云端 TTS 与 `24 kHz` `silk-wasm` 原生语音条、无白边表情包与 `DeepSeek-V4.1-Flash` 视觉回退。`@deepseek-ai/dsh-web-app` 默认挂载本层。
+通过共享 `$DSH_HOME/avenlo/avenlo-core.sqlite` WAL 数据库（`AvenloCoreDbPort`）为 profile 接入运行于 Host 侧的 OneBot v11 WebSocket QQ 分身通道。profile 可获得三层记忆隔离（`owner_main`、`social_dm`、`social_group`）、四引擎云端 TTS 与 `24 kHz` `silk-wasm` 原生语音条、无白边表情包与厂商中立视觉能力路由。`@deepseek-ai/dsh-web-app` 默认挂载本层。
 
 ## 目录
 
@@ -47,7 +47,7 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-qq
 
 ### 你得到什么
 
-本层将 Avenlo 桌面桌宠与手机 QQ 会话桥接起来，提供 `owner_main` / `social_dm` / `social_group` 三层隔离、四引擎云端 TTS 与可选 `24 kHz` `silk-wasm` 原生语音条、无白边表情包、`DeepSeek-V4.1-Flash` 视觉回退以及仅限主人的 `QqCompanionUiService` Remote。
+本层将 Avenlo 桌面桌宠与手机 QQ 会话桥接起来，提供 `owner_main` / `social_dm` / `social_group` 三层隔离、四引擎云端 TTS 与可选 `24 kHz` `silk-wasm` 原生语音条、无白边表情包、厂商中立视觉能力路由以及仅限主人的 `QqCompanionUiService` Remote。
 
 -----
 
@@ -59,7 +59,7 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-qq
 
 - **`src/memory-lens.ts`**：将每轮对话划分为 `owner_main`、`social_dm:qq:<uid>` 与 `social_group:qq:<gid>`，对非主人轮次物理剥离 `FORBIDDEN_SOCIAL_TOOLS`，通过 SQLite `INSERT`/`UPDATE` 触发器阻断非授信记忆写入 `PersonaTree`，并以 `qq_delivery_leases` 仲裁双端主动触达去重。
 - **`src/voice-dsp.ts`、`src/voice-providers.ts` 与 `src/voice-queue.ts`**：无环 PCM/WAV 重采样器（解析 `fmt ` 块完成多声道下混与非 24kHz 采样率归一）及云端串行防堵语音队列（`MAX_QUEUE = 3`、`STALE_WAIT_MS = 28_000`、绑定音色签名的真 LRU 缓存），支持免密钥 `晓伊`（`edge-whale`）、Breeze（`breeze-tts-2`）、阿里百炼 `cosyvoice-v3.5-flash` / `qwen3-tts-*` 与豆包 Seed-TTS 2.0（`seed-icl-2.0` / `seed-tts-2.0`），并提供 `< 2.5s` 短语音 `silk-wasm.decode` + `avenloVoiceAsr.transcribe(Buffer, AbortSignal)` 本地兜底转写。
-- **`src/vision-router.ts`**：10 分钟模型能力缓存，当主对话模型仅支持文本时自动无缝回退至同密钥 `deepseek-official` / `deepseek-flash`（`DeepSeek-V4.1-Flash`），补齐 `system` 与 `AbortSignal` 流式契约，内置 `UNSUPPORTED_REASONING_EFFORT` 自动剥离重试。
+- **`src/vision-router.ts`**：10 分钟模型能力缓存（叠加 5 分钟运行时拒图负缓存），在主模型仅支持文本时动态探测已配置提供方中支持图像的回退模型（优先同提供方，再跨提供方），无硬编码单厂商兜底且不可用时干净降级为 `supportsImage: false`，内置 `UNSUPPORTED_REASONING_EFFORT` 自动剥离重试。
 - **`src/stickers-store.ts`**：统一 `16 MiB` 体积上限，支持 PNG/APNG/GIF/WebP/JPEG 魔数与尺寸嗅探、无白边 `sub_type: 1` 与 4 字段原生 `mface` 出站、`不随机` 锁定及手动收藏免淘汰保护。
 - **`src/media-guard.ts`**：逐跳固定 IP（Pinned-IP TLS Lookup）与 DNS/IPv4/IPv6 SSRF 防护（拦截 `::ffff:127.0.0.1`、`64:ff9b::`、`2002::` 等内网映射），用于出站媒体与音频拉取。
 - **`src/onebot-client.ts` 与 `src/remote.ts`**：并发重连去重的 OneBot v11 WebSocket 客户端（启动 `ECONNREFUSED` 自动重连、64 位安全 ID 序列化、`add_custom_face` 与 `< 10 ms` 闭麦锁）及 `QqCompanionUiService extends TypertRemoteService`（9 个裸 `@Remote` 方法均强制校验 `principal.kind === 'owner'`）。

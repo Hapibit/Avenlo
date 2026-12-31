@@ -3,6 +3,11 @@
  * @module @deepseek-ai/dsh-client-ui-avenlo-explain/client/frame-constants
  */
 
+import {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  CLIENT_STUDY_FIELD_LIMITS,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+
 /** PostMessage wire kind emitted by `ResizeObserver` inside the widget iframe. */
 export const EXPLAIN_HEIGHT_WIRE_KIND = 'avenlo-explain:height'
 
@@ -13,7 +18,7 @@ export const EXPLAIN_PROMPT_WIRE_KIND = 'avenlo-explain:prompt'
 export const EXPLAIN_ERROR_WIRE_KIND = 'avenlo-explain:error'
 
 /** PostMessage wire kind emitted by `window.avenloExplain.reportReaction` on user clicks. */
-export const EXPLAIN_REACTION_WIRE_KIND = 'avenlo-explain:reaction'
+export const EXPLAIN_REACTION_WIRE_KIND = AVENLO_EXPLAIN_REACTION_EVENT
 
 /** PostMessage wire kind emitted by `window.avenloExplain.setState` or automatic DOM state capture. */
 export const EXPLAIN_STATE_WIRE_KIND = 'avenlo-explain:state'
@@ -46,7 +51,13 @@ export const EXPLAIN_ESCAPE_WIRE_KIND = 'avenlo-explain:escape'
 export const MAX_EXPLAIN_REACTION_TOPIC_CHARS = 32
 
 /** Maximum UTF-16 code units allowed for `reportReaction` `detail`. */
-export const MAX_EXPLAIN_REACTION_DETAIL_CHARS = 160
+export const MAX_EXPLAIN_REACTION_DETAIL_CHARS = CLIENT_STUDY_FIELD_LIMITS.detailMaxChars
+
+/** Maximum UTF-16 code units allowed for `reportReaction` `errorTag`. */
+export const MAX_EXPLAIN_REACTION_ERROR_TAG_CHARS = CLIENT_STUDY_FIELD_LIMITS.errorTagMaxChars
+
+/** Maximum UTF-16 code units allowed for `reportReaction` `conceptId`. */
+export const MAX_EXPLAIN_REACTION_CONCEPT_ID_CHARS = 96
 
 /** Maximum UTF-16 code units allowed for `setState` / live state summaries. */
 export const MAX_EXPLAIN_STATE_SUMMARY_CHARS = 500

@@ -40,6 +40,10 @@ function studyKindLabelKey(kind: MemoryRecord['kind']): MemoryKey | undefined {
       return 'studyReviewKindMistake'
     case 'weak_concept':
       return 'studyReviewKindWeak'
+    case 'misconception':
+      return 'studyReviewKindMisconception'
+    case 'reviewed_concept':
+      return 'studyReviewKindReviewedConcept'
     case 'template':
       return 'studyReviewKindTemplate'
     case 'study_goal':

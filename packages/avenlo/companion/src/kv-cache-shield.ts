@@ -4,6 +4,7 @@
  * - 静态规则段落（`avenlo-companion:persona-static`）与动态上下文分离
  * - 按根会话隔离的双层语义指纹缓存（紧急安全/显式编辑即时失效，非紧急环境漂移走粗粒度分桶与冷却冻结窗）
  */
+import { DEFAULT_STUDY_PEDAGOGY_MODE } from '@deepseek-ai/dsh-avenlo-contracts'
 import type {
   CompanionAmbientNow,
   CompanionAmbientPromiseItem,
@@ -12,6 +13,7 @@ import type {
   CompanionRelationshipSummary,
   CompanionStyle,
   CompanionTeachingStyle,
+  StudyPedagogyMode,
   UserAddressEntry,
   MoodState,
 } from './types.ts'
@@ -402,6 +404,8 @@ export interface ExpressionFingerprintInput {
 export interface TutoringFingerprintInput {
   /** 当前用户选择的教学风格偏好。 */
   readonly teachingStyle: CompanionTeachingStyle
+  /** 可选当前伴学互动脚手架模式（缺省为 `DEFAULT_STUDY_PEDAGOGY_MODE`）。 */
+  readonly studyMode?: StudyPedagogyMode | undefined
   /** 可选单调递增的学习轨迹修订号。 */
   readonly learningTrailRevision?: number | undefined
   /** 当前根会话尚未过期的有序学习微轨迹。 */
@@ -529,6 +533,7 @@ export function buildTutoringSemanticFingerprint(
 
   const urgentKey = canonicalJsonStringify({
     learningTrailRevision: input.learningTrailRevision ?? 0,
+    studyMode: input.studyMode ?? DEFAULT_STUDY_PEDAGOGY_MODE,
     teachingStyle: input.teachingStyle,
     trailIdentity,
   })

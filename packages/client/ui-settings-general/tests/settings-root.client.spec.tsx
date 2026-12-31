@@ -633,3 +633,100 @@ it('hides the notice row in the collapsed rail and keeps the same node', () => {
   expect(screen.getByText('Account notice').parentElement).toBe(notice)
   expect(notice.hidden).toBe(false)
 })
+
+describe('SettingsPanel consumer grouping (<= 4 top-level categories)', () => {
+  const ALL_NINE_ROWS: Row[] = [
+    { id: 'general', order: 0, label: '通用设置' },
+    { id: 'models', order: 10, label: '模型' },
+    { id: 'agent-presets', order: 20, label: '对话角色' },
+    { id: 'remote-connection', order: 25, label: '远程连接' },
+    { id: 'avenlo-voice', order: 35, label: '语音通话' },
+    { id: 'avenlo-pet', order: 40, label: '桌宠' },
+    { id: 'avenlo-observation', order: 45, label: '看屏协作' },
+    { id: 'avenlo-knowledge', order: 50, label: '本地知识库' },
+    { id: 'avenlo-memory', order: 52, label: '长期记忆' },
+  ]
+
+  it('collapses all 9 DSH + Avenlo sections into exactly 4 top-level nav items and switches sub-tabs cleanly', () => {
+    mount({ dictionary: zh, rows: ALL_NINE_ROWS })
+    const trigger = screen.getByRole('button', { name: '设置' })
+    fireEvent.click(trigger)
+    const nav = screen.getByRole('dialog').querySelector('nav')!
+    const topButtons = Array.from(nav.querySelectorAll('button'))
+    expect(topButtons).toHaveLength(4)
+    expect(topButtons.map(btn => btn.textContent)).toEqual(['通用设置', '模型', '陪伴与多端', '记忆与知识库'])
+
+    // General group exposes 3 sub-tabs.
+    expect(screen.getByRole('tablist', { name: '通用设置' })).toBeTruthy()
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['通用设置', '对话角色', '远程连接'])
+    expect(screen.getByTestId('section-general')).toBeTruthy()
+
+    // Switch to Companion & Voice group and navigate sub-tabs via click + ArrowRight/Home/End.
+    fireEvent.click(screen.getByRole('button', { name: '陪伴与多端' }))
+    expect(screen.getByRole('button', { name: '陪伴与多端' }).getAttribute('aria-current')).toBe('true')
+    const companionTabs = screen.getAllByRole('tab')
+    expect(companionTabs.map(tab => tab.textContent)).toEqual(['语音通话', '桌宠', '看屏协作'])
+    expect(screen.getByTestId('section-avenlo-voice')).toBeTruthy()
+
+    companionTabs[0]!.focus()
+    fireEvent.keyDown(screen.getByRole('tablist'), { key: 'ArrowRight' })
+    expect(screen.getByTestId('section-avenlo-pet')).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: '桌宠' }))
+
+    fireEvent.keyDown(screen.getByRole('tablist'), { key: 'End' })
+    expect(screen.getByTestId('section-avenlo-observation')).toBeTruthy()
+    fireEvent.keyDown(screen.getByRole('tablist'), { key: 'Home' })
+    expect(screen.getByTestId('section-avenlo-voice')).toBeTruthy()
+
+    // Remembering last active child per group across top-level nav switches.
+    fireEvent.click(screen.getByRole('tab', { name: '桌宠' }))
+    fireEvent.click(screen.getByRole('button', { name: '模型' }))
+    expect(screen.queryByRole('tablist')).toBeNull()
+    expect(screen.getByTestId('section-models')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '陪伴与多端' }))
+    expect(screen.getByTestId('section-avenlo-pet')).toBeTruthy()
+
+    // Memory & Knowledge group shows both sub-tabs in canonical order.
+    fireEvent.click(screen.getByRole('button', { name: '记忆与知识库' }))
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['长期记忆', '本地知识库'])
+    expect(screen.getByTestId('section-avenlo-memory')).toBeTruthy()
+  })
+
+  it('preserves deep links by highlighting parent group and activating the exact child section', () => {
+    const { renderSlot } = mount({ dictionary: zh, rows: ALL_NINE_ROWS })
+    const launcher = renderSlot.mock.calls.find(call => call[0] === 'settings.launcher')!
+
+    act(() => { (launcher[1] as { openSettings: (id: string) => void }).openSettings('avenlo-knowledge') })
+    expect(screen.getByRole('button', { name: '记忆与知识库' }).getAttribute('aria-current')).toBe('true')
+    expect(screen.getByRole('tab', { name: '本地知识库' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('section-avenlo-knowledge')).toBeTruthy()
+
+    act(() => { (launcher[1] as { openSettings: (id: string) => void }).openSettings('avenlo-pet') })
+    expect(screen.getByRole('button', { name: '陪伴与多端' }).getAttribute('aria-current')).toBe('true')
+    expect(screen.getByRole('tab', { name: '桌宠' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('section-avenlo-pet')).toBeTruthy()
+
+    act(() => { (launcher[1] as { openSettings: (id: string) => void }).openSettings('agent-presets') })
+    expect(screen.getByRole('button', { name: '通用设置' }).getAttribute('aria-current')).toBe('true')
+    expect(screen.getByRole('tab', { name: '对话角色' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('section-agent-presets')).toBeTruthy()
+  })
+
+  it('renders single-section groups flat with no sub-tab strip', () => {
+    mount({
+      dictionary: zh,
+      rows: [
+        { id: 'general', order: 0, label: '通用设置' },
+        { id: 'models', order: 10, label: '模型' },
+        { id: 'avenlo-memory', order: 52, label: '长期记忆' },
+      ],
+    })
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const nav = screen.getByRole('dialog').querySelector('nav')!
+    expect(Array.from(nav.querySelectorAll('button')).map(btn => btn.textContent)).toEqual(['通用设置', '模型', '长期记忆'])
+    expect(screen.queryByRole('tablist')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '长期记忆' }))
+    expect(screen.queryByRole('tablist')).toBeNull()
+    expect(screen.getByTestId('section-avenlo-memory')).toBeTruthy()
+  })
+})

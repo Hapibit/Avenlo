@@ -7,6 +7,12 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ExplainWidgetMeta } from '@deepseek-ai/dsh-avenlo-explain/types'
+import {
+  sanitizeClientStudySourceRef,
+  sliceClientUtf16Safe,
+  type StudyReactionOutcome,
+  type StudySourceRef,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   clampFrameHeight,
@@ -21,7 +27,9 @@ import {
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_ERROR_STACK_CHARS,
+  MAX_EXPLAIN_REACTION_CONCEPT_ID_CHARS,
   MAX_EXPLAIN_REACTION_DETAIL_CHARS,
+  MAX_EXPLAIN_REACTION_ERROR_TAG_CHARS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
   MAX_EXPLAIN_SNAPSHOT_CONTROL_KEY_CHARS,
   MAX_EXPLAIN_SNAPSHOT_CONTROL_KEYS,
@@ -77,6 +85,11 @@ export type ValidatedExplainMessage =
     readonly reactionKind: ExplainReactionKind
     readonly topic: string
     readonly detail?: string
+    readonly outcome?: StudyReactionOutcome
+    readonly errorTag?: string
+    readonly conceptId?: string
+    readonly escapeHatch?: boolean
+    readonly sourceRef?: StudySourceRef
   }
   | { readonly kind: 'state'; readonly summary: string; readonly snapshot?: ExplainStateSnapshot }
   | { readonly kind: 'escape' }
@@ -106,8 +119,77 @@ function stripSingleLineControlChars(raw: string): string {
   return chars
 }
 
+/** Truncate a UTF-16 string to at most `maxChars` code units without splitting a surrogate pair. */
+export function sliceSafeUtf16(text: string, maxChars: number): string {
+  return sliceClientUtf16Safe(text, maxChars)
+}
+
 function isExplainReactionKind(value: unknown): value is ExplainReactionKind {
   return typeof value === 'string' && (EXPLAIN_REACTION_KINDS as readonly string[]).includes(value)
+}
+
+function parseStudyReactionOutcome(value: unknown): StudyReactionOutcome | undefined {
+  return value === 'correct' || value === 'partial' || value === 'wrong' || value === 'skipped'
+    ? value
+    : undefined
+}
+
+function sanitizeOptionalReactionToken(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = stripSingleLineControlChars(value).replace(/\s+/gu, ' ').trim()
+  if (cleaned.length === 0) return undefined
+  const bounded = sliceSafeUtf16(cleaned, maxChars).trim()
+  return bounded.length > 0 ? bounded : undefined
+}
+
+const RAW_VALIDATED_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  'path',
+  'graphFilePath',
+  'expectedSha256',
+])
+
+const TEXT_SANITIZED_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  'title',
+  'quote',
+  'libraryId',
+  'libraryTitle',
+  'nodeId',
+])
+
+function stripLoneSurrogates(raw: string): string {
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw.slice(i, i + 2)
+        i += 1
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      out += raw.charAt(i)
+    }
+  }
+  return out
+}
+
+function sanitizeReactionSourceRef(raw: unknown): StudySourceRef | undefined {
+  if (!isExplainRecord(raw)) return undefined
+  const cleaned = Object.create(null) as Record<string, unknown>
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+    if (RAW_VALIDATED_SOURCE_KEYS.has(key)) {
+      cleaned[key] = value
+      continue
+    }
+    if (TEXT_SANITIZED_SOURCE_KEYS.has(key) && typeof value === 'string') {
+      if (value.includes('\0')) continue
+      cleaned[key] = stripLoneSurrogates(stripSingleLineControlChars(value)).replace(/\s+/gu, ' ').trim()
+      continue
+    }
+    cleaned[key] = value
+  }
+  return sanitizeClientStudySourceRef(cleaned)
 }
 
 function parseOptionalCoord(value: unknown): number | undefined | null {
@@ -348,11 +430,21 @@ export function validateExplainFrameMessage(
         detail = cleanedDetail
       }
     }
+    const outcome = parseStudyReactionOutcome(event.data.outcome)
+    const errorTag = sanitizeOptionalReactionToken(event.data.errorTag, MAX_EXPLAIN_REACTION_ERROR_TAG_CHARS)
+    const conceptId = sanitizeOptionalReactionToken(event.data.conceptId, MAX_EXPLAIN_REACTION_CONCEPT_ID_CHARS)
+    const escapeHatch = typeof event.data.escapeHatch === 'boolean' ? event.data.escapeHatch : undefined
+    const sourceRef = sanitizeReactionSourceRef(event.data.sourceRef)
     return {
       kind: 'reaction',
       reactionKind: event.data.kind,
       topic,
       ...(detail === undefined ? {} : { detail }),
+      ...(outcome === undefined ? {} : { outcome }),
+      ...(errorTag === undefined ? {} : { errorTag }),
+      ...(conceptId === undefined ? {} : { conceptId }),
+      ...(escapeHatch === undefined ? {} : { escapeHatch }),
+      ...(sourceRef === undefined ? {} : { sourceRef }),
     }
   }
   if (event.data.type === EXPLAIN_STATE_WIRE_KIND) {

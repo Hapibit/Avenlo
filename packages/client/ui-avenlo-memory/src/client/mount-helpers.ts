@@ -1,7 +1,18 @@
 /** Shared runtime helpers, live-expression store, and session draft prefill utilities for `mount.ts`. */
 import type { Context } from '@deepseek-ai/cordis'
-import { callOptionalMethod, getOptionalMethod, isPlainRecord } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  AVENLO_STUDY_PROMPT_EVENT,
+  callOptionalMethod,
+  getOptionalMethod,
+  isClientStudyReactionOutcome,
+  isPlainRecord,
+  pickDefined,
+  sanitizeClientStudySourceRef,
+  type StudyPromptEventDetail,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
 import type {} from '@deepseek-ai/dsh-avenlo-companion/remote'
 import type { MemoryId } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -212,7 +223,7 @@ export function createLiveExpressionTracker(): LiveExpressionTracker {
 }
 
 export function readAvailableRootSessions(ctx: Context): readonly CompanionRootSessionOption[] {
-  const sessions: unknown = Reflect.get(ctx, 'sessions')
+  const sessions: unknown = (ctx as { get(key: string): unknown }).get('sessions')
   if (sessions === null || typeof sessions !== 'object') return []
   const list: unknown = Reflect.get(sessions, 'list')
   const listGetSnapshot: unknown = list !== null && typeof list === 'object' ? Reflect.get(list, 'getSnapshot') : undefined
@@ -349,4 +360,341 @@ export function prefillSessionDraftInContext(ctx: Context, sessionId: SessionId,
     logOptionalError(ctx.logger, 'sessions.using.prefillSetup', error)
   }
   return prefillSessionDraftViaScope(ctx, sessionId, text)
+}
+
+function switchToConversationPanel(ctx: Context): void {
+  const layout = optionalService(ctx, 'layout')
+  const selectPanel = getOptionalMethod(layout, 'selectPanel')
+  if (selectPanel === undefined || layout === undefined) return
+  try {
+    selectPanel.call(layout, null)
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'layout.selectPanel', error)
+  }
+}
+
+function submitSessionComposerDraft(ctx: Context, sessionId: SessionId): void {
+  try {
+    const sessions = optionalService(ctx, 'sessions')
+    const scope = getOptionalMethod(sessions, 'scope')?.call(sessions, sessionId)
+    if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) return
+    const conversation = getOptionalMethod(scope, 'get')?.call(scope, 'conversation')
+    if (typeof conversation !== 'object' || conversation === null || Array.isArray(conversation)) return
+    const rawInput: unknown = Reflect.get(conversation, 'input')
+    const input = typeof rawInput === 'object' && rawInput !== null && !Array.isArray(rawInput) ? rawInput : undefined
+    const sessionInput = getOptionalMethod(input, 'for')?.call(input, scope)
+    const submit = getOptionalMethod(sessionInput, 'submit')
+    if (typeof sessionInput === 'object' && sessionInput !== null && submit !== undefined) {
+      submit.call(sessionInput, 'send', 'click')
+    }
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'conversation.input.submit', error)
+  }
+}
+
+/**
+ * Deliver a guided study prompt into the active root session composer (or start a fresh session
+ * when none exist) and switch the main pane back to Conversation.
+ * @param ctx - Client Cordis context.
+ * @param detail - Prompt text and optional target session/send flags.
+ * @returns Whether a conversation composer or new session accepted the prompt.
+ */
+export async function deliverStudyPromptInContext(
+  ctx: Context,
+  detail: StudyPromptEventDetail,
+): Promise<boolean> {
+  const prompt = nonEmptyString(detail.prompt)
+  if (prompt === undefined) return false
+  const explicitSession = nonEmptyString(detail.sessionId) as SessionId | undefined
+  const sessions = readAvailableRootSessions(ctx)
+  const fallbackSession = (sessions.find(item => item.live)?.id ?? sessions[0]?.id) as SessionId | undefined
+  const targetSessionId = explicitSession ?? fallbackSession
+  if (targetSessionId !== undefined) {
+    const applied = await Promise.resolve(prefillSessionDraftInContext(ctx, targetSessionId, prompt))
+    if (applied) {
+      switchToConversationPanel(ctx)
+      if (detail.send === true) {
+        submitSessionComposerDraft(ctx, targetSessionId)
+      }
+      return true
+    }
+  }
+  const uiWorkspace = optionalService(ctx, 'uiWorkspace')
+  const startSession = getOptionalMethod(uiWorkspace, 'startSession')
+  if (uiWorkspace !== undefined && startSession !== undefined) {
+    try {
+      switchToConversationPanel(ctx)
+      startSession.call(uiWorkspace, undefined, { prompt, whenDraftExists: 'append' })
+      return true
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'uiWorkspace.startSession', error)
+    }
+  }
+  return false
+}
+
+function parseAnchorSourceDoc(raw: unknown): {
+  readonly anchorDoc?: string | { readonly path: string; readonly page?: number }
+  readonly explainDoc?: string
+} {
+  const asString = nonEmptyString(raw)
+  if (asString !== undefined) {
+    return { anchorDoc: asString, explainDoc: asString }
+  }
+  if (!isPlainRecord(raw)) return {}
+  const docPath = nonEmptyString(raw.path)
+  if (docPath === undefined) return {}
+  const rawPage = raw.page
+  const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : undefined
+  return {
+    anchorDoc: pickDefined({ path: docPath, page }),
+    explainDoc: docPath,
+  }
+}
+
+/**
+ * Bridge `avenlo-explain:reaction` (and Cordis `avenlo/explain-reaction`) into Companion learning
+ * signals (anchored when present) and structured Memory FSRS-6 updates, and bridge
+ * `avenlo:study-prompt` window events into the active conversation composer.
+ * @param ctx - Mounted client Cordis context.
+ * @param memoryRemote - Mounted `remote.avenloMemory` proxy.
+ * @returns Cleanup disposer removing all event listeners and aborting pending calls.
+ */
+type ReactionAckResult = { readonly ok: boolean; readonly error?: string }
+type ReactionAckCallback = (promise: Promise<ReactionAckResult>) => void
+type RecentReactionEntry = { readonly expiresAt: number; ackPromise?: Promise<ReactionAckResult> }
+
+export function registerStudyReactionAndPromptBridge(
+  ctx: Context,
+  memoryRemote: Context['remote']['avenloMemory'],
+): () => void {
+  const bridgeAbort = new AbortController()
+  const recentSent = new Map<string, RecentReactionEntry>()
+
+  const invokeWithAck = async (
+    target: unknown,
+    name: string,
+    ...args: readonly unknown[]
+  ): Promise<ReactionAckResult> => {
+    try {
+      if (getOptionalMethod(target, name) === undefined) {
+        return { ok: false, error: `${name} unavailable` }
+      }
+      await callOptionalMethod(target, name, ...args)
+      return { ok: true }
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, `avenloMemory.${name}`, error, bridgeAbort.signal)
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const forwardLearningReaction = (raw: unknown): boolean => {
+    if (bridgeAbort.signal.aborted || !isPlainRecord(raw)) return false
+    const sessionId = nonEmptyString(raw.sessionId) ?? ''
+    const kind = raw.kind
+    const topic = nonEmptyString(raw.topic) ?? ''
+    const escapeHatch = raw.escapeHatch === true ? true : undefined
+    if (!topic || (kind !== 'explored' && kind !== 'aha' && kind !== 'confused')) return false
+    if (!sessionId && escapeHatch !== true) return false
+    const onAck = typeof raw.onAck === 'function' ? (raw.onAck as ReactionAckCallback) : undefined
+    const title = nonEmptyString(raw.title)
+    const detail = nonEmptyString(raw.detail)
+    const callId = nonEmptyString(raw.callId) ?? ''
+    const conceptId = nonEmptyString(raw.conceptId)
+    const outcome = isClientStudyReactionOutcome(raw.outcome) ? raw.outcome : undefined
+    const errorTag = nonEmptyString(raw.errorTag)
+    const sourceRef = sanitizeClientStudySourceRef(raw.sourceRef)
+    const graphFilePath = nonEmptyString(raw.graphFilePath) ?? sourceRef?.graphFilePath
+    const { anchorDoc, explainDoc } = parseAnchorSourceDoc(raw.sourceDoc)
+
+    const now = Date.now()
+    for (const [key, entry] of recentSent) {
+      if (entry.expiresAt <= now) recentSent.delete(key)
+    }
+    const dedupKey = `${sessionId}|${callId}|${kind}|${topic}|${detail ?? ''}|${outcome ?? ''}|${errorTag ?? ''}|${escapeHatch ? '1' : '0'}`
+    const existing = recentSent.get(dedupKey)
+    if (existing !== undefined) {
+      if (onAck === undefined) return true
+      if (existing.ackPromise !== undefined) {
+        onAck(existing.ackPromise)
+        return true
+      }
+    }
+
+    const trackAndAck = (
+      entry: RecentReactionEntry,
+      target: unknown,
+      name: string,
+      cb: ReactionAckCallback,
+      ...args: readonly unknown[]
+    ): void => {
+      const ackPromise = invokeWithAck(target, name, ...args).then((result) => {
+        if (!result.ok && recentSent.get(dedupKey) === entry) recentSent.delete(dedupKey)
+        return result
+      })
+      entry.ackPromise = ackPromise
+      cb(ackPromise)
+    }
+
+    if (!sessionId) {
+      if (getOptionalMethod(memoryRemote, 'enqueueStudyEscapeHatch') === undefined) return false
+      const dedupEntry: RecentReactionEntry = { expiresAt: now + 1500 }
+      recentSent.set(dedupKey, dedupEntry)
+      const escapeInput = pickDefined({
+        topic,
+        detail,
+        conceptId,
+        errorTag,
+        sourceRef,
+      })
+      if (onAck !== undefined) {
+        trackAndAck(dedupEntry, memoryRemote, 'enqueueStudyEscapeHatch', onAck, escapeInput, bridgeAbort.signal)
+      } else {
+        callBestEffort(
+          ctx.logger,
+          'avenloMemory.enqueueStudyEscapeHatch',
+          memoryRemote,
+          'enqueueStudyEscapeHatch',
+          bridgeAbort.signal,
+          escapeInput,
+          bridgeAbort.signal,
+        )
+      }
+      return true
+    }
+
+    const dedupEntry: RecentReactionEntry = { expiresAt: now + 1500 }
+    recentSent.set(dedupKey, dedupEntry)
+
+    const companion = optionalCompanion(ctx)
+    const anchor = pickDefined({
+      graphFilePath,
+      sourceDoc: anchorDoc,
+      sourceRef,
+    })
+    const hasAnchor = Object.keys(anchor).length > 0
+    if (hasAnchor && getOptionalMethod(companion, 'recordLearningSignalWithAnchor') !== undefined) {
+      callBestEffort(
+        ctx.logger,
+        'companion.recordLearningSignalWithAnchor',
+        companion,
+        'recordLearningSignalWithAnchor',
+        bridgeAbort.signal,
+        sessionId,
+        kind,
+        topic,
+        title,
+        detail,
+        anchor,
+        bridgeAbort.signal,
+      )
+    } else {
+      callBestEffort(
+        ctx.logger,
+        'companion.recordLearningSignal',
+        companion,
+        'recordLearningSignal',
+        bridgeAbort.signal,
+        sessionId,
+        kind,
+        topic,
+        title,
+        detail,
+        bridgeAbort.signal,
+      )
+    }
+
+    if (kind === 'aha' || kind === 'confused' || outcome !== undefined || escapeHatch === true) {
+      const structuredPayload = pickDefined({
+        kind,
+        topic,
+        title,
+        detail,
+        conceptId,
+        outcome,
+        errorTag,
+        escapeHatch,
+        sourceRef,
+        graphFilePath,
+        sourceDoc: explainDoc,
+      })
+      if (onAck !== undefined && escapeHatch === true) {
+        trackAndAck(
+          dedupEntry,
+          memoryRemote,
+          'recordExplainReaction',
+          onAck,
+          sessionId,
+          structuredPayload,
+          bridgeAbort.signal,
+        )
+      } else {
+        callBestEffort(
+          ctx.logger,
+          'avenloMemory.recordExplainReaction',
+          memoryRemote,
+          'recordExplainReaction',
+          bridgeAbort.signal,
+          sessionId,
+          structuredPayload,
+          bridgeAbort.signal,
+        )
+      }
+    }
+    return true
+  }
+
+  const onWindowExplainReaction = (event: Event): void => {
+    if (event.defaultPrevented) return
+    if (forwardLearningReaction((event as CustomEvent<unknown>).detail)) {
+      event.preventDefault()
+    }
+  }
+
+  const onWindowStudyPrompt = (event: Event): void => {
+    if (bridgeAbort.signal.aborted || event.defaultPrevented) return
+    const raw = (event as CustomEvent<unknown>).detail
+    if (!isPlainRecord(raw)) return
+    const prompt = nonEmptyString(raw.prompt)
+    if (prompt === undefined) return
+    event.preventDefault()
+    const parsedDetail: StudyPromptEventDetail = {
+      prompt,
+      ...pickDefined({
+        send: raw.send === true ? true : undefined,
+        sessionId: nonEmptyString(raw.sessionId),
+        conceptId: nonEmptyString(raw.conceptId),
+        topic: nonEmptyString(raw.topic),
+        sourceRef: sanitizeClientStudySourceRef(raw.sourceRef),
+      }),
+    }
+    void deliverStudyPromptInContext(ctx, parsedDetail).catch((error: unknown) => {
+      logOptionalError(ctx.logger, 'avenloStudy.deliverPrompt', error, bridgeAbort.signal)
+    })
+  }
+
+  const offCordis = (ctx.on as (
+    eventName: string,
+    listener: (payload: unknown) => void,
+    options?: { global?: boolean },
+  ) => () => void)(
+    'avenlo/explain-reaction',
+    forwardLearningReaction,
+    { global: true },
+  )
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener(AVENLO_EXPLAIN_REACTION_EVENT, onWindowExplainReaction)
+    window.addEventListener(AVENLO_STUDY_PROMPT_EVENT, onWindowStudyPrompt)
+  }
+
+  return () => {
+    bridgeAbort.abort()
+    recentSent.clear()
+    offCordis()
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(AVENLO_EXPLAIN_REACTION_EVENT, onWindowExplainReaction)
+      window.removeEventListener(AVENLO_STUDY_PROMPT_EVENT, onWindowStudyPrompt)
+    }
+  }
 }

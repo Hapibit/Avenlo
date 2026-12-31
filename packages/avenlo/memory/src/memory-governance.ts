@@ -434,7 +434,8 @@ export function buildConflictGroupId(firstId: MemoryId, secondId: MemoryId): str
 }
 
 const NON_BEHAVIORAL_MEMORY_KINDS = new Set<MemoryKind>([
-  'experience', 'pitfall', 'mistake', 'weak_concept', 'template', 'study_goal', 'reference', 'promise',
+  'experience', 'pitfall', 'mistake', 'weak_concept', 'misconception', 'reviewed_concept',
+  'template', 'study_goal', 'reference', 'promise',
 ])
 const SILENT_COMPLIANCE_META_RE = /\b(?:feedback|style|constraint|convention)\b|(?:风格|规范|约定|约束|忌口)/iu
 const SILENT_RESPONSE_STYLE_RE = /(?:(?:回答|回复|输出)(?:风格|语气|口吻|格式|排版)|(?:response|reply|output)\s+(?:style|tone|format))/iu

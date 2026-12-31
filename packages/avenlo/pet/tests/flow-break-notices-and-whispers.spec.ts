@@ -21,6 +21,7 @@ import { PetStore } from '../src/store.ts'
 import { TodoStore } from '../src/todo-store.ts'
 import type { PetId } from '../src/types.ts'
 import { hasRecentWhisper } from '../src/whisper-output.ts'
+import { installMockPetAuxiliaryModel } from './test-llm-mock.ts'
 
 function ownerRemoteFor(ctx: Context, _remote: PetUiRemote): PetUiRemote {
   const principal: Principal = { kind: 'owner' }
@@ -200,6 +201,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     const errorAdapter = new ErrorAdapter()
     ctx.llm.registerAdapter(['fallback-only'], noEphAdapter)
     ctx.llm.registerAdapter(['error-provider'], errorAdapter)
+    installMockPetAuxiliaryModel(ctx)
 
     const loop = await mountAgentLoopTestHarness(ctx)
     const sid = SessionId('wave1a-remote-fallback')
@@ -244,6 +246,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     cleanup.push(() => ctx2.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx2, { systemPrompt: { includeHarnessIdentity: false } })
     ctx2.llm.registerAdapter(['error-provider'], errorAdapter)
+    installMockPetAuxiliaryModel(ctx2)
     const loop2 = await mountAgentLoopTestHarness(ctx2)
     await loop2.create(sid2, { provider: 'error-provider', model: 'err-model' })
     const store2 = await PetStore.open(join(dir2, 'avenlo-core.sqlite'))
@@ -437,6 +440,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     await ctx.plugin(PluginState)
     const adapter = new DeltaAdapter('早安呀，桌边冒泡打个招呼～')
     ctx.llm.registerAdapter(['mock-sync'], adapter)
+    installMockPetAuxiliaryModel(ctx)
     const loop = await mountAgentLoopTestHarness(ctx)
     const rootSession = SessionId('sync-action-root')
     await loop.create(rootSession, { provider: 'mock-sync', model: 'mock-model' })

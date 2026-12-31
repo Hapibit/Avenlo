@@ -95,6 +95,13 @@ export {
 export type { RelationshipCadenceSignal } from './proactive-timing.ts'
 export type { AmbientAttentionGate, ProactiveFeedbackOutcome } from './inner-state-notices.ts'
 export type { CompanionStyleVoiceInput, CompanionVoiceTier } from './proactive-prompts.ts'
+export {
+  buildStudyReviewNudge,
+  dispatchStudyReviewNudge,
+  type StudyNudgeCandidate,
+  type StudyNudgeDecision,
+  type StudyNudgeDispatchInput,
+} from './study-nudge.ts'
 export type {
   PetMemoryDigestView,
   ProactiveCalibrationSnapshot,
@@ -812,11 +819,22 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose(); proactiveDelivery.dispose()
       }
     }, 'pet session work status')
-    // KV-Cache static tool freeze: register pet tools synchronously at agent/created for chat/super-agent roots only.
+    // KV-Cache static tool freeze: register pet tools synchronously at agent/created.
+    // Default idle super-agent sessions omit the 5 pet tools unless an enabled pet has a live renderer.
+    const hasReadyEnabledPet = (): boolean => store.cachedCollectionView().pets.some((entry) => {
+      if (!entry.enabled || entry.appearance === null) return false
+      try {
+        return store.viewFor(entry.petId).renderer.ready
+      } catch (error: unknown) {
+        logPetProbeFallback(ctx, 'super-agent-pet-ready-check', error)
+        return false
+      }
+    })
     const install = (agent: Agent): void => {
       if (lifetime.signal.aborted || !isLiveRootAgent(ctx.agents, agent) || installed.has(agent)) return
       const agentPreset = agent.session.header.agentPreset ?? 'standard'
       if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
+      if (agentPreset === 'super-agent' && !hasReadyEnabledPet()) return
       const fiber = agent.ctx.inject(['tools'], (owner) => {
         owner.fiber.assertActive()
         lifetime.signal.throwIfAborted()

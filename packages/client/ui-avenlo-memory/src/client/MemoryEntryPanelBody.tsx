@@ -202,6 +202,7 @@ export interface MemoryEntryPanelBodyProps {
   readonly manual: MemoryEntryManualSlice
   readonly pagination: MemoryEntryPaginationSlice
   readonly capabilities: MemoryEntryCapabilities
+  readonly hasStudyItems?: boolean | undefined
   readonly onClearActionFailed: () => void
   readonly onBumpRevision: () => void
   readonly onToggleSettings: () => void
@@ -225,7 +226,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
     subscribeChanges, capsuleRuntime, conversationPending, heroMilestones, companionDrafts, setCompanionDrafts,
     lifestyleRequest, showPending, canRejectDraft,
     preferenceByFactId, evolutionRecordById, exportableRecords, confirmContextKey,
-    actions, backup, filters, manual, pagination, capabilities,
+    actions, backup, filters, manual, pagination, capabilities, hasStudyItems = false,
     onClearActionFailed, onBumpRevision, onToggleSettings, onOpenDiary,
     onOpenLifestyleTab, onOpenQqTab, onNavigateWithScrollTop, onClosePopover,
     onCompactTabChange, onTogglePendingUpdates, onOpenMemoryTab, onOpenTodosTab,
@@ -300,6 +301,9 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
       id: `${tabId}-${key}`,
       panelId: `${tabId}-${key}-panel`,
     }))
+  const handleOpenStudyWorkbench = useCallback(() => {
+    capabilities.openStudyWorkbench?.()
+  }, [capabilities])
 
   return (
     <>
@@ -326,6 +330,16 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                 {owner && hasCompanion && (tab !== 'companion' || settingsOpen) && (
                   <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} onClick={onOpenDiary}>
                     {t('viewDiary')}
+                  </Button>
+                )}
+                {owner && hasStudyItems && capabilities.openStudyWorkbench !== undefined && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-avenlo-open-study-workbench=""
+                    onClick={handleOpenStudyWorkbench}
+                  >
+                    {t('openStudyWorkbench')}
                   </Button>
                 )}
                 {refreshControl}

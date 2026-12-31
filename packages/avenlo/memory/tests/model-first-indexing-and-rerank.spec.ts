@@ -21,6 +21,7 @@ import type { MemoryView } from '../src/types.ts'
 
 const tempDirs: string[] = []
 const activeContexts: Context[] = []
+const activeStores: MemoryStore[] = []
 
 async function makeTempDir(prefix = 'avenlo-mem-p2-'): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -32,6 +33,9 @@ afterEach(async () => {
   vi.restoreAllMocks()
   while (activeContexts.length > 0) {
     await activeContexts.pop()?.fiber.dispose()
+  }
+  while (activeStores.length > 0) {
+    activeStores.pop()?.close()
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
@@ -135,6 +139,7 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
   it('unlocks DeepSeek-Only cross-lingual local BM25 recall via offline enrichMemoryCardsWithModel and supports Listwise rerank', async () => {
     const dir = await makeTempDir()
     const store = await MemoryStore.open(dir)
+    activeStores.push(store)
     const view: MemoryView = { sessionId: SessionId('s-model-first') }
     const rec1 = (await store.remember({
       category: 'user_fact',
@@ -234,12 +239,9 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
     expect(mfRes.records[0]?.id).toBe(rec2.id)
     expect(mfRes.records).toHaveLength(2)
 
-    // Rerank: authorized Bailian mode defaults to gte-rerank-v2; non-Bailian modes never trigger Bailian rerank.
+    // Rerank: authorized Bailian mode without explicit rerankModel skips cloud rerank and falls through to llm-listwise.
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
-    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
-      output: { results: [{ index: 1, relevance_score: 0.9 }, { index: 0, relevance_score: 0.2 }] },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-    const defaultBailianRes = await rerankRecallCandidates({
+    const unconfiguredBailianRes = await rerankRecallCandidates({
       ctx: fakeCtx,
       agent: fakeAgent,
       query: 'dark chart theme',
@@ -251,9 +253,8 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
       isScopeAuthorized: () => true,
       signal: new AbortController().signal,
     })
-    expect(defaultBailianRes.rerankedBy).toBe('bailian-rerank')
-    const defaultBody = JSON.parse(typeof fetchSpy.mock.calls[0]?.[1]?.body === 'string' ? fetchSpy.mock.calls[0][1].body : '{}') as { model?: string }
-    expect(defaultBody.model).toBe('gte-rerank-v2')
+    expect(unconfiguredBailianRes.rerankedBy).toBe('llm-listwise')
+    expect(fetchSpy).not.toHaveBeenCalled()
 
     // Non-Bailian embedding modes and unauthorized Bailian scope never call Bailian rerank.
     fetchSpy.mockClear()
@@ -306,6 +307,7 @@ describe('model-first indexing, vector pre-warming & remote embedding', () => {
         limit: 2,
         recallStrategy: 'model-first',
         embeddingMode: 'bailian',
+        rerankModel: 'gte-rerank-v2',
         rerankEndpoint: unsafeUrl,
         readBailianKey: async () => 'sk-bailian-ssrf-check',
         isScopeAuthorized: () => true,

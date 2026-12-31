@@ -139,6 +139,8 @@ export function isInvariantRecord(record: MemoryRecord): boolean {
     || record.kind === 'pitfall'
     || record.kind === 'mistake'
     || record.kind === 'weak_concept'
+    || record.kind === 'misconception'
+    || record.kind === 'reviewed_concept'
     || record.kind === 'template'
 }
 

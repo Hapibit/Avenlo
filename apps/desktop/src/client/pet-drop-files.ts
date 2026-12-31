@@ -455,6 +455,7 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
     dropPreviewPlayed = false
     dropMode = 'ask'
     dropOverlay.hidden = true
+    delete container.dataset.dropActive
     syncSelectedPills()
   }
 
@@ -500,6 +501,7 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
       event.preventDefault()
       externalFileDragging = true
       dropOverlay.hidden = false
+      container.dataset.dropActive = 'true'
       refreshDropWatchdog()
       updateDropModeFromTarget(event)
       return true

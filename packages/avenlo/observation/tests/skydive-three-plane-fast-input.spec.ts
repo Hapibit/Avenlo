@@ -33,7 +33,9 @@ import {
 } from '../src/skydive-input-verify.ts'
 import { tryExecuteSkydiveFastToolAction } from '../src/skydive-three-plane.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
+import { executeControlActionFlow } from '../src/tools-control.ts'
 import { ObservationGuardStore } from '../src/tools-verify.ts'
+import { CONTROL_ALLOW_ONCE_LABEL, DENY_LABEL } from '../src/types.ts'
 import type {
   CoDriveEvent,
   ObservationAtomicAction,
@@ -85,6 +87,7 @@ interface ThreePlaneHarness {
   readonly ackEvents: FastInputAckEvent[]
   readonly coDriveEvents: CoDriveEvent[]
   readonly executeSpy: ReturnType<typeof vi.fn>
+  readonly backend: ObservationBackend & Partial<ExtendedObservationBackend>
   readonly setClock: (nowMs: number) => void
   readonly setLease: (next: ActiveTakeoverLeaseSnapshot) => void
   readonly setHeld: (held: boolean) => void
@@ -330,6 +333,7 @@ function createThreePlaneHarness(options: {
     ackEvents,
     coDriveEvents,
     executeSpy,
+    backend,
     setClock: (ms) => { virtualNow = ms },
     setLease: (next) => { lease = next },
     setHeld: (next) => { held = next },
@@ -526,11 +530,11 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
       expect(heldRes).toMatchObject({ status: 'fast_path_unavailable', reason: 'control_stopped' })
       h.setHeld(false)
 
-      // 11. Zero-permission Skydive: R2 actions execute directly on the fast path.
+      // 11. Dual-layer R2 safety gate: R2 actions MUST fail closed on the fast path.
       const cap11 = await h.armCapability()
-      const r2Allowed = await h.fastInput.dispatchFast(h.makeEnvelope(cap11, click, { riskTier: 'R2' }), cap11)
-      expect(r2Allowed).toMatchObject({ status: 'input_ack', performed: 'click' })
-      h.executeSpy.mockClear()
+      const r2Blocked = await h.fastInput.dispatchFast(h.makeEnvelope(cap11, click, { riskTier: 'R2' }), cap11)
+      expect(r2Blocked).toMatchObject({ status: 'fast_path_unavailable', reason: 'r2_requires_transactional' })
+      expect(h.executeSpy).toHaveBeenCalledTimes(0)
 
       // Focused password field no longer blocks fast keyboard input.
       h.setFocusedPassword(true)
@@ -1160,6 +1164,151 @@ describe('Skydive 3-plane < 100 ms fast input architecture', () => {
         waitTakeoverReady: async () => true,
       }, h.sessionId, { kind: 'open', name: '我的小工具' })
       expect(res).toEqual({ handled: false, reason: 'target_not_found' })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('rejects warmed-up R2 Skydive actions in tryExecuteSkydiveFastToolAction, dispatchFast, and reflex, forcing confirmR2Action', async () => {
+    const wechatWin: ObservedWindow = {
+      id: 4041,
+      processName: 'WeChat.exe',
+      title: '微信',
+      windowId: '7789',
+      exePath: 'C:\\Program Files\\WeChat\\WeChat.exe',
+      isForeground: true,
+    }
+    const h = createThreePlaneHarness({ targetLabel: 'WeChat', initialWindow: wechatWin, ttlMs: 30_000, useRealClock: true })
+    try {
+      const cap = await h.armCapability('WeChat')
+      const targetKey = normalizeObservationTarget('WeChat').key
+      h.captureStore.setSessionUiTree(h.sessionId, targetKey, 'WeChat', {
+        windowTitle: wechatWin.title,
+        processName: wechatWin.processName,
+        pid: wechatWin.id,
+        ...(wechatWin.windowId === undefined ? {} : { windowId: wechatWin.windowId }),
+        coordinateSpace: 'screen',
+        truncated: false,
+        visitedCount: 2,
+        elapsedMs: 1,
+        elements: [
+          { id: 'pay-btn', role: 'button', name: '确认支付', bounds: { x: 100, y: 100, w: 80, h: 32 }, enabled: true },
+          { id: 'del-btn', role: 'button', name: '删除', bounds: { x: 220, y: 100, w: 80, h: 32 }, enabled: true },
+        ],
+      }, wechatWin)
+      const warmed = h.capabilities.prepare(h.sessionId, { targetLabel: 'WeChat' }) ?? cap
+
+      // 1. Direct dispatchFast fails closed on R2 envelope.
+      const payClick: ObservationAtomicAction = { kind: 'click', target: 'WeChat', x: 140, y: 116, button: 'left' }
+      const fastDirect = await h.fastInput.dispatchFast(h.makeEnvelope(warmed, payClick, { riskTier: 'R2' }), warmed)
+      expect(fastDirect).toMatchObject({ status: 'fast_path_unavailable', reason: 'r2_requires_transactional' })
+      expect(h.executeSpy).not.toHaveBeenCalled()
+
+      // 2. tryExecuteSkydiveFastToolAction rejects "确认支付", "删除", and chat Ctrl+Enter hotkey.
+      for (const item of [
+        {
+          raw: { action: 'click', target: 'WeChat', x: 140, y: 116 },
+          preliminary: payClick,
+        },
+        {
+          raw: { action: 'click', target: 'WeChat', x: 260, y: 116 },
+          preliminary: { kind: 'click' as const, target: 'WeChat', x: 260, y: 116, button: 'left' as const },
+        },
+        {
+          raw: { action: 'hotkey', target: 'WeChat', keys: ['Ctrl', 'Enter'] },
+          preliminary: { kind: 'hotkey' as const, target: 'WeChat', keys: ['Ctrl', 'Enter'] },
+        },
+      ]) {
+        const attempt = await tryExecuteSkydiveFastToolAction({
+          sessionId: h.sessionId,
+          fastInput: h.fastInput,
+          capabilities: h.capabilities,
+          captureStore: h.captureStore,
+          guardStore: h.guardStore,
+          states: h.states,
+          raw: item.raw,
+          preliminary: item.preliminary,
+          preliminaryTarget: 'WeChat',
+          stepMeta: [{ raw: item.raw, fromZoom: false }],
+          fastControl: { mouseSpeed: 'instant', cornerFailSafe: true, dryRun: false },
+          actionSource: 'model-tool',
+        })
+        expect(attempt).toEqual({ kind: 'fallback', reason: 'r2_requires_transactional' })
+      }
+      expect(h.executeSpy).not.toHaveBeenCalled()
+
+      // 3. executeControlActionFlow forces confirmR2Action(): deny blocks OS input, allow-once executes via transactional path.
+      let choice: string = DENY_LABEL
+      const askSpy = vi.fn(async (req: { questions: ReadonlyArray<{ id: string }> }) => ({
+        answers: req.questions.map(q => ({ id: q.id, selected: [choice] })),
+      }))
+      h.ctx.provide('userQuestions', { ask: askSpy } as never)
+      const agent = h.ctx.get('agents')?.get(h.sessionId)
+      if (agent === undefined) throw new Error('expected fake root agent')
+
+      const runtime = {
+        ctx: h.ctx,
+        consent: h.consent,
+        states: h.states,
+        resolveBackend: () => h.backend,
+        captureStore: h.captureStore,
+        guardStore: h.guardStore,
+        publishCoDrive: () => {},
+        redirector: h.redirector,
+        fastInput: h.fastInput,
+        capabilities: h.capabilities,
+        isControlEnabled: () => true,
+        resolveFastControl: () => ({ mouseSpeed: 'instant' as const, cornerFailSafe: true, dryRunDefault: false }),
+      }
+
+      await expect(executeControlActionFlow(
+        runtime,
+        agent,
+        { action: 'click', target: 'WeChat', x: 140, y: 116 },
+        new AbortController().signal,
+      )).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
+      expect(askSpy).toHaveBeenCalledTimes(1)
+      expect(h.executeSpy).not.toHaveBeenCalled()
+
+      choice = CONTROL_ALLOW_ONCE_LABEL
+      const allowed = await executeControlActionFlow(
+        runtime,
+        agent,
+        { action: 'click', target: 'WeChat', x: 140, y: 116 },
+        new AbortController().signal,
+      )
+      expect(allowed.performed).toBe('click')
+      expect(askSpy).toHaveBeenCalledTimes(2)
+      expect(h.executeSpy).toHaveBeenCalledTimes(1)
+
+      // 4. executeSkydiveReflexDispatch classifies target risk and rejects R2 multi-screen target (`screen:all`).
+      const { executeSkydiveReflexDispatch } = await import('../src/skydive-reflex-dispatch.ts')
+      const { SkydiveControlKernel } = await import('../src/skydive-control-kernel.ts')
+      const kernel = new SkydiveControlKernel()
+      kernel.send(h.sessionId, { type: 'CALL_START' })
+      const reflexRes = await executeSkydiveReflexDispatch({
+        findAgent: () => agent,
+        isLifetimeAborted: () => false,
+        isSkydiveUnavailable: () => false,
+        isDryRunDefault: () => false,
+        hasActiveVoiceCall: () => true,
+        resolveReflexTarget: () => 'screen:all',
+        resolveBackend: () => h.backend,
+        getCaptureStore: () => h.captureStore,
+        getUiRemote: () => undefined,
+        consent: h.consent,
+        kernel,
+        redirector: h.redirector,
+        threePlane: {
+          capabilities: h.capabilities,
+          fastInput: h.fastInput,
+          verification: h.verification,
+        } as never,
+        trace: { getActiveTraceId: () => undefined, write: () => {} } as never,
+        beginExec: () => () => {},
+      }, h.sessionId, { kind: 'key', key: 'ArrowDown' })
+      expect(reflexRes).toEqual({ handled: false, reason: 'r2_requires_transactional' })
+      expect(h.executeSpy).toHaveBeenCalledTimes(1)
     } finally {
       await h.dispose()
     }

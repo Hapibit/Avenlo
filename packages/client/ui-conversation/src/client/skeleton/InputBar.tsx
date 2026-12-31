@@ -64,7 +64,7 @@ export const InputBar = memo(function InputBar({
   retryFileUpload, registerFileIntake,
   toggleCommandMenu, stop, hangUpVoice, retry, resumeQueue, hasAvailableModel, openModelSettings, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
-  useVoiceActive, useVoiceAvailable,
+  useVoiceActive, useVoiceAvailable, useVoiceHasError,
   useAccess, useMobile, useDocumentPortal,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
@@ -76,6 +76,7 @@ export const InputBar = memo(function InputBar({
   const stopKeys = useStopShortcut(keys => keys)
   const voiceActive = useVoiceActive(active => active)
   const voiceAvailable = useVoiceAvailable(available => available)
+  const voiceHasError = useVoiceHasError(hasError => hasError)
   const activeSession = useRef(sessionId)
   activeSession.current = sessionId
   const mobile = useMobile()
@@ -474,9 +475,11 @@ export const InputBar = memo(function InputBar({
   // Resuming a queue needs session/resumeQueue, which primaryResumesQueue already requires.
   const sendDenied = promptDenied && !primaryResumesQueue
   // When the call trigger has its own control and there is nothing to submit yet, it occupies
-  // the submit seat; typing, composing, locking, or a running turn brings Send/Stop back beside it.
+  // the submit seat; typing, composing, locking, or a running turn swaps that single seat to
+  // Send/Stop (hiding the idle voice button unless a call is active or showing a voice error).
   const voiceSeatReplacesSend = voiceAvailable && !activity && input !== undefined && sessionId !== undefined
-    && empty && !editorComposing && !disabled && !running && !callActive && !primaryContinues && !sending
+    && empty && !editorComposing && !disabled && !running && !callActive && !primaryContinues && !sending && !sendDenied
+  const showRightSlot = voiceAvailable && (callActive || voiceSeatReplacesSend || voiceHasError)
   const hidePrimary = voiceSeatReplacesSend || (!primaryHangsUp && (primaryStops ? cancelDenied : sendDenied))
   const onPrimary = (): void => {
     if (primaryHangsUp) {
@@ -657,7 +660,12 @@ export const InputBar = memo(function InputBar({
             {input === undefined || sessionId === undefined
               ? null
               : (
-                <div className={css.voiceSeat} hidden={activity}>
+                <div
+                  className={css.voiceSeat}
+                  data-voice-seat=""
+                  data-primary-hangs-up={primaryHangsUp ? '' : undefined}
+                  hidden={activity || !showRightSlot}
+                >
                   {renderSlot('conversation.input.right', {})}
                 </div>
               )}

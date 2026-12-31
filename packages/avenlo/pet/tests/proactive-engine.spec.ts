@@ -26,11 +26,11 @@ import {
   resolveCompanionVoiceTier,
   type CompanionVoiceTier,
 } from '../src/proactive-prompts.ts'
-import { parseState, proactiveChatSettings, setVibePreset } from '../src/state.ts'
+import { DEFAULT_PROACTIVE_CHAT_ENABLED, parseState, proactiveChatSettings, setVibePreset } from '../src/state.ts'
 import { defaults as defaultPetLimits } from '../src/config.ts'
 import { PetStore } from '../src/store.ts'
 import type { PetProfile } from '../src/types.ts'
-import { createMockPetAgent } from './test-llm-mock.ts'
+import { createMockPetAgent, installMockPetAuxiliaryModel } from './test-llm-mock.ts'
 
 function baseProfile(overrides: Partial<PetProfile> = {}): PetProfile {
   return {
@@ -248,6 +248,7 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
         currentSelection: () => ({ provider: 'mock', model: 'chat' }),
       }])
+      installMockPetAuxiliaryModel(ctx, { provider: 'mock', model: 'chat' })
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
         prepareCall: async () => ({
           config: {},
@@ -512,6 +513,7 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
         currentSelection: () => ({ provider: 'mock', model: 'chat' }),
       }])
+      installMockPetAuxiliaryModel(ctx, { provider: 'mock', model: 'chat' })
       const streamCalls = vi.fn()
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
         prepareCall: async (_cfg: unknown, signal: AbortSignal) => ({
@@ -642,6 +644,7 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agentDefaultModel', {
         currentSelection: () => ({ provider: 'mock', model: 'chat' }),
       }])
+      installMockPetAuxiliaryModel(ctx, { provider: 'mock', model: 'chat' })
       const prompts: string[] = []
       Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['llm', {
         prepareCall: async () => ({
@@ -1663,5 +1666,89 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
     engine.dispose()
     innerScheduler.dispose()
     flowBreak.dispose()
+  })
+
+  it('keeps proactiveChatSettings and setVibePreset aligned on DEFAULT_PROACTIVE_CHAT_ENABLED', () => {
+    const unconfiguredState = {
+      format: 1 as const,
+      revision: 1,
+      enabled: true,
+      boundSessionId: null,
+      profile: baseProfile(),
+      appearance: null,
+      growth: { enabled: true, currentStageId: null, stages: [] },
+      processedGrowthEvents: [],
+      placement: { x: 0, y: 0, width: 200, height: 200 },
+    }
+    expect(proactiveChatSettings(unconfiguredState.profile).enabled).toBe(DEFAULT_PROACTIVE_CHAT_ENABLED)
+    for (const preset of ['quiet-companion', 'normal-buddy', 'chatty-clingy'] as const) {
+      const updated = setVibePreset(unconfiguredState, preset)
+      expect(updated.profile.proactiveChat?.enabled).toBe(DEFAULT_PROACTIVE_CHAT_ENABLED)
+      expect(proactiveChatSettings(updated.profile).enabled).toBe(DEFAULT_PROACTIVE_CHAT_ENABLED)
+    }
+
+    const optedOutState = {
+      ...unconfiguredState,
+      profile: baseProfile({ proactiveChat: { enabled: false, vibePreset: 'normal-buddy' } }),
+    }
+    expect(setVibePreset(optedOutState, 'quiet-companion').profile.proactiveChat?.enabled).toBe(false)
+    expect(setVibePreset(optedOutState, 'focus-silent').profile.proactiveChat?.enabled).toBe(false)
+  })
+
+  it('drops late-night-anger fallback cleanly without queuing late-night-grind when Tier B aborts', async () => {
+    const now = new Date('2026-12-05T03:10:00+08:00').getTime()
+    let rootIdle = true
+    let resolveGen!: (v: { kind: 'text'; text: string }) => void
+    const pushNotice = vi.fn<PushNoticeMockFn>(() => true)
+    const tryGenerateEphemeral = vi.fn(() => new Promise<{ kind: 'text'; text: string }>((r) => { resolveGen = r }))
+    const lateAbortAgent = createMockPetAgent({
+      sessionId: SessionId('root-late-abort-drop'),
+      handler: () => tryGenerateEphemeral(),
+    })
+    Object.defineProperty(lateAbortAgent, 'status', {
+      get: () => (rootIdle ? 'idle' : 'running'),
+      configurable: true,
+    })
+    const pulse: ProactivePulseView = {
+      enabled: true,
+      category: 'coding',
+      paused: false,
+      idleMs: 2_000,
+      continuousCategoryMs: 50 * 60_000,
+      switchCount5m: 1,
+      ideTerminalPingPong5m: 0,
+      sampledAt: now,
+    }
+    const engine = new ProactiveEngine({
+      now: () => now,
+      rng: () => 0.4,
+      pollIntervalMs: 0,
+      readProfile: () => baseProfile({
+        proactiveChat: { enabled: true, vibePreset: 'normal-buddy', dailyMaxTurns: 6, dailyMaxTokens: 20_000 },
+      }),
+      allRootsIdle: () => rootIdle,
+      resolveRootAgent: () => lateAbortAgent,
+      isSilent: () => false,
+      readDesktopPulse: () => pulse,
+      pushNotice,
+      clearNotices: vi.fn(),
+    })
+
+    try {
+      engine.onDesktopPulse(pulse)
+      await vi.waitFor(() => {
+        expect(tryGenerateEphemeral).toHaveBeenCalledTimes(1)
+      })
+      rootIdle = false
+      resolveGen({ kind: 'text', text: '快睡啦！' })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(pushNotice).not.toHaveBeenCalled()
+
+      rootIdle = true
+      expect(engine.replanAmbientNow({ atWorkflowBoundary: true, pulse })).toBe(0)
+      expect(pushNotice).not.toHaveBeenCalled()
+    } finally {
+      engine.dispose()
+    }
   })
 })

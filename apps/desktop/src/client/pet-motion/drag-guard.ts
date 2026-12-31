@@ -1,11 +1,13 @@
 /**
  * 跨异 DPI 拖拽防跳变滤波与探头贴边外缘平滑放行裁剪。
  */
+import { trimTrail } from './release.ts'
 import {
   clampBoxToSpace,
   screenOfBox,
   throwStepRegion,
   throwSubsteps,
+  type DragSample,
   type ThrowHit,
   type ThrowSpace,
   type ThrowState,
@@ -80,6 +82,175 @@ export function filterDragPointerStep(
     stepY *= ratio
   }
   return { stepX, stepY, isDpiSpike: true, curDpr }
+}
+
+export interface DipAnchorReconcileInput {
+  readonly dipX: number
+  readonly dipY: number
+  readonly anchorDipX: number
+  readonly anchorDipY: number
+  readonly startScreenX: number
+  readonly startScreenY: number
+  readonly currentPointerX: number
+  readonly currentPointerY: number
+}
+
+/** Reconcile cumulative drag pointer coordinates against Electron DIP cursor samples across mixed-DPI monitors. */
+export function computeDipPointerCorrection(input: DipAnchorReconcileInput): {
+  readonly dipDx: number
+  readonly dipDy: number
+  readonly pointerX: number
+  readonly pointerY: number
+  readonly correctionDist: number
+} {
+  const dipDx = input.dipX - input.anchorDipX
+  const dipDy = input.dipY - input.anchorDipY
+  const pointerX = input.startScreenX + dipDx
+  const pointerY = input.startScreenY + dipDy
+  return {
+    dipDx,
+    dipDy,
+    pointerX,
+    pointerY,
+    correctionDist: Math.hypot(pointerX - input.currentPointerX, pointerY - input.currentPointerY),
+  }
+}
+
+/** Minimum interval (ms) between coalesced main-process DIP cursor polls during normal drags. */
+export const DIP_CURSOR_POLL_MS = 32
+
+/** Build a validated DIP cursor-point reader from the pet preload bridge, logging rejected reads. */
+export function createCursorScreenPointReader(
+  api: object,
+): ((generation: number) => Promise<{ x: number; y: number } | undefined>) | undefined {
+  if (typeof Reflect.get(api, 'getCursorScreenPoint') !== 'function') return undefined
+  return (generation: number): Promise<{ x: number; y: number } | undefined> => {
+    const candidate: unknown = Reflect.get(api, 'getCursorScreenPoint')
+    if (typeof candidate !== 'function') return Promise.resolve(undefined)
+    return Promise.resolve<unknown>(Reflect.apply(candidate, api, [generation])).then((point) => {
+      if (typeof point !== 'object' || point === null) return undefined
+      const x: unknown = Reflect.get(point, 'x')
+      const y: unknown = Reflect.get(point, 'y')
+      return typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)
+        ? { x, y }
+        : undefined
+    }).catch((error: unknown) => {
+      console.warn('pet: cursor screen point read failed', error instanceof Error ? error.name : typeof error)
+      return undefined
+    })
+  }
+}
+
+export interface DipDragMotionLike {
+  readonly dragging: boolean
+  readonly startScreenX: number
+  readonly startScreenY: number
+  readonly startWindowX: number
+  readonly startWindowY: number
+  pointerX: number
+  pointerY: number
+  targetX: number
+  targetY: number
+  last: number
+  trail: DragSample[]
+}
+
+export interface DipDragSyncController<TShape extends object, TMotion extends DipDragMotionLike> {
+  begin(shape: TShape, motion: TMotion, generation: number): void
+  reset(): void
+  markDpiSpike(motion: TMotion): void
+  poll(shape: TShape, motion: TMotion, force: boolean): void
+}
+
+interface ActiveDipDragSync<TShape extends object, TMotion extends DipDragMotionLike> {
+  readonly shape: TShape
+  readonly motion: TMotion
+  readonly generation: number
+  anchorDip?: { x: number; y: number }
+  inFlight: boolean
+  lastPollAt: number
+  pendingSpike: boolean
+  spikedBeforeAnchor: boolean
+}
+
+/** Coalesced controller reconciling active drag coordinates with main-process DIP cursor samples. */
+export function createDipDragSyncController<TShape extends object, TMotion extends DipDragMotionLike>(options: {
+  readonly getCursorScreenPoint?: ((generation: number) => Promise<{ x: number; y: number } | undefined>) | undefined
+  readonly isActive: (shape: TShape, motion: TMotion) => boolean
+  readonly onCorrected: (shape: TShape, motion: TMotion, sampleNow: number) => void
+}): DipDragSyncController<TShape, TMotion> {
+  const { getCursorScreenPoint, isActive, onCorrected } = options
+  let active: ActiveDipDragSync<TShape, TMotion> | undefined
+
+  const poll = (shape: TShape, motion: TMotion, force: boolean): void => {
+    if (getCursorScreenPoint === undefined) return
+    const sync = active
+    if (sync === undefined || sync.shape !== shape || sync.motion !== motion || !isActive(shape, motion)) return
+    if (sync.inFlight) {
+      if (force) sync.pendingSpike = true
+      return
+    }
+    const now = performance.now()
+    if (!force && now - sync.lastPollAt < DIP_CURSOR_POLL_MS) return
+    sync.inFlight = true
+    sync.lastPollAt = now
+    void getCursorScreenPoint(sync.generation).then((point) => {
+      if (active !== sync || sync.motion !== motion || !isActive(shape, motion)) return
+      sync.inFlight = false
+      if (point !== undefined && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        if (sync.anchorDip === undefined) {
+          sync.anchorDip = {
+            x: point.x - (sync.spikedBeforeAnchor ? 0 : motion.pointerX - motion.startScreenX),
+            y: point.y - (sync.spikedBeforeAnchor ? 0 : motion.pointerY - motion.startScreenY),
+          }
+        } else {
+          const corrected = computeDipPointerCorrection({
+            dipX: point.x, dipY: point.y,
+            anchorDipX: sync.anchorDip.x, anchorDipY: sync.anchorDip.y,
+            startScreenX: motion.startScreenX, startScreenY: motion.startScreenY,
+            currentPointerX: motion.pointerX, currentPointerY: motion.pointerY,
+          })
+          if (corrected.correctionDist >= 1) {
+            motion.pointerX = corrected.pointerX
+            motion.pointerY = corrected.pointerY
+            if (motion.dragging) {
+              motion.targetX = motion.startWindowX + corrected.dipDx
+              motion.targetY = motion.startWindowY + corrected.dipDy
+              const sampleNow = performance.now()
+              if (corrected.correctionDist > 40) {
+                motion.trail = [{ t: sampleNow, x: motion.pointerX, y: motion.pointerY }]
+              } else {
+                motion.trail.push({ t: sampleNow, x: motion.pointerX, y: motion.pointerY })
+                motion.trail = trimTrail(motion.trail, sampleNow)
+              }
+              onCorrected(shape, motion, sampleNow)
+            }
+          }
+        }
+      }
+      if (sync.pendingSpike) {
+        sync.pendingSpike = false
+        poll(shape, motion, true)
+      }
+    }, () => {
+      if (active !== sync) return
+      sync.inFlight = false
+      sync.pendingSpike = false
+    })
+  }
+
+  return {
+    begin: (shape, motion, generation) => {
+      active = getCursorScreenPoint === undefined
+        ? undefined
+        : { shape, motion, generation, inFlight: false, lastPollAt: 0, pendingSpike: false, spikedBeforeAnchor: false }
+    },
+    reset: () => { active = undefined },
+    markDpiSpike: (motion) => {
+      if (active?.motion === motion && active.anchorDip === undefined) active.spikedBeforeAnchor = true
+    },
+    poll,
+  }
 }
 
 /**

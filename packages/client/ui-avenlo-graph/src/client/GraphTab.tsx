@@ -225,6 +225,7 @@ function GraphCanvasBody({
     expandSubgraphWithAi,
     explainSelectionInteractive,
     askAboutSource,
+    draftStudyPrompt,
     applyPendingDistillMerge,
   } = sessionActions
 
@@ -492,6 +493,7 @@ function GraphCanvasBody({
     applyPendingDistillMerge,
     dismissPendingDistill,
     askAboutSource,
+    draftStudyPrompt,
     sendGraphToSession,
     duplicateNodes,
     undo,
@@ -685,6 +687,7 @@ function GraphCanvasBody({
             onCreateChildGraph={callbacks.handleCreateChildGraphNode}
             onExplainInteractive={callbacks.handleExplainInteractiveNode}
             onAskAboutSource={callbacks.handleAskAboutSourceClick}
+            onStudyPrompt={callbacks.handleStudyPrompt}
           />
         )}
       </div>

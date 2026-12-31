@@ -37,6 +37,14 @@ export interface NodeViewLabels {
   expand: () => string
   subgraphBadge: () => string
   openSubgraph: () => string
+  studyMasteryError?: () => string
+  studyMasteryReview?: () => string
+  studyMasteryConsolidating?: () => string
+  studyMasterySolid?: () => string
+  studyMasteryAria?: () => string
+  studyMasteryAriaWithError?: () => string
+  studyMasteryAriaNoPct?: () => string
+  studyMasteryAriaErrorNoPct?: () => string
 }
 
 /** Localized copy getters for embedded mathematical visualization views. */
@@ -76,7 +84,7 @@ let frameLabels: FrameViewLabels = {
   },
 }
 
-let nodeLabels: NodeViewLabels = {
+let nodeLabels: Required<NodeViewLabels> = {
   verified: () => zh.certaintyVerified,
   inferred: () => zh.certaintyInferred,
   uncertain: () => zh.certaintyUncertain,
@@ -85,6 +93,14 @@ let nodeLabels: NodeViewLabels = {
   expand: () => zh.expand,
   subgraphBadge: () => zh.subgraphBadge,
   openSubgraph: () => zh.openLinkedGraph,
+  studyMasteryError: () => zh.studyMasteryError,
+  studyMasteryReview: () => zh.studyMasteryReview,
+  studyMasteryConsolidating: () => zh.studyMasteryConsolidating,
+  studyMasterySolid: () => zh.studyMasterySolid,
+  studyMasteryAria: () => zh.studyMasteryAria,
+  studyMasteryAriaWithError: () => zh.studyMasteryAriaWithError,
+  studyMasteryAriaNoPct: () => zh.studyMasteryAriaNoPct,
+  studyMasteryAriaErrorNoPct: () => zh.studyMasteryAriaErrorNoPct,
 }
 
 let mathLabels: MathViewLabels = {
@@ -122,13 +138,32 @@ export function getFrameViewLabels(): Readonly<FrameViewLabels> { return frameLa
 export function setFrameViewLabels(next: FrameViewLabels): void { frameLabels = next }
 
 /** Return the active localized getter map for graph nodes. */
-export function getNodeViewLabels(): Readonly<NodeViewLabels> { return nodeLabels }
+export function getNodeViewLabels(): Readonly<Required<NodeViewLabels>> { return nodeLabels }
 
 /**
  * Install localized copy getters for graph nodes.
  * @param next - Locale-bound getter map.
  */
-export function setNodeViewLabels(next: NodeViewLabels): void { nodeLabels = next }
+export function setNodeViewLabels(next: NodeViewLabels): void {
+  nodeLabels = {
+    verified: next.verified,
+    inferred: next.inferred,
+    uncertain: next.uncertain,
+    sourcesCount: next.sourcesCount,
+    collapse: next.collapse,
+    expand: next.expand,
+    subgraphBadge: next.subgraphBadge,
+    openSubgraph: next.openSubgraph,
+    studyMasteryError: next.studyMasteryError ?? (() => zh.studyMasteryError),
+    studyMasteryReview: next.studyMasteryReview ?? (() => zh.studyMasteryReview),
+    studyMasteryConsolidating: next.studyMasteryConsolidating ?? (() => zh.studyMasteryConsolidating),
+    studyMasterySolid: next.studyMasterySolid ?? (() => zh.studyMasterySolid),
+    studyMasteryAria: next.studyMasteryAria ?? (() => zh.studyMasteryAria),
+    studyMasteryAriaWithError: next.studyMasteryAriaWithError ?? (() => zh.studyMasteryAriaWithError),
+    studyMasteryAriaNoPct: next.studyMasteryAriaNoPct ?? (() => zh.studyMasteryAriaNoPct),
+    studyMasteryAriaErrorNoPct: next.studyMasteryAriaErrorNoPct ?? (() => zh.studyMasteryAriaErrorNoPct),
+  }
+}
 
 /** Return the active localized getter map for graph math visualizations. */
 export function getMathViewLabels(): Readonly<MathViewLabels> { return mathLabels }

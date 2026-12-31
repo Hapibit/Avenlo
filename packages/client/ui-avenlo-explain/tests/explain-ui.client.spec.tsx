@@ -2169,8 +2169,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     const graphBtn = footerAction(container, zh.actionDistillGraph)
     await act(async () => { graphBtn?.click() })
     const inlineConfirm = container.querySelector('[data-avenlo-explain-confirm]')
-    expect(inlineConfirm?.textContent).toContain('avenlo_graph_patch')
-    expect(inlineConfirm?.textContent).toContain('avenlo_graph_write')
+    expect(inlineConfirm?.textContent).toContain('红黑树插入实验台')
+    expect(inlineConfirm?.textContent).not.toContain('avenlo_graph_patch')
+    expect(inlineConfirm?.textContent).not.toContain('avenlo_graph_write')
 
     // 3. Expand fullscreen Top Layer -> companion resonance pill, inline ask bar, AND confirmBar all live INSIDE labDialogExpanded!
     const expandBtn = container.querySelector<HTMLButtonElement>('[data-avenlo-explain-expand]')

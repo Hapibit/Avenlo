@@ -3,9 +3,11 @@
  *
  * @module @deepseek-ai/dsh-avenlo-memory/authority-replacement-guards
  */
+import type { StudySourceRef } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { MemoryRecord } from './types.ts'
 import { inferMemoryMetadata } from './confirmation-policy.ts'
 import { extractDeterministicSlotKey } from './fsrs.ts'
+import { pickDefined } from './internal-helpers.ts'
 
 /** 受保护健康与安全词汇正则模式片段。 */
 const HEALTH_SAFETY_TERM_PATTERN =
@@ -132,20 +134,37 @@ export function attachSearchRecordRev(
 }
 
 /**
- * 提取 `avenlo_memory_search` 结构化输出所需的精简记录摘要（保留可选 `rev` 字段）。
- * @param record - 经 `attachSearchRecordRev` 投影后的展示记录。
+ * 提取 `avenlo_memory_search` 结构化输出所需的精简记录摘要（保留可选 `rev` 与学习到期 FSRS 元数据）。
+ * @param record - 经 `attachSearchRecordRev` 或到期队列投影后的展示记录。
  * @returns 匹配 `searchOutput.records` 契约的精简对象。
  */
-export function toSearchOutputRecord(record: MemoryRecord & { readonly rev?: string }): {
+export function toSearchOutputRecord(record: MemoryRecord & {
+  readonly rev?: string
+  readonly retrievability?: number
+  readonly urgency?: number
+  readonly nextReviewAt?: string
+}): {
   readonly id: MemoryRecord['id']
   readonly category: MemoryRecord['category']
   readonly text: string
   readonly useCount: number
   readonly lastUsedAt: string
   readonly rev?: string
+  readonly retrievability?: number
+  readonly urgency?: number
+  readonly nextReviewAt?: string
+  readonly errorTag?: string
+  readonly sourceRef?: StudySourceRef
 } {
-  const { id, category, text, useCount, lastUsedAt, rev } = record
-  return rev === undefined ? { id, category, text, useCount, lastUsedAt } : { id, category, text, useCount, lastUsedAt, rev }
+  const { id, category, text, useCount, lastUsedAt, rev, retrievability, urgency, nextReviewAt, errorTag, sourceRef } = record
+  return {
+    id,
+    category,
+    text,
+    useCount,
+    lastUsedAt,
+    ...pickDefined({ rev, retrievability, urgency, nextReviewAt, errorTag, sourceRef }),
+  }
 }
 
 /**

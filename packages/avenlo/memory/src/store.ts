@@ -33,8 +33,9 @@ import type { MemoryV3Companion } from './v3-companion.ts'
 import { ConsolidationFlightRegistry, type DreamHygieneOptions, isRecentNoteVisibleInView, type MoveOrPromoteUpdate, type ProposeWriteOptions, RECENT_HARD_BYTES, type RememberWriteOptions, resolveScopedView, RevisionObserverHub, SessionPolicyRegistry, validateProposalWriteInputs, WorkspaceLivenessCoordinator } from './store-policy.ts'
 import { type BM25CacheStats } from './store-recall.ts'
 import { CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './store-usage.ts'
-import type { ApprovalRecord, ConflictArbitrationAction, MemoryCategory, MemoryCue, MemoryCueStatus, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryEvolutionView, MemoryHealthReport, MemoryId, MemoryIndexEntry, MemoryLedgerReport, MemoryLimits, MemoryOverview, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan, MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryReview, MemoryScope, MemoryTopicBucketSummary, MemoryView, MemoryWriteResult, RecentNote, RecentNoteInput, RecentWriter, ResolveConflictResult, SessionMemoryPolicy } from './types.ts'
-import { isRecordValidAtTime } from './validity.ts'
+import { applyStudyEscapeHatchInDocument, buildStudyWorkbenchOverview } from './study-overview.ts'
+import type { ApprovalRecord, ConflictArbitrationAction, MemoryCategory, MemoryCue, MemoryCueStatus, MemoryDecision, MemoryDomain, MemoryDraft, MemoryDreamHygieneResult, MemoryEvolutionView, MemoryHealthReport, MemoryId, MemoryIndexEntry, MemoryLedgerReport, MemoryLimits, MemoryOverview, MemoryOwnerCommand, MemoryOwnerFilter, MemoryOwnerPlan, MemoryOwnerQuery, MemoryOwnerResult, MemoryPetDigestItem, MemoryPetDigestOptions, MemoryPreference, MemoryPreferenceUpdate, MemoryProposal, MemoryRecallOutcome, MemoryRecallStrategy, MemoryRecord, MemoryRevertResult, MemoryReview, MemoryScope, MemoryTopicBucketSummary, MemoryView, MemoryWriteResult, RecentNote, RecentNoteInput, RecentWriter, ResolveConflictResult, SessionMemoryPolicy, StudyEscapeHatchInput, StudyEscapeHatchResult, StudyWorkbenchOverview } from './types.ts'
+import { isRecordValidAtTime, memoryValidity } from './validity.ts'
 import type { WriteGateSnapshot } from './write-gate.ts'
 
 export { computeEbbinghausScore } from './store-evolution.ts'
@@ -991,12 +992,26 @@ export class MemoryStore {
   /** 推进学习域 FSRS-6 复测状态（1=Again 2=Hard 3=Good 4=Easy）。 */
   async recordStudyReview(
     id: MemoryId, rating: 1 | 2 | 3 | 4, view?: MemoryView, signal?: AbortSignal, beforeCommit?: () => void,
+    meta?: { readonly errorTag?: string | undefined; readonly sourceRef?: MemoryRecord['sourceRef']; readonly promoteToMisconception?: boolean | undefined },
   ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }> {
     const resolvedView = this.resolveOpt(view)
     if (resolvedView?.mutedIds?.has(id) === true) throw new Error('memory: 学习条目已失效或不可见。')
     const out = await this.persistence.mutate(doc =>
-      applyStudyReviewInDocument({ document: doc, id, rating, ...pickDefined({ resolvedView }) }), signal, beforeCommit, 'REVIEW')
+      applyStudyReviewInDocument({ document: doc, id, rating, ...pickDefined({ resolvedView, meta }) }), signal, beforeCommit, 'REVIEW')
     this.onMemoryUpdated?.({ kind: 'remember' }); return out
+  }
+  /** 构建 Owner 全局视角个性化学习工作台只读总览。 */
+  getOwnerStudyOverview(limit?: number, nowMs = Date.now()): StudyWorkbenchOverview {
+    const active = memoryValidity(this.memories)
+    const records = this.memories.records.filter(r => active(r.id)).map(r => this.usageTracker.overlayUsage(r))
+    return buildStudyWorkbenchOverview(records, { ...pickDefined({ limit }), nowMs })
+  }
+  /** Owner 学习逃生舱入队：合并已有同主题学习卡或新建明日 FSRS-6 复习条目。 */
+  async enqueueStudyEscapeHatch(input: StudyEscapeHatchInput, signal?: AbortSignal, nowMs?: number): Promise<StudyEscapeHatchResult> {
+    const { result } = await this.persistence.mutate(
+      doc => applyStudyEscapeHatchInDocument({ document: doc, input, ...pickDefined({ nowMs }) }), signal, undefined, 'REVIEW',
+    )
+    this.onMemoryUpdated?.({ kind: 'remember' }); return result
   }
   /** 按 FSRS-6 反向紧迫度列出到期或濒临遗忘的学习域条目。 */
   listDueStudyReviews(view?: MemoryView, limit = 5, nowMs = Date.now()): { readonly record: MemoryRecord; readonly urgency: number }[] {

@@ -156,6 +156,7 @@ export function buildGraphToolbarOverlaysProps(params: {
 }
 
 type GraphAskSource = Parameters<ReturnType<typeof useGraphSessionActions>['askAboutSource']>[1]
+type GraphStudyPrompt = Parameters<ReturnType<typeof useGraphSessionActions>['draftStudyPrompt']>[0]
 
 export interface UseGraphCanvasCallbacksOptions {
   readonly sessionId: string
@@ -211,6 +212,7 @@ export interface UseGraphCanvasCallbacksOptions {
   readonly applyPendingDistillMerge: () => Promise<void>
   readonly dismissPendingDistill: (sessionId: string) => void
   readonly askAboutSource: (nodeId: string, source: GraphAskSource) => Promise<void>
+  readonly draftStudyPrompt: (detail: GraphStudyPrompt) => Promise<void>
   readonly sendGraphToSession: (intent: SendIntent) => Promise<void>
   readonly duplicateNodes: (nodes: AnyGraphNode[]) => void
   readonly undo: () => void
@@ -266,6 +268,7 @@ export function useGraphCanvasCallbacks({
   applyPendingDistillMerge,
   dismissPendingDistill,
   askAboutSource,
+  draftStudyPrompt,
   sendGraphToSession,
   duplicateNodes,
   undo,
@@ -424,6 +427,9 @@ export function useGraphCanvasCallbacks({
   const handleAskAboutSourceClick = useCallback((nodeId: string, source: GraphAskSource) => {
     void askAboutSource(nodeId, source)
   }, [askAboutSource])
+  const handleStudyPrompt = useCallback((detail: GraphStudyPrompt) => {
+    void draftStudyPrompt(detail)
+  }, [draftStudyPrompt])
   const handleSendPick = useCallback((intent: SendIntent) => {
     void sendGraphToSession(intent)
   }, [sendGraphToSession])
@@ -488,6 +494,7 @@ export function useGraphCanvasCallbacks({
     handleCreateChildGraphNode,
     handleExplainInteractiveNode,
     handleAskAboutSourceClick,
+    handleStudyPrompt,
     handleSendPick,
     handleDuplicateNodeById,
     handleUndoDelete,

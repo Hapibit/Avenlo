@@ -46,13 +46,15 @@ export function computeFsrsRetrievability(
   nowMs = Date.now(),
   decayExponent = FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542,
 ): number {
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
   const lastMs = Date.parse(state.lastReviewedAt)
   if (!Number.isFinite(lastMs)) return 0.5
-  const elapsedDays = Math.max(0, (nowMs - lastMs) / 86_400_000)
-  const stability = Math.max(0.1, state.stabilityDays)
-  const decay = Math.max(0.05, decayExponent)
+  const elapsedDays = Math.max(0, (safeNowMs - lastMs) / 86_400_000)
+  const stability = Number.isFinite(state.stabilityDays) ? Math.max(0.1, state.stabilityDays) : 1
+  const decay = Number.isFinite(decayExponent) ? Math.max(0.05, decayExponent) : (FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542)
   const factor = Math.pow(0.9, -1 / decay) - 1
-  return clamp(Math.pow(1 + factor * (elapsedDays / stability), -decay), 0, 1)
+  const raw = Math.pow(1 + factor * (elapsedDays / stability), -decay)
+  return Number.isFinite(raw) ? clamp(raw, 0, 1) : 0.5
 }
 
 /**
@@ -67,10 +69,12 @@ export function computeStudyReviewUrgency(
   nowMs = Date.now(),
   targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
 ): number {
+  const safeTarget = Number.isFinite(targetRetention) ? clamp(targetRetention, 0.5, 0.99) : FSRS_DEFAULT_TARGET_RETENTION
   const retrievability = computeFsrsRetrievability(state, nowMs)
-  const deficit = Math.max(0, targetRetention - retrievability)
+  const deficit = Math.max(0, safeTarget - retrievability)
   const base = 1 - retrievability
-  return clamp(base + deficit * 1.5, 0, 2)
+  const urgency = base + deficit * 1.5
+  return Number.isFinite(urgency) ? clamp(urgency, 0, 2) : 0.5
 }
 
 /**
@@ -81,11 +85,12 @@ function invertFsrsIntervalDays(
   targetRetention = FSRS_DEFAULT_TARGET_RETENTION,
   decayExponent = FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542,
 ): number {
-  const decay = Math.max(0.05, decayExponent)
+  const decay = Number.isFinite(decayExponent) ? Math.max(0.05, decayExponent) : (FSRS6_DEFAULT_WEIGHTS[20] ?? 0.1542)
   const factor = Math.pow(0.9, -1 / decay) - 1
-  const safeTarget = clamp(targetRetention, 0.5, 0.99)
-  const raw = (Math.max(0.1, stabilityDays) / factor) * (Math.pow(safeTarget, -1 / decay) - 1)
-  return clamp(Math.round(raw * 10) / 10, 0.5, 365)
+  const safeTarget = Number.isFinite(targetRetention) ? clamp(targetRetention, 0.5, 0.99) : FSRS_DEFAULT_TARGET_RETENTION
+  const safeStability = Number.isFinite(stabilityDays) ? Math.max(0.1, stabilityDays) : 1
+  const raw = (safeStability / factor) * (Math.pow(safeTarget, -1 / decay) - 1)
+  return Number.isFinite(raw) ? clamp(Math.round(raw * 10) / 10, 0.5, 365) : 1
 }
 
 /**
@@ -141,36 +146,51 @@ export function advanceFsrsState(
   const nowMs = Date.parse(nowIso)
   const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now()
   const base = previous ?? createInitialFsrsState(new Date(safeNowMs).toISOString(), rating === 1)
-  const lastMs = Date.parse(base.lastReviewedAt)
+  const safeBaseD = Number.isFinite(base.difficulty) ? clamp(base.difficulty, 1, 10) : 5
+  const safeBaseS = Number.isFinite(base.stabilityDays) ? Math.max(0.1, base.stabilityDays) : 1
+  const safeBaseReps = Number.isFinite(base.reps) && base.reps >= 0 ? Math.trunc(base.reps) : 0
+  const safeBaseLapses = Number.isFinite(base.lapses) && base.lapses >= 0 ? Math.trunc(base.lapses) : 0
+  const safeBaseVerified = Number.isFinite(base.verifiedIntervals) && base.verifiedIntervals >= 0 ? Math.trunc(base.verifiedIntervals) : 0
+  const safeBase: MemoryFsrsState = {
+    ...base,
+    difficulty: safeBaseD,
+    stabilityDays: safeBaseS,
+    reps: safeBaseReps,
+    lapses: safeBaseLapses,
+    verifiedIntervals: safeBaseVerified,
+  }
+  const lastMs = Date.parse(safeBase.lastReviewedAt)
   const elapsedMs = Number.isFinite(lastMs) ? Math.max(0, safeNowMs - lastMs) : 0
   const elapsedDays = elapsedMs / 86_400_000
-  const r = computeFsrsRetrievability(base, safeNowMs, w[20] ?? 0.1542)
+  const r = computeFsrsRetrievability(safeBase, safeNowMs, w[20] ?? 0.1542)
 
   // FSRS-6 难度均值回归更新（使用 w4, w5, w6, w7）
   const d0Good = clamp((w[4] ?? 6.4133) - Math.exp((w[5] ?? 0.8334) * 2) + 1, 1, 10)
   const deltaD = -(w[6] ?? 3.0194) * (rating - 3)
-  const dampedD = base.difficulty + deltaD * ((10 - base.difficulty) / 9)
+  const dampedD = safeBase.difficulty + deltaD * ((10 - safeBase.difficulty) / 9)
   const w7 = w[7] ?? 0.001
-  const nextD = clamp(w7 * d0Good + (1 - w7) * dampedD, 1, 10)
+  const rawNextD = w7 * d0Good + (1 - w7) * dampedD
+  const nextD = Number.isFinite(rawNextD) ? clamp(rawNextD, 1, 10) : 5
 
   let nextS: number
-  let nextLapses = base.lapses
-  let nextVerified = base.verifiedIntervals
+  let nextLapses = safeBase.lapses
+  let nextVerified = safeBase.verifiedIntervals
 
-  if (base.reps === 0 && (previous === undefined || elapsedDays < 1)) {
+  if (safeBase.reps === 0 && (previous === undefined || elapsedDays < 1)) {
     // 首次复测（含建卡时预置 reps=0 初始态且未跨日）：按 w0..w3 初始化稳定性，不重复叠加初始 weak lapses
     const initS = w[rating - 1] ?? 1.0
     nextS = clamp(Math.max(0.5, initS), 0.5, 3650)
     if (rating === 1) {
-      nextLapses = Math.max(1, base.lapses)
+      nextLapses = Math.max(1, safeBase.lapses)
       nextVerified = 0
     }
-  } else if (elapsedDays < 1 && base.reps > 0) {
+  } else if (elapsedDays < 1 && safeBase.reps > 0) {
     // 同日短间隔复习（FSRS-6 使用 w17, w18, w19）；严格遵守 20h 跨间隔门槛
     const shortTermFactor = Math.exp((w[17] ?? 0.5425) * (rating - 3 + (w[18] ?? 0.0912)))
-      * Math.pow(Math.max(0.1, base.stabilityDays), -(w[19] ?? 0.0658))
+      * Math.pow(Math.max(0.1, safeBase.stabilityDays), -(w[19] ?? 0.0658))
     const boundedFactor = rating >= 3 ? Math.max(1, shortTermFactor) : shortTermFactor
-    nextS = clamp(base.stabilityDays * boundedFactor, 0.2, 3650)
+    const candidateS = safeBase.stabilityDays * boundedFactor
+    nextS = Number.isFinite(candidateS) ? clamp(candidateS, 0.2, 3650) : safeBase.stabilityDays
     if (rating === 1) {
       nextLapses += 1
       nextVerified = 0
@@ -179,24 +199,28 @@ export function advanceFsrsState(
     }
   } else if (rating === 1) {
     // 遗忘后稳定性重置（FSRS-6 使用 w11, w12, w13, w14）
-    nextLapses = base.reps === 0 ? Math.max(1, base.lapses) : base.lapses + 1
+    nextLapses = safeBase.reps === 0 ? Math.max(1, safeBase.lapses) : safeBase.lapses + 1
     nextVerified = 0
     const sForget = (w[11] ?? 1.4835)
       * Math.pow(nextD, -(w[12] ?? 0.0614))
-      * (Math.pow(base.stabilityDays + 1, w[13] ?? 0.2629) - 1)
+      * (Math.pow(safeBase.stabilityDays + 1, w[13] ?? 0.2629) - 1)
       * Math.exp((w[14] ?? 1.6483) * (1 - r))
-    nextS = clamp(Math.min(base.stabilityDays, Math.max(w[0] ?? 0.212, sForget)), 0.2, 3650)
+    const candidateS = Number.isFinite(sForget)
+      ? Math.min(safeBase.stabilityDays, Math.max(w[0] ?? 0.212, sForget))
+      : Math.max(0.2, Math.min(safeBase.stabilityDays, 1))
+    nextS = clamp(candidateS, 0.2, 3650)
   } else {
     // 跨日回忆成功稳定性增长（FSRS-6 使用 w8, w9, w10, w15, w16）
     const hardPenalty = rating === 2 ? (w[15] ?? 0.6014) : 1
     const easyBonus = rating === 4 ? (w[16] ?? 1.8729) : 1
     const gain = Math.exp(w[8] ?? 1.8722)
       * (11 - nextD)
-      * Math.pow(Math.max(0.1, base.stabilityDays), -(w[9] ?? 0.1666))
+      * Math.pow(Math.max(0.1, safeBase.stabilityDays), -(w[9] ?? 0.1666))
       * (Math.exp((w[10] ?? 0.796) * (1 - r)) - 1)
       * hardPenalty
       * easyBonus
-    nextS = clamp(base.stabilityDays * (1 + Math.max(0.15, gain)), 0.5, 3650)
+    const candidateS = Number.isFinite(gain) ? safeBase.stabilityDays * (1 + Math.max(0.15, gain)) : safeBase.stabilityDays * 1.15
+    nextS = Number.isFinite(candidateS) ? clamp(candidateS, 0.5, 3650) : 1
     if (rating >= 3 && elapsedMs >= MIN_SPACED_INTERVAL_MS) {
       nextVerified += 1
     }
@@ -208,7 +232,7 @@ export function advanceFsrsState(
     stabilityDays: Math.round(nextS * 100) / 100,
     lastReviewedAt: new Date(safeNowMs).toISOString(),
     nextReviewAt: new Date(safeNowMs + intervalDays * 86_400_000).toISOString(),
-    reps: base.reps + 1,
+    reps: safeBase.reps + 1,
     lapses: nextLapses,
     verifiedIntervals: nextVerified,
   }
@@ -247,13 +271,18 @@ export function classifyTransferability(input: {
 }
 
 /**
- * 判断一条记录是否属于学习域需 FSRS-6 复习追踪的薄弱/错题条目。
+ * 判断一条记录是否属于学习域需 FSRS-6 复习追踪的概念/薄弱/错题/误区条目。
  * @param record - 待判定的记忆记录字段切片。
- * @returns 属于尚未掌握的学习域错题/薄弱点时返回 `true`。
+ * @returns 属于尚未掌握的学习域追踪条目时返回 `true`。
  */
 export function isFsrsTrackedStudyRecord(record: Pick<MemoryRecord, 'domain' | 'kind' | 'mastery'>): boolean {
   return record.domain === 'study'
-    && (record.kind === 'mistake' || record.kind === 'weak_concept')
+    && (
+      record.kind === 'mistake'
+      || record.kind === 'weak_concept'
+      || record.kind === 'misconception'
+      || record.kind === 'reviewed_concept'
+    )
     && record.mastery !== 'mastered'
     && record.mastery !== 'resolved'
 }

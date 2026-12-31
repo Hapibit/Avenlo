@@ -11,31 +11,6 @@ exports[`sidebar shell snapshots > renders Windows caption controls in expanded 
     style=""
   >
     <div
-      class="logoRow"
-      data-window-drag="true"
-    >
-      <button
-        aria-label="Open sidebar"
-        class="iconButton toggle"
-        data-sidebar-toggle="true"
-        type="button"
-      >
-        <svg
-          aria-hidden="true"
-          class="panelIcon"
-          data-content="d95b7908"
-          data-icon="dsw-icon-panel-left-outline-regular"
-          height="16"
-          width="16"
-        />
-        <div
-          data-plugin=""
-          data-slot="sidebar.toggle.badge"
-          style="display: contents;"
-        />
-      </button>
-    </div>
-    <div
       class="newSessionRow"
     >
       <div
@@ -64,6 +39,75 @@ exports[`sidebar shell snapshots > renders Windows caption controls in expanded 
             </span>
           </span>
         </button>
+      </div>
+    </div>
+    <div
+      class="iconRail"
+    >
+      <div
+        class="railTop"
+      >
+        <button
+          aria-label="Open sidebar"
+          class="iconButton toggle"
+          data-sidebar-toggle="true"
+          type="button"
+        >
+          <svg
+            aria-hidden="true"
+            class="panelIcon"
+            data-content="d95b7908"
+            data-icon="dsw-icon-panel-left-outline-regular"
+            height="16"
+            width="16"
+          />
+          <div
+            data-plugin=""
+            data-slot="sidebar.toggle.badge"
+            style="display: contents;"
+          />
+        </button>
+        <button
+          aria-current="page"
+          aria-label="Home"
+          class="railHome railHomeActive"
+          type="button"
+        >
+          <span
+            aria-hidden="true"
+            class="railHomeCircle"
+          >
+            <svg
+              aria-hidden="true"
+              data-content="bda26898"
+              height="14"
+              viewBox="0 0 24 24"
+              width="14"
+            />
+          </span>
+        </button>
+      </div>
+      <div
+        class="footArea railBottom"
+      >
+        <div
+          class="footerActions"
+        >
+          <div
+            data-plugin=""
+            data-slot="sidebar.footer.action"
+            style="display: contents;"
+          />
+        </div>
+        <div
+          class="settingsArea"
+        >
+          <div
+            data-plugin=""
+            data-slot="sidebar.settings"
+            style="display: contents;"
+          />
+        </div>
       </div>
     </div>
   </div>

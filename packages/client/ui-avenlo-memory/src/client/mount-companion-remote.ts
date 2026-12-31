@@ -1,7 +1,15 @@
 /** Companion Remote adapters: proactive budget, daily briefing, life hero snapshots, and human actions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { QqUiAssembly } from './contract/qq-contract.ts'
-import { callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  callOptionalMethod,
+  getOptionalMethod,
+  isClientStudyPedagogyMode,
+  isPlainRecord,
+  pickDefined,
+  sanitizeClientStudySourceRef,
+  unwrapDynamicReply,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
 import type {} from '@deepseek-ai/dsh-avenlo-companion/remote'
@@ -430,14 +438,16 @@ export function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLi
             sourceDoc = pickDefined({ path: docPath, page })
           }
         }
+        const sourceRef = sanitizeClientStudySourceRef(entry.sourceRef)
         return [pickDefined({
           topic,
           title: nonEmptyString(entry.title),
           kind,
           at: finiteNum(entry.at) ?? 0,
           sessionId: nonEmptyString(entry.sessionId),
-          graphFilePath: nonEmptyString(entry.graphFilePath),
+          graphFilePath: nonEmptyString(entry.graphFilePath) ?? sourceRef?.graphFilePath,
           sourceDoc,
+          sourceRef,
         })]
       })
       .slice(0, 16)
@@ -461,6 +471,7 @@ export function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLi
     diaryHour: finiteNum(raw.diaryHour) ?? 23,
     vibePreset: isVibePreset(raw.vibePreset) ? raw.vibePreset : 'normal-buddy',
     teachingStyle,
+    studyMode: isClientStudyPedagogyMode(raw.studyMode) ? raw.studyMode : undefined,
     recentLearningHighlights: recentLearningHighlights !== undefined && recentLearningHighlights.length > 0
       ? recentLearningHighlights
       : undefined,

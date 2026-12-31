@@ -63,7 +63,7 @@ const CHILD_NAMES = Object.keys(CHILD_SPECS) as Array<keyof typeof CHILD_SPECS>
 /** Sections the signed-out web-app roster registers, in navigation order. */
 const PRODUCT_SECTIONS: readonly string[] = [
   'general', 'models', 'agent-presets', 'remote-connection',
-  'avenlo-knowledge', 'avenlo-memory',
+  'avenlo-voice', 'avenlo-pet', 'avenlo-knowledge', 'avenlo-memory',
 ]
 /** Onboarding step the web-app roster registers from ui-settings-models. */
 const PRODUCT_ONBOARDING: readonly { id: string; order: number }[] = [

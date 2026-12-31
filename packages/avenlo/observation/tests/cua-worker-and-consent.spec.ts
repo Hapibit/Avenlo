@@ -2,7 +2,7 @@ import { executeSingleTool, isolateTestDshHome, mountChatAgentLoopTestHarness } 
 import { execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -265,6 +265,30 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     const spec = observation.resolveCuaWorkerLaunchSpec()
     expect(spec.env.ELECTRON_RUN_AS_NODE).toBe('1')
   }, 15_000)
+
+  it('rewrites app.asar worker script paths to app.asar.unpacked when the unpacked entry exists', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'avenlo-cua-asar-'))
+    try {
+      const asarEntry = join(tempRoot, 'app.asar', 'node_modules', '@deepseek-ai', 'dsh-avenlo-observation', 'lib', 'types', 'cua-worker-entry.js')
+      const unpackedEntry = join(tempRoot, 'app.asar.unpacked', 'node_modules', '@deepseek-ai', 'dsh-avenlo-observation', 'lib', 'types', 'cua-worker-entry.js')
+      await mkdir(dirname(asarEntry), { recursive: true })
+      await mkdir(dirname(unpackedEntry), { recursive: true })
+      await writeFile(asarEntry, 'export {}', 'utf8')
+      await writeFile(unpackedEntry, 'export {}', 'utf8')
+
+      const rewritten = observation.resolveCuaWorkerLaunchSpec({ execPath: process.execPath, workerScriptPath: asarEntry })
+      expect(rewritten.scriptPath).toBe(unpackedEntry)
+      expect(rewritten.args).toEqual([unpackedEntry, '--cua-worker'])
+      expect(rewritten.env.ELECTRON_RUN_AS_NODE).toBe('1')
+
+      const missingUnpacked = join(tempRoot, 'missing', 'app.asar', 'lib', 'types', 'cua-worker-entry.js')
+      const untouched = observation.resolveCuaWorkerLaunchSpec({ execPath: process.execPath, workerScriptPath: missingUnpacked })
+      expect(untouched.scriptPath).toBe(missingUnpacked)
+      expect(untouched.args).toEqual([missingUnpacked, '--cua-worker'])
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
 
   it('resolves foreground activeWindow by max zIndex, preserves StableWindowHandle across title updates, routes background+escalation, and supports zoom', async () => {
     const samplePng = makeSolidPng(200, 120)

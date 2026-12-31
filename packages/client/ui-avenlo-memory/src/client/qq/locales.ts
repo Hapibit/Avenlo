@@ -392,16 +392,16 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       localImportingButton: 'Importing…',
       loadingLoginState: 'Checking QQ connection…',
       retryLoadLoginButton: 'Retry',
-      biliSectionTitle: 'Bilibili Account (Optional)',
-      biliStatusLoggedIn: 'Signed in',
-      biliStatusGuest: 'Guest mode',
-      biliReadOnlyLockNote: 'Browse only; never posts comments, likes, or messages.',
-      biliStartQrButton: 'Scan to Sign In',
+      biliSectionTitle: 'Video Account (Retired)',
+      biliStatusLoggedIn: 'Connected',
+      biliStatusGuest: 'Disabled',
+      biliReadOnlyLockNote: 'External video browsing has been retired.',
+      biliStartQrButton: 'QR Sign-In (Retired)',
       biliLogoutButton: 'Sign Out',
-      biliQrAlt: 'Bilibili login QR code',
-      biliPhaseWaiting: 'Scan with the Bilibili app',
-      biliPhaseScanned: 'Scanned; confirm on your phone',
-      manageBiliLink: 'Bilibili account ›',
+      biliQrAlt: 'Login QR code',
+      biliPhaseWaiting: 'External video sign-in is retired',
+      biliPhaseScanned: 'External video sign-in is retired',
+      manageBiliLink: 'Video account (retired)',
       installStageLabel: (state, stage) => {
         const clean = translateInstallStage(stage, 'en')
         if (state !== 'failed') return `Installing: ${clean || 'Preparing…'}`
@@ -429,17 +429,15 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
         return 'First-time setup downloads the standalone runtime (~124 MB), independent of desktop QQ.'
       },
       biliPhaseText: (phase) => {
-        if (phase === 'waiting') return 'Scan with the Bilibili app'
-        if (phase === 'scanned') return 'Scanned; confirm on your phone'
-        if (phase === 'expired') return 'QR code expired; refresh to retry'
-        return 'Scan with the Bilibili app to sign in'
+        if (phase === 'expired') return 'QR code expired; feature retired'
+        return 'External video browsing has been retired'
       },
       biliLoggedInSummary: (uname, maskedUid) => {
         if (uname && maskedUid) return `${uname} (${maskedUid})`
-        return uname || maskedUid || 'Bilibili account'
+        return uname || maskedUid || 'Retired account'
       },
       biliInlineStatus: (loggedIn, uname) =>
-        (loggedIn ? (uname ? `Bilibili: ${uname}` : 'Bilibili signed in') : 'Bilibili guest mode'),
+        (loggedIn ? (uname ? `Connected: ${uname}` : 'Connected') : 'Disabled'),
     }
     const stickers: QqStickersCopy = {
       uploadButton: 'Upload Stickers',
@@ -514,7 +512,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       ownerQqPlaceholder: 'Enter your own QQ number so she recognizes you',
       oneBotTokenField: 'Connection Secret',
       clearOneBotTokenCheck: 'Clear saved connection secret on save',
-      surfEnableCheck: 'Browse Bilibili when idle (read-only, never comments)',
+      surfEnableCheck: 'Idle video browsing (retired)',
       voiceCardTitle: 'QQ Voice Messages',
       voiceReplyModeLabel: 'Text vs. Voice Replies',
       voiceReplyModeHint: 'Controls how often she sends voice replies; falls back to text if synthesis fails, and honors explicit voice requests unless Text Only is selected.',
@@ -535,13 +533,13 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       noRandomLockedButton: 'Manual',
       allowRandomButton: 'Random',
       deleteButton: 'Delete',
-      surfCardTitle: 'Video Watching & Bilibili Account',
+      surfCardTitle: 'Idle Video Browsing (Retired)',
       surfLockedTag: 'Browse only',
-      surfStatusRunning: 'Browsing now',
+      surfStatusRunning: 'Running',
       surfStatusDisabled: 'Off',
       surfStatusWaitingIdle: 'Waiting for idle',
-      surfTriggerButton: 'Browse Bilibili',
-      surfTriggeringButton: 'Browsing Bilibili…',
+      surfTriggerButton: 'Video browsing retired',
+      surfTriggeringButton: 'Video browsing retired',
       emptySurfNote: 'No watched videos recorded yet.',
       socialCardTitle: 'Groups & Friends',
       socialIsolatedTag: 'Kept separate from private memory',
@@ -659,16 +657,16 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     localImportingButton: '正在导入…',
     loadingLoginState: '正在检查 QQ 连接状态…',
     retryLoadLoginButton: '重试',
-    biliSectionTitle: 'B 站账号（可选）',
-    biliStatusLoggedIn: '已登录',
-    biliStatusGuest: '免登录浏览',
-    biliReadOnlyLockNote: '仅浏览推荐与视频内容，绝不发表评论、点赞或私信。',
-    biliStartQrButton: '扫码登录 B 站',
-    biliLogoutButton: '退出登录',
-    biliQrAlt: 'B 站登录二维码',
-    biliPhaseWaiting: '请用 B 站 App 扫一扫',
-    biliPhaseScanned: '已扫码，请在手机确认登录',
-    manageBiliLink: '管理 B 站账号 ›',
+    biliSectionTitle: '视频账号（已停用）',
+    biliStatusLoggedIn: '已连接',
+    biliStatusGuest: '未启用',
+    biliReadOnlyLockNote: '外部视频浏览功能已下线。',
+    biliStartQrButton: '扫码登录（已停用）',
+    biliLogoutButton: '退出账号',
+    biliQrAlt: '登录二维码',
+    biliPhaseWaiting: '已停用外部视频扫码登录',
+    biliPhaseScanned: '已停用外部视频扫码登录',
+    manageBiliLink: '视频账号（已停用）',
     installStageLabel: (state, stage) => {
       const clean = translateInstallStage(stage, 'zh')
       if (state !== 'failed') return `正在安装：${clean || '准备下载中…'}`
@@ -696,17 +694,15 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       return '首次安装将下载独立运行组件（约 124 MB），不依赖也不冲突桌面 QQ。'
     },
     biliPhaseText: (phase) => {
-      if (phase === 'waiting') return '请用 B 站 App 扫一扫'
-      if (phase === 'scanned') return '已扫码，请在手机确认登录'
-      if (phase === 'expired') return '二维码已过期，请刷新重试'
-      return '用 B 站 App 扫一扫即可登录'
+      if (phase === 'expired') return '二维码已过期，功能已停用'
+      return '外部视频浏览已停用'
     },
     biliLoggedInSummary: (uname, maskedUid) => {
       if (uname && maskedUid) return `${uname}（${maskedUid}）`
-      return uname || maskedUid || 'B 站账号'
+      return uname || maskedUid || '已停用账号'
     },
     biliInlineStatus: (loggedIn, uname) =>
-      (loggedIn ? (uname ? `B 站已登录：${uname}` : 'B 站已登录') : 'B 站免登录浏览'),
+      (loggedIn ? (uname ? `已绑定：${uname}` : '已绑定') : '未启用'),
   }
   const stickers: QqStickersCopy = {
     uploadButton: '上传表情包',
@@ -781,7 +777,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     ownerQqPlaceholder: '填写你自己的 QQ 号，用于识别主人身份',
     oneBotTokenField: '连接密钥',
     clearOneBotTokenCheck: '保存时清除已保存的连接密钥',
-    surfEnableCheck: '空闲时逛逛 B 站（只看不评论）',
+    surfEnableCheck: '闲时视频浏览（已停用）',
     voiceCardTitle: 'QQ 语音消息',
     voiceReplyModeLabel: '打字 vs 发语音',
     voiceReplyModeHint: '控制平时打字与发语音的比例；语音合成失败会自动退回文字，对方明说要听语音时优先发语音（仅打字除外）。',
@@ -802,13 +798,13 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     noRandomLockedButton: '不随机',
     allowRandomButton: '可随机',
     deleteButton: '删除',
-    surfCardTitle: '闲时看视频与 B 站账号',
+    surfCardTitle: '闲时视频浏览（已停用）',
     surfLockedTag: '只看不评论',
     surfStatusRunning: '运行中',
     surfStatusDisabled: '未开启',
     surfStatusWaitingIdle: '等待空闲',
-    surfTriggerButton: '逛一次 B 站',
-    surfTriggeringButton: '正在逛 B 站…',
+    surfTriggerButton: '视频浏览已停用',
+    surfTriggeringButton: '视频浏览已停用',
     emptySurfNote: '还没有看视频的记录。',
     socialCardTitle: '群聊与好友记录',
     socialIsolatedTag: '与私人记忆分开保存',

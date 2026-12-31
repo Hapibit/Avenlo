@@ -774,7 +774,8 @@ function PetPageBody({
                   key={item.key}
                   label={t(item.labelKey)}
                   checked={item.checked}
-                  disabled={!ready}
+                  disabled={!ready || (item.key === 'lockScreen' && isWebCarrier === true)}
+                  title={item.key === 'lockScreen' && isWebCarrier === true ? t('disabledHintDesktopOnly') : undefined}
                   onChange={item.onChange}
                 />
               ))}

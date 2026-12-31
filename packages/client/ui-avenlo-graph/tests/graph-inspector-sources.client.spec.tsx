@@ -46,7 +46,9 @@ describe('GraphInspector interactive kb & file source cards', () => {
 
     const onAskAboutSource = vi.fn()
     const kbOpenEvents: Array<Record<string, unknown>> = []
+    let kbOpenCancelable = false
     const onKbOpen = (ev: Event): void => {
+      kbOpenCancelable = ev.cancelable
       kbOpenEvents.push((ev as CustomEvent<Record<string, unknown>>).detail)
     }
     window.addEventListener('avenlo:open-knowledge-entry', onKbOpen)
@@ -108,7 +110,15 @@ describe('GraphInspector interactive kb & file source cards', () => {
 
       const openKbBtn = kbDetail!.querySelector<HTMLButtonElement>('[data-avenlo-graph-source-open-kb]')!
       await act(async () => { openKbBtn.click() })
-      expect(kbOpenEvents).toEqual([{ sessionId: 'sess-graph-src', open: true, query: 'docs/tcp.pdf' }])
+      expect(kbOpenCancelable).toBe(true)
+      expect(kbOpenEvents).toEqual([{
+        sessionId: 'sess-graph-src',
+        open: true,
+        query: 'docs/tcp.pdf',
+        path: 'docs/tcp.pdf',
+        title: 'TCP 教材',
+        page: 12,
+      }])
 
       const askBtn = kbDetail!.querySelector<HTMLButtonElement>('[data-avenlo-graph-source-ask]')!
       await act(async () => { askBtn.click() })

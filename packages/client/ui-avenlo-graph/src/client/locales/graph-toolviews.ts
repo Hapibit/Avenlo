@@ -120,6 +120,73 @@ export const graphToolviewEn: Record<GraphToolviewKey, string> = {
   toolMaterialMoreSources: 'Showing partial source excerpts',
 }
 
+/** Simplified Chinese copy for FSRS study mastery indicators and active-recall actions. */
+export const graphStudyMasteryZh = {
+  studyMasterySection: '学习掌握',
+  studyMasteryError: '错因',
+  studyMasteryReview: '待复习',
+  studyMasteryConsolidating: '巩固中',
+  studyMasterySolid: '稳固',
+  studyMasteryAria: '{status}，记忆留存率 {pct}%',
+  studyMasteryAriaWithError: '{status}（{errorTag}），记忆留存率 {pct}%',
+  studyMasteryAriaNoPct: '{status}',
+  studyMasteryAriaErrorNoPct: '{status}（{errorTag}）',
+  studyFieldMastery: '掌握度',
+  studyFieldRetrievability: '记忆留存率',
+  studyFieldNextReview: '下次复习',
+  studyFieldErrorTag: '错因标签',
+  studyMasteryLevelWeak: '待巩固',
+  studyMasteryLevelLearning: '学习中',
+  studyMasteryLevelReviewing: '巩固中',
+  studyMasteryLevelMastered: '已掌握',
+  studyMasteryLevelResolved: '已解决',
+  studyMasteryLevelActive: '学习中',
+  studyOpenDirectSource: '直达原文',
+  studyQuizNode: '抽查此节点',
+  studyVariantPractice: '出变式题',
+  studyPromptDrafted: '已将伴学提问填入会话输入框',
+  studyPromptSummaryPart: '（摘要：{summary}）',
+  studyPromptErrorPart: '，重点针对易错点「{errorTag}」',
+  studyPromptSourcePart: '，参考来源：{source}',
+  promptQuizNode: '请针对知识节点「{label}」{summaryPart}{errorPart}{sourcePart}对我进行一次简短的主动回忆抽查：先提出 1–2 个直击核心的问题，等我作答后再点评。',
+  promptVariantPractice: '请围绕知识节点「{label}」{summaryPart}{errorPart}{sourcePart}出一道变式练习题；如适合动手验证，请生成一个可调节参数的小型交互演示让我作答。',
+} as const
+
+/** Keys supported by the graph study-mastery locale dictionary. */
+export type GraphStudyMasteryKey = keyof typeof graphStudyMasteryZh
+
+/** English copy for FSRS study mastery indicators and active-recall actions. */
+export const graphStudyMasteryEn: Record<GraphStudyMasteryKey, string> = {
+  studyMasterySection: 'Study mastery',
+  studyMasteryError: 'Error',
+  studyMasteryReview: 'Review',
+  studyMasteryConsolidating: 'Consolidating',
+  studyMasterySolid: 'Solid',
+  studyMasteryAria: '{status}, retention {pct}%',
+  studyMasteryAriaWithError: '{status} ({errorTag}), retention {pct}%',
+  studyMasteryAriaNoPct: '{status}',
+  studyMasteryAriaErrorNoPct: '{status} ({errorTag})',
+  studyFieldMastery: 'Mastery',
+  studyFieldRetrievability: 'Retention',
+  studyFieldNextReview: 'Next review',
+  studyFieldErrorTag: 'Error tag',
+  studyMasteryLevelWeak: 'Weak',
+  studyMasteryLevelLearning: 'Learning',
+  studyMasteryLevelReviewing: 'Reviewing',
+  studyMasteryLevelMastered: 'Mastered',
+  studyMasteryLevelResolved: 'Resolved',
+  studyMasteryLevelActive: 'Active',
+  studyOpenDirectSource: 'Open source',
+  studyQuizNode: 'Quiz this node',
+  studyVariantPractice: 'Variant practice',
+  studyPromptDrafted: 'Added study prompt to the chat composer',
+  studyPromptSummaryPart: ' (summary: {summary})',
+  studyPromptErrorPart: ', focusing on error "{errorTag}"',
+  studyPromptSourcePart: ', referencing source: {source}',
+  promptQuizNode: 'Run a quick active-recall check on concept "{label}"{summaryPart}{errorPart}{sourcePart}. Ask 1–2 focused questions first and wait for my answer before giving feedback.',
+  promptVariantPractice: 'Create a variant practice exercise for concept "{label}"{summaryPart}{errorPart}{sourcePart}. When interactive exploration helps, open a small parameterizable interactive demo.',
+}
+
 /**
  * Interpolate `{param}` placeholders in a localized graph tool-card string.
  * @param template - Localized message template.

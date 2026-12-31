@@ -3,7 +3,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import type * as React from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { isImeComposing, pickDefined } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import {
+  AVENLO_EXPLAIN_REACTION_EVENT,
+  isImeComposing,
+  pickDefined,
+  type StudyReactionOutcome,
+  type StudySourceRef,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
@@ -21,7 +27,6 @@ import type { ExplainChatCallStage } from './explain-definition.ts'
 import type { ExplainFrameLruPool } from './frame-pool.ts'
 import {
   createExplainRestoreMessage,
-  EXPLAIN_REACTION_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   isExplainRecord,
   MAX_EXPLAIN_ERROR_REPORTS,
@@ -87,19 +92,17 @@ export function isExplainTeachingStyle(value: unknown): value is ExplainTeaching
 
 /** Validated user exploration reaction broadcast from an `avenlo_explain_widget` card. */
 export interface ExplainReactionEvent {
-  /** Session owning the explanation widget card. */
   readonly sessionId: SessionId
-  /** Tool call identifier of the explanation widget. */
   readonly callId: string
-  /** Optional normalized widget card title. */
   readonly title?: string
-  /** Semantic reaction kind (`'explored' | 'aha' | 'confused'`). */
   readonly kind: ExplainReactionKind
-  /** Sanitized short topic identifier (`1..32` chars). */
   readonly topic: string
-  /** Optional sanitized reaction context (`<= 160` chars). */
   readonly detail?: string
-  /** Epoch millisecond timestamp when the parent card accepted the reaction. */
+  readonly outcome?: StudyReactionOutcome
+  readonly errorTag?: string
+  readonly conceptId?: string
+  readonly escapeHatch?: boolean
+  readonly sourceRef?: StudySourceRef
   readonly timestamp: number
 }
 
@@ -406,7 +409,7 @@ export function emitExplainReactionEvent(
   if (onReaction !== undefined) {
     onReaction(payload)
   } else if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(EXPLAIN_REACTION_WIRE_KIND, { detail: payload }))
+    window.dispatchEvent(new CustomEvent(AVENLO_EXPLAIN_REACTION_EVENT, { detail: payload }))
   }
 }
 
@@ -933,6 +936,11 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
           ...pickDefined({
             title: settledNameRef.current.length > 0 ? settledNameRef.current : undefined,
             detail: validated.detail,
+            outcome: validated.outcome,
+            errorTag: validated.errorTag,
+            conceptId: validated.conceptId,
+            escapeHatch: validated.escapeHatch,
+            sourceRef: validated.sourceRef,
           }),
         }
         emitExplainReactionEvent(reactionPayload, latestActionsRef.current.onReaction)

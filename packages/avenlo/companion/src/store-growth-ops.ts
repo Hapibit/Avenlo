@@ -1,6 +1,7 @@
 /** 搭子人设成长、首屏生命快照、氛围档位、生活指令与跨领域数据库刷新辅助。 */
 import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import { DEFAULT_STUDY_PEDAGOGY_MODE, isStudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { computeAmbientNow, type AmbientBodyInput, type AmbientLifeInput } from './ambient.ts'
 import {
@@ -30,7 +31,7 @@ import type {
   CompanionAmbientNow, CompanionLearningHighlight, CompanionLifeHeroSnapshot, CompanionLifeSchedulerStatus,
   CompanionRecentPetMoment, CompanionRelationshipSummary, CompanionTeachingStyle, CompanionVibePreset,
   CompanionVoiceCommitmentInput, GrowthId, MoodChange, MoodState, PersonaBaseline, PersonaRecord, PersonaUpdate,
-  SessionPosture, VitalsState,
+  SessionPosture, StudyPedagogyMode, VitalsState,
 } from './types.ts'
 
 /** 承诺首次兑现时一次性广播的载荷。 */
@@ -53,6 +54,16 @@ const VALID_TEACHING_STYLES: ReadonlySet<string> = new Set([
 export function assertValidTeachingStyle(style: CompanionTeachingStyle): void {
   if (!VALID_TEACHING_STYLES.has(style)) {
     throw new Error('companion: invalid teaching style')
+  }
+}
+
+/**
+ * 校验伴学互动脚手架模式枚举值合法性，非法时抛出错误。
+ * @param mode - 待校验的伴学互动模式。
+ */
+export function assertValidStudyMode(mode: StudyPedagogyMode): void {
+  if (!isStudyPedagogyMode(mode)) {
+    throw /* plain-error: Validates studyMode enum before persisting companion life settings. */ new Error('companion: invalid study mode')
   }
 }
 
@@ -154,6 +165,9 @@ export function buildLifeHeroSnapshot(params: {
   })
   const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
   const teachingStyle = settings.teachingStyle ?? 'balanced'
+  const studyMode: StudyPedagogyMode = isStudyPedagogyMode(settings.studyMode)
+    ? settings.studyMode
+    : DEFAULT_STUDY_PEDAGOGY_MODE
   const highlights = params.learningHighlights.map(cloneLearningHighlight)
   const { latestDiary, diaryCount } = params.life.latestDiarySummary()
   const lifeSchedulerStatus = params.schedulerStatusOverride ?? params.schedulerStatusReader?.(safeNow)
@@ -173,6 +187,7 @@ export function buildLifeHeroSnapshot(params: {
     diaryHour: settings.diaryHour,
     vibePreset: params.vibePreset ?? 'normal-buddy',
     teachingStyle,
+    studyMode,
     diaryCount,
     bodyEnabled: params.body.enabled(),
     moodEnabled: settings.moodEnabled,

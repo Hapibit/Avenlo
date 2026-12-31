@@ -2,13 +2,8 @@
 import { createPetPlayer, type PetPlayerReceipt } from '@deepseek-ai/dsh-client-ui-avenlo-pet/src/client/player.ts'
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type {
-  PetDesktopEvent,
-  PetDesktopLayout,
-  PetRendererApi,
-  PetRendererIdentity,
-  PetTodoItem,
-  PetTodoRequest,
-  PetWorkSessionItem,
+  PetDesktopEvent, PetDesktopLayout, PetRendererApi, PetRendererIdentity,
+  PetTodoItem, PetTodoRequest, PetWorkSessionItem,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { chooseEvent, chooseNext, chooseSleep, modulateSchedulerConfig } from '@deepseek-ai/dsh-client-ui-avenlo-pet/src/client/schedule.ts'
 import { createPetActionChoreographer } from './pet-action-choreography.ts'
@@ -30,39 +25,19 @@ import { bindPetDocumentInteractions, type PetDocumentInteractionHooks } from '.
 import { createPetLayoutController } from './pet-document-layout.ts'
 import { createPetProtocolHandler } from './pet-document-protocol.ts'
 import {
-  CHAT_AFFECT_GRACE_MS,
-  clamp,
-  clearShapeSpeechVisuals,
-  createInitialPetDocumentState,
-  createLocalCommand,
-  el,
-  findActionMeta,
-  findPreferredClip,
-  PET_LABELS,
-  pickDefined,
-  reasonCode,
-  runPetClientBestEffort,
-  selectWorkAction,
-  setShapeFacing,
-  type PetDocumentOptions,
-  type Shape,
-  type WorkState,
+  CHAT_AFFECT_GRACE_MS, clamp, clearShapeSpeechVisuals, createInitialPetDocumentState, createLocalCommand, el,
+  findActionMeta, findPreferredClip, PET_LABELS, pickDefined, reasonCode, runPetClientBestEffort,
+  selectWorkAction, setShapeFacing, type PetDocumentOptions, type Shape, type WorkState,
 } from './pet-document-types.ts'
 import {
-  buildAntiRepeatSchedulerPool,
-  computeAdaptiveDwellMs,
-  createPetDocumentMotionHost,
-  createSpeakingWatchdog,
-  createViewportMoveBridge,
-  pruneFailedLocals,
-  resolveSulkingFacing,
-  syncPetLivingRigState,
+  buildAntiRepeatSchedulerPool, computeAdaptiveDwellMs, createPetDocumentMotionHost, createSpeakingWatchdog,
+  createViewportMoveBridge, pruneFailedLocals, resolveSulkingFacing, syncPetLivingRigState,
 } from './pet-motion/document-wiring.ts'
+import { createCursorScreenPointReader } from './pet-motion/drag-guard.ts'
 
 export type { PetDocumentOptions } from './pet-document-types.ts'
 
-type TimeoutKey = 'lastChatAffectTimer' | 'lastExplainReactionTimer' | 'noticeThinkTimer'
-  | 'cursorStillnessTimer' | 'chatAffectGraceTimer' | 'whisperTimer' | 'tailRushTimer'
+type TimeoutKey = 'lastChatAffectTimer' | 'lastExplainReactionTimer' | 'noticeThinkTimer' | 'cursorStillnessTimer' | 'chatAffectGraceTimer' | 'whisperTimer' | 'tailRushTimer'
 
 /**
  * 环境动画调度被瞬态占用（聊天框/菜单/通话/工作/宿主动作/移动）打断后的重试间隔。
@@ -114,15 +89,11 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     }
   }
   const clearAffectAndGazeTimers = (): void => {
-    clearChatAffectGrace()
-    clearTimer('lastChatAffectTimer')
-    clearTimer('lastExplainReactionTimer')
-    clearTimer('noticeThinkTimer')
-    clearTimer('cursorStillnessTimer')
+    clearChatAffectGrace(); clearTimer('lastChatAffectTimer'); clearTimer('lastExplainReactionTimer')
+    clearTimer('noticeThinkTimer'); clearTimer('cursorStillnessTimer')
     state.lastChatAffectMood = undefined; state.lastExplainReaction = undefined
     state.listeningRigActive = false; state.noticeThinkActive = false
-    livingRig.setCursorTarget(0, 0)
-    stageFx.setGazeHighlight(null)
+    livingRig.setCursorTarget(0, 0); stageFx.setGazeHighlight(null)
   }
   const clearTailRush = (shape?: Shape): void => {
     clearTimer('tailRushTimer')
@@ -350,7 +321,12 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     isCallRequested: () => state.callRequested,
     syncDockQuickButtons,
     requestInputSync: () => { hooks.requestInputSync() },
-    onMenuClosedResume: () => { if (state.current?.sleep === 'awake') armNext(state.current) },
+    onMenuClosedResume: () => {
+      const current = state.current
+      if (current === undefined || current.disposed || current.sleep !== 'awake'
+        || current.appearance.generation !== state.generation) return
+      armNext(current)
+    },
     report: (event) => { report(event) },
     onToggleSleep: () => { hooks.menuToggleSleep() },
     onRequestWhisper: (boundGeneration, meme) => {
@@ -444,10 +420,16 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   )
 
   const scheduleNext = (shape: Shape): void => {
-    if (shape.disposed || shape !== state.current || shape.sleep !== 'awake') return
+    if (shape.disposed || shape !== state.current || shape.appearance.generation !== state.generation || shape.sleep !== 'awake') return
     if (shape.callSpeaking || shape.work.state !== 'idle' || shape.commands.size > 0
       || (shape.ambient !== undefined && !shape.ambientIdle)
       || shape.motion !== undefined || dom.menu.open || !dom.composer.hidden) {
+      if ((dom.menu.open || !dom.composer.hidden)
+        && shape.ambient === undefined && shape.commands.size === 0
+        && shape.motion === undefined && shape.work.state === 'idle' && !shape.callSpeaking) {
+        enterDwell(shape)
+        return
+      }
       // 瞬态占用期间只顺延重试，不丢弃调度链；空闲视频加载中则由播放回执续期。
       if (shape.ambientIdle !== 'loading') armNext(shape, AMBIENT_RETRY_MS)
       return
@@ -514,11 +496,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const applyAffectReaction = (
-    shape: Shape,
-    reaction: PetAffectReaction,
-    originX = 0,
-    originY = 0,
-    reactionOptions?: { readonly skipClip?: boolean },
+    shape: Shape, reaction: PetAffectReaction, originX = 0, originY = 0, reactionOptions?: { readonly skipClip?: boolean },
   ): boolean => {
     if (reaction.heartPulse) heartPulse.spawn(originX, originY)
     const forceUpsetBubble = reaction.triggerTailSlapFx === true || reaction.state.phase === 'warn'
@@ -578,6 +556,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     shape.timer = setTimeout(() => { shape.timer = undefined; scheduleNext(shape) }, delayMs ?? computeDwellMs(shape))
   }
   const enterDwell = (shape: Shape): void => {
+    if (shape.disposed || shape !== state.current || shape.appearance.generation !== state.generation) return
     if (shape.ambient === undefined && shape.commands.size === 0 && shape.motion === undefined) {
       const idle = shape.appearance.catalog.actions.find(action => action.pool === 'idle' && !shape.failedLocals.has(action.name))
       if (idle !== undefined) playLocal(shape, idle, true)
@@ -681,6 +660,15 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       syncFacingWithPrimarySide(shape); reportSulkingIfEntered(shape); syncLivingRigState()
     } else if (command.name === '超大伸懒腰') {
       affect.completeGroggyStretch(); syncLivingRigState()
+    }
+    if ((dom.menu.open || !dom.composer.hidden) && command.status === 'ended' && shape.sleep === 'awake'
+      && shape.work.state === 'idle' && !shape.callSpeaking && shape.commands.size === 0
+      && shape.motion === undefined && shape.ambient === undefined) {
+      state.pendingFollowUpAction = undefined
+      if (shape.flipFacingOnEnd) { shape.flipFacingOnEnd = false; setShapeFacing(shape, shape.facing === 'left' ? 'right' : 'left') }
+      if (shape === state.current) syncLivingRigState()
+      enterDwell(shape)
+      return
     }
     if (state.pendingFollowUpAction !== undefined && shape.sleep === 'awake' && command.status === 'ended') {
       const nextName = state.pendingFollowUpAction; state.pendingFollowUpAction = undefined
@@ -801,6 +789,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     stopAmbient(shape); resumeWork(shape)
   }
 
+  const cursorPointReader = createCursorScreenPointReader(api)
   const motionRunner = createPetMotionRunner<Shape>(createPetDocumentMotionHost({
     view, container, body: dom.body, state, layoutCtrl, moveBridge,
     syncLivingRigState: () => { syncLivingRigState() },
@@ -816,7 +805,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     onBounceSound: () => { audioCtrl.playTactileSound('bounce') },
     setSlingshotLine: (inputLine) => { stageFx.setSlingshotLine(inputLine) },
     requestInputSync: () => { hooks.requestInputSync() },
-  }))
+  }), cursorPointReader === undefined ? undefined : { getCursorScreenPoint: cursorPointReader })
 
   const statusObserver = typeof view.ResizeObserver === 'function'
     ? new view.ResizeObserver(() => { hooks.requestInputSync() }) : undefined
@@ -879,10 +868,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     else delete dom.status.dataset.bubblePaused
     if (!activeSpeaking) state.lastSpeechLevel = 0
     else if (level !== undefined && Number.isFinite(level)) state.lastSpeechLevel = clamp(level, 0, 1)
-    const effectiveLevel = !activeSpeaking
-      ? 0
-      : level !== undefined && Number.isFinite(level)
-        ? clamp(level, 0, 1)
+    const effectiveLevel = !activeSpeaking ? 0
+      : level !== undefined && Number.isFinite(level) ? clamp(level, 0, 1)
         : (state.lastSpeechLevel > 0 ? state.lastSpeechLevel : 0.24)
     const metrics = layoutCtrl.getAnchorMetrics()
     livingRig.setSpeechLevel(effectiveLevel, activeSpeaking)

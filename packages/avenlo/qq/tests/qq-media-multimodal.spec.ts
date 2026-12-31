@@ -82,15 +82,32 @@ describe('media-guard SSRF and FFmpeg isolation', () => {
 
   it('rejects non-443 ports, strips sensitive headers on cross-origin redirect, and enforces total timeout', async () => {
     await expect(
-      safeFetchMediaBuffer('https://b23.tv:8443/x', {
+      safeFetchMediaBuffer('https://gchat.qpic.cn:8443/x', {
         maxBytes: 1024,
         resolveHostIps: async () => ['1.1.1.1'],
         fetchImpl: async () => new Response('ok'),
       }),
     ).rejects.toThrow(/non-443/)
 
+    for (const removedUrl of [
+      'https://b23.tv/start',
+      'https://www.bilibili.com/video/BV1xx',
+      'https://upos-sz-mirrorcos.bilivideo.com/v.mp4',
+      'https://www.douyin.com/video/123',
+      'https://v5.douyinvod.com/v.mp4',
+    ]) {
+      await expect(
+        safeFetchMediaBuffer(removedUrl, {
+          maxBytes: 1024,
+          resolveHostIps: async () => ['1.1.1.1'],
+          fetchImpl: async () => new Response('blocked'),
+        }),
+        removedUrl,
+      ).rejects.toThrow(/Blocked untrusted media host/)
+    }
+
     const seenHeaders: Array<Record<string, string>> = []
-    const fetched = await safeFetchMediaBuffer('https://b23.tv/start', {
+    const fetched = await safeFetchMediaBuffer('https://gchat.qpic.cn/start', {
       maxBytes: 1024,
       headers: {
         Authorization: 'Bearer secret-token',
@@ -102,8 +119,8 @@ describe('media-guard SSRF and FFmpeg isolation', () => {
       fetchImpl: async (url, init) => {
         const hdrs = (init?.headers ?? {}) as Record<string, string>
         seenHeaders.push(hdrs)
-        if (urlOf(url).includes('b23.tv')) {
-          return new Response(null, { status: 302, headers: { location: 'https://www.bilibili.com/ok' } })
+        if (urlOf(url).includes('gchat.qpic.cn')) {
+          return new Response(null, { status: 302, headers: { location: 'https://multimedia.nt.qq.com.cn/ok' } })
         }
         return new Response('done', { status: 200, headers: { 'content-type': 'text/plain' } })
       },
@@ -116,7 +133,7 @@ describe('media-guard SSRF and FFmpeg isolation', () => {
     expect(seenHeaders[1]?.['X-Keep']).toBe('yes')
 
     await expect(
-      safeFetchMediaBuffer('https://www.bilibili.com/slow', {
+      safeFetchMediaBuffer('https://c2cpicdw.qpic.cn/slow', {
         maxBytes: 1024,
         timeoutMs: 40,
         resolveHostIps: async () => ['1.1.1.1'],

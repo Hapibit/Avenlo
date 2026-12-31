@@ -35,7 +35,6 @@ export function QqBehaviorSection(props: QqBehaviorSectionProps): React.JSX.Elem
   const handleAllowStrangerChange = useCallback((allowStrangerPrivate: boolean) => { onPatch({ allowStrangerPrivate }) }, [onPatch])
   const handleGroupModeChange = useCallback((groupReplyMode: QqGroupReplyMode) => { onPatch({ groupReplyMode }) }, [onPatch])
   const handlePokeBackChange = useCallback((pokeBackEnabled: boolean) => { onPatch({ pokeBackEnabled }) }, [onPatch])
-  const handleBiliShareChange = useCallback((biliShareToOwnerEnabled: boolean) => { onPatch({ biliShareToOwnerEnabled }) }, [onPatch])
   const handleBubbleHumanizeChange = useCallback((bubbleHumanizeEnabled: boolean) => { onPatch({ bubbleHumanizeEnabled }) }, [onPatch])
 
   return (
@@ -89,15 +88,6 @@ export function QqBehaviorSection(props: QqBehaviorSectionProps): React.JSX.Elem
               checked={!disconnected && draft.pokeBackEnabled}
               disabled={controlsDisabled}
               onChange={handlePokeBackChange}
-            />
-          </div>
-          <div className={qqCss.switchRow}>
-            <span className={qqCss.switchLabel}>{copy.biliShareToOwnerCheck}</span>
-            <Switch
-              label={copy.biliShareToOwnerCheck}
-              checked={!disconnected && draft.biliShareToOwnerEnabled}
-              disabled={controlsDisabled}
-              onChange={handleBiliShareChange}
             />
           </div>
           <div className={qqCss.switchRow}>

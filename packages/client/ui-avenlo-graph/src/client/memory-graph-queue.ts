@@ -12,6 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-graph/types'
 import { isEdgeKind, parseGraph, type GraphFile } from './graph.ts'
 import { zh } from './locales.ts'
+import { projectMemoryRecordStudyFields } from './memory-projection-client.ts'
 import type { GraphSessionStore } from './session-store.ts'
 import { reportOptionalGraphError } from './session-store-helpers.ts'
 
@@ -181,6 +182,7 @@ export function normalizeMemoryRecordsToDtos(rawRecords: unknown, nowMs: number 
     const source = isNonArrayRecord(raw.source) ? raw.source : undefined
     const sourceLabel = cleanString(raw.sourceLabel) ?? cleanString(source?.detail)
     const relations = normalizeRelations(raw)
+    const studyFields = projectMemoryRecordStudyFields(raw, nowMs)
     entries.push({
       id,
       text,
@@ -192,6 +194,7 @@ export function normalizeMemoryRecordsToDtos(rawRecords: unknown, nowMs: number 
       ...(relations === undefined ? {} : { relations }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
       ...(sourceLabel === undefined ? {} : { sourceLabel }),
+      ...studyFields,
     })
   }
   return entries

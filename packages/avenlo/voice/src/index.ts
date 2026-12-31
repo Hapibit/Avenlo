@@ -64,6 +64,29 @@ import {
 import { disposeWindowsLocalSpeechHost, synthesizeWindowsLocalSpeech } from './local-sapi-tts.js'
 import { cleanSpokenBroadcastText, createReminderSpeech, scrubReminderSecrets } from './reminder-speech.js'
 import { briefErrorMessage, pickDefined, setBoundedMapEntry } from './host-utils.js'
+import {
+  buildFeynmanFollowupPrompt,
+  createStudyVoiceBridge,
+  formatSpokenStudyQuestion,
+  type SpeakStudyQuestionResult,
+  type StudyVoiceBridge,
+  type StudyVoiceBridgeDeps,
+  type StudyVoicePromptItem,
+  type TranscribeFeynmanOptions,
+  type TranscribeFeynmanResult,
+} from './study-feynman-bridge.js'
+
+export {
+  buildFeynmanFollowupPrompt,
+  createStudyVoiceBridge,
+  formatSpokenStudyQuestion,
+  type SpeakStudyQuestionResult,
+  type StudyVoiceBridge,
+  type StudyVoiceBridgeDeps,
+  type StudyVoicePromptItem,
+  type TranscribeFeynmanOptions,
+  type TranscribeFeynmanResult,
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -117,6 +140,8 @@ declare module '@deepseek-ai/cordis' {
        */
       transcribe(pcm16: Buffer, signal: AbortSignal): Promise<string>
     }
+    /** 只读语音费曼微复测桥接服务（避让实时通话，复用单次 TTS 与单句 ASR）。 */
+    avenloStudyVoice: StudyVoiceBridge
   }
 }
 
@@ -498,7 +523,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       activeReminderAborts.delete(reminderAbort)
     }
   }
-  ctx.provide('avenloReminderSpeech', {
+  const reminderSpeech = {
     async synthesize(text: string, signal: AbortSignal): Promise<Buffer> {
       const chunks: Buffer[] = []
       for await (const chunk of executeReminderPipeline(text, signal, false)) chunks.push(chunk)
@@ -507,7 +532,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     synthesizeStream(text: string, signal: AbortSignal): AsyncIterable<Buffer> {
       return executeReminderPipeline(text, signal, true)
     },
-  })
+  }
+  ctx.provide('avenloReminderSpeech', reminderSpeech)
   const sessionSpeech: AliyunSessionVoiceProviderOptions = {
     resolveConfig: async () => {
       const config = await resolveAliyunConfigFor(ctx)
@@ -661,14 +687,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       },
     },
   )
-  ctx.provide('avenloVoicePresence', {
+  const voicePresence = {
     hasActiveCall: (sessionId?: string) => registry.hasActiveCall(sessionId),
     activeCallCount: () => registry.activeCallCount(),
     verifiedAsrTextForMessage: (sessionId: string, messageId: string) =>
       registry.verifiedAsrTextForMessage(sessionId, messageId),
     currentSkydiveInstruction: (sessionId: string, messageId: string) =>
       registry.currentSkydiveInstruction(sessionId, messageId),
-  })
+  }
+  ctx.provide('avenloVoicePresence', voicePresence)
   // KV-Cache static tool freeze: register avenlo_voice_hangup synchronously at chat/super-agent root
   // session creation (never in standard, never mutating tools mid-session on dial/hangup).
   const installedHangupTools = new Map<Agent, () => void>()
@@ -699,7 +726,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     for (const dispose of installedHangupTools.values()) dispose()
     installedHangupTools.clear()
   }, 'avenlo-voice: static hangup tools')
-  ctx.provide('avenloVoiceAsr', createSingleUtteranceAsrService(ctx))
+  const voiceAsr = createSingleUtteranceAsrService(ctx)
+  ctx.provide('avenloVoiceAsr', voiceAsr)
+  ctx.provide('avenloStudyVoice', createStudyVoiceBridge({
+    voicePresence,
+    reminderSpeech,
+    voiceAsr,
+    isSilent: () => isCompanionSilent(ctx),
+    logger: ctx.logger,
+  }))
   ctx.on('avenlo/panic-silent', (silent) => {
     if (silent) {
       abortActiveReminders()

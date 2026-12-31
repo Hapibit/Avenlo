@@ -190,36 +190,92 @@ describe('Blob-backed double video pet player', () => {
     player.dispose()
   })
 
-  it('stops after one failed idle recovery and releases resources without false receipts', async () => {
+  it('backs off idle recovery exponentially (1s -> 3s -> 10s -> 30s) past 5 stalls without permanently giving up', async () => {
     const { player, front, back, receipts } = await initialized()
+    // Initial appearance commit (1), immediate retry on started idle failure (2)
     back.emit('error')
     expect(front.src).not.toBe('')
-    front.emit('error')
-    vi.advanceTimersByTime(1000)
     expect(createObjectURL).toHaveBeenCalledTimes(2)
-    expect(vi.getTimerCount()).toBe(0)
+
+    // Subsequent failures enter bounded backoff: 1s -> 3s -> 10s -> 30s -> 30s -> 30s (never permanent cutoff)
+    const steps: readonly [Video, number][] = [
+      [front, 1_000],
+      [back, 3_000],
+      [front, 10_000],
+      [back, 30_000],
+      [front, 30_000],
+      [back, 30_000],
+    ]
+    let expectedUrls = 2
+    for (const [failing, delayMs] of steps) {
+      failing.emit('error')
+      expect(createObjectURL).toHaveBeenCalledTimes(expectedUrls)
+      vi.advanceTimersByTime(delayMs - 1)
+      expect(createObjectURL).toHaveBeenCalledTimes(expectedUrls)
+      vi.advanceTimersByTime(1)
+      expectedUrls += 1
+      expect(createObjectURL).toHaveBeenCalledTimes(expectedUrls)
+    }
+
     expect(receipts).toEqual([])
     player.dispose()
-    expect(revokeObjectURL).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(revokeObjectURL).toHaveBeenCalledTimes(expectedUrls)
   })
 
-  it('reports a bounded idle recovery failure separately from action receipts', async () => {
-    const front = new Video()
-    const back = new Video()
-    const diagnostics: unknown[] = []
-    const receipts: PetPlayerReceipt[] = []
-    const player = createPetPlayer({ front, back, rendererGeneration: 1, loadTimeoutMs: 100,
-      onReceipt: receipt => receipts.push(receipt), onDiagnostic: diagnostic => diagnostics.push(diagnostic) })
-    const pending = player.setAppearance(appearance())
-    await ready(back)
-    await pending
-    back.emit('error')
-    front.emit('error')
-    vi.advanceTimersByTime(1000)
-    expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
-    expect(receipts).toEqual([])
-    expect(createObjectURL).toHaveBeenCalledTimes(2)
-    player.dispose()
+  it('emits onDiagnostic once per failure streak and resets backoff immediately when document becomes visible', async () => {
+    let visibility: DocumentVisibilityState = 'hidden'
+    const fakeDocument = new EventTarget()
+    Object.defineProperty(fakeDocument, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    })
+    const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      writable: true,
+      value: fakeDocument,
+    })
+    try {
+      const front = new Video()
+      const back = new Video()
+      const diagnostics: unknown[] = []
+      const receipts: PetPlayerReceipt[] = []
+      const player = createPetPlayer({ front, back, rendererGeneration: 1, loadTimeoutMs: 100,
+        onReceipt: receipt => receipts.push(receipt), onDiagnostic: diagnostic => diagnostics.push(diagnostic) })
+      const pending = player.setAppearance(appearance())
+      await ready(back)
+      await pending
+
+      // Immediate retry (2) -> failure enters 1s backoff & emits diagnostic once
+      back.emit('error')
+      front.emit('error')
+      expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+      expect(createObjectURL).toHaveBeenCalledTimes(2)
+
+      // Advance 1s -> attempt 3 fails -> enters 3s backoff without repeating diagnostic
+      vi.advanceTimersByTime(1_000)
+      back.emit('error')
+      expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+      expect(createObjectURL).toHaveBeenCalledTimes(3)
+
+      // Returning visible cancels the 3s wait, resets backoff counter, and retries immediately
+      visibility = 'visible'
+      fakeDocument.dispatchEvent(new Event('visibilitychange'))
+      expect(createObjectURL).toHaveBeenCalledTimes(4)
+      expect(receipts).toEqual([])
+
+      // If that visibility retry (on `back`, since `current` is undefined) also fails, backoff starts cleanly from 1s again (not 10s)
+      back.emit('error')
+      vi.advanceTimersByTime(1_000)
+      expect(createObjectURL).toHaveBeenCalledTimes(5)
+
+      player.dispose()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      if (previousDocument === undefined) Reflect.deleteProperty(globalThis, 'document')
+      else Object.defineProperty(globalThis, 'document', previousDocument)
+    }
   })
 
   it('waits for loadeddata, play fulfillment and a presented frame before playing', async () => {
@@ -639,7 +695,7 @@ describe('Blob-backed double video pet player', () => {
     player.dispose()
   })
 
-  it('caps deterministic mid-stream decode-error on started idle to 1 retry, emits onDiagnostic, and resets budget on non-idle or appearance commit', async () => {
+  it('backs off repeated mid-stream decode-error on started idle and resets streak after 5s healthy playback, non-idle command, or appearance commit', async () => {
     const front = new Video()
     const back = new Video()
     const diagnostics: unknown[] = []
@@ -660,7 +716,7 @@ describe('Blob-backed double video pet player', () => {
     await ready(back)
 
     const urlsBeforeFirstError = createObjectURL.mock.calls.length
-    // 1st mid-stream decode-error on started idle -> allows 1 recovery on `front`
+    // 1st mid-stream decode-error on started idle -> immediate recovery on `front`
     back.emit('error')
     expect(createObjectURL).toHaveBeenCalledTimes(urlsBeforeFirstError + 1)
     expect(front.src).not.toBe('')
@@ -668,15 +724,24 @@ describe('Blob-backed double video pet player', () => {
     await ready(front)
     expect(front.classes.has('is-front')).toBe(true)
 
-    // 2nd deterministic mid-stream decode-error on started idle -> budget exhausted, stops immediately and emits diagnostic
+    // 2nd mid-stream decode-error before 5s stability -> emits diagnostic once & schedules 1s backoff
     front.emit('error')
     expect(createObjectURL).toHaveBeenCalledTimes(urlsBeforeFirstError + 1)
-    expect(back.src).toBe('')
-    expect(front.src).toBe('')
     expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
-    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(1_000)
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsBeforeFirstError + 2)
+    await ready(back)
+    expect(back.classes.has('is-front')).toBe(true)
 
-    // Committing a non-idle command resets the recovery budget
+    // Sustaining healthy playback for 5s resets backoff streak so a later error gets an immediate recovery again
+    vi.advanceTimersByTime(5_000)
+    const urlsAfterStable = createObjectURL.mock.calls.length
+    back.emit('error')
+    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterStable + 1)
+    await ready(front)
+    expect(diagnostics).toHaveLength(1)
+
+    // Committing a non-idle command also resets the recovery streak
     expect(player.play(command('c2'))).toEqual({ accepted: true })
     await ready(back)
     back.emit('ended')
@@ -685,37 +750,21 @@ describe('Blob-backed double video pet player', () => {
     const urlsAfterActionReset = createObjectURL.mock.calls.length
     front.emit('error')
     expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterActionReset + 1)
-    expect(back.src).not.toBe('')
     await ready(back)
     expect(diagnostics).toHaveLength(1)
 
-    back.emit('error')
-    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterActionReset + 1)
-    expect(front.src).toBe('')
-    expect(diagnostics).toEqual([
-      { stage: 'idle-recovery', reason: 'decode-error' },
-      { stage: 'idle-recovery', reason: 'decode-error' },
-    ])
-
-    // Committing a new appearance also resets the recovery budget
+    // Committing a new appearance also resets the recovery streak
     const secondAppearance = player.setAppearance(appearance('v2', 2))
-    await ready(back)
+    await ready(front)
     await secondAppearance
     const urlsAfterAppearanceReset = createObjectURL.mock.calls.length
-    back.emit('error')
-    expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterAppearanceReset + 1)
-    expect(front.src).not.toBe('')
-    await ready(front)
-    expect(diagnostics).toHaveLength(2)
-
     front.emit('error')
     expect(createObjectURL).toHaveBeenCalledTimes(urlsAfterAppearanceReset + 1)
-    expect(back.src).toBe('')
-    expect(front.src).toBe('')
-    expect(diagnostics).toHaveLength(3)
+    await ready(back)
+    expect(diagnostics).toHaveLength(1)
     expect(receipts.filter(r => r.status === 'failed')).toEqual([])
-    expect(vi.getTimerCount()).toBe(0)
     player.dispose()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 
@@ -732,38 +781,47 @@ it('replaces a running local action with another local action and reports the ol
 })
 
 it('recovers a committed post-action internal idle once on decode-error instead of leaving both videos invisible', async () => {
-  const front = new Video()
-  const back = new Video()
-  const diagnostics: unknown[] = []
-  const receipts: PetPlayerReceipt[] = []
-  const player = createPetPlayer({
-    front, back, rendererGeneration: 1, loadTimeoutMs: 100,
-    onReceipt: receipt => receipts.push(receipt),
-    onDiagnostic: diagnostic => diagnostics.push(diagnostic),
-  })
-  const pending = player.setAppearance(appearance())
-  await ready(back)
-  await pending
+  vi.useFakeTimers()
+  try {
+    const front = new Video()
+    const back = new Video()
+    const diagnostics: unknown[] = []
+    const receipts: PetPlayerReceipt[] = []
+    const player = createPetPlayer({
+      front, back, rendererGeneration: 1, loadTimeoutMs: 100,
+      onReceipt: receipt => receipts.push(receipt),
+      onDiagnostic: diagnostic => diagnostics.push(diagnostic),
+    })
+    const pending = player.setAppearance(appearance())
+    await ready(back)
+    await pending
 
-  // Play a Host action, let it end, and commit the recovered internal idle (kind: 'idle', started: true) on `back`
-  expect(player.play(command('c1'))).toEqual({ accepted: true })
-  await ready(front)
-  front.emit('ended')
-  await ready(back)
-  expect(back.classes.has('is-front')).toBe(true)
-  expect(front.classes.has('is-front')).toBe(false)
+    // Play a Host action, let it end, and commit the recovered internal idle (kind: 'idle', started: true) on `back`
+    expect(player.play(command('c1'))).toEqual({ accepted: true })
+    await ready(front)
+    front.emit('ended')
+    await ready(back)
+    expect(back.classes.has('is-front')).toBe(true)
+    expect(front.classes.has('is-front')).toBe(false)
 
-  // Mid-playback decode error on the committed internal idle must attempt 1 bounded recovery on `front`
-  back.emit('error')
-  expect(front.src).not.toBe('')
-  expect(diagnostics).toEqual([])
-  await ready(front)
-  expect(front.classes.has('is-front')).toBe(true)
+    // Mid-playback decode error on the committed internal idle must attempt 1 bounded recovery on `front`
+    back.emit('error')
+    expect(front.src).not.toBe('')
+    expect(diagnostics).toEqual([])
+    await ready(front)
+    expect(front.classes.has('is-front')).toBe(true)
 
-  // A second mid-playback decode error on the already-recovered started idle must NOT loop again; it stops and emits diagnostic.
-  front.emit('error')
-  expect(back.src).toBe('')
-  expect(front.src).toBe('')
-  expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
-  player.dispose()
+    // A second mid-playback decode error before 5s stability emits diagnostic and schedules a 1s backoff retry.
+    front.emit('error')
+    expect(back.src).toBe('')
+    expect(front.src).toBe('')
+    expect(diagnostics).toEqual([{ stage: 'idle-recovery', reason: 'decode-error' }])
+    vi.advanceTimersByTime(1_000)
+    expect(back.src).not.toBe('')
+    await ready(back)
+    expect(back.classes.has('is-front')).toBe(true)
+    player.dispose()
+  } finally {
+    vi.useRealTimers()
+  }
 })

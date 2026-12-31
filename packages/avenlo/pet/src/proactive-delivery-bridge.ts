@@ -97,6 +97,7 @@ const DAILY_EVENT_CATEGORIES = new Set([
   'daily-first-open',
   'next-day-digest',
   'next-day-continuation',
+  'study-review',
 ])
 const DEFAULT_EVENT_BUCKET_MS = 10 * 60_000
 

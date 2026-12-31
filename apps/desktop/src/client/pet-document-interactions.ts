@@ -342,12 +342,9 @@ function bindPointerDragAndTactileHandlers({ host, boundGeneration, session, act
         ))
         const vp = layoutCtrl.geometry.viewport
         const cx = Math.max(0, area.x - vp.x), cy = Math.max(0, area.y - vp.y)
+        const w = Math.min(vp.width, area.x + area.width - vp.x) - cx, h = Math.min(vp.height, area.y + area.height - vp.y) - cy
         state.scorePopup = mountScorePopup({
-          x: event.clientX, y: event.clientY, score, speed, size: box.width,
-          clamp: {
-            x: cx, y: cy, width: Math.min(vp.width, area.x + area.width - vp.x) - cx,
-            height: Math.min(vp.height, area.y + area.height - vp.y) - cy,
-          },
+          x: event.clientX, y: event.clientY, score, speed, size: box.width, clamp: { x: cx, y: cy, width: w, height: h },
           onClose: () => { state.scorePopup = undefined; hooks.requestInputSync() },
         })
         console.log(`[avenlo-pet] catch score=${score} speed=${Math.round(speed)} size=${Math.round(box.width)}`)
@@ -509,11 +506,10 @@ function bindPointerDragAndTactileHandlers({ host, boundGeneration, session, act
     }
     const isGentleHeadPat = !affect.isUpset() && relY >= 0 && relY <= 0.34 && state.awakeClickTimes.length < 3
     if (isGentleHeadPat) audioCtrl.playTactileSound('pat')
-    const headClip = isGentleHeadPat && hasRichAffectClips
-      ? tactileReactions.chooseHeadStrokeClip(
-        shape.appearance.catalog.actions, ['点击回应-害羞惊讶', '点击回应-开心跃动'],
-        choreography.recentNames(), shape.failedLocals, shape.facing,
-      ) : undefined
+    const headClip = isGentleHeadPat && hasRichAffectClips ? tactileReactions.chooseHeadStrokeClip(
+      shape.appearance.catalog.actions, ['点击回应-害羞惊讶', '点击回应-开心跃动'],
+      choreography.recentNames(), shape.failedLocals, shape.facing,
+    ) : undefined
     if (headClip) host.playLocal(shape, headClip, false)
     else playFallbackClick(shape)
     const tactileContext = {
@@ -539,6 +535,9 @@ function bindPointerDragAndTactileHandlers({ host, boundGeneration, session, act
     }
   })
 }
+
+/** Casual `换动作` button excludes event/error/bankrupt/screen-smash clips. */
+const NEGATIVE_DOCK_ACTION_RE = /破产|分文不剩|拍打屏幕|碎屏|错误|崩溃|生气|发火|死/u
 
 function bindDockFeedAndVoiceHandlers({ host, boundGeneration, session, actions }: InteractionContext): void {
   const {
@@ -691,10 +690,10 @@ function bindDockFeedAndVoiceHandlers({ host, boundGeneration, session, actions 
     const shape = state.current
     if (!valid() || shape?.appearance.generation !== boundGeneration || shape.sleep !== 'awake') return
     audioCtrl.unlockAudioOnGesture()
-    const stationary = shape.appearance.catalog.actions.filter(
-      a => a.role === 'action' && a.pool !== 'sleep' && a.pool !== 'drag'
-        && a.pool !== 'move' && a.pool !== 'turn' && !shape.failedLocals.has(a.name),
-    )
+    const stationary = shape.appearance.catalog.actions.filter(a => (
+      a.role === 'action' && a.pool !== 'sleep' && a.pool !== 'drag' && a.pool !== 'move'
+      && a.pool !== 'turn' && a.pool !== 'event' && !NEGATIVE_DOCK_ACTION_RE.test(a.name) && !shape.failedLocals.has(a.name)
+    ))
     const mirrorSafe = stationary.filter(a => shape.facing === 'left' || a.noMirror !== true)
     const candidates = mirrorSafe.length > 0 ? mirrorSafe : stationary
     if (candidates.length === 0) return
@@ -888,7 +887,7 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     feedTrayOpenedByHoverAt: Number.NEGATIVE_INFINITY,
     feedTrayTimer: undefined, pttHoldTimer: undefined, pttActive: false, pttPointerId: undefined,
     suppressNextCallClick: false, headStrokeAccumPx: 0, headStrokeLastX: undefined, headStrokeLastAt: 0,
-    headStrokeMidCueFired: false, lastHeadSootheUiAt: Number.NEGATIVE_INFINITY, keyboardFocus: true,
+    headStrokeMidCueFired: false, lastHeadSootheUiAt: Number.NEGATIVE_INFINITY, keyboardFocus: false,
     composing: false, dockTimer: undefined, dragPointer: undefined, lastApproachPulseAt: Number.NEGATIVE_INFINITY,
   }
 
@@ -989,12 +988,14 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
         closeFeedTray(); dom.dock.classList.remove('is-visible'); syncInput()
       }, 2000)
     }
-    const dragging = dragMotion() !== undefined
+    const dragging = dragMotion()?.dragging === true
     if (dragging && !dom.menu.open && dom.composer.hidden && state.todoPanel === undefined && state.historyPanel === undefined) {
       host.native(api.input(boundGeneration, { interactive: true, dragging: true, menuOpen: false }), boundGeneration); return
     }
     layoutCtrl.layoutStatus()
-    const { rects, body: bodyRect } = layoutCtrl.collectInputHitRegions({ holdDock, isExternalDragging: dropCtrl.isExternalDragging() })
+    const { rects, body: bodyRect } = layoutCtrl.collectInputHitRegions({
+      holdDock, isExternalDragging: dropCtrl.isExternalDragging(), skipBodyMeasure: dragMotion() !== undefined,
+    })
     const pttCapturing = session.pttActive || session.pttHoldTimer !== undefined || state.chipPttCapturing
     const inputPromise = api.input(boundGeneration, pickDefined({
       interactive: session.interactive || dropCtrl.isExternalDragging() || pttCapturing, dragging, menuOpen: dom.menu.open,

@@ -5,7 +5,7 @@ import type { AttentionEscalation } from './attention-arbiter.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { pickDefined } from './shared.ts'
 import type { CompanionStore } from './store.ts'
-import type { CompanionUserRhythmSummary } from './types.ts'
+import type { CompanionLearningAnchorInput, CompanionUserRhythmSummary } from './types.ts'
 import type { UserRhythmStore } from './user-rhythm-store.ts'
 
 export function recordLearningSignalOp(input: {
@@ -18,7 +18,7 @@ export function recordLearningSignalOp(input: {
   readonly topic: string
   readonly title: string | undefined
   readonly detail: string | undefined
-}): { recorded: boolean } {
+} & CompanionLearningAnchorInput): { recorded: boolean } {
   const trimmedSession = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
   if (!trimmedSession) return { recorded: false }
   try {
@@ -29,7 +29,15 @@ export function recordLearningSignalOp(input: {
     return { recorded: false }
   }
   const stored = input.store.recordLearningSignal(SessionId(trimmedSession), {
-    kind: input.kind, topic: input.topic, ...pickDefined({ title: input.title, detail: input.detail }),
+    kind: input.kind,
+    topic: input.topic,
+    ...pickDefined({
+      title: input.title,
+      detail: input.detail,
+      graphFilePath: input.graphFilePath,
+      sourceDoc: input.sourceDoc,
+      sourceRef: input.sourceRef,
+    }),
   })
   if (stored !== undefined) {
     input.publish()

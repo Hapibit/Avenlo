@@ -237,6 +237,8 @@ describe('installer preparation preserves application dependencies', () => {
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
       '**/node_modules/@deepseek-ai/dsh-avenlo-memory/assets/local-onnx-embed-worker.mjs',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-observation/lib/types/**/*',
+      '**/node_modules/silk-wasm/lib/**/*.wasm',
       '**/node_modules/@trycua/cua-driver/**/*',
       '**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*',
     ]))
@@ -302,6 +304,8 @@ describe('installer preparation preserves application dependencies', () => {
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/lib/index-worker.js',
       '**/node_modules/@deepseek-ai/dsh-avenlo-knowledge/assets/local-pdf-ocr.mjs',
       '**/node_modules/@deepseek-ai/dsh-avenlo-memory/assets/local-onnx-embed-worker.mjs',
+      '**/node_modules/@deepseek-ai/dsh-avenlo-observation/lib/types/**/*',
+      '**/node_modules/silk-wasm/lib/**/*.wasm',
     ]))
   })
 })

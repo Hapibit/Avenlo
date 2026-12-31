@@ -104,10 +104,8 @@ describe('PetProactiveSection desktop interaction & organizer warehouse settings
         expect(warehouseInput.value).toBe('D:\\MyWarehouse')
       })
 
-      expect(syncEvents).toContainEqual(expect.objectContaining({ desktopWatchEnabled: true }))
-      expect(syncEvents).toContainEqual(expect.objectContaining({ edgePeekEnabled: true }))
-      expect(syncEvents).toContainEqual(expect.objectContaining({ windowSupervisorEnabled: true }))
-      expect(syncEvents).toContainEqual(expect.objectContaining({ warehouseDir: 'D:\\MyWarehouse' }))
+      // Settings persist directly via setProactiveSettings without emitting the retired CustomEvent dual-write.
+      expect(syncEvents).toEqual([])
     } finally {
       window.removeEventListener('avenlo:proactive-settings-sync', onSync)
     }

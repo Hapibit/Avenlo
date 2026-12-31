@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ObservationCaptureStore } from './capture-store.ts'
-import type { ObservationConsentManager } from './consent.ts'
+import { classifyObservationRisk, type ObservationConsentManager } from './consent.ts'
 import { parseScreenScope } from './screen-target.ts'
 import { fetchSkydiveElements, normalizeElementRole } from './skydive-elements.ts'
 import { resolveFastActionHardBudgetMs } from './skydive-fast-input.ts'
@@ -426,6 +426,7 @@ export async function runSkydiveNamedTarget(
     verifyBeforeSend?: () => Promise<VerifyBeforeSendResult>,
     verifyOnlyIfAsyncPrep = false,
     targetWindowHandle?: StableWindowHandle,
+    elementName?: string,
   ): Promise<SkydiveReflexKeyResult> => {
     if (isStopped()) return { handled: false, reason: 'control_stopped' }
     if ((action.kind === 'type_text' || action.kind === 'set_value') && isDangerousBrowserUriInput(action.text)) {
@@ -487,13 +488,28 @@ export async function runSkydiveNamedTarget(
       }
     }
     if (isStopped()) return { handled: false, reason: 'control_stopped' }
+    const fgWin = deps.getCaptureStore()?.getLastWindows(sessionId).find(w => w.isForeground === true)
+    const winTitle = targetWindowHandle?.lastTitle || fgWin?.title
+    const procName = targetWindowHandle?.processName || fgWin?.processName
+    const riskTier = classifyObservationRisk({
+      tier: 'control',
+      rawTarget: cap.targetLabel,
+      actionKind: action.kind,
+      ...(elementName !== undefined && elementName.length > 0 ? { elementName } : {}),
+      ...('keys' in action ? { keys: action.keys } : {}),
+      ...(winTitle ? { windowTitle: winTitle } : {}),
+      ...(procName ? { processName: procName } : {}),
+    }).rule.tier
+    if (riskTier !== 'R0' && riskTier !== 'R1') {
+      return mutatedOs ? failNonDelegable() : { handled: false, reason: 'r2_requires_transactional' }
+    }
     const wasMutated = mutatedOs
     mutatedOs = true
     const res = await deps.threePlane.fastInput.dispatchFast({
       requestId: randomUUID(), sessionId, leaseId: cap.leaseId, targetLabel: cap.targetLabel,
       targetIdentity: cap.target, ...(targetWindowHandle === undefined ? {} : { targetWindowHandle }),
       perceptionGeneration: cap.perceptionGeneration,
-      securityGeneration: cap.securityGeneration, action, riskTier: 'R0',
+      securityGeneration: cap.securityGeneration, action, riskTier,
       deadlineAt: performance.now() + resolveFastActionHardBudgetMs(action.kind), source: 'voice-reflex', requiresVerification: false,
     }, cap, { callerSignal: flowSignal })
     if (res.status === 'input_ack') {
@@ -586,6 +602,7 @@ export async function runSkydiveNamedTarget(
       verifyElementUnchanged,
       false,
       targetWindowHandle,
+      node.name,
     )
   }
 

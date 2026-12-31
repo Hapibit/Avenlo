@@ -522,6 +522,7 @@ export const PetProactiveSection = memo(function PetProactiveSection({
     },
   }), [])
 
+  const desktopOnlyDisabled = isWebCarrier === true
   return <>
     <div className={css.settingItem}>
       <div className={css.settingRow}>
@@ -680,7 +681,7 @@ export const PetProactiveSection = memo(function PetProactiveSection({
           label={t('voiceHotkeyLabel')}
           value={activeHotkey}
           options={hotkeyOptions}
-          disabled={!ready}
+          disabled={!ready || desktopOnlyDisabled}
           onChange={handlers.onVoiceHotkeyChange}
         />
         <small className={css.hint}>{t('voiceHotkeyHint')}</small>
@@ -704,7 +705,8 @@ export const PetProactiveSection = memo(function PetProactiveSection({
           <Checkbox
             label={t('desktopWatchEnabled')}
             checked={desktopWatchEnabled}
-            disabled={!ready}
+            disabled={!ready || desktopOnlyDisabled}
+            title={desktopOnlyDisabled ? t('disabledHintDesktopOnly') : undefined}
             onChange={handlers.onDesktopWatchChange}
           />
           <small className={css.hint}>{t('desktopWatchHint')}</small>
@@ -784,7 +786,8 @@ export const PetProactiveSection = memo(function PetProactiveSection({
               <Checkbox
                 label={t(item.labelKey)}
                 checked={item.checked}
-                disabled={!ready}
+                disabled={!ready || desktopOnlyDisabled}
+                title={desktopOnlyDisabled ? t('disabledHintDesktopOnly') : undefined}
                 onChange={item.onChange}
               />
               <small className={css.hint}>{t(item.hintKey)}</small>

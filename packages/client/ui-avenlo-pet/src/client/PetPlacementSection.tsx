@@ -28,7 +28,7 @@ function PlacementAxisField({
   field,
   fieldId,
   label,
-  ready,
+  disabled,
   value,
   onChangeField,
   onBlurField,
@@ -36,7 +36,7 @@ function PlacementAxisField({
   readonly field: 'x' | 'y'
   readonly fieldId: string
   readonly label: string
-  readonly ready: boolean
+  readonly disabled: boolean
   readonly value: string
   readonly onChangeField: (field: 'x' | 'y', raw: string) => void
   readonly onBlurField: (field: 'x' | 'y') => void
@@ -55,7 +55,7 @@ function PlacementAxisField({
         id={`${fieldId}-placement-${field}`}
         type="number"
         step={1}
-        disabled={!ready}
+        disabled={disabled}
         value={value}
         onChange={handleChange}
         onBlur={handleBlur}
@@ -110,6 +110,8 @@ export const PetPlacementSection = memo(function PetPlacementSection({
     })
   }, [placement, setPlacement, setPlacementDraftText, update])
 
+  const placementDisabled = !ready || isWebCarrier
+
   return (
     <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier ? 'true' : undefined}>
       <summary>
@@ -127,7 +129,7 @@ export const PetPlacementSection = memo(function PetPlacementSection({
               field={field}
               fieldId={fieldId}
               label={t(field)}
-              ready={ready}
+              disabled={placementDisabled}
               value={placementDraftText[field] ?? String((placement ?? savedPlacement)[field])}
               onChangeField={handleChangeField}
               onBlurField={handleBlurField}
@@ -137,9 +139,15 @@ export const PetPlacementSection = memo(function PetPlacementSection({
         <div className={css.toolbar}>
           <Button
             size="sm" variant="primary"
-            disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
+            disabled={placementDisabled || placement === null || !Object.values(placement).every(Number.isInteger)
               || placement.width <= 0 || placement.height <= 0}
-            title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
+            title={
+              isWebCarrier
+                ? t('disabledHintDesktopOnly')
+                : placement === null
+                  ? t('disabledHintModifyPlacementToSave')
+                  : undefined
+            }
             onClick={handleSavePlacement}
           >
             {t('savePlacement')}

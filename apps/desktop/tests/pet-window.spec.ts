@@ -1286,8 +1286,8 @@ it('locks click-through, pauses topmost/supervisor polling, suppresses focus ste
   win.resolveLoad()
   await pet.ready
   try {
-    // Move cursor over pet body so pet is interactive before Skydive starts.
-    electron.cursor.mockReturnValue({ x: 260, y: 260 })
+    // Move cursor over pet body center (bounds x=20..340, y=30..350) so pet is interactive before Skydive starts.
+    electron.cursor.mockReturnValue({ x: 180, y: 190 })
     vi.advanceTimersByTime(60)
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
 
@@ -1814,6 +1814,75 @@ it('PetFix-3 P0-1/P0-2/P0-3: preserves 462x462 taskbar landing without 101px yan
 
     // 4. P0-3: DIP cursor query returns rounded screen.getCursorScreenPoint().
     expect(pet.getCursorScreenPoint?.()).toEqual({ x: 2413, y: 511 })
+  } finally {
+    pet.dispose()
+  }
+})
+
+it('Pet-P0-1: clears active drag on setFullscreenSuppressed(true) and enforces 4s inactivity ceiling when button probe is undefined', async () => {
+  vi.useFakeTimers()
+  const onDragCancel = vi.fn()
+  const pet = createPetWindow({ ...options(), onDragCancel })
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  try {
+    // 1. Fullscreen suppression clears dragging, calls onDragCancel, and immediately restores click-through.
+    setExternalDragButtonProbeForTest(() => true)
+    pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    expect(pet.setFullscreenSuppressed(true)).toBe(true)
+    expect(onDragCancel).toHaveBeenCalledTimes(1)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+    expect(pet.setFullscreenSuppressed(false)).toBe(true)
+
+    // 2. When native button probe returns undefined, drag stays alive under 4s and refreshes on setBounds.
+    onDragCancel.mockClear()
+    setExternalDragButtonProbeForTest(() => undefined)
+    pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    vi.advanceTimersByTime(3_000)
+    expect(onDragCancel).not.toHaveBeenCalled()
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+
+    pet.setBounds({ x: 60, y: 60, width: 320, height: 320 })
+    vi.advanceTimersByTime(3_000)
+    expect(onDragCancel).not.toHaveBeenCalled()
+
+    // 3. Past 4s with zero drag updates, watchdog cancels drag and restores click-through.
+    vi.advanceTimersByTime(1_200)
+    expect(onDragCancel).toHaveBeenCalledTimes(1)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  } finally {
+    setExternalDragButtonProbeForTest(undefined)
+    pet.dispose()
+  }
+})
+
+it('Pet-P1-1: uses canonical BODY_HIT_INSETS inside the 16:9 video box for fallback hit-testing', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  try {
+    // 320x320 box -> offsetY=70, videoHeight=180; body X=[100,220), Y=[95,237.5) in local coordinates.
+    pet.setBounds({ x: 500, y: 300, width: 320, height: 320 })
+    electron.cursor.mockReturnValue({ x: 500 + 90, y: 300 + 160 })
+    vi.advanceTimersByTime(120)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+    electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 70 })
+    vi.advanceTimersByTime(120)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+    electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 160 })
+    vi.advanceTimersByTime(120)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+
+    electron.cursor.mockReturnValue({ x: 500 + 160, y: 300 + 250 })
+    vi.advanceTimersByTime(120)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
   } finally {
     pet.dispose()
   }

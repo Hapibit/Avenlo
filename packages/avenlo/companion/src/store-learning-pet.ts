@@ -13,11 +13,13 @@ import { decayMood } from './model.ts'
 import { pickDefined } from './shared.ts'
 import {
   currentDay, MAX_LEARNING_HIGHLIGHTS, readMoodFromDb, restoreCompanionKvSnapshot,
-  sanitizeLearningSourceDoc, sanitizeSafeLearningText, writeLearningHighlightsDb, type SettledSnapshot,
+  sanitizeLearningSourceDoc, sanitizeLearningSourceRef, sanitizeSafeLearningPath, sanitizeSafeLearningText,
+  writeLearningHighlightsDb, type SettledSnapshot,
 } from './store-persistence.ts'
 import type {
-  BodyActionOutcome, CompanionExtendedPetAction, CompanionLearningHighlight, CompanionLearningReactionKind,
-  CompanionLearningSignal, CompanionRecentPetMoment, MoodChange, MoodState, PersonaRecord, VitalsChange, VitalsState,
+  BodyActionOutcome, CompanionExtendedPetAction, CompanionLearningAnchorInput, CompanionLearningHighlight,
+  CompanionLearningReactionKind, CompanionLearningSignal, CompanionRecentPetMoment, MoodChange, MoodState,
+  PersonaRecord, StudySourceRef, VitalsChange, VitalsState,
 } from './types.ts'
 
 /** 纯内存桌宠瞬态互动情绪余韵保留时长（10 分钟）。 */
@@ -26,9 +28,22 @@ export const RECENT_PET_MOMENT_TTL_MS = 10 * 60_000
 const LEARNING_SIGNAL_TTL_MS = 20 * 60_000
 /** 每个存活根会话最多保留的近期学习探索微轨迹条数。 */
 const MAX_LEARNING_TRAIL_ENTRIES = 5
-/** 高频学习信号触发 `persona.json` 落盘的去抖合并窗口（毫秒）。 */
+/** 高频学习信号触发 `companion_kv` 落盘的去抖合并窗口（毫秒）。 */
 export const LEARNING_HIGHLIGHTS_DEBOUNCE_MS = 200
 const LEARNING_TRAIL_DEDUP_MS = 5_000
+
+function cloneAnchoredLearningItem<T extends {
+  readonly sourceDoc?: { readonly path: string; readonly page?: number }
+  readonly sourceRef?: StudySourceRef
+}>(item: T): T {
+  return {
+    ...item,
+    ...pickDefined({
+      sourceDoc: item.sourceDoc === undefined ? undefined : { ...item.sourceDoc },
+      sourceRef: item.sourceRef === undefined ? undefined : { ...item.sourceRef },
+    }),
+  }
+}
 
 /**
  * 深拷贝单条共学亮点记录，避免外部修改污染内存镜像。
@@ -36,7 +51,7 @@ const LEARNING_TRAIL_DEDUP_MS = 5_000
  * @returns 脱离内部引用的共学亮点副本。
  */
 export function cloneLearningHighlight(item: CompanionLearningHighlight): CompanionLearningHighlight {
-  return { ...item, ...pickDefined({ sourceDoc: item.sourceDoc === undefined ? undefined : { ...item.sourceDoc } }) }
+  return cloneAnchoredLearningItem(item)
 }
 
 /** 桌宠瞬态余韵、摸头冷却与身体交互连击的纯内存运行状态。 */
@@ -134,9 +149,7 @@ export class CompanionLearningTracker {
       readonly topic: string
       readonly title?: string
       readonly detail?: string
-      readonly graphFilePath?: string
-      readonly sourceDoc?: { readonly path: string; readonly page?: number }
-    },
+    } & CompanionLearningAnchorInput,
     now = Date.now(),
   ): CompanionLearningSignal | undefined {
     const validKinds: readonly string[] = ['explored', 'aha', 'confused']
@@ -145,11 +158,14 @@ export class CompanionLearningTracker {
     if (topic === undefined) return undefined
     const title = sanitizeSafeLearningText(input.title, 48)
     const detail = sanitizeSafeLearningText(input.detail, 160)
-    const graphFilePath = sanitizeSafeLearningText(input.graphFilePath, 256)
+    const sourceRef = sanitizeLearningSourceRef(input.sourceRef)
+    const graphFilePath = sanitizeSafeLearningPath(input.graphFilePath) ?? sourceRef?.graphFilePath
     const sourceDoc = sanitizeLearningSourceDoc(input.sourceDoc)
+      ?? (sourceRef?.path === undefined ? undefined : { path: sourceRef.path, ...pickDefined({ page: sourceRef.page }) })
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const signal: CompanionLearningSignal = {
-      kind: input.kind, topic, ...pickDefined({ title, detail }),
+      kind: input.kind, topic,
+      ...pickDefined({ title, detail, graphFilePath, sourceDoc, sourceRef }),
       at: safeNow, expiresAt: safeNow + LEARNING_SIGNAL_TTL_MS,
     }
     const existing = (this.learningTrails.get(session) ?? []).filter(item => item.expiresAt > safeNow)
@@ -161,17 +177,28 @@ export class CompanionLearningTracker {
       && (latest.detail ?? '') === (signal.detail ?? '')
       && safeNow - latest.at < LEARNING_TRAIL_DEDUP_MS
     ) {
-      const refreshed: CompanionLearningSignal = { ...latest, at: safeNow, expiresAt: signal.expiresAt }
+      const mergedGraphFilePath = graphFilePath ?? latest.graphFilePath
+      const mergedSourceDoc = sourceDoc ?? latest.sourceDoc
+      const mergedSourceRef = sourceRef ?? latest.sourceRef
+      const refreshed: CompanionLearningSignal = {
+        ...latest,
+        ...pickDefined({ graphFilePath: mergedGraphFilePath, sourceDoc: mergedSourceDoc, sourceRef: mergedSourceRef }),
+        at: safeNow,
+        expiresAt: signal.expiresAt,
+      }
       existing[existing.length - 1] = refreshed
       this.learningTrails.set(session, existing)
       this.learningTrailRevisions.set(session, (this.learningTrailRevisions.get(session) ?? 0) + 1)
-      return { ...refreshed }
+      if (graphFilePath !== undefined || sourceDoc !== undefined || sourceRef !== undefined) {
+        this.recordHighlight(refreshed, session, { graphFilePath, sourceDoc, sourceRef })
+      }
+      return cloneAnchoredLearningItem(refreshed)
     }
     const nextTrail = [...existing, signal].slice(-MAX_LEARNING_TRAIL_ENTRIES)
     this.learningTrails.set(session, nextTrail)
     this.learningTrailRevisions.set(session, (this.learningTrailRevisions.get(session) ?? 0) + 1)
-    this.recordHighlight(signal, session, { graphFilePath, sourceDoc })
-    return { ...signal }
+    this.recordHighlight(signal, session, { graphFilePath, sourceDoc, sourceRef })
+    return cloneAnchoredLearningItem(signal)
   }
 
   private recordHighlight(
@@ -180,6 +207,7 @@ export class CompanionLearningTracker {
     anchors?: {
       readonly graphFilePath?: string | undefined
       readonly sourceDoc?: { readonly path: string; readonly page?: number } | undefined
+      readonly sourceRef?: StudySourceRef | undefined
     },
   ): void {
     const existingIdx = this.learningHighlights.findIndex(item => item.topic === signal.topic)
@@ -190,6 +218,7 @@ export class CompanionLearningTracker {
     const sessionId = sanitizeSafeLearningText(String(session), 128) ?? existing?.sessionId
     const graphFilePath = anchors?.graphFilePath ?? existing?.graphFilePath
     const sourceDoc = anchors?.sourceDoc ?? existing?.sourceDoc
+    const sourceRef = anchors?.sourceRef ?? existing?.sourceRef
     const nextEntry: CompanionLearningHighlight = {
       topic: signal.topic,
       kind: preserveExistingKind ? existing.kind : signal.kind,
@@ -199,6 +228,7 @@ export class CompanionLearningTracker {
         sessionId,
         graphFilePath,
         sourceDoc: sourceDoc === undefined ? undefined : { ...sourceDoc },
+        sourceRef: sourceRef === undefined ? undefined : { ...sourceRef },
       }),
     }
     if (existingIdx >= 0) this.learningHighlights.splice(existingIdx, 1)
@@ -275,7 +305,7 @@ export class CompanionLearningTracker {
       return []
     }
     if (live.length !== current.length) this.learningTrails.set(session, live)
-    return live.map(item => ({ ...item }))
+    return live.map(cloneAnchoredLearningItem)
   }
 
   /** 停止待触发的去抖定时器并标记已释放。 */

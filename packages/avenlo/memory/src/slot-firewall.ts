@@ -9,13 +9,7 @@ import { pickDefined, touchLruMap } from './internal-helpers.ts'
 import type { MemoryRecord } from './types.ts'
 
 /** Canonical technical stack slot dimensions enforced by the recall firewall. */
-export const CANONICAL_TECH_SLOTS = [
-  'language',
-  'framework',
-  'runtime',
-  'database',
-  'package_manager',
-] as const
+export const CANONICAL_TECH_SLOTS = ['language', 'framework', 'runtime', 'database', 'package_manager'] as const
 
 /** Union of canonical technical stack slot names. */
 export type CanonicalTechSlot = typeof CANONICAL_TECH_SLOTS[number]
@@ -94,76 +88,164 @@ const DEFAULT_MANIFEST_CACHE_TTL_MS = 2000
 interface SlotRule {
   readonly slot: CanonicalTechSlot
   readonly value: string
-  readonly pattern: RegExp
+  readonly terms?: readonly string[]
+  readonly forbidLeadingDot?: boolean
+  readonly allowUnboundedTerms?: readonly string[]
+  readonly phrases?: readonly string[]
+  readonly dotNetPrefix?: boolean
 }
 
 const SLOT_RULES: readonly SlotRule[] = [
   // Language
-  { slot: 'language', value: 'typescript', pattern: /(?<![a-z0-9_.-])(?:typescript|tsconfig|ts)(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'javascript', pattern: /(?<![a-z0-9_.-])(?:javascript|js)(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'rust', pattern: /(?<![a-z0-9_-])(?:rust(?:lang)?|rustc|rustup)(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'cpp', pattern: /(?:c\+\+|(?<![a-z0-9_-])(?:cpp|cmake|g\+\+|clang\+\+|clang-format|clang-tidy)(?![a-z0-9_-]))/iu },
-  { slot: 'language', value: 'python', pattern: /(?<![a-z0-9_.-])(?:python[23]?|cpython|pytest|py)(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'java', pattern: /(?<![a-z0-9_-])(?:java|jdk)(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'csharp', pattern: /(?:c#|(?<![a-z0-9_-])(?:csharp|dotnet)(?![a-z0-9_-])|\B\.net(?![a-z0-9_-]))/iu },
-  { slot: 'language', value: 'swift', pattern: /(?<![a-z0-9_-])swift(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'kotlin', pattern: /(?<![a-z0-9_-])kotlin(?![a-z0-9_-])/iu },
-  { slot: 'language', value: 'dart', pattern: /(?<![a-z0-9_-])dart(?![a-z0-9_-])/iu },
+  { slot: 'language', value: 'typescript', terms: ['typescript', 'tsconfig', 'ts'], forbidLeadingDot: true },
+  { slot: 'language', value: 'javascript', terms: ['javascript', 'js'], forbidLeadingDot: true },
+  { slot: 'language', value: 'rust', terms: ['rust', 'rustlang', 'rustc', 'rustup'] },
+  {
+    slot: 'language',
+    value: 'cpp',
+    terms: ['cpp', 'cmake', 'g++', 'clang++', 'clang-format', 'clang-tidy'],
+    allowUnboundedTerms: ['c++'],
+  },
+  { slot: 'language', value: 'python', terms: ['python', 'python2', 'python3', 'cpython', 'pytest', 'py'], forbidLeadingDot: true },
+  { slot: 'language', value: 'java', terms: ['java', 'jdk'] },
+  { slot: 'language', value: 'csharp', terms: ['csharp', 'dotnet'], allowUnboundedTerms: ['c#'], dotNetPrefix: true },
+  { slot: 'language', value: 'swift', terms: ['swift'] },
+  { slot: 'language', value: 'kotlin', terms: ['kotlin'] },
+  { slot: 'language', value: 'dart', terms: ['dart'] },
 
   // Framework
-  { slot: 'framework', value: 'react', pattern: /(?<![a-z0-9_-])react(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'vue', pattern: /(?<![a-z0-9_-])vue(?:\.?js)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'nextjs', pattern: /(?<![a-z0-9_-])next(?:\.js|js)(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'nuxt', pattern: /(?<![a-z0-9_-])nuxt(?:\.js|js)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'svelte', pattern: /(?<![a-z0-9_-])svelte(?:kit)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'angular', pattern: /(?<![a-z0-9_-])angular(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'express', pattern: /(?<![a-z0-9_-])express(?:\.js)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'fastify', pattern: /(?<![a-z0-9_-])fastify(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'hono', pattern: /(?<![a-z0-9_-])hono(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'nestjs', pattern: /(?<![a-z0-9_-])nest(?:\.js|js)(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'axum', pattern: /(?<![a-z0-9_-])axum(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'actix', pattern: /(?<![a-z0-9_-])actix(?:-web)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'rocket', pattern: /(?<![a-z0-9_-])rocket(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'django', pattern: /(?<![a-z0-9_-])django(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'flask', pattern: /(?<![a-z0-9_-])flask(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'fastapi', pattern: /(?<![a-z0-9_-])fastapi(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'gin', pattern: /(?<![a-z0-9_-])gin(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'spring', pattern: /(?<![a-z0-9_-])spring(?:\s*boot)?(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'flutter', pattern: /(?<![a-z0-9_-])flutter(?![a-z0-9_-])/iu },
-  { slot: 'framework', value: 'electron', pattern: /(?<![a-z0-9_-])electron(?![a-z0-9_-])/iu },
+  { slot: 'framework', value: 'react', terms: ['react'] },
+  { slot: 'framework', value: 'vue', terms: ['vue', 'vuejs', 'vue.js'] },
+  { slot: 'framework', value: 'nextjs', terms: ['nextjs', 'next.js'] },
+  { slot: 'framework', value: 'nuxt', terms: ['nuxt', 'nuxtjs', 'nuxt.js'] },
+  { slot: 'framework', value: 'svelte', terms: ['svelte', 'sveltekit'] },
+  { slot: 'framework', value: 'angular', terms: ['angular'] },
+  { slot: 'framework', value: 'express', terms: ['express', 'expressjs', 'express.js'] },
+  { slot: 'framework', value: 'fastify', terms: ['fastify'] },
+  { slot: 'framework', value: 'hono', terms: ['hono'] },
+  { slot: 'framework', value: 'nestjs', terms: ['nestjs', 'nest.js'] },
+  { slot: 'framework', value: 'axum', terms: ['axum'] },
+  { slot: 'framework', value: 'actix', terms: ['actix', 'actix-web'] },
+  { slot: 'framework', value: 'rocket', terms: ['rocket'] },
+  { slot: 'framework', value: 'django', terms: ['django'] },
+  { slot: 'framework', value: 'flask', terms: ['flask'] },
+  { slot: 'framework', value: 'fastapi', terms: ['fastapi'] },
+  { slot: 'framework', value: 'gin', terms: ['gin'] },
+  { slot: 'framework', value: 'spring', terms: ['spring', 'springboot'] },
+  { slot: 'framework', value: 'flutter', terms: ['flutter'] },
+  { slot: 'framework', value: 'electron', terms: ['electron'] },
 
   // Runtime
-  { slot: 'runtime', value: 'node', pattern: /(?<![a-z0-9_-])(?:node\.js|nodejs|node)(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'deno', pattern: /(?<![a-z0-9_-])deno(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'tokio', pattern: /(?<![a-z0-9_-])tokio(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'jvm', pattern: /(?<![a-z0-9_-])jvm(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'cpython', pattern: /(?<![a-z0-9_-])cpython(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'wasm', pattern: /(?<![a-z0-9_-])(?:wasm|webassembly)(?![a-z0-9_-])/iu },
-  { slot: 'runtime', value: 'browser', pattern: /(?<![a-z0-9_-])browser(?![a-z0-9_-])|浏览器(?:环境|运行时)/iu },
+  { slot: 'runtime', value: 'node', terms: ['node.js', 'nodejs', 'node'] },
+  { slot: 'runtime', value: 'deno', terms: ['deno'] },
+  { slot: 'runtime', value: 'tokio', terms: ['tokio'] },
+  { slot: 'runtime', value: 'jvm', terms: ['jvm'] },
+  { slot: 'runtime', value: 'cpython', terms: ['cpython'] },
+  { slot: 'runtime', value: 'wasm', terms: ['wasm', 'webassembly'] },
+  { slot: 'runtime', value: 'browser', terms: ['browser'], phrases: ['浏览器环境', '浏览器运行时'] },
 
   // Database
-  { slot: 'database', value: 'postgresql', pattern: /(?<![a-z0-9_-])postgres(?:ql)?(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'mysql', pattern: /(?<![a-z0-9_-])(?:mysql|mariadb)(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'sqlite', pattern: /(?<![a-z0-9_-])sqlite[3]?(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'mongodb', pattern: /(?<![a-z0-9_-])mongo(?:db)?(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'redis', pattern: /(?<![a-z0-9_-])redis(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'duckdb', pattern: /(?<![a-z0-9_-])duckdb(?![a-z0-9_-])/iu },
-  { slot: 'database', value: 'clickhouse', pattern: /(?<![a-z0-9_-])clickhouse(?![a-z0-9_-])/iu },
+  { slot: 'database', value: 'postgresql', terms: ['postgres', 'postgresql'] },
+  { slot: 'database', value: 'mysql', terms: ['mysql', 'mariadb'] },
+  { slot: 'database', value: 'sqlite', terms: ['sqlite', 'sqlite3'] },
+  { slot: 'database', value: 'mongodb', terms: ['mongo', 'mongodb'] },
+  { slot: 'database', value: 'redis', terms: ['redis'] },
+  { slot: 'database', value: 'duckdb', terms: ['duckdb'] },
+  { slot: 'database', value: 'clickhouse', terms: ['clickhouse'] },
 
   // Package Manager
-  { slot: 'package_manager', value: 'pnpm', pattern: /(?<![a-z0-9_-])pnpm(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'npm', pattern: /(?<![a-z0-9_-])npm(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'yarn', pattern: /(?<![a-z0-9_-])yarn(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'cargo', pattern: /(?<![a-z0-9_-])cargo(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'uv', pattern: /(?<![a-z0-9_-])uv(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'poetry', pattern: /(?<![a-z0-9_-])poetry(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'pip', pattern: /(?<![a-z0-9_-])pip[3]?(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'go-mod', pattern: /(?<![a-z0-9_-])go(?:\.mod|\s+mod)(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'maven', pattern: /(?<![a-z0-9_-])(?:maven|mvn)(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'gradle', pattern: /(?<![a-z0-9_-])gradle(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'vcpkg', pattern: /(?<![a-z0-9_-])vcpkg(?![a-z0-9_-])/iu },
-  { slot: 'package_manager', value: 'conan', pattern: /(?<![a-z0-9_-])conan(?![a-z0-9_-])/iu },
+  { slot: 'package_manager', value: 'pnpm', terms: ['pnpm'] },
+  { slot: 'package_manager', value: 'npm', terms: ['npm'] },
+  { slot: 'package_manager', value: 'yarn', terms: ['yarn'] },
+  { slot: 'package_manager', value: 'cargo', terms: ['cargo'] },
+  { slot: 'package_manager', value: 'uv', terms: ['uv'] },
+  { slot: 'package_manager', value: 'poetry', terms: ['poetry'] },
+  { slot: 'package_manager', value: 'pip', terms: ['pip', 'pip3'] },
+  { slot: 'package_manager', value: 'go-mod', terms: ['go.mod', 'go mod'] },
+  { slot: 'package_manager', value: 'maven', terms: ['maven', 'mvn'] },
+  { slot: 'package_manager', value: 'gradle', terms: ['gradle'] },
+  { slot: 'package_manager', value: 'vcpkg', terms: ['vcpkg'] },
+  { slot: 'package_manager', value: 'conan', terms: ['conan'] },
 ]
+
+const WS_RUN_RE = /\s+/gu
+
+function isAsciiWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || code === 95
+}
+
+function isTechIdentCode(code: number): boolean {
+  return isAsciiWordCode(code) || code === 45
+}
+
+function isCLangBoundaryCode(code: number): boolean {
+  return isTechIdentCode(code) || code === 43 || code === 35
+}
+
+function hasBoundedTerm(
+  lowerText: string,
+  term: string,
+  options?: { readonly forbidLeadingDot?: boolean; readonly mode?: 'tech' | 'word' | 'clang' },
+): boolean {
+  const mode = options?.mode ?? 'tech'
+  const isBoundary = mode === 'word' ? isAsciiWordCode : mode === 'clang' ? isCLangBoundaryCode : isTechIdentCode
+  const forbidDot = options?.forbidLeadingDot === true
+  let pos = 0
+  while (pos <= lowerText.length - term.length) {
+    const idx = lowerText.indexOf(term, pos)
+    if (idx < 0) return false
+    const before = idx > 0 ? lowerText.charCodeAt(idx - 1) : -1
+    const afterIdx = idx + term.length
+    const after = afterIdx < lowerText.length ? lowerText.charCodeAt(afterIdx) : -1
+    const leftOk = before === -1 || (!isBoundary(before) && (!forbidDot || before !== 46))
+    const rightOk = after === -1 || !isBoundary(after)
+    if (leftOk && rightOk) return true
+    pos = idx + 1
+  }
+  return false
+}
+
+function hasDotNetPrefix(lowerText: string): boolean {
+  let pos = 0
+  while (pos <= lowerText.length - 4) {
+    const idx = lowerText.indexOf('.net', pos)
+    if (idx < 0) return false
+    const before = idx > 0 ? lowerText.charCodeAt(idx - 1) : -1
+    const afterIdx = idx + 4
+    const after = afterIdx < lowerText.length ? lowerText.charCodeAt(afterIdx) : -1
+    const leftNonWord = before === -1 || !isAsciiWordCode(before)
+    const rightOk = after === -1 || !isTechIdentCode(after)
+    if (leftNonWord && rightOk) return true
+    pos = idx + 1
+  }
+  return false
+}
+
+function matchesSlotRule(lowerText: string, collapsedLower: string, rule: SlotRule): boolean {
+  if (rule.allowUnboundedTerms?.some(term => lowerText.includes(term)) === true) return true
+  if (rule.phrases?.some(phrase => lowerText.includes(phrase)) === true) return true
+  if (rule.dotNetPrefix === true && hasDotNetPrefix(lowerText)) return true
+  if (rule.terms === undefined) return false
+  for (const term of rule.terms) {
+    const haystack = term.includes(' ') ? collapsedLower : lowerText
+    if (hasBoundedTerm(haystack, term, { forbidLeadingDot: rule.forbidLeadingDot === true })) return true
+  }
+  return false
+}
+
+function hasExplicitCLangPhrase(collapsedLower: string): boolean {
+  for (const phrase of ['c语言', 'c 语言'] as const) {
+    let pos = 0
+    while (pos <= collapsedLower.length - phrase.length) {
+      const idx = collapsedLower.indexOf(phrase, pos)
+      if (idx < 0) break
+      const before = idx > 0 ? collapsedLower.charCodeAt(idx - 1) : -1
+      if (before === -1 || !isCLangBoundaryCode(before)) return true
+      pos = idx + 1
+    }
+  }
+  return false
+}
 
 const GO_LANG_RE = new RegExp(
   String.raw`(?:(?<![a-z0-9_-])golang(?![a-z0-9_-])|go语言`
@@ -172,11 +254,12 @@ const GO_LANG_RE = new RegExp(
   'iu',
 )
 
-const C_LANG_EXPLICIT_RE = /(?<![a-z0-9_+#-])c\s*语言/iu
-const C_LANG_TOKEN_RE = /(?<![a-z0-9_+#-])c(?![a-z0-9_+#-])/iu
-const C_LANG_CONTEXT_RE = /\b(?:gcc|clang|c\s*code|c\s*compiler|libc|makefile|c89|c99|c11|c17)\b|指针|\bmalloc\b/iu
-const BUN_RE = /(?<![a-z0-9_-])bun(?![a-z0-9_-])/iu
-const PKG_MGR_ONLY_HINT_RE = /(?:包管理器|package\s*manager)/iu
+const C_LANG_CONTEXT_WORDS = ['gcc', 'clang', 'c code', 'c compiler', 'libc', 'makefile', 'c89', 'c99', 'c11', 'c17', 'malloc'] as const
+const PKG_MGR_ONLY_HINTS = ['包管理器', 'package manager'] as const
+const NEGATION_OR_MIGRATION_HINTS = [
+  '从', '把', '将', '禁', '切', '勿', '停', '弃', '避', '不', '别',
+  'never', 'not', 'avoid', 'stop', 'deprecat', 'forbid', 'ban', 'migrat', 'switch', 'move', 'replac', 'instead', 'rather',
+] as const
 
 const ZH_MIGRATION_FROM_RE = new RegExp(
   String.raw`(?:从\s*[^，,。；;！!？?\n]{1,32}?\s*(?:迁移到|迁移至|切换到|切换至|改用|改为|换成|换为|替换为|替换成|更换为|转为|转成)`
@@ -202,12 +285,11 @@ const EN_NEGATED_PHRASE_RE = new RegExp(
   'giu',
 )
 
-const NEGATION_OR_MIGRATION_HINT_RE =
-  /(?:从|把|将|禁|切|勿|停|弃|避|不|别|never|not|avoid|stop|deprecat|forbid|ban|migrat|switch|move|replac|instead|rather)/iu
 const FULLWIDTH_OR_COMPAT_SLOT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
 
 function stripNegatedRecordMentions(text: string): string {
-  if (!NEGATION_OR_MIGRATION_HINT_RE.test(text)) return text
+  const lower = text.toLowerCase()
+  if (!NEGATION_OR_MIGRATION_HINTS.some(hint => lower.includes(hint))) return text
   return text
     .replace(ZH_MIGRATION_FROM_RE, ' ')
     .replace(EN_MIGRATION_FROM_RE, ' ')
@@ -288,10 +370,12 @@ function computeSlotsFromText(
   ].filter(part => part.trim().length > 0).join(' ')
   const normalized = FULLWIDTH_OR_COMPAT_SLOT_RE.test(rawCombined) ? rawCombined.normalize('NFKC') : rawCombined
   const effectiveText = mode === 'record' ? stripNegatedRecordMentions(normalized) : normalized
+  const lowerText = effectiveText.toLowerCase()
+  const collapsedLower = lowerText.replace(WS_RUN_RE, ' ')
   const result = new Map<CanonicalTechSlot, Set<string>>()
 
   for (const rule of SLOT_RULES) {
-    if (rule.pattern.test(effectiveText)) {
+    if (matchesSlotRule(lowerText, collapsedLower, rule)) {
       addSlotValue(result, rule.slot, rule.value)
     }
   }
@@ -301,15 +385,18 @@ function computeSlotsFromText(
   }
 
   if (
-    C_LANG_EXPLICIT_RE.test(effectiveText)
-    || (C_LANG_TOKEN_RE.test(effectiveText) && C_LANG_CONTEXT_RE.test(effectiveText))
+    hasExplicitCLangPhrase(collapsedLower)
+    || (
+      hasBoundedTerm(lowerText, 'c', { mode: 'clang' })
+      && (lowerText.includes('指针') || C_LANG_CONTEXT_WORDS.some(word => hasBoundedTerm(collapsedLower, word, { mode: 'word' })))
+    )
   ) {
     addSlotValue(result, 'language', 'c')
   }
 
-  if (BUN_RE.test(effectiveText)) {
+  if (hasBoundedTerm(lowerText, 'bun')) {
     addSlotValue(result, 'package_manager', 'bun')
-    if (!PKG_MGR_ONLY_HINT_RE.test(effectiveText)) {
+    if (!PKG_MGR_ONLY_HINTS.some(hint => collapsedLower.includes(hint))) {
       addSlotValue(result, 'runtime', 'bun')
     }
   }
@@ -452,60 +539,40 @@ function inspectWorkspaceManifests(workspaceRoot: string): ReadonlyMap<Canonical
     }
 
     const frameworkDepMap: ReadonlyArray<readonly [string, string]> = [
-      ['react', 'react'],
-      ['vue', 'vue'],
-      ['next', 'nextjs'],
-      ['nuxt', 'nuxt'],
-      ['svelte', 'svelte'],
-      ['@angular/core', 'angular'],
-      ['hono', 'hono'],
-      ['express', 'express'],
-      ['fastify', 'fastify'],
-      ['@nestjs/core', 'nestjs'],
-      ['electron', 'electron'],
+      ['react', 'react'], ['vue', 'vue'], ['next', 'nextjs'], ['nuxt', 'nuxt'],
+      ['svelte', 'svelte'], ['@angular/core', 'angular'], ['hono', 'hono'], ['express', 'express'],
+      ['fastify', 'fastify'], ['@nestjs/core', 'nestjs'], ['electron', 'electron'],
     ]
     for (const [depKey, fwName] of frameworkDepMap) {
-      if (deps.has(depKey)) {
-        addSlotValue(slots, 'framework', fwName)
-      }
+      if (deps.has(depKey)) addSlotValue(slots, 'framework', fwName)
     }
   }
 
   if (existsSync(join(workspaceRoot, 'pyproject.toml')) || existsSync(join(workspaceRoot, 'requirements.txt'))) {
     addSlotValue(slots, 'language', 'python')
-    if (existsSync(join(workspaceRoot, 'uv.lock'))) {
-      addSlotValue(slots, 'package_manager', 'uv')
-    } else if (existsSync(join(workspaceRoot, 'poetry.lock'))) {
-      addSlotValue(slots, 'package_manager', 'poetry')
-    } else {
-      addSlotValue(slots, 'package_manager', 'pip')
-    }
+    if (existsSync(join(workspaceRoot, 'uv.lock'))) addSlotValue(slots, 'package_manager', 'uv')
+    else if (existsSync(join(workspaceRoot, 'poetry.lock'))) addSlotValue(slots, 'package_manager', 'poetry')
+    else addSlotValue(slots, 'package_manager', 'pip')
   }
-
   if (existsSync(join(workspaceRoot, 'go.mod'))) {
     addSlotValue(slots, 'language', 'go')
     addSlotValue(slots, 'package_manager', 'go-mod')
   }
-
   if (existsSync(join(workspaceRoot, 'CMakeLists.txt')) || existsSync(join(workspaceRoot, 'meson.build'))) {
     addSlotValue(slots, 'language', 'cpp')
   }
-
   if (existsSync(join(workspaceRoot, 'vcpkg.json'))) {
     addSlotValue(slots, 'language', 'cpp')
     addSlotValue(slots, 'package_manager', 'vcpkg')
   }
-
   if (existsSync(join(workspaceRoot, 'conanfile.txt')) || existsSync(join(workspaceRoot, 'conanfile.py'))) {
     addSlotValue(slots, 'language', 'cpp')
     addSlotValue(slots, 'package_manager', 'conan')
   }
-
   if (existsSync(join(workspaceRoot, 'pom.xml'))) {
     addSlotValue(slots, 'language', 'java')
     addSlotValue(slots, 'package_manager', 'maven')
   }
-
   if (existsSync(join(workspaceRoot, 'build.gradle')) || existsSync(join(workspaceRoot, 'build.gradle.kts'))) {
     addSlotValue(slots, 'language', 'java')
     addSlotValue(slots, 'package_manager', 'gradle')
@@ -674,8 +741,21 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
   return { slots, mentionedValues }
 }
 
-const FEEDBACK_CONCESSION_CLAUSE_RE = /(?:哪怕|即使|就算|无论|不管|\beven\s+(?:when|if)\b|\bregardless\s+of\b|\bno\s+matter\b)/iu
-const WORKSPACE_INTEROP_EXEMPT_RE = /(?:\b(?:ffi|bindgen|jni|cgo|napi|abi|interop)\b|绑定)/iu
+const FEEDBACK_CONCESSION_ZH = ['哪怕', '即使', '就算', '无论', '不管'] as const
+const FEEDBACK_CONCESSION_EN = ['even when', 'even if', 'regardless of', 'no matter'] as const
+const WORKSPACE_INTEROP_EN = ['ffi', 'bindgen', 'jni', 'cgo', 'napi', 'abi', 'interop'] as const
+
+function hasFeedbackConcessionClause(text: string): boolean {
+  const lower = text.toLowerCase()
+  if (FEEDBACK_CONCESSION_ZH.some(phrase => lower.includes(phrase))) return true
+  const collapsed = lower.replace(WS_RUN_RE, ' ')
+  return FEEDBACK_CONCESSION_EN.some(phrase => hasBoundedTerm(collapsed, phrase, { mode: 'word' }))
+}
+
+function hasWorkspaceInteropExempt(text: string): boolean {
+  const lower = text.toLowerCase()
+  return lower.includes('绑定') || WORKSPACE_INTEROP_EN.some(term => hasBoundedTerm(lower, term, { mode: 'word' }))
+}
 
 function referencesActiveProfileStack(
   recordSlots: ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>>,
@@ -729,7 +809,7 @@ export function evaluateSlotFirewall(
   }
   if (
     isFeedback
-    && FEEDBACK_CONCESSION_CLAUSE_RE.test(record.text)
+    && hasFeedbackConcessionClause(record.text)
     && referencesActiveProfileStack(recordSlots, activeProfile)
   ) {
     return { action: 'allow', reason: 'feedback-exempt' }
@@ -738,7 +818,7 @@ export function evaluateSlotFirewall(
   let hasActiveLockForSlot = false
   let anyMatchedActive = false
   let anyMatchedMentioned = false
-  const wsInteropExempt = isWorkspaceScope && WORKSPACE_INTEROP_EXEMPT_RE.test(record.text)
+  const wsInteropExempt = isWorkspaceScope && hasWorkspaceInteropExempt(record.text)
 
   for (const slot of CANONICAL_TECH_SLOTS) {
     const recordValues = recordSlots.get(slot)

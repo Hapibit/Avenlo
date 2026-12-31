@@ -379,14 +379,15 @@ describe('PetPage & sections Track 4 fixes', () => {
     await act(async () => {
       resolvePendingCustomList([{ id: 'pet-a-skin', version: '1', bytes: 2048, used: false }])
     })
-    expect(screen.getByText(/pet-a-skin/)).toBeTruthy()
+    expect(screen.getByText('pet a skin')).toBeTruthy()
+    expect(screen.getByText('pet a skin').closest('[title]')?.getAttribute('title')).toBe('pet-a-skin · 1')
     fireEvent.click(screen.getByRole('button', { name: translate('removeCustomAppearanceNamed', { id: 'pet-a-skin', version: '1' }) }))
     expect(screen.getByRole('button', { name: zh.confirmRemoveCustomAppearance })).toBeTruthy()
 
     // Switch to pet B -> pet A's list and delete banner disappear, and pet B auto-loads while disclosure stays open
     fireEvent.click(screen.getByRole('button', { name: `${zh.selectPet} 小猫副宠` }))
     view.rerender(<PetPage {...makeProps()} />)
-    expect(screen.queryByText(/pet-a-skin/)).toBeNull()
+    expect(screen.queryByText('pet a skin')).toBeNull()
     expect(screen.queryByRole('button', { name: zh.confirmRemoveCustomAppearance })).toBeNull()
 
     // Async list started on pet B that resolves after switching back to pet A must not leak into pet A
@@ -395,8 +396,8 @@ describe('PetPage & sections Track 4 fixes', () => {
     await act(async () => {
       resolvePendingCustomList([{ id: 'pet-b-stale-skin', version: '1', bytes: 1024, used: false }])
     })
-    expect(screen.queryByText(/pet-b-stale-skin/)).toBeNull()
-    expect(screen.getByText(/pet-a-skin/)).toBeTruthy()
+    expect(screen.queryByText('pet b stale skin')).toBeNull()
+    expect(screen.getByText('pet a skin')).toBeTruthy()
   })
 
   it('disables proactive checkbox in focus-silent, preserves enabled default on fallback writeProfile, and blocks blank name or cleared physics save', async () => {

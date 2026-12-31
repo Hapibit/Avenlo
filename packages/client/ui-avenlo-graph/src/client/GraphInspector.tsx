@@ -1,4 +1,10 @@
 /** Floating node property inspector sidebar and edge kind/label editor menu. */
+import {
+  AVENLO_OPEN_KNOWLEDGE_EVENT,
+  AVENLO_STUDY_PROMPT_EVENT,
+  type StudyOpenKnowledgeDetail,
+  type StudyPromptEventDetail,
+} from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { EdgeKindMenu } from './EdgeKindMenu.tsx'
@@ -7,6 +13,7 @@ import {
   isMaterialNode,
   isNodeCertainty,
   linkedWorkspaceGraph,
+  readNodeMemoryMeta,
   type AnyGraphNode,
   type EdgeKind,
   type GraphEdge,
@@ -18,6 +25,19 @@ import type { GraphKey } from './locales.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 import { reportOptionalGraphError } from './session-store-helpers.ts'
 import { SequenceEditor } from './SequenceEditor.tsx'
+import {
+  buildKnowledgeOpenDetail,
+  buildNodeStudyPromptDetail,
+  formatStudyMasteryAria,
+  formatStudyNextReview,
+  graphSourceFromMemorySourceRef,
+  hasInspectableStudyMeta,
+  masteryLevelLocaleKey,
+  resolveStudyMasterySummary,
+  studyMasteryStatusText,
+  type StudyMasteryCopyGetters,
+  type StudyMasteryTier,
+} from './study-mastery.ts'
 import css from './GraphTab.module.css'
 
 const SOURCE_COPY_RECEIPT_MS = 2000
@@ -62,6 +82,56 @@ export interface GraphInspectorProps {
   readonly onExplainInteractive: (nodeId: string) => void
   readonly onAskAboutSource?: (nodeId: string, source: GraphSourceRef) => void
   readonly onOpenKnowledgeSource?: (source: GraphSourceRef) => void
+  readonly onStudyPrompt?: (detail: StudyPromptEventDetail) => void
+}
+
+function inspectorMasteryBadgeClass(tier: StudyMasteryTier): string {
+  switch (tier) {
+    case 'error': return css.studyBadgeError ?? ''
+    case 'review': return css.studyBadgeReview ?? ''
+    case 'consolidating': return css.studyBadgeConsolidating ?? ''
+    case 'solid': return css.studyBadgeSolid ?? ''
+  }
+}
+
+function InspectorMasteryIcon({ tier }: { tier: StudyMasteryTier }): React.JSX.Element {
+  return (
+    <svg
+      className={css.studyBadgeIcon}
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      data-study-mastery-icon={tier}
+    >
+      {tier === 'solid' && <path d="m3.5 8.5 3 3 6-6.5" />}
+      {tier === 'consolidating' && (
+        <>
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5v3.2l2.2 1.3" />
+        </>
+      )}
+      {tier === 'review' && (
+        <>
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.7" />
+          <path d="M13.5 2.5v3.2h-3.2" />
+        </>
+      )}
+      {tier === 'error' && (
+        <>
+          <path d="M8 2.5 14 13H2L8 2.5Z" />
+          <path d="M8 6.5v2.8" />
+          <circle cx="8" cy="11.2" r="0.5" fill="currentColor" stroke="none" />
+        </>
+      )}
+    </svg>
+  )
 }
 
 function InspectorChevron({ collapsed }: { collapsed: boolean }): React.JSX.Element {
@@ -94,7 +164,7 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
     t, fieldIdPrefix, selected, collapsed, labelInputRef, selection, sessionId, workspaceFilePath,
     onToggleCollapsed, onResetEditHistory, onBeginEdit, onUpdateSelected,
     onOpenLinkedGraph, onExpandSubgraphWithAi, onCreateChildGraph, onExplainInteractive,
-    onAskAboutSource, onOpenKnowledgeSource,
+    onAskAboutSource, onOpenKnowledgeSource, onStudyPrompt,
   } = props
 
   const [expandedSourceKey, setExpandedSourceKey] = useState<string | null>(null)
@@ -152,18 +222,64 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
       return
     }
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      const query = (src.path ?? src.label).trim()
-      window.dispatchEvent(new CustomEvent('avenlo:open-knowledge-entry', {
-        detail: {
-          ...(sessionId === undefined ? {} : { sessionId }),
-          open: true,
-          ...(query === '' ? {} : { query }),
-        },
+      const detail = buildKnowledgeOpenDetail(src, sessionId)
+      window.dispatchEvent(new CustomEvent<StudyOpenKnowledgeDetail>(AVENLO_OPEN_KNOWLEDGE_EVENT, {
+        detail,
+        cancelable: true,
       }))
     }
   }
 
   const standardSelected = selected.type === 'graph' ? selected : undefined
+  const selectedMemoryMeta = standardSelected === undefined ? undefined : readNodeMemoryMeta(standardSelected.data)
+  const selectedMasterySummary = resolveStudyMasterySummary(selectedMemoryMeta)
+  const directMemorySource = graphSourceFromMemorySourceRef(selectedMemoryMeta?.sourceRef)
+  const showStudyMasterySection = standardSelected !== undefined && hasInspectableStudyMeta(selectedMemoryMeta)
+  const formattedNextReview = formatStudyNextReview(selectedMemoryMeta?.nextReviewAt)
+  const masteryCopyGetters: StudyMasteryCopyGetters = {
+    studyMasteryError: () => t('studyMasteryError'),
+    studyMasteryReview: () => t('studyMasteryReview'),
+    studyMasteryConsolidating: () => t('studyMasteryConsolidating'),
+    studyMasterySolid: () => t('studyMasterySolid'),
+    studyMasteryAria: () => t('studyMasteryAria'),
+    studyMasteryAriaWithError: () => t('studyMasteryAriaWithError'),
+    studyMasteryAriaNoPct: () => t('studyMasteryAriaNoPct'),
+    studyMasteryAriaErrorNoPct: () => t('studyMasteryAriaErrorNoPct'),
+  }
+  const masteryLevelRaw = selectedMemoryMeta?.mastery?.trim()
+  const masteryLevelKey = masteryLevelRaw === undefined ? undefined : masteryLevelLocaleKey(masteryLevelRaw)
+  const masteryLevelDisplay = masteryLevelKey === undefined ? masteryLevelRaw : t(masteryLevelKey)
+  const retentionDisplay = typeof selectedMemoryMeta?.fsrsRetrievability === 'number'
+    && Number.isFinite(selectedMemoryMeta.fsrsRetrievability)
+    ? `${String(Math.round(Math.min(1, Math.max(0, selectedMemoryMeta.fsrsRetrievability)) * 100))}%`
+    : undefined
+  const errorTagDisplay = selectedMemoryMeta?.errorTag?.trim() || undefined
+
+  const handleTriggerStudyPrompt = (kind: 'quiz' | 'variant'): void => {
+    if (standardSelected === undefined) return
+    const detail = buildNodeStudyPromptDetail({
+      kind,
+      t,
+      nodeId: standardSelected.id,
+      label: standardSelected.data.label,
+      description: standardSelected.data.description,
+      memoryMeta: selectedMemoryMeta,
+      sources: standardSelected.data.sources,
+      sessionId,
+      workspaceFilePath,
+    })
+    let cancelled = false
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      const event = new CustomEvent<StudyPromptEventDetail>(AVENLO_STUDY_PROMPT_EVENT, {
+        detail,
+        cancelable: true,
+      })
+      cancelled = !window.dispatchEvent(event)
+    }
+    if (!cancelled && onStudyPrompt !== undefined) {
+      onStudyPrompt(detail)
+    }
+  }
   const isHierarchyCapableSelected = !isMaterialNode(selected)
   const selectedLinkedGraph = isHierarchyCapableSelected ? linkedWorkspaceGraph(selected) : undefined
   const selectedShape = standardSelected?.data.shape
@@ -293,7 +409,103 @@ export function GraphInspector(props: GraphInspectorProps): React.JSX.Element {
               >
                 {t('interactiveExplain')}
               </button>
+              {standardSelected !== undefined && (
+                <div className={css.inspectorActionRow} data-avenlo-graph-study-actions="">
+                  <button
+                    type="button"
+                    className={css.inspectorSecondaryBtn}
+                    data-avenlo-graph-quiz-node=""
+                    onClick={() => { handleTriggerStudyPrompt('quiz') }}
+                  >
+                    {t('studyQuizNode')}
+                  </button>
+                  <button
+                    type="button"
+                    className={css.inspectorSecondaryBtn}
+                    data-avenlo-graph-variant-node=""
+                    onClick={() => { handleTriggerStudyPrompt('variant') }}
+                  >
+                    {t('studyVariantPractice')}
+                  </button>
+                </div>
+              )}
             </div>
+          )}
+          {showStudyMasterySection && (
+            <section
+              className={css.studyMasteryPanel}
+              aria-label={t('studyMasterySection')}
+              data-avenlo-graph-study-mastery=""
+            >
+              <div className={css.studyMasteryHeader}>
+                <span className={css.fieldLabel}>{t('studyMasterySection')}</span>
+                {selectedMasterySummary !== undefined && (
+                  <span
+                    className={`${css.studyBadge ?? ''} ${inspectorMasteryBadgeClass(selectedMasterySummary.tier)}`}
+                    aria-label={formatStudyMasteryAria(selectedMasterySummary, masteryCopyGetters)}
+                    data-study-mastery={selectedMasterySummary.tier}
+                  >
+                    <InspectorMasteryIcon tier={selectedMasterySummary.tier} />
+                    <span>{studyMasteryStatusText(selectedMasterySummary.tier, masteryCopyGetters)}</span>
+                    {selectedMasterySummary.retentionPct !== undefined && (
+                      <span className={css.studyBadgePct}>{`${String(selectedMasterySummary.retentionPct)}%`}</span>
+                    )}
+                  </span>
+                )}
+              </div>
+              {(masteryLevelDisplay !== undefined
+                || retentionDisplay !== undefined
+                || formattedNextReview !== undefined
+                || errorTagDisplay !== undefined) && (
+                <dl className={css.studyMetaGrid}>
+                  {masteryLevelDisplay !== undefined && (
+                    <div className={css.studyMetaRow} data-study-field="mastery">
+                      <dt className={css.studyMetaTerm}>{t('studyFieldMastery')}</dt>
+                      <dd className={css.studyMetaValue}>{masteryLevelDisplay}</dd>
+                    </div>
+                  )}
+                  {retentionDisplay !== undefined && (
+                    <div className={css.studyMetaRow} data-study-field="retrievability">
+                      <dt className={css.studyMetaTerm}>{t('studyFieldRetrievability')}</dt>
+                      <dd className={`${css.studyMetaValue ?? ''} ${css.studyMetaNumeric ?? ''}`}>{retentionDisplay}</dd>
+                    </div>
+                  )}
+                  {formattedNextReview !== undefined && (
+                    <div className={css.studyMetaRow} data-study-field="next-review">
+                      <dt className={css.studyMetaTerm}>{t('studyFieldNextReview')}</dt>
+                      <dd
+                        className={`${css.studyMetaValue ?? ''} ${css.studyMetaNumeric ?? ''}`}
+                        title={selectedMemoryMeta?.nextReviewAt}
+                      >
+                        {formattedNextReview}
+                      </dd>
+                    </div>
+                  )}
+                  {errorTagDisplay !== undefined && (
+                    <div className={css.studyMetaRow} data-study-field="error-tag">
+                      <dt className={css.studyMetaTerm}>{t('studyFieldErrorTag')}</dt>
+                      <dd className={css.studyMetaValue}>
+                        <span className={css.studyErrorTagBadge} title={errorTagDisplay}>
+                          {errorTagDisplay}
+                        </span>
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              )}
+              {directMemorySource !== undefined && (
+                <button
+                  type="button"
+                  className={css.studyDirectSourceBtn}
+                  data-avenlo-graph-study-source-open=""
+                  title={formatSourceRef(directMemorySource)}
+                  onClick={() => { handleOpenKbSource(directMemorySource) }}
+                >
+                  <span className={css.studyDirectSourceAction}>{t('studyOpenDirectSource')}</span>
+                  <span className={css.studyDirectSourcePath}>{formatSourceRef(directMemorySource)}</span>
+                </button>
+              )}
+            </section>
           )}
           {standardSelected !== undefined && (
             <div className={css.inspectorField}>

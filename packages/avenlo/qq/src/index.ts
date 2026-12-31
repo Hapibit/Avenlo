@@ -30,6 +30,14 @@ export type { AvenloQqPluginConfig, AvenloQqRuntime, AvenloQqRuntimeOptions }
 export { QqCompanionUiService } from './remote.ts'
 export { NapCatInstallError } from './napcat-provisioner-helpers.ts'
 export { NapCatWebUIError } from './napcat-webui.ts'
+export {
+  deliverQqStudyMicroNudge,
+  expandAuthenticatedOwnerStudyBatch,
+  formatQqStudyMicroPrompt,
+  parseQqStudyCommand,
+  type QqStudyCommandParseResult,
+  type QqStudyMicroNudgeCandidate,
+} from './study-micro-review.ts'
 
 export const name = 'avenlo-qq'
 export const inject = ['avenloCoreDb']
