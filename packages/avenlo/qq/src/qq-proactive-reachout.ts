@@ -11,10 +11,11 @@ import type { QqOneBotClient } from './onebot-client.ts'
 import type { QqChatService } from './qq-chat-service.ts'
 import {
   buildMultiTurnLlmMessages,
+  generateTurnReply,
   resolveOwnerCoreMemoriesForTurn,
   type DesktopOwnerMemoryHit,
 } from './qq-history.ts'
-import { formatHonestLlmErrorDetail, generateReplyWithFallback } from './qq-llm-fallback.ts'
+import { formatHonestLlmErrorDetail } from './qq-llm-fallback.ts'
 import {
   buildQqStaticSystemPrompt,
   buildQqTurnDynamicPrefix,
@@ -372,8 +373,6 @@ export function createQqProactiveReachoutController(deps: {
 
       const signal = AbortSignal.any([AbortSignal.timeout(PROACTIVE_LLM_TIMEOUT_MS), disposeController.signal])
       let recordedUsage: { readonly provider: string; readonly model: string; readonly usage: NonNullable<DshLlmStreamChunk['usage']> } | undefined
-      let replyProvider = selection.provider
-      let replyModel = selection.model
       let generated: string
       if (isClosed()) return fail('disposed')
       if (deps.isSilent()) return fail('panic_silent_active')
@@ -381,22 +380,17 @@ export function createQqProactiveReachoutController(deps: {
       if (signal.aborted) return fail('llm_unavailable')
       commitBudget()
       try {
-        const reply = await generateReplyWithFallback({
-          llm,
-          primary: selection,
+        generated = await generateTurnReply(llm, {
+          provider: selection.provider,
+          model: selection.model,
           system: systemPrompt,
-          buildMessages,
+          messages: buildMessages(selection),
           maxTokens: PROACTIVE_MAX_TOKENS,
           hasImages: false,
           reasoningEffort: 'off',
           signal,
-          isCancelled: () => isClosed() || deps.isSilent(),
-          onUsage: (provider, model, usage) => { recordedUsage = { provider, model, usage } },
-          log: deps.log,
+          onUsage: (usage) => { recordedUsage = { provider: selection.provider, model: selection.model, usage } },
         })
-        generated = reply.text
-        replyProvider = reply.provider
-        replyModel = reply.model
       } catch (err) {
         const detail = formatHonestLlmErrorDetail(err, 160)
         deps.log?.warn?.(`[avenlo-qq] proactive reachout LLM failed: ${detail}`)
@@ -404,8 +398,8 @@ export function createQqProactiveReachoutController(deps: {
       }
       emitQqTokenUsage({
         llm,
-        provider: recordedUsage?.provider ?? replyProvider,
-        model: recordedUsage?.model ?? replyModel,
+        provider: recordedUsage?.provider ?? selection.provider,
+        model: recordedUsage?.model ?? selection.model,
         usage: recordedUsage?.usage,
         responseText: generated,
         promptChars: systemPrompt.length + dynamicPrefix.length + promptCue.length,

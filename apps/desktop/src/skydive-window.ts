@@ -7,6 +7,7 @@ import { SKYDIVE_IPC, SKYDIVE_URL, skydiveAction, skydiveState, type SkydiveActi
 
 const SHORTCUT = 'CommandOrControl+Shift+Space'
 const READY_TIMEOUT = 10_000
+const CLOSE_FALLBACK_HIDE_MS = 2_500
 const VOICE_LEVEL_COALESCE_MS = 16
 const SKYDIVE_HOVER_IPC = 'dsh:skydive:hover'
 
@@ -86,7 +87,15 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   let hoveringControls = false
   let lastReportedActive = false
   let timeout: ReturnType<typeof setTimeout> | undefined
+  let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined
   let voiceLevelTimer: ReturnType<typeof setTimeout> | undefined
+
+  const clearCloseFallbackTimer = (): void => {
+    if (closeFallbackTimer !== undefined) {
+      clearTimeout(closeFallbackTimer)
+      closeFallbackTimer = undefined
+    }
+  }
   let pendingVoiceLevelView: SkydiveViewState | undefined
   let lastSentView: SkydiveViewState | undefined
   let unregisterOwner: (() => void) | undefined
@@ -123,9 +132,25 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       console.warn('Desktop control shortcut cleanup failed', error instanceof Error ? error.name : typeof error)
     }
   }
+  const suspendNow = (): void => {
+    if (disposed || !state?.enabled) return
+    suspended = true
+    clearCloseFallbackTimer()
+    clearVoiceLevelTimer()
+    lastSentView = undefined
+    pointerSession = undefined
+    controlState = undefined
+    hoveringControls = false
+    syncCaptureExclusion(false)
+    if (bar && !bar.isDestroyed()) bar.hide()
+    syncActiveState()
+    deliver({ type: 'emergency' })
+  }
+
   const resetWindow = (): void => {
     clearTimeout(timeout)
     timeout = undefined
+    clearCloseFallbackTimer()
     clearVoiceLevelTimer()
     lastSentView = undefined
     const current = bar
@@ -222,6 +247,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   const publish = (): void => {
     if (!bar || bar.isDestroyed() || !ready || !state) return
     if (!state.enabled || suspended || options.blocked()) {
+      clearCloseFallbackTimer()
       clearVoiceLevelTimer()
       if (pendingDelivered && !readyDelivered) {
         pendingDelivered = false
@@ -307,11 +333,22 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     contents.on('render-process-gone', () => { fail(window) })
     window.on('close', (event) => {
       if (window !== bar || disposed || options.blocked()) {
+        clearCloseFallbackTimer()
         clearVoiceLevelTimer()
         return
       }
       event.preventDefault()
-      if (!deliver({ type: 'exit' })) fail(window)
+      if (!deliver({ type: 'exit' })) {
+        fail(window)
+        return
+      }
+      clearCloseFallbackTimer()
+      closeFallbackTimer = setTimeout(() => {
+        closeFallbackTimer = undefined
+        if (disposed || window !== bar || window.isDestroyed()) return
+        suspendNow()
+      }, CLOSE_FALLBACK_HIDE_MS)
+      if (typeof closeFallbackTimer.unref === 'function') closeFallbackTimer.unref()
     })
     window.once('closed', () => { fail(window) })
     timeout = setTimeout(() => { fail(window) }, READY_TIMEOUT)
@@ -413,17 +450,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       syncClickThrough()
     },
     suspend() {
-      if (disposed || !state?.enabled) return
-      suspended = true
-      clearVoiceLevelTimer()
-      lastSentView = undefined
-      pointerSession = undefined
-      controlState = undefined
-      hoveringControls = false
-      syncCaptureExclusion(false)
-      if (bar && !bar.isDestroyed()) bar.hide()
-      syncActiveState()
-      deliver({ type: 'emergency' })
+      suspendNow()
     },
     dispose() {
       if (disposed) return

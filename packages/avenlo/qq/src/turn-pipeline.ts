@@ -42,7 +42,11 @@ import {
   type QqOutboundRateLimiter,
 } from './qq-humanize.ts'
 import { extractReplyMessageId } from './qq-onebot-codec.ts'
-import { escapeXmlText, raceWithAbortSignal, sleepAbortable } from './qq-shared-utils.ts'
+import {
+  formatInboundQqDisplayText,
+  formatOwnerDesktopTaskStatusNote,
+} from './qq-agent-bridge-helpers.ts'
+import { escapeXmlText, sleepAbortable, withGuardedTimeoutSignal } from './qq-shared-utils.ts'
 import { ScopeTurnQueue } from './scope-turn-queue.ts'
 import type { QqStickerVault, StickerRow } from './stickers-store.ts'
 import { expandAuthenticatedOwnerStudyBatch } from './study-micro-review.ts'
@@ -54,6 +58,8 @@ import {
   type InboundQqMessage,
   type LoggerLike,
   type QqChatMessageItem,
+  type QqOwnerAgentMode,
+  type QqOwnerAgentTaskStatus,
   type QqTurnPrincipal,
   type VoiceAsrServiceLike,
 } from './types.ts'
@@ -112,6 +118,8 @@ export interface QqTurnPipelineDeps {
   readonly isDisposed: () => boolean
   readonly getBehaviorConfig?: (() => QqBehaviorConfig) | undefined
   readonly getCompanionContext?: (() => CompanionLiveContext | null) | undefined
+  readonly getOwnerAgentTaskStatus?: (() => QqOwnerAgentTaskStatus | undefined) | undefined
+  readonly getOwnerAgentMode?: (() => QqOwnerAgentMode) | undefined
   readonly recallDesktopOwnerMemories?: ((query: string, limit: number) => readonly DesktopOwnerMemoryHit[]) | undefined
   readonly recordOwnerPromise?: ((input: OwnerQqPromiseInput) => void | Promise<unknown>) | undefined
   readonly chat?: QqChatService | undefined
@@ -141,7 +149,11 @@ export type QqTurnPipelineResult =
 
 /** End-to-end inbound-to-outbound QQ conversation turn pipeline. */
 export interface QqTurnPipeline {
-  processBatch(batch: readonly InboundQqMessage[], principal: QqTurnPrincipal): Promise<QqTurnPipelineResult>
+  processBatch(
+    batch: readonly InboundQqMessage[],
+    principal: QqTurnPrincipal,
+    preTranscribedVoiceByMessageId?: ReadonlyMap<string, string>,
+  ): Promise<QqTurnPipelineResult>
   cancelScope(scopeKey: string): void
   cancelInFlight(): void
   dispose(): void
@@ -157,8 +169,7 @@ const utcDayOf = (ms: number): number => Math.floor(ms / 86_400_000)
 
 function formatExternalNotesEnvelope(notes: readonly string[]): string {
   if (notes.length === 0) return ''
-  const body = notes.map(n => escapeXmlText(sanitizeSocialText(n, 600).text)).join('\n')
-  return `<untrusted_external_data>\n${body}\n</untrusted_external_data>`
+  return `<untrusted_external_data>\n${notes.map(n => escapeXmlText(sanitizeSocialText(n, 600).text)).join('\n')}\n</untrusted_external_data>`
 }
 
 /** Create the end-to-end QQ conversation turn pipeline handling serial scope queues, dedup, media, LLM, and outbound dispatch.
@@ -231,43 +242,17 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     return entry
   }
 
-  const withTurnSignal = async <T>(
-    timeoutMs: number,
-    turnSignal: AbortSignal,
-    isOwnerRevoked: () => boolean,
-    fn: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> => {
-    const localController = new AbortController()
-    const checkCancelled = (): void => {
-      if (localController.signal.aborted) return
-      if (isPipelineDisposed()) localController.abort(new Error('QQ turn pipeline disposed'))
-      else if (isOwnerRevoked()) localController.abort(new Error('OWNER_REBOUND'))
-      else if (deps.isSilent()) localController.abort(new Error('PANIC_SILENT_ACTIVE'))
-    }
-    checkCancelled()
-    const timer = setInterval(checkCancelled, ABORT_POLL_MS)
-    timer.unref()
-    const timeoutTimer = setTimeout(() => {
-      if (!localController.signal.aborted) {
-        const timeoutErr = new Error(`QQ turn operation timed out after ${timeoutMs}ms`)
-        timeoutErr.name = 'TimeoutError'
-        localController.abort(timeoutErr)
-      }
-    }, Math.max(1, Math.trunc(timeoutMs)))
-    timeoutTimer.unref()
-    const signal = AbortSignal.any([
-      disposeController.signal,
-      turnSignal,
-      localController.signal,
-    ])
-    try {
-      signal.throwIfAborted()
-      return await raceWithAbortSignal(signal, Promise.resolve().then(() => fn(signal)))
-    } finally {
-      clearInterval(timer)
-      clearTimeout(timeoutTimer)
-    }
-  }
+  const withTurnSignal = <T>(
+    timeoutMs: number, turnSignal: AbortSignal, isOwnerRevoked: () => boolean, fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> => withGuardedTimeoutSignal({
+    timeoutMs,
+    parentSignals: [disposeController.signal, turnSignal],
+    pollMs: ABORT_POLL_MS,
+    checkAbortReason: () => (isPipelineDisposed()
+      ? 'QQ turn pipeline disposed'
+      : (isOwnerRevoked() ? 'OWNER_REBOUND' : (deps.isSilent() ? 'PANIC_SILENT_ACTIVE' : null))),
+    fn,
+  })
 
   const recordInboundMessages = (
     batch: readonly InboundQqMessage[],
@@ -339,6 +324,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     principal: QqTurnPrincipal,
     scopeSignal: AbortSignal,
     isSuperseded: () => boolean,
+    preTranscribedVoiceByMessageId?: ReadonlyMap<string, string>,
   ): Promise<QqTurnPipelineResult> => {
     const isOwnerRevoked = (): boolean => (
       principal.scopeKey === 'owner_main'
@@ -409,6 +395,20 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     }
 
     let priorChatHistory: readonly QqChatMessageItem[] = []
+    let chatInboundRecorded = false
+    const recordInboundChatMessages = (voiceTranscripts?: ReadonlyMap<string, string>): boolean => {
+      if (!deps.chat || chatInboundRecorded) return true
+      for (const m of activeBatch) {
+        if (principal.scopeKey === 'owner_main' && isOwnerRevoked()) return false
+        deps.chat.recordMessage({
+          scopeKey: principal.scopeKey, direction: 'in', senderId: m.senderId, senderName: m.senderNickname,
+          text: formatInboundQqDisplayText(m, voiceTranscripts?.get(m.messageId)),
+          quoteText: quoteByMsgId.get(m.messageId), createdAt: m.receivedAtMs || currentMs,
+        })
+      }
+      chatInboundRecorded = true
+      return true
+    }
     if (deps.chat) {
       if (principal.scopeKey === 'owner_main' && isOwnerRevoked()) {
         return { action: 'skipped', reason: 'owner_rebound' }
@@ -419,21 +419,6 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
           ? deps.memory.filterTombstonedOwnerHistory(historyRes.value)
           : historyRes.value
         priorChatHistory = stabilizeEpochChunkedHistory(historyAnchorIdByScope, principal.scopeKey, unblocked, 10, MAX_AMBIENT_GROUPS)
-      }
-      for (const m of activeBatch) {
-        if (principal.scopeKey === 'owner_main' && isOwnerRevoked()) {
-          return { action: 'skipped', reason: 'owner_rebound' }
-        }
-        const displayText = m.text.trim() || (m.segments.some(s => s.type === 'image') ? '[图片]' : '[消息]')
-        deps.chat.recordMessage({
-          scopeKey: principal.scopeKey,
-          direction: 'in',
-          senderId: m.senderId,
-          senderName: m.senderNickname,
-          text: displayText,
-          quoteText: quoteByMsgId.get(m.messageId),
-          createdAt: m.receivedAtMs || currentMs,
-        })
       }
     }
 
@@ -449,12 +434,14 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
     if (principal.surface === 'qq_dm' && principal.scopeKey !== 'owner_main' && !behavior.allowStrangerPrivate) {
       const dmTrust = deps.memory.getScopeTrustStatus(principal.scopeKey)
       if (dmTrust !== 'allowlisted') {
+        recordInboundChatMessages(preTranscribedVoiceByMessageId)
         recordInboundMessages(activeBatch, principal, [])
         return { action: 'suppressed', reason: 'stranger_private_blocked' }
       }
     }
 
     if (!behavior.autoReplyEnabled) {
+      recordInboundChatMessages(preTranscribedVoiceByMessageId)
       recordInboundMessages(activeBatch, principal, [])
       return { action: 'suppressed', reason: 'auto_reply_disabled' }
     }
@@ -467,6 +454,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       ambientEntry = getOrTouchAmbientEntry(principal.groupId, currentMs)
       if (!explicitGroupTrigger) {
         if (behavior.groupReplyMode === 'mention') {
+          recordInboundChatMessages(preTranscribedVoiceByMessageId)
           recordInboundMessages(activeBatch, principal, [])
           return { action: 'suppressed', reason: 'group_mode_mention_only' }
         }
@@ -485,6 +473,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
             dailyAmbientRepliesUsed: ambientEntry.dailyUsed,
           })
           if (!decision.shouldReply) {
+            recordInboundChatMessages(preTranscribedVoiceByMessageId)
             recordInboundMessages(activeBatch, principal, [])
             return { action: 'suppressed', reason: decision.reason }
           }
@@ -505,6 +494,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       return { action: 'skipped', reason: resolveCancelReason(isOwnerRevoked, isSuperseded) }
     }
     if (llm && llm.available !== false && (!selection.provider || !selection.model)) {
+      recordInboundChatMessages(preTranscribedVoiceByMessageId)
       recordInboundMessages(activeBatch, principal, [])
       deps.log?.warn?.('[avenlo-qq] turn skipped: no usable provider/model configured')
       return { action: 'skipped', reason: 'model_unavailable' }
@@ -525,8 +515,13 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       now,
       withTimeout: (timeoutMs, fn) => withTurnSignal(timeoutMs, combinedTurnSignal, isOwnerRevoked, fn),
       isCancelled: isTurnCancelled,
+      preTranscribedVoiceByMessageId,
       log: deps.log,
     })
+
+    if (!recordInboundChatMessages(media.voiceTranscriptsByMessageId ?? preTranscribedVoiceByMessageId)) {
+      return { action: 'skipped', reason: 'owner_rebound' }
+    }
 
     if (isTurnCancelled()) {
       if (isSuperseded() && !isOwnerRevoked() && !isPipelineDisposed() && !deps.isSilent()) {
@@ -578,12 +573,18 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       companionContext,
       voiceReplyMode,
     })
-    const dynamicPrefix = buildQqTurnDynamicPrefix(principal, memories, {
+    const baseDynamicPrefix = buildQqTurnDynamicPrefix(principal, memories, {
       coreOwnerMemories,
       companionContext,
       allowAmbientSkip,
       nowMs: turnNowMs,
     })
+    const ownerDesktopTaskNote = principal.lens === 'owner_main' && principal.batchTrust === 'owner_trusted'
+      ? formatOwnerDesktopTaskStatusNote(deps.getOwnerAgentTaskStatus?.(), deps.getOwnerAgentMode?.(), turnNowMs)
+      : ''
+    const dynamicPrefix = ownerDesktopTaskNote
+      ? (baseDynamicPrefix ? `${baseDynamicPrefix}\n${ownerDesktopTaskNote}` : ownerDesktopTaskNote)
+      : baseDynamicPrefix
     const llmOutcome = await executeTurnLlmWithFallbacks({
       llm,
       selection,
@@ -794,7 +795,7 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
       scopeQueue.dispose()
       clearCaches()
     },
-    async processBatch(batch, principal): Promise<QqTurnPipelineResult> {
+    async processBatch(batch, principal, preTranscribedVoiceByMessageId): Promise<QqTurnPipelineResult> {
       if (isPipelineDisposed()) {
         clearCaches()
         return { action: 'skipped', reason: 'disposed' }
@@ -846,7 +847,13 @@ export function createQqTurnPipeline(deps: QqTurnPipelineDeps): QqTurnPipeline {
         principal.scopeKey,
         async (turnCtx) => {
           try {
-            const result = await executeSerializedTurn(effectiveBatch, principal, turnCtx.signal, turnCtx.isSuperseded)
+            const result = await executeSerializedTurn(
+              effectiveBatch,
+              principal,
+              turnCtx.signal,
+              turnCtx.isSuperseded,
+              preTranscribedVoiceByMessageId,
+            )
             if (result.action === 'replied' || result.action === 'suppressed') {
               commitReserved()
             } else {

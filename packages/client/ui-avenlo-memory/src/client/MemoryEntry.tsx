@@ -353,6 +353,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     if (hasQuery) {
       setSearchText(nextQuery)
       setDebouncedSearchText(nextQuery)
+    } else if (hasDomain) {
+      setSearchText('')
+      setDebouncedSearchText('')
     }
     resetListPages()
     focusSearchRef.current = true

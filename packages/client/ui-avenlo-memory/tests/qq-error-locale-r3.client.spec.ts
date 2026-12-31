@@ -40,4 +40,17 @@ describe('R3-W6: translateQqErrorCode fallback humanization and zero credential 
     expect(zhMirror).toContain('下载镜像地址')
     expect(zhMirror).toContain('https://')
   })
+
+  it('translates MISSING_SHA256_DIGEST and its Chinese diagnostic into English with local .zip hint', () => {
+    const byCode = translateQqErrorCode('MISSING_SHA256_DIGEST', 'en')
+    expect(byCode).toContain('SHA-256')
+    expect(byCode).toContain('.zip')
+    expect(byCode).not.toMatch(/[\u3400-\u9fff]/u)
+
+    const byMessage = translateQqErrorCode(
+      '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。',
+      'en',
+    )
+    expect(byMessage).toBe(byCode)
+  })
 })

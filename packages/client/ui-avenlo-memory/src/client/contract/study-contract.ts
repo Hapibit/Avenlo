@@ -35,6 +35,7 @@ export interface StudyWorkbenchPageInjected {
     input: StudyEscapeHatchInput,
     signal: AbortSignal,
   ) => Promise<StudyEscapeHatchResult>
+  readonly forgetCard?: (id: MemoryId, signal: AbortSignal) => Promise<void>
   readonly openKnowledgeSource: (sourceRef: StudySourceRef, fallbackQuery?: string) => boolean
   readonly openMemoryBook?: (query?: string) => boolean
   readonly openGraphFile?: (graphFilePath: string, nodeId?: string) => boolean | Promise<boolean>

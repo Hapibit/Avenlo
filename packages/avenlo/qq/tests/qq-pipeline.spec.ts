@@ -1352,7 +1352,7 @@ describe('@deepseek-ai/dsh-avenlo-qq persistence, safety, and turn pipeline', ()
         const getFn: unknown = Reflect.get(qqCtx, 'get')
         return typeof getFn === 'function' ? Reflect.apply(getFn, qqCtx, [name]) : undefined
       },
-      on: (event: string, listener: (...args: unknown[]) => void, options?: { global?: boolean }) => {
+      on: (event: string, listener: (...args: unknown[]) => unknown, options?: { global?: boolean; prepend?: boolean }) => {
         const onFn: unknown = Reflect.get(qqCtx, 'on')
         if (typeof onFn !== 'function') return () => {}
         const dispose: unknown = Reflect.apply(onFn, qqCtx, [event, listener, options])

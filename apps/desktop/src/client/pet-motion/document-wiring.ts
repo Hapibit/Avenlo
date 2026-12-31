@@ -265,6 +265,7 @@ export function createPetDocumentDropController(deps: {
       }), true, '拖入文件发送失败，请检查文件是否可读后重试~')
     },
     onEmptyDrop: () => { deps.setChatPending(false); setStatus('没有读到可用的文件内容哦~', 5000) },
+    onDropRejected: (message) => { deps.setChatPending(false); setStatus(message, 6000) },
     syncInput: deps.syncInput,
   })
 }

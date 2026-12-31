@@ -44,6 +44,7 @@ describe('@deepseek-ai/dsh-avenlo-contracts study contracts', () => {
   it('sanitizes valid StudySourceRef payloads and blocks Windows device paths', () => {
     const clean = sanitizeStudySourceRef({
       libraryId: ' lib-ml ',
+      workspaceId: ' ws-ml-1 ',
       path: 'notes/transformers.pdf',
       title: 'Attention Is All You Need',
       page: 5,
@@ -54,6 +55,7 @@ describe('@deepseek-ai/dsh-avenlo-contracts study contracts', () => {
     })
     expect(clean).toEqual({
       libraryId: 'lib-ml',
+      workspaceId: 'ws-ml-1',
       path: 'notes/transformers.pdf',
       title: 'Attention Is All You Need',
       page: 5,
@@ -62,6 +64,10 @@ describe('@deepseek-ai/dsh-avenlo-contracts study contracts', () => {
       graphFilePath: 'graphs/ml.graph.json',
       nodeId: 'node_attn',
     })
+    expect(sanitizeStudySourceRef({ workspaceId: '../escape' })).toBeUndefined()
+    expect(sanitizeStudySourceRef({ workspaceId: 'ws/nested' })).toBeUndefined()
+    expect(sanitizeStudySourceRef({ workspaceId: 'ws\x00bad' })).toBeUndefined()
+    expect(sanitizeStudySourceRef({ workspaceId: 'a'.repeat(97) })).toBeUndefined()
 
     expect(sanitizeStudySourceRef({ path: '\\??\\C:\\Windows\\win.ini', graphFilePath: '\\\\.\\pipe\\x' })).toBeUndefined()
     expect(sanitizeStudySourceRef({ path: '\\\\??\\C:\\Windows\\win.ini', graphFilePath: '//??/C:/Windows/win.ini' })).toBeUndefined()

@@ -99,6 +99,45 @@ export function raceWithAbortSignal<T>(signal: AbortSignal, promise: Promise<T>)
   })
 }
 
+/**
+ * Run an async operation bounded by timeout, parent abort signals, and periodic liveness predicates.
+ * @param params - Timeout, parent signals, poll interval, liveness check, and async factory.
+ * @returns Resolved operation output unless aborted or timed out.
+ */
+export async function withGuardedTimeoutSignal<T>(params: {
+  readonly timeoutMs: number
+  readonly parentSignals: readonly AbortSignal[]
+  readonly pollMs: number
+  readonly checkAbortReason: () => string | null
+  readonly fn: (signal: AbortSignal) => Promise<T>
+}): Promise<T> {
+  const localController = new AbortController()
+  const poll = (): void => {
+    if (localController.signal.aborted) return
+    const reason = params.checkAbortReason()
+    if (reason) localController.abort(new Error(reason))
+  }
+  poll()
+  const timer = setInterval(poll, params.pollMs)
+  timer.unref()
+  const timeoutTimer = setTimeout(() => {
+    if (!localController.signal.aborted) {
+      const timeoutErr = new Error(`QQ turn operation timed out after ${params.timeoutMs}ms`)
+      timeoutErr.name = 'TimeoutError'
+      localController.abort(timeoutErr)
+    }
+  }, Math.max(1, Math.trunc(params.timeoutMs)))
+  timeoutTimer.unref()
+  const signal = AbortSignal.any([...params.parentSignals, localController.signal])
+  try {
+    signal.throwIfAborted()
+    return await raceWithAbortSignal(signal, Promise.resolve().then(() => params.fn(signal)))
+  } finally {
+    clearInterval(timer)
+    clearTimeout(timeoutTimer)
+  }
+}
+
 /** Sleep asynchronously for `ms` milliseconds with explicit abort resolution or rejection behavior. */
 export function sleepAbortable(ms: number, opts?: SleepAbortableOptions): Promise<void> {
   const bounded = Number.isFinite(ms) ? Math.max(0, Math.trunc(ms)) : 0

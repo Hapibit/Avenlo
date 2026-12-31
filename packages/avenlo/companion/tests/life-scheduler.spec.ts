@@ -205,6 +205,7 @@ async function createRuntimeFixture() {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
   await ctx.plugin(TestSessionQueryEngine)
   await ctx.plugin(PluginState)
   const schedule = new FakeScheduleService()
@@ -339,6 +340,7 @@ it('enforces all execution skip guards (disabled, silent, dnd, voice-active, mod
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
   const adapter = new ScriptedAdapter()
   adapter.replyText = (request) => {
     const promptText = request.messages.flatMap(m => m.content).map(p => (p.type === 'text' ? p.text : '')).join('\n')
@@ -1777,7 +1779,6 @@ it('defers wakeup to nextLocalMidnight on pre-check modelCheck.issue and awaits 
 it('resolves AuxiliaryModel slots for silent model probes and dream permit instead of blocking on a reasoning primary model', async () => {
   const h = await createRuntimeFixture()
   await h.disposeRootB()
-  await h.ctx.plugin(AuxiliaryModel)
   const auxSvc = h.ctx.get('auxiliaryModel')
   if (auxSvc === undefined) throw new Error('expected auxiliaryModel service')
   const offLife = auxSvc.registerPreference('avenlo-companion-life', () => ({
@@ -1846,7 +1847,6 @@ it('resolves AuxiliaryModel slots for silent model probes and dream permit inste
 it('[R4 P1-4] includes AuxiliarySlot route in modelKey so fixing only the auxiliary model clears suppressedConfigError and unblocks silent generation', async () => {
   const h = await createRuntimeFixture()
   await h.disposeRootB()
-  await h.ctx.plugin(AuxiliaryModel)
   const auxSvc = h.ctx.get('auxiliaryModel')
   if (auxSvc === undefined) throw new Error('expected auxiliaryModel service')
 

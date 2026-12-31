@@ -2509,10 +2509,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Updated calibration snapshot, or `{ ok: false }` when the proactive engine is absent.',
       },
       {
-        signature: '@Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: \'ask\' | \'kb\' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: \'ask\' | \'kb\'; error?: string }>',
+        signature: '@Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: \'ask\' | \'kb\' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: \'ask\' | \'kb\'; error?: string; warning?: string }>',
         description: 'Validate and deliver dropped files, inline images, or rich text to a live root Session (`ask`) or knowledge base (`kb`).',
         parameters: [{ name: 'request', description: 'Target `sessionId`, local file `paths`, `inlineImages`, `inlineText`, and delivery `mode`.' }, { name: 'signal', description: 'Request cancellation signal.' }],
-        returns: 'Delivery status receipt `{ ok, mode, error? }`.',
+        returns: 'Delivery status receipt `{ ok, mode, error?, warning? }`.',
       },
       {
         signature: '@Remote async organizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<PetOrganizeBatchResult>',
@@ -15351,7 +15351,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ProspectiveTriggerCue',
-    declaration: 'export type ProspectiveTriggerCue = \'overdue\' | \'due-soon\' | \'time-window\' | \'return-greeting\' | \'idle-gentle\';',
+    declaration: 'export type ProspectiveTriggerCue = \'overdue\' | \'due-soon\' | \'time-window\' | \'tomorrow\' | \'return-greeting\' | \'idle-gentle\';',
   },
   {
     name: 'ProspectiveTriggerType',

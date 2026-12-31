@@ -53,6 +53,7 @@ export const CLIENT_STUDY_FIELD_LIMITS = {
 /** 浏览器端学习来源精准锚点（与 `@deepseek-ai/dsh-avenlo-contracts` `StudySourceRef` 字段同构）。 */
 export interface StudySourceRef {
   readonly libraryId?: string
+  readonly workspaceId?: string
   readonly path?: string
   readonly title?: string
   readonly page?: number
@@ -68,6 +69,7 @@ export interface StudyOpenKnowledgeDetail {
   readonly open?: boolean
   readonly query?: string
   readonly libraryId?: string
+  readonly workspaceId?: string
   readonly path?: string
   readonly title?: string
   readonly page?: number
@@ -181,6 +183,14 @@ function cleanClientSafePath(value: unknown): string | undefined {
   return value.trim()
 }
 
+function cleanClientSafeId(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > maxLen) return undefined
+  if (trimmed.includes('/') || trimmed.includes('\\')) return undefined
+  return isSafeClientRelativeStudyPath(trimmed) ? trimmed : undefined
+}
+
 function cleanClientPosInt(value: unknown, maxVal: number): number | undefined {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > maxVal) return undefined
   return value
@@ -194,6 +204,7 @@ function cleanClientPosInt(value: unknown, maxVal: number): number | undefined {
 export function sanitizeClientStudySourceRef(raw: unknown): StudySourceRef | undefined {
   if (!isPlainRecord(raw)) return undefined
   const libraryId = cleanClientString(raw['libraryId'], CLIENT_STUDY_FIELD_LIMITS.libraryIdMaxChars)
+  const workspaceId = cleanClientSafeId(raw['workspaceId'], CLIENT_STUDY_FIELD_LIMITS.libraryIdMaxChars)
   const path = cleanClientSafePath(raw['path'])
   const title = cleanClientString(raw['title'], CLIENT_STUDY_FIELD_LIMITS.titleMaxChars)
   const page = cleanClientPosInt(raw['page'], CLIENT_STUDY_FIELD_LIMITS.pageMax)
@@ -207,7 +218,7 @@ export function sanitizeClientStudySourceRef(raw: unknown): StudySourceRef | und
   const graphFilePath = cleanClientSafePath(raw['graphFilePath'])
   const nodeId = cleanClientString(raw['nodeId'], CLIENT_STUDY_FIELD_LIMITS.libraryIdMaxChars)
   if (
-    libraryId === undefined && path === undefined && title === undefined
+    libraryId === undefined && workspaceId === undefined && path === undefined && title === undefined
     && page === undefined && startLine === undefined && expectedSha256 === undefined
     && graphFilePath === undefined && nodeId === undefined
   ) {
@@ -215,6 +226,7 @@ export function sanitizeClientStudySourceRef(raw: unknown): StudySourceRef | und
   }
   return {
     ...(libraryId === undefined ? {} : { libraryId }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(path === undefined ? {} : { path }),
     ...(title === undefined ? {} : { title }),
     ...(page === undefined ? {} : { page }),

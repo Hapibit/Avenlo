@@ -91,6 +91,10 @@ export interface CuaWorkerClientOptions {
   readonly loadCuaDriver?: () => Promise<CuaDriverModule>
   /** Idle recycle timeout in milliseconds (0 disables idle recycle, default 60s). */
   readonly idleTimeoutMs?: number
+  /** Maximum wait for subprocess `ready` handshake in milliseconds (0 disables timeout, default 15s). */
+  readonly readyTimeoutMs?: number
+  /** Maximum wait per worker RPC call in milliseconds (0 disables timeout, default 30s). */
+  readonly callTimeoutMs?: number
   /** Optional custom executable path override (for tests). */
   readonly execPath?: string
   /** Optional custom worker script path override (for tests). */
@@ -224,11 +228,16 @@ interface ActiveChildWorker {
   exited: boolean
 }
 
+const DEFAULT_WORKER_READY_TIMEOUT_MS = 15_000
+const DEFAULT_WORKER_CALL_TIMEOUT_MS = 30_000
+
 /**
  * Persistent client managing the isolated `@trycua/cua-driver` worker subprocess (or in-process mock dispatcher).
  */
 export class CuaWorkerClient {
   private readonly idleTimeoutMs: number
+  private readonly readyTimeoutMs: number
+  private readonly callTimeoutMs: number
   private readonly inProcessDispatcher: CuaWorkerDispatcher | undefined
   private activeWorker: ActiveChildWorker | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -242,6 +251,8 @@ export class CuaWorkerClient {
    */
   constructor(private readonly options: CuaWorkerClientOptions = {}) {
     this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? DEFAULT_PERSISTENT_IDLE_MS))
+    this.readyTimeoutMs = Math.max(0, Math.trunc(options.readyTimeoutMs ?? DEFAULT_WORKER_READY_TIMEOUT_MS))
+    this.callTimeoutMs = Math.max(0, Math.trunc(options.callTimeoutMs ?? DEFAULT_WORKER_CALL_TIMEOUT_MS))
     this.inProcessDispatcher = options.loadCuaDriver !== undefined
       ? createCuaWorkerDispatcher({ loadCuaDriver: options.loadCuaDriver })
       : undefined
@@ -315,13 +326,20 @@ export class CuaWorkerClient {
     this.clearIdleTimer()
     if (!worker.ready) {
       worker.readyWaiters += 1
+      const readyTimeoutSignal = this.readyTimeoutMs > 0 ? AbortSignal.timeout(this.readyTimeoutMs) : undefined
+      const waitSignal = signal && readyTimeoutSignal
+        ? AbortSignal.any([signal, readyTimeoutSignal])
+        : (signal ?? readyTimeoutSignal)
       try {
-        if (signal) await runWithAbortSignal(signal, () => worker.readyPromise)
+        if (waitSignal) await runWithAbortSignal(waitSignal, () => worker.readyPromise)
         else await worker.readyPromise
       } catch (error) {
         worker.readyWaiters = Math.max(0, worker.readyWaiters - 1)
+        const readyTimedOut = readyTimeoutSignal?.aborted === true && signal?.aborted !== true
         if (worker === this.activeWorker) {
-          if (!this.isWorkerReady(worker) && signal?.aborted && worker.readyWaiters === 0 && worker.pending.size === 0) {
+          if (readyTimedOut) {
+            this.teardownBrokenWorker(worker, `ready timed out after ${String(this.readyTimeoutMs)}ms`)
+          } else if (!this.isWorkerReady(worker) && signal?.aborted && worker.readyWaiters === 0 && worker.pending.size === 0) {
             this.activeWorker = undefined
             this.clearIdleTimer()
             this.failWorkerPending(worker, toAbortedObservationError(signal.reason))
@@ -329,6 +347,12 @@ export class CuaWorkerClient {
           } else {
             this.scheduleIdleTimer()
           }
+        }
+        if (readyTimedOut) {
+          throw new ObservationError(
+            'BACKEND_FAILED',
+            `observation: CuaDriver 子进程启动超时（${String(this.readyTimeoutMs)}ms），已自动重置`,
+          )
         }
         throw error
       }
@@ -340,11 +364,13 @@ export class CuaWorkerClient {
     this.assertDispatchable(worker, signal)
     return new Promise<T>((resolve, reject) => {
       let settled = false
+      let callTimer: ReturnType<typeof setTimeout> | undefined
 
       const onAbort = (): void => {
         if (settled) return
         settled = true
         worker.pending.delete(reqId)
+        cleanup()
         this.sendCancelBestEffort(worker, reqId)
         this.scheduleIdleTimer()
         reject(toAbortedObservationError(signal?.reason))
@@ -352,10 +378,32 @@ export class CuaWorkerClient {
 
       const cleanup = (): void => {
         signal?.removeEventListener('abort', onAbort)
+        if (callTimer !== undefined) {
+          clearTimeout(callTimer)
+          callTimer = undefined
+        }
       }
 
       if (signal !== undefined) {
         signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      const effectiveTimeoutMs = this.callTimeoutMs <= 0
+        ? 0
+        : (op === 'release_modifiers' || op === 'end_session' ? Math.min(this.callTimeoutMs, 5_000) : this.callTimeoutMs)
+      if (effectiveTimeoutMs > 0) {
+        callTimer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          worker.pending.delete(reqId)
+          cleanup()
+          this.teardownBrokenWorker(worker, `rpc ${op} timed out after ${String(effectiveTimeoutMs)}ms`)
+          reject(new ObservationError(
+            'BACKEND_FAILED',
+            `observation: 桌面操作（${op}）响应超时（${String(effectiveTimeoutMs)}ms），已自动中止`,
+          ))
+        }, effectiveTimeoutMs)
+        if (typeof callTimer.unref === 'function') callTimer.unref()
       }
 
       worker.pending.set(reqId, {

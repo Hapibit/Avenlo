@@ -233,7 +233,11 @@ export async function executeSessionTitleLlm(
     source: { kind: 'dsh-session-title-llm' },
   })]
   using callDeadline = deadline(request.signal, config.timeoutMs, SESSION_TITLE_TIMEOUT_CODE)
-  const { route, configure } = await prepared.slot.resolve(request.route, callDeadline.signal)
+  const { route, configure } = await prepared.slot.resolve(
+    request.route,
+    callDeadline.signal,
+    ctx.get('auxiliaryModel') === undefined ? undefined : { allowPrimaryFallback: false },
+  )
   const maxTokens = config.maxOutputTokens
   const call = await ctx.llm.prepareCall({ ...route, maxTokens }, callDeadline.signal, configure)
   const options: GenerateOptions = deepFreeze({

@@ -2156,4 +2156,83 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       await dispatcher.dispose()
     }
   })
+
+  it('times out and kills wedged cua-worker subprocesses on stalled ready handshake or hung RPC call', async () => {
+    const makeFakeChild = () => {
+      const ee = new EventEmitter()
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      let isKilled = false
+      const kill = vi.fn(() => {
+        isKilled = true
+        ee.emit('exit', null, 'SIGKILL')
+        return true
+      })
+      const child: ChildProcess = Object.assign(ee, {
+        stdin,
+        stdout,
+        stderr,
+        stdio: [stdin, stdout, stderr, null, null] as [PassThrough, PassThrough, PassThrough, null, null],
+        pid: 42424,
+        exitCode: null,
+        signalCode: null,
+        get killed() {
+          return isKilled
+        },
+        connected: false,
+        channel: null,
+        spawnfile: 'node',
+        spawnargs: [],
+        kill,
+        send: () => false,
+        disconnect: () => {},
+        unref: () => child,
+        ref: () => child,
+        [Symbol.dispose]: () => {},
+      })
+      return { child, stdout, kill }
+    }
+
+    // 1. Real subprocess never emits {"type":"ready"} -> rejects with readyTimeoutMs and kills child
+    const hungDir = await mkdtemp(join(tmpdir(), 'avenlo-cua-ready-timeout-'))
+    const hungScript = join(hungDir, 'hung-worker.mjs')
+    await writeFile(hungScript, 'setInterval(() => {}, 10_000)\n', 'utf8')
+    const readyClient = new observation.CuaWorkerClient({
+      readyTimeoutMs: 120,
+      callTimeoutMs: 2_000,
+      execPath: process.execPath,
+      workerScriptPath: hungScript,
+    })
+    try {
+      const readyErr = await readyClient.health().catch((err: unknown) => err)
+      expect(readyErr).toBeInstanceOf(Error)
+      expect(readyErr).toMatchObject({ code: 'BACKEND_FAILED' })
+      expect((readyErr as Error).message).toContain('启动超时')
+      expect(readyClient.workerPid()).toBeUndefined()
+    } finally {
+      readyClient.dispose()
+      await rm(hungDir, { recursive: true, force: true })
+    }
+
+    // 2. Subprocess emits ready, then hangs on RPC call -> rejects with callTimeoutMs and kills child
+    const hungRpc = makeFakeChild()
+    const rpcClient = new observation.CuaWorkerClient({
+      readyTimeoutMs: 200,
+      callTimeoutMs: 40,
+      spawnProcess: () => {
+        queueMicrotask(() => { hungRpc.stdout.write('{"type":"ready","pid":42424}\n') })
+        return hungRpc.child
+      },
+    })
+    try {
+      const rpcErr = await rpcClient.listWindows().catch((err: unknown) => err)
+      expect(rpcErr).toBeInstanceOf(Error)
+      expect(rpcErr).toMatchObject({ code: 'BACKEND_FAILED' })
+      expect((rpcErr as Error).message).toContain('响应超时')
+      expect(hungRpc.kill).toHaveBeenCalled()
+    } finally {
+      rpcClient.dispose()
+    }
+  })
 })

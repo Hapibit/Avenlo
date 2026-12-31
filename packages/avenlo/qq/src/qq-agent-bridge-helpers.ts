@@ -16,12 +16,16 @@ import {
   type BridgeTurnTracker,
   type OwnedInboxQueueState,
 } from './qq-agent-bridge-tracker.ts'
-import { isRecord } from './qq-shared-utils.ts'
+import { escapeXmlText, isRecord } from './qq-shared-utils.ts'
 import { QQ_LIST_CONTACTS_TOOL_NAME, QQ_SEND_TOOL_NAME } from './qq-tools.ts'
 import {
   sliceUtf16Safe,
   type DshHostContextLike,
+  type InboundQqMessage,
   type LoggerLike,
+  type QqOwnerAgentMode,
+  type QqOwnerAgentTaskStatus,
+  type QqUserId,
 } from './types.ts'
 
 export {
@@ -36,9 +40,39 @@ export {
 
 export const SKYDIVE_SESSION_PREFIX = 'avenlo-skydive-'
 export const DEFAULT_SLOW_NOTICE_MS = 1_500
-export const DEFAULT_TASK_TIMEOUT_MS = 180_000
+export const DEFAULT_PROGRESS_NOTICE_MS = 60_000
+export const DEFAULT_TASK_TIMEOUT_MS = 480_000
+export const STUDY_REVIEW_PENDING_TTL_MS = 10 * 60_000
 export const MAX_QQ_REPLY_CHUNK_CHARS = 600
 export const MAX_QQ_REPLY_CHUNKS = 4
+export const OWNER_AGENT_MODE_OFF_HINT = '「QQ 远程让电脑干活」当前尚未开启，所以暂时无法执行 /do 任务。请在电脑端「搭子 → QQ 分身 → 远程让电脑干活」切换为「仅 /do 指令」或「自动识别」并保存，之后再发 /do 指令即可由电脑端执行。'
+export const OWNER_AGENT_USAGE_HINT = '请把需要电脑执行的任务写在指令后面，例如：/do 帮我运行单元测试 或 /干活 整理一下桌面的报告。'
+
+/** Bounded TTL-scoped state tracking an awaiting QQ owner study micro-review answer turn. */
+export interface PendingStudyReviewState {
+  readonly ownerQq: QqUserId
+  readonly sessionId: string
+  readonly expiresAtMs: number
+}
+
+/** Return `pending` only when it belongs to `ownerQq` and has not expired at `nowMs`. */
+export function resolveActivePendingStudyReview(
+  pending: PendingStudyReviewState | null,
+  ownerQq: QqUserId,
+  nowMs: number,
+): PendingStudyReviewState | null {
+  if (!pending || pending.ownerQq !== ownerQq || nowMs >= pending.expiresAtMs) return null
+  return pending
+}
+
+/** Wrap the owner's Turn-2 natural-language study reply so the desktop agent evaluates and records FSRS-6. */
+export function formatStudyReviewAnswerPrompt(answerText: string): string {
+  return [
+    '[QQ 手机端微复测 · 主人作答]',
+    `主人回复：${answerText}`,
+    '请诚实核对准确度、直指概念混淆或遗漏前提（严禁迎合或无脑夸赞），必要时简短纠偏，并调用 `avenlo_memory_study_review({ id, rating })` 记录本次 FSRS-6 评分（1=Again / 2=Hard / 3=Good / 4=Easy）。用适合手机聊天的简短中文回复主人。',
+  ].join('\n')
+}
 const MAX_TASK_SUMMARY_CHARS = 96
 const MAX_SESSION_LABEL_SNIPPET = 28
 
@@ -215,7 +249,7 @@ export interface StructuralBridgeAgent {
   readonly ctx?: {
     readonly tools?: StructuralBridgeAgentTools | undefined
     get?(key: string): unknown
-    on?(event: string, listener: (...args: unknown[]) => void): () => void
+    on?(event: string, listener: (...args: unknown[]) => unknown, options?: { readonly prepend?: boolean }): () => void
   } | undefined
   followup(message: StructuralAgentUserMessage): void
   steer?(message: StructuralAgentUserMessage): void
@@ -674,20 +708,20 @@ export function subscribeBridgeWaitNotices(params: {
       const dedupKey = `approval:${toolName}`
       if (!notifiedKeys.has(dedupKey)) {
         notifiedKeys.add(dedupKey)
-        onWaitNotice(`桌面会话正在等待你确认工具「${toolName}」的操作，请切回电脑端处理以免 3 分钟超时。`)
+        onWaitNotice(`桌面会话正在等待你确认工具「${toolName}」的操作，请切回电脑端处理以免任务超时。`)
       }
     }
     return typeof next === 'function' ? (next as () => unknown)() : undefined
-  })
+  }, { prepend: true })
   if (typeof offApproval === 'function') unsubs.push(offApproval)
 
   const offQuestion = emitter.on('user-questions/request', function (this: unknown, req: unknown, next: unknown) {
     if (matchesScope(this, req) && !notifiedKeys.has('user-questions')) {
       notifiedKeys.add('user-questions')
-      onWaitNotice('桌面会话正在等待你回答提问，请切回电脑端查看以免 3 分钟超时。')
+      onWaitNotice('桌面会话正在等待你回答提问，请切回电脑端查看以免任务超时。')
     }
     return typeof next === 'function' ? (next as () => unknown)() : undefined
-  })
+  }, { prepend: true })
   if (typeof offQuestion === 'function') unsubs.push(offQuestion)
 
   let cleaned = false
@@ -740,4 +774,49 @@ export function installRecursionLock(agent: StructuralBridgeAgent, log?: LoggerL
       }
     }
   }
+}
+
+/** Format display text for an inbound QQ chat message, preferring transcribed voice text over raw `[消息]`. */
+export function formatInboundQqDisplayText(
+  msg: InboundQqMessage,
+  voiceTranscript?: string,
+): string {
+  const trimmedText = msg.text.trim()
+  const hasRecord = msg.segments.some(s => s.type === 'record')
+  const hasRawTextSeg = msg.segments.some(s => s.type === 'text' && s.data.text.trim().length > 0)
+  if (trimmedText) return hasRecord && !hasRawTextSeg ? `[语音] ${trimmedText}` : trimmedText
+  const cleanVoice = voiceTranscript?.trim()
+  if (cleanVoice) return `[语音] ${cleanVoice}`
+  if (hasRecord) return '[语音消息]'
+  return msg.segments.some(s => s.type === 'image') ? '[图片]' : '[消息]'
+}
+
+/** Format the 60-second progress heartbeat message sent to the owner's QQ DM during long desktop tasks. */
+export function formatBridgeProgressNotice(observedSteps: number): string {
+  const stepLabel = observedSteps > 0 ? `（已推进 ${observedSteps} 步）` : ''
+  return `电脑端还在继续处理你的任务${stepLabel}，做完会立刻回复你；如需提前停止可以发送 /cancel。`
+}
+
+/** Format the timeout cancellation message derived from the configured task timeout budget. */
+export function formatBridgeTimeoutMessage(taskTimeoutMs: number): string {
+  const timeoutMinutes = Math.max(1, Math.round(taskTimeoutMs / 60_000))
+  return `电脑端任务执行超过 ${timeoutMinutes} 分钟已自动中止，你可以在电脑端查看进度，或重新发指令继续。`
+}
+
+/** Format trusted dynamic-prefix context describing the live or recent owner desktop remote task. */
+export function formatOwnerDesktopTaskStatusNote(
+  task: QqOwnerAgentTaskStatus | undefined,
+  mode: QqOwnerAgentMode | undefined,
+  nowMs: number,
+): string {
+  if (!task || task.status === 'idle') return ''
+  const summary = task.summary ? escapeXmlText(task.summary) : '桌面任务'
+  if (task.status === 'running') {
+    const elapsedSec = task.startedAtMs ? Math.max(0, Math.round((nowMs - task.startedAtMs) / 1_000)) : 0
+    return `<owner_desktop_task_status trust="system">当前电脑端远程任务状态: 执行中 | 内容: ${summary} | 已运行: ${elapsedSec}秒。如主人询问进度请如实告知正在推进；发 /cancel 可中止，发 /do &lt;内容&gt; 可补充指令。</owner_desktop_task_status>`
+  }
+  if (task.updatedAtMs !== undefined && nowMs - task.updatedAtMs <= 10 * 60_000) {
+    return `<owner_desktop_task_status trust="system">最近一次电脑端远程任务状态: ${task.status} | 内容: ${summary} | 远程干活模式: ${mode ?? 'off'}。需要执行电脑端操作可提示主人发送 /do &lt;具体任务&gt;。</owner_desktop_task_status>`
+  }
+  return ''
 }

@@ -393,7 +393,11 @@ export interface DshHostContextLike {
   readonly attachments?: DshAttachmentsServiceLike | undefined
   get?(name: string): unknown
   effect?(fn: () => () => void): void
-  on?(event: string, listener: (...args: unknown[]) => void): () => void
+  on?(
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    options?: { readonly global?: boolean; readonly prepend?: boolean },
+  ): () => void
   emit?(event: string, ...args: unknown[]): void
   logger?(scope: string): LoggerLike
 }

@@ -243,12 +243,10 @@ export async function resolveAuxiliarySlotRoute(params: {
   const { ctx, slot, preferredAgent, signal } = params
   const primary = readPrimaryRoute(ctx, preferredAgent)
   if (slot === undefined) {
-    return primary.route !== undefined
-      ? { route: { ...primary.route, fromAuxiliary: false } }
-      : pickDefined({ selectionError: primary.selectionError })
+    return pickDefined({ selectionError: primary.selectionError })
   }
   try {
-    const resolved = await slot.resolve(primary.route, signal)
+    const resolved = await slot.resolve(primary.route, signal, { allowPrimaryFallback: false })
     const provider = resolved.route.provider.trim()
     const model = resolved.route.model.trim()
     if (provider && model) {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
@@ -337,6 +338,9 @@ describe('avenlo-token-usage store, backfill, and remote', () => {
       resolveModelInfo: async () => ({ provider: currentRoute.provider, id: currentRoute.model, name: currentRoute.model }),
       prepareCall: async () => nextPrepareImpl(),
     } as never)
+    await ctx.plugin(AuxiliaryModel, {
+      sameProviderSiblings: { 'deepseek-official': ['*'], 'aliyun-bailian': ['*'] },
+    })
 
     applyTokenUsage(ctx, TokenUsageConfig({}))
     const bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)

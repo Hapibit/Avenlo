@@ -3800,11 +3800,43 @@ it('uses dynamic companion petName in chat log and drop badge while omitting red
   expect(container.querySelector('[data-pet-drop-mode="ask"]')).not.toBeNull()
   expect(container.querySelector('[data-pet-drop-mode="kb"]')).not.toBeNull()
   expect(container.querySelector('[data-pet-drop-mode="organize"]')).not.toBeNull()
-  const dragLeave = new Event('dragleave', { bubbles: true, cancelable: true })
-  Object.defineProperty(dragLeave, 'relatedTarget', { value: null })
-  container.dispatchEvent(dragLeave)
-  expect(container.dataset.dropActive).toBeUndefined()
-  expect(dropOverlay.hidden).toBe(true)
+  vi.useFakeTimers()
+  try {
+    const dragLeaveNull = new Event('dragleave', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragLeaveNull, 'relatedTarget', { value: null })
+    container.dispatchEvent(dragLeaveNull)
+    // Defers clear for 60ms over pointer-events: none children; subsequent dragover cancels flicker.
+    expect(container.dataset.dropActive).toBe('true')
+    expect(dropOverlay.hidden).toBe(false)
+    vi.advanceTimersByTime(30)
+    const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragOver, 'dataTransfer', {
+      value: { types: ['Files'], files: [], items: [{ kind: 'file', type: 'text/plain' }], dropEffect: 'none' },
+    })
+    container.dispatchEvent(dragOver)
+    vi.advanceTimersByTime(100)
+    expect(container.dataset.dropActive).toBe('true')
+    expect(dropOverlay.hidden).toBe(false)
+
+    // Without a follow-up drag event, relatedTarget: null clears after 60ms.
+    container.dispatchEvent(dragLeaveNull)
+    vi.advanceTimersByTime(59)
+    expect(container.dataset.dropActive).toBe('true')
+    vi.advanceTimersByTime(1)
+    expect(container.dataset.dropActive).toBeUndefined()
+    expect(dropOverlay.hidden).toBe(true)
+
+    // A real outside Node clears synchronously without waiting for the 60ms timer.
+    container.dispatchEvent(dragEnter)
+    expect(container.dataset.dropActive).toBe('true')
+    const dragLeaveOutside = new Event('dragleave', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragLeaveOutside, 'relatedTarget', { value: document.body })
+    container.dispatchEvent(dragLeaveOutside)
+    expect(container.dataset.dropActive).toBeUndefined()
+    expect(dropOverlay.hidden).toBe(true)
+  } finally {
+    vi.useRealTimers()
+  }
 
   const css = readFileSync(new FileURL('../src/client/pet.css', import.meta.url), 'utf8')
   const dropOverlayRule = /\.pet-drop-overlay\s*\{[^}]*\}/u.exec(css)?.[0] ?? ''
@@ -4936,6 +4968,7 @@ it('handles 2D walk-to with taskGuard priority, clip fallback, smooth return, ed
   const organizePill = container.querySelector<HTMLElement>('[data-pet-drop-mode="organize"]')!
   expect(organizePill).not.toBeNull()
   expect(organizePill.textContent).toBe('帮我整理到仓库')
+  Object.assign(api, { getPathForFile: (file: File) => `C:\\Users\\demo\\Desktop\\${file.name}` })
   const docFile = new File(['notes'], 'invoice.txt', { type: 'text/plain' })
   const dt = { types: ['Files'], files: [docFile], items: [{ kind: 'file', type: 'text/plain' }], dropEffect: 'none' }
   const dragEnter = new Event('dragenter', { bubbles: true, cancelable: true })
@@ -4951,6 +4984,7 @@ it('handles 2D walk-to with taskGuard priority, clip fallback, smooth return, ed
   expect(api.report).toHaveBeenCalledWith(expect.objectContaining({
     type: 'drop-files',
     mode: 'organize',
+    paths: ['C:\\Users\\demo\\Desktop\\invoice.txt'],
   }))
 
   // 4. Bubble capsule (green/dark), inline meme thumbnail (hidden on error), and refile-organized inline category picker
@@ -5114,7 +5148,7 @@ it('preserves local video file paths in organize drop mode without pushing chat 
   expect(input.value).toBe('桌面上刚新增了「合同.pdf」，帮我看看')
   expect(stage.style.transform).toBe('')
 
-  // Staged video file submitted from composer in organize mode preserves local path & bypasses chat log
+  // Staged video file submitted from composer in organize mode preserves local path, bypasses chat log, and keeps draft text
   const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!
   const stagedVideo = new File([new Uint8Array([1, 2, 3])], 'meeting-rec.mp4', { type: 'video/mp4' })
   Object.defineProperty(fileInput, 'files', { value: [stagedVideo], configurable: true })
@@ -5131,6 +5165,25 @@ it('preserves local video file paths in organize drop mode without pushing chat 
     paths: ['C:\\Users\\demo\\Desktop\\meeting-rec.mp4'],
   }))
   expect(container.querySelectorAll('.pet-chat-log-row').length).toBe(chatRowsBefore)
+  expect(input.value).toBe('桌面上刚新增了「合同.pdf」，帮我看看')
+
+  // Video dropped onto kb pill preserves local path instead of extracting keyframes and dropping resolvedPath
+  const kbPill = container.querySelector<HTMLElement>('[data-pet-drop-mode="kb"]')!
+  const kbVideo = new File([new Uint8Array([9, 8, 7, 6])], 'lecture.mp4', { type: 'video/mp4' })
+  const kbDt = { types: ['Files'], files: [kbVideo], items: [{ kind: 'file', type: 'video/mp4' }], dropEffect: 'none' }
+  const kbDragEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(kbDragEnter, 'dataTransfer', { value: kbDt })
+  container.dispatchEvent(kbDragEnter)
+  const kbDrop = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(kbDrop, 'dataTransfer', { value: kbDt })
+  kbPill.dispatchEvent(kbDrop)
+  await vi.advanceTimersByTimeAsync(10)
+  await flush()
+  expect(api.report).toHaveBeenCalledWith(expect.objectContaining({
+    type: 'drop-files',
+    mode: 'kb',
+    paths: ['C:\\Users\\demo\\Desktop\\lecture.mp4'],
+  }))
 
   // Closing composer via Escape and clearing any organize status bubble unsuppresses edge-peek back to +45deg
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
@@ -5155,6 +5208,34 @@ it('preserves local video file paths in organize drop mode without pushing chat 
   expect(dragMoves[0]).toBeGreaterThanOrEqual(peekWindowX)
   expect(dragMoves.at(-1)).toBeCloseTo(peekWindowX + 20, -1)
   window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0, screenX: 120, screenY: 200 }))
+})
+
+it('skips reading pathless blobs in organize mode and deduplicates staged files using resolved path and lastModified', async () => {
+  const { extractPetFilesPayload } = await import('../src/client/pet-drop-files.ts')
+  const imgFile = new File([new Uint8Array([1, 2, 3])], 'shot.png', { type: 'image/png' })
+  const txtFile = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+  const imgBufSpy = vi.spyOn(imgFile, 'arrayBuffer')
+  const txtSpy = vi.spyOn(txtFile, 'text')
+  const extracted = await extractPetFilesPayload([imgFile, txtFile], document, window, () => '', 'organize')
+  expect(extracted).toEqual({ paths: [], inlineImages: [] })
+  expect(imgBufSpy).not.toHaveBeenCalled()
+  expect(txtSpy).not.toHaveBeenCalled()
+
+  const { container, api } = await activated()
+  const pathMap = new WeakMap<File, string>()
+  Object.assign(api, { getPathForFile: (file: File) => pathMap.get(file) ?? '' })
+  const f1 = new File(['same'], 'report.txt', { type: 'text/plain', lastModified: 1000 })
+  const f2 = new File(['same'], 'report.txt', { type: 'text/plain', lastModified: 1000 })
+  const f1Dup = new File(['same'], 'report.txt', { type: 'text/plain', lastModified: 1000 })
+  pathMap.set(f1, 'C:\\a\\report.txt')
+  pathMap.set(f2, 'C:\\b\\report.txt')
+  pathMap.set(f1Dup, 'C:\\a\\report.txt')
+
+  container.querySelector<HTMLButtonElement>('[data-pet-chat]')!.click()
+  const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!
+  Object.defineProperty(fileInput, 'files', { value: [f1, f2, f1Dup], configurable: true })
+  fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+  expect(container.querySelectorAll('[data-pet-remove-staged]')).toHaveLength(2)
 })
 
 it('plays Xiaoyi voice pack with non-repeat rotation/cooldowns, stops on call/silent/hide, and protects tail-slap, workRail, call-end, and todo delete confirmation', async () => {
@@ -6982,4 +7063,119 @@ it('closes the todo panel via header × button, flips workRail opposite off-head
   expect(overlayLeftVp + overlayWidth).toBeLessThanOrEqual(1196)
   expect(overlayTopVp).toBeGreaterThanOrEqual(4)
   expect(overlayTopVp + overlayHeight).toBeLessThanOrEqual(856)
+})
+
+it('handles directory drops cleanly per mode, guides UNC network paths, trims >200-char inline image names, and skips NUL binary text blobs', async () => {
+  const container = document.createElement('main')
+  document.body.append(container)
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  let listener: ((message: PetDesktopMessage) => void) | undefined
+  const reportMock = vi.fn<PetRendererApi['report']>(async () => {})
+  const api: PetRendererApi = {
+    ready: vi.fn(async () => ({ generation: 1, identity: { petId: 'alpha', ownerEpoch: 'epoch-one' } })),
+    report: reportMock,
+    input: vi.fn<PetRendererApi['input']>(async () => {}),
+    move: vi.fn<PetRendererApi['move']>(async () => {}),
+    subscribe: vi.fn((callback: Parameters<PetRendererApi['subscribe']>[0]) => { listener = callback; return () => { listener = undefined } }),
+    getPathForFile: (file: File) => {
+      if (file.name === 'my-project') return 'C:\\Users\\demo\\Desktop\\my-project'
+      if (file.name === 'remote.docx') return '\\\\server\\share\\remote.docx'
+      return ''
+    },
+  }
+  const players: { resolve: () => void }[] = []
+  const mounted = mountPetDocument(container, api, {
+    loadTimeoutMs: 100,
+    createPlayer: () => {
+      let resolve!: () => void
+      const preparing = new Promise<void>((success) => { resolve = success })
+      players.push({ resolve })
+      return {
+        setAppearance: vi.fn<(input: PetPlayerAppearance) => Promise<void>>(() => preparing),
+        play: vi.fn<PetPlayer['play']>(() => ({ accepted: true })),
+        cancel: vi.fn<(commandId: string) => void>(),
+        dispose: vi.fn<() => void>(),
+      }
+    },
+  })
+  cleanups.push(() => { mounted.dispose() })
+  await flush()
+  listener?.({ type: 'appearance', appearance: appearance() })
+  players[0]!.resolve()
+  await flush()
+  listener?.({ type: 'activate', generation: 1, requestId: 'prepare-1', appearanceRevision: 1 })
+  const bubble = container.querySelector<HTMLElement>('.pet-bubble')!
+  const kbPill = container.querySelector<HTMLElement>('[data-pet-drop-mode="kb"]')!
+  const askPill = container.querySelector<HTMLElement>('[data-pet-drop-mode="ask"]')!
+
+  // 1. Directory dropped onto kb pill shows clear Chinese guidance and never fires invalid IPC
+  const dirFile = new File([], 'my-project', { type: '' })
+  const dirDt = {
+    types: ['Files'],
+    files: [dirFile],
+    items: [{ kind: 'file', type: '', webkitGetAsEntry: () => ({ isDirectory: true }) }],
+    dropEffect: 'none',
+  }
+  const kbEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(kbEnter, 'dataTransfer', { value: dirDt })
+  container.dispatchEvent(kbEnter)
+  const kbDrop = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(kbDrop, 'dataTransfer', { value: dirDt })
+  kbPill.dispatchEvent(kbDrop)
+  await flush()
+  expect(reportMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'drop-files' }))
+  expect(bubble.textContent).toContain('存入知识库仅支持具体文件')
+
+  // 2. Directory dropped onto ask pill forwards mode='ask' with the folder path
+  const askEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(askEnter, 'dataTransfer', { value: dirDt })
+  container.dispatchEvent(askEnter)
+  const askDrop = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(askDrop, 'dataTransfer', { value: dirDt })
+  askPill.dispatchEvent(askDrop)
+  await vi.waitFor(() => {
+    expect(reportMock).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'drop-files',
+      mode: 'ask',
+      paths: ['C:\\Users\\demo\\Desktop\\my-project'],
+    }))
+  })
+
+  // 3. UNC network share path shows actionable local-disk hint instead of generic IPC rejection
+  reportMock.mockClear()
+  const uncFile = new File(['doc'], 'remote.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })
+  const uncDt = { types: ['Files'], files: [uncFile], items: [{ kind: 'file', type: uncFile.type }], dropEffect: 'none' }
+  const uncEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(uncEnter, 'dataTransfer', { value: uncDt })
+  container.dispatchEvent(uncEnter)
+  const uncDrop = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(uncDrop, 'dataTransfer', { value: uncDt })
+  askPill.dispatchEvent(uncDrop)
+  await flush()
+  expect(reportMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'drop-files' }))
+  expect(bubble.textContent).toContain('网络共享或虚拟路径')
+
+  // 4. Pathless image with >200-char filename ending in space at char 200 trims cleanly, and NUL binary blob is skipped
+  const longImgName = `${'a'.repeat(199)} extra.png`
+  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], longImgName, { type: 'image/png' })
+  const binDocx = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x06])], 'raw.docx', { type: '' })
+  const mixDt = {
+    types: ['Files'],
+    files: [pngFile, binDocx],
+    items: [{ kind: 'file', type: 'image/png' }, { kind: 'file', type: '' }],
+    dropEffect: 'none',
+  }
+  const mixEnter = new Event('dragenter', { bubbles: true, cancelable: true })
+  Object.defineProperty(mixEnter, 'dataTransfer', { value: mixDt })
+  container.dispatchEvent(mixEnter)
+  const mixDrop = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(mixDrop, 'dataTransfer', { value: mixDt })
+  askPill.dispatchEvent(mixDrop)
+  await vi.waitFor(() => {
+    const call = reportMock.mock.calls.findLast(([ev]) => ev.type === 'drop-files')?.[0] as
+      | Extract<import('@deepseek-ai/dsh-avenlo-pet/desktop').PetDesktopEvent, { type: 'drop-files' }>
+      | undefined
+    expect(call?.inlineImages?.[0]?.name).toBe('a'.repeat(199))
+    expect(call?.inlineText).toBeUndefined()
+  })
 })

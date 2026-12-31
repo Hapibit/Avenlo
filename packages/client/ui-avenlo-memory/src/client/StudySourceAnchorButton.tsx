@@ -106,6 +106,7 @@ export function StudySourceAnchorButton({
       open: true,
       query,
       libraryId: clean.libraryId,
+      workspaceId: clean.workspaceId,
       path: clean.path,
       title: clean.title,
       page: clean.page,

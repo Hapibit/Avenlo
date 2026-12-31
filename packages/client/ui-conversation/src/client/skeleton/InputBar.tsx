@@ -706,15 +706,16 @@ export const InputBar = memo(function InputBar({
               <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
                 <button
                   type="button"
-                  className={clsx(css.primary, css.stop)}
+                  className={css.stopSecondary}
                   aria-label={t('input.stop')}
                   disabled={stopAction === undefined}
                   onMouseDown={keepFocus}
                   onClick={stopAction}
                 >
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
+                  <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden>
+                    <rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" />
                   </svg>
+                  <span className={css.stopSecondaryLabel}>{t('input.stop')}</span>
                 </button>
               </Tooltip>
             )}

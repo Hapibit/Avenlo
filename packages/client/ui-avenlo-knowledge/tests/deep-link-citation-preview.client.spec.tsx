@@ -438,6 +438,7 @@ describe('Knowledge S4: exact page/line deep-link preview in KnowledgeEntry', ()
           <KnowledgeCitationOverlay
             readCitationPreview={readCitationPreview}
             getActiveSessionId={() => sid}
+            getActiveWorkspaceId={() => 'ws-other'}
             t={formatZh}
           />
           <KnowledgeEntry
@@ -476,6 +477,7 @@ describe('Knowledge S4: exact page/line deep-link preview in KnowledgeEntry', ()
         sessionId: sid,
         open: true,
         libraryId: 'lib-la',
+        workspaceId: 'ws-ov',
         path: 'books/linear-algebra.pdf',
         title: 'Linear Algebra Ch.2',
         page: 9,
@@ -493,6 +495,14 @@ describe('Knowledge S4: exact page/line deep-link preview in KnowledgeEntry', ()
       expect(document.body.querySelector('[data-avenlo-kb-citation-excerpt]')).not.toBeNull()
     })
     expect(readCitationPreview).toHaveBeenCalledTimes(1)
+    expect(readCitationPreview).toHaveBeenLastCalledWith({
+      libraryId: 'lib-la',
+      workspaceId: 'ws-ov',
+      path: 'books/linear-algebra.pdf',
+      page: 9,
+      startLine: 40,
+      expectedSha256: expectedSha,
+    }, expect.any(AbortSignal))
 
     const reactions: Record<string, unknown>[] = []
     const addBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-kb-citation-add-study]')!
@@ -552,6 +562,7 @@ describe('Knowledge S4: exact page/line deep-link preview in KnowledgeEntry', ()
       escapeHatch: true,
       sourceRef: {
         libraryId: 'lib-la',
+        workspaceId: 'ws-ov',
         path: 'books/linear-algebra.pdf',
         title: 'Linear Algebra Ch.2',
         page: 9,

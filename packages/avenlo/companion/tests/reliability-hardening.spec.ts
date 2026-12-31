@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -225,6 +226,7 @@ describe('companion reliability & performance hardening', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     const adapter = new EchoAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)
     const provideFn: unknown = Reflect.get(ctx, 'provide')

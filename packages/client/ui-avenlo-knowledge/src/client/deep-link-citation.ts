@@ -32,9 +32,8 @@ export function parseDeepLinkCitationPreview(
   if (sanitized?.path === undefined || !isSafeClientRelativeStudyPath(sanitized.path)) {
     return null
   }
-  const workspaceId = citationWorkspaceId !== undefined && citationWorkspaceId !== ''
-    ? citationWorkspaceId
-    : undefined
+  const workspaceId = sanitized.workspaceId
+    ?? (citationWorkspaceId !== undefined && citationWorkspaceId !== '' ? citationWorkspaceId : undefined)
   const request: CitationPreviewRequest = {
     path: sanitized.path,
     ...pickDefined({

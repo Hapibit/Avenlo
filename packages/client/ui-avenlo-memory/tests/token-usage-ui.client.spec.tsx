@@ -255,7 +255,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     render(<TokenUsagePage {...makeBaseProps({ loadOverview, loadDayDetail })} />)
 
     await waitFor(() => {
-      expect(screen.getByText('185.0K')).toBeTruthy()
+      expect(screen.getByText('18.5 万')).toBeTruthy()
     })
     expect(document.querySelectorAll('h1')).toHaveLength(1)
     expect(screen.queryByRole('switch')).toBeNull()
@@ -295,7 +295,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     fireEvent.mouseEnter(peakCell)
     const dailyTooltip = screen.getByRole('tooltip')
     expect(dailyTooltip.textContent).toContain('12月23日')
-    expect(dailyTooltip.textContent).toContain('128,000 个 Token')
+    expect(dailyTooltip.textContent).toContain('12.8 万 Token')
     expect(screen.queryByText(/预览 2026-12-23/u)).toBeNull()
     fireEvent.mouseLeave(peakCell)
     expect(screen.queryByRole('tooltip')).toBeNull()
@@ -392,7 +392,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     expect(weeklyBtns[2]!.closest('[role="row"]')?.getAttribute('data-col-active')).toBe('true')
     const weeklyTooltip = screen.getByRole('tooltip')
     expect(weeklyTooltip.textContent).toContain('2026年10月26日起的一周')
-    expect(weeklyTooltip.textContent).toContain('100,000 个 Token')
+    expect(weeklyTooltip.textContent).toContain('10 万 Token')
     fireEvent.mouseLeave(weeklyBtns[2]!)
     expect(weeklyBtns[2]!.closest('[role="row"]')?.getAttribute('data-col-active')).toBeNull()
 
@@ -404,7 +404,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     fireEvent.focus(cumBtns[2]!)
     const cumTooltip = screen.getByRole('tooltip')
     expect(cumTooltip.textContent).toContain('累计至 2026年10月26日起的一周')
-    expect(cumTooltip.textContent).toContain('120,000 个 Token')
+    expect(cumTooltip.textContent).toContain('12 万 Token')
 
     // Switch to a 0-token surface filter: composition bar renders neutral empty track with 0 segments.
     fireEvent.click(screen.getByRole('button', { name: '语音通话' }))
@@ -553,7 +553,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     render(<TokenUsagePage {...makeBaseProps({ loadOverview, loadDayDetail, subscribeChanges })} />)
 
     await waitFor(() => {
-      expect(screen.getByText('185.0K')).toBeTruthy()
+      expect(screen.getByText('18.5 万')).toBeTruthy()
     })
     act(() => { notifyChanged?.() })
     await waitFor(() => {
@@ -618,7 +618,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(screen.getByText('185.0K')).toBeTruthy()
+    expect(screen.getByText('18.5 万')).toBeTruthy()
     expect(loadOverview).toHaveBeenCalledTimes(2)
   })
 
@@ -654,7 +654,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     })
 
     await waitFor(() => {
-      expect(screen.getByText('185.0K')).toBeTruthy()
+      expect(screen.getByText('18.5 万')).toBeTruthy()
     })
     expect(loadOverview).toHaveBeenCalledTimes(1)
     expect(subscribeChanges).toHaveBeenCalledTimes(1)
@@ -677,7 +677,7 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
 
     render(<TokenUsagePage {...makeBaseProps({ loadOverview, loadDayDetail })} />)
     await waitFor(() => {
-      expect(screen.getByText('185.0K')).toBeTruthy()
+      expect(screen.getByText('18.5 万')).toBeTruthy()
     })
 
     // Select a day under 'all' -> calls loadDayDetail(day, signal).
@@ -754,5 +754,53 @@ describe('TokenUsagePage & TokenHeatmapGrid', () => {
     expect(screen.queryByRole('button', { name: '语音通话' })).toBeNull()
     expect(screen.queryByRole('button', { name: '视频冲浪' })).toBeNull()
     expect(screen.queryByRole('button', { name: '后台陪伴' })).toBeNull()
+  })
+
+  it('formats Chinese token counts strictly with 万 and 亿 units (exact below 1万)', async () => {
+    const overview = makeSampleOverview({
+      totals: {
+        ...makeSampleOverview().totals,
+        totalTokens: 1_360_767_289,
+      },
+      heatmap: [
+        {
+          day: '2026-11-02',
+          totalTokens: 1_360_767_289,
+          inputTokens: 1_000_000_000,
+          cacheReadTokens: 300_000_000,
+          cacheWriteTokens: 0,
+          outputTokens: 60_767_289,
+          reasoningTokens: 0,
+          callCount: 120,
+          estimatedTokens: 0,
+          level: 4,
+        },
+        {
+          day: '2026-11-03',
+          totalTokens: 8_200,
+          inputTokens: 8_200,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          callCount: 2,
+          estimatedTokens: 0,
+          level: 1,
+        },
+      ],
+    })
+    render(<TokenUsagePage {...makeBaseProps({ loadOverview: async () => overview })} />)
+    await waitFor(() => {
+      expect(screen.getByText('13.61 亿')).toBeTruthy()
+    })
+
+    const yiCell = screen.getByRole('button', { name: /2026-11-02/u })
+    fireEvent.mouseEnter(yiCell)
+    expect(screen.getByRole('tooltip').textContent).toContain('13.61 亿 Token')
+    fireEvent.mouseLeave(yiCell)
+
+    const smallCell = screen.getByRole('button', { name: /2026-11-03/u })
+    fireEvent.mouseEnter(smallCell)
+    expect(screen.getByRole('tooltip').textContent).toContain('8,200 Token')
   })
 })

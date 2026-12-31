@@ -21,11 +21,16 @@ import {
   CANCEL_COMMAND_RE,
   createBridgeTurnTracker,
   createBridgeUserMessage,
+  DEFAULT_PROGRESS_NOTICE_MS,
   DEFAULT_SLOW_NOTICE_MS,
   DEFAULT_TASK_TIMEOUT_MS,
   EXPLICIT_TASK_RE,
   extractPureAssistantText,
+  formatBridgeProgressNotice,
+  formatBridgeTimeoutMessage,
+  formatInboundQqDisplayText,
   formatPinnedSessionUnavailableMessage,
+  formatStudyReviewAnswerPrompt,
   GUI_TAKEOVER_DENIED_TOOLS,
   hasOwnedMessageQueuedInInbox,
   installRecursionLock,
@@ -33,14 +38,19 @@ import {
   isClearComputerWorkIntent,
   isSessionEventLike,
   listEligibleDesktopRoots,
+  OWNER_AGENT_MODE_OFF_HINT,
+  OWNER_AGENT_USAGE_HINT,
   QQ_BRIDGE_DENIED_TOOLS,
   readFallbackAssistantReply,
   readSessionEvents,
   readTurnEndOutcome,
+  resolveActivePendingStudyReview,
   splitReplyIntoQqChunks,
+  STUDY_REVIEW_PENDING_TTL_MS,
   subscribeBridgeWaitNotices,
   summarizeTask,
   type EligibleDesktopRoot,
+  type PendingStudyReviewState,
   type StructuralAgentUserMessage,
   type StructuralBridgeAgent,
   type StructuralBridgeAgentsRegistry,
@@ -174,7 +184,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
   let disposed = false
   let activeRun: ActiveTaskRun | null = null
   let lastStatus: QqOwnerAgentTaskStatus = { status: 'idle' }
+  let pendingStudyReview: PendingStudyReviewState | null = null
 
+  const clearPendingStudyReview = (sessionId?: string): void => {
+    if (pendingStudyReview && (sessionId === undefined || pendingStudyReview.sessionId === sessionId)) {
+      pendingStudyReview = null
+    }
+  }
   const isBridgeDisposed = (): boolean => disposed || deps.isDisposed()
 
   type TargetResolution =
@@ -236,14 +252,13 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     if (deps.memory.getVerifiedOwnerQqId() !== ownerQq) return
     const ts = now()
     for (const msg of batch) {
-      const clean = msg.text.trim()
-      if (!clean) continue
+      if (!msg.text.trim()) continue
       deps.chat.recordMessage({
         scopeKey: 'owner_main',
         direction: 'in',
         senderId: msg.senderId,
         senderName: msg.senderNickname,
-        text: clean,
+        text: formatInboundQqDisplayText(msg),
         createdAt: msg.receivedAtMs || ts,
       })
     }
@@ -337,8 +352,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     readonly taskBody: string
     readonly qqMessageId?: string | undefined
     readonly dispatchMode: 'followup' | 'steer'
+    readonly isStudyReviewTurn?: boolean | undefined
   }): ActiveTaskRun => {
-    const { agent, sessionId, ownerQq, taskBody, qqMessageId, dispatchMode } = params
+    const { agent, sessionId, ownerQq, taskBody, qqMessageId, dispatchMode, isStudyReviewTurn } = params
     const taskId = `qq-task-${randomUUID().slice(0, 8)}`
     const startedAtMs = now()
     const summary = summarizeTask(taskBody)
@@ -354,7 +370,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     })
 
     let lastPureAssistantText: string | null = null
+    let observedSteps = 0
     let slowTimer: ReturnType<typeof setTimeout> | null = null
+    let progressTimer: ReturnType<typeof setTimeout> | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let releaseLock: () => void = () => {}
     let unsubscribe: () => void = () => {}
@@ -370,14 +388,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     }
 
     const cleanupResources = (): void => {
-      if (slowTimer !== null) {
-        clearTimeout(slowTimer)
-        slowTimer = null
-      }
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer)
-        timeoutTimer = null
-      }
+      if (slowTimer !== null) { clearTimeout(slowTimer); slowTimer = null }
+      if (progressTimer !== null) { clearTimeout(progressTimer); progressTimer = null }
+      if (timeoutTimer !== null) { clearTimeout(timeoutTimer); timeoutTimer = null }
       unsubscribeWaitNotices()
       unsubscribe()
       releaseLock()
@@ -404,17 +417,16 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       }
 
       const finalSnapshot = updateStatus({
-        status: paramsOut.status,
-        taskId,
-        sessionId,
-        summary: run.summary,
-        startedAtMs,
-        updatedAtMs: now(),
+        status: paramsOut.status, taskId, sessionId, summary: run.summary, startedAtMs, updatedAtMs: now(),
       })
-
-      if (paramsOut.notifyQqText) {
-        await sendOwnerReply(ownerQq, paramsOut.notifyQqText)
+      if (isStudyReviewTurn) {
+        if (paramsOut.status === 'completed' && canSendToOwner(ownerQq)) {
+          pendingStudyReview = { ownerQq, sessionId, expiresAtMs: now() + STUDY_REVIEW_PENDING_TTL_MS }
+        } else {
+          clearPendingStudyReview(sessionId)
+        }
       }
+      if (paramsOut.notifyQqText) await sendOwnerReply(ownerQq, paramsOut.notifyQqText)
       resolveCompletion(finalSnapshot)
       return finalSnapshot
     }
@@ -439,14 +451,8 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     }
 
     activeRun = run
-    updateStatus({
-      status: 'running',
-      taskId,
-      sessionId,
-      summary,
-      startedAtMs,
-      updatedAtMs: startedAtMs,
-    })
+    if (isStudyReviewTurn) pendingStudyReview = { ownerQq, sessionId, expiresAtMs: startedAtMs + STUDY_REVIEW_PENDING_TTL_MS }
+    updateStatus({ status: 'running', taskId, sessionId, summary, startedAtMs, updatedAtMs: startedAtMs })
 
     const handleSettledTurnEnd = (event: StructuralSessionEvent): void => {
       if (run.settled) return
@@ -501,6 +507,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       sessionId,
       (event) => {
         if (run.settled) return
+        if (event.type === 'step/start') observedSteps += 1
         const step = turnTracker.observe(event)
         if (step.action === 'assistant_text') {
           lastPureAssistantText = step.text
@@ -512,6 +519,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       },
       () => {
         if (run.settled) return
+        clearPendingStudyReview(sessionId)
         void finalize({
           status: 'failed',
           notifyQqText: '目标桌面会话已关闭，本次电脑任务未能继续完成。',
@@ -542,13 +550,23 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       slowTimer.unref()
     }
 
+    if (taskTimeoutMs > DEFAULT_PROGRESS_NOTICE_MS + 15_000) {
+      progressTimer = setTimeout(() => {
+        progressTimer = null
+        if (run.settled) return
+        void sendOwnerReply(ownerQq, formatBridgeProgressNotice(observedSteps)).then(undefined, (err: unknown) => {
+          deps.log?.warn?.(`[avenlo-qq] progress notice send warning: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      }, DEFAULT_PROGRESS_NOTICE_MS)
+      progressTimer.unref()
+    }
     timeoutTimer = setTimeout(() => {
       timeoutTimer = null
       if (run.settled) return
       void finalize({
         status: 'timeout',
         cancelAgent: true,
-        notifyQqText: '电脑端任务执行超过 3 分钟已自动中止，你可以在电脑端查看进度，或重新发指令继续。',
+        notifyQqText: formatBridgeTimeoutMessage(taskTimeoutMs),
       }).then(undefined, (err: unknown) => {
         deps.log?.warn?.(`[avenlo-qq] timeout finalize warning: ${err instanceof Error ? err.message : String(err)}`)
       })
@@ -630,40 +648,39 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       const rawText = batch.map(m => m.text.trim()).filter(Boolean).join('\n').trim()
       if (!rawText) return { handled: false }
 
-      if (mode === 'off') {
-        if (!EXPLICIT_TASK_RE.test(rawText)) return { handled: false }
-        const offIds = batch.map(m => m.messageId.trim()).filter(Boolean)
-        if (offIds.length > 0 && deps.memory.claimInboundMessageIds('owner_main', offIds, now()).length === 0) {
-          return { handled: true, action: 'duplicate' }
-        }
-        recordInboundOwnerBatch(batch, verifiedOwnerQq)
-        await sendOwnerReply(
-          verifiedOwnerQq,
-          '「QQ 远程让电脑干活」当前尚未开启，所以暂时无法执行 /do 任务。请在电脑端「搭子 → QQ 分身 → 远程让电脑干活」切换为「仅 /do 指令」或「自动识别」并保存，之后再发 /do 指令即可由电脑端执行。',
-        )
-        return { handled: true, action: 'mode_off' }
-      }
-
       const isCancelCommand = CANCEL_COMMAND_RE.test(rawText)
       const explicitMatch = !isCancelCommand ? EXPLICIT_TASK_RE.exec(rawText) : null
       const studyCommand = !isCancelCommand && !explicitMatch
         ? expandAuthenticatedOwnerStudyBatch({ batch, principal, verifiedOwnerQqId: verifiedOwnerQq })
         : null
-      const autoMatched = !isCancelCommand && !explicitMatch && !studyCommand && mode === 'auto' && isClearComputerWorkIntent(rawText)
-
-      if (!isCancelCommand && !explicitMatch && !studyCommand && !autoMatched) {
-        return { handled: false }
+      const activePendingStudy = resolveActivePendingStudyReview(pendingStudyReview, verifiedOwnerQq, now())
+      if (pendingStudyReview && !activePendingStudy) pendingStudyReview = null
+      const studyAnswerTarget = !isCancelCommand && !explicitMatch && !studyCommand && activePendingStudy
+        ? listEligibleDesktopRoots(deps.ctx).find(item => item.sessionId === activePendingStudy.sessionId)
+        : undefined
+      if (!isCancelCommand && !explicitMatch && !studyCommand && activePendingStudy && !studyAnswerTarget) {
+        pendingStudyReview = null
       }
-      if (studyCommand && resolveTargetAgent().kind !== 'found') {
-        return { handled: false }
-      }
 
-      const messageIds = batch.map(m => m.messageId.trim()).filter(Boolean)
-      if (messageIds.length > 0) {
-        const claimed = deps.memory.claimInboundMessageIds('owner_main', messageIds, now())
-        if (claimed.length === 0) {
+      if (mode === 'off' && !studyCommand && !studyAnswerTarget && !(isCancelCommand && (activeRun || pendingStudyReview))) {
+        if (!explicitMatch) return { handled: false }
+        const offIds = batch.map(m => m.messageId.trim()).filter(Boolean)
+        if (offIds.length > 0 && deps.memory.claimInboundMessageIds('owner_main', offIds, now()).length === 0) {
           return { handled: true, action: 'duplicate' }
         }
+        recordInboundOwnerBatch(batch, verifiedOwnerQq)
+        await sendOwnerReply(verifiedOwnerQq, OWNER_AGENT_MODE_OFF_HINT)
+        return { handled: true, action: 'mode_off' }
+      }
+
+      const autoMatched = !isCancelCommand && !explicitMatch && !studyCommand && !studyAnswerTarget
+        && mode === 'auto' && isClearComputerWorkIntent(rawText)
+      if (!isCancelCommand && !explicitMatch && !studyCommand && !studyAnswerTarget && !autoMatched) return { handled: false }
+      if (studyCommand && resolveTargetAgent().kind !== 'found') return { handled: false }
+
+      const messageIds = batch.map(m => m.messageId.trim()).filter(Boolean)
+      if (messageIds.length > 0 && deps.memory.claimInboundMessageIds('owner_main', messageIds, now()).length === 0) {
+        return { handled: true, action: 'duplicate' }
       }
 
       recordInboundOwnerBatch(batch, verifiedOwnerQq)
@@ -679,12 +696,9 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       }
 
       if (isCancelCommand) {
+        clearPendingStudyReview()
         if (activeRun && !activeRun.settled) {
-          const completion = activeRun.cancel({
-            status: 'cancelled',
-            cancelAgent: true,
-            notifyQqText: '已取消正在执行的电脑任务。',
-          })
+          const completion = activeRun.cancel({ status: 'cancelled', cancelAgent: true, notifyQqText: '已取消正在执行的电脑任务。' })
           await completion
           return { handled: true, action: 'cancelled', completion }
         }
@@ -695,37 +709,23 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
       let taskBody = rawText
       if (explicitMatch) taskBody = (explicitMatch[1] ?? '').trim()
       else if (studyCommand) taskBody = studyCommand.prompt
+      else if (studyAnswerTarget) taskBody = formatStudyReviewAnswerPrompt(rawText)
       if (!taskBody) {
-        await sendOwnerReply(
-          verifiedOwnerQq,
-          '请把需要电脑执行的任务写在指令后面，例如：/do 帮我运行单元测试 或 /干活 整理一下桌面的报告。',
-        )
+        await sendOwnerReply(verifiedOwnerQq, OWNER_AGENT_USAGE_HINT)
         return { handled: true, action: 'usage_hint' }
       }
 
-      const target = resolveTargetAgent()
+      const target: TargetResolution = studyAnswerTarget
+        ? { kind: 'found', agent: studyAnswerTarget.agent, sessionId: studyAnswerTarget.sessionId }
+        : resolveTargetAgent()
       if (target.kind === 'none_open') {
-        lastStatus = {
-          status: 'failed',
-          summary: summarizeTask(taskBody),
-          updatedAtMs: now(),
-        }
-        await sendOwnerReply(
-          verifiedOwnerQq,
-          '电脑端当前没有打开的桌面会话，请先在电脑端新建或打开一个对话后再试。',
-        )
+        lastStatus = { status: 'failed', summary: summarizeTask(taskBody), updatedAtMs: now() }
+        await sendOwnerReply(verifiedOwnerQq, '电脑端当前没有打开的桌面会话，请先在电脑端新建或打开一个对话后再试。')
         return { handled: true, action: 'no_session' }
       }
       if (target.kind === 'pinned_unavailable') {
-        lastStatus = {
-          status: 'failed',
-          summary: summarizeTask(taskBody),
-          updatedAtMs: now(),
-        }
-        await sendOwnerReply(
-          verifiedOwnerQq,
-          formatPinnedSessionUnavailableMessage(target.preferredSessionId, target.available),
-        )
+        lastStatus = { status: 'failed', summary: summarizeTask(taskBody), updatedAtMs: now() }
+        await sendOwnerReply(verifiedOwnerQq, formatPinnedSessionUnavailableMessage(target.preferredSessionId, target.available))
         return { handled: true, action: 'no_session' }
       }
 
@@ -759,6 +759,10 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
               completion: currentRun.completion,
             }
           }
+          if (studyAnswerTarget) clearPendingStudyReview()
+          else if (studyCommand) {
+            pendingStudyReview = { ownerQq: verifiedOwnerQq, sessionId: target.sessionId, expiresAtMs: now() + STUDY_REVIEW_PENDING_TTL_MS }
+          }
           currentRun.summary = summarizeTask(taskBody)
           currentRun.slowNoticeSent = true
           if (!currentRun.settled) {
@@ -788,6 +792,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         ? 'steer'
         : 'followup'
 
+      if (studyAnswerTarget) clearPendingStudyReview()
       const run = startAgentTask({
         agent: target.agent,
         sessionId: target.sessionId,
@@ -795,6 +800,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
         taskBody,
         qqMessageId: primaryQqMessageId,
         dispatchMode,
+        isStudyReviewTurn: Boolean(studyCommand),
       })
 
       if (dispatchMode === 'steer' && !run.settled) {
@@ -821,6 +827,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     },
 
     async cancelOwnerAgentTask(): Promise<QqOwnerAgentCancelReceipt> {
+      clearPendingStudyReview()
       if (!activeRun || activeRun.settled) {
         return {
           cancelled: false,
@@ -841,6 +848,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     },
 
     handlePanicSilent(): void {
+      clearPendingStudyReview()
       if (activeRun && !activeRun.settled) {
         void activeRun.cancel({ status: 'cancelled', cancelAgent: true }).then(undefined, (err: unknown) => {
           deps.log?.warn?.(`[avenlo-qq] panic silent cancel warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -849,6 +857,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
     },
 
     handleOwnerRebound(): void {
+      clearPendingStudyReview()
       if (activeRun && !activeRun.settled) {
         void activeRun.cancel({ status: 'cancelled', cancelAgent: true }).then(undefined, (err: unknown) => {
           deps.log?.warn?.(`[avenlo-qq] owner rebound cancel warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -872,6 +881,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
     dispose(): void {
       disposed = true
+      clearPendingStudyReview()
       if (activeRun && !activeRun.settled) {
         void activeRun.cancel({ status: 'cancelled', cancelAgent: true }).then(undefined, (err: unknown) => {
           deps.log?.warn?.(`[avenlo-qq] dispose cancel warning: ${err instanceof Error ? err.message : String(err)}`)

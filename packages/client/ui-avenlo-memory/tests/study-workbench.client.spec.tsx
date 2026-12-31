@@ -217,9 +217,25 @@ describe('registerStudyWorkbenchUi', () => {
       registerRootSlots(ctx)
 
       const getOwnerStudyOverview = vi.fn(async () => ({ ok: true as const, value: makePopulatedOverview() }))
+      const prepareOwner = vi.fn(async () => ({ ok: true as const, value: { id: 'plan-forget-1' } }))
+      const commitOwner = vi.fn(async () => ({ ok: true as const, value: { forgotten: ['mem-study-1'] } }))
       const selectPanel = vi.fn()
-      provideMock(ctx, 'remote:avenloMemory', { getOwnerStudyOverview })
+      const startSession = vi.fn<
+        (workspaceId: string | undefined, options: { prompt: string; agentPreset?: string; whenDraftExists?: string }) => void
+      >()
+      const voiceStart = vi.fn(async () => {})
+      const voiceSession = { snapshot: { phase: 'idle' }, start: voiceStart }
+      provideMock(ctx, 'remote:avenloMemory', { getOwnerStudyOverview, prepareOwner, commitOwner })
       provideMock(ctx, 'layout', { selectPanel })
+      provideMock(ctx, 'uiWorkspace', { startSession })
+      provideMock(ctx, 'sessions', {
+        list: {
+          getSnapshot: () => ({
+            byId: { 'study-live-1': { id: 'study-live-1', updatedAt: 100, retainedBy: { mainView: 1 } } },
+          }),
+        },
+      })
+      provideMock(ctx, 'avenloVoice', { sessionOf: vi.fn(() => voiceSession) })
 
       const fiber = ctx.plugin({
         inject: ['slots', 'locale'],
@@ -257,11 +273,43 @@ describe('registerStudyWorkbenchUi', () => {
         capturedDetails.push((event as CustomEvent<StudyOpenKnowledgeDetail>).detail)
       }
       window.addEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge)
+      const wsSourceRef: StudySourceRef = { ...SAMPLE_SOURCE_REF, workspaceId: 'ws-calc-1' }
       try {
-        expect(injected.openKnowledgeSource(SAMPLE_SOURCE_REF, '链式求导法则')).toBe(true)
+        expect(injected.openKnowledgeSource(wsSourceRef, '链式求导法则')).toBe(true)
       } finally {
         window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onOpenKnowledge)
       }
+
+      // forgetCard runs prepareOwner({ kind: 'forget', ids: [id] }) -> commitOwner(plan.id)
+      await injected.forgetCard?.('mem-study-1' as MemoryId, new AbortController().signal)
+      expect(prepareOwner).toHaveBeenCalledWith({ kind: 'forget', ids: ['mem-study-1'] }, expect.any(AbortSignal))
+      expect(commitOwner).toHaveBeenCalledWith('plan-forget-1', expect.any(AbortSignal))
+
+      // triggerVoiceTeachBack starts avenloVoice when available and delivers the Socratic prompt
+      expect(await injected.triggerVoiceTeachBack?.('请用费曼法复述链式求导')).toBe(true)
+      expect(voiceStart).toHaveBeenCalledTimes(1)
+      expect(startSession).toHaveBeenCalledTimes(1)
+      expect(startSession.mock.calls[0]?.[1]?.agentPreset).toBe('study-socratic')
+
+      // openGraphFile preserves graphFilePath/nodeId and dispatches avenlo:open-graph-tab
+      startSession.mockClear()
+      const graphEvents: string[] = []
+      const onOpenGraph = (): void => { graphEvents.push('opened') }
+      window.addEventListener('avenlo:open-graph-tab', onOpenGraph)
+      try {
+        expect(await injected.openGraphFile?.('graphs/calculus.graph.json', 'node-chain')).toBe(true)
+      } finally {
+        window.removeEventListener('avenlo:open-graph-tab', onOpenGraph)
+      }
+      expect(graphEvents).toEqual(['opened'])
+      expect(startSession).toHaveBeenCalledTimes(1)
+      const startArgs = startSession.mock.calls[0]
+      expect(startArgs?.[0]).toBeUndefined()
+      expect(startArgs?.[1]?.agentPreset).toBe('study-scaffold')
+      expect(startArgs?.[1]?.whenDraftExists).toBe('replace')
+      expect(startArgs?.[1]?.prompt).toContain('graphs/calculus.graph.json')
+      expect(startArgs?.[1]?.prompt).toContain('node-chain')
+      expect(await injected.openGraphFile?.('\\??\\C:\\Windows\\win.ini')).toBe(false)
 
       const memoryEvents: StudyOpenMemoryDetail[] = []
       const onOpenMemory = (event: Event): void => {
@@ -280,6 +328,7 @@ describe('registerStudyWorkbenchUi', () => {
       expect(capturedDetails[0]).toMatchObject({
         open: true,
         libraryId: 'lib-calc',
+        workspaceId: 'ws-calc-1',
         path: 'notes/微积分讲义.pdf',
         page: 12,
         startLine: 45,
@@ -577,6 +626,52 @@ describe('StudyWorkbenchPage', () => {
     expect(refreshErrorCta.disabled).toBe(true)
     fireEvent.click(refreshErrorCta)
     expect(startStudyPrompt).not.toHaveBeenCalled()
+  })
+
+  it('supports inline add-card creation via enqueueEscapeHatch and 2-step card removal via forgetCard', async () => {
+    const enqueueEscapeHatch = vi.fn(async () => ({
+      recordId: 'mem-new-1' as MemoryId,
+      nextReviewAt: new Date(Date.now() + 24 * 3_600_000).toISOString(),
+      retrievability: 1,
+      created: true,
+    }))
+    const forgetCard = vi.fn(async () => {})
+    const loadOverview = vi.fn(async () => makePopulatedOverview())
+    render(<StudyWorkbenchPage {...makeBasePageProps({ loadOverview, enqueueEscapeHatch, forgetCard })} />)
+
+    await waitFor(() => {
+      expect(screen.getByText('链式求导法则')).toBeTruthy()
+    })
+
+    // Inline add-card drawer
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-add-card-toggle]')!)
+    fireEvent.change(document.body.querySelector<HTMLInputElement>('[data-avenlo-study-add-topic]')!, {
+      target: { value: 'Rust 生命周期' },
+    })
+    fireEvent.change(document.body.querySelector<HTMLTextAreaElement>('[data-avenlo-study-add-detail]')!, {
+      target: { value: '引用不能比所有者活得久' },
+    })
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-add-submit]')!)
+    await waitFor(() => {
+      expect(enqueueEscapeHatch).toHaveBeenCalledWith(
+        { topic: 'Rust 生命周期', detail: '引用不能比所有者活得久' },
+        expect.any(AbortSignal),
+      )
+      expect(document.body.querySelector('[data-avenlo-study-toast]')?.textContent).toContain(zh.addCardCreatedToast)
+    })
+    expect(loadOverview.mock.calls.length).toBeGreaterThanOrEqual(2)
+
+    // 2-step remove confirmation prevents accidental deletion
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-card-remove]')!)
+    expect(forgetCard).not.toHaveBeenCalled()
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-card-remove-cancel]')!)
+    expect(forgetCard).not.toHaveBeenCalled()
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-card-remove]')!)
+    fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-card-remove-confirm]')!)
+    await waitFor(() => {
+      expect(forgetCard).toHaveBeenCalledWith('mem-study-1', expect.any(AbortSignal))
+      expect(document.body.querySelector('[data-avenlo-study-toast]')?.textContent).toContain(zh.removeCardToast)
+    })
   })
 
   it('uses neutral tone when mastered count is 0 and shows honest fallback toast when source preview is unhandled', async () => {

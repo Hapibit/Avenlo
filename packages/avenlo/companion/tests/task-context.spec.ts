@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmAdapter, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -84,6 +85,7 @@ async function fixture() {
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+  await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
   const adapter = new CapturingAdapter()
   ctx.llm.registerAdapter(['mock'], adapter)
   ctx.tools.register(defineContentToolFixture({ name: 'task_context_work', description: '继续当前任务。', parameters: {}, async execute() { return [{ type: 'text', text: '继续' }] } }))

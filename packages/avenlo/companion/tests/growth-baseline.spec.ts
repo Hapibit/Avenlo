@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -169,6 +170,7 @@ async function remoteFixture(maxGrowthEntries?: number) {
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
   await ctx.plugin(TestSessionQueryEngine)
   await ctx.plugin(PluginState)
   const provider = await ctx.plugin(companion, maxGrowthEntries === undefined ? {} : { maxGrowthEntries })

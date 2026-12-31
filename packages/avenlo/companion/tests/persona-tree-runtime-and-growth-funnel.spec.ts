@@ -358,6 +358,7 @@ describe('PersonaTree runtime drilldown, diary/feedback growth funnel, and relat
   })
 
   it('emits avenlo/companion-relationship-changed on milestone unlock and stage advancement while deduplicating unchanged states', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 12, 12, 0, 0))
     const home = await makeTempDir('avenlo-rel-event-')
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()

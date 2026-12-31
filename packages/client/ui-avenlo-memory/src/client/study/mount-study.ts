@@ -19,6 +19,9 @@ import {
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {
   MemoryId,
+  MemoryOwnerCommand,
+  MemoryOwnerPlan,
+  MemoryOwnerResult,
   StudyEscapeHatchInput,
   StudyEscapeHatchResult,
   StudyWorkbenchOverview,
@@ -51,6 +54,8 @@ interface StudyMemoryRemoteClient {
     rating: 1 | 2 | 3 | 4,
     signal?: AbortSignal,
   ): Promise<RemoteResult<{ readonly promotedToMastered?: boolean }>>
+  prepareOwner?(command: MemoryOwnerCommand, signal?: AbortSignal): Promise<RemoteResult<MemoryOwnerPlan>>
+  commitOwner?(planId: string, signal?: AbortSignal): Promise<RemoteResult<MemoryOwnerResult>>
   watchChanges?(signal?: AbortSignal): AsyncIterable<number>
 }
 
@@ -170,6 +175,18 @@ function createStudyInjected(
       }
       return unwrapDynamicReply(await remote.enqueueStudyEscapeHatch(input, signal))
     },
+    forgetCard: async (id, signal) => {
+      const remote = optionalStudyMemoryRemote(ctx)
+      if (remote === undefined || typeof remote.prepareOwner !== 'function' || typeof remote.commitOwner !== 'function') {
+        throw new RemoteError(
+          'avenlo-study/remote-unavailable',
+          'avenloMemory.prepareOwner remote unavailable',
+          { operation: 'forgetCard' },
+        )
+      }
+      const plan = unwrapDynamicReply(await remote.prepareOwner({ kind: 'forget', ids: [id] }, signal))
+      unwrapDynamicReply(await remote.commitOwner(plan.id, signal))
+    },
     openKnowledgeSource: (sourceRef: StudySourceRef, fallbackQuery?: string): boolean => {
       if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return false
       const clean = sanitizeClientStudySourceRef(sourceRef)
@@ -180,6 +197,7 @@ function createStudyInjected(
         open: true,
         query,
         libraryId: clean?.libraryId,
+        workspaceId: clean?.workspaceId,
         path: clean?.path,
         title: clean?.title,
         page: clean?.page,
@@ -220,13 +238,55 @@ function createStudyInjected(
     openGraphFile: async (graphFilePath: string, nodeId?: string): Promise<boolean> => {
       const cleanPath = nonEmptyString(graphFilePath)
       if (cleanPath === undefined) return false
-      const name = extractFileBasename(cleanPath)
       const cleanNodeId = nonEmptyString(nodeId)
+      const cleanRef = sanitizeClientStudySourceRef(pickDefined({ graphFilePath: cleanPath, nodeId: cleanNodeId }))
+      if (cleanRef?.graphFilePath === undefined) return false
+      const name = extractFileBasename(cleanRef.graphFilePath)
       return startStudyPrompt({
         prompt: t('promptGraphFollowUp', { name }),
         agentPreset: 'study-scaffold',
-        sourceRef: pickDefined({ graphFilePath: cleanPath, nodeId: cleanNodeId }),
+        sourceRef: cleanRef,
       })
+    },
+    triggerVoiceTeachBack: async (prompt: string): Promise<boolean> => {
+      const voice = optionalService(ctx, 'avenloVoice')
+      if (voice === undefined) return false
+      const sessionId = resolvePreferredSessionId(ctx)
+      if (sessionId === undefined) return false
+      const sessionOf = getOptionalMethod(voice, 'sessionOf')
+      const setPtt = getOptionalMethod(voice, 'setPushToTalk')
+      let started = false
+      try {
+        if (sessionOf !== undefined) {
+          const voiceSession: unknown = sessionOf.call(voice, sessionId)
+          if (typeof voiceSession === 'object' && voiceSession !== null) {
+            const startFn = getOptionalMethod(voiceSession, 'start')
+            const sessionPtt = getOptionalMethod(voiceSession, 'setPushToTalk')
+            const readPhase = (): unknown => {
+              const snapshot: unknown = Reflect.get(voiceSession, 'snapshot')
+              return typeof snapshot === 'object' && snapshot !== null ? Reflect.get(snapshot, 'phase') : undefined
+            }
+            const phase = readPhase()
+            if (startFn !== undefined && (phase === undefined || phase === 'idle' || phase === 'error')) {
+              await startFn.call(voiceSession)
+              started = readPhase() !== 'error'
+            } else if (sessionPtt !== undefined) {
+              const res = await sessionPtt.call(voiceSession, true)
+              started = res !== false
+            }
+          }
+        }
+        if (!started && setPtt !== undefined) {
+          const res = await setPtt.call(voice, true, sessionId)
+          started = res !== false
+        }
+      } catch (error: unknown) {
+        logOptionalError(ctx.logger, 'avenlo-study.triggerVoiceTeachBack', error)
+        return false
+      }
+      if (!started) return false
+      await startStudyPrompt({ prompt, sessionId, agentPreset: 'study-socratic' })
+      return true
     },
     startStudyPrompt,
     subscribeChanges: (onChanged, signal) => {

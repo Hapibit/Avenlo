@@ -119,6 +119,33 @@ describe('models catalog', () => {
     }
   })
 
+  it('passes defaultSelection to auxiliary previewAutomatic for same-provider siblings and wildcard self-routes', async () => {
+    const { ctx, models } = await boot()
+    try {
+      await ctx.plugin(AuxiliaryModel, {
+        candidates: [],
+        sameProviderSiblings: { 'deepseek-official': ['deepseek-flash'], ollama: ['*'] },
+      })
+      ctx.llm.registerAdapter(['deepseek-official'], new CatalogAdapter('DeepSeek', [
+        { provider: 'deepseek-official', id: 'deepseek-chat', name: 'DeepSeek Chat' },
+        { provider: 'deepseek-official', id: 'deepseek-flash', name: 'DeepSeek Flash' },
+      ]))
+      expect((await models.catalog()).auxiliaryAutomatic).toEqual({
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+      })
+      await ctx.agentDefaultModel.saveSelection({ provider: 'ollama', model: 'qwen3:8b' })
+      expect((await models.catalog()).auxiliaryAutomatic).toEqual({
+        provider: 'ollama',
+        model: 'qwen3:8b',
+      })
+      await ctx.agentDefaultModel.saveSelection({ provider: '', model: 'ignored' })
+      expect((await models.catalog()).auxiliaryAutomatic).toBe('primary')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('groups successful providers and isolates provider failures', async () => {
     const { ctx, models } = await boot()
     ctx.llm.registerAdapter(['deepseek-official'], new CatalogAdapter('DeepSeek', [

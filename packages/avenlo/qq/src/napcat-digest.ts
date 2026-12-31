@@ -92,6 +92,41 @@ export function lookupPinnedNapcatSha256(
   return parseSha256Digest(table[key])
 }
 
+function compareReleaseTagsDesc(a: string, b: string): number {
+  const numsA = a.replace(/^v/iu, '').split('.').map(part => Number.parseInt(part, 10))
+  const numsB = b.replace(/^v/iu, '').split('.').map(part => Number.parseInt(part, 10))
+  const len = Math.max(numsA.length, numsB.length)
+  for (let i = 0; i < len; i += 1) {
+    const va = Number.isFinite(numsA[i]) ? (numsA[i] ?? 0) : 0
+    const vb = Number.isFinite(numsB[i]) ? (numsB[i] ?? 0) : 0
+    if (va !== vb) return vb - va
+  }
+  return b.localeCompare(a)
+}
+
+/**
+ * List verified pinned release tags available for `(repo, assetName)`, sorted newest-first.
+ * Used as a fail-closed fallback when upstream `releases/latest` moves past pinned digests.
+ */
+export function listPinnedNapcatTags(
+  repo: string,
+  assetName: string,
+  table: Readonly<Record<string, string>> = PINNED_NAPCAT_SHA256,
+): string[] {
+  const prefix = `${repo.trim()}/`
+  const suffix = `/${assetName.trim()}`
+  if (prefix === '/' || suffix === '/') return []
+  const tags: string[] = []
+  for (const [key, value] of Object.entries(table)) {
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue
+    if (!parseSha256Digest(value)) continue
+    const tag = key.slice(prefix.length, key.length - suffix.length).trim()
+    if (!tag || tag.includes('/')) continue
+    tags.push(tag)
+  }
+  return tags.sort(compareReleaseTagsDesc)
+}
+
 /**
  * Resolve and enforce a fail-closed SHA-256 digest for an upcoming NapCat download.
  * Throws `NapCatInstallError` (`MISSING_SHA256_DIGEST` / `INVALID_SHA256_DIGEST` / `SHA256_MISMATCH`)

@@ -26,6 +26,7 @@ import type {
 import { asPlainRecord, redactSecrets } from '../host-utils.js'
 import { aliyunWorkspaceHeaders, type AliyunConfig } from './config.js'
 import { ALIYUN_WORKSPACE_HOST_RE, LOOPBACK_HOSTS } from './protocol.js'
+import { parseSseDataLines } from './skydive-omni-sse.js'
 
 export { redactSecrets }
 
@@ -74,6 +75,9 @@ export interface SkydiveOmniEndpointOptions {
   readonly allowLoopback?: boolean
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 45_000
+
 /** Dependencies injected into {@link SkydiveOmniLlmAdapter}. */
 export interface SkydiveOmniLlmAdapterOptions extends SkydiveOmniEndpointOptions {
   /** Dynamically resolve live Aliyun workspace + API key on each request so Settings updates take effect immediately. */
@@ -84,6 +88,10 @@ export interface SkydiveOmniLlmAdapterOptions extends SkydiveOmniEndpointOptions
   readonly defaultModel?: string
   /** Optional custom `fetch` implementation for deterministic unit tests. */
   readonly fetch?: typeof globalThis.fetch
+  /** Upper bound for waiting on HTTP response headers in milliseconds (0 disables timeout, default 45s). */
+  readonly requestTimeoutMs?: number
+  /** Upper bound for waiting on the next SSE data chunk in milliseconds (0 disables timeout, default 45s). */
+  readonly streamIdleTimeoutMs?: number
 }
 
 /**
@@ -487,71 +495,6 @@ function parseUsage(raw: unknown): TokenUsage | undefined {
   }
 }
 
-async function* parseSseDataLines(
-  body: ReadableStream<Uint8Array>,
-  signal: AbortSignal | undefined,
-): AsyncGenerator<string> {
-  const reader = body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  let buffer = ''
-  let eventData: string[] = []
-  const flushEvent = (): string | undefined => {
-    if (eventData.length === 0) return undefined
-    const joined = eventData.join('\n').trim()
-    eventData = []
-    return joined.length > 0 ? joined : undefined
-  }
-  const onAbort = (): void => {
-    void reader.cancel().catch((error: unknown) => {
-      if (!signal?.aborted) {
-        console.warn('[avenlo-voice] Skydive Omni SSE abort cancel failed:', error instanceof Error ? error.message : typeof error)
-      }
-    })
-  }
-  signal?.addEventListener('abort', onAbort, { once: true })
-  try {
-    while (true) {
-      if (signal?.aborted) throw new SkydiveOmniLlmError('Skydive Omni LLM stream aborted', 'ABORTED')
-      const read = await reader.read()
-      if (signal?.aborted) throw new SkydiveOmniLlmError('Skydive Omni LLM stream aborted', 'ABORTED')
-      if (read.done) break
-      buffer += decoder.decode(read.value, { stream: true })
-      const lines = buffer.split(/\r?\n/u)
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.length === 0) {
-          const payload = flushEvent()
-          if (payload !== undefined) yield payload
-          continue
-        }
-        if (line.startsWith(':')) continue
-        if (line.startsWith('data:')) {
-          const value = line.slice(5)
-          eventData.push(value.startsWith(' ') ? value.slice(1) : value)
-        }
-      }
-    }
-    buffer += decoder.decode()
-    for (const line of buffer.split(/\r?\n/u)) {
-      if (line.startsWith('data:')) {
-        const value = line.slice(5)
-        eventData.push(value.startsWith(' ') ? value.slice(1) : value)
-      }
-    }
-    const tail = flushEvent()
-    if (tail !== undefined) yield tail
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
-    try {
-      await reader.cancel()
-    } catch (error: unknown) {
-      if (!signal?.aborted) {
-        console.warn('[avenlo-voice] Skydive Omni SSE reader cancel failed:', error instanceof Error ? error.message : typeof error)
-      }
-    }
-  }
-}
-
 interface ToolCallAccumulator {
   readonly blockIndex: number
   id: string
@@ -564,6 +507,7 @@ async function* translateOpenAiSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal | undefined,
   apiKey?: string,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 ): AsyncGenerator<StreamChunk> {
   let nextBlockIndex = 0
   let reasoningBlock: { readonly index: number; text: string; closed: boolean } | undefined
@@ -586,7 +530,11 @@ async function* translateOpenAiSseStream(
     }
   }
 
-  for await (const rawPayload of parseSseDataLines(body, signal)) {
+  for await (const rawPayload of parseSseDataLines(body, {
+    signal,
+    idleTimeoutMs,
+    createError: (message, code) => new SkydiveOmniLlmError(message, code),
+  })) {
     if (rawPayload === '[DONE]') {
       sawDone = true
       break
@@ -723,10 +671,14 @@ async function* translateOpenAiSseStream(
 export class SkydiveOmniLlmAdapter implements LlmAdapter {
   private readonly defaultModel: string
   private readonly fetchImpl: typeof globalThis.fetch
+  private readonly requestTimeoutMs: number
+  private readonly streamIdleTimeoutMs: number
 
   constructor(private readonly options: SkydiveOmniLlmAdapterOptions) {
     this.defaultModel = options.defaultModel?.trim() || SKYDIVE_OMNI_LLM_DEFAULT_MODEL
     this.fetchImpl = options.fetch ?? globalThis.fetch
+    this.requestTimeoutMs = Math.max(0, Math.trunc(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS))
+    this.streamIdleTimeoutMs = Math.max(0, Math.trunc(options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS))
   }
 
   providerInfo(provider: string): LlmProviderInfo {
@@ -805,16 +757,21 @@ export class SkydiveOmniLlmAdapter implements LlmAdapter {
       ...aliyunWorkspaceHeaders(config.workspaceId),
     }
     const post = async (includeEnableThinking: boolean): Promise<Response> => {
+      const timeoutSignal = this.requestTimeoutMs > 0 ? AbortSignal.timeout(this.requestTimeoutMs) : undefined
+      const fetchSignal = signal && timeoutSignal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal)
       try {
         return await this.fetchImpl(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify(buildRequestBody(options, model, wireMessages, includeEnableThinking)),
           redirect: 'error',
-          ...(signal === undefined ? {} : { signal }),
+          ...(fetchSignal === undefined ? {} : { signal: fetchSignal }),
         })
       } catch (cause) {
         if (signal?.aborted) throw new SkydiveOmniLlmError('Skydive Omni LLM request aborted', 'ABORTED', { cause })
+        if (timeoutSignal?.aborted) throw new SkydiveOmniLlmError('Aliyun Omni LLM request timed out', 'TIMEOUT', { cause })
         throw new SkydiveOmniLlmError('Aliyun Omni HTTP transport failed', 'TRANSPORT', { cause })
       }
     }
@@ -836,7 +793,7 @@ export class SkydiveOmniLlmAdapter implements LlmAdapter {
     if (response.body === null) {
       throw new SkydiveOmniLlmError('Aliyun Omni returned an empty HTTP response body', 'EMPTY_RESPONSE')
     }
-    yield* translateOpenAiSseStream(response.body, signal, apiKey)
+    yield* translateOpenAiSseStream(response.body, signal, apiKey, this.streamIdleTimeoutMs)
   }
 
   private buildHttpError(response: Response, rawText: string, apiKey: string): SkydiveOmniLlmError {

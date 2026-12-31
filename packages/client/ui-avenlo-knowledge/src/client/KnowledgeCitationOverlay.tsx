@@ -9,6 +9,7 @@ import type { CitationPreviewRequest } from '@deepseek-ai/dsh-avenlo-knowledge/t
 import {
   AVENLO_OPEN_KNOWLEDGE_EVENT,
   pickDefined,
+  sanitizeClientStudySourceRef,
   type StudyOpenKnowledgeDetail,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -71,7 +72,8 @@ export function KnowledgeCitationOverlay({
         return
       }
       if (readCitationPreview === undefined) return
-      const fallbackWorkspaceId = detail?.libraryId === undefined ? getActiveWorkspaceId?.() : undefined
+      const explicitWorkspaceId = sanitizeClientStudySourceRef(detail)?.workspaceId
+      const fallbackWorkspaceId = explicitWorkspaceId ?? (detail?.libraryId === undefined ? getActiveWorkspaceId?.() : undefined)
       const deepLink = parseDeepLinkCitationPreview(detail, fallbackWorkspaceId)
       if (deepLink === null) return
       event.preventDefault()

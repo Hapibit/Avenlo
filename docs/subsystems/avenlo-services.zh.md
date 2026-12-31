@@ -2524,8 +2524,8 @@ Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/a
 /** Validate and deliver dropped files, inline images, or rich text to a live root Session (`ask`) or knowledge base (`kb`).
  * @param request - Target `sessionId`, local file `paths`, `inlineImages`, `inlineText`, and delivery `mode`.
  * @param signal - Request cancellation signal.
- * @returns Delivery status receipt `{ ok, mode, error? }`. */
-@Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: 'ask' | 'kb' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }>
+ * @returns Delivery status receipt `{ ok, mode, error?, warning? }`. */
+@Remote async sendRichInput( request: { petId?: string sessionId: string paths?: readonly string[] inlineImages?: readonly { name: string; mime: string; dataBase64: string }[] inlineText?: string mode?: 'ask' | 'kb' }, signal: AbortSignal, ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string; warning?: string }>
 
 /** Organize dropped or newly discovered local files into semantic folders with reversible `node:sqlite` ledger tracking.
  * @param request - Target pet identifier, absolute local file paths, and optional custom warehouse folder or organizer rules override.

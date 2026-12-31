@@ -424,8 +424,20 @@ export async function deliverStudyPromptInContext(
   ctx: Context,
   detail: StudyPromptEventDetail,
 ): Promise<boolean> {
-  const prompt = nonEmptyString(detail.prompt)
-  if (prompt === undefined) return false
+  const basePrompt = nonEmptyString(detail.prompt)
+  if (basePrompt === undefined) return false
+  const cleanSourceRef = sanitizeClientStudySourceRef(detail.sourceRef)
+  const graphFilePath = cleanSourceRef?.graphFilePath
+  const graphAnchor = graphFilePath !== undefined && !basePrompt.includes(graphFilePath)
+    ? (cleanSourceRef?.nodeId !== undefined
+      ? `${graphFilePath}#${cleanSourceRef.nodeId}`
+      : graphFilePath)
+    : ''
+  const prompt = graphAnchor.length > 0 ? `${basePrompt}\n${graphAnchor}` : basePrompt
+  const dispatchGraphTabIfAnchored = (): void => {
+    if (graphFilePath === undefined || typeof window === 'undefined' || typeof CustomEvent !== 'function') return
+    window.dispatchEvent(new CustomEvent('avenlo:open-graph-tab'))
+  }
   const explicitSession = nonEmptyString(detail.sessionId) as SessionId | undefined
   const requestedPreset = detail.agentPreset === 'study-scaffold' || detail.agentPreset === 'study-socratic'
     ? detail.agentPreset
@@ -437,6 +449,7 @@ export async function deliverStudyPromptInContext(
     try {
       const hasWorkspace = hasReadyWorkspaceAvailable(ctx)
       startSession.call(uiWorkspace, undefined, { prompt, agentPreset: requestedPreset, whenDraftExists: 'replace' })
+      if (hasWorkspace) dispatchGraphTabIfAnchored()
       return hasWorkspace
     } catch (error: unknown) {
       logOptionalError(ctx.logger, 'uiWorkspace.startSession', error)
@@ -451,6 +464,7 @@ export async function deliverStudyPromptInContext(
     const applied = await Promise.resolve(prefillSessionDraftInContext(ctx, targetSessionId, prompt))
     if (applied) {
       switchToConversationPanel(ctx)
+      dispatchGraphTabIfAnchored()
       if (detail.send === true) {
         submitSessionComposerDraft(ctx, targetSessionId)
       }
@@ -465,6 +479,7 @@ export async function deliverStudyPromptInContext(
         whenDraftExists: 'replace',
         ...(requestedPreset === undefined ? {} : { agentPreset: requestedPreset }),
       })
+      if (hasWorkspace) dispatchGraphTabIfAnchored()
       return hasWorkspace
     } catch (error: unknown) {
       logOptionalError(ctx.logger, 'uiWorkspace.startSession', error)

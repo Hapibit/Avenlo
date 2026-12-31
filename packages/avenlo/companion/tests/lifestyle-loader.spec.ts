@@ -220,6 +220,11 @@ const overlay = String.raw`
   disabled: true
 - id: session-title-llm
   disabled: true
+- id: auxiliary-model
+  config:
+    sameProviderSiblings:
+      avenlo-lifestyle-fake:
+        - '*'
 - id: agent-loop
   config:
     agents:

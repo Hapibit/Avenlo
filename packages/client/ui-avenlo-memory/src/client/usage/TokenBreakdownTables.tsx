@@ -83,7 +83,7 @@ export function TokenBreakdownTables({
           <h2 className={css.sectionHeading}>{t('compositionHeading')}</h2>
           {totals.reasoningTokens > 0 && (
             <span className={css.sectionMeta}>
-              {t('compositionReasoning', { tokens: formatCompactTokens(totals.reasoningTokens) })}
+              {t('compositionReasoning', { tokens: formatCompactTokens(totals.reasoningTokens, t) })}
             </span>
           )}
         </div>
@@ -115,7 +115,7 @@ export function TokenBreakdownTables({
                 <span>{seg.label}</span>
               </dt>
               <dd className={css.compositionValue}>
-                <span>{formatCompactTokens(seg.tokens)}</span>
+                <span>{formatCompactTokens(seg.tokens, t)}</span>
                 <span className={css.mutedInline}>
                   {formatPercent(seg.tokens / compositionTotal)}
                 </span>
@@ -183,7 +183,7 @@ export function TokenBreakdownTables({
                       )}
                     </th>
                     <td className={css.numCell}>{formatFullTokens(row.callCount)}</td>
-                    <td className={css.numCell}>{formatFullTokens(row.totalTokens)}</td>
+                    <td className={css.numCell}>{formatCompactTokens(row.totalTokens, t)}</td>
                     <td className={css.numCell}>{formatPercent(row.cacheHitRate)}</td>
                     {activeCostColumn && (
                       <td className={css.numCell}>
@@ -206,7 +206,7 @@ export function TokenBreakdownTables({
                       )}
                     </th>
                     <td className={css.numCell}>{formatFullTokens(row.callCount)}</td>
-                    <td className={css.numCell}>{formatFullTokens(row.totalTokens)}</td>
+                    <td className={css.numCell}>{formatCompactTokens(row.totalTokens, t)}</td>
                     <td className={css.numCell}>{formatPercent(row.cacheHitRate)}</td>
                     {activeCostColumn && (
                       <td className={css.numCell}>

@@ -908,6 +908,29 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
       mode: 'kb',
     })
     expect(notices.at(-1)?.noticeId).toMatch(/^drop-reply-/u)
+
+    // 4. sendRichInput returning ok with warning surfaces the warning instead of unconditional dropKbSuccess
+    const sendRichInput = vi.fn<NonNullable<PetBridgeRemote['sendRichInput']>>()
+      .mockResolvedValueOnce({ ok: true, mode: 'kb', warning: 'pet: 已保存文件，但尚不可直接检索：scan.pdf（扫描件需启用 OCR 后才可检索）' })
+      .mockResolvedValueOnce({ ok: true, mode: 'kb' })
+    const kbCtrl = createPetBridgeRequestController({
+      desktop,
+      remote: { ...f.remote, sendRichInput },
+      lifetimeSignal: new AbortController().signal,
+      cancelled: () => false,
+      getView: () => f.first,
+      getProjection: () => undefined,
+      isCurrentProjection: () => false,
+      currentSession: () => 'session-a' as SessionId,
+      newSession: vi.fn(async () => 'session-a' as SessionId),
+      startChat,
+      queryBalance: vi.fn(async () => null),
+      onError: f.onError,
+    })
+    await kbCtrl.handleDropFiles({ type: 'drop-files', generation: 2, paths: ['/tmp/scan.pdf'], mode: 'kb' })
+    expect(notices.at(-1)?.text).toBe('已保存文件，但尚不可直接检索：scan.pdf（扫描件需启用 OCR 后才可检索）')
+    await kbCtrl.handleDropFiles({ type: 'drop-files', generation: 2, paths: ['/tmp/ok.md'], mode: 'kb' })
+    expect(notices.at(-1)?.text).toBe('嚼嚼嚼~ 资料已经顺利收进知识库啦！')
   })
 
   it('prevents feeding triple-bubble flicker, feeds tactile continuity trail, avoids newSession self-cancel, echoes voice transcript, and shields PTT + chat-affect grace', async () => {

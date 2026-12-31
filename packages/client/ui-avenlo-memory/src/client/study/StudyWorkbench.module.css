@@ -47,8 +47,11 @@
 .actionBtnPrimary:focus-visible,
 .sourceLinkBtn:focus-visible,
 .inlineTextLink:focus-visible,
+.dangerTextLink:focus-visible,
 .emptyQuickRow:focus-visible,
-.searchInput:focus-visible {
+.searchInput:focus-visible,
+.formInput:focus-visible,
+.formTextarea:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
@@ -197,6 +200,31 @@
   white-space: nowrap; cursor: pointer;
 }
 
+.dangerTextLink {
+  appearance: none; display: inline-flex; align-items: center; min-height: 30px; padding: 0 6px;
+  border: 0; border-radius: var(--dsw-radius-xs); background: transparent;
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); font: inherit; font-size: 12.5px; font-weight: 500;
+  white-space: nowrap; cursor: pointer;
+}
+
+.inlineConfirmGroup { display: inline-flex; align-items: center; gap: 4px; }
+
+/* Inline add-card hairline form. */
+.addCardForm { display: flex; flex-direction: column; gap: 12px; }
+.formField { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.formLabel { font-size: 12.5px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.formInput,
+.formTextarea {
+  box-sizing: border-box; width: 100%; padding: 8px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 1.5;
+}
+.formInput { height: 34px; }
+.formTextarea { resize: vertical; min-height: 58px; }
+.formInput::placeholder, .formTextarea::placeholder { color: var(--dsw-alias-label-tertiary); }
+.formError { margin: 0; font-size: 12.5px; color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 82%, var(--dsw-alias-label-primary)); }
+.formActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+
 /* Topics meter & misconception book groups. */
 .topicMetaLine { display: flex; flex-wrap: wrap; gap: 8px 14px; }
 .topicMeterTrack { width: 100%; max-width: 280px; height: 5px; border-radius: 999px; corner-shape: round; overflow: hidden; background: var(--avenlo-meter-track); }
@@ -256,7 +284,7 @@
   .actionBtn:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
   .actionBtnPrimary:hover { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, var(--dsw-alias-bg-layer-1)); }
   .sourceLinkBtn:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
-  .inlineTextLink:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .inlineTextLink:hover, .dangerTextLink:hover { text-decoration: underline; text-underline-offset: 2px; }
   .emptyQuickRow:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 
@@ -329,8 +357,9 @@
 }
 
 @media (pointer: coarse) {
-  .searchInput { font-size: 16px; min-height: 40px; height: 40px; }
-  .segmentedTab, .actionBtn, .actionBtnPrimary, .sourceLinkBtn, .inlineTextLink { min-height: 40px; }
+  .searchInput, .formInput, .formTextarea { font-size: 16px; min-height: 40px; }
+  .searchInput, .formInput { height: 40px; }
+  .segmentedTab, .actionBtn, .actionBtnPrimary, .sourceLinkBtn, .inlineTextLink, .dangerTextLink { min-height: 40px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

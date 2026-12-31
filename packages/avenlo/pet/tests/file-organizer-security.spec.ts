@@ -433,4 +433,49 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     expect(res.ok).toBe(false)
     expect(res.error).toContain('仅允许本地可读绝对路径文件')
   })
+
+  it('allows real non-sensitive local directories in executePetRichInput ask mode while blocking kb and sensitive dirs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-rich-dir-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const projectDir = join(root, 'my-project')
+    const sshDir = join(root, '.ssh')
+    await mkdir(projectDir, { recursive: true })
+    await mkdir(sshDir, { recursive: true })
+
+    const fakeAgent = { followup: vi.fn() }
+    const deps = {
+      ctx: new Context(),
+      store: { trackChatInput: vi.fn(), recordVerifiedPetMessage: vi.fn() } as never,
+      proactiveEngine: undefined,
+      resolveRoot: async () => fakeAgent as never,
+      getRoot: () => fakeAgent as never,
+    }
+
+    const okAsk = await executePetRichInput(
+      deps,
+      { sessionId: 'sess-dir-ask', paths: [projectDir], mode: 'ask' },
+      new AbortController().signal,
+    )
+    expect(okAsk).toEqual({ ok: true, mode: 'ask' })
+    expect(fakeAgent.followup).toHaveBeenCalledTimes(1)
+    const sentMsg = fakeAgent.followup.mock.calls[0]?.[0] as { content: Array<{ type: string; text?: string }> }
+    expect(sentMsg.content[0]?.text).toContain('@')
+    expect(sentMsg.content[0]?.text).toContain('my-project')
+
+    const blockedSensitive = await executePetRichInput(
+      deps,
+      { sessionId: 'sess-dir-ssh', paths: [sshDir], mode: 'ask' },
+      new AbortController().signal,
+    )
+    expect(blockedSensitive.ok).toBe(false)
+    expect(blockedSensitive.error).toContain('安全策略拦截敏感凭据或密钥文件')
+
+    const blockedKb = await executePetRichInput(
+      deps,
+      { sessionId: 'sess-dir-kb', paths: [projectDir], mode: 'kb' },
+      new AbortController().signal,
+    )
+    expect(blockedKb.ok).toBe(false)
+    expect(blockedKb.error).toContain('存入知识库仅支持具体文件')
+  })
 })

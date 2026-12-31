@@ -32,7 +32,13 @@ const DOUBLE_ESC_WINDOW_MS = 900
 const MICROPHONE_SETTINGS_ROUTE = 'plugins/avenlo-voice/microphone-settings'
 const MICROPHONE_SETTINGS_ACTION_HEADER = 'x-avenlo-voice-action'
 type DesktopOs = 'mac' | 'windows' | 'other'
-type Operation = { kind: 'open' | 'exit' | 'stop'; id: string; ownerOnly?: boolean; emergency?: boolean }
+type Operation = {
+  kind: 'open' | 'exit' | 'stop'
+  id: string
+  ownerOnly?: boolean
+  emergency?: boolean
+  forceDismiss?: boolean
+}
 const failureKey = { open: 'skydiveToggleFailed', stop: 'skydiveStopFailed', exit: 'skydiveExitFailed' } as const
 
 function detectDesktopOs(): DesktopOs {
@@ -424,7 +430,14 @@ export function SkydiveLauncher({
       released = true
       releaseControl?.(id)
     }
+    const dismissOverlay = (): void => {
+      ownerId.current = null
+      releaseOnce()
+      setTarget(selected.current)
+      setEnabled(false)
+    }
     const timedOut = (): void => {
+      if (kind === 'exit' && (op.emergency || op.forceDismiss)) dismissOverlay()
       finish(false)
       if (kind === 'open' && ownerId.current !== id) releaseOnce()
     }
@@ -466,6 +479,12 @@ export function SkydiveLauncher({
             confirmed &&= !updated.enableControl
           }
         }
+        if (!confirmed && kind === 'exit' && op.forceDismiss && !op.ownerOnly && !signal.aborted) {
+          await Promise.allSettled([
+            Promise.resolve().then(() => setControlEnabled(false, signal)),
+            Promise.resolve().then(() => revokeAllGlobal(signal)),
+          ])
+        }
       } else {
         const [off, grants, stopped, hungUp] = await Promise.allSettled([
           Promise.resolve().then(() => setControlEnabled(false, signal)),
@@ -478,14 +497,12 @@ export function SkydiveLauncher({
           && stopped.status === 'fulfilled'
       }
       if (signal.aborted || operation.current !== op) return
-      if (kind === 'exit' && confirmed) {
-        ownerId.current = null
-        releaseOnce()
-        setTarget(selected.current)
-        setEnabled(false)
+      if (kind === 'exit' && (confirmed || op.emergency || op.forceDismiss)) {
+        dismissOverlay()
       }
       finish(confirmed)
     } catch {
+      if (kind === 'exit' && (op.emergency || op.forceDismiss)) dismissOverlay()
       finish(false)
     } finally {
       if (kind === 'open' && ownerId.current !== id) releaseOnce()
@@ -496,7 +513,13 @@ export function SkydiveLauncher({
 
   const run = useCallback((kind: Operation['kind'], ownerOnly = false, emergency = false): void => {
     if (failure?.kind === 'exit') {
-      if (kind === 'exit') void perform({ ...failure, ...(emergency ? { emergency: true, ownerOnly: false } : {}) })
+      if (kind === 'exit') {
+        void perform({
+          ...failure,
+          forceDismiss: true,
+          ...(emergency ? { emergency: true, ownerOnly: false } : {}),
+        })
+      }
       return
     }
     void perform({ kind, id: ownerId.current ?? target.id, ownerOnly, emergency })

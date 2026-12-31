@@ -3,8 +3,8 @@
  * with inline search, source trace links, and active-recall / variant / Feynman actions.
  */
 import type React from 'react'
-import { useCallback, useId, useMemo } from 'react'
-import type { StudyWorkbenchItem, StudyWorkbenchOverview } from '@deepseek-ai/dsh-avenlo-memory/types'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { MemoryId, StudyWorkbenchItem, StudyWorkbenchOverview } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { StudySourceRef } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import { StudyMisconceptionBook } from './StudyMisconceptionBook.tsx'
 import { StudySourceAnchorButton } from '../StudySourceAnchorButton.tsx'
@@ -38,6 +38,7 @@ export interface StudyConceptDeckProps {
   readonly onOpenKnowledgeSource: (sourceRef: StudySourceRef, fallbackQuery?: string) => void
   readonly onOpenMemoryBook?: (query?: string) => void
   readonly onOpenGraphFile?: (graphFilePath: string, nodeId?: string) => void
+  readonly onForgetCard?: (id: MemoryId) => void | Promise<void>
 }
 
 interface DeckTabOption {
@@ -77,9 +78,27 @@ export function StudyConceptDeck({
   onOpenKnowledgeSource,
   onOpenMemoryBook,
   onOpenGraphFile,
+  onForgetCard,
 }: StudyConceptDeckProps): React.JSX.Element {
   const idPrefix = useId()
   const panelId = `${idPrefix}-panel`
+  const [confirmRemoveId, setConfirmRemoveId] = useState<MemoryId | null>(null)
+  const [removingId, setRemovingId] = useState<MemoryId | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const handleConfirmRemove = useCallback((id: MemoryId): void => {
+    if (onForgetCard === undefined || removingId === id) return
+    setRemovingId(id)
+    void Promise.resolve(onForgetCard(id)).finally(() => {
+      if (!mountedRef.current) return
+      setRemovingId(prev => (prev === id ? null : prev))
+      setConfirmRemoveId(prev => (prev === id ? null : prev))
+    })
+  }, [onForgetCard, removingId])
   const tabs: readonly DeckTabOption[] = useMemo(() => [
     { id: 'due', labelKey: 'tabDue', count: overview.dueItems.length },
     { id: 'all', labelKey: 'tabAll', count: overview.allItems.length },
@@ -252,6 +271,40 @@ export function StudyConceptDeck({
                   >
                     {t('openMemoryBookCard')}
                   </button>
+                )}
+                {onForgetCard !== undefined && (
+                  confirmRemoveId === item.id ? (
+                    <span className={css.inlineConfirmGroup}>
+                      <button
+                        type="button"
+                        className={css.dangerTextLink}
+                        disabled={removingId === item.id}
+                        data-avenlo-study-card-remove-confirm=""
+                        onClick={() => { handleConfirmRemove(item.id) }}
+                      >
+                        {t('actionRemoveCardConfirm')}
+                      </button>
+                      <button
+                        type="button"
+                        className={css.inlineTextLink}
+                        disabled={removingId === item.id}
+                        data-avenlo-study-card-remove-cancel=""
+                        onClick={() => { setConfirmRemoveId(null) }}
+                      >
+                        {t('actionRemoveCardCancel')}
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={css.dangerTextLink}
+                      data-avenlo-study-card-remove=""
+                      aria-label={t('actionRemoveCardAria', { topic: item.topic })}
+                      onClick={() => { setConfirmRemoveId(item.id) }}
+                    >
+                      {t('actionRemoveCard')}
+                    </button>
+                  )
                 )}
               </div>
             </li>

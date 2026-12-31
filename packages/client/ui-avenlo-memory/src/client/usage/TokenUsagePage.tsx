@@ -423,12 +423,12 @@ export function TokenUsagePage({
                 <section className={css.kpiStrip} data-cols={hasPricedCost ? '4' : '3'} aria-label={t('pageTitle')}>
                   <div className={css.kpiCell}>
                     <span className={css.kpiLabel}>{t('kpiTotalTokens')}</span>
-                    <strong className={css.kpiValue}>{formatCompactTokens(overview.totals.totalTokens)}</strong>
+                    <strong className={css.kpiValue}>{formatCompactTokens(overview.totals.totalTokens, t)}</strong>
                     <span className={css.kpiSub}>
                       {overview.totals.estimatedTokens > 0
                         ? t('kpiTotalSub', {
-                          exact: formatCompactTokens(overview.totals.exactTokens),
-                          estimated: formatCompactTokens(overview.totals.estimatedTokens),
+                          exact: formatCompactTokens(overview.totals.exactTokens, t),
+                          estimated: formatCompactTokens(overview.totals.estimatedTokens, t),
                         })
                         : t('kpiTotalExactOnly', { calls: formatFullTokens(overview.totals.callCount) })}
                     </span>
@@ -440,8 +440,8 @@ export function TokenUsagePage({
                     <span className={css.kpiSub}>
                       {overview.totals.cacheDenominator > 0
                         ? t('kpiCacheSub', {
-                          read: formatCompactTokens(overview.totals.cacheReadTokens),
-                          write: formatCompactTokens(overview.totals.cacheWriteTokens),
+                          read: formatCompactTokens(overview.totals.cacheReadTokens, t),
+                          write: formatCompactTokens(overview.totals.cacheWriteTokens, t),
                         })
                         : t('kpiCacheNone')}
                     </span>
@@ -456,7 +456,7 @@ export function TokenUsagePage({
                       {overview.streaks.peakDay !== null
                         ? t('kpiPeakSub', {
                           day: overview.streaks.peakDay.day,
-                          tokens: formatCompactTokens(overview.streaks.peakDay.totalTokens),
+                          tokens: formatCompactTokens(overview.streaks.peakDay.totalTokens, t),
                         })
                         : t('kpiStreakSub', {
                           longest: overview.streaks.longestStreakDays,

@@ -627,3 +627,25 @@ it('desktop createCloudField(96) matches reference trigonometric formula within 
   expect(setWindowPos).not.toHaveBeenCalled()
   expect(getNativeWindowHandle).toHaveBeenCalledTimes(1)
 })
+
+it('hides the native Skydive bar after fallback timeout if the main renderer never responds to a close event', () => {
+  vi.useFakeTimers()
+  expect(call(ipc.sync, owner, state)).toEqual({ available: true, shortcut: true })
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+  expect(bar.visible).toBe(true)
+
+  const event = { preventDefault: vi.fn() }
+  bar.emit('close', event)
+  expect(event.preventDefault).toHaveBeenCalledOnce()
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'exit' })
+  expect(bar.visible).toBe(true)
+
+  vi.advanceTimersByTime(2_500)
+  expect(bar.visible).toBe(false)
+  expect(desktop.isActive()).toBe(false)
+  expect(bar.setContentProtection).toHaveBeenLastCalledWith(false)
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'emergency' })
+  call(ipc.sync, owner, { ...state, caption: 'late-sync-after-close-fallback' })
+  expect(bar.visible).toBe(false)
+})

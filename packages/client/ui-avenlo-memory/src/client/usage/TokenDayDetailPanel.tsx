@@ -7,7 +7,7 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TokenUsageDayDetail } from '@deepseek-ai/dsh-avenlo-companion/types'
 import {
   formatAccuracyLabel,
-  formatFullTokens,
+  formatCompactTokens,
   formatModelDisplay,
   formatPercent,
   formatReferenceCost,
@@ -83,25 +83,25 @@ export function TokenDayDetailPanel({
           <dl className={css.dayDetailSummary}>
             <div className={css.dayDetailStat}>
               <dt>{t('colTokens')}</dt>
-              <dd>{formatFullTokens(detail.totals.totalTokens)}</dd>
+              <dd>{formatCompactTokens(detail.totals.totalTokens, t)}</dd>
             </div>
             <div className={css.dayDetailStat}>
               <dt>{t('compositionCacheRead')}</dt>
-              <dd>{formatFullTokens(detail.totals.cacheReadTokens)}</dd>
+              <dd>{formatCompactTokens(detail.totals.cacheReadTokens, t)}</dd>
             </div>
             {detail.totals.cacheWriteTokens > 0 && (
               <div className={css.dayDetailStat}>
                 <dt>{t('compositionCacheWrite')}</dt>
-                <dd>{formatFullTokens(detail.totals.cacheWriteTokens)}</dd>
+                <dd>{formatCompactTokens(detail.totals.cacheWriteTokens, t)}</dd>
               </div>
             )}
             <div className={css.dayDetailStat}>
               <dt>{t('compositionInput')}</dt>
-              <dd>{formatFullTokens(detail.totals.inputTokens)}</dd>
+              <dd>{formatCompactTokens(detail.totals.inputTokens, t)}</dd>
             </div>
             <div className={css.dayDetailStat}>
               <dt>{t('compositionOutput')}</dt>
-              <dd>{formatFullTokens(detail.totals.outputTokens)}</dd>
+              <dd>{formatCompactTokens(detail.totals.outputTokens, t)}</dd>
             </div>
             <div className={css.dayDetailStat}>
               <dt>{t('colCacheRate')}</dt>
@@ -138,7 +138,7 @@ export function TokenDayDetailPanel({
                           )}
                         </span>
                         <span className={css.dayDetailMetrics} data-no-cost={!hasDayCost ? 'true' : undefined}>
-                          <span>{formatFullTokens(row.totalTokens)}</span>
+                          <span>{formatCompactTokens(row.totalTokens, t)}</span>
                           <span className={css.mutedInline}>{formatPercent(row.cacheHitRate)}</span>
                           {hasDayCost && (
                             <span className={css.mutedInline}>
@@ -174,7 +174,7 @@ export function TokenDayDetailPanel({
                         )}
                       </span>
                       <span className={css.dayDetailMetrics} data-no-cost="true">
-                        <span>{formatFullTokens(row.totalTokens)}</span>
+                        <span>{formatCompactTokens(row.totalTokens, t)}</span>
                         <span className={css.mutedInline}>{formatPercent(row.cacheHitRate)}</span>
                       </span>
                     </li>

@@ -520,6 +520,64 @@
   }
 }
 
+.stopSecondary {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
+    transform var(--dsw-duration-micro, 110ms) var(--dsw-ease-tactile, ease-out);
+}
+
+.stopSecondaryLabel {
+  line-height: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .stopSecondary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+    border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent);
+    color: var(--dsw-alias-state-error-primary);
+  }
+}
+
+.stopSecondary:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.stopSecondary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 520px) {
+  .stopSecondary {
+    width: 28px;
+    padding: 0;
+    border-radius: 8px;
+  }
+
+  .stopSecondaryLabel {
+    display: none;
+  }
+}
+
 .hangUp {
   background: var(--dsw-alias-state-error-primary);
   color: var(--dsw-alias-label-on-color);
@@ -575,6 +633,10 @@
   .primary {
     width: 40px;
     height: 40px;
+  }
+
+  .stopSecondary {
+    min-height: 40px;
   }
 
   .select {

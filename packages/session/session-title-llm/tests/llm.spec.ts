@@ -276,6 +276,21 @@ describe('executeSessionTitleLlm', () => {
     expect(logged?.reasoningEffort).toBe('off')
   })
 
+  it('refuses silent primary fallback when auxiliaryModel is mounted with no override, candidate, or sibling', async () => {
+    const { ctx, adapter } = await withScript(SCRIPT)
+    await ctx.plugin(AuxiliaryModel, { candidates: [], sameProviderSiblings: {} })
+    const providerRequest = await request(ctx)
+    await expect(executeSessionTitleLlm(
+      ctx,
+      resolveSessionTitleLlmConfig(CONFIG),
+      providerRequest,
+      TITLE_PROVIDER,
+      prepared(ctx, providerRequest),
+    )).rejects.toMatchObject({ code: 'AUXILIARY_MODEL_UNAVAILABLE' })
+    expect(adapter.requests).toHaveLength(0)
+    expect(providerRequest.session.snapshotEvents().some(event => event.type === 'session/title-llm-request')).toBe(false)
+  })
+
   it('keeps the title output cap independent of a smaller conversation cap', async () => {
     const { ctx, adapter } = await withScript(SCRIPT)
     const providerRequest = await request(ctx, undefined, 8)

@@ -32,6 +32,15 @@ export function isGiftMediaFile(file: File): boolean {
   return mime.startsWith('image/') || mime.startsWith('video/') || DROP_MEDIA_GIFT_EXT_RE.test(file.name)
 }
 
+export function petFileDedupKey(file: File, getPathForFile?: (file: File) => string): string {
+  let resolved = ''
+  if (getPathForFile !== undefined) {
+    try { resolved = getPathForFile(file).trim() } catch { resolved = '' }
+  }
+  const meta = `${file.name}:${String(file.size)}:${String(file.lastModified)}`
+  return resolved.length > 0 ? `${resolved}|${meta}` : meta
+}
+
 export function stripControlChars(raw: string, preserveNewlinesAndTabs: boolean): string {
   let out = ''
   for (let i = 0; i < raw.length; i += 1) {
@@ -44,7 +53,18 @@ export function stripControlChars(raw: string, preserveNewlinesAndTabs: boolean)
 }
 
 const sanitizeInlineName = (raw: string, fallback: string): string =>
-  stripControlChars(raw, false).trim().slice(0, 200) || fallback
+  stripControlChars(raw, false).trim().slice(0, 200).trim() || fallback
+
+const UNSAFE_CLIENT_DROP_PATH_RE = /^(?:[\\/]{1,2}\?\?(?:[\\/]|$)|[\\/]{2})/u
+
+function isDirectoryDataTransferItem(item: DataTransferItem | undefined): boolean {
+  if (item === undefined || typeof item.webkitGetAsEntry !== 'function') return false
+  try {
+    return item.webkitGetAsEntry()?.isDirectory === true
+  } catch {
+    return false
+  }
+}
 
 function base64DecodedByteLength(base64: string): number {
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
@@ -248,6 +268,7 @@ export interface PetExtractedFilesPayload {
   readonly paths: string[]
   readonly inlineImages: PetDroppedInlineImage[]
   readonly inlineText?: string
+  readonly skippedNetworkPath?: boolean
 }
 
 /**
@@ -267,22 +288,32 @@ export async function extractPetFilesPayload(
   let usedInlineBytes = 0
   const inlineTextParts: string[] = []
   let inlineTextChars = 0
+  let skippedNetworkPath = false
+  const boundedFiles = files.slice(0, 8)
+  const preResolvedPaths = boundedFiles.map((file) => {
+    if (getPathForFile === undefined) return ''
+    try { return getPathForFile(file).trim() } catch { return '' }
+  })
 
-  for (const file of files.slice(0, 8)) {
-    let resolvedPath = ''
-    if (getPathForFile !== undefined) {
-      try { resolvedPath = getPathForFile(file).trim() } catch { resolvedPath = '' }
+  for (let fileIdx = 0; fileIdx < boundedFiles.length; fileIdx += 1) {
+    const file = boundedFiles[fileIdx]
+    if (file === undefined) continue
+    let resolvedPath = preResolvedPaths[fileIdx] ?? ''
+    if (resolvedPath.length > 0 && UNSAFE_CLIENT_DROP_PATH_RE.test(resolvedPath)) {
+      skippedNetworkPath = true
+      resolvedPath = ''
+      continue
     }
     if (mode === 'organize') {
       if (resolvedPath.length > 0 && !seenPaths.has(resolvedPath) && paths.length < 8) {
         seenPaths.add(resolvedPath)
         paths.push(resolvedPath)
       }
-      if (resolvedPath.length > 0) continue
+      continue
     }
     const isVideo = isVideoDropFile(file)
     let extractedVideoFrames = 0
-    if (mode !== 'organize' && isVideo && inlineImages.length < MAX_INLINE_IMAGES && usedInlineBytes < MAX_INLINE_IMAGE_BUDGET_BYTES) {
+    if (mode === 'ask' && isVideo && inlineImages.length < MAX_INLINE_IMAGES && usedInlineBytes < MAX_INLINE_IMAGE_BUDGET_BYTES) {
       const extracted = await extractVideoKeyframesLocally(file, document, MAX_INLINE_IMAGE_BUDGET_BYTES - usedInlineBytes)
       for (const frame of extracted.frames) {
         if (inlineImages.length >= MAX_INLINE_IMAGES) break
@@ -303,7 +334,9 @@ export async function extractPetFilesPayload(
         }
       } else if (inlineTextChars < 8000 && file.size > 0 && file.size <= 256 * 1024) {
         try {
-          const rawText = stripControlChars(await file.text(), true).trim()
+          const decodedText = await file.text()
+          if (decodedText.includes('\0')) continue
+          const rawText = stripControlChars(decodedText, true).trim()
           if (rawText.length > 0) {
             const sepLen = inlineTextParts.length > 0 ? 2 : 0
             const remaining = 8000 - inlineTextChars - sepLen
@@ -323,7 +356,10 @@ export async function extractPetFilesPayload(
   return {
     paths,
     inlineImages,
-    ...pickDefined({ inlineText: inlineTextParts.length > 0 ? inlineTextParts.join('\n\n') : undefined }),
+    ...pickDefined({
+      inlineText: inlineTextParts.length > 0 ? inlineTextParts.join('\n\n') : undefined,
+      skippedNetworkPath: skippedNetworkPath ? true : undefined,
+    }),
   }
 }
 
@@ -354,6 +390,7 @@ export interface PetDropFilesHost {
     mode: PetDropMode
   }) => void
   readonly onEmptyDrop: () => void
+  readonly onDropRejected?: (message: string) => void
   readonly syncInput: () => void
   readonly getPetName?: () => string
 }
@@ -368,15 +405,23 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
   const {
     document, view, container, dropOverlay, dropBadge, dropAskPill, dropKbPill, dropOrganizePill,
     valid, isDisposed, getGeneration, getBoundGeneration, getPathForFile,
-    onDragEnterPreview, onDragAbandoned, onDropStarted, onDropPayload, onEmptyDrop, syncInput, getPetName,
+    onDragEnterPreview, onDragAbandoned, onDropStarted, onDropPayload, onEmptyDrop, onDropRejected, syncInput, getPetName,
   } = host
 
   let externalFileDragging = false
   let dropMode: PetDropMode = 'ask'
   let dropPreviewPlayed = false
   let dropWatchdogTimer: ReturnType<typeof setTimeout> | undefined
+  let dragLeaveTimer: ReturnType<typeof setTimeout> | undefined
   let paperFlyTimer: ReturnType<typeof setTimeout> | undefined
   let activePaperEl: HTMLElement | undefined
+
+  const cancelDragLeaveTimer = (): void => {
+    if (dragLeaveTimer !== undefined) {
+      clearTimeout(dragLeaveTimer)
+      dragLeaveTimer = undefined
+    }
+  }
 
   const clearPaperFly = (): void => {
     if (paperFlyTimer !== undefined) {
@@ -446,6 +491,7 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
   }
 
   const clearDropOverlay = (): void => {
+    cancelDragLeaveTimer()
     if (dropWatchdogTimer !== undefined) {
       clearTimeout(dropWatchdogTimer)
       dropWatchdogTimer = undefined
@@ -499,6 +545,7 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
     const beginDrag = (event: DragEvent): boolean => {
       if (!valid() || !hasDraggedFiles(event.dataTransfer)) return false
       event.preventDefault()
+      cancelDragLeaveTimer()
       externalFileDragging = true
       dropOverlay.hidden = false
       container.dataset.dropActive = 'true'
@@ -531,6 +578,18 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
       const event = rawEvent as DragEvent
       if (!valid() || !externalFileDragging) return
       if (event.relatedTarget instanceof view.Node && container.contains(event.relatedTarget)) return
+      if (event.relatedTarget === null) {
+        cancelDragLeaveTimer()
+        dragLeaveTimer = setTimeout(() => {
+          dragLeaveTimer = undefined
+          if (!valid() || !externalFileDragging) return
+          clearDropOverlay()
+          syncInput()
+          onDragAbandoned()
+        }, 60)
+        return
+      }
+      cancelDragLeaveTimer()
       clearDropOverlay()
       syncInput()
       onDragAbandoned()
@@ -542,10 +601,31 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
       event.preventDefault()
       updateDropModeFromTarget(event)
       const selectedMode = dropMode
-      const files = Array.from(event.dataTransfer?.files ?? []).slice(0, 8)
+      const rawFiles = Array.from(event.dataTransfer?.files ?? []).slice(0, 8)
+      const rawItems = Array.from(event.dataTransfer?.items ?? [])
+      const files: File[] = []
+      let skippedDirectory = false
+      for (let i = 0; i < rawFiles.length; i += 1) {
+        const file = rawFiles[i]
+        if (file === undefined) continue
+        if (selectedMode !== 'ask' && isDirectoryDataTransferItem(rawItems[i])) {
+          skippedDirectory = true
+          continue
+        }
+        files.push(file)
+      }
       clearDropOverlay()
       syncInput()
-      if (files.length === 0) return
+      if (files.length === 0) {
+        if (skippedDirectory) {
+          const msg = selectedMode === 'kb'
+            ? '存入知识库仅支持具体文件，切到「即问聊聊」可直接分析文件夹哦~'
+            : '整理到仓库仅支持具体文件，暂不支持直接整理整个文件夹哦~'
+          if (onDropRejected !== undefined) onDropRejected(msg)
+          else onEmptyDrop()
+        }
+        return
+      }
 
       triggerPaperFlyIn(event)
       onDropStarted(files, selectedMode)
@@ -554,7 +634,13 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
         const extracted = await extractPetFilesPayload(files, document, view, getPathForFile, selectedMode)
         if (isDisposed() || getGeneration() !== dropGeneration) return
         if (extracted.paths.length === 0 && extracted.inlineImages.length === 0 && extracted.inlineText === undefined) {
-          onEmptyDrop()
+          if (extracted.skippedNetworkPath && onDropRejected !== undefined) {
+            onDropRejected('暂不支持直接拖入网络共享或虚拟路径，请先复制到本地磁盘再试~')
+          } else if (selectedMode === 'organize' && onDropRejected !== undefined) {
+            onDropRejected('请拖入本地文件后再让我帮你收纳整理哦~')
+          } else {
+            onEmptyDrop()
+          }
           return
         }
         onDropPayload({

@@ -381,6 +381,7 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     readonly agents?: readonly StructuralBridgeAgent[]
     readonly slowNoticeMs?: number
     readonly taskTimeoutMs?: number
+    readonly nowMs?: () => number
     readonly silent?: boolean
   } = {}) {
     const db: SqlDatabaseLike = new DatabaseSync(':memory:')
@@ -435,6 +436,7 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
       isDisposed: () => disposed,
       slowNoticeMs: opts.slowNoticeMs ?? 1_500,
       taskTimeoutMs: opts.taskTimeoutMs ?? 180_000,
+      ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
     })
     cleanups.push(() => { bridge.dispose() })
 
@@ -1430,5 +1432,153 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     expect(sentText).not.toContain('ECONNREFUSED')
     expect(sentText).not.toContain('api.internal')
     expect(root.guardActive()).toBe(false)
+  })
+
+  it('registers approval/user-questions wait notices with prepend: true so Cordis waterfall notifies QQ before desktop dialogs block', async () => {
+    const onOptions: Array<{ readonly event: string; readonly prepend?: boolean | undefined }> = []
+    const root = createMockDesktopAgent({ id: 'sess-prepend', title: '审批测试' })
+    const origCtx = root.agent.ctx!
+    const wrappedAgent: StructuralBridgeAgent = {
+      ...root.agent,
+      ctx: {
+        ...origCtx,
+        on(event, listener, options) {
+          onOptions.push({ event, prepend: options?.prepend })
+          return origCtx.on ? origCtx.on(event, listener, options) : () => {}
+        },
+      },
+    }
+    const h = setupHarness({ mode: 'explicit', agents: [wrappedAgent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    const msg = makeOwnerDmMsg('/do 检查构建')
+    const res = await h.bridge.tryHandleOwnerBatch([msg], mkPrincipal(msg))
+    expect(res.handled).toBe(true)
+    expect(onOptions).toContainEqual({ event: 'approval/request', prepend: true })
+    expect(onOptions).toContainEqual({ event: 'user-questions/request', prepend: true })
+
+    if (res.handled) {
+      await h.bridge.cancelOwnerAgentTask()
+      await res.completion
+    }
+  })
+
+  it('records [语音] transcript for voice-only owner bridge tasks and preserves clean task body', async () => {
+    const root = createMockDesktopAgent({ id: 'sess-voice-task', title: '语音派活' })
+    const h = setupHarness({ mode: 'auto', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const voiceMsg: InboundQqMessage = {
+      messageId: 'voice-msg-1',
+      surface: 'qq_dm',
+      senderId: h.ownerQq,
+      senderNickname: '若渡',
+      text: '帮我检查一下项目报错',
+      segments: [{ type: 'record', data: { file: 'voice.amr' } }],
+      isMentionBot: false,
+      isReplyToBot: false,
+      receivedAtMs: 10_000,
+    }
+    const principal = resolveQqTurnPrincipal({ messages: [voiceMsg], verifiedOwnerQqId: h.ownerQq })
+    const res = await h.bridge.tryHandleOwnerBatch([voiceMsg], principal)
+    expect(res.handled).toBe(true)
+    expect(root.followups[0]?.content[0]?.text).toBe('帮我检查一下项目报错')
+    const hist = h.chat.listMessages({ scopeKey: 'owner_main', limit: 5 })
+    expect(hist.ok && hist.value.some(m => m.direction === 'in' && m.text === '[语音] 帮我检查一下项目报错')).toBe(true)
+
+    if (res.handled) {
+      await h.bridge.cancelOwnerAgentTask()
+      await res.completion
+    }
+  })
+
+  it('routes owner /复习 Turn 1 and Turn 2 natural-language answer back to the same desktop session even when mode is off', async () => {
+    const root = createMockDesktopAgent({
+      id: 'sess-study-dm',
+      title: '伴学会话',
+      onFollowup(msg, handle) {
+        handle.emitEvent({ type: 'user/message', data: { id: msg.id, role: 'user', content: msg.content } })
+        handle.emitEvent({
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: '先验概率和似然分别代表什么？' }] } },
+        })
+        handle.emitEvent({ type: 'turn/end', data: { turn: handle.followups.length, reason: { kind: 'stop' } } })
+      },
+    })
+    let clock = 1_000_000
+    const h = setupHarness({ mode: 'off', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000, nowMs: () => clock })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    // Turn 1: /复习 works even in mode: 'off'
+    const turn1 = makeOwnerDmMsg('/复习 贝叶斯')
+    const res1 = await h.bridge.tryHandleOwnerBatch([turn1], mkPrincipal(turn1))
+    expect(res1.handled).toBe(true)
+    expect(root.followups).toHaveLength(1)
+    expect(root.followups[0]?.content[0]?.text).toContain('due_study_only: true')
+    expect(root.followups[0]?.content[0]?.text).toContain('贝叶斯')
+    if (res1.handled) await res1.completion
+
+    // Turn 2: natural-language answer within 10 min routes back to the same session with FSRS review rubric
+    clock += 60_000
+    const turn2 = makeOwnerDmMsg('先验是看到证据前的belief，似然是假设下看到证据的概率')
+    const res2 = await h.bridge.tryHandleOwnerBatch([turn2], mkPrincipal(turn2))
+    expect(res2.handled).toBe(true)
+    expect(root.followups).toHaveLength(2)
+    expect(root.followups[1]?.content[0]?.text).toContain('avenlo_memory_study_review({ id, rating })')
+    expect(root.followups[1]?.content[0]?.text).toContain('先验是看到证据前的belief')
+    if (res2.handled) await res2.completion
+
+    // Turn 3: after Turn 2 clears pendingStudyReview, normal DM falls back cleanly
+    const turn3 = makeOwnerDmMsg('晚安呀')
+    expect(await h.bridge.tryHandleOwnerBatch([turn3], mkPrincipal(turn3))).toEqual({ handled: false })
+    expect(root.followups).toHaveLength(2)
+
+    // Re-arm and confirm /cancel clears pendingStudyReview immediately
+    const rearm = makeOwnerDmMsg('/复习')
+    const resRearm = await h.bridge.tryHandleOwnerBatch([rearm], mkPrincipal(rearm))
+    expect(resRearm.handled).toBe(true)
+    if (resRearm.handled) await resRearm.completion
+    const cancelMsg = makeOwnerDmMsg('/cancel')
+    expect(await h.bridge.tryHandleOwnerBatch([cancelMsg], mkPrincipal(cancelMsg))).toMatchObject({ handled: true, action: 'no_active_task' })
+    const afterCancel = makeOwnerDmMsg('这是普通闲聊')
+    expect(await h.bridge.tryHandleOwnerBatch([afterCancel], mkPrincipal(afterCancel))).toEqual({ handled: false })
+
+    // Re-arm and confirm TTL expiry clears pendingStudyReview
+    const rearm2 = makeOwnerDmMsg('/复习')
+    const resRearm2 = await h.bridge.tryHandleOwnerBatch([rearm2], mkPrincipal(rearm2))
+    expect(resRearm2.handled).toBe(true)
+    if (resRearm2.handled) await resRearm2.completion
+    clock += 10 * 60_000 + 1
+    const afterExpiry = makeOwnerDmMsg('超时后的消息')
+    expect(await h.bridge.tryHandleOwnerBatch([afterExpiry], mkPrincipal(afterExpiry))).toEqual({ handled: false })
+  })
+
+  it('clears pendingStudyReview on owner rebound and keeps non-owner DMs blocked even in mode off', async () => {
+    const root = createMockDesktopAgent({
+      id: 'sess-study-rebind',
+      title: '伴学会话',
+      onFollowup(msg, handle) {
+        handle.emitEvent({ type: 'user/message', data: { id: msg.id, role: 'user', content: msg.content } })
+        handle.emitEvent({
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: '请复述。' }] } },
+        })
+        handle.emitEvent({ type: 'turn/end', data: { turn: handle.followups.length, reason: { kind: 'stop' } } })
+      },
+    })
+    const h = setupHarness({ mode: 'off', agents: [root.agent], slowNoticeMs: 10_000, taskTimeoutMs: 30_000 })
+    const mkPrincipal = (m: InboundQqMessage) => resolveQqTurnPrincipal({ messages: [m], verifiedOwnerQqId: h.ownerQq })
+
+    const t1 = makeOwnerDmMsg('/复习')
+    const r1 = await h.bridge.tryHandleOwnerBatch([t1], mkPrincipal(t1))
+    expect(r1.handled).toBe(true)
+    if (r1.handled) await r1.completion
+
+    const stranger = makeOwnerDmMsg('冒充作答', { senderId: asQqUserId('999888'), senderNickname: '陌生人' })
+    expect(await h.bridge.tryHandleOwnerBatch([stranger], mkPrincipal(stranger))).toEqual({ handled: false })
+    expect(root.followups).toHaveLength(1)
+
+    h.bridge.handleOwnerRebound()
+    const t2 = makeOwnerDmMsg('绑定重置后的消息')
+    expect(await h.bridge.tryHandleOwnerBatch([t2], mkPrincipal(t2))).toEqual({ handled: false })
+    expect(root.followups).toHaveLength(1)
   })
 })

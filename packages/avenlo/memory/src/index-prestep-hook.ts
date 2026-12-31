@@ -9,7 +9,6 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { hasPriorityConstraintHubQuery, isAssociativeConstraintRecord } from './associative-consolidation.ts'
 import { budgetDynamicPreStepBlocks } from './budget-ledger.ts'
-import { isStudyMemoryText } from './confirmation-policy.ts'
 import { extractEntityKeys } from './fsrs.ts'
 import {
   buildRootCorePreStepDeltas, collectInContextEpistemicIds, extractRecallTexts, isAgentInReadOnlyPlanMode,
@@ -46,21 +45,14 @@ const NON_STUDY_EXPLICIT_REVIEW_CUE_RE = new RegExp(
     + String.raw`\b(?:study\s+review|spaced\s+review|review\s+(?:my\s+)?(?:cards?|flashcards?|study|notes?|mistakes?)|quiz\s+me|fsrs)\b`,
   'iu',
 )
-const STUDY_PRESET_CUE_RE = new RegExp(
-  String.raw`复习|复测|抽查|学习进度|薄弱(?:点|项|知识|概念)|错题|测验|背诵|`
-    + String.raw`\b(?:study|spaced\s+review|review\s+(?:my\s+)?(?:cards?|flashcards?|study|notes?|mistakes?)|quiz|fsrs)\b`,
-  'iu',
-)
 
 function shouldInjectStudyReviewDue(
   userText: string,
-  recallQuery: string,
   agentPreset: string | undefined,
 ): boolean {
   if (userText.length === 0) return false
-  if (NON_STUDY_EXPLICIT_REVIEW_CUE_RE.test(userText)) return true
-  if (!isAvenloStudyPreset(agentPreset)) return false
-  return STUDY_PRESET_CUE_RE.test(userText) || inferRecallQueryDomain(recallQuery) === 'study' || isStudyMemoryText(userText)
+  if (isAvenloStudyPreset(agentPreset)) return true
+  return NON_STUDY_EXPLICIT_REVIEW_CUE_RE.test(userText)
 }
 
 /** 判定当前轮用户输入是否依赖上文回指或短省略而需拼接前序用户文本，避免独立提问或个人事实问句被上轮主题污染。 */
@@ -443,7 +435,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         rawRecalledBlock = trimmedKbRecall.block
         rawRecalledIds = trimmedKbRecall.ids
       }
-      studyDue = shouldInjectStudyReviewDue(latestUserText, recallQuery, agentPreset)
+      studyDue = shouldInjectStudyReviewDue(latestUserText, agentPreset)
         ? store.renderDueStudyContext(view, 3) : ''
 
       const directHits = rawRecalledIds
@@ -534,7 +526,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         m => m.trigger.triggerType === 'workspace_enter' || m.trigger.triggerType === 'time_window',
       )
       if (envMatches.length > 0) v3Block = formatProspectiveReminderBlock(envMatches)
-      if (shouldInjectStudyReviewDue(latestUserText, latestUserText, agentPreset)) {
+      if (shouldInjectStudyReviewDue(latestUserText, agentPreset)) {
         studyDue = store.renderDueStudyContext(view, 3)
       }
     }

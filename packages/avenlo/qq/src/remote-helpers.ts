@@ -102,7 +102,11 @@ export interface QqRemoteConfigState {
   synthesizeAuditionWavBase64?: ((req: QqAuditionSynthRequest) => Promise<{ durationMs: number; audioBase64: string }>) | undefined
 }
 
-type GlobalEventSubscriber = (event: string, fn: (payload: unknown) => void, options?: { global?: boolean }) => () => void
+type GlobalEventSubscriber = (
+  event: string,
+  fn: (...args: unknown[]) => unknown,
+  options?: { readonly global?: boolean; readonly prepend?: boolean },
+) => () => void
 
 interface ContextGetLike {
   get?(key: string): unknown
@@ -131,12 +135,16 @@ export function readHostServiceProp(ctx: object, key: string): unknown {
 export function subscribeGlobalEvent(
   ctx: object,
   eventName: string,
-  listener: (payload: unknown) => void,
+  listener: (...args: unknown[]) => unknown,
+  options?: { readonly prepend?: boolean },
 ): (() => void) | undefined {
   const rawOn: unknown = Reflect.get(ctx, 'on')
   if (typeof rawOn !== 'function') return undefined
   const register = rawOn as GlobalEventSubscriber
-  return register.call(ctx, eventName, listener, { global: true })
+  return register.call(ctx, eventName, listener, {
+    global: true,
+    ...(options?.prepend === true ? { prepend: true } : {}),
+  })
 }
 
 /** Extract a boolean silence value from either a bare boolean or `{ silent: boolean }` event payload. */

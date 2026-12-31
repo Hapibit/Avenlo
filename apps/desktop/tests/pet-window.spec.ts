@@ -781,6 +781,49 @@ it('only enables native focusability while menuOpen or panelOpen is active and t
   expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
 })
 
+it('resets the external drag click-through lease whenever the cursor enters an accepting region', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  try {
+    const bodyState = {
+      interactive: false, dragging: false, menuOpen: false,
+      body: { x: 100, y: 100, width: 120, height: 160 },
+      rects: [{ x: 80, y: 270, width: 160, height: 40 }],
+    }
+    pet.setInputState(bodyState)
+    setExternalDragButtonProbeForTest(() => true)
+
+    // Enter magnet zone and let the 1000ms lease fully expire.
+    electron.cursor.mockReturnValue({ x: win.bounds.x + 90, y: win.bounds.y + 90 })
+    vi.advanceTimersByTime(60)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    vi.advanceTimersByTime(1020)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+    // Move into accepting dropOverlay pill rect (baseAccepts = true) to reset lease latch.
+    electron.cursor.mockReturnValue({ x: win.bounds.x + 120, y: win.bounds.y + 285 })
+    vi.advanceTimersByTime(60)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    vi.advanceTimersByTime(1200)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+
+    // Slipping back into magnet zone must grant a fresh 1000ms grace lease instead of snapping click-through ON.
+    electron.cursor.mockReturnValue({ x: win.bounds.x + 91, y: win.bounds.y + 90 })
+    vi.advanceTimersByTime(60)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    vi.advanceTimersByTime(500)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+    vi.advanceTimersByTime(560)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  } finally {
+    pet.dispose()
+    vi.useRealTimers()
+  }
+})
+
 it('emits normalized cross-screen cursor gaze past deadband and suppresses while dragging, hidden, or minimized', async () => {
   vi.useFakeTimers()
   const onCursorGaze = vi.fn<(gaze: { nx: number; ny: number }) => void>()

@@ -1447,4 +1447,55 @@ describe('SkydiveOmniLlmAdapter & Aliyun config fallback', () => {
     expect(exchange.writeHead.mock.calls[0]?.[0]).toBe(400)
     expect(JSON.parse(exchange.bodyText())).toMatchObject({ code: 'WORKSPACE_ID_REQUIRED' })
   })
+
+  it('fails fast with TIMEOUT when HTTP headers or SSE stream chunks stall beyond configured limits', async () => {
+    const stalledFetchAdapter = createSkydiveOmniLlmAdapter({
+      resolveConfig: () => ({
+        apiKey: 'sk-timeout-test',
+        baseUrl: 'https://ws-timeout.cn-beijing.maas.aliyuncs.com',
+        workspaceId: 'ws-timeout',
+        model: 'qwen3.8-omni-flash',
+      }),
+      requestTimeoutMs: 40,
+      fetch: (_input, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const reason: unknown = init.signal?.reason
+          reject(reason instanceof Error ? reason : new Error('aborted'))
+        }, { once: true })
+      }),
+    })
+    await expect(async () => {
+      for await (const _chunk of stalledFetchAdapter.stream({
+        provider: SKYDIVE_OMNI_LLM_PROVIDER,
+        model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })],
+      })) {
+        // should time out before yielding
+      }
+    }).rejects.toMatchObject({ code: 'TIMEOUT' })
+
+    const stalledStreamAdapter = createSkydiveOmniLlmAdapter({
+      resolveConfig: () => ({
+        apiKey: 'sk-timeout-test',
+        baseUrl: 'https://ws-timeout.cn-beijing.maas.aliyuncs.com',
+        workspaceId: 'ws-timeout',
+        model: 'qwen3.8-omni-flash',
+      }),
+      streamIdleTimeoutMs: 40,
+      fetch: async () => new Response(new ReadableStream<Uint8Array>({
+        start() {
+          // Never enqueues or closes to simulate a wedged SSE connection.
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of stalledStreamAdapter.stream({
+        provider: SKYDIVE_OMNI_LLM_PROVIDER,
+        model: SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })],
+      })) {
+        // should time out waiting for SSE data
+      }
+    }).rejects.toMatchObject({ code: 'TIMEOUT' })
+  })
 })

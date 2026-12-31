@@ -13,7 +13,7 @@ import {
   formatActivityCumulativeDate,
   formatActivityDailyDate,
   formatActivityWeeklyDate,
-  formatFullTokens,
+  formatCompactTokens,
   mondayWeekdayIndex,
 } from './format.ts'
 import type { TokenUsageTranslate } from './token-usage-locales.ts'
@@ -155,7 +155,7 @@ export function TokenHeatmapGrid({
     const pos = computeTooltipPosition(anchor)
     setTooltip({
       title,
-      value: t('tooltipTokenCount', { tokens: formatFullTokens(tokens) }),
+      value: t('tooltipTokenCount', { tokens: formatCompactTokens(tokens, t) }),
       ...pos,
     })
   }, [t])
@@ -315,7 +315,7 @@ export function TokenHeatmapGrid({
                       const isSelected = selectedDay === cell.day
                       const isTabStop = (focusedDay ?? defaultFocusDay) === cell.day
                       const dateTitle = formatActivityDailyDate(cell.day, t)
-                      const tokenText = t('tooltipTokenCount', { tokens: formatFullTokens(cell.totalTokens) })
+                      const tokenText = t('tooltipTokenCount', { tokens: formatCompactTokens(cell.totalTokens, t) })
                       return (
                         <span key={cell.day} role="gridcell" className={css.gridCellHost}>
                           <button
@@ -358,7 +358,7 @@ export function TokenHeatmapGrid({
                       const weekTitle = mode === 'weekly'
                         ? formatActivityWeeklyDate(week.weekStartDay, t)
                         : formatActivityCumulativeDate(week.weekStartDay, t)
-                      const tokenText = t('tooltipTokenCount', { tokens: formatFullTokens(totalTokens) })
+                      const tokenText = t('tooltipTokenCount', { tokens: formatCompactTokens(totalTokens, t) })
                       const isTabStop = (focusedWeekKey ?? defaultFocusWeek) === week.weekKey
                       return (
                         <span role="gridcell" className={css.weekBarHost}>

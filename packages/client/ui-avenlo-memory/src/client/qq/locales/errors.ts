@@ -125,6 +125,7 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     MIRROR_SPOOF_HOST: '下载镜像域名不安全，请使用正规公开镜像',
     INVALID_WEBUI_URL: '本地连接服务地址仅支持本机地址（如 http://127.0.0.1:6099）',
     INVALID_TAG: '安装包版本标识无效，已中止下载',
+    MISSING_SHA256_DIGEST: '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。',
     SSRF_BLOCKED: '下载地址安全校验未通过，请更换公开 https:// 镜像后重试',
     'Owner authentication required.': '需要主人身份验证后才能执行此操作',
     Unavailable: 'QQ 分身服务暂时不可用',
@@ -258,6 +259,7 @@ const ERROR_MESSAGES: Readonly<Record<QqLocale, Readonly<Record<string, string>>
     MIRROR_SPOOF_HOST: 'Download mirror host is not allowed; use a trusted public mirror',
     INVALID_WEBUI_URL: 'Local bridge URL must use a local address (e.g. http://127.0.0.1:6099)',
     INVALID_TAG: 'Invalid release tag; download aborted',
+    MISSING_SHA256_DIGEST: 'The remote package is missing a verified SHA-256 checksum, so installation was paused for safety. Retry later, update Avenlo, or import a local .zip package instead.',
     SSRF_BLOCKED: 'Download URL blocked by safety checks; try another public https:// mirror',
     'Owner authentication required.': 'Owner verification is required for this action',
     Unavailable: 'QQ companion service is temporarily unavailable',
@@ -358,6 +360,11 @@ const ERROR_PATTERNS: ReadonlyArray<{
     test: /无法读取托管 NapCat/u,
     zh: '未能读取本地连接服务配置，请重试或重新安装',
     en: 'Could not read local QQ bridge configuration; retry or reinstall',
+  },
+  {
+    test: /缺少安全校验摘要/u,
+    zh: '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。',
+    en: 'The remote package is missing a verified SHA-256 checksum, so installation was paused for safety. Retry later, update Avenlo, or import a local .zip package instead.',
   },
   {
     test: /获取 NapCat 版本失败/u,

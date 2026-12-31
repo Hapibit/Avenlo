@@ -319,11 +319,16 @@ export function createPetBridgeRequestController(host: PetBridgeRequestHost): Pe
         }, lifetimeSignal)
         if (!cancelled() && getView()?.renderer.generation === event.generation) {
           if (outcome.ok) {
-            const okBody = sanitizeNoticeText(
-              outcome.mode === 'kb'
-                ? (t?.('dropKbSuccess') ?? zh.dropKbSuccess)
-                : (t?.('dropAskSuccess') ?? zh.dropAskSuccess),
-            ) || '...'
+            const cleanWarning = typeof outcome.warning === 'string'
+              ? sanitizeNoticeText(outcome.warning.replace(/^pet:\s*/u, ''))
+              : ''
+            const okBody = cleanWarning.length > 0
+              ? cleanWarning
+              : sanitizeNoticeText(
+                outcome.mode === 'kb'
+                  ? (t?.('dropKbSuccess') ?? zh.dropKbSuccess)
+                  : (t?.('dropAskSuccess') ?? zh.dropAskSuccess),
+              ) || '...'
             await desktop.notice({
               generation: event.generation,
               noticeId: `drop-reply-${randomUUID()}`,

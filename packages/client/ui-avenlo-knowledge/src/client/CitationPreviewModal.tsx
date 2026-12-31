@@ -223,6 +223,7 @@ export function CitationPreviewModal({
     ).trim()
     const sourceRef = sanitizeClientStudySourceRef({
       libraryId,
+      workspaceId,
       path,
       page: result?.page ?? page,
       startLine: result?.startLine ?? startLine,
@@ -286,7 +287,7 @@ export function CitationPreviewModal({
       })
   }, [
     addingToStudy, displayName, expectedSha256, libraryId, locationLabel, page, path, quote,
-    requestIdentity, resolvedSessionId, result, startLine, trimmedTitle,
+    requestIdentity, resolvedSessionId, result, startLine, trimmedTitle, workspaceId,
   ])
 
   const handleAskExcerpt = useCallback((): void => {

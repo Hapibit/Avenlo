@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
@@ -226,6 +227,7 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     ctx.llm.registerAdapter(['mock'], new StubAdapter())
     ctx.reflect.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'mock', model: 'mock' }) })
 
@@ -311,6 +313,7 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     ctx.llm.registerAdapter(['mock'], new StubAdapter())
     ctx.reflect.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'mock', model: 'mock' }) })
 
@@ -391,6 +394,7 @@ describe('Track B L4 regressions: promises, evolution, diary budget/voice', () =
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     ctx.llm.registerAdapter(['mock'], new StubAdapter())
     ctx.reflect.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'mock', model: 'mock' }) })
 

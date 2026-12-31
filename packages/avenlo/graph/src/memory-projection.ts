@@ -48,7 +48,7 @@ const MEMORY_PROJECTION_MAX_SOURCE_PATH = 320
 const FSRS6_DEFAULT_DECAY = 0.1542
 const FSRS_DEFAULT_TARGET_RETENTION = 0.85
 const MS_PER_DAY = 86_400_000
-const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/]{1,2}[?]{2}[\\/]|\\[?][\\/])/u
+const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/]{1,2}[?]{2}[\\/]|[\\/][?][\\/])/u
 const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
 
 function clampBoundedInt(value: number | undefined, fallback: number, min: number, max: number): number {

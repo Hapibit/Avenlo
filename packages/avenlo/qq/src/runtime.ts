@@ -30,6 +30,10 @@ export * from './turn-pipeline.ts'
 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import {
+  resolveAllowedLocalAudioRoots,
+  transcribeBatchVoiceRecords,
+} from './media-preprocess.ts'
 import { QqLoginCoordinator } from './login-coordinator.ts'
 import {
   asQqUserId,
@@ -237,9 +241,13 @@ export function createAvenloQqRuntime(
     groupTimers.clear()
   }
 
-  const runTurnPipeline = (batch: readonly InboundQqMessage[], principal: QqTurnPrincipal): void => {
+  const runTurnPipeline = (
+    batch: readonly InboundQqMessage[],
+    principal: QqTurnPrincipal,
+    preTranscribedVoiceByMessageId?: ReadonlyMap<string, string>,
+  ): void => {
     if (!turnPipeline) return
-    void turnPipeline.processBatch(batch, principal).then(undefined, (err: unknown) => {
+    void turnPipeline.processBatch(batch, principal, preTranscribedVoiceByMessageId).then(undefined, (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err)
       const causeDetail = err instanceof Error && err.cause instanceof Error ? ` (cause: ${err.cause.message})` : ''
       log?.warn?.(`[avenlo-qq] turn pipeline error: ${msg}${causeDetail}`)
@@ -264,8 +272,34 @@ export function createAvenloQqRuntime(
       const bridge = agentBridge
       ownerDispatchChain = ownerDispatchChain.then(async () => {
         if (disposed) return
-        const outcome = await bridge.tryHandleOwnerBatch(batch, principal)
-        if (!outcome.handled) runTurnPipeline(batch, principal)
+        let bridgeBatch: readonly InboundQqMessage[] = batch
+        let preTranscribedVoice: ReadonlyMap<string, string> | undefined
+        const needsOwnerVoicePreTranscribe = (configState.ownerAgentMode ?? 'off') !== 'off'
+          && batch.some(m => !m.text.trim() && m.segments.some(s => s.type === 'record'))
+        if (needsOwnerVoicePreTranscribe) {
+          const voiceResult = await transcribeBatchVoiceRecords({
+            batch,
+            client,
+            voiceAsr: readService('avenloVoiceAsr'),
+            allowedLocalAudioRoots: resolveAllowedLocalAudioRoots(stateDir),
+            withTimeout: async (timeoutMs, fn) => {
+              const signal = AbortSignal.timeout(Math.max(1, Math.trunc(timeoutMs)))
+              return fn(signal)
+            },
+            isCancelled: () => disposed || configState.silentLatchActive,
+            log,
+          })
+          if (voiceResult.transcriptsByMessageId.size > 0) {
+            preTranscribedVoice = voiceResult.transcriptsByMessageId
+            bridgeBatch = batch.map((m) => {
+              if (m.text.trim()) return m
+              const transcript = voiceResult.transcriptsByMessageId.get(m.messageId)?.trim()
+              return transcript ? { ...m, text: transcript } : m
+            })
+          }
+        }
+        const outcome = await bridge.tryHandleOwnerBatch(bridgeBatch, principal)
+        if (!outcome.handled) runTurnPipeline(batch, principal, preTranscribedVoice)
       }).then(undefined, (err: unknown) => {
         log?.warn?.(`[avenlo-qq] owner agent dispatch warning: ${err instanceof Error ? err.message : String(err)}`)
       })
@@ -511,6 +545,8 @@ export function createAvenloQqRuntime(
     rateLimiter,
     getBehaviorConfig,
     getCompanionContext: readCompanionContext,
+    getOwnerAgentTaskStatus: () => agentBridge?.getTaskStatus(),
+    getOwnerAgentMode: () => configState.ownerAgentMode ?? 'off',
     recallDesktopOwnerMemories: (query, limit) => readDesktopOwnerMemories(readService('avenloMemoryDigest'), query, limit, log),
     recordOwnerPromise,
     getBotQq: () => configState.botQq,

@@ -344,7 +344,7 @@ describe('Personalized Learning Assistant Phase 1 seams & Study Workbench', () =
       trackInFlight: task => task,
     })
 
-    // Pure engineering and ambiguous turns must NEVER inject <study_review_due> in any preset
+    // Pure engineering and ambiguous turns must NEVER inject <study_review_due> in non-study presets
     const nonStudyTurns = [
       '帮我拆一下函数',
       'fix this race condition',
@@ -352,13 +352,28 @@ describe('Personalized Learning Assistant Phase 1 seams & Study Workbench', () =
       '帮我修一下这个 TypeScript API 构建报错',
       '今天天气不错，顺便聊聊周末安排',
     ]
-    for (const preset of ['study-scaffold', 'study-socratic', 'super-agent', 'standard', 'chat'] as const) {
+    for (const preset of ['super-agent', 'standard', 'chat'] as const) {
       const target = presetAgents.get(preset)!
       for (const prompt of nonStudyTurns) {
         capturedTexts = []
         target.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
         await target.whenIdle()
         expect(capturedTexts.some(text => text.includes('<study_review_due>')), `${preset}: ${prompt}`).toBe(false)
+      }
+    }
+
+    // Open-domain study topics inject <study_review_due> directly inside dedicated study presets (no regex gate)
+    const openDomainStudyTurns = [
+      'Explain Rust borrow checker lifetimes',
+      '宏观经济学里的 IS-LM 曲线怎么推导',
+    ]
+    for (const preset of ['study-scaffold', 'study-socratic'] as const) {
+      const target = presetAgents.get(preset)!
+      for (const prompt of openDomainStudyTurns) {
+        capturedTexts = []
+        target.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
+        await target.whenIdle()
+        expect(capturedTexts.some(text => text.includes('<study_review_due>') && text.includes('先验与似然混淆')), `${preset}: ${prompt}`).toBe(true)
       }
     }
 

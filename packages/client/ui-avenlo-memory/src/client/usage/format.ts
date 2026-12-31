@@ -197,9 +197,26 @@ export function buildHeatmapWeeks(cells: readonly TokenUsageHeatmapCell[]): read
   return weeks
 }
 
-/** Format a token count compactly (`1.24M`, `48.2K`, `920`) for KPI cards and axis legends. */
-export function formatCompactTokens(value: number): string {
+function trimUnitDecimal(num: number, digits: number): string {
+  return num.toFixed(digits).replace(/\.?0+$/u, '')
+}
+
+/**
+ * Format a token count compactly using locale-appropriate units:
+ * Chinese uses strictly two units (`万` for >=10^4, `亿` for >=10^8, exact integer below 10^4);
+ * English uses `K` / `M` / `B`.
+ */
+export function formatCompactTokens(value: number, t?: TokenUsageTranslate): string {
   const safe = Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+  if (t !== undefined && t('tokenUnitWan') === '万' && t('tokenUnitYi') === '亿') {
+    if (safe >= 100_000_000) {
+      return `${trimUnitDecimal(safe / 100_000_000, safe >= 10_000_000_000 ? 1 : 2)} ${t('tokenUnitYi')}`
+    }
+    if (safe >= 10_000) {
+      return `${trimUnitDecimal(safe / 10_000, safe >= 1_000_000 ? 1 : 2)} ${t('tokenUnitWan')}`
+    }
+    return safe.toLocaleString('en-US')
+  }
   if (safe >= 1_000_000_000) return `${(safe / 1_000_000_000).toFixed(2)}B`
   if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(safe >= 100_000_000 ? 1 : 2)}M`
   if (safe >= 10_000) return `${(safe / 1_000).toFixed(1)}K`

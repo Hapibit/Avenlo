@@ -466,12 +466,18 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
               }],
             }), { status: 200 })
           }
+          if (url.endsWith('.sha256') || url.endsWith('/SHA256SUMS') || url.endsWith('/SHA256SUMS.txt')) {
+            return new Response('not found', { status: 404 })
+          }
+          if (url.includes('api.github.com/') || url.endsWith('/releases/latest')) {
+            return new Response('not found', { status: 404 })
+          }
           downloaded = true
           return new Response(new Uint8Array(validZipBuf), { status: 200 })
         },
         execFileImpl: makeTarStub(),
       })
-      await expect(prov.install()).rejects.toSatisfy(
+      await expect(prov.install({ pinnedDigests: {} })).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError && err.code === 'MISSING_SHA256_DIGEST',
       )
       expect(downloaded).toBe(false)
@@ -502,7 +508,7 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
         },
         execFileImpl: makeTarStub(),
       })
-      await expect(prov.install()).rejects.toSatisfy(
+      await expect(prov.install({ pinnedDigests: {} })).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError && err.code === 'MISSING_SHA256_DIGEST',
       )
       expect(downloaded).toBe(false)
@@ -533,12 +539,15 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
               }],
             }), { status: 200 })
           }
+          if (url.endsWith('.sha256') || url.endsWith('/SHA256SUMS') || url.endsWith('/SHA256SUMS.txt')) {
+            return new Response('not found', { status: 404 })
+          }
           downloaded = true
           return new Response(new Uint8Array(validZipBuf), { status: 200 })
         },
         execFileImpl: makeTarStub(),
       })
-      await expect(prov.install()).rejects.toSatisfy(
+      await expect(prov.install({ pinnedDigests: {} })).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError
           && err.code === 'MISSING_SHA256_DIGEST'
           && err.message.includes('缺少安全校验摘要')
@@ -676,7 +685,7 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
         },
         execFileImpl: makeTarStub(),
       })
-      await expect(prov.install()).rejects.toSatisfy(
+      await expect(prov.install({ pinnedDigests: {} })).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError
           && err.code === 'MISSING_SHA256_DIGEST'
           && err.message.includes('缺少安全校验摘要')
@@ -983,7 +992,7 @@ describe('Wave 3 P0 Security: NapCat fail-closed SHA-256 verification & direct-f
         },
         execFileImpl: makeTarStub(),
       })
-      await expect(prov.install()).rejects.toSatisfy(
+      await expect(prov.install({ pinnedDigests: {} })).rejects.toSatisfy(
         (err: unknown) => err instanceof NapCatInstallError
           && err.code === 'MISSING_SHA256_DIGEST'
           && err.message.includes('缺少安全校验摘要')

@@ -69,7 +69,7 @@ function isSensitiveLocalPath(resolvedPath: string): boolean {
   if (isSensitiveCredentialPath(normalized) || classifyRestrictedPath(normalized) === 'restricted') return true
   const afterDrive = /^[a-zA-Z]:/u.test(normalized) ? normalized.slice(2) : normalized
   if (afterDrive.includes(':')) return true
-  if (process.platform === 'win32' && normalized.toLowerCase().includes('\\windows\\system32\\config\\')) return true
+  if (process.platform === 'win32' && /\\windows\\system32\\config(?:\\|$)/iu.test(normalized)) return true
   return false
 }
 
@@ -169,13 +169,13 @@ export interface PetRichInputDeps {
  * @param deps - Host context, store, proactive engine, and root-session resolvers.
  * @param request - Rich input payload containing paths, inline images, text, and target mode.
  * @param signal - Cancellation signal for the RPC invocation.
- * @returns Execution outcome containing `ok`, normalized `mode`, and optional error reason.
+ * @returns Execution outcome containing `ok`, normalized `mode`, and optional `error` or `warning` summary.
  */
 export async function executePetRichInput(
   deps: PetRichInputDeps,
   request: PetRichInputRequest,
   signal: AbortSignal,
-): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }> {
+): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string; warning?: string }> {
   const mode: 'ask' | 'kb' = request.mode === 'kb' ? 'kb' : 'ask'
   const rawSessionId = typeof request.sessionId === 'string' ? request.sessionId.trim() : ''
   if (!rawSessionId) {
@@ -211,6 +211,7 @@ export async function executePetRichInput(
     readonly name: string
     readonly ext: string
     readonly size: number
+    readonly isDirectory: boolean
   }> = []
   for (const rawPath of rawPaths) {
     const trimmedPath = typeof rawPath === 'string' ? rawPath.trim() : ''
@@ -224,20 +225,34 @@ export async function executePetRichInput(
     try {
       canonicalPath = await realpath(trimmedPath)
       const fileStat = await stat(canonicalPath)
+      if (isSensitiveLocalPath(canonicalPath)) {
+        return { ok: false, mode, error: `pet: 安全策略拦截敏感凭据或密钥文件 (${basename(canonicalPath)})` }
+      }
+      if (fileStat.isDirectory()) {
+        if (mode !== 'ask') {
+          return { ok: false, mode, error: `pet: 存入知识库仅支持具体文件，不支持整个文件夹 (${basename(canonicalPath)})` }
+        }
+        validatedFiles.push({
+          canonicalPath,
+          name: basename(canonicalPath),
+          ext: '',
+          size: 0,
+          isDirectory: true,
+        })
+        continue
+      }
       if (!fileStat.isFile()) {
-        return { ok: false, mode, error: `pet: 不支持文件夹或特殊设备路径 (${basename(canonicalPath)})` }
+        return { ok: false, mode, error: `pet: 不支持特殊设备路径 (${basename(canonicalPath)})` }
       }
       if (fileStat.size > MAX_RICH_FILE_BYTES) {
         return { ok: false, mode, error: `pet: 文件超出 25 MiB 大小限制 (${basename(canonicalPath)})` }
-      }
-      if (isSensitiveLocalPath(canonicalPath)) {
-        return { ok: false, mode, error: `pet: 安全策略拦截敏感凭据或密钥文件 (${basename(canonicalPath)})` }
       }
       validatedFiles.push({
         canonicalPath,
         name: basename(canonicalPath),
         ext: extname(canonicalPath).toLowerCase(),
         size: fileStat.size,
+        isDirectory: false,
       })
     } catch {
       return { ok: false, mode, error: `pet: 无法读取本地文件 (${basename(rawPath.trim())})` }
@@ -245,7 +260,9 @@ export async function executePetRichInput(
   }
 
   const kbImported: Array<{ readonly name: string; readonly path: string }> = []
+  const kbWarnings: Array<{ readonly name: string; readonly path: string; readonly reason: string }> = []
   const kbFailed: Array<{ readonly name: string; readonly reason: string }> = []
+  let kbWarning: string | undefined
   if (mode === 'kb') {
     if (validatedFiles.length === 0) {
       return { ok: false, mode, error: 'pet: 存入知识库请拖入本地文件（暂不支持仅内联截图直接入库）' }
@@ -266,7 +283,21 @@ export async function executePetRichInput(
           const savedPath = typeof savedFile?.path === 'string' && savedFile.path.length > 0
             ? savedFile.path
             : file.name
-          kbImported.push({ name: file.name, path: savedPath })
+          const savedStatus = typeof savedFile?.status === 'string' ? savedFile.status : undefined
+          const savedDiagnostic = typeof savedFile?.diagnostic === 'string' && savedFile.diagnostic.trim().length > 0
+            ? savedFile.diagnostic.trim()
+            : undefined
+          if (savedStatus === 'ocr_required') {
+            kbWarnings.push({ name: file.name, path: savedPath, reason: savedDiagnostic ?? '扫描件需启用 OCR 后才可检索' })
+          } else if (savedStatus === 'processing' || savedStatus === 'pending') {
+            kbWarnings.push({ name: file.name, path: savedPath, reason: savedDiagnostic ?? '已收进知识库，正在后台建立索引' })
+          } else if (savedStatus === 'error' || savedStatus === 'unsupported' || savedStatus === 'cancelled') {
+            kbFailed.push({ name: file.name, reason: savedDiagnostic ?? '该文件格式暂不支持或解析失败' })
+          } else if (savedStatus === undefined || savedStatus === 'indexed') {
+            kbImported.push({ name: file.name, path: savedPath })
+          } else {
+            kbFailed.push({ name: file.name, reason: savedDiagnostic ?? `入库状态异常 (${savedStatus})` })
+          }
         } else {
           const errObj = record(outcome?.error)
           const errCode = typeof errObj?.code === 'string' ? errObj.code : undefined
@@ -274,7 +305,7 @@ export async function executePetRichInput(
             ? errObj.message
             : '入库失败'
           if (errCode === 'knowledge/workspace-unavailable') {
-            if (kbImported.length === 0) sessionRefusalMessage = reason
+            if (kbImported.length === 0 && kbWarnings.length === 0) sessionRefusalMessage = reason
             else kbFailed.push({ name: file.name, reason })
             break
           }
@@ -286,19 +317,34 @@ export async function executePetRichInput(
         const errCode = typeof errRec?.code === 'string' ? errRec.code : undefined
         const reason = error instanceof Error && error.message.length > 0 ? error.message : '入库失败'
         if (errCode === 'knowledge/workspace-unavailable') {
-          if (kbImported.length === 0) sessionRefusalMessage = reason
+          if (kbImported.length === 0 && kbWarnings.length === 0) sessionRefusalMessage = reason
           else kbFailed.push({ name: file.name, reason })
           break
         }
         kbFailed.push({ name: file.name, reason })
       }
     }
-    if (kbImported.length === 0) {
+    if (kbImported.length === 0 && kbWarnings.length === 0) {
       if (sessionRefusalMessage !== undefined && kbFailed.length === 0) {
         return { ok: false, mode, error: `pet: ${sessionRefusalMessage}` }
       }
       const detail = kbFailed.map(entry => `${entry.name}（${entry.reason}）`).join('；')
       return { ok: false, mode, error: `pet: 文件未能存入知识库：${detail}` }
+    }
+    if (kbWarnings.length > 0 || kbFailed.length > 0) {
+      const warningParts: string[] = []
+      if (kbImported.length > 0) warningParts.push(`已存入 ${String(kbImported.length)} 个文件`)
+      if (kbWarnings.length > 0) {
+        const warnDetail = kbWarnings.map(entry => `${entry.name}（${entry.reason}）`).join('；')
+        warningParts.push(
+          kbImported.length > 0 ? `另有 ${String(kbWarnings.length)} 个待处理：${warnDetail}` : `已保存文件，但尚不可直接检索：${warnDetail}`,
+        )
+      }
+      if (kbFailed.length > 0) {
+        const failDetail = kbFailed.map(entry => `${entry.name}（${entry.reason}）`).join('；')
+        warningParts.push(`另有 ${String(kbFailed.length)} 个未入库：${failDetail}`)
+      }
+      kbWarning = warningParts.join('；')
     }
   }
 
@@ -332,6 +378,10 @@ export async function executePetRichInput(
   }
 
   for (const file of validatedFiles) {
+    if (file.isDirectory) {
+      textSections.push(`@${file.canonicalPath}`)
+      continue
+    }
     const imageMime = IMAGE_MIME_BY_EXT[file.ext]
     if (imageMime !== undefined && file.size <= MAX_RICH_INLINE_IMAGE_BYTES) {
       const bytes = await readFile(file.canonicalPath, { signal })
@@ -372,10 +422,19 @@ export async function executePetRichInput(
 
   let headerPrompt: string
   if (mode === 'kb') {
-    const importedList = kbImported.map(entry => `${entry.name} → ${entry.path}`).join('、')
-    const baseKbNotice = kbFailed.length === 0
-      ? `已将以下文件存入知识库（${importedList}），并同步附在本次对话中：`
-      : `已将 ${importedList} 存入知识库（另有 ${kbFailed.length} 个未入库：${kbFailed.map(f => `${f.name}: ${f.reason}`).join('；')}）：`
+    const noticeParts: string[] = []
+    if (kbImported.length > 0) {
+      noticeParts.push(`已将以下文件存入知识库（${kbImported.map(entry => `${entry.name} → ${entry.path}`).join('、')}）`)
+    }
+    if (kbWarnings.length > 0) {
+      noticeParts.push(`以下文件尚待处理（${kbWarnings.map(entry => `${entry.name}: ${entry.reason}`).join('；')}）`)
+    }
+    if (kbFailed.length > 0) {
+      noticeParts.push(`另有 ${String(kbFailed.length)} 个未入库：${kbFailed.map(f => `${f.name}: ${f.reason}`).join('；')}`)
+    }
+    const baseKbNotice = kbWarnings.length === 0 && kbFailed.length === 0
+      ? `${noticeParts[0]}，并同步附在本次对话中：`
+      : `${noticeParts.join('；')}：`
     headerPrompt = inlineText ? `${inlineText}\n${baseKbNotice}` : `${baseKbNotice}请帮我整理核心要点备查。`
   } else {
     headerPrompt = inlineText || '请帮我看看这些拖入的文件内容：'
@@ -399,5 +458,5 @@ export async function executePetRichInput(
   })
   deps.store.recordVerifiedPetMessage(sessionId, message.id, requestId, combinedText)
   agent.followup(message)
-  return { ok: true, mode }
+  return { ok: true, mode, ...(kbWarning === undefined ? {} : { warning: kbWarning }) }
 }

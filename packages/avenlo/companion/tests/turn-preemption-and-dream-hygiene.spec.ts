@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -65,6 +66,7 @@ describe('companion turn preemption, auto-dream hygiene, and relationship summar
     const ctx = new Context()
     const lifetime = new AbortController()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     const unregisterAdapter = ctx.llm.registerAdapter(['mock'], new SlowAbortableAdapter())
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('sess-preempt'), { provider: 'mock', model: 'mock' })
@@ -92,6 +94,7 @@ describe('companion turn preemption, auto-dream hygiene, and relationship summar
     const ctx = new Context()
     const lifetime = new AbortController()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     const unregisterAdapter = ctx.llm.registerAdapter(['mock'], new QuickDiaryAdapter())
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('sess-hygiene'), { provider: 'mock', model: 'mock' })

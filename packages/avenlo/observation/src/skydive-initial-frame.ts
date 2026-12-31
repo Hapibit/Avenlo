@@ -34,8 +34,8 @@ import { commitSkydiveElements, fetchSkydiveElements } from './skydive-elements.
 import type { ObservationBackend, OcrProvider, SkydiveInitialFrameResult } from './types.ts'
 import { assertSignalNotAborted, detectImageMediaType } from './ui-tree-utils.ts'
 
-/** Upper bound in milliseconds for capturing a fresh initial Skydive handoff screenshot. */
-export const SKYDIVE_INITIAL_FRAME_TIMEOUT_MS = 800
+/** Upper bound in milliseconds for capturing a fresh initial Skydive handoff screenshot before proceeding text-only. */
+export const SKYDIVE_INITIAL_FRAME_TIMEOUT_MS = 2_500
 /** Warm frame reuse TTL in milliseconds for pre-captured `speech_started`/`speech_stopped` frames (aligned with voice router). */
 export const SKYDIVE_INITIAL_FRAME_WARM_TTL_MS = 1_500
 

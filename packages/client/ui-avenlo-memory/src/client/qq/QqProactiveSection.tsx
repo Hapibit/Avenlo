@@ -204,6 +204,15 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
         </div>
       )}
 
+      {receiptFeedback && (
+        <p role="status" className={proCss.inlineReceipt} data-tone={receiptFeedback.tone}>
+          {receiptFeedback.text}
+        </p>
+      )}
+      {triggerError && (
+        <p role="alert" className={qqCss.errorCallout}>{triggerError}</p>
+      )}
+
       <div className={proCss.proactiveGrid}>
         <div className={proCss.sliderField}>
           <div className={proCss.sliderLabelRow}>
@@ -315,15 +324,6 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
       {fieldErrors.map(([key, code]) => (
         <p key={key} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
       ))}
-
-      {receiptFeedback && (
-        <p role="status" className={proCss.inlineReceipt} data-tone={receiptFeedback.tone}>
-          {receiptFeedback.text}
-        </p>
-      )}
-      {triggerError && (
-        <p role="alert" className={qqCss.errorCallout}>{triggerError}</p>
-      )}
     </div>
   )
 }

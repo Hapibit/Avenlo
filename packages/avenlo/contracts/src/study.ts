@@ -81,6 +81,7 @@ const JSON_STRIP_MAX_PASSES = 8
 /** 学习概念或错因条目的精准原文/知识图谱溯源锚点。 */
 export interface StudySourceRef {
   readonly libraryId?: string
+  readonly workspaceId?: string
   readonly path?: string
   readonly title?: string
   readonly page?: number
@@ -180,6 +181,14 @@ function cleanSafePath(value: unknown, maxLen: number): string | undefined {
   return isSafeRelativeStudyPath(trimmed, maxLen) ? trimmed : undefined
 }
 
+function cleanSafeId(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > maxLen) return undefined
+  if (trimmed.includes('/') || trimmed.includes('\\')) return undefined
+  return isSafeRelativeStudyPath(trimmed, maxLen) ? trimmed : undefined
+}
+
 function cleanPositiveInt(value: unknown, maxVal: number): number | undefined {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > maxVal) return undefined
   return value
@@ -193,6 +202,7 @@ function cleanPositiveInt(value: unknown, maxVal: number): number | undefined {
 export function sanitizeStudySourceRef(raw: unknown): StudySourceRef | undefined {
   if (!isPlainRecord(raw)) return undefined
   const libraryId = cleanBoundedString(raw['libraryId'], STUDY_FIELD_LIMITS.libraryIdMaxChars)
+  const workspaceId = cleanSafeId(raw['workspaceId'], STUDY_FIELD_LIMITS.libraryIdMaxChars)
   const path = cleanSafePath(raw['path'], STUDY_FIELD_LIMITS.pathMaxChars)
   const title = cleanBoundedString(raw['title'], STUDY_FIELD_LIMITS.titleMaxChars)
   const page = cleanPositiveInt(raw['page'], STUDY_FIELD_LIMITS.pageMax)
@@ -203,7 +213,7 @@ export function sanitizeStudySourceRef(raw: unknown): StudySourceRef | undefined
   const nodeId = cleanBoundedString(raw['nodeId'], STUDY_FIELD_LIMITS.libraryIdMaxChars)
 
   if (
-    libraryId === undefined && path === undefined && title === undefined
+    libraryId === undefined && workspaceId === undefined && path === undefined && title === undefined
     && page === undefined && startLine === undefined && expectedSha256 === undefined
     && graphFilePath === undefined && nodeId === undefined
   ) {
@@ -211,6 +221,7 @@ export function sanitizeStudySourceRef(raw: unknown): StudySourceRef | undefined
   }
   return {
     ...(libraryId === undefined ? {} : { libraryId }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(path === undefined ? {} : { path }),
     ...(title === undefined ? {} : { title }),
     ...(page === undefined ? {} : { page }),

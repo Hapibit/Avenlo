@@ -5,13 +5,14 @@
  * (`study-scaffold` / `study-socratic`) without disturbing regular work chats.
  */
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type {
-  StudyPromptEventDetail,
-  StudySourceRef,
+import {
+  CLIENT_STUDY_FIELD_LIMITS,
+  type StudyPromptEventDetail,
+  type StudySourceRef,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
-import type { StudyWorkbenchItem } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, StudyWorkbenchItem } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { StudyWorkbenchPageInjected, StudyWorkbenchPageProps } from '../contract/study-contract.ts'
 import { LazyStudyReviewModal } from '../memory-lazy-panels.tsx'
 import type { MemoryDueStudyReviewItem } from '../types.ts'
@@ -51,6 +52,8 @@ export function StudyWorkbenchPage({
   subscribeAvailable,
   loadOverview,
   recordReview,
+  enqueueEscapeHatch,
+  forgetCard,
   openKnowledgeSource,
   openMemoryBook,
   openGraphFile,
@@ -58,20 +61,30 @@ export function StudyWorkbenchPage({
   triggerVoiceTeachBack,
   subscribeChanges,
 }: StudyWorkbenchPageProps): React.JSX.Element {
+  const formIdPrefix = useId()
   const [activeTab, setActiveTab] = useState<StudyDeckTab>('due')
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [reviewQueue, setReviewQueue] = useState<readonly MemoryDueStudyReviewItem[] | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const [addCardOpen, setAddCardOpen] = useState<boolean>(false)
+  const [newTopic, setNewTopic] = useState<string>('')
+  const [newDetail, setNewDetail] = useState<string>('')
+  const [addingCard, setAddingCard] = useState<boolean>(false)
+  const [addCardError, setAddCardError] = useState<string | null>(null)
 
   const tRef = useRef(t)
   tRef.current = t
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mutationAbortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef<boolean>(true)
 
   useEffect(() => {
     mountedRef.current = true
+    const controller = new AbortController()
+    mutationAbortRef.current = controller
     return () => {
       mountedRef.current = false
+      controller.abort()
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current)
         toastTimerRef.current = null
@@ -232,6 +245,64 @@ export function StudyWorkbenchPage({
     setReviewQueue(null)
   }, [])
 
+  const handleToggleAddCard = useCallback((): void => {
+    setAddCardError(null)
+    setAddCardOpen(prev => !prev)
+  }, [])
+
+  const handleCancelAddCard = useCallback((): void => {
+    setAddCardError(null)
+    setAddCardOpen(false)
+  }, [])
+
+  const handleSubmitAddCard = useCallback((event: React.SyntheticEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (addingCard) return
+    const topic = newTopic.trim()
+    const detail = newDetail.trim()
+    if (topic.length === 0) return
+    const signal = mutationAbortRef.current?.signal ?? new AbortController().signal
+    setAddingCard(true)
+    setAddCardError(null)
+    void enqueueEscapeHatch(
+      detail.length > 0 ? { topic, detail } : { topic },
+      signal,
+    )
+      .then((res) => {
+        if (!mountedRef.current || signal.aborted) return
+        setNewTopic('')
+        setNewDetail('')
+        setAddCardOpen(false)
+        showToast(tRef.current(res.created ? 'addCardCreatedToast' : 'addCardMergedToast'))
+        triggerRefresh()
+      })
+      .catch((error: unknown) => {
+        if (!mountedRef.current || signal.aborted) return
+        const msg = error instanceof Error && error.message.trim().length > 0
+          ? error.message.trim()
+          : tRef.current('addCardErrorFallback')
+        setAddCardError(msg)
+      })
+      .finally(() => {
+        if (mountedRef.current) setAddingCard(false)
+      })
+  }, [addingCard, enqueueEscapeHatch, newDetail, newTopic, showToast, triggerRefresh])
+
+  const handleForgetCard = useCallback(async (id: MemoryId): Promise<void> => {
+    if (forgetCard === undefined) return
+    const signal = mutationAbortRef.current?.signal ?? new AbortController().signal
+    try {
+      await forgetCard(id, signal)
+      if (!mountedRef.current || signal.aborted) return
+      showToast(tRef.current('removeCardToast'))
+      triggerRefresh()
+    } catch (error: unknown) {
+      if (!mountedRef.current || signal.aborted) return
+      console.warn('[avenlo-study] failed to remove study card:', error)
+      showToast(tRef.current('removeCardErrorToast'))
+    }
+  }, [forgetCard, showToast, triggerRefresh])
+
   const dueCount = overview?.dueItems.length ?? 0
 
   const renderBody = (): React.JSX.Element => {
@@ -363,6 +434,7 @@ export function StudyWorkbenchPage({
           onOpenKnowledgeSource={handleOpenKnowledgeSource}
           {...(openMemoryBook === undefined ? {} : { onOpenMemoryBook: handleOpenMemoryBook })}
           onOpenGraphFile={handleOpenGraphFile}
+          {...(forgetCard === undefined ? {} : { onForgetCard: handleForgetCard })}
         />
       </>
     )
@@ -374,6 +446,14 @@ export function StudyWorkbenchPage({
         <div className={css.headerTopRow}>
           <h1 className={css.title}>{t('pageTitle')}</h1>
           <div className={css.headerActions}>
+            <Button
+              variant="outline"
+              disabled={!available}
+              onClick={handleToggleAddCard}
+              data-avenlo-study-add-card-toggle=""
+            >
+              {t('addCardBtn')}
+            </Button>
             {openMemoryBook !== undefined && (
               <Button
                 variant="outline"
@@ -407,6 +487,66 @@ export function StudyWorkbenchPage({
       </header>
 
       <main className={css.container} aria-busy={refreshing ? 'true' : undefined}>
+        {addCardOpen && (
+          <section className={css.sheet} aria-labelledby={`${formIdPrefix}-add-heading`} data-avenlo-study-add-card-form="">
+            <h2 id={`${formIdPrefix}-add-heading`} className={css.sectionHeading}>{t('addCardHeading')}</h2>
+            <form
+              className={css.addCardForm}
+              onSubmit={handleSubmitAddCard}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  handleCancelAddCard()
+                }
+              }}
+            >
+              <label className={css.formField} htmlFor={`${formIdPrefix}-topic`}>
+                <span className={css.formLabel}>{t('addCardTopicLabel')}</span>
+                <input
+                  id={`${formIdPrefix}-topic`}
+                  type="text"
+                  required
+                  maxLength={CLIENT_STUDY_FIELD_LIMITS.topicMaxChars}
+                  className={css.formInput}
+                  placeholder={t('addCardTopicPlaceholder')}
+                  value={newTopic}
+                  onChange={(event) => { setNewTopic(event.currentTarget.value) }}
+                  data-avenlo-study-add-topic=""
+                />
+              </label>
+              <label className={css.formField} htmlFor={`${formIdPrefix}-detail`}>
+                <span className={css.formLabel}>{t('addCardDetailLabel')}</span>
+                <textarea
+                  id={`${formIdPrefix}-detail`}
+                  rows={2}
+                  maxLength={CLIENT_STUDY_FIELD_LIMITS.detailMaxChars}
+                  className={css.formTextarea}
+                  placeholder={t('addCardDetailPlaceholder')}
+                  value={newDetail}
+                  onChange={(event) => { setNewDetail(event.currentTarget.value) }}
+                  data-avenlo-study-add-detail=""
+                />
+              </label>
+              {addCardError !== null && (
+                <p className={css.formError} role="alert" data-avenlo-study-add-error="">{addCardError}</p>
+              )}
+              <div className={css.formActions}>
+                <Button type="button" variant="ghost" disabled={addingCard} onClick={handleCancelAddCard}>
+                  {t('addCardCancel')}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={addingCard || newTopic.trim().length === 0}
+                  aria-busy={addingCard || undefined}
+                  data-avenlo-study-add-submit=""
+                >
+                  {addingCard ? t('addCardSubmitting') : t('addCardSubmit')}
+                </Button>
+              </div>
+            </form>
+          </section>
+        )}
         {renderBody()}
       </main>
 

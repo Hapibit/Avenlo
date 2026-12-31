@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -143,6 +144,7 @@ describe('avenlo-companion living companion extensions', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     await ctx.plugin(TestSessionQueryEngine)
     await ctx.plugin(PluginState)
 
@@ -175,7 +177,13 @@ describe('avenlo-companion living companion extensions', () => {
     await mountAgentLoopTestHarness(ctx)
 
     const rootId = SessionId('tutor-root')
-    const rootAgent = await createChatRootAgent(ctx, rootId, { provider: 'mock', model: 'mock' })
+    const rootHandle = await ctx.agents.create({
+      sessionId: rootId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'study-scaffold' },
+    })
+    cleanups.push(() => rootHandle.dispose())
+    const rootAgent = rootHandle.agent
     const subId = SessionId('tutor-sub')
     const subHandle = await ctx.agents.create({
       sessionId: subId,

@@ -492,10 +492,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     lastPolledCursorX = cursor.x
     lastPolledCursorY = cursor.y
     lastSyncedInputRevision = inputSyncRevision
-    if (!buttonDown) {
+    if (!buttonDown || baseAccepts) {
       externalDragStartedAt = undefined
       externalDragTimedOut = false
-    } else if (!baseAccepts && !corridorHit && !externalDragTimedOut) {
+    } else if (!corridorHit && !externalDragTimedOut) {
       const now = Date.now()
       externalDragStartedAt ??= now
       if (now - externalDragStartedAt < EXTERNAL_DRAG_LEASE_MS) externalDragAccepts = true

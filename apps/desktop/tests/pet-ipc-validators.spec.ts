@@ -133,6 +133,20 @@ describe('desktop IPC validators, sender guards, and Win32 handle coercion', () 
         expect(() => validateDropFilesEvent({ paths: [badPath] }, 1), badPath)
           .toThrow(new TypeError('invalid pet drop-files path'))
       }
+
+      // Real non-symlink local directories are allowed in 'ask' mode (matching main composer @folder drop),
+      // while 'kb'/'organize' and symlinked/junctioned directories remain strictly rejected.
+      const askDir = validateDropFilesEvent({ paths: [dir], mode: 'ask' }, 1)
+      expect(askDir.paths).toHaveLength(1)
+      expect(askDir.paths[0]?.toLowerCase()).toBe(resolve(dir).toLowerCase())
+      expect(() => validateDropFilesEvent({ paths: [dir], mode: 'kb' }, 1))
+        .toThrow(new TypeError('invalid pet drop-files path'))
+      expect(() => validateDropFilesEvent({ paths: [dir], mode: 'organize' }, 1))
+        .toThrow(new TypeError('invalid pet drop-files path'))
+      if (createdDirLink) {
+        expect(() => validateDropFilesEvent({ paths: [linkDir], mode: 'ask' }, 1))
+          .toThrow(new TypeError('invalid pet drop-files path'))
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

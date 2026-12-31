@@ -413,10 +413,13 @@ export async function runAuxiliaryTextCall(params: {
   readonly onAttempt?: () => void
   readonly onOutputText?: (text: string) => void
   readonly onUsage?: (usage: AuxiliaryTextUsage) => void
+  /** Explicitly opt into primary-model resolution for foreground user-clicked previews (defaults to `false` for background calls). */
+  readonly allowPrimaryFallback?: boolean
 }): Promise<string> {
   const {
     ctx, preferredAgent, slot, system, prompt, tokenBudgets, signal,
     errorPrefix, noModelMessage, truncatedMessage, onResolvedRoute, onAttempt, onOutputText, onUsage,
+    allowPrimaryFallback = false,
   } = params
   const llm = readLlmService(preferredAgent?.ctx) ?? readLlmService(ctx)
   if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function') {
@@ -432,7 +435,7 @@ export async function runAuxiliaryTextCall(params: {
 
   let resolved: Awaited<ReturnType<AuxiliarySlot['resolve']>>
   try {
-    resolved = await slot.resolve(primaryRoute, signal)
+    resolved = await slot.resolve(primaryRoute, signal, { allowPrimaryFallback })
   } catch (error: unknown) {
     if (error instanceof AuxiliaryModelError && error.code === 'AUXILIARY_MODEL_UNAVAILABLE') {
       throw new CompanionGenerationFailure(noModelMessage, 'NO_DEFAULT_MODEL')

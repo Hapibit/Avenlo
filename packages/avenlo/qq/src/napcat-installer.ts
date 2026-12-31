@@ -15,6 +15,7 @@ import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
 import { extractZip, listZipEntries, streamToFileWithStallGuard, type RunExecFn } from './napcat-archive-io.ts'
 import {
   computeFileSha256,
+  listPinnedNapcatTags,
   lookupPinnedNapcatSha256,
   parseSha256ChecksumsFile,
   parseSha256Digest,
@@ -112,6 +113,7 @@ export interface NapCatInstallPipelineInput {
 const DEFAULT_RELEASE_ATTEMPT_TIMEOUT_MS = 12_000
 const MAX_RELEASE_BODY_BYTES = 512 * 1024
 const MAX_SHA256_SIDECAR_BYTES = 64 * 1024
+const MISSING_SHA256_MESSAGE = '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。'
 
 function removeFileBestEffort(filePath: string): boolean {
   try { rmSync(filePath, { force: true }); return true } catch { return false }
@@ -348,12 +350,7 @@ async function syntheticAttemptForTag(
     allowDigestlessAsset: Boolean(validExplicit),
   })
   if (synthetic && findReleaseAsset(synthetic.assets, wantedAsset)) return { release: synthetic }
-  return {
-    error: new NapCatInstallError(
-      '当前远程安装包缺少安全校验摘要，已暂停安装以保障安全。请稍后重试、升级 Avenlo，或改用本地 .zip 安装包导入。',
-      { stage: 'resolve', code: 'MISSING_SHA256_DIGEST' },
-    ),
-  }
+  return { error: new NapCatInstallError(MISSING_SHA256_MESSAGE, { stage: 'resolve', code: 'MISSING_SHA256_DIGEST' }) }
 }
 
 async function fetchReleaseViaPage(
@@ -434,8 +431,22 @@ async function fetchReleaseForRepo(
         forceRepo: true,
         trustApiDigest: isPrimaryNapcatReleaseRepo(repo),
       })
-      if (findReleaseAsset(normalized.assets, wantedAsset)) return { release: normalized }
-      return { httpStatus: 404, error: new Error(`release ${normalized.tag} lacks Windows asset`) }
+      const picked = findReleaseAsset(normalized.assets, wantedAsset)
+      if (!picked) return { httpStatus: 404, error: new Error(`release ${normalized.tag} lacks Windows asset`) }
+      const hasDigest = Boolean(
+        picked.digest
+        || ctx.expectedSha256 !== undefined
+        || lookupPinnedNapcatSha256(repo, normalized.tag, picked.name, ctx.pinnedDigests),
+      )
+      if (hasDigest) return { release: normalized }
+      if (isPrimaryNapcatReleaseRepo(repo)) {
+        const sidecar = await fetchReleaseSidecarSha256(repo, normalized.tag, picked.name, ctx)
+        if (sidecar) {
+          const assets = normalized.assets.map(a => a.name === picked.name ? { ...a, digest: `sha256:${sidecar}` } : a)
+          return { release: { ...normalized, assets } }
+        }
+      }
+      return { error: new NapCatInstallError(MISSING_SHA256_MESSAGE, { stage: 'resolve', code: 'MISSING_SHA256_DIGEST' }) }
     }
     await res.drain()
     if (res.status === 404) return { httpStatus: 404 }
@@ -491,7 +502,20 @@ async function fetchLatestRelease(
       }
     }
   }
-  if (missingDigestErr) throw missingDigestErr
+  if (missingDigestErr) {
+    if (ctx.expectedSha256 === undefined) {
+      for (const repo of NAPCAT_RELEASE_REPOS) {
+        for (const tag of listPinnedNapcatTags(repo, wantedAsset, ctx.pinnedDigests)) {
+          const fallback = await syntheticAttemptForTag(repo, tag, wantedAsset, ctx)
+          if (fallback.release) {
+            report?.('resolve', 8, `最新版本暂无安全校验摘要，正在回退至已校验版本 ${tag}…`)
+            return fallback.release
+          }
+        }
+      }
+    }
+    throw missingDigestErr
+  }
   const detail = lastStatus > 0 ? `HTTP ${lastStatus}` : errorMessageOf(lastError)
   throw new NapCatInstallError(`获取 NapCat 版本失败（${detail}），请检查网络或配置下载镜像`, {
     stage: 'resolve',

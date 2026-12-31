@@ -1555,7 +1555,12 @@ it('preserves max-tokens replies, drains blocked turns, skips synthetic cues, an
   expect(failedKb.ok).toBe(false)
   expect(failedKb.error).toContain('知识库')
 
-  const importLocalFileForSession = vi.fn(async () => ({
+  type MockKbImportResult =
+    | { ok: true; value: { file: { path: string; status?: string; diagnostic?: string } } }
+    | { ok: false; error: { code: string; message: string } }
+  const importLocalFileForSession = vi.fn<
+    (sessionId: string, localPath: string, name: string, signal: AbortSignal) => Promise<MockKbImportResult>
+  >(async () => ({
     ok: true,
     value: { file: { path: '.avenlo/knowledge/note.md' } },
   }))
@@ -1571,6 +1576,74 @@ it('preserves max-tokens replies, drains blocked turns, skips synthetic cues, an
   }, { sessionId: sid, paths: [notePath], mode: 'kb' }, signal)
   expect(okKb).toEqual({ ok: true, mode: 'kb' })
   expect(importLocalFileForSession).toHaveBeenCalledWith(sid, notePath, 'note.md', signal)
+
+  // 5b. ocr_required returns ok + warning (never silent indexed success); error/unsupported fail with diagnostics
+  const scanPath = join(root, 'scan.pdf')
+  const badPath = join(root, 'bad.bin')
+  const brokenPath = join(root, 'broken.pdf')
+  const queuedPath = join(root, 'queued.pdf')
+  writeFileSync(scanPath, '%PDF-1.4', 'utf8')
+  writeFileSync(badPath, 'binary', 'utf8')
+  writeFileSync(brokenPath, '%PDF-1.4', 'utf8')
+  writeFileSync(queuedPath, '%PDF-1.4', 'utf8')
+
+  importLocalFileForSession.mockResolvedValueOnce({
+    ok: true,
+    value: { file: { path: '.avenlo/knowledge/scan.pdf', status: 'ocr_required' } },
+  })
+  const ocrOnly = await executePetRichInput({
+    ctx, store, proactiveEngine: undefined, resolveRoot: async () => agent, getRoot: () => agent,
+  }, { sessionId: sid, paths: [scanPath], mode: 'kb' }, signal)
+  expect(ocrOnly.ok).toBe(true)
+  expect(ocrOnly.mode).toBe('kb')
+  expect(ocrOnly.warning).toContain('scan.pdf')
+  expect(ocrOnly.warning).toContain('扫描件需启用 OCR 后才可检索')
+
+  importLocalFileForSession.mockResolvedValueOnce({
+    ok: true,
+    value: { file: { path: '.avenlo/knowledge/bad.bin', status: 'unsupported' } },
+  })
+  const unsupportedOnly = await executePetRichInput({
+    ctx, store, proactiveEngine: undefined, resolveRoot: async () => agent, getRoot: () => agent,
+  }, { sessionId: sid, paths: [badPath], mode: 'kb' }, signal)
+  expect(unsupportedOnly.ok).toBe(false)
+  expect(unsupportedOnly.error).toContain('该文件格式暂不支持或解析失败')
+
+  importLocalFileForSession.mockResolvedValueOnce({
+    ok: true,
+    value: { file: { path: '.avenlo/knowledge/broken.pdf', status: 'error', diagnostic: 'PDF 已损坏' } },
+  })
+  const errorOnly = await executePetRichInput({
+    ctx, store, proactiveEngine: undefined, resolveRoot: async () => agent, getRoot: () => agent,
+  }, { sessionId: sid, paths: [brokenPath], mode: 'kb' }, signal)
+  expect(errorOnly.ok).toBe(false)
+  expect(errorOnly.error).toContain('PDF 已损坏')
+
+  importLocalFileForSession
+    .mockResolvedValueOnce({ ok: true, value: { file: { path: '.avenlo/knowledge/note.md', status: 'indexed' } } })
+    .mockResolvedValueOnce({ ok: true, value: { file: { path: '.avenlo/knowledge/scan.pdf', status: 'ocr_required', diagnostic: '缺离线 OCR 模型' } } })
+    .mockResolvedValueOnce({ ok: true, value: { file: { path: '.avenlo/knowledge/queued.pdf', status: 'processing' } } })
+    .mockResolvedValueOnce({ ok: true, value: { file: { path: '.avenlo/knowledge/bad.bin', status: 'unsupported' } } })
+  const partialBatch = await executePetRichInput({
+    ctx, store, proactiveEngine: undefined, resolveRoot: async () => agent, getRoot: () => agent,
+  }, { sessionId: sid, paths: [notePath, scanPath, queuedPath, badPath], mode: 'kb' }, signal)
+  expect(partialBatch.ok).toBe(true)
+  expect(partialBatch.mode).toBe('kb')
+  expect(partialBatch.warning).toContain('已存入 1 个文件')
+  expect(partialBatch.warning).toContain('scan.pdf（缺离线 OCR 模型）')
+  expect(partialBatch.warning).toContain('queued.pdf（已收进知识库，正在后台建立索引）')
+  expect(partialBatch.warning).toContain('另有 1 个未入库：bad.bin（该文件格式暂不支持或解析失败）')
+
+  importLocalFileForSession
+    .mockResolvedValueOnce({ ok: true, value: { file: { path: '.avenlo/knowledge/scan.pdf', status: 'ocr_required' } } })
+    .mockResolvedValueOnce({ ok: false, error: { code: 'knowledge/workspace-unavailable', message: '隐私模式已拒绝' } })
+  const ocrThenRefused = await executePetRichInput({
+    ctx, store, proactiveEngine: undefined, resolveRoot: async () => agent, getRoot: () => agent,
+  }, { sessionId: sid, paths: [scanPath, notePath], mode: 'kb' }, signal)
+  expect(ocrThenRefused.ok).toBe(true)
+  expect(ocrThenRefused.warning).toContain('scan.pdf')
+  expect(ocrThenRefused.warning).toContain('隐私模式已拒绝')
+  expect(importLocalFileForSession).toHaveBeenCalledTimes(10)
 
   // 6. Security & crash-safety guards: malformed positional recordPetFeeding still enforces owner,
   //    organizeFiles rejects >200 paths, and sendEphemeralChat degrades safely when agents service is unmounted.

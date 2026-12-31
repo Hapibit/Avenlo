@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -110,6 +111,7 @@ async function createHarness(options: { readonly mountCoreDb?: boolean; readonly
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
   ctx.llm.registerAdapter(['mock'], new CaptureAdapter())
   ctx.reflect.provide('agentDefaultModel', {
     currentSelection: () => ({ provider: 'mock', model: 'mock' }),

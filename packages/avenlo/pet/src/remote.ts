@@ -596,7 +596,7 @@ export class PetUiRemote extends TypertRemoteService {
   /** Validate and deliver dropped files, inline images, or rich text to a live root Session (`ask`) or knowledge base (`kb`).
    * @param request - Target `sessionId`, local file `paths`, `inlineImages`, `inlineText`, and delivery `mode`.
    * @param signal - Request cancellation signal.
-   * @returns Delivery status receipt `{ ok, mode, error? }`. */
+   * @returns Delivery status receipt `{ ok, mode, error?, warning? }`. */
   @Remote
   async sendRichInput(
     request: {
@@ -608,7 +608,7 @@ export class PetUiRemote extends TypertRemoteService {
       mode?: 'ask' | 'kb'
     },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }> {
+  ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string; warning?: string }> {
     const c = this.owner(signal)
     return executePetRichInput({
       ctx: this.ctx, store: this.store, proactiveEngine: this.proactiveEngine,

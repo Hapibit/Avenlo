@@ -882,6 +882,7 @@ export class CompanionGenerationBridge {
           prompt: `请根据以下已保存的人设和口吻试说一句，只输出给用户看的试说正文。\n\n${JSON.stringify(preview)}`,
           tokenBudgets: [512],
           signal: combined,
+          allowPrimaryFallback: true,
           errorPrefix: 'companion: 试说失败',
           noModelMessage: 'companion: 当前会话或模型暂时无法试说，请稍后重试。',
           truncatedMessage: 'companion: 当前会话或模型暂时无法试说，请稍后重试。',

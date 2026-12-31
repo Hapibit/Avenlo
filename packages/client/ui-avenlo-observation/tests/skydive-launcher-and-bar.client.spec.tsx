@@ -672,4 +672,41 @@ describe('SkydiveLauncher & SkydiveFloatingBar', () => {
     expect(bar()?.dataset.mediaState).toBe('live_video')
     expect(bar()?.querySelector('[data-avenlo-skydive-media]')?.textContent).toBe(zh.skydiveMediaLiveVideo)
   })
+
+  it('force-dismisses the floating bar on persistent exit failure (2nd click) or failed emergency double-Esc so Skydive never locks the screen', async () => {
+    const f = await mountCall()
+    await click('launcher')
+    expect(bar()).not.toBeNull()
+
+    // 1st click fails -> bar stays open with exit-failed alert so user can retry cleanly
+    f.stopTask.mockRejectedValue(new Error('host wedged'))
+    f.voice.stop.mockRejectedValue(new Error('voice hangup wedged'))
+    await click('exit')
+    expect(bar()?.querySelector('[role="alert"]')?.textContent).toContain(zh.skydiveExitFailed)
+    expect(f.release).not.toHaveBeenCalled()
+
+    // 2nd click still fails -> triggers best-effort global revoke AND force-dismisses bar + surfaces main-window alert
+    await click('exit')
+    expect(bar()).toBeNull()
+    expect(f.revoke).toHaveBeenCalled()
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(zh.skydiveExitFailed)
+
+    // Emergency double-Esc on a newly opened session also force-dismisses even when revocation/cancel rejects
+    f.stopTask.mockRejectedValue(new Error('still wedged'))
+    f.voice.stop.mockRejectedValue(new Error('still wedged'))
+    f.revoke.mockRejectedValueOnce(new Error('revoke failed'))
+    const f2 = await mountCall({
+      stopTask: vi.fn(async () => { throw new Error('wedged') }),
+      revokeAllGlobal: vi.fn(async () => { throw new Error('revoke failed') }),
+    })
+    await click('launcher')
+    expect(bar()).not.toBeNull()
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+    })
+    expect(bar()).toBeNull()
+    expect(f2.release).toHaveBeenCalledExactlyOnceWith('a')
+  })
 })

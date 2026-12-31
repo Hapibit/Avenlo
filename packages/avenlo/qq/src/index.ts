@@ -78,8 +78,10 @@ function toDshHostContextLike(ctx: Context): DshHostContextLike | undefined {
     avenloCoreDb: rawCoreDb as NonNullable<DshHostContextLike['avenloCoreDb']>,
     get: (key: string) => readHostServiceProp(ctx, key),
     logger: (scope: string) => ctx.logger(scope),
-    on: (event: string, listener: (...args: unknown[]) => void) =>
-      subscribeGlobalEvent(ctx, event, (...args) => { listener(...args) }) ?? (() => {}),
+    on: (event: string, listener: (...args: unknown[]) => unknown, options?: { readonly prepend?: boolean }) =>
+      subscribeGlobalEvent(ctx, event, function (this: unknown, ...args: unknown[]) {
+        return listener.apply(this, args)
+      }, options) ?? (() => {}),
     emit: (event: string, ...args: unknown[]) => {
       emitDynamicEvent(ctx, event, args)
     },

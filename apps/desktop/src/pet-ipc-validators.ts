@@ -556,6 +556,8 @@ export function validateDropFilesEvent(
   input: Record<string, unknown>,
   generation: number,
 ): Extract<PetDesktopEvent, { type: 'drop-files' }> {
+  const mode = opt(input.mode, v => enumChoice(v, DROP_MODES, 'invalid pet drop-files mode'))
+  const allowDirectories = mode === 'ask'
   if (!Array.isArray(input.paths) || input.paths.length > 8) throw new TypeError('invalid pet drop-files paths')
   const paths = input.paths.map((entry: unknown) => {
     if (typeof entry !== 'string' || entry.length === 0 || entry.length > 4096
@@ -564,13 +566,15 @@ export function validateDropFilesEvent(
     }
     try {
       const stat = lstatSync(entry)
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new TypeError('invalid pet drop-files path')
+      const statAllowed = stat.isFile() || (allowDirectories && stat.isDirectory())
+      if (!statAllowed || stat.isSymbolicLink()) throw new TypeError('invalid pet drop-files path')
       const canonical = realpathSync(entry)
       if (!isSafeAbsoluteDropPath(canonical) || !hasSameCanonicalPath(entry, canonical)) {
         throw new TypeError('invalid pet drop-files path')
       }
       const canonicalStat = lstatSync(canonical)
-      if (!canonicalStat.isFile() || canonicalStat.isSymbolicLink()) {
+      const canonicalAllowed = canonicalStat.isFile() || (allowDirectories && canonicalStat.isDirectory())
+      if (!canonicalAllowed || canonicalStat.isSymbolicLink()) {
         throw new TypeError('invalid pet drop-files path')
       }
       return canonical
@@ -604,7 +608,6 @@ export function validateDropFilesEvent(
     }
     return raw
   })
-  const mode = opt(input.mode, v => enumChoice(v, DROP_MODES, 'invalid pet drop-files mode'))
   const hasImages = inlineImages !== undefined && inlineImages.length > 0
   if (paths.length === 0 && !hasImages && !(inlineText !== undefined && inlineText.trim().length > 0)) {
     throw new TypeError('empty pet drop-files payload')

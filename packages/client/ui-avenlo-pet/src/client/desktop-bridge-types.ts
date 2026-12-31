@@ -73,7 +73,7 @@ export interface PetBridgeRemote extends PetWatchRemote, PetPageActions {
       mode?: 'ask' | 'kb'
     },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }>
+  ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string; warning?: string }>
   sendInput(
     this: void, sessionId: SessionId, text: string, requestId: string, signal: AbortSignal,
   ): Promise<{ queued: true; requestId: string }>

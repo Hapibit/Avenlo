@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import AuxiliaryModel from '@deepseek-ai/dsh-auxiliary-model'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -222,6 +223,7 @@ describe('dayplan quality gate with max-1 feedback-guided retry', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     ctx.llm.registerAdapter(['mock'], new IdleAdapter())
     const provideFn: unknown = Reflect.get(ctx, 'provide')
     if (typeof provideFn === 'function') {
@@ -574,6 +576,7 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     ctx.llm.registerAdapter(['mock'], new IdleAdapter())
     const provideFn: unknown = Reflect.get(ctx, 'provide')
     if (typeof provideFn === 'function') {
@@ -735,6 +738,7 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(AuxiliaryModel, { sameProviderSiblings: { mock: ['*'] } })
     let capturedPrompt = ''
     class CapturePlanAdapter extends LlmAdapter {
       override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {

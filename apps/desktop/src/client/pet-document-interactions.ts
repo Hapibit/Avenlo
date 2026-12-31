@@ -18,7 +18,7 @@ import { mountPetBubbleHistoryOverlay } from './pet-bubble-history.ts'
 import type { createPetBubbleViewController } from './pet-bubble-view.ts'
 import type { createPetChatOverlayController } from './pet-chat-overlay.ts'
 import type { createPetContextMenuController } from './pet-context-menu.ts'
-import { extractPetFilesPayload, isGiftMediaFile } from './pet-drop-files.ts'
+import { extractPetFilesPayload, isGiftMediaFile, petFileDedupKey } from './pet-drop-files.ts'
 import type { createPetEdgePeekController } from './pet-edge-peek.ts'
 import type { createPetLivingRig } from './pet-living-rig.ts'
 import type { createPetMotionRunner } from './pet-motion-runner.ts'
@@ -732,10 +732,10 @@ function bindComposerAndFileHandlers({ host, boundGeneration, session, actions }
     if (!valid()) return
     const picked = Array.from(dom.filePicker.files ?? []); dom.filePicker.value = ''
     if (picked.length === 0) return
-    const existing = new Set(state.stagedFiles.map(f => `${f.name}:${String(f.size)}`))
+    const existing = new Set(state.stagedFiles.map(file => petFileDedupKey(file, api.getPathForFile)))
     for (const file of picked) {
       if (state.stagedFiles.length >= 8) break
-      const key = `${file.name}:${String(file.size)}`
+      const key = petFileDedupKey(file, api.getPathForFile)
       if (!existing.has(key)) { existing.add(key); state.stagedFiles.push(file) }
     }
     host.renderStagedFiles(); dom.input.focus(); syncInput()
@@ -793,7 +793,7 @@ function bindComposerAndFileHandlers({ host, boundGeneration, session, actions }
       audioCtrl.unlockAudioOnGesture()
       const filesToSend = state.stagedFiles.slice(0, 8), selectedMode = state.stagedFileMode
       const fileNames = filesToSend.map((f, idx) => f.name || `文件 ${String(idx + 1)}`)
-      host.clearStagedFiles(); dom.input.value = ''; state.voiceTranscriptPending = false
+      host.clearStagedFiles()
       if (selectedMode === 'organize') {
         chatOverlay.setPending(false); host.syncLivingRigState(); syncInput()
         setStatus('正在帮你收纳整理文件…', 6000)
@@ -806,6 +806,7 @@ function bindComposerAndFileHandlers({ host, boundGeneration, session, actions }
         })()
         return
       }
+      dom.input.value = ''; state.voiceTranscriptPending = false
       chatOverlay.pushChatTurn('user', text || (selectedMode === 'kb' ? '存入知识库' : '帮我看看这些文件'), fileNames)
       chatOverlay.setPending(true); host.syncLivingRigState(); syncInput()
       wakeAndEatFiles(state.current, true, false)
@@ -944,7 +945,8 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   const sendDropFiles = (
     payload: Extract<PetDesktopEvent, { type: 'drop-files' }>, clearPendingOnError: boolean, errorText: string,
   ): void => {
-    void api.report(payload).catch(() => {
+    void api.report(payload).catch((error: unknown) => {
+      console.warn('[avenlo-pet] drop-files report rejected:', error instanceof Error ? error.message : String(error))
       if (!state.disposed && state.generation === payload.generation) {
         if (clearPendingOnError) chatOverlay.setPending(false)
         setStatus(errorText, 6000); syncInput()
@@ -954,7 +956,7 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
 
   const dropCtrl = createPetDocumentDropController({
     document: doc, view, container, dom, state, boundGeneration, valid,
-    getPathForFile: api.getPathForFile, resolvePetName: host.resolvePetName,
+    getPathForFile: file => api.getPathForFile?.(file) ?? '', resolvePetName: host.resolvePetName,
     isInteractiveLock: () => bubbleTimer.isInteractiveLock(), setStatus,
     cancelHostCommands: host.cancelHostCommands, stopMoveOnly: motionRunner.stopMoveOnly,
     stopAmbient: host.stopAmbient, playLocal: host.playLocal, resumeWork: host.resumeWork, wakeAndEatFiles,

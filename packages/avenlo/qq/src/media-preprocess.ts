@@ -132,6 +132,116 @@ export interface BatchMediaPreprocessResult {
   readonly directImageParts: readonly unknown[]
   readonly rawImageParts: readonly RawImageContentPart[]
   readonly hasExternalMedia: boolean
+  readonly voiceTranscriptsByMessageId?: ReadonlyMap<string, string> | undefined
+}
+
+/** Output of transcribing inbound QQ `record` (voice PTT) segments across a batch. */
+export interface BatchVoiceTranscribeResult {
+  readonly transcriptsByMessageId: ReadonlyMap<string, string>
+  readonly notes: readonly string[]
+}
+
+/**
+ * Transcribe inbound QQ `record` (PTT voice) segments across a batch via NapCat native PTT text
+ * or local `voiceAsr` fallback, returning per-message transcripts and prompt-ready notes.
+ * @param params - Batch, OneBot client, voice ASR service, allowed audio roots, and timeout/cancel hooks.
+ * @returns Per-message transcript map and formatted `[语音转文字: ...]` notes.
+ */
+export async function transcribeBatchVoiceRecords(params: {
+  readonly batch: readonly InboundQqMessage[]
+  readonly client: QqOneBotClient | null
+  readonly voiceAsr: VoiceAsrServiceLike | undefined
+  readonly allowedLocalAudioRoots?: readonly string[] | undefined
+  readonly withTimeout: <T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
+  readonly isCancelled: () => boolean
+  readonly fetchImpl?: typeof fetch | undefined
+  readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+  readonly preTranscribedByMessageId?: ReadonlyMap<string, string> | undefined
+  readonly log?: LoggerLike | undefined
+}): Promise<BatchVoiceTranscribeResult> {
+  const { batch, client, voiceAsr, isCancelled, log, preTranscribedByMessageId } = params
+  const transcriptsByMessageId = new Map<string, string>()
+  const notes: string[] = []
+  const tasks: Array<() => Promise<{ readonly messageId: string; readonly text: string } | null>> = []
+
+  for (const msg of batch) {
+    const hasRecord = msg.segments.some(seg => seg.type === 'record')
+    if (!hasRecord) continue
+    const pre = preTranscribedByMessageId?.get(msg.messageId)?.trim()
+    if (pre) {
+      transcriptsByMessageId.set(msg.messageId, pre)
+      notes.push(`[语音转文字: ${sliceUtf16Safe(pre, 240)}]`)
+      continue
+    }
+    for (const seg of msg.segments) {
+      if (seg.type !== 'record') continue
+      const messageId = msg.messageId
+      const recordFile = seg.data.file
+      tasks.push(async () => {
+        if (isCancelled()) return null
+        const ptt = await params.withTimeout(
+          DEFAULT_MEDIA_TIMEOUT_MS,
+          signal => transcribeInboundQqPtt({
+            messageId,
+            signal,
+            fetchNativePttText: client ? (id, sig) => client.fetchPttText(id, sig) : undefined,
+            loadDecodedWavBytes: client
+              ? async (sig) => {
+                const rec = await client.getRecord(recordFile, 'wav', sig)
+                if (rec?.base64) {
+                  if (rec.base64.length > MAX_RAW_WAV_BASE64_CHARS) return new Uint8Array(0)
+                  return Uint8Array.from(Buffer.from(rec.base64, 'base64'))
+                }
+                if (rec?.file) {
+                  const localBytes = await readLocalRecordWavBytes(rec.file, {
+                    allowedRoots: params.allowedLocalAudioRoots,
+                    log,
+                  })
+                  if (localBytes.byteLength > 0) return localBytes
+                }
+                const recordUrl = rec?.url?.trim() ?? ''
+                if (recordUrl && /^https?:/iu.test(recordUrl)) {
+                  try {
+                    const fetched = await safeFetchMediaBuffer(recordUrl, {
+                      maxBytes: MAX_RAW_WAV_BYTES,
+                      fetchImpl: params.fetchImpl,
+                      resolveHostIps: params.resolveHostIps,
+                      signal: sig,
+                      log,
+                    })
+                    return new Uint8Array(fetched.buffer)
+                  } catch (err) {
+                    if (sig?.aborted) throw err
+                    log?.warn?.(`[avenlo-qq] voice record URL fallback skipped: ${err instanceof Error ? err.message : String(err)}`)
+                  }
+                }
+                return new Uint8Array(0)
+              }
+              : undefined,
+            voiceAsr,
+            log,
+          }),
+        )
+        const text = ptt.ok ? sliceUtf16Safe(ptt.text.trim(), 240) : ''
+        return text ? { messageId, text } : null
+      })
+    }
+  }
+
+  if (tasks.length > 0) {
+    const settled = await Promise.allSettled(tasks.map(task => task()))
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value) {
+        const prev = transcriptsByMessageId.get(res.value.messageId)
+        transcriptsByMessageId.set(res.value.messageId, prev ? `${prev}\n${res.value.text}` : res.value.text)
+        notes.push(`[语音转文字: ${res.value.text}]`)
+      } else if (res.status === 'rejected' && !isCancelled()) {
+        log?.warn?.(`[avenlo-qq] PTT transcribe skipped: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
+      }
+    }
+  }
+
+  return { transcriptsByMessageId, notes }
 }
 
 /** Summarize raw image parts via `askVisionModel` as a fallback when the primary reply model lacks image input.
@@ -332,67 +442,17 @@ export async function preprocessBatchMedia(params: {
   readonly allowedLocalAudioRoots?: readonly string[] | undefined
   readonly fetchImpl?: typeof fetch | undefined
   readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+  readonly preTranscribedVoiceByMessageId?: ReadonlyMap<string, string> | undefined
   readonly log?: LoggerLike | undefined
 }): Promise<BatchMediaPreprocessResult> {
   const { batch, principal, client, llm, attachments, voiceAsr, now, isCancelled, log } = params
   const notes: string[] = []
-  const pttTasks: Array<() => Promise<string | null>> = []
   const stickerFetchTasks: Array<{ readonly url: string; readonly summary: string }> = []
   const imageFetchUrls: string[] = []
 
   for (const msg of batch) {
     for (const seg of msg.segments) {
-      if (seg.type === 'record') {
-        const messageId = msg.messageId
-        const recordFile = seg.data.file
-        pttTasks.push(async () => {
-          if (isCancelled()) return null
-          const ptt = await params.withTimeout(
-            DEFAULT_MEDIA_TIMEOUT_MS,
-            signal => transcribeInboundQqPtt({
-              messageId,
-              signal,
-              fetchNativePttText: client ? (id, sig) => client.fetchPttText(id, sig) : undefined,
-              loadDecodedWavBytes: client
-                ? async (sig) => {
-                  const rec = await client.getRecord(recordFile, 'wav', sig)
-                  if (rec?.base64) {
-                    if (rec.base64.length > MAX_RAW_WAV_BASE64_CHARS) return new Uint8Array(0)
-                    return Uint8Array.from(Buffer.from(rec.base64, 'base64'))
-                  }
-                  if (rec?.file) {
-                    const localBytes = await readLocalRecordWavBytes(rec.file, {
-                      allowedRoots: params.allowedLocalAudioRoots,
-                      log,
-                    })
-                    if (localBytes.byteLength > 0) return localBytes
-                  }
-                  const recordUrl = rec?.url?.trim() ?? ''
-                  if (recordUrl && /^https?:/iu.test(recordUrl)) {
-                    try {
-                      const fetched = await safeFetchMediaBuffer(recordUrl, {
-                        maxBytes: MAX_RAW_WAV_BYTES,
-                        fetchImpl: params.fetchImpl,
-                        resolveHostIps: params.resolveHostIps,
-                        signal: sig,
-                        log,
-                      })
-                      return new Uint8Array(fetched.buffer)
-                    } catch (err) {
-                      if (sig?.aborted) throw err
-                      log?.warn?.(`[avenlo-qq] voice record URL fallback skipped: ${err instanceof Error ? err.message : String(err)}`)
-                    }
-                  }
-                  return new Uint8Array(0)
-                }
-                : undefined,
-              voiceAsr,
-              log,
-            }),
-          )
-          return ptt.ok ? `[语音转文字: ${sliceUtf16Safe(ptt.text, 240)}]` : null
-        })
-      } else if (seg.type === 'mface') {
+      if (seg.type === 'mface') {
         notes.push(`[表情包: ${sliceUtf16Safe(seg.data.summary || '商城表情', 48)}]`)
       } else if (seg.type === 'image' && seg.data.url) {
         const isSticker = seg.data.sub_type === 1 || Boolean(seg.data.emoji_id)
@@ -405,8 +465,19 @@ export async function preprocessBatchMedia(params: {
     }
   }
 
-  const [pttSettled, stickerSettled, imageSettled] = await Promise.all([
-    Promise.allSettled(pttTasks.map(task => task())),
+  const [voiceResult, stickerSettled, imageSettled] = await Promise.all([
+    transcribeBatchVoiceRecords({
+      batch,
+      client,
+      voiceAsr,
+      allowedLocalAudioRoots: params.allowedLocalAudioRoots,
+      withTimeout: params.withTimeout,
+      isCancelled,
+      fetchImpl: params.fetchImpl,
+      resolveHostIps: params.resolveHostIps,
+      preTranscribedByMessageId: params.preTranscribedVoiceByMessageId,
+      log,
+    }),
     Promise.allSettled(
       stickerFetchTasks.map(async (item) => {
         if (isCancelled()) return null
@@ -450,12 +521,7 @@ export async function preprocessBatchMedia(params: {
     ),
   ])
 
-  for (const res of pttSettled) {
-    if (res.status === 'fulfilled' && res.value) notes.push(res.value)
-    else if (res.status === 'rejected' && !isCancelled()) {
-      log?.warn?.(`[avenlo-qq] PTT transcribe skipped: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
-    }
-  }
+  notes.push(...voiceResult.notes)
 
   for (const res of stickerSettled) {
     if (isCancelled()) break
@@ -539,5 +605,6 @@ export async function preprocessBatchMedia(params: {
     directImageParts,
     rawImageParts,
     hasExternalMedia: notes.length > 0 || directImageParts.length > 0,
+    voiceTranscriptsByMessageId: voiceResult.transcriptsByMessageId,
   }
 }

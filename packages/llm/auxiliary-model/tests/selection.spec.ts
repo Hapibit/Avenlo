@@ -595,14 +595,51 @@ describe('auxiliary model selection', () => {
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'pro-a' }))
       .toEqual({ provider: 'provider-a', model: 'fast-a' })
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' }))
-      .toBe('primary')
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-b', model: 'pro-b' }))
       .toBe('primary')
 
     // Failed lookup blocks only when a faster sibling must be checked.
     listings.set('provider-a', null)
     expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'pro-a' })).toBeNull()
-    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' })).toBe('primary')
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'provider-a', model: 'fast-a' }))
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+  })
+
+  it('supports wildcard "*" self-route opt-in through finalize/budget hook and previewAutomatic', async () => {
+    const { ctx, slot, register } = await fixture({
+      candidates: [],
+      sameProviderSiblings: { ollama: ['*'], custom: ['fast-local', '*'] },
+    })
+    register('ollama', ['qwen3:8b'])
+    register('custom', ['main-local'])
+    const catalogSpy = vi.spyOn(ctx.llm, 'isModelInCatalog')
+
+    // Wildcard self-route passes allowPrimaryFallback: false with zero catalog lookups.
+    const ollamaRoute = { provider: 'ollama', model: 'qwen3:8b' }
+    expect((await slot.resolve(ollamaRoute, undefined, { allowPrimaryFallback: false })).route).toEqual(ollamaRoute)
+    expect(catalogSpy).not.toHaveBeenCalled()
+
+    // Wildcard self-route still goes through the shared P4 budget hook.
+    const disposeHook = ctx.auxiliaryModel.registerBudgetHook(() => ({ allowed: false, reason: 'budget cap hit' }))
+    await expect(slot.resolve(ollamaRoute, undefined, { allowPrimaryFallback: false }))
+      .rejects.toMatchObject({ code: 'AUXILIARY_MODEL_UNAVAILABLE', message: 'budget cap hit' })
+    disposeHook()
+
+    // Explicit fast sibling before '*' is probed first, then '*' approves the active primary.
+    expect((await slot.resolve({ provider: 'custom', model: 'main-local' }, undefined, { allowPrimaryFallback: false })).route)
+      .toEqual({ provider: 'custom', model: 'main-local' })
+    expect(catalogSpy).toHaveBeenCalledWith('custom', 'fast-local')
+
+    const listings = new Map<string, { id: string }[] | null>([
+      ['ollama', [{ id: 'qwen3:8b' }]],
+      ['custom', [{ id: 'main-local' }]],
+    ])
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, ollamaRoute)).toEqual(ollamaRoute)
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, { provider: 'custom', model: 'main-local' }))
+      .toEqual({ provider: 'custom', model: 'main-local' })
+    listings.set('ollama', null)
+    expect(ctx.auxiliaryModel.previewAutomatic(listings, ollamaRoute)).toEqual(ollamaRoute)
   })
 
   it('enforces allowPrimaryFallback: false across unmounted service, sibling routing, explicit override, and budget hook', async () => {
@@ -621,6 +658,13 @@ describe('auxiliary model selection', () => {
     // Same-provider cheaper sibling succeeds even with allowPrimaryFallback: false.
     expect((await slot.resolve({ provider: 'provider-a', model: 'pro-a' }, undefined, { allowPrimaryFallback: false })).route)
       .toEqual({ provider: 'provider-a', model: 'fast-a' })
+
+    // Primary already matching an allowlisted fast sibling succeeds under allowPrimaryFallback: false with zero catalog lookups.
+    const catalogSpy = vi.spyOn(ctx.llm, 'isModelInCatalog')
+    expect((await slot.resolve({ provider: 'provider-a', model: 'fast-a' }, undefined, { allowPrimaryFallback: false })).route)
+      .toEqual({ provider: 'provider-a', model: 'fast-a' })
+    expect(catalogSpy).not.toHaveBeenCalled()
+    catalogSpy.mockRestore()
 
     // No sibling, candidate, or override throws AUXILIARY_MODEL_UNAVAILABLE instead of burning primary.
     await expect(slot.resolve({ provider: 'provider-b', model: 'pro-b' }, undefined, { allowPrimaryFallback: false }))

@@ -224,7 +224,7 @@ export class AuxiliaryModel extends Service {
       if (siblings !== undefined && siblings.length > 0) {
         const listing = catalog.get(primary.provider)
         for (const siblingModel of siblings) {
-          if (siblingModel === primary.model) break
+          if (siblingModel === '*' || siblingModel === primary.model) return { ...primary }
           if (listing === null) return null
           if (listing?.some(item => item.id === siblingModel)) {
             return { provider: primary.provider, model: siblingModel }
@@ -406,7 +406,7 @@ export class AuxiliaryModel extends Service {
       const siblings = this.siblingsFor(route.provider)
       if (siblings !== undefined && siblings.length > 0) {
         for (const siblingModel of siblings) {
-          if (siblingModel === route.model) break
+          if (siblingModel === '*' || siblingModel === route.model) return finalize(route)
           const listed = await this.wait(route.provider, siblingModel, active)
           active.throwIfAborted()
           if (listed) return finalize({ provider: route.provider, model: siblingModel })
