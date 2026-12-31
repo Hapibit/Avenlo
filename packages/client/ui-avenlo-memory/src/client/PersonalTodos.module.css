@@ -140,9 +140,9 @@
   height: 32px;
   min-height: 32px;
   padding: 0 10px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-settings-input-stroke);
   border-radius: var(--dsw-radius-sm);
-  background: transparent;
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
   font: inherit;
   font-size: 12px;
@@ -248,7 +248,7 @@
 
 .row:last-child { border-bottom: 0; }
 .row[data-editing="true"] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 7%, transparent); }
-.row[data-overdue="true"] { position: relative; padding-inline-start: 10px; }
+.row[data-overdue="true"] { position: relative; }
 
 .row[data-overdue="true"]::before {
   content: '';
@@ -284,9 +284,9 @@
 
 .row[data-done="true"] .check > span,
 .row[data-done="true"] .text {
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   text-decoration: line-through;
-  text-decoration-color: color-mix(in srgb, var(--dsw-alias-label-secondary) 55%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--dsw-alias-label-tertiary) 65%, transparent);
 }
 
 .rowMeta { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
@@ -352,7 +352,7 @@
   border: 0.5px solid transparent;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   font-weight: 500;
   line-height: 18px;
@@ -360,13 +360,18 @@
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.dangerAction { color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 76%, var(--dsw-alias-label-primary)); border-color: transparent; }
+.dangerAction { color: var(--dsw-alias-label-tertiary); border-color: transparent; }
+
+.dangerAction:focus-visible:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
+}
 
 @media (hover: hover) and (pointer: fine) {
   .row:hover { background: color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, transparent); }
   .dueTrigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary); }
   .composerActions .submitBtn:hover:enabled { background: var(--dsw-alias-button-primary-hover); }
-  .compactAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+  .compactAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
   .manageLink:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
   .dangerAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); }
 }

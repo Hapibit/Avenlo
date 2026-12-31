@@ -7,7 +7,7 @@ import type {
   StudyWorkbenchItem,
   StudyWorkbenchOverview,
 } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { StudyPedagogyMode, StudySourceRef } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
+import type { StudySourceRef } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { MemoryKey, NS } from '../locales.ts'
 import type { MemoryDueStudyReviewItem } from '../types.ts'
 import {
@@ -28,20 +28,6 @@ type StudyItemWithOptionalBand = Omit<StudyWorkbenchItem, 'retentionBand'> & {
 }
 
 const DAY_MS = 24 * 3_600_000
-
-/** Locale keys for the 3 pedagogy mode pills. */
-export const STUDY_MODE_KEYS: Readonly<Record<StudyPedagogyMode, StudyWorkbenchKey>> = {
-  off: 'studyModeOff',
-  'gentle-scaffold': 'studyModeGentle',
-  'strict-socratic': 'studyModeStrict',
-}
-
-/** Locale keys for the 1-line description beneath each pedagogy mode. */
-export const STUDY_MODE_DESC_KEYS: Readonly<Record<StudyPedagogyMode, StudyWorkbenchKey>> = {
-  off: 'studyModeDescOff',
-  'gentle-scaffold': 'studyModeDescGentle',
-  'strict-socratic': 'studyModeDescStrict',
-}
 
 const REVIEW_MODAL_KEY_MAP: Readonly<Partial<Record<MemoryKey, StudyWorkbenchKey>>> = {
   close: 'close',

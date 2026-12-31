@@ -150,7 +150,7 @@ export interface CompanionPetDigestItem {
 export type CompanionDailyBriefingSource = 'pet-todo' | 'companion-promise' | 'memory-promise'
 
 /** Contextual trigger cue classifying urgency in the daily briefing card. */
-export type CompanionDailyBriefingCue = 'overdue' | 'due-soon' | 'time-window' | 'return-greeting' | 'idle-gentle'
+export type CompanionDailyBriefingCue = 'overdue' | 'due-soon' | 'time-window' | 'tomorrow' | 'return-greeting' | 'idle-gentle'
 
 /** Deduplicated cross-source item rendered inside the companion home Today's Briefing card. */
 export interface CompanionDailyBriefingItem {

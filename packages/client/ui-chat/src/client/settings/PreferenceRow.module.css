@@ -76,5 +76,8 @@
   .selector {
     align-self: flex-start;
     min-height: 40px;
+    height: auto;
+    border: 0.5px solid var(--dsw-alias-settings-input-stroke);
+    background: var(--dsw-alias-settings-input-fill);
   }
 }

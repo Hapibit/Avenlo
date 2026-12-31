@@ -286,23 +286,15 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
           <span data-avenlo-record-error-tag=""><Tag tone="warning">{t('studyErrorTagLabel', { tag: errorTagText })}</Tag></span>
         )}
         {cleanSourceRef !== undefined && sourceAnchorLabel !== undefined && (
-          <StudySourceAnchorButton
-            sourceRef={cleanSourceRef}
-            label={sourceAnchorLabel}
-            ariaLabel={t('studySourceOpenAria', { label: sourceAnchorLabel })}
-            className={row.unmuteBtn}
-            sessionId={currentSessionId}
-          />
-        )}
-        {record.domain === 'study' && openStudyWorkbench !== undefined && (
-          <button
-            type="button"
-            className={row.unmuteBtn}
-            data-avenlo-record-open-study=""
-            onClick={handleOpenStudyWorkbench}
-          >
-            {t('openStudyWorkbench')}
-          </button>
+          <span>
+            <StudySourceAnchorButton
+              sourceRef={cleanSourceRef}
+              label={sourceAnchorLabel}
+              ariaLabel={t('studySourceOpenAria', { label: sourceAnchorLabel })}
+              className={row.sourceLinkBtn}
+              sessionId={currentSessionId}
+            />
+          </span>
         )}
         {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
         {mutedInSession && (
@@ -359,17 +351,6 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
         disabled={!ready}
         onClick={handleConfirmAction}
       >{t(confirmation === 'forget' ? 'confirmForget' : 'confirmPromoteGlobal')}</Button>
-    </div>}
-    {showStudyReview && <div className={`${management.rowActions} ${management.studyReviewRow}`} role="group" aria-label={t('studyReviewLabel')}>
-      <span className={management.studyReviewLabel}>{t('studyReviewLabel')}</span>
-      {([
-        [1, 'studyRateAgain'],
-        [2, 'studyRateHard'],
-        [3, 'studyRateGood'],
-        [4, 'studyRateEasy'],
-      ] as const).map(([rating, labelKey]) => (
-        <Button key={rating} size="sm" variant="outline" disabled={!ready} data-rating={rating} onClick={handleStudyRatingClick}>{t(labelKey)}</Button>
-      ))}
     </div>}
     {draft !== undefined && <div className={`${css.editor} ${management.recordEditor}`}>
       <label className={management.editorField}><span>{t('memoryText')}</span><textarea className={css.textareaInput} aria-label={t('memoryText')} value={draft.text} onChange={(event) => { handleChangeDraft({ text: event.currentTarget.value }) }} disabled={!ready} /></label>
@@ -467,6 +448,31 @@ export const MemoryRecordRow = memo(function MemoryRecordRow({
                   </ul>
                 </div>
               )}
+            </div>
+          )}
+          {showStudyReview && (
+            <div className={`${management.rowActions} ${management.studyReviewRow}`} role="group" aria-label={t('studyReviewLabel')}>
+              <span className={management.studyReviewLabel}>{t('studyReviewLabel')}</span>
+              {([
+                [1, 'studyRateAgain'],
+                [2, 'studyRateHard'],
+                [3, 'studyRateGood'],
+                [4, 'studyRateEasy'],
+              ] as const).map(([rating, labelKey]) => (
+                <Button key={rating} size="sm" variant="outline" disabled={!ready} data-rating={rating} onClick={handleStudyRatingClick}>{t(labelKey)}</Button>
+              ))}
+            </div>
+          )}
+          {record.domain === 'study' && openStudyWorkbench !== undefined && (
+            <div className={management.rowActions}>
+              <Button
+                size="sm"
+                variant="outline"
+                data-avenlo-record-open-study=""
+                onClick={handleOpenStudyWorkbench}
+              >
+                {t('openStudyWorkbench')}
+              </Button>
             </div>
           )}
           {owner ? <div className={management.scopeRow}>

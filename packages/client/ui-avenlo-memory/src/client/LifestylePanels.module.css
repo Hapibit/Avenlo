@@ -11,9 +11,6 @@
 .stack,
 .nowStrip,
 .nowTimeline,
-.bodyRightCol,
-.vitalZone,
-.rightMetricCol,
 .subSection,
 .blockTable,
 .detailContent,
@@ -165,13 +162,11 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 
 /* Body metrics and tone meters */
 .fields,
-.metricGrid,
 .editorGrid,
 .fieldGrid,
 .segmentFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 
-.fields,
-.metricGrid { gap: 18px 24px; }
+.fields { gap: 18px 24px; }
 
 .fieldsThree { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
@@ -185,12 +180,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 
 .pane .fieldsThree .weekSelect::-ms-expand { display: none; }
 .bodyActionFeedback { margin-top: 2px; }
-.bodyVitalsGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 32px; }
-.bodyRightCol { gap: 14px; min-width: 0; }
-.bodyRightCol:only-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); grid-column: 1 / -1; }
-.vitalZone { min-width: 0; padding-block: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.vitalZone > h3 { margin: 0 0 10px; color: var(--dsw-alias-label-primary); font-size: 13px; font-weight: 500; letter-spacing: -0.005em; }
-.bodyActionsZone { padding-bottom: 0; }
 .bodyCareGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 
 .bodyCareGrid .careBtn {
@@ -207,27 +196,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 }
 
 .bodyCareGrid .careBtn:active:not(:disabled) { transform: scale(0.97); }
-.stack .detailToggle {
-  display: flex;
-  width: 100%;
-  min-height: 54px;
-  margin: 0;
-  padding-inline: var(--section-inset);
-  gap: 8px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 15px;
-  font-weight: 500;
-}
-.stack .detailToggle > svg {
-  order: 1;
-  margin-inline-start: auto;
-  width: 16px;
-  height: 16px;
-  color: var(--dsw-alias-label-secondary);
-  transform: none;
-}
-.stack .detailToggle[aria-expanded="true"] > svg { transform: rotate(180deg); }
-.metricGrid { gap: 28px 40px; padding: 4px var(--section-inset, 0px) 18px; }
 
 .meter {
   --meter-fill: var(--dsw-alias-state-business-primary);
@@ -241,9 +209,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 }
 .meter[data-percent] { grid-template-columns: min(5em, 32%) minmax(0, 1fr) 4.9ch; gap: 8px; font-size: 13px; }
 .meterLabel { color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
-.rightMetricCol { gap: 22px; }
-.hormoneGroup { padding-top: 18px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.hormoneGroup .note { margin-top: 8px; }
 .track {
   position: relative;
   height: 8px;
@@ -748,8 +713,6 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
   .entryTitle { flex-basis: 150px; gap: 4px 10px; }
   .diaryText { font-size: 14px; }
   .milestoneGrid,
-  .bodyVitalsGrid,
-  .metricGrid,
   .fields,
   .fieldsThree,
   .planOverview,
@@ -757,7 +720,6 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
   .segmentFields { grid-template-columns: minmax(0, 1fr); }
   .fieldGrid,
   .toggleGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .metricGrid { gap: 24px; }
   .historyRow { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 

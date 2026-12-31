@@ -1,7 +1,6 @@
 /**
  * Register the independent Study Workbench sidebar launcher (`sidebar.panellist`)
- * and full-screen main workspace (`main`) backed by `remote.avenloMemory` and optional
- * `remote.avenloCompanion` pedagogy mode settings.
+ * and full-screen main workspace (`main`) backed by `remote.avenloMemory`.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
@@ -10,7 +9,6 @@ import {
   AVENLO_OPEN_MEMORY_EVENT,
   callOptionalMethod,
   getOptionalMethod,
-  isClientStudyPedagogyMode,
   pickDefined,
   sanitizeClientStudySourceRef,
   unwrapDynamicReply,
@@ -32,7 +30,6 @@ import {
   deliverStudyPromptInContext,
   logOptionalError,
   nonEmptyString,
-  optionalCompanion,
   optionalService,
   readAvailableRootSessions,
 } from '../mount-helpers.ts'
@@ -144,30 +141,6 @@ function createStudyInjected(
       }
       return unwrapDynamicReply(await remote.getOwnerStudyOverview(limit, signal))
     },
-    getStudyMode: async (signal) => {
-      const companion = optionalCompanion(ctx)
-      if (companion === undefined || getOptionalMethod(companion, 'getStudyMode') === undefined) {
-        return undefined
-      }
-      try {
-        const raw = await callOptionalMethod(companion, 'getStudyMode', signal)
-        return isClientStudyPedagogyMode(raw) ? raw : undefined
-      } catch (error: unknown) {
-        logOptionalError(ctx.logger, 'avenloCompanion.getStudyMode', error, signal)
-        return undefined
-      }
-    },
-    setStudyMode: async (mode, signal) => {
-      const companion = optionalCompanion(ctx)
-      if (companion === undefined || getOptionalMethod(companion, 'setStudyMode') === undefined) {
-        throw new RemoteError(
-          'avenlo-study/remote-unavailable',
-          'avenloCompanion.setStudyMode remote unavailable',
-          { operation: 'setStudyMode' },
-        )
-      }
-      await callOptionalMethod(companion, 'setStudyMode', mode, signal)
-    },
     recordReview: async (id, rating, signal) => {
       const remote = optionalStudyMemoryRemote(ctx)
       if (remote === undefined) {
@@ -251,6 +224,7 @@ function createStudyInjected(
       const cleanNodeId = nonEmptyString(nodeId)
       return startStudyPrompt({
         prompt: t('promptGraphFollowUp', { name }),
+        agentPreset: 'study-scaffold',
         sourceRef: pickDefined({ graphFilePath: cleanPath, nodeId: cleanNodeId }),
       })
     },

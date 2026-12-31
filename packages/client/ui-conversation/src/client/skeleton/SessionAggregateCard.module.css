@@ -17,8 +17,7 @@
   inset: 0;
   z-index: 900;
   background: var(--dsw-alias-session-card-backdrop);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: var(--dsw-mask-blur);
 }
 
 .popoverHost {
@@ -27,7 +26,7 @@
   right: 12px;
   z-index: 901;
   width: min(285px, calc(100vw - 24px));
-  max-height: calc(100vh - 102px);
+  max-height: calc(100dvh - 102px);
   display: flex;
   flex-direction: column;
 }
@@ -39,7 +38,7 @@
   pointer-events: auto;
   box-sizing: border-box;
   width: 100%;
-  max-height: min(412px, calc(100% - 316px));
+  max-height: min(412px, max(180px, calc(100% - 220px)));
   padding: 4px 0;
   overflow: hidden;
   border-radius: var(--dsw-radius-lg);
@@ -59,7 +58,7 @@
 }
 
 .popoverHost .card {
-  max-height: calc(100vh - 102px);
+  max-height: calc(100dvh - 102px);
   box-shadow:
     0 14px 34px -8px rgba(17, 24, 39, 0.16),
     0 4px 12px rgba(17, 24, 39, 0.06);
@@ -339,7 +338,7 @@
 
 .dotOverflow {
   margin-left: 5px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   font-variant-numeric: tabular-nums;
@@ -461,7 +460,7 @@
   border-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-session-card-tag-fill);
   color: var(--dsw-alias-session-card-tag-ink);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 16px;
 }
@@ -470,8 +469,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 16px;
   color: var(--dsw-alias-session-card-subtitle-ink);
 }
 
@@ -482,7 +481,7 @@
   gap: 1px;
   flex: none;
   padding-left: 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-session-card-metrics-ink);
@@ -566,7 +565,7 @@
   background: transparent;
   color: var(--dsw-alias-session-card-action-ink);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
@@ -762,7 +761,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 16px;
   color: var(--dsw-alias-label-secondary);
 }

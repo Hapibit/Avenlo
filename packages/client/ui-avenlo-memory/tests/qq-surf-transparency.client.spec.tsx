@@ -403,12 +403,9 @@ describe('Surf URL sanitizer, duration/timestamp formatters & error code localiz
     expect(formatSurfWatchTime(SAMPLE_WATCH_MS)).toBe('12-24 21:15')
 
     const reasons = [
-      'douyin_anticrawl_blocked',
-      'douyin_unavailable',
       'focus_state_blocked:L0_CODING_FLOW',
       'platform_risk_backoff_active',
       'daily_surf_token_budget_exhausted',
-      'no_unseen_popular_video',
     ] as const
     for (const reason of reasons) {
       const zhReason = translateQqErrorCode(reason, 'zh')
@@ -496,13 +493,11 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
 
     const ledgerCssText = readFileSync(resolve(qqDir, 'QqLedgerPanel.module.css'), 'utf8')
     expect(ledgerCssText).toContain('font-variant-numeric: tabular-nums')
-    expect(ledgerCssText).toContain('@media (hover: hover)')
-    expect(ledgerCssText).toContain('@media (prefers-reduced-motion: reduce)')
-    expect(ledgerCssText).toContain(':focus-visible')
-    expect(ledgerCssText).toContain('> span:not(:last-child)::after')
-    expect(ledgerCssText).not.toContain('> span + span::before')
-    expect(ledgerCssText).toContain('flex-wrap: nowrap')
-    expect(ledgerCssText).toContain('min-height: 36px')
+    expect(ledgerCssText).toContain('.peerScroll')
+    expect(ledgerCssText).toContain('.peerVirtualList')
+    expect(ledgerCssText).toContain('.peerVirtualRow')
+    expect(ledgerCssText).not.toContain('.surfRow')
+    expect(ledgerCssText).not.toContain('.surfList')
 
     const enSurf = createQqSurfTranslator('en')
     const enSamples: readonly string[] = [
@@ -531,14 +526,9 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
       enSurf.watchModeLabel('chat_link', 0),
       enSurf.watchModeLabel('metadata_only', 0),
       enSurf.sampledFramesLine('0:18 · 0:42'),
-      translateQqErrorCode('douyin_anticrawl_blocked', 'en'),
-      translateQqErrorCode('douyin_unavailable', 'en'),
       translateQqErrorCode('focus_state_blocked:L0_CODING_FLOW', 'en'),
       translateQqErrorCode('platform_risk_backoff_active', 'en'),
       translateQqErrorCode('daily_surf_token_budget_exhausted', 'en'),
-      translateQqErrorCode('no_unseen_popular_video', 'en'),
-      translateQqErrorCode('no_unseen_douyin_trend', 'en'),
-      translateSurfReason('surfed_trending_douyin', 'en'),
     ]
     for (const sample of enSamples) {
       expect(sample).not.toContain('—')
@@ -565,12 +555,10 @@ describe('Surf contract parity, bridge arity, CSS token purity & EN em-dash hygi
       t: zhT,
     })
     expect(zhControls.skipReason).toBeNull()
-    expect(/[\u3400-\u9fff]/u.test(translateSurfReason('surfed_trending_douyin', 'zh'))).toBe(true)
-    expect(/[\u3400-\u9fff]/u.test(translateSurfReason('surfed_trending_douyin', 'en'))).toBe(false)
-    expect(translateSurfReason('surfed_trending_douyin', 'zh')).not.toContain('surfed_trending_douyin')
-    expect(translateSurfReason('surfed_trending_douyin', 'en')).not.toContain('surfed_trending_douyin')
-    expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('no_unseen_douyin_trend', 'zh'))).toBe(true)
-    expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('no_unseen_douyin_trend', 'en'))).toBe(false)
+    expect(translateSurfReason('daily_surf_token_budget_exhausted', 'zh')).not.toContain('daily_surf_token_budget_exhausted')
+    expect(translateSurfReason('daily_surf_token_budget_exhausted', 'en')).not.toContain('daily_surf_token_budget_exhausted')
+    expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('platform_risk_backoff_active', 'zh'))).toBe(true)
+    expect(/[\u3400-\u9fff]/u.test(translateQqErrorCode('platform_risk_backoff_active', 'en'))).toBe(false)
 
     // 2. Switching to ledger tab auto-refreshes peer profiles + Refresh button guards re-entry
     let dynamicPeers: QqPeerProfile[] = []

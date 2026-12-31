@@ -126,6 +126,7 @@ export function PresetPicker({
         {...side === undefined ? {} : { side }}
         {...maxVisibleRows === undefined ? {} : { maxVisibleRows }}
         portal
+        listClassName={css.menuList}
         {...classes.anchor === undefined ? {} : { className: classes.anchor }}
         anchor={(
           <>

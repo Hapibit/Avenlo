@@ -74,6 +74,10 @@ interface ManualWorkspaceSelection {
   readonly workspaceId: string
 }
 
+function displayWorkspaceTitle(title: string, t: Translator): string {
+  return title === 'default-workspace' ? t('workspaceDefaultName') : title
+}
+
 /**
  * Manage registered workspace indexes even when the current Session has never opened.
  * @param props - Settings runtime hooks, localized strings and workspace-scoped actions.
@@ -215,7 +219,7 @@ export function KnowledgeSettings({
           <details className={css.disclosure}>
             <summary>
               {t('workspaceScopeSectionTitle')}
-              {activeWorkspace !== undefined && <span className={css.fileCount}>{activeWorkspace.title}</span>}
+              {activeWorkspace !== undefined && <span className={css.fileCount}>{displayWorkspaceTitle(activeWorkspace.title, t)}</span>}
               {bindingState.kind === 'failed' && <StateDot state="error" size={8} />}
             </summary>
             <p className={css.callout}>{t('workspaceScopeSectionHint')}</p>
@@ -331,7 +335,7 @@ function WorkspacePickerCard({
 }): React.JSX.Element {
   const workspaceOptions: readonly SelectMenuOption[] = [
     { value: '', label: t('registeredWorkspaces') },
-    ...workspaces.map(item => ({ value: item.workspaceId, label: item.title })),
+    ...workspaces.map(item => ({ value: item.workspaceId, label: displayWorkspaceTitle(item.title, t) })),
   ]
   return (
     <section className={css.card} aria-label={t('registeredWorkspaces')}>
@@ -347,7 +351,7 @@ function WorkspacePickerCard({
           {workspaces.map(item => (
             <li key={item.workspaceId}>
               <button type="button" className={css.workspaceButton} onClick={() => { onSelectWorkspace(item.workspaceId) }}>
-                <span className={css.workspaceTitle}>{item.title}</span>
+                <span className={css.workspaceTitle}>{displayWorkspaceTitle(item.title, t)}</span>
                 <PathLabel path={item.path} className={css.workspacePath} />
               </button>
             </li>

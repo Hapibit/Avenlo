@@ -44,7 +44,7 @@ it('edits due time, toggles completion and deletes in the same shared owner', as
   }
   render(<PersonalTodos active t={t} actions={actions} />)
   await screen.findByText('练习')
-  fireEvent.click(screen.getByRole('button', { name: '编辑待办' }))
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }))
   fireEvent.change(screen.getByLabelText('待办内容'), { target: { value: '复习' } })
   fireEvent.change(screen.getByLabelText('截止时间'), { target: { value: '2030-01-02T12:30' } })
   fireEvent.click(screen.getByRole('button', { name: '保存待办' }))
@@ -53,7 +53,7 @@ it('edits due time, toggles completion and deletes in the same shared owner', as
   fireEvent.click(screen.getByRole('checkbox', { name: '复习' }))
   await waitFor(() =>{  expect(rows[0]?.done).toBe(true) })
   await waitFor(() =>{  expect(screen.getByRole('checkbox', { name: '复习' })).toHaveProperty('checked', true) })
-  fireEvent.click(screen.getByRole('button', { name: '删除待办' }))
+  fireEvent.click(screen.getByRole('button', { name: '删除' }))
   expect(actions.remove).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
   await screen.findByText('还没有待办')
@@ -78,7 +78,7 @@ it('retains an editing draft on stale conflict and refreshes its version only af
   const actions = { available: () => true, list: async () => [{ ...row }], add: async () => {}, update, remove: async () => {} }
   render(<PersonalTodos active t={t} actions={actions} />)
   await screen.findByText('初稿')
-  fireEvent.click(screen.getByRole('button', { name: '编辑待办' }))
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }))
   fireEvent.change(screen.getByLabelText('待办内容'), { target: { value: '我的草稿' } })
   row = { ...row, text: '另一窗口', updatedAt: 2 }
   fireEvent.click(screen.getByRole('button', { name: '保存待办' }))
@@ -100,7 +100,7 @@ it('does not reload the list when toggling edit mode and disables cancel while s
   render(<PersonalTodos active t={t} actions={actions} />)
   await screen.findByText('待办A')
   expect(list).toHaveBeenCalledTimes(1)
-  fireEvent.click(screen.getByRole('button', { name: '编辑待办' }))
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }))
   expect(list).toHaveBeenCalledTimes(1)
   fireEvent.change(screen.getByLabelText('待办内容'), { target: { value: '待办B' } })
   fireEvent.click(screen.getByRole('button', { name: '保存待办' }))

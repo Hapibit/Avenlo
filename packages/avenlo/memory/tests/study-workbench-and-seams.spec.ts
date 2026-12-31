@@ -286,14 +286,22 @@ describe('Personalized Learning Assistant Phase 1 seams & Study Workbench', () =
     expect(filteredResult.records[0]?.text).toContain('TCP 三次握手')
   })
 
-  it('S2: pre-step hook injects <study_review_due> only on study/review turns across gentle-scaffold, strict-socratic, and off', async () => {
+  it('S2: pre-step hook injects <study_review_due> in study presets and on explicit review cues in non-study sessions', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const t0 = Date.parse('2026-12-01T08:00:00.000Z')
     vi.setSystemTime(t0)
 
     const { ctx, agent, store, remote, lifetime } = await createStudyFixture()
-    let currentStudyMode: 'off' | 'gentle-scaffold' | 'strict-socratic' = 'gentle-scaffold'
-    ctx.provide('avenloCompanion' as never, { studyMode: () => currentStudyMode } as never)
+    const presetAgents = new Map<string, Agent>()
+    for (const preset of ['study-scaffold', 'study-socratic', 'super-agent', 'standard', 'chat'] as const) {
+      const handle = await ctx.agents.create({
+        sessionId: SessionId(`study-seams-${preset}`),
+        agentOptions: { provider: 'mock', model: 'mock' },
+        meta: { agentPreset: preset },
+      })
+      disposers.push(() => handle.dispose())
+      presetAgents.set(preset, handle.agent)
+    }
 
     await remote.recordExplainReaction(agent, {
       kind: 'confused',
@@ -336,7 +344,7 @@ describe('Personalized Learning Assistant Phase 1 seams & Study Workbench', () =
       trackInFlight: task => task,
     })
 
-    // Pure engineering and ambiguous turns must NEVER inject <study_review_due> in gentle-scaffold OR strict-socratic
+    // Pure engineering and ambiguous turns must NEVER inject <study_review_due> in any preset
     const nonStudyTurns = [
       '帮我拆一下函数',
       'fix this race condition',
@@ -344,30 +352,58 @@ describe('Personalized Learning Assistant Phase 1 seams & Study Workbench', () =
       '帮我修一下这个 TypeScript API 构建报错',
       '今天天气不错，顺便聊聊周末安排',
     ]
-    for (const mode of ['gentle-scaffold', 'strict-socratic'] as const) {
-      currentStudyMode = mode
+    for (const preset of ['study-scaffold', 'study-socratic', 'super-agent', 'standard', 'chat'] as const) {
+      const target = presetAgents.get(preset)!
       for (const prompt of nonStudyTurns) {
         capturedTexts = []
-        agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
-        await agent.whenIdle()
-        expect(capturedTexts.some(text => text.includes('<study_review_due>')), `${mode}: ${prompt}`).toBe(false)
+        target.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
+        await target.whenIdle()
+        expect(capturedTexts.some(text => text.includes('<study_review_due>')), `${preset}: ${prompt}`).toBe(false)
       }
     }
 
-    // off mode always suppresses <study_review_due>, even with explicit review keywords
-    currentStudyMode = 'off'
-    capturedTexts = []
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: '先帮我复习一下这个项目的 SQL mistake' }], source: { kind: 'user' } }))
-    await agent.whenIdle()
-    expect(capturedTexts.some(text => text.includes('<study_review_due>'))).toBe(false)
+    // Engineering/everyday prompts containing bare "review", "study", "mistake", or "薄弱环节"
+    // must NEVER trigger <study_review_due> in ordinary non-study presets.
+    const falsePositiveEngineeringTurns = [
+      'please review this PR',
+      'write a short case study for our architecture doc',
+      'did I make a mistake in this regex?',
+      '帮我排查这个服务的薄弱环节',
+    ]
+    for (const preset of ['super-agent', 'standard', 'chat'] as const) {
+      const target = presetAgents.get(preset)!
+      for (const prompt of falsePositiveEngineeringTurns) {
+        capturedTexts = []
+        target.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
+        await target.whenIdle()
+        expect(capturedTexts.some(text => text.includes('<study_review_due>')), `no false-positive ${preset}: ${prompt}`).toBe(false)
+      }
+    }
 
-    // Genuine study/review turns DO inject <study_review_due> in both gentle-scaffold and strict-socratic
-    for (const mode of ['gentle-scaffold', 'strict-socratic'] as const) {
-      currentStudyMode = mode
+    // Explicit review/quiz requests DO inject <study_review_due> across both study and non-study presets
+    for (const preset of ['super-agent', 'standard', 'chat', 'study-scaffold', 'study-socratic'] as const) {
+      const target = presetAgents.get(preset)!
       capturedTexts = []
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: '先帮我复习一下这个项目的 SQL mistake' }], source: { kind: 'user' } }))
-      await agent.whenIdle()
-      expect(capturedTexts.some(text => text.includes('<study_review_due>') && text.includes('先验与似然混淆')), mode).toBe(true)
+      target.followup(createUserMessage({ content: [{ type: 'text', text: '先帮我复习一下这个项目的 SQL mistake' }], source: { kind: 'user' } }))
+      await target.whenIdle()
+      expect(capturedTexts.some(text => text.includes('<study_review_due>') && text.includes('先验与似然混淆')), preset).toBe(true)
+    }
+
+    // Implicit study-domain questions (no explicit review keyword) inject only inside dedicated study presets
+    const implicitStudyTurn = '帮我理解概率论里的条件概率公式'
+    for (const preset of ['super-agent', 'standard', 'chat'] as const) {
+      const target = presetAgents.get(preset)!
+      capturedTexts = []
+      target.followup(createUserMessage({ content: [{ type: 'text', text: implicitStudyTurn }], source: { kind: 'user' } }))
+      await target.whenIdle()
+      expect(capturedTexts.some(text => text.includes('<study_review_due>')), `implicit non-study ${preset}`).toBe(false)
+    }
+    for (const preset of ['study-scaffold', 'study-socratic'] as const) {
+      const target = presetAgents.get(preset)!
+      capturedTexts = []
+      target.followup(createUserMessage({ content: [{ type: 'text', text: implicitStudyTurn }], source: { kind: 'user' } }))
+      await target.whenIdle()
+      expect(capturedTexts.some(text => text.includes('<study_review_due>')), `implicit study ${preset}`).toBe(true)
     }
   })
 

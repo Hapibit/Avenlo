@@ -153,23 +153,6 @@
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.quickCreateForm { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
-
-.quickCreateInput {
-  box-sizing: border-box;
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 18px;
-}
-
 .readinessPill {
   display: inline-flex;
   align-items: center;
@@ -474,7 +457,6 @@
 .syncBtn:focus-visible,
 .uploadBtn:focus-visible,
 .quickNavBtn:focus-visible,
-.quickCreateInput:focus-visible,
 .closeBtn:focus-visible,
 .compactFiltersSummary:focus-visible,
 .recentQueryPill:focus-visible,
@@ -513,17 +495,18 @@
   max-height: calc(100vh - 48px);
   margin: auto;
   padding: 0;
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  border: 0;
   border-radius: var(--dsw-radius-xl, var(--dsw-radius-lg));
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-shadow-popover, 0 18px 40px color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent));
+  box-shadow: var(--dsw-elevation-prominent);
   overflow: hidden;
   overscroll-behavior: contain;
 }
 
 .citationDialog::backdrop {
-  background: var(--dsw-alias-bg-mask);
+  background: var(--dsw-alias-bg-mask-3);
+  overscroll-behavior: contain;
 }
 
 .citationBody {
@@ -584,7 +567,7 @@
   padding: 12px 14px;
   border-radius: var(--dsw-radius-lg);
   border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-0);
+  background: var(--dsw-alias-bg-layer-2);
   font-family: inherit;
   font-size: 13px;
   line-height: 1.65;
@@ -608,32 +591,11 @@
   .uploadBtn:active:not(:disabled) { transform: none; }
 }
 /* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
-.popoverExpanded {
-  width: min(360px, calc(100vw - 24px));
-  max-width: min(360px, calc(100vw - 24px));
-}
-
 .searchSection {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 8px;
-}
-
-.searchToggleBtn {
-  align-self: flex-start;
-}
-
-.primaryActions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.primaryActionBtn {
-  flex: 1 1 0;
-  min-width: 0;
 }
 
 .virtualScroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; margin-top: 4px; }

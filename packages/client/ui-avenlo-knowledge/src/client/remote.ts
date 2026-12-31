@@ -20,12 +20,26 @@ import type {
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
-import type { EmbeddingSettingsState } from './embedding-settings.ts'
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { EmbeddingSettingsState, KnowledgeProfileConfig } from './embedding-settings.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
 import type { RerankSettingsState } from './rerank-settings.ts'
 import type { UploadWorkspaceFile } from './workspace-upload.ts'
-import type { RagflowActions } from './RagflowSettings.tsx'
 import type { PrefillKnowledgeDraft, RenderKnowledgeOriginal } from './KnowledgeCitations.tsx'
+
+interface RagflowConnection {
+  readonly active: boolean
+  readonly endpoint: string
+  readonly keyConfigured: boolean
+}
+
+/** Owner operations available for optional external knowledge base settings. Credentials have no readback action. */
+export interface RagflowActions {
+  readonly profile: ConfigForm<KnowledgeProfileConfig>
+  readonly connection: (signal?: AbortSignal) => Promise<RagflowConnection>
+  readonly setKey: (endpoint: string, key: string, signal?: AbortSignal) => Promise<boolean>
+  readonly create: (workspaceId: string, signal?: AbortSignal) => Promise<string>
+}
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {

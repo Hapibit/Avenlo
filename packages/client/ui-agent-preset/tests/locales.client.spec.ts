@@ -10,6 +10,8 @@ describe('preset display copy', () => {
     ['standard', 'presetStandardName', 'presetStandardDescription'],
     ['chat', 'presetChatName', 'presetChatDescription'],
     ['super-agent', 'presetSuperAgentName', 'presetSuperAgentDescription'],
+    ['study-scaffold', 'presetStudyScaffoldName', 'presetStudyScaffoldDescription'],
+    ['study-socratic', 'presetStudySocraticName', 'presetStudySocraticDescription'],
     ['ptc', 'presetPtcName', 'presetPtcDescription'],
     ['minimal', 'presetMinimalName', 'presetMinimalDescription'],
     ['cordis', 'presetCordisName', 'presetCordisDescription'],
@@ -22,6 +24,13 @@ describe('preset display copy', () => {
       .toEqual({ name: zh[nameKey], description: zh[descriptionKey] })
     expect(presetDisplayText(preset, translate(ja)))
       .toEqual({ name: ja[nameKey], description: ja[descriptionKey] })
+  })
+
+  it('uses exact Chinese and English display names for both study presets', () => {
+    expect(presetDisplayText({ id: 'study-scaffold' }, translate(zh)).name).toBe('引导伴学模式')
+    expect(presetDisplayText({ id: 'study-socratic' }, translate(zh)).name).toBe('苏格拉底模式')
+    expect(presetDisplayText({ id: 'study-scaffold' }, translate(en)).name).toBe('Guided Study mode')
+    expect(presetDisplayText({ id: 'study-socratic' }, translate(en)).name).toBe('Socratic Study mode')
   })
 
   it('keeps declared metadata untranslated for named and unknown presets', () => {

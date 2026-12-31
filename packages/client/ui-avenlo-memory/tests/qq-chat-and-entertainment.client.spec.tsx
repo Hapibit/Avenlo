@@ -527,13 +527,33 @@ describe('QqChatPanel interactions & UX guards', () => {
     await waitFor(() => { expect(screen.getByText(chatT.gatewayDisconnectedBanner)).toBeTruthy() })
 
     const input2 = screen.getByRole('textbox', { name: chatT.composerLabel })
-    fireEvent.change(input2, { target: { value: '掉线测试' } })
+    expect(input2).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: chatT.sendButton })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: chatT.syncButton })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: chatT.testPushButton })).toHaveProperty('disabled', true)
+    cleanup()
+
+    // Even when UI thinks it is connected, a transient gateway disconnect error preserves user text.
+    const transientErrorRemote = makeRemote(
+      {
+        sendManualMessage: vi.fn(async () => ({
+          ok: false as const,
+          code: 'UNAVAILABLE' as const,
+          message: 'QQ gateway is not connected.',
+        })),
+      },
+      { overview: { gatewayStatus: 'connected' }, isLogin: true },
+    )
+    render(<QqCompanionPane remote={transientErrorRemote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByRole('tab', { name: chatT.tabChat })).toBeTruthy() })
+    fireEvent.click(screen.getByRole('tab', { name: chatT.tabChat }))
+    const input3 = await screen.findByRole('textbox', { name: chatT.composerLabel })
+    fireEvent.change(input3, { target: { value: '掉线测试' } })
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: chatT.sendButton }))
     })
     expect(screen.getByRole('alert').textContent).toContain('QQ 网关未连接')
-    // User text is preserved on failed send so they do not lose their message.
-    expect(input2).toHaveProperty('value', '掉线测试')
+    expect(input3).toHaveProperty('value', '掉线测试')
   })
 
   it('updates contact trust via select and renders delivered vs skipped pushTestNudge feedback', async () => {
@@ -790,7 +810,7 @@ describe('QqBehaviorSection auto-reply, group mode & entertainment settings', ()
     const autoReplySwitch = screen.getByRole('switch', { name: behT.autoReplyCheck })
     const strangerSwitch = screen.getByRole('switch', { name: behT.allowStrangerPrivateCheck })
     const pokeSwitch = screen.getByRole('switch', { name: behT.pokeBackCheck })
-    expect(screen.queryByRole('switch', { name: behT.biliShareToOwnerCheck })).toBeNull()
+    expect('biliShareToOwnerCheck' in behT).toBe(false)
     const humanizeSwitch = screen.getByRole('switch', { name: behT.bubbleHumanizeCheck })
     const mentionRadio = screen.getByRole('radio', { name: behT.groupReplyModeChoice('mention') })
 

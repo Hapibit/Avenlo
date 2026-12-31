@@ -1181,10 +1181,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       })
       expect(container.textContent).toContain(zh.ocrSettingsTitle)
       expect(container.textContent).toContain(zh.ocrSettingsUnconfigured)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
-      expect(container.textContent).not.toContain(zh.ragflowEndpoint)
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
 
       await act(async () => { root?.render(<Harness list={registered} />) })
       await vi.waitFor(() => {
@@ -1193,10 +1192,9 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       expect(container.querySelector('#knowledge-ocr-runtime-directory')).not.toBeNull()
       expect(container.textContent).toContain(zh.ocrSettingsTitle)
       expect(container.textContent).toContain(zh.ocrSettingsUnconfigured)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
-      expect(container.textContent).not.toContain(zh.ragflowEndpoint)
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
     } finally {
       ocr.dispose()
     }

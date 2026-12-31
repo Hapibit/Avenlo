@@ -703,7 +703,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed) return
     if (agent.session.header.origin === 'subagent') return
     const agentPreset = agent.session.header.agentPreset ?? 'standard'
-    if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
+    if (agentPreset !== 'chat' && agentPreset !== 'super-agent' && agentPreset !== 'study-scaffold' && agentPreset !== 'study-socratic') return
     if (installedHangupTools.has(agent)) return
     const dispose = registerVoiceHangupTool({
       agent,

@@ -152,14 +152,17 @@
   flex-direction: column;
   gap: 14px;
   width: 204px;
-  padding: 20px 10px 14px;
+  padding: 0 10px 14px;
   box-sizing: border-box;
   background: var(--dsw-alias-settings-nav-fill);
   border-right: 0.5px solid var(--dsw-alias-border-l2);
 }
 
-/* Title row: crisp 15/500 tracking aligned with section labels. */
+/* Title row: vertically centered inside 48px to match the right header bar. */
 .navTitle {
+  display: flex;
+  align-items: center;
+  height: 48px;
   padding: 0 10px;
   font-size: 15px;
   line-height: 22px;
@@ -368,6 +371,8 @@
     grid-row: 1;
     grid-column: 1;
     min-width: 0;
+    height: auto;
+    min-height: 40px;
     padding: 8px 8px 4px 14px;
     line-height: 40px;
     overflow: hidden;
@@ -383,14 +388,14 @@
     align-items: center;
     gap: 6px;
     margin: 0;
-    padding: 4px 40px 10px 14px;
+    padding: 4px 48px 10px 14px;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
-    scroll-padding-inline: 14px 40px;
+    scroll-padding-inline: 14px 48px;
     -webkit-overflow-scrolling: touch;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent 100%);
   }
 
   .navList::-webkit-scrollbar {
@@ -441,11 +446,7 @@
   }
 
   .actions {
-    margin-left: 0;
-    height: 40px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
+    display: none;
   }
 
   .actions button {
@@ -466,8 +467,11 @@
     background: var(--dsw-alias-settings-canvas-fill);
     scroll-padding-top: 16px;
     scrollbar-gutter: auto;
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 28px), transparent 100%);
-    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 28px), transparent 100%);
+    scrollbar-width: none;
+  }
+
+  .options::-webkit-scrollbar {
+    display: none;
   }
 }
 
@@ -506,9 +510,9 @@
   margin: 0 0 18px;
   padding: 3px;
   box-sizing: border-box;
-  border: 0.5px solid var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-2);
+  background: var(--dsw-alias-settings-well-fill);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -552,7 +556,8 @@
 }
 
 .subTabActive {
-  background: var(--dsw-specific-sidebar-nav-item-active);
+  background: var(--dsw-alias-settings-segment-active);
+  box-shadow: var(--dsw-elevation-soft);
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
 }
@@ -569,8 +574,10 @@
   }
 
   .subTab {
+    flex: 1 1 0;
+    min-width: 0;
     min-height: 40px;
-    padding: 0 12px;
+    padding: 0 8px;
   }
 }
 

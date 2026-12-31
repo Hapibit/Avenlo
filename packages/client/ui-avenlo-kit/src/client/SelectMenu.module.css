@@ -19,29 +19,28 @@
 }
 
 :where(.wrap) .trigger {
+  --dsh-button-outline-color: var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
   justify-content: space-between;
   gap: 8px;
   width: 100%;
   min-width: 0;
   padding: 0 11px;
   background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
-  box-shadow: none;
   font-weight: 400;
   text-align: left;
 }
 
 @media (hover: hover) and (pointer: fine) {
   :where(.wrap) .trigger:hover:not(:disabled) {
-    border-color: var(--dsw-alias-border-l4);
+    --dsh-button-outline-color: var(--dsw-alias-border-l4);
     background: var(--dsw-alias-interactive-bg-hover);
-    box-shadow: none;
   }
 }
 
 :where(.wrap) .trigger:disabled {
+  --dsh-button-outline-color: var(--dsw-alias-border-l1);
   color: var(--dsw-alias-label-tertiary);
   background: var(--dsw-alias-bg-layer-2);
-  box-shadow: none;
   opacity: 0.65;
 }
 

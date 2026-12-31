@@ -13,7 +13,7 @@ export function LiveSettingsConnectionShell(props: {
 }) {
   const { configured, dirty, loading, title, keyBadgeText, keyBadgePositive, children } = props
   const badge = keyBadgeText.length > 0 ? (
-    <span className={css.badge} data-tone={keyBadgePositive ? 'success' : 'neutral'} role="status">
+    <span className={css.badge} data-tone={keyBadgePositive && !configured ? 'success' : 'neutral'} role="status">
       {keyBadgeText}
     </span>
   ) : null

@@ -17,6 +17,7 @@ import {
   matchesStudySearch,
   resolveRetentionBand,
   retentionBandKey,
+  studyKindKey,
   type StudyDeckTab,
 } from './study-helpers.ts'
 import type { StudyWorkbenchKey, StudyWorkbenchTranslate } from './study-locales.ts'
@@ -165,6 +166,7 @@ export function StudyConceptDeck({
               <div className={css.deckRowMain}>
                 <div className={css.deckRowTop}>
                   <span className={css.topicName}>{item.topic}</span>
+                  <span className={css.kindInline}>{t(studyKindKey(item.kind))}</span>
                   <span className={css.masteryBadge} data-band={band}>
                     {t(retentionBandKey(band))}
                   </span>
@@ -372,6 +374,7 @@ export function StudyConceptDeck({
           <input
             type="search"
             className={css.searchInput}
+            data-has-value={trimmedQuery.length > 0 ? 'true' : undefined}
             value={searchQuery}
             aria-label={t('searchPlaceholder')}
             placeholder={t('searchPlaceholder')}

@@ -4,6 +4,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { isAvenloStudyPreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import { SessionId, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { MemoryHost } from './approval.ts'
@@ -598,7 +599,7 @@ export async function registerMemoryTurnLifecycle(params: RegisterTurnLifecycleP
         scheduleInitialWarmupOnce()
         const preset = agent.session.header.agentPreset ?? 'standard'
         const registerAllTools = preset === 'chat'
-        const registerExperience = registerAllTools || preset === 'super-agent' || preset === 'standard'
+        const registerExperience = registerAllTools || preset === 'super-agent' || preset === 'standard' || isAvenloStudyPreset(preset)
         const disposeMemory = registerMemoryTools(agent, store, host, lifetimeSignal, observe, {
           toolFilter: registerAllTools ? 'all' : 'core',
           getRecallStrategy, readBailianKey,

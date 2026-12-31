@@ -56,8 +56,30 @@ const TODO_ESTIMATED_ROW_HEIGHT = 48
 const TODO_VIRTUAL_OVERSCAN = 8
 const TODO_INITIAL_VIEWPORT_HEIGHT = 600
 
+const TODO_DUE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+
+const TODO_DUE_WITH_YEAR_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+
+function formatTodoDue(dueAt: number, nowMs: number): string {
+  const target = new Date(dueAt)
+  return target.getFullYear() === new Date(nowMs).getFullYear()
+    ? TODO_DUE_FORMATTER.format(target)
+    : TODO_DUE_WITH_YEAR_FORMATTER.format(target)
+}
+
 const TodoRow = memo(function TodoRow({
-  item, t, busy, editing, overdue, confirmingDelete, virtualTop, virtualIndex, measureElement,
+  item, t, busy, editing, overdue, nowMs, confirmingDelete, virtualTop, virtualIndex, measureElement,
   onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove,
 }: {
   item: PersonalTodo
@@ -65,6 +87,7 @@ const TodoRow = memo(function TodoRow({
   busy: boolean
   editing: boolean
   overdue: boolean
+  nowMs: number
   confirmingDelete: boolean
   virtualTop?: number | undefined
   virtualIndex?: number | undefined
@@ -86,7 +109,7 @@ const TodoRow = memo(function TodoRow({
     [virtualTop],
   )
   const dueAt = item.dueAt
-  const due = dueAt === null ? null : new Date(dueAt).toLocaleString()
+  const due = dueAt === null ? null : formatTodoDue(dueAt, nowMs)
   const dueLabel = t('todoDue')
   const dueText = due === null ? null : (/[\u4e00-\u9fff]/.test(dueLabel) ? `${dueLabel}：${due}` : `${dueLabel}: ${due}`)
   return <li
@@ -382,6 +405,7 @@ export function PersonalTodos({ active, locale = 'zh', t, actions, refreshKey, s
       busy={rowBusy}
       editing={editing === item.id}
       overdue={!item.done && item.dueAt !== null && item.dueAt < nowMs}
+      nowMs={nowMs}
       confirmingDelete={confirmDeleteId === item.id}
       virtualTop={virtualTop}
       virtualIndex={virtualIndex}

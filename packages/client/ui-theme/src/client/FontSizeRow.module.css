@@ -48,20 +48,11 @@
   border: 0.5px solid var(--dsw-alias-settings-input-stroke, var(--dsw-alias-border-l3));
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
-  box-shadow:
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.72),
-    0 1px 2px rgba(0, 0, 0, 0.045);
+  box-shadow: none;
   overflow: hidden;
   transition:
     border-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out),
-    box-shadow var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
-}
-
-:global(body[data-ds-dark-theme]) .control {
-  box-shadow:
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.06),
-    0 1px 2px rgba(0, 0, 0, 0.28);
+    background-color var(--dsw-duration-fast, 150ms) var(--dsw-ease-tactile, ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -208,16 +199,17 @@
 
   .control {
     align-self: flex-start;
-    height: 40px;
+    height: 44px;
   }
 
   .stepBtn {
-    width: 38px;
-    height: 38px;
+    width: 40px;
+    height: 40px;
   }
 
   .expander {
-    width: 38px;
+    width: 40px;
+    min-height: 40px;
   }
 }
 

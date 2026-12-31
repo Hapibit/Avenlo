@@ -280,7 +280,7 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, t, activeId, onSel
                       className={clsx(css.subTab, selected && css.subTabActive)}
                       onClick={() => { onSelect(section.id) }}
                     >
-                      {section.label}
+                      {section.id === 'general' && activeGroup.id === 'general' ? t('general.subTab') : section.label}
                     </button>
                   )
                 })}

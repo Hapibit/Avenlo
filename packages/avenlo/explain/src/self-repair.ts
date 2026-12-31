@@ -439,7 +439,7 @@ export function installExplainSelfRepair(ctx: Context, lifetime?: AbortSignal): 
     if (lifetime?.aborted === true || signal.aborted) return
     if (agent.session.header.origin === 'subagent') return
     const preset = agent.session.header.agentPreset ?? 'standard'
-    if (preset !== 'chat' && preset !== 'super-agent') return
+    if (preset !== 'chat' && preset !== 'super-agent' && preset !== 'study-scaffold' && preset !== 'study-socratic') return
     const agents = ctx.get('agents')
     if (agents !== undefined && agents.get(agent.id) !== agent) return
     if (isPlanModeRestricted(ctx, agent)) return

@@ -84,11 +84,11 @@ export const Config: z<Config> = z.object({
 /** Cordis plugin name. */
 export const name = 'avenlo-explain'
 
-/** Static creation-time `agentPreset` gate: only non-subagent `chat` or `super-agent` preset root Agents receive explain tools. */
+/** Static creation-time `agentPreset` gate: only non-subagent `chat`, `super-agent`, or study preset root Agents receive explain tools. */
 function isExplainChatRootAgent(agent: Agent): boolean {
   if (agent.session.header.origin === 'subagent') return false
   const agentPreset = agent.session.header.agentPreset ?? 'standard'
-  return agentPreset === 'chat' || agentPreset === 'super-agent'
+  return agentPreset === 'chat' || agentPreset === 'super-agent' || agentPreset === 'study-scaffold' || agentPreset === 'study-socratic'
 }
 
 function mountOnMatchingAgents(

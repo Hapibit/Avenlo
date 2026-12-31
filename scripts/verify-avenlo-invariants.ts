@@ -110,6 +110,7 @@ import {
   findRemoteAuthViolationsFromAst,
   REMOTE_AUTH_EXEMPT_MARKER,
 } from './avenlo-gates/remote-auth.ts'
+import { findUiCraftHygieneViolations } from './avenlo-gates/ui-craft-hygiene.ts'
 import {
   findBundlePrivacyLockViolationsFromYaml,
   findBundleWiringViolations,
@@ -574,6 +575,7 @@ export function scanRepository(
       new Map(hostEntries.map(entry => [entry.file, entry.src])),
     ))
     violations.push(...findSkydiveDangerousBrowserUriViolations(dshRoot, hostAsts))
+    violations.push(...findUiCraftHygieneViolations(dshRoot))
   }
 
   const outerRoot = dshRoot

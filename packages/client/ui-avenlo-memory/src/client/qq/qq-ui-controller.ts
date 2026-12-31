@@ -259,9 +259,13 @@ export function draftFromOverview(ov: QqCompanionUiOverview): QqSettingsDraft {
 /**
  * Validate a local QQ settings draft into locale-key error identifiers before enabling save or voice audition.
  * @param d - Candidate settings draft.
+ * @param baseline - Optional last-synced Host baseline used to reject user-typed masked QQ placeholders.
  * @returns Map of field keys to `QqFieldErrorKey` identifiers.
  */
-export function validateQqDraft(d: QqSettingsDraft): Record<string, QqFieldErrorKey> {
+export function validateQqDraft(
+  d: QqSettingsDraft,
+  baseline?: QqSettingsDraft | null,
+): Record<string, QqFieldErrorKey> {
   const errs: Record<string, QqFieldErrorKey> = {}
   try {
     const u = new URL(d.wsUrl.trim())
@@ -269,12 +273,16 @@ export function validateQqDraft(d: QqSettingsDraft): Record<string, QqFieldError
   } catch {
     errs.wsUrl = 'qq.err.ws_invalid'
   }
-  const checkQq = (v: string): boolean => {
+  const checkQq = (v: string, baseValue?: string): boolean => {
     const s = v.trim()
-    return !s || isSecretMask(s) || s.includes('****') || /^(?:[1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})$/u.test(s)
+    if (!s) return true
+    if (isSecretMask(s) || s.includes('****')) {
+      return baseline === undefined ? true : s === (baseValue ?? '').trim()
+    }
+    return /^(?:[1-9]\d{4,18}|[A-Za-z0-9_-]{6,64})$/u.test(s)
   }
-  if (!checkQq(d.botQq)) errs.botQq = 'qq.err.bot_qq'
-  if (!checkQq(d.ownerQq)) errs.ownerQq = 'qq.err.owner_qq'
+  if (!checkQq(d.botQq, baseline?.botQq)) errs.botQq = 'qq.err.bot_qq'
+  if (!checkQq(d.ownerQq, baseline?.ownerQq)) errs.ownerQq = 'qq.err.owner_qq'
   const trimmedVoice = d.ttsVoiceId.trim()
   if (!trimmedVoice || trimmedVoice.length > 64) errs.ttsVoiceId = 'qq.err.voice_id'
   if (!Number.isFinite(d.ttsSpeechRate) || d.ttsSpeechRate < SPEECH_RATE_MIN || d.ttsSpeechRate > SPEECH_RATE_MAX) {
@@ -552,7 +560,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         overview: action.overview,
         baseline: form,
         draft: nextDraft,
-        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft, form) : {},
         conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
         notice: nextNotice,
         stickers: action.stickers,
@@ -575,7 +583,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         overview: action.overview,
         baseline: freshBase,
         draft: nextDraft,
-        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft, freshBase) : {},
         conflictRevision: null,
         notice: { kind: 'reloaded_baseline', revision: action.overview.revision },
       }
@@ -593,7 +601,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         overview: action.overview,
         baseline: form,
         draft: nextDraft,
-        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft, form) : {},
         conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
       }
     }
@@ -617,7 +625,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         overview: action.overview,
         baseline: form,
         draft: nextDraft,
-        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft) : {},
+        fieldErrors: preserveDraft && nextDraft !== null ? validateQqDraft(nextDraft, form) : {},
         conflictRevision: preserveDraft && isDraftDirty(form, nextDraft) ? state.conflictRevision : null,
       }
     }
@@ -698,7 +706,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
         overview: action.overview,
         baseline: form,
         draft: mergedDraft,
-        fieldErrors: hadDirtyDraft ? validateQqDraft(mergedDraft) : {},
+        fieldErrors: hadDirtyDraft ? validateQqDraft(mergedDraft, form) : {},
         conflictRevision: null,
         notice: { kind: 'saved' },
       }
@@ -726,7 +734,7 @@ export function reduceQqUiState(state: QqUiState, action: QqUiAction): QqUiState
     case 'PATCH_DRAFT': {
       if (!state.draft) return state
       const next = { ...state.draft, ...action.patch }
-      return { ...state, draft: next, fieldErrors: validateQqDraft(next), notice: null }
+      return { ...state, draft: next, fieldErrors: validateQqDraft(next, state.baseline), notice: null }
     }
     case 'DISCARD_DRAFT':
       return {

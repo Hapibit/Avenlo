@@ -54,12 +54,11 @@ import {
 import {
   LazyCompanionLifeHero,
   LazyCompanionLifestyle,
-  LazyCompanionPromises,
   LazyCompanionSettings,
   LazyMemoryHealthPanel,
   LazyMemoryHistoryTabPanel,
-  LazyPersonalTodos,
   LazyStudyReviewModal,
+  LazyTodosTabPanels,
 } from './memory-lazy-panels.tsx'
 import type { MemoryEntryActionsState } from './useMemoryEntryActions.ts'
 import type { MemoryBackupActionsState } from './useMemoryBackupActions.ts'
@@ -304,6 +303,17 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
   const handleOpenStudyWorkbench = useCallback(() => {
     capabilities.openStudyWorkbench?.()
   }, [capabilities])
+  const dueStudyCount = actions.dueStudyReviews.length
+  const showStudyReviewBanner = tab === 'current' && dueStudyCount > 0 && capabilities.hasRecordStudyReview
+  const nonDueWeakCount = (() => {
+    if (!showStudyReviewBanner || data === undefined) return 0
+    const dueIds = new Set(actions.dueStudyReviews.map(item => item.record.id))
+    return data.approved.filter(
+      record => record.domain === 'study'
+        && (record.mastery === 'weak' || record.mastery === 'reviewing')
+        && !dueIds.has(record.id),
+    ).length
+  })()
 
   return (
     <>
@@ -327,7 +337,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                     {!settingsOpen && companionDirty && <span className={css.unsavedMark} aria-hidden="true" />}
                   </Button>
                 )}
-                {owner && hasCompanion && (tab !== 'companion' || settingsOpen) && (
+                {owner && hasCompanion && tab === 'companion' && settingsOpen && (
                   <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} onClick={onOpenDiary}>
                     {t('viewDiary')}
                   </Button>
@@ -523,13 +533,17 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
             {...(capabilities.hasResolveConflictPair ? { onResolveConflict: actions.handleResolveConflict } : {})}
             onFilterTopic={filters.onJumpToSearch} />
         )}
-        {tab === 'current' && actions.dueStudyReviews.length > 0 && capabilities.hasRecordStudyReview && (
+        {showStudyReviewBanner && (
           <section className={css.studyReviewBanner} aria-label={t('studyReviewModalTitle')} data-avenlo-study-review-entry="">
             <div className={css.studyReviewBannerCopy}>
               <strong className={css.studyReviewBannerTitle}>
-                {t('studyReviewEntryBtn', { count: actions.dueStudyReviews.length })}
+                {t('studyReviewEntryBtn', { count: dueStudyCount })}
               </strong>
-              <span className={css.studyReviewBannerHint}>{t('studyReviewEntryHint')}</span>
+              <span className={css.studyReviewBannerHint}>
+                {nonDueWeakCount > 0
+                  ? t('studyReviewEntryWithMoreHint', { due: dueStudyCount, other: nonDueWeakCount })
+                  : t('studyReviewEntryHint')}
+              </span>
             </div>
             <Button size="sm" variant="primary" disabled={!ready} onClick={actions.handleOpenStudyReview}>
               {t('studyReviewStartBtn')}
@@ -622,6 +636,7 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
                 manual={manual}
                 pagination={pagination}
                 capabilities={capabilities}
+                secondaryManualCta={showStudyReviewBanner}
                 onClearFilters={filters.onClearFilters}
                 onTogglePendingUpdates={onTogglePendingUpdates}
               />
@@ -743,14 +758,26 @@ export function MemoryEntryPanelBody(props: MemoryEntryPanelBodyProps): React.JS
           <div hidden={tab !== 'todo'} role="tabpanel" id={`${tabId}-todo-panel`}
             aria-labelledby={`${tabId}-todo`} data-nav-dir={tab === 'todo' ? tabNavDir : undefined}>
             {(tab === 'todo' || visitedTabs.has('todo')) && (
-              <>
-                <LazyPersonalTodos active={tab === 'todo'} t={t} locale={activeLocale} refreshKey={revision}
-                  {...subscribeChanges === undefined ? {} : { subscribeChanges }}
-                  {...todoActions === undefined ? {} : { actions: todoActions }} />
-                <LazyCompanionPromises active={tab === 'todo'} useResource={useResource} t={t} locale={activeLocale} companionActions={companionActions}
-                  {...subscribeChanges === undefined ? {} : { subscribeChanges }}
-                  onPromisesChanged={onBumpRevision} onManagePromises={onOpenDiary} />
-              </>
+              <LazyTodosTabPanels
+                todosProps={{
+                  active: tab === 'todo',
+                  t,
+                  locale: activeLocale,
+                  refreshKey: revision,
+                  ...(subscribeChanges === undefined ? {} : { subscribeChanges }),
+                  ...(todoActions === undefined ? {} : { actions: todoActions }),
+                }}
+                promisesProps={{
+                  active: tab === 'todo',
+                  useResource,
+                  t,
+                  locale: activeLocale,
+                  companionActions,
+                  ...(subscribeChanges === undefined ? {} : { subscribeChanges }),
+                  onPromisesChanged: onBumpRevision,
+                  onManagePromises: onOpenDiary,
+                }}
+              />
             )}
           </div>
         )}

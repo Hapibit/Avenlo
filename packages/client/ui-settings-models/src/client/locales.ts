@@ -240,7 +240,7 @@ export const zh: { [Key in keyof typeof en]: string } = {
   sessionTitleModel: '标题总结模型',
   taskModelSummary: '为这项任务选择模型和推理等级。',
   taskModelHint: '辅助模型在「设置 → 模型」中指定。主模型跟随当前对话，推理等级按默认主模型预览。实际模型不支持所选等级时，任务会失败。',
-  auxiliaryHint: '后台总结、记忆整理与检索精排统一共用此辅助模型，绝不静默回退主模型，受每日共享预算硬顶保护。',
+  auxiliaryHint: '后台总结、记忆整理与检索精排共用此辅助模型，受每日预算上限保护，不会自动占用主模型。',
   auxiliaryAutomaticHint: '按配置顺序选择第一个可用的辅助模型；若都不可用则跳过降级，绝不静默回退主模型。',
   timelinePrivacy: '时间线可能将对话历史发给其他提供方。',
   reviewPermission: '该模型可以批准具有完全访问权限的工具调用。',

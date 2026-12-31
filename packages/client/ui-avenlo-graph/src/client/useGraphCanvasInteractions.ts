@@ -133,24 +133,37 @@ export function useGraphCanvasInteractions(
     const workspaceEl = workspaceRef.current
     const bannersEl = topBannersRef.current
     if (workspaceEl === null) return
-    if (topBannerCount === 0 || bannersEl === null) {
-      workspaceEl.style.removeProperty('--avenlo-inspector-top')
-      return
-    }
+    const toolbarEl = canvasRef.current?.querySelector('header') ?? null
     const syncInspectorTop = (): void => {
-      const height = Math.ceil(bannersEl.getBoundingClientRect().height)
-      if (height > 0) {
-        workspaceEl.style.setProperty('--avenlo-inspector-top', `${String(52 + height + 8)}px`)
+      let baseTop = 54
+      if (toolbarEl !== null) {
+        const toolbarRect = toolbarEl.getBoundingClientRect()
+        const workspaceRect = workspaceEl.getBoundingClientRect()
+        if (toolbarRect.height > 0) {
+          baseTop = Math.max(54, Math.ceil(toolbarRect.bottom - workspaceRect.top) + 4)
+        }
+      }
+      const bannerHeight = topBannerCount > 0 && bannersEl !== null
+        ? Math.ceil(bannersEl.getBoundingClientRect().height)
+        : 0
+      if (bannerHeight > 0) {
+        workspaceEl.style.setProperty('--avenlo-inspector-top', `${String(baseTop + bannerHeight + 8)}px`)
+      } else if (toolbarEl !== null && toolbarEl.getBoundingClientRect().height > 0) {
+        workspaceEl.style.setProperty('--avenlo-inspector-top', `${String(baseTop)}px`)
+      } else {
+        workspaceEl.style.removeProperty('--avenlo-inspector-top')
       }
     }
     syncInspectorTop()
     if (typeof ResizeObserver === 'function') {
       const observer = new ResizeObserver(() => { syncInspectorTop() })
-      observer.observe(bannersEl)
+      if (bannersEl !== null) observer.observe(bannersEl)
+      if (toolbarEl !== null) observer.observe(toolbarEl)
+      observer.observe(workspaceEl)
       return () => { observer.disconnect() }
     }
     return undefined
-  }, [topBannerCount, topBannersRef, workspaceRef])
+  }, [canvasRef, topBannerCount, topBannersRef, workspaceRef])
 
   useEffect(() => {
     const root = shellRef.current

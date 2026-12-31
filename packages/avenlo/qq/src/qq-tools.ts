@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { isAvenloCompanionCapablePreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import { MAX_MANUAL_TEXT_CHARS, type QqChatService } from './qq-chat-service.ts'
 import { isRecord } from './qq-shared-utils.ts'
 import { QQ_ID_RE, sliceUtf16Safe, type LoggerLike, type QqGatewayStatus } from './types.ts'
@@ -665,7 +666,7 @@ function registerToolPairOnAgent(
 }
 
 function isQqDesktopToolsEnabledPreset(agentPreset: string | undefined): boolean {
-  return agentPreset === 'chat' || agentPreset === 'super-agent'
+  return isAvenloCompanionCapablePreset(agentPreset)
 }
 
 /**

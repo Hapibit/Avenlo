@@ -87,7 +87,7 @@ describe('settings theme tokens and controls', () => {
     expect(platformCss).toContain('radial-gradient(')
   })
 
-  it('keeps AppearanceRow three wrapping cubes with a blue-rim selected tint', () => {
+  it('keeps AppearanceRow three wrapping cubes with a single selected HIG border', () => {
     const rules = parseRules(withoutMedia(appearanceCss))
     const cubeRow = new Map(rules
       .filter(rule => rule.selectors.includes('.cubeRow'))
@@ -105,10 +105,11 @@ describe('settings theme tokens and controls', () => {
     const selected = new Map(rules
       .filter(rule => rule.selectors.includes('.selected'))
       .flatMap(rule => rule.declarations))
-    expect(selected.get('background')).toBe('var(--avenlo-gradient-primary-soft, var(--dsw-alias-state-business-tertiary))')
-    expect(selected.get('border-color')).toBe('var(--dsw-alias-state-business-primary)')
-    expect(selected.get('color')).toBe('var(--dsw-alias-link)')
-    expect(selected.get('font-weight')).toBe('600')
+    expect(selected.get('background')).toBe('var(--dsw-alias-settings-card-fill)')
+    expect(selected.get('border')).toBe('1px solid var(--dsw-alias-state-business-primary)')
+    expect(selected.get('box-shadow')).toBe('none')
+    expect(selected.get('color')).toBe('var(--dsw-alias-state-business-primary)')
+    expect(selected.get('font-weight')).toBe('500')
 
     const narrow = atRuleBlock(appearanceCss, '@media (max-width: 688px)')
     expect(narrow).toBeDefined()
@@ -162,9 +163,10 @@ describe('settings theme tokens and controls', () => {
       .filter(rule => rule.selectors.includes('.expander'))
       .flatMap(rule => rule.declarations))
     expect(narrowRow.get('flex-direction')).toBe('column')
-    expect(narrowControl.get('height')).toBe('40px')
-    expect(narrowStep.get('width')).toBe('38px')
-    expect(narrowStep.get('height')).toBe('38px')
-    expect(narrowExpander.get('width')).toBe('38px')
+    expect(narrowControl.get('height')).toBe('44px')
+    expect(narrowStep.get('width')).toBe('40px')
+    expect(narrowStep.get('height')).toBe('40px')
+    expect(narrowExpander.get('width')).toBe('40px')
+    expect(narrowExpander.get('min-height')).toBe('40px')
   })
 })

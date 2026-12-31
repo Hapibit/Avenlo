@@ -148,17 +148,20 @@ function toPosixRel(rootReal: string, targetReal: string): string {
   return (targetReal.length >= prefix.length ? targetReal.slice(prefix.length) : targetReal).split(sep).join('/')
 }
 
+const isBatchEnabledPreset = (preset: string | undefined): boolean =>
+  preset === 'chat' || preset === 'super-agent' || preset === 'study-scaffold' || preset === 'study-socratic'
+
 /**
  * Determine whether an Agent should receive the read-only harness batch tools.
- * Mounted on `chat` and `super-agent` root Agents AND their subagents (including inherited preset),
- * while staying isolated from `standard` and `minimal` presets.
+ * Mounted on `chat`, `super-agent`, `study-scaffold`, and `study-socratic` root Agents AND their
+ * subagents (including inherited preset), while staying isolated from `standard` and `minimal` presets.
  * @param agent - Candidate Agent instance to evaluate.
  * @param agents - Optional live agent registry used to walk parent sessions when a subagent omits `agentPreset`.
  * @returns `true` when the agent should mount the read-only batch exploration tools.
  */
 export function isHarnessBatchEligibleAgent(agent: Agent, agents?: Pick<AgentRegistry, 'get'>): boolean {
   const { agentPreset, origin, parentSession } = agent.session.header
-  if (agentPreset === 'chat' || agentPreset === 'super-agent') return true
+  if (isBatchEnabledPreset(agentPreset)) return true
   if (agentPreset !== undefined || origin !== 'subagent' || agents === undefined) return false
 
   let cur = parentSession
@@ -170,7 +173,7 @@ export function isHarnessBatchEligibleAgent(agent: Agent, agents?: Pick<AgentReg
     const parent = agents.get(cur)
     if (parent === undefined) break
     const p = parent.session.header.agentPreset
-    if (p === 'chat' || p === 'super-agent') return true
+    if (isBatchEnabledPreset(p)) return true
     if (p !== undefined) return false
     cur = parent.session.header.parentSession
   }

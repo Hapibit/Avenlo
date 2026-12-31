@@ -5,12 +5,12 @@
   --edge: min(145px, 50vw);
   --center: clamp(var(--edge), calc(50vw + var(--dx, 0px)), calc(100vw - var(--edge)));
   position: fixed;
-  z-index: 950;
+  z-index: var(--dsw-z-floating, 950);
   top: 8px;
   left: 50%;
   transform: translate3d(
     calc(var(--center) - 50vw - 50%),
-    clamp(0px, var(--dy, 0px), max(0px, calc(100vh - 116px))),
+    clamp(0px, var(--dy, 0px), var(--max-dy, max(0px, calc(100dvh - 116px)))),
     0
   );
   display: flex;
@@ -137,7 +137,7 @@
   padding: 0 7px;
   border-radius: 999px;
   corner-shape: round;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;

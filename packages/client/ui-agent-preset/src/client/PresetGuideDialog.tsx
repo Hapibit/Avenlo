@@ -1,8 +1,8 @@
 /** Read-only help stays local to Settings and never changes the selected preset. */
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, ReactNode } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { Button, IconCloseOutlineRegular, IconListPenOutlineRegular, MarkdownText, Modal, SegmentedTabs, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconCheckOutlineRegular, IconCloseOutlineRegular, IconCopyOutlineRegular, MarkdownText, Modal, SegmentedTabs, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { AgentPresetSettingsKey } from './locales.ts'
 import css from './PresetGuideDialog.module.css'
 
@@ -20,6 +20,8 @@ const guides = new Map<string, PresetGuide>([
   ['standard', { name: 'presetStandardName', intro: 'guideStandardIntro', explanation: 'guideStandardExplanation', usage: 'guideStandardUsage' }],
   ['chat', { name: 'presetChatName', intro: 'guideChatIntro', explanation: 'guideChatExplanation', usage: 'guideChatUsage' }],
   ['super-agent', { name: 'presetSuperAgentName', intro: 'guideSuperAgentIntro', explanation: 'guideSuperAgentExplanation', usage: 'guideSuperAgentUsage' }],
+  ['study-scaffold', { name: 'presetStudyScaffoldName', intro: 'guideStudyScaffoldIntro', explanation: 'guideStudyScaffoldExplanation', usage: 'guideStudyScaffoldUsage' }],
+  ['study-socratic', { name: 'presetStudySocraticName', intro: 'guideStudySocraticIntro', explanation: 'guideStudySocraticExplanation', usage: 'guideStudySocraticUsage' }],
   ['ptc', { name: 'presetPtcName', intro: 'guidePtcIntro', explanation: 'guidePtcExplanation', usage: 'guidePtcUsage' }],
   ['minimal', { name: 'presetMinimalName', intro: 'guideMinimalIntro', explanation: 'guideMinimalExplanation', usage: 'guideMinimalUsage' }],
   ['cordis', { name: 'presetCordisName', intro: 'guideCordisIntro', explanation: 'guideCordisExplanation', usage: 'guideCordisUsage' }],
@@ -54,6 +56,48 @@ export function trapPresetReaderTab(event: KeyboardEvent<HTMLDivElement>): void 
   }
 }
 
+/** One usage example section with a compact prompt copy action. */
+function GuideUsageExample({ title, body, labels, t }: {
+  title: string
+  body: string
+  labels: {
+    code: { copyLabel: string; copiedLabel: string; toolbarLabels: { codeLabel: string; wrapLabel: string; unwrapLabel: string } }
+    footnotes: string
+  }
+  t: TranslateNS<'settings.agentPreset'>
+}): ReactNode {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => {
+    if (timer.current !== undefined) window.clearTimeout(timer.current)
+  }, [])
+  const promptText = body.split('\n')
+    .filter(line => line.trimStart().startsWith('>'))
+    .map(line => line.trimStart().replace(/^>\s?/, ''))
+    .join('\n')
+    .trim()
+  const copyPrompt = useCallback((): void => {
+    void writeClipboard(promptText || body.trim()).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      if (timer.current !== undefined) window.clearTimeout(timer.current)
+      timer.current = window.setTimeout(() => { setCopied(false) }, 1500)
+    })
+  }, [body, promptText])
+  return (
+    <section className={css.guideExample}>
+      <div className={css.guideExampleHeader}>
+        <h3>{title}</h3>
+        <Button variant="outline" size="sm" className={css.guideCopyButton} onClick={copyPrompt}>
+          {copied ? <IconCheckOutlineRegular size={13} /> : <IconCopyOutlineRegular size={13} />}
+          {copied ? t('guideCopied') : t('guideCopy')}
+        </Button>
+      </div>
+      <MarkdownText text={body} labels={labels} />
+    </section>
+  )
+}
+
 /** Curated usage dictionaries contain only level-three example sections. */
 function GuideUsage({ text, t }: {
   text: string
@@ -66,18 +110,7 @@ function GuideUsage({ text, t }: {
   return text.split(/(?=^### )/m).map((section) => {
     const headingEnd = section.indexOf('\n')
     const title = section.slice(4, headingEnd)
-    return (
-      <section key={title} className={css.guideExample}>
-        <div className={css.guideExampleHeader}>
-          <h3>{title}</h3>
-          <Tag tone="neutral" className={css.guideExampleTag}>
-            <IconListPenOutlineRegular size={12} />
-            {t('guideExampleTask')}
-          </Tag>
-        </div>
-        <MarkdownText text={section.slice(headingEnd + 1)} labels={labels} />
-      </section>
-    )
+    return <GuideUsageExample key={title} title={title} body={section.slice(headingEnd + 1)} labels={labels} t={t} />
   })
 }
 
@@ -124,6 +157,7 @@ export function PresetGuideDialog({ guide, initialPage, t, onClose }: {
         </div>
         <SegmentedTabs<PresetGuidePage>
           className={css.guideTabs}
+          size="sm"
           label={t('guideSections')}
           value={page}
           onChange={setPage}

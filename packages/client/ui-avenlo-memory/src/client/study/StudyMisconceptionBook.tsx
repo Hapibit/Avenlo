@@ -118,20 +118,15 @@ export function StudyMisconceptionBook({
                         <span className={css.masteryBadge} data-band={band}>
                           {t(retentionBandKey(band))}
                         </span>
-                        <span className={css.mutedInline}>
+                        <span className={css.retentionInline}>
                           {t('retentionReadout', { percent })}
                         </span>
-                        {item.lapses > 0 && (
-                          <span className={css.mutedInline}>
-                            {t('lapsesMeta', { count: item.lapses })}
-                          </span>
-                        )}
                       </div>
 
                       <p className={css.conceptSummary}>{item.text}</p>
 
-                      {sourceText !== undefined && item.sourceRef !== undefined && (
-                        <div className={css.metaChipsRow}>
+                      <div className={css.metaChipsRow}>
+                        {sourceText !== undefined && item.sourceRef !== undefined && (
                           <StudySourceAnchorButton
                             sourceRef={item.sourceRef}
                             label={sourceText}
@@ -140,8 +135,16 @@ export function StudyMisconceptionBook({
                             fallbackQuery={item.topic}
                             onOpen={onOpenKnowledgeSource}
                           />
-                        </div>
-                      )}
+                        )}
+                        <span className={css.mutedInline}>
+                          {t('repsMeta', { count: item.reps })}
+                        </span>
+                        {item.lapses > 0 && (
+                          <span className={css.mutedInline}>
+                            {t('lapsesMeta', { count: item.lapses })}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className={css.deckRowActions}>

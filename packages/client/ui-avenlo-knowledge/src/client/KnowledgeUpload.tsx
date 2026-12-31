@@ -271,13 +271,6 @@ export function KnowledgeUpload({
           void upload(files)
         }}
       >
-        <span className={css.dropZoneBadge} aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M8 10.5V2.75" />
-            <path d="M4.75 5.75L8 2.5L11.25 5.75" />
-            <path d="M2.75 11.25V12.25C2.75 12.8 3.2 13.25 3.75 13.25H12.25C12.8 13.25 13.25 12.8 13.25 12.25V11.25" />
-          </svg>
-        </span>
         <span className={css.dropZoneTitle}>{t('uploadDropHint')}</span>
       </button>
       <p className={css.uploadMeta}>{t('uploadHelp')}</p>

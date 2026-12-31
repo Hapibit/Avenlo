@@ -5,6 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
+import { isAvenloCompanionCapablePreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import PluginState, { type DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import { CompanionStore } from './store.ts'
@@ -68,6 +69,7 @@ import type {
   CompanionRelationshipSummary,
   CompanionService,
   CompanionVoiceCommitmentInput,
+  StudyPedagogyMode,
 } from './types.ts'
 import { findIdleRootAgent, isLiveRootAgent, listLiveRootAgents, lruSet, pickDefined } from './shared.ts'
 import { installSuperAgentGovernance, type SessionKvCacheStats } from './super-agent-governance.ts'
@@ -266,6 +268,18 @@ function scopeCompanionToolRegistration(owner: Context, excluded: ReadonlySet<st
 export const name = 'avenlo-companion'
 export const inject = ['pluginState', 'systemPrompt']
 
+/**
+ * Resolve per-session study pedagogy mode solely from the session's `agentPreset`,
+ * guaranteeing zero pedagogy prompt injection in ordinary coding or chat sessions.
+ * @param agentPreset - Recorded preset id on the session header.
+ * @returns `'gentle-scaffold'` for `study-scaffold`, `'strict-socratic'` for `study-socratic`, otherwise `'off'`.
+ */
+export function resolveStudyModeForAgentPreset(agentPreset: string | undefined): StudyPedagogyMode {
+  if (agentPreset === 'study-scaffold') return 'gentle-scaffold'
+  if (agentPreset === 'study-socratic') return 'strict-socratic'
+  return 'off'
+}
+
 /** 打开唯一的人设拥有者，并为领取中的任务注册动态上下文。 */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   if (config.enabled === false) {
@@ -376,7 +390,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const clearExpressionSessions = (): void => { expressionRenderer.clear() }
   ctx.effect(() => () => { clearExpressionSessions() })
   const isCompanionEnabledPreset = (agentPreset: string | undefined): boolean =>
-    agentPreset === 'chat' || agentPreset === 'super-agent'
+    isAvenloCompanionCapablePreset(agentPreset)
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent =>
     isLiveRootAgent(ctx, agent) && isCompanionEnabledPreset(agent.session.header.agentPreset)
   const handle = ctx.pluginState.register('avenlo-companion', {
@@ -761,7 +775,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             const sessionId = target.session.id
             const learningTrail = store.getLearningTrail(sessionId, now)
             const teachingStyle = store.getTeachingStyle()
-            const studyMode = store.studyMode()
+            const studyMode = resolveStudyModeForAgentPreset(target.session.header.agentPreset)
             const revisions = store.contextRevisions(sessionId)
             const fingerprint = buildTutoringSemanticFingerprint({
               teachingStyle,

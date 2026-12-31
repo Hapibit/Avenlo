@@ -148,6 +148,10 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
   const [modelId, setModelId] = useState('')
   const [status, setStatus] = useState<'draft' | 'saving' | 'saved'>('draft')
   const [error, setError] = useState('')
+  // Tracks the exact settings payload already committed so retrying a failed
+  // credential write never re-submits a stale revision (settings-conflict).
+  const [committedTarget, setCommittedTarget] = useState<string | null>(null)
+  const didInitialFocus = useRef(false)
   const keyInputRef = useRef<HTMLInputElement | null>(null)
   const urlInputRef = useRef<HTMLInputElement | null>(null)
   const modelInputRef = useRef<HTMLInputElement | null>(null)
@@ -169,7 +173,9 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
   }, [complete, readiness.kind, explicit, automatic])
 
   useEffect(() => {
+    if (didInitialFocus.current) return
     if (status === 'draft' && (readiness.kind === 'credential-missing' || (explicit && readiness.kind === 'provider-ready'))) {
+      didInitialFocus.current = true
       if (selected.showBaseUrl) urlInputRef.current?.focus()
       else keyInputRef.current?.focus()
     }
@@ -183,8 +189,10 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
   const selectProvider = useCallback((option: OnboardingProviderPreset): void => {
     if (status === 'saving') return
     setSelectedId(option.id)
+    setApiKey('')
     setBaseUrl(option.defaultBaseUrl)
     setModelId('')
+    setCommittedTarget(null)
     setError('')
     setStatus('draft')
   }, [status])
@@ -272,13 +280,15 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
       ops.push({ op: 'set', path: [...targetPath, 'baseURL'], value: trimmedUrl })
     }
 
-    if (ops.length > 0) {
+    const targetKey = `${targetNs}|${targetPath.join('.')}|${trimmedUrl}|${trimmedModel}|${keyRef}|${trimmedKey.length > 0 ? '1' : '0'}`
+    if (ops.length > 0 && committedTarget !== targetKey) {
       const written = await operations.writeSettings(targetNs, ops, nsView?.revision)
       if (written.kind !== 'written') {
         setStatus('draft')
         setError(written.kind === 'conflict' ? t('conflict') : written.message)
         return
       }
+      setCommittedTarget(targetKey)
     }
 
     if (trimmedKey.length > 0) {
@@ -290,12 +300,13 @@ export function ProviderOnboardingDialog(props: ProviderOnboardingDialogProps): 
       }
     }
 
+    setCommittedTarget(null)
     setApiKey('')
     setStatus('saved')
     await controller.load()
     complete()
   }, [
-    complete, controller, operations, schema, selected, state.namespaces, state.rows,
+    committedTarget, complete, controller, operations, schema, selected, state.namespaces, state.rows,
     status, t, trimmedKey, trimmedModel, trimmedUrl,
   ])
 

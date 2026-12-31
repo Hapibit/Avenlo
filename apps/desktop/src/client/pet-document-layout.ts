@@ -368,14 +368,24 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
               Math.max(96, Math.floor((bottom - top) * 0.55 + 8 - aboveOffset)),
               Math.floor(stackRect.top - aboveOffset - minY),
             ))
-            dom.chatLog.style.maxHeight = `${cap}px`
+            if (cap < 24) {
+              dom.chatLog.dataset.layoutClipped = 'true'
+              dom.chatLog.style.maxHeight = ''
+            } else {
+              delete dom.chatLog.dataset.layoutClipped
+              dom.chatLog.style.maxHeight = `${cap}px`
+            }
           } else {
+            delete dom.chatLog.dataset.layoutClipped
             dom.chatLog.style.maxHeight = ''
           }
         } else {
+          delete dom.chatLog.dataset.layoutClipped
           dom.chatLog.style.removeProperty('--pet-chat-log-above-offset')
           dom.chatLog.style.maxHeight = ''
         }
+      } else {
+        delete dom.chatLog.dataset.layoutClipped
       }
     }
 
@@ -386,7 +396,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
         dom.composer,
         ...(!dom.stagedFilesBar.hidden ? [dom.stagedFilesBar] : []),
         ...(!dom.failedInputs.hidden ? [dom.failedInputs] : []),
-        ...(!dom.chatLog.hidden && dom.chatLog.classList.contains('is-above') ? [dom.chatLog] : []),
+        ...(!dom.chatLog.hidden && dom.chatLog.dataset.layoutClipped !== 'true' && dom.chatLog.classList.contains('is-above') ? [dom.chatLog] : []),
       ]
     } else if (!dom.callPanel.hidden) {
       blockingControls = [dom.callPanel]
@@ -643,9 +653,22 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const bodyRect = dom.body.getBoundingClientRect()
     const width = panel.offsetWidth, height = panel.offsetHeight
     if (width <= 0 || height <= 0) return
-    const x = clamp(bodyRect.right - width, 8, view.innerWidth - width - 8)
+    const area = pickWorkArea(
+      workAreas(),
+      anchorScreen.x + normalWindow.width / 2,
+      anchorScreen.y + normalWindow.height / 2,
+    ) ?? defaultArea()
+    const viewportW = view.innerWidth > 0 ? view.innerWidth : geometry.viewport.width
+    const viewportH = view.innerHeight > 0 ? view.innerHeight : geometry.viewport.height
+    const minX = Math.max(8, Math.round(area.x - geometry.viewport.x) + 8)
+    const minY = Math.max(8, Math.round(area.y - geometry.viewport.y) + 8)
+    const maxRight = Math.min(viewportW, Math.round(area.x + area.width - geometry.viewport.x)) - 8
+    const maxBottom = Math.min(viewportH, Math.round(area.y + area.height - geometry.viewport.y)) - 8
+    const maxX = Math.max(minX, maxRight - width)
+    const maxY = Math.max(minY, maxBottom - height)
+    const x = clamp(bodyRect.right - width, minX, maxX)
     const above = bodyRect.top - height - 8
-    const y = clamp(above >= 8 ? above : bodyRect.bottom + 8, 8, view.innerHeight - height - 8)
+    const y = clamp(above >= minY ? above : bodyRect.bottom + 8, minY, maxY)
     panel.style.left = `${x - anchorRect.left}px`; panel.style.top = `${y - anchorRect.top}px`
     panel.style.right = 'auto'; panel.style.bottom = 'auto'
   }
@@ -658,7 +681,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     // 注意：.pet-fx-stage 绝不放入 rects，保证破屏特效 100% 鼠标穿透零抢焦点。
     const rects = [
       dom.dock, dom.feedTray, dom.composer,
-      ...(dom.composer.hidden || dom.chatLog.hidden ? [] : [dom.chatLog]),
+      ...(dom.composer.hidden || dom.chatLog.hidden || dom.chatLog.dataset.layoutClipped === 'true' ? [] : [dom.chatLog]),
       ...(dom.composer.hidden || dom.stagedFilesBar.hidden ? [] : [dom.stagedFilesBar]),
       ...(dom.composer.hidden ? [] : [dom.failedInputs]),
       dom.callPanel,
@@ -788,7 +811,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   const syncEdgePeekSuppression = (): void => {
     if (dom.menu.open) container.dataset.menuOpen = 'true'
     else delete container.dataset.menuOpen
-    if (!dom.composer.hidden || !dom.callPanel.hidden) container.dataset.panelOpen = 'true'
+    if (!dom.composer.hidden || !dom.callPanel.hidden || state.todoPanel !== undefined || state.historyPanel !== undefined) container.dataset.panelOpen = 'true'
     else delete container.dataset.panelOpen
     const shape = state.current
     const peekActive = edgePeek.isActive()

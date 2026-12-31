@@ -344,7 +344,10 @@ export function MemoryHealthPanel({
             </div>
           )}
           <div className={css.scoreMeta}>
-            <h3 className={css.title}>{t('healthPanelTitle')}</h3>
+            <div className={css.titleRow}>
+              <h3 className={css.title}>{t('healthPanelTitle')}</h3>
+              <span className={css.scopeSubtitle}>{t('healthScopeSubtitle')}</span>
+            </div>
             {empty && <span className={css.emptyHint}>{t('healthEmpty')}</span>}
             {report !== null && !empty && report.grade !== 'healthy' && (
               <span className={css.warning} data-grade={report.grade}>{t(WARNING_KEYS[report.grade])}</span>

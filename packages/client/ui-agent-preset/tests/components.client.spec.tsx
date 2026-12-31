@@ -674,6 +674,22 @@ describe('the session-header label', () => {
     // A control here would promise a switch the host refuses outright.
     expect(screen.queryByRole('button')).toBeNull()
     expect(screen.getByTitle(en.presetStandardDescription).textContent).toBe(en.presetStandardName)
+    expect(screen.getByTitle(en.presetStandardDescription).getAttribute('data-preset-kind')).toBeNull()
+  })
+
+  it.each([
+    ['study-scaffold', en.presetStudyScaffoldName, en.presetStudyScaffoldDescription],
+    ['study-socratic', en.presetStudySocraticName, en.presetStudySocraticDescription],
+  ] as const)('marks %s header label with data-preset-kind="study" and an inline book glyph', async (presetId, name, description) => {
+    const { load } = renderLabel(
+      { blank: false, projectionValues: { agentPreset: presetId } },
+      { options: [{ id: presetId }] },
+    )
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(1) })
+    const label = screen.getByTitle(description)
+    expect(label.textContent).toBe(name)
+    expect(label.getAttribute('data-preset-kind')).toBe('study')
+    expect(label.querySelector('svg[aria-hidden="true"]')).not.toBeNull()
   })
 
   it('falls back to the id, and to the generic hint, when metadata is absent', () => {

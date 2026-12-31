@@ -386,7 +386,7 @@ it('preserves free-form NumberField drafts during partial typing and enables hal
   expect(screen.getByRole('button', { name: zh.lifeSaveSchedule })).toHaveProperty('disabled', true)
 })
 
-it('keeps lifestyle stream address stable across refreshKey and actBody while focusing requestedTab on token increments', async () => {
+it('refreshes lifestyle stream on explicit refreshKey while keeping address stable across actBody and requestedTab token increments', async () => {
   const f = fixture()
   const view = render(
     <CompanionLifestyle
@@ -399,7 +399,7 @@ it('keeps lifestyle stream address stable across refreshKey and actBody while fo
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
 
-  // Switch manually to body sub-tab, then bump refreshKey without changing requestedTab token -> keeps body sub-tab and stream address
+  // Switch to body sub-tab, then bump explicit refreshKey without changing token -> refreshes stream, keeps body tab
   fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow }).getAttribute('aria-selected')).toBe('true')
 
@@ -410,22 +410,22 @@ it('keeps lifestyle stream address stable across refreshKey and actBody while fo
       requestedTab={{ tab: 'life', token: 1 }}
     />,
   )
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow }).getAttribute('aria-selected')).toBe('true')
 
   // Body quick actions keep the watchLifestyle stream alive without address churn
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '平静一下' })) })
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
 
-  // Bumping requestedTab.token re-focuses the requested 'life' sub-tab without tearing down the stream
+  // Bumping requestedTab.token (without changing refreshKey) re-focuses the requested 'life' sub-tab without tearing down the stream
   view.rerender(
     <CompanionLifestyle
       {...f.props}
-      refreshKey={2}
+      refreshKey={1}
       requestedTab={{ tab: 'life', token: 2 }}
     />,
   )
-  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
+  expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
 })
 

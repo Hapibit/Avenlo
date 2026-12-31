@@ -94,6 +94,9 @@
   line-height: 22px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Reads as an annotation on the name, not as a second name: caption size and
@@ -103,8 +106,9 @@
 .rowTag {
   flex: none;
   padding: 1px 6px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
+  border: none;
   border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-settings-well-fill);
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
@@ -160,6 +164,7 @@
 }
 
 .rowActions {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -345,7 +350,7 @@
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 15px;
   text-align: center;
   cursor: help;
@@ -468,16 +473,13 @@
 }
 
 .addButton {
-  /* Overrides the shared button base above: this is not a pill sitting in a
-     footer but the last slot of the provider list, so it fills the row and
-     repeats the row cards' corner. Dashed, like every other "nothing here yet"
-     affordance on this page, to read as a place rather than a command. */
-  flex: 1 1 0;
-  min-width: 180px;
-  gap: 4px;
-  height: 44px;
-  border: 1px dashed var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-lg);
+  align-self: flex-start;
+  flex: 0 0 auto;
+  min-width: 0;
+  gap: 6px;
+  height: 36px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
 }
 
 /* The add card's mode switch with the one-line purpose of the chosen mode
@@ -1287,6 +1289,7 @@ select.input {
 .auxiliary {
   container-type: inline-size;
   gap: 12px;
+  margin-top: 12px;
 }
 
 .auxiliary .rowName {
@@ -1296,11 +1299,15 @@ select.input {
 .auxiliaryRow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr) minmax(0, 8.5rem);
-  align-items: end;
+  align-items: center;
   gap: 8px;
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 22px;
+}
+
+.auxiliaryRow[data-has-effort='true'] > .auxiliaryRowLabel {
+  align-self: end;
 }
 
 .auxiliaryRow[data-has-effort='false'] {

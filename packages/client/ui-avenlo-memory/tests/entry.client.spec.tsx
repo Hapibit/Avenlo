@@ -13,6 +13,7 @@ import type { CompanionPageProps } from '../src/client/CompanionPage.tsx'
 import type { MemoryOwnerCommand, MemoryOwnerPlan } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { GrowthId, PersonaRecord, PersonaUpdate } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { en, zh, type MemoryKey } from '../src/client/locales.ts'
+import { companionDiaryZh } from '../src/client/companion-diary-locales.ts'
 import { formatCompanionSaveError, formatFriendlyMemoryError } from '../src/client/ui-helpers.ts'
 import type { CompanionPageView, MemoryPageView } from '../src/client/types.ts'
 import { lifestyleFixture } from './lifestyle-fixture.ts'
@@ -1589,7 +1590,10 @@ it('opens the owner diary from the memory workspace without requesting generatio
   })) as CompanionPageProps['useResource']
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
-  fireEvent.click(screen.getByRole('button', { name: zh.viewDiary }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.companionTab }))
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: companionDiaryZh.latestDiaryReadAll }))
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByText(zh.lifeDiaryEmpty)).toBeTruthy()
   expect(generate).not.toHaveBeenCalled()

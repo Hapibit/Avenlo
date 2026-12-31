@@ -93,7 +93,7 @@ const BRIEFING_SOURCE_KEYS: Readonly<Record<CompanionDailyBriefingSource, Memory
   'pet-todo': 'briefingSourceTodo', 'companion-promise': 'briefingSourcePromise', 'memory-promise': 'briefingSourceMemory',
 }
 const BRIEFING_CUE_KEYS: Readonly<Record<CompanionDailyBriefingCue, MemoryKey>> = {
-  overdue: 'briefingCueOverdue', 'due-soon': 'briefingCueDueSoon', 'time-window': 'briefingCueToday', 'return-greeting': 'briefingCueGentle', 'idle-gentle': 'briefingCueGentle',
+  overdue: 'briefingCueOverdue', 'due-soon': 'briefingCueDueSoon', 'time-window': 'briefingCueToday', tomorrow: 'briefingCueTomorrow', 'return-greeting': 'briefingCueGentle', 'idle-gentle': 'briefingCueGentle',
 }
 const DEFAULT_HERO_BUDGET: CompanionProactiveBudget = {
   enabled: true, vibePreset: 'normal-buddy', ambientSightEnabled: false, voiceEnabled: true, voiceHotkey: DEFAULT_VOICE_HOTKEY, dailyMaxTurns: 3, dailyMaxTokens: 1500,
@@ -893,61 +893,71 @@ export function CompanionLifeHero({
 
         {(visibleBriefingItems.length > 0 || (dueStudyReviewCount > 0 && onOpenStudyReview !== undefined)) && (
           <div className={css.briefingCluster}>
-            {visibleBriefingItems.length > 0 && (
-              <section className={css.briefingCard} aria-label={t('briefingTitle')} data-avenlo-daily-briefing="">
-                <div className={css.briefingHeader}>
-                  <div className={css.briefingTitleGroup}>
-                    <span className={css.briefingHeading}>{t('briefingTitle')}</span>
-                    <span className={css.briefingCountBadge}>
-                      {t('briefingCount', { count: visibleBriefingItems.length })}
-                    </span>
+            {visibleBriefingItems.length > 0 && (() => {
+              const allTodoItems = visibleBriefingItems.every(item => item.source === 'pet-todo')
+              const hasTodoItems = visibleBriefingItems.some(item => item.source === 'pet-todo')
+              const showHeaderTodoLink = onOpenTodos !== undefined && hasTodoItems
+              return (
+                <section className={css.briefingCard} aria-label={t('briefingTitle')} data-avenlo-daily-briefing="">
+                  <div className={css.briefingHeader}>
+                    <div className={css.briefingTitleGroup}>
+                      <span className={css.briefingHeading}>{t('briefingTitle')}</span>
+                      <span className={css.briefingCountBadge}>
+                        {t('briefingCount', { count: visibleBriefingItems.length })}
+                      </span>
+                    </div>
+                    {showHeaderTodoLink && (
+                      <button type="button" className={`${css.heroInlineLinkBtn} ${css.chevronLink}`} onClick={onOpenTodos}>
+                        {t('briefingOpenTodos')}
+                      </button>
+                    )}
                   </div>
-                  {onOpenTodos !== undefined && !visibleBriefingItems.some(item => jumpForBriefingItem(item)?.onClick === onOpenTodos) && (
-                    <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenTodos}>
-                      {t('briefingOpenTodos')}
-                    </button>
-                  )}
-                </div>
-                <ul className={css.briefingList}>
-                  {visibleBriefingItems.map((item) => {
-                    const completable = canCompleteBriefingItem(item)
-                    const jumpTarget = jumpForBriefingItem(item)
-                    const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
-                    return (
-                      <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
-                        {completable && (
-                          <button
-                            type="button"
-                            className={css.briefingCheckBtn}
-                            aria-label={t('briefingCompleteAria', { text: item.text })}
-                            title={t('briefingCompleteAction')}
-                            disabled={busy}
-                            onClick={() => { completeBriefingItem(item) }}
-                          >
-                            <span className={css.briefingCheckRing} aria-hidden="true" />
-                          </button>
-                        )}
-                        <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
-                        <span className={css.briefingText}>{item.text}</span>
-                        <span className={css.briefingCuePill} data-urgent={urgent ? 'true' : undefined}>
-                          {t(BRIEFING_CUE_KEYS[item.triggerCue])}
-                        </span>
-                        {jumpTarget !== undefined && (
-                          <button
-                            type="button"
-                            className={css.briefingJumpBtn}
-                            aria-label={t('briefingJumpAria', { text: item.text })}
-                            onClick={jumpTarget.onClick}
-                          >
-                            {jumpTarget.label}
-                          </button>
-                        )}
-                      </li>
-                    )
-                  })}
-                </ul>
-              </section>
-            )}
+                  <ul className={css.briefingList}>
+                    {visibleBriefingItems.map((item) => {
+                      const completable = canCompleteBriefingItem(item)
+                      const jumpTarget = item.source === 'pet-todo' && showHeaderTodoLink
+                        ? undefined
+                        : jumpForBriefingItem(item)
+                      const showSourceTag = !(allTodoItems && item.source === 'pet-todo')
+                      const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
+                      return (
+                        <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
+                          {completable && (
+                            <button
+                              type="button"
+                              className={css.briefingCheckBtn}
+                              aria-label={t('briefingCompleteAria', { text: item.text })}
+                              title={t('briefingCompleteAction')}
+                              disabled={busy}
+                              onClick={() => { completeBriefingItem(item) }}
+                            >
+                              <span className={css.briefingCheckRing} aria-hidden="true" />
+                            </button>
+                          )}
+                          {showSourceTag && (
+                            <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
+                          )}
+                          <span className={css.briefingText}>{item.text}</span>
+                          <span className={css.briefingCuePill} data-urgent={urgent ? 'true' : undefined}>
+                            {t(BRIEFING_CUE_KEYS[item.triggerCue])}
+                          </span>
+                          {jumpTarget !== undefined && (
+                            <button
+                              type="button"
+                              className={css.briefingJumpBtn}
+                              aria-label={t('briefingJumpAria', { text: item.text })}
+                              onClick={jumpTarget.onClick}
+                            >
+                              {jumpTarget.label}
+                            </button>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </section>
+              )
+            })()}
             {dueStudyReviewCount > 0 && onOpenStudyReview !== undefined && (
               <div className={css.studyReviewStrip} data-avenlo-hero-study-review="">
                 <div className={css.studyReviewCopy}>
@@ -956,14 +966,14 @@ export function CompanionLifeHero({
                   </span>
                   <span className={css.studyReviewHint}>{t('studyReviewEntryHint')}</span>
                 </div>
-                <button
-                  type="button"
-                  className={css.studyReviewActionBtn}
+                <Button
+                  size="sm"
+                  variant="primary"
                   disabled={busy}
                   onClick={onOpenStudyReview}
                 >
                   {t('studyReviewStartBtn')}
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -972,8 +982,7 @@ export function CompanionLifeHero({
 
       {(snapshot || openLifeTab || actions?.generateSilently) && (
         <section
-          className={css.details}
-          style={{ display: 'grid', gap: '10px', padding: '14px 24px' }}
+          className={`${css.details} ${css.sectionSheet}`}
           aria-label={t('heroDiaryLabel')}
         >
           <h3 className={css.mindTitle}>{t('heroDiaryLabel')}</h3>
@@ -994,12 +1003,18 @@ export function CompanionLifeHero({
       )}
       {(visibleRhythm.length > 0 || openScheduleTab) && (
         <section
-          className={css.details}
-          style={{ display: 'grid', gap: '10px', padding: '14px 24px' }}
+          className={`${css.details} ${css.sectionSheet}`}
           aria-label={t('heroRhythmHeading')}
           data-avenlo-rhythm-strip=""
         >
-          <h3 className={css.mindTitle}>{t('heroRhythmHeading')}</h3>
+          <div className={css.rhythmHeader}>
+            <h3 className={css.mindTitle}>{t('heroRhythmHeading')}</h3>
+            {openScheduleTab && (
+              <Button size="sm" variant="ghost" onClick={openScheduleTab}>
+                {t('heroRhythmOpenSchedule')}
+              </Button>
+            )}
+          </div>
           <div className={css.rhythmStrip}>
             {visibleRhythm.length > 0 ? (
               <ul className={css.rhythmList}>
@@ -1016,17 +1031,10 @@ export function CompanionLifeHero({
                 ))}
               </ul>
             ) : heroSettled && snapshot && <p className={css.mindEmpty}>{t('lifeDayplanEmpty')}</p>}
-            {openScheduleTab && (
-              <div className={css.rhythmHeader}>
-                <Button size="sm" variant="ghost" onClick={openScheduleTab}>
-                  {t('heroRhythmOpenSchedule')}
-                </Button>
-              </div>
-            )}
           </div>
         </section>
       )}
-      <section className={css.details} style={{ display: 'grid', gap: '10px', padding: '14px 24px' }}
+      <section className={`${css.details} ${css.sectionSheet}`}
         aria-label={t('heroGrowthProgressSummary')} data-avenlo-growth-details="">
         <h3 className={css.mindTitle}>{t('heroGrowthProgressSummary')}</h3>
         {rel && <p className={css.identityMeta} data-stage={stageId}>{identityMeta}</p>}
@@ -1060,7 +1068,7 @@ export function CompanionLifeHero({
           </ul>
         )}
       </section>
-      <section className={css.details} style={{ display: 'grid', gap: '10px', padding: '14px 24px' }} aria-label={t('heroUpdates')}>
+      <section className={`${css.details} ${css.sectionSheet}`} aria-label={t('heroUpdates')}>
         <h3 className={css.mindTitle}>{t('heroUpdates')}</h3>
         {mindItems.length === 0 ? (
           <div className={css.mindCompactRow} data-avenlo-mind-empty="">
@@ -1170,8 +1178,7 @@ export function CompanionLifeHero({
       </section>
 
       <section
-        className={css.details}
-        style={{ display: 'grid', gap: '10px', padding: '14px 24px' }}
+        className={`${css.details} ${css.sectionSheet}`}
         aria-label={t('heroPreferences')}
       >
         <h3 className={css.mindTitle}>{t('heroPreferences')}</h3>

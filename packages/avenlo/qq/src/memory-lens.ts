@@ -32,6 +32,7 @@ import {
 import {
   bridgeOwnerMemoryToCoreInTx,
   clampOwnerMemoryText,
+  containsExternalUrl,
   invalidatePriorOwnerBridgedMemoriesInTx,
   queryCoreOwnerMemories,
   type CoreOwnerMemoryHit,
@@ -45,6 +46,18 @@ import {
 } from './types.ts'
 
 const DEFAULT_MAX_PROCESSED_MESSAGE_IDS = 4_000
+
+function parseMemoryTags(raw: unknown): string[] | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : null
+  } catch {
+    return null
+  }
+}
 
 /** Cross-surface proactive delivery routing decision. */
 export type ProactiveDeliveryDecision =
@@ -213,6 +226,36 @@ export class QqMemoryAdapter {
            owner_epoch = excluded.owner_epoch,
            updated_at_ms = excluded.updated_at_ms`,
       ).run(ownerQqId, nextEpoch, nowMs)
+      const preBindScope = `social_dm:qq:${ownerQqId}`
+      const preBindRows = prepare(
+        `SELECT id, content, tags_json
+         FROM qq_scoped_memories
+         WHERE scope_key = ?
+           AND origin_surface = 'qq_dm'
+           AND origin_sender_id = ?
+           AND origin_trust != 'quarantined'`,
+      ).all(preBindScope, ownerQqId)
+      const promotePreBindStmt = prepare(
+        `UPDATE qq_scoped_memories
+         SET scope_key = 'owner_main',
+             origin_trust = ?,
+             owner_qq_id = ?,
+             owner_epoch = ?
+         WHERE id = ?`,
+      )
+      for (const row of preBindRows) {
+        const rowId = Number(row.id)
+        if (!Number.isInteger(rowId) || rowId <= 0) continue
+        const content = typeof row.content === 'string' ? row.content : ''
+        const tags = parseMemoryTags(row.tags_json)
+        const keepUntrusted = tags === null
+          || /^\[assistant\]/iu.test(content.trimStart())
+          || containsExternalUrl(content)
+          || tags.includes('external_data')
+          || tags.includes('social_impression')
+        promotePreBindStmt.run(keepUntrusted ? 'untrusted_social' : 'owner_trusted', ownerQqId, nextEpoch, rowId)
+      }
+      prepare('DELETE FROM im_peer_profiles WHERE scope_key = ?').run(preBindScope)
       onBeforeCommit?.({
         prepare,
         changedOwner: !sameOwner,
@@ -385,19 +428,26 @@ export class QqMemoryAdapter {
    */
   listIsolatedPeerProfiles(): IsolatedPeerProfileRow[] {
     return this.#sql.read(
-      prepare => prepare(
-        `SELECT p.scope_key, p.surface, p.external_id, p.nickname_or_title, p.summary_memo, p.daily_reply_count, p.updated_at_ms,
-                (SELECT COUNT(1) FROM qq_scoped_memories m WHERE m.scope_key = p.scope_key AND m.origin_trust != 'quarantined') AS mem_count
-         FROM im_peer_profiles p WHERE p.scope_key LIKE 'social_dm:%' OR p.scope_key LIKE 'social_group:%' ORDER BY p.updated_at_ms DESC`,
-      ).all().map((r): IsolatedPeerProfileRow => ({
-        scopeKey: asSqlString(r.scope_key),
-        surface: r.surface === 'group' ? 'group' : 'dm',
-        externalId: asSqlString(r.external_id),
-        nicknameOrTitle: asSqlString(r.nickname_or_title),
-        summaryMemo: asSqlString(r.summary_memo),
-        interactionCount: Math.max(Number(r.daily_reply_count ?? 0), Number(r.mem_count ?? 0)),
-        updatedAtMs: Number(r.updated_at_ms ?? 0),
-      })),
+      (prepare) => {
+        const activeOwner = readActiveOwnerState(prepare)
+        const ownerSocialScope = activeOwner ? `social_dm:qq:${activeOwner.ownerQqId}` : ''
+        return prepare(
+          `SELECT p.scope_key, p.surface, p.external_id, p.nickname_or_title, p.summary_memo, p.daily_reply_count, p.updated_at_ms,
+                  (SELECT COUNT(1) FROM qq_scoped_memories m WHERE m.scope_key = p.scope_key AND m.origin_trust != 'quarantined') AS mem_count
+           FROM im_peer_profiles p
+           WHERE (p.scope_key LIKE 'social_dm:%' OR p.scope_key LIKE 'social_group:%')
+             AND p.scope_key != ?
+           ORDER BY p.updated_at_ms DESC`,
+        ).all(ownerSocialScope).map((r): IsolatedPeerProfileRow => ({
+          scopeKey: asSqlString(r.scope_key),
+          surface: r.surface === 'group' ? 'group' : 'dm',
+          externalId: asSqlString(r.external_id),
+          nicknameOrTitle: asSqlString(r.nickname_or_title),
+          summaryMemo: asSqlString(r.summary_memo),
+          interactionCount: Math.max(Number(r.daily_reply_count ?? 0), Number(r.mem_count ?? 0)),
+          updatedAtMs: Number(r.updated_at_ms ?? 0),
+        }))
+      },
       [],
     )
   }

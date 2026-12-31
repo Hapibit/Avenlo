@@ -168,6 +168,11 @@
   max-width: 100%;
   box-sizing: border-box;
   grid-auto-columns: minmax(0, 1fr);
+  background: var(--dsw-alias-settings-well-fill);
+}
+
+:global(body[data-ds-dark-theme]) :is(.transportControl, .speechRateControl) {
+  --dsw-alias-bg-layer-1: var(--dsw-alias-settings-segment-active);
 }
 
 .subDivider { height: 0; margin: 2px 0; border-top: 0.5px solid var(--dsw-alias-border-l2); }
@@ -503,6 +508,13 @@
 
 .infoNote { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
 .submitBtn { min-width: 88px; font-variant-numeric: tabular-nums; }
+
+.submitBtn:disabled {
+  opacity: 1;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-tertiary);
+  border: 0.5px solid var(--dsw-alias-border-l1);
+}
 .statusText { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
 
 /* Inline status indicator (fill-free semantic text) */

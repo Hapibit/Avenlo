@@ -1,6 +1,7 @@
 /** Companion posture lookup, tactile/feeding interactions, and proactive settings helpers for `PetUiRemote`. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { isAvenloCompanionCapablePreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
 import { asRecord as record, debugPetOptionalError, readOptionalService } from './ephemeral-chat.ts'
@@ -115,8 +116,6 @@ function recordRecentInteraction(
   recentInteractions.set(String(petId), { kind, summary, at: Date.now() })
 }
 
-const COMPANION_ATTACHED_PRESETS: ReadonlySet<string> = new Set(['chat', 'super-agent'])
-
 function readAgentPreset(agent: Agent): string | undefined {
   const header = (agent.session as { header?: { agentPreset?: unknown } } | undefined)?.header
   return typeof header?.agentPreset === 'string' ? header.agentPreset : undefined
@@ -124,7 +123,7 @@ function readAgentPreset(agent: Agent): string | undefined {
 
 /**
  * Resolve the preferred companion-attached live root session ID for pet interactions.
- * Matches `avenloCompanion`'s session attachment rule (`agentPreset === 'chat' || agentPreset === 'super-agent'`),
+ * Matches `avenloCompanion`'s session attachment rule (`isAvenloCompanionCapablePreset`),
  * returning `null` (sessionless) instead of picking an unattached preset such as `standard`.
  *
  * @param agents - Optional live agent registry from the Host context.
@@ -133,7 +132,7 @@ function readAgentPreset(agent: Agent): string | undefined {
 export function resolveCompanionPetSessionId(agents: Parameters<typeof listLiveRootAgents>[0]): SessionId | null {
   const companionRoot = listLiveRootAgents(agents).find((agent) => {
     const preset = readAgentPreset(agent)
-    return preset !== undefined && COMPANION_ATTACHED_PRESETS.has(preset)
+    return preset !== undefined && isAvenloCompanionCapablePreset(preset)
   })
   return companionRoot?.session.id ?? null
 }
@@ -149,7 +148,7 @@ function resolveValidatedInteractionSession(ctx: Context, sessionId: SessionId |
   const agent = agents.get(sessionId)
   if (!isLiveRootAgent(agents, agent)) return { valid: false }
   const preset = readAgentPreset(agent)
-  if (preset !== undefined && !COMPANION_ATTACHED_PRESETS.has(preset)) {
+  if (preset !== undefined && !isAvenloCompanionCapablePreset(preset)) {
     return { valid: true, sessionId: resolveCompanionPetSessionId(agents) }
   }
   return { valid: true, sessionId }

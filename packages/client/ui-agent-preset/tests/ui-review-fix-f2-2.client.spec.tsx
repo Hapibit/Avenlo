@@ -58,6 +58,7 @@ describe('F2-2 V-01: AgentPresetSeat hero menu caps visible rows', () => {
 
     const menu = screen.getByRole('menu')
     expect(menu.style.getPropertyValue('--dsh-menu-visible-rows')).toBe('4')
+    expect(menu.className).toContain('menuList')
     expect(screen.getAllByRole('menuitem')).toHaveLength(MANY_PRESETS.options.length)
   })
 

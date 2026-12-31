@@ -6086,7 +6086,10 @@ it('P0-2: clamps floor-resting dock/composer/callPanel/feedTray inside workBotto
   vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(300, 100, 240, 240))
   vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(360, 120, 120, 180))
   dispatchHud(dispatch, { type: 'viewport', generation: 1, viewport: { x: -200, y: 0, width: 1280, height: 720 } })
-  expect(todoEl.style.left).not.toBe(leftAfterLayout)
+  // Clamped to workArea (area.x = 0 -> min viewport x = 208), so screen x stays >= workArea.x + 8 instead of going off-screen.
+  const screenLeftAfterShift = -200 + 300 + parseFloat(todoEl.style.left)
+  expect(screenLeftAfterShift).toBe(8)
+  expect(todoEl.style.left).toBe(leftAfterLayout)
 })
 
 it('P0-5: never permanently blacklists idle in failedLocals and avoids double-load thrash when playLocal replaces idle', async () => {

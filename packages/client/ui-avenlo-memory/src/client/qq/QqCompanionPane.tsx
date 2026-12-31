@@ -23,6 +23,7 @@ import {
   buildSaveRequest,
   computeSettingsFormPhase,
   createInitialQqUiState,
+  isSecretMask,
   loadQqWorkspaceSnapshot,
   reduceQqUiState,
   type QqSettingsDraft,
@@ -88,6 +89,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   const ledgerRefreshSeq = useRef(0)
   const activePanicToggleRef = useRef<number | null>(null)
   const savingRef = useRef(false)
+  const inflightSaveRef = useRef<Promise<boolean> | null>(null)
   const pollingOverviewRef = useRef(false)
   const auditionInflightRef = useRef(false)
   const refreshingLedgerRef = useRef(false)
@@ -373,27 +375,41 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   }, [])
 
   const saveDisabled = state.saving || phase !== 'draft' || hasErrors
-  const saveDraft = useCallback((): void => {
+  const saveDraftAsync = useCallback((): Promise<boolean> => {
+    if (inflightSaveRef.current) return inflightSaveRef.current
+    if (phase === 'saved' && !savingRef.current) return Promise.resolve(true)
     if (!remote || !ov || !state.baseline || !draft || hasErrors || phase !== 'draft' || state.saving || savingRef.current) {
-      return
+      return Promise.resolve(false)
     }
     savingRef.current = true
     dispatch({ type: 'SAVE_START' })
-    void remote.saveSettings(buildSaveRequest(ov.revision, state.baseline, draft))
-      .then((res) => {
-        if (!mountedRef.current) return
+    const promise = remote.saveSettings(buildSaveRequest(ov.revision, state.baseline, draft))
+      .then((res): boolean => {
+        if (!mountedRef.current) return false
         if (res.ok) {
           overviewSyncSeq.current += 1
           dispatch({ type: 'SAVE_SUCCESS', overview: res.value })
-        } else if (res.code === 'REVISION_CONFLICT') {
+          return true
+        }
+        if (res.code === 'REVISION_CONFLICT') {
           dispatch({ type: 'SAVE_CONFLICT', currentRevision: res.currentRevision ?? ov.revision + 1 })
         } else {
           dispatchRpcError(res)
         }
+        return false
       })
-      .catch(dispatchCatchError)
-      .finally(() => { savingRef.current = false })
+      .catch((err: unknown): boolean => {
+        dispatchCatchError(err)
+        return false
+      })
+      .finally(() => {
+        savingRef.current = false
+        inflightSaveRef.current = null
+      })
+    inflightSaveRef.current = promise
+    return promise
   }, [dispatchCatchError, dispatchRpcError, draft, hasErrors, ov, phase, remote, state.baseline, state.saving])
+  const saveDraft = useCallback((): void => { void saveDraftAsync() }, [saveDraftAsync])
 
   const reloadHostBaseline = useCallback((): void => {
     if (!remote || reloadingBaselineRef.current) return
@@ -566,9 +582,16 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
   }, [dispatchCatchError, dispatchRpcError, remote, runScopeAction])
 
   const isQqConnected = ov?.gatewayStatus === 'connected' || loginSession.snapshot?.login.isLogin === true
+  const baselineOwnerQq = (state.baseline?.ownerQq ?? '').trim()
+  const draftOwnerQq = (draft?.ownerQq ?? '').trim()
+  const ownerQqUnsaved = Boolean(draftOwnerQq)
+    && draftOwnerQq !== baselineOwnerQq
+    && !isSecretMask(draftOwnerQq)
+    && !draftOwnerQq.includes('****')
+    && !state.fieldErrors.ownerQq
   const prefsLocked = !isQqConnected
   const prefsDisabled = state.saving || prefsLocked
-  const showPrefsBody = isQqConnected || phase === 'draft'
+  const showPrefsBody = isQqConnected
   const showSaveFooter = isQqConnected || phase === 'draft'
   const showStickersTab = isQqConnected || state.stickers.length > 0
   const showLedgerTab = isQqConnected || state.peerProfiles.length > 0
@@ -672,8 +695,14 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
               }}
             />
           )}
-          {isQqConnected && !draft.ownerQq.trim() && (
-            <OwnerQqCallout copy={gatewayCopy} onFocusOwnerQq={focusOwnerQqInput} />
+          {isQqConnected && !baselineOwnerQq && (
+            <OwnerQqCallout
+              copy={gatewayCopy}
+              unsaved={ownerQqUnsaved}
+              saveDisabled={state.saving || hasErrors}
+              onFocusOwnerQq={focusOwnerQqInput}
+              onSaveOwnerQq={saveDraft}
+            />
           )}
 
           <HomeCard
@@ -706,6 +735,19 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                         onChange={handleOwnerQqChange}
                       />
                     </HomeField>
+                    {ownerQqUnsaved && (
+                      <div className={qqCss.ownerQqInlineSave}>
+                        <span className={qqCss.ownerQqUnsavedHint}>{gatewayCopy.ownerQqUnsavedHint}</span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={state.saving || hasErrors}
+                          onClick={saveDraft}
+                        >
+                          {gatewayCopy.saveOwnerQqButton}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                   <HomeChoices<QqDeliveryTarget>
                     label={t.deliveryGroupTitle}
@@ -749,6 +791,7 @@ export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element 
                   fieldErrors={proactiveErrorEntries}
                   onPatch={patchDraft}
                   onStatusUpdated={handleProactiveStatusUpdated}
+                  onEnsureSaved={saveDraftAsync}
                 />
 
                 <QqVoiceSection

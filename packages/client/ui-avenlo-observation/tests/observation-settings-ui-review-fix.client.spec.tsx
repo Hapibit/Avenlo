@@ -79,4 +79,58 @@ describe('F-18 & V-07 UI review fixes (ObservationSettingsPage switch parity & s
     expect(spotlightSwitch?.getAttribute('aria-checked')).toBe('true')
   })
 
+  it('disables grounding save when clean, rejects invalid URLs inline, and allows valid http/https saves', async () => {
+    const setFeatureSettings = vi.fn(async (patch: { groundingEndpoint?: string; groundingModel?: string }) => ({
+      enableControl: true,
+      ambientEnabled: false,
+      ambientCategory: 'blind' as const,
+      ambientPaused: true,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+      groundingEndpoint: patch.groundingEndpoint ?? '',
+      groundingModel: patch.groundingModel ?? '',
+    }))
+    const view = render(
+      <ObservationSettingsPage
+        t={formatZh as never}
+        getSettings={async () => ({
+          enableControl: true,
+          ambientEnabled: false,
+          ambientCategory: 'blind' as const,
+          ambientPaused: true,
+          activeObserveSessions: 0,
+          activeControlSessions: 0,
+          groundingEndpoint: 'http://127.0.0.1:8000/v1/chat/completions',
+          groundingModel: 'UI-TARS-1.5-7B',
+        })}
+        setControlEnabled={vi.fn()}
+        revokeAllGlobal={vi.fn()}
+        setFeatureSettings={setFeatureSettings}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    const groundingCard = view.container.querySelector('[data-avenlo-settings-card="grounding"]')!
+    const summary = groundingCard.querySelector('summary')!
+    await act(async () => { fireEvent.click(summary) })
+    const endpointInput = groundingCard.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')!
+    const saveBtn = groundingCard.querySelector<HTMLButtonElement>('[data-avenlo-grounding-save]')!
+    expect(saveBtn.disabled).toBe(true)
+
+    await act(async () => { fireEvent.change(endpointInput, { target: { value: 'ftp://bad.example/api' } }) })
+    expect(saveBtn.disabled).toBe(true)
+    expect(groundingCard.querySelector('[data-avenlo-grounding-error]')?.textContent).toBe(zh.settingsGroundingEndpointInvalid)
+    expect(endpointInput.getAttribute('aria-invalid')).toBe('true')
+    await act(async () => { fireEvent.click(saveBtn) })
+    expect(setFeatureSettings).not.toHaveBeenCalled()
+
+    await act(async () => { fireEvent.change(endpointInput, { target: { value: 'https://vision.example/v1/chat/completions' } }) })
+    expect(saveBtn.disabled).toBe(false)
+    expect(groundingCard.querySelector('[data-avenlo-grounding-error]')).toBeNull()
+    await act(async () => { fireEvent.click(saveBtn) })
+    expect(setFeatureSettings).toHaveBeenCalledWith(
+      { groundingEndpoint: 'https://vision.example/v1/chat/completions', groundingModel: 'UI-TARS-1.5-7B' },
+      expect.any(AbortSignal),
+    )
+  })
 })

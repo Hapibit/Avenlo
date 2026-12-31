@@ -829,9 +829,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (installed.has(agent)) return
       if (!listRootAgents(scope.agents).includes(agent)) return
       trackedSessions.add(agent.session.id)
-      // Synchronously register static tools ONLY on `chat` and `super-agent` root presets (zero observation tools in `standard`).
+      // Synchronously register static tools ONLY on `chat`, `super-agent`, and study root presets (zero observation tools in `standard`).
       const agentPreset = agent.session.header.agentPreset ?? 'standard'
-      const disposeTools = (agentPreset === 'chat' || agentPreset === 'super-agent')
+      const disposeTools = (
+        agentPreset === 'chat' || agentPreset === 'super-agent' || agentPreset === 'study-scaffold' || agentPreset === 'study-socratic'
+      )
         ? registerAgentObservationBundle(agent)
         : () => {}
       const disposeScopeEffect = agent.ctx.effect(() => async () => {

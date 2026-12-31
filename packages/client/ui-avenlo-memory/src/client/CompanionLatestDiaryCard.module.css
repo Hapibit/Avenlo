@@ -1,9 +1,65 @@
 .card {
   display: grid;
-  gap: 12px;
-  padding: 12px 0 4px;
+  gap: 8px;
+  padding: 4px 0 2px;
   min-width: 0;
   font-variant-numeric: tabular-nums;
+}
+.emptyRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.emptyMeta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+.emptyRow .emptyHint {
+  line-height: 1.45;
+}
+.emptyMeta .schedulerLine {
+  gap: 2px 0;
+  color: var(--dsw-alias-label-tertiary);
+}
+.emptyMeta .schedulerLine[data-compact="true"] {
+  padding-top: 0;
+}
+.emptyMeta .schedulerLine > span:not(:last-child)::after {
+  content: '·';
+  margin-inline: 6px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.emptyMeta .schedulerStatus:not([data-tone="success"]):not([data-tone="warn"]):not([data-tone="error"]),
+.emptyMeta .schedulerMeta {
+  color: var(--dsw-alias-label-tertiary);
+}
+.lifeLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 32px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-link);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.lifeLink::after { content: '›'; font-size: 15px; line-height: 1; }
+.lifeLink:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+@media (hover: hover) {
+  .lifeLink:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 .header, .actions {
   display: flex;
@@ -78,4 +134,3 @@
   .actions { gap: 6px; }
   .actions button { min-height: 40px; padding-inline: 8px; }
 }
-/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

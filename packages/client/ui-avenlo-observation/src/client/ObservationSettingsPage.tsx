@@ -45,6 +45,17 @@ function isApplePlatform(): boolean {
     && /Mac|iPhone|iPad/iu.test(navigator.platform || navigator.userAgent)
 }
 
+function isValidGroundingEndpoint(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed === '') return true
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
 function logOptionalSettingsFallback(signal: AbortSignal, scope: string, error: unknown): void {
   if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
   console.debug(`[ui-avenlo-observation] ${scope}:`, error)
@@ -323,6 +334,7 @@ export function ObservationSettingsPage({
   const groundingModelDraft = groundingDraft?.model ?? savedGroundingModel
   const isGroundingDirty = groundingDraft !== null
     && (groundingDraft.endpoint !== savedGroundingEndpoint || groundingDraft.model !== savedGroundingModel)
+  const isGroundingEndpointInvalid = !isValidGroundingEndpoint(groundingEndpointDraft)
 
   const handleToggleCoDrive = useCallback((next: boolean): void => {
     handleUpdateFeatures({ coDriveEnabled: next })
@@ -348,11 +360,12 @@ export function ObservationSettingsPage({
   }, [])
 
   const handleSaveGrounding = useCallback((): void => {
+    if (!isGroundingDirty || !isValidGroundingEndpoint(groundingEndpointDraft)) return
     handleUpdateFeatures({
       groundingEndpoint: groundingEndpointDraft.trim(),
       groundingModel: groundingModelDraft.trim(),
     })
-  }, [groundingEndpointDraft, groundingModelDraft, handleUpdateFeatures])
+  }, [groundingEndpointDraft, groundingModelDraft, handleUpdateFeatures, isGroundingDirty])
   const hasGroundingService = Boolean(settings?.groundingEndpoint?.trim())
   const hasAnyActiveGrant = settings !== null && (settings.activeObserveSessions > 0 || settings.activeControlSessions > 0)
   const showFeatureControls =
@@ -577,6 +590,7 @@ export function ObservationSettingsPage({
                         value={groundingEndpointDraft}
                         placeholder={t('settingsGroundingEndpointPlaceholder')}
                         disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                        aria-invalid={isGroundingEndpointInvalid || undefined}
                         data-avenlo-grounding-endpoint=""
                         onChange={handleEndpointChange}
                       />
@@ -593,11 +607,22 @@ export function ObservationSettingsPage({
                       />
                     </label>
                   </div>
+                  {isGroundingEndpointInvalid && (
+                    <p role="alert" className={css.errorNotice} data-avenlo-grounding-error="">
+                      {t('settingsGroundingEndpointInvalid')}
+                    </p>
+                  )}
                   <div className={css.fieldActions}>
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                      disabled={
+                        loading
+                        || pendingOp !== null
+                        || setFeatureSettings === undefined
+                        || !isGroundingDirty
+                        || isGroundingEndpointInvalid
+                      }
                       data-avenlo-grounding-save=""
                       onClick={handleSaveGrounding}
                     >

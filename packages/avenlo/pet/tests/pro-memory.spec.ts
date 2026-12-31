@@ -115,6 +115,22 @@ describe('Pro-Memory unified prospective intents & proactive feedback self-calib
     expect(afterRetire.map(i => i.text)).toEqual(['下午三点评审架构方案'])
   })
 
+  it('classifies next-calendar-day todos within 24h as tomorrow instead of today', () => {
+    const now = new Date('2026-11-06T21:00:00+08:00').getTime()
+    const unified = buildUnifiedProspectiveIntents({
+      nowMs: now,
+      petTodos: [
+        { id: 'todo-today', text: '今晚完成接口文档收尾', dueAt: new Date('2026-11-06T23:30:00+08:00').getTime() },
+        { id: 'todo-tomorrow', text: '明天下午验收灰度发布', dueAt: new Date('2026-11-07T15:00:00+08:00').getTime() },
+      ],
+      maxItems: 5,
+    })
+
+    expect(unified.find(i => i.text === '今晚完成接口文档收尾')?.triggerCue).toBe('time-window')
+    expect(unified.find(i => i.text === '明天下午验收灰度发布')?.triggerCue).toBe('tomorrow')
+    expect(formatProspectiveIntentNote(unified, 2)).toContain('明天下午验收灰度发布（明日待办/约定')
+  })
+
   it('auto-calibrates ProactiveEngine & AttentionGate from replied / dismissed / ignored / silenced_after outcomes and retires replied intents', async () => {
     let now = new Date('2026-11-06T10:00:00+08:00').getTime()
     let profile = makeProfile()

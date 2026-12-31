@@ -78,10 +78,33 @@ export function AgentPresetLabel({
   } else if (rosterFailed && sessionLabel?.preset === preset && sessionLabel.source !== null) {
     text = presetDisplayText(sessionLabel.source, t)
   }
+  const isStudyPreset = preset === 'study-scaffold' || preset === 'study-socratic'
   return (
-    <span className={css.label} title={text?.description ?? t('headerHint')}>
-      <IconAgentPresetOutlineRegular size={14} className={css.icon} />
-      {text?.name ?? preset}
+    <span
+      className={css.label}
+      title={text?.description ?? t('headerHint')}
+      data-preset-kind={isStudyPreset ? 'study' : undefined}
+    >
+      {isStudyPreset ? (
+        <svg
+          width={14}
+          height={14}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={css.icon}
+          aria-hidden="true"
+        >
+          <path d="M2.25 4.25C2.25 3.7 2.7 3.25 3.25 3.25H6.25C7.22 3.25 8 4.03 8 5V12.75C7.52 12.27 6.88 12 6.2 12H3.25C2.7 12 2.25 11.55 2.25 11V4.25Z" />
+          <path d="M13.75 4.25C13.75 3.7 13.3 3.25 12.75 3.25H9.75C8.78 3.25 8 4.03 8 5V12.75C8.48 12.27 9.12 12 9.8 12H12.75C13.3 12 13.75 11.55 13.75 11V4.25Z" />
+        </svg>
+      ) : (
+        <IconAgentPresetOutlineRegular size={14} className={css.icon} />
+      )}
+      <span className={css.text}>{text?.name ?? preset}</span>
     </span>
   )
 }

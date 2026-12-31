@@ -47,7 +47,15 @@
   line-height: 28px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
+}
+
+.title:focus:not(:focus-visible) {
   outline: none;
+}
+
+.title:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .body {

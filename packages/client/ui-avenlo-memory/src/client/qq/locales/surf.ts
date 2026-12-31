@@ -75,30 +75,14 @@ export function formatSurfTimestamps(timestampsSec: readonly number[] | undefine
   return valid.map(formatSurfDuration).join(' · ')
 }
 
-const SURF_REASON_LABELS: Readonly<Record<QqLocale, Readonly<Record<string, string>>>> = {
-  zh: {
-    surfed_popular_bilibili: '已逛完 B 站热门',
-    surfed_trending_douyin: '已逛完抖音热榜',
-    no_unseen_douyin_trend: '抖音热榜暂时没有还没看过的新话题',
-  },
-  en: {
-    surfed_popular_bilibili: 'Browsed Bilibili popular feed',
-    surfed_trending_douyin: 'Browsed Douyin trending feed',
-    no_unseen_douyin_trend: 'No unseen Douyin trending topics right now',
-  },
-}
-
 /**
- * Translate a Bilibili/Douyin surf result or skip reason into localized plain language.
+ * Translate a video-browse result or skip reason into localized plain language.
  * @param reason - Raw surf reason code from Host.
  * @param locale - Active UI locale.
  * @returns Localized human-readable surf reason text.
  */
 export function translateSurfReason(reason: string, locale: QqLocale): string {
-  const clean = reason.trim()
-  const direct = SURF_REASON_LABELS[locale][clean]
-  if (direct !== undefined) return direct
-  return translateQqErrorCode(clean, locale)
+  return translateQqErrorCode(reason.trim(), locale)
 }
 
 /**

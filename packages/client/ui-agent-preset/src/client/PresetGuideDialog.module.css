@@ -1,7 +1,7 @@
 @keyframes guideDialogIn {
   from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.97);
+    opacity: 0.96;
+    transform: translateY(6px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -19,18 +19,21 @@
 }
 
 .guideDialog {
+  --dsw-alias-bg-module-platform: var(--dsw-alias-settings-well-fill);
   box-sizing: border-box;
   width: min(640px, 100%);
-  height: min(600px, 100%);
-  max-height: 100%;
+  height: min(500px, calc(100% - 24px));
+  max-height: min(600px, 100%);
   padding: 0;
   gap: 0;
-  animation: guideDialogIn 200ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+  background: var(--dsw-alias-bg-layer-1);
+  animation: guideDialogIn 130ms var(--dsw-ease-out, cubic-bezier(0.32, 0.72, 0, 1)) backwards;
 }
 
-/* css-selector-gate: the protected ui-primitives Modal renders the backdrop before the dialog with no keyable hook; :has scopes this restored 0.4 backdrop fade to the guide dialog. */
+/* css-selector-gate: the protected ui-primitives Modal renders the backdrop before the dialog with no keyable hook; :has scopes this restored 0.4 backdrop fade and deeper mask to the guide dialog. */
 :global([role='presentation']):has(> .guideDialog) > [aria-hidden='true'] {
-  animation: guideFadeIn 180ms ease-out backwards;
+  --dsw-alias-bg-mask-1: var(--dsw-alias-bg-mask-3);
+  animation: guideFadeIn 150ms ease-out backwards;
 }
 
 .guideLayout {
@@ -42,7 +45,7 @@
 
 .guideHeader {
   flex: none;
-  padding: 24px 24px 20px 28px;
+  padding: 24px 24px 16px;
 }
 
 .guideTitleRow {
@@ -54,26 +57,27 @@
 
 .guideTitle {
   margin: 0;
-  font-size: 20px;
-  line-height: 28px;
+  font-size: 18px;
+  line-height: 26px;
   font-weight: 600;
 }
 
 .guideIntro {
   margin: 8px 0 0;
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: 13.5px;
+  line-height: 1.6;
   text-wrap: pretty;
   color: var(--dsw-alias-label-secondary);
 }
 
 .guideClose {
-  width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  margin-inline-end: -8px;
   padding: 0;
   border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
   transition: background-color 120ms ease-out, color 120ms ease-out, transform 100ms ease-out;
 }
 
@@ -83,7 +87,18 @@
 
 .guideTabs {
   flex: none;
-  margin: 0 28px 22px;
+  width: fit-content;
+  min-width: 240px;
+  margin: 0 24px 18px;
+  font-size: 13px;
+}
+
+.guideTabs [role='tab'] {
+  font-size: 13px;
+}
+
+:global(body[data-ds-dark-theme]) .guideTabs {
+  --dsw-alias-border-l3: var(--dsw-alias-border-l1);
 }
 
 .guidePanel {
@@ -93,9 +108,9 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  padding: 0 24px 24px 28px;
-  font-size: 16px;
+  scrollbar-gutter: auto;
+  padding: 0 24px 24px;
+  font-size: 13.5px;
   color: var(--dsw-alias-label-primary);
   overflow-wrap: anywhere;
 }
@@ -106,9 +121,9 @@
 }
 
 .guidePanel h3 {
-  margin: 28px 0 10px;
-  font-size: 16px;
-  line-height: 24px;
+  margin: 20px 0 6px;
+  font-size: 14.5px;
+  line-height: 22px;
   font-weight: 600;
 }
 
@@ -117,31 +132,35 @@
 }
 
 .guidePanel p {
-  margin: 0 0 16px;
-  font-size: 16px;
+  margin: 0 0 12px;
+  font-size: 13.5px;
   line-height: 1.65;
+  line-break: strict;
+  word-break: normal;
   text-wrap: pretty;
   color: var(--dsw-alias-label-primary);
 }
 
 .guidePanel blockquote {
   margin: 10px 0 14px;
-  padding: 14px 16px;
-  border: 0;
+  padding: 12px 16px;
+  border: none;
   border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-module-platform);
+  background: var(--dsw-alias-settings-well-fill);
 }
 
 .guidePanel blockquote p {
   margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
   color: var(--dsw-alias-label-primary);
 }
 
 /* Usage pages emphasize the example input, with expected results as supporting copy. */
 .guidePanel[data-guide-page='usage'] p {
   margin-bottom: 12px;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 13.5px;
+  line-height: 1.6;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -150,7 +169,7 @@
 }
 
 .guideExample + .guideExample {
-  margin-top: 28px;
+  margin-top: 24px;
 }
 
 .guideExampleHeader {
@@ -161,11 +180,15 @@
   margin-bottom: 8px;
 }
 
-.guideExampleTag {
-  flex-shrink: 0;
-  gap: 4px;
+.guideCopyButton {
+  margin-inline-start: auto;
+  min-width: 72px;
+  min-height: 28px;
+  justify-content: center;
+  padding: 0 10px;
+  background: var(--dsw-alias-settings-input-fill, var(--dsw-alias-bg-layer-1));
   font-size: 12px;
-  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
 }
 
 .guidePanel[data-guide-page='usage'] blockquote {
@@ -175,8 +198,8 @@
 
 .guidePanel[data-guide-page='usage'] blockquote p {
   margin: 0;
-  font-size: 16px;
-  line-height: 26px;
+  font-size: 14px;
+  line-height: 1.6;
   color: var(--dsw-alias-label-primary);
 }
 

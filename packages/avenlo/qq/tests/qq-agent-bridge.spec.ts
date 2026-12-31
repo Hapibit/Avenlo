@@ -459,12 +459,31 @@ describe('QqOwnerAgentBridge core security, routing, locking, timers, and cancel
     const root = createMockDesktopAgent({ id: 'sess-main', title: '主会话' })
     const h = setupHarness({ mode: 'off', agents: [root.agent] })
 
-    // 1. Mode 'off': even verified owner /do is not intercepted
+    // 1. Mode 'off': normal owner chat falls through, verified owner /do gets honest mode_off reply (with dedup),
+    // and non-owner/group /do stays silently unhandled.
+    const casualOffMsg = makeOwnerDmMsg('早安呀吃早饭了吗')
+    const casualOffPrincipal = resolveQqTurnPrincipal({ messages: [casualOffMsg], verifiedOwnerQqId: h.ownerQq })
+    expect(await h.bridge.tryHandleOwnerBatch([casualOffMsg], casualOffPrincipal)).toEqual({ handled: false })
+    expect(h.socket.privateTexts).toHaveLength(0)
+
     const ownerMsg = makeOwnerDmMsg('/do 跑一下单测')
     const ownerPrincipal = resolveQqTurnPrincipal({ messages: [ownerMsg], verifiedOwnerQqId: h.ownerQq })
     expect(ownerPrincipal.isVerifiedOwner).toBe(true)
-    expect(await h.bridge.tryHandleOwnerBatch([ownerMsg], ownerPrincipal)).toEqual({ handled: false })
+    expect(await h.bridge.tryHandleOwnerBatch([ownerMsg], ownerPrincipal)).toEqual({ handled: true, action: 'mode_off' })
+    expect(h.socket.privateTexts).toHaveLength(1)
+    expect(h.socket.privateTexts[0]?.text).toContain('尚未开启')
+    expect(h.socket.privateTexts[0]?.text).toContain('/do')
+    expect(await h.bridge.tryHandleOwnerBatch([ownerMsg], ownerPrincipal)).toEqual({ handled: true, action: 'duplicate' })
+    expect(h.socket.privateTexts).toHaveLength(1)
     expect(root.followups).toHaveLength(0)
+
+    const offGroupMsg = makeOwnerDmMsg('/do 跑一下单测', { surface: 'qq_group', groupId: asQqGroupId('880011') })
+    const offGroupPrincipal = resolveQqTurnPrincipal({ messages: [offGroupMsg], verifiedOwnerQqId: h.ownerQq })
+    expect(await h.bridge.tryHandleOwnerBatch([offGroupMsg], offGroupPrincipal)).toEqual({ handled: false })
+    const offStrangerMsg = makeOwnerDmMsg('/do 跑一下单测', { senderId: asQqUserId('20002'), senderNickname: '陌生人' })
+    const offStrangerPrincipal = resolveQqTurnPrincipal({ messages: [offStrangerMsg], verifiedOwnerQqId: h.ownerQq })
+    expect(await h.bridge.tryHandleOwnerBatch([offStrangerMsg], offStrangerPrincipal)).toEqual({ handled: false })
+    expect(h.socket.privateTexts).toHaveLength(1)
 
     // 2. Enable 'auto': group chat & stranger DM are still 100% blocked (even when owner speaks in group)
     h.setMode('auto')

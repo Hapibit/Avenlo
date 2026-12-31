@@ -4,7 +4,6 @@
  */
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
-  StudyPedagogyMode,
   StudyPromptEventDetail,
   StudySourceRef,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
@@ -27,8 +26,6 @@ export interface StudyWorkbenchPageInjected {
     limit: number | undefined,
     signal: AbortSignal,
   ) => Promise<StudyWorkbenchOverview>
-  readonly getStudyMode: (signal: AbortSignal) => Promise<StudyPedagogyMode | undefined>
-  readonly setStudyMode: (mode: StudyPedagogyMode, signal: AbortSignal) => Promise<void>
   readonly recordReview: (
     id: MemoryId,
     rating: 1 | 2 | 3 | 4,

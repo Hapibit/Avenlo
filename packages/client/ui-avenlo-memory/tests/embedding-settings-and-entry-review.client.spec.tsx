@@ -255,7 +255,8 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
     fireEvent.click(screen.getByRole('button', { name: zh.domainStudy }))
     expect(observedAddresses.some(addr => addr.includes('domain=study'))).toBe(true)
 
-    // Click FSRS-6 rating 3 ("独立对") -> displays mastered promotion toast when promotedToMastered=true
+    // Expand details drawer first, then click FSRS-6 rating 3 ("独立对") -> displays mastered promotion toast
+    fireEvent.click(screen.getByRole('button', { name: zh.memoryDetails }))
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.studyRateGood }))
     })

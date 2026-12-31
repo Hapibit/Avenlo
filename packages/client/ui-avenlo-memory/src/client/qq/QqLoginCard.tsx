@@ -210,101 +210,6 @@ export function NapcatAdvancedControls(props: NapcatAdvancedControlsProps): Reac
   )
 }
 
-/** Props accepted by `BiliLoginSection`. */
-export interface BiliLoginSectionProps {
-  readonly session: QqLoginSession
-  readonly locale: QqLocale
-  readonly t: QqTranslator
-}
-
-/**
- * Render the optional Bilibili QR login section cleanly scoped inside the Bilibili browsing card.
- * @param props - Shared login session, locale, and copy dictionary.
- * @returns Embedded Bilibili account & QR block.
- */
-export function BiliLoginSection(props: BiliLoginSectionProps): React.JSX.Element | null {
-  const { session, locale, t } = props
-  const { snapshot, biliBusyAction, biliError, runBiliAction } = session
-  const handleBiliLogout = useCallback(() => { void runBiliAction({ action: 'bili_logout' }) }, [runBiliAction])
-  const handleBiliQrStart = useCallback(() => { void runBiliAction({ action: 'bili_qr_start' }) }, [runBiliAction])
-  if (!snapshot) return null
-  const { bili } = snapshot
-  const busy = biliBusyAction !== null
-  const hasBiliQr = isSafeImageDataUrl(bili.qrDataUrl)
-  const errorText = biliError || bili.error
-
-  return (
-    <div className={qqCss.biliSection}>
-      <div className={qqCss.biliHeader}>
-        <span className={qqCss.stepsHeading}>{t.login.biliSectionTitle}</span>
-        <span className={qqCss.statusReadout} data-tone={bili.loggedIn ? 'success' : 'neutral'}>
-          {bili.loggedIn ? t.login.biliStatusLoggedIn : t.login.biliStatusGuest}
-        </span>
-      </div>
-
-      {errorText && (
-        <p role="alert" className={qqCss.errorCallout}>
-          {translateQqErrorCode(errorText, locale)}
-        </p>
-      )}
-
-      {bili.loggedIn ? (
-        <div className={qqCss.loggedInBanner}>
-          <div className={qqCss.itemBody}>
-            <span className={qqCss.itemTitle}>{t.login.biliLoggedInSummary(bili.uname, bili.maskedUid)}</span>
-            <span className={lifeCss.note}>{t.login.biliReadOnlyLockNote}</span>
-          </div>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={handleBiliLogout}
-          >
-            {t.login.biliLogoutButton}
-          </Button>
-        </div>
-      ) : hasBiliQr ? (
-        <div className={qqCss.qrLayout}>
-          <div className={qqCss.biliQrFrame} data-has-qr="true">
-            <img src={bili.qrDataUrl} alt={t.login.biliQrAlt} className={qqCss.qrImage} />
-            {bili.phase === 'scanned' && (
-              <div className={qqCss.qrScannedOverlay} aria-live="polite">
-                {t.login.biliPhaseScanned}
-              </div>
-            )}
-          </div>
-          <div className={qqCss.qrInstructions}>
-            <span className={qqCss.itemTitle}>{t.login.biliPhaseText(bili.phase)}</span>
-            <p className={lifeCss.note}>{t.login.biliReadOnlyLockNote}</p>
-            <div className={lifeCss.actions}>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busy}
-                onClick={handleBiliQrStart}
-              >
-                {t.login.refreshQrButton}
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className={qqCss.biliIdleRow}>
-          <p className={lifeCss.note}>{t.login.biliReadOnlyLockNote}</p>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={handleBiliQrStart}
-          >
-            {t.login.biliStartQrButton}
-          </Button>
-        </div>
-      )}
-    </div>
-  )
-}
-
 /** Optional advanced connection controls owned by the QQ connection card. */
 export interface QqAdvancedConnectionProps {
   readonly open: boolean
@@ -704,7 +609,13 @@ export function QqLoginCard(props: QqLoginCardProps): React.JSX.Element {
             </div>
 
             <div className={qqCss.qrInstructions}>
-              <p className={lifeCss.note}>{t.login.phoneStepsTitle}</p>
+              <p className={lifeCss.note}>
+                {!snapshot.safetyAcknowledged
+                  ? t.login.stepGuideNeedAck
+                  : hasQqQr
+                    ? t.login.phoneStepsTitle
+                    : t.login.stepGuideNeedQr}
+              </p>
               <div className={qqCss.qrActionBar}>
                 <div className={lifeCss.actions}>
                   <Button

@@ -20,9 +20,9 @@ it('restores the pre-0.4 flex panel, 204px nav rail, and 48px header', () => {
   expect(desktopPanel).not.toContain('grid-template')
   expect(css).not.toContain('grid-template-areas')
   expect(css).toMatch(
-    /\.nav\s*\{[^}]*width:\s*204px;[^}]*padding:\s*20px 10px 14px;[^}]*background:\s*var\(--dsw-alias-settings-nav-fill\);/,
+    /\.nav\s*\{[^}]*width:\s*204px;[^}]*padding:\s*0 10px 14px;[^}]*background:\s*var\(--dsw-alias-settings-nav-fill\);/,
   )
-  expect(css).toMatch(/\.navTitle\s*\{[^}]*padding:\s*0 10px;[^}]*font-size:\s*15px;/)
+  expect(css).toMatch(/\.navTitle\s*\{[^}]*height:\s*48px;[^}]*padding:\s*0 10px;[^}]*font-size:\s*15px;/)
   expect(css).toMatch(/\.navCell\s*\{[^}]*height:\s*34px;[^}]*font-size:\s*13px;/)
   expect(css).toMatch(/\.header\s*\{[^}]*height:\s*48px;[^}]*padding:\s*8px 16px 8px 28px;/)
   expect(css).toMatch(/\.options\s*\{[^}]*padding:\s*16px 28px 36px;/)
@@ -51,7 +51,8 @@ it('matches the <= 688px mobile sheet contract with 40px targets and scroll fade
   expect(css).toMatch(/@media \(max-width: 688px\)\s*\{[\s\S]*?\.close\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;/)
   expect(css).toMatch(/\.actions button\s*\{[^}]*min-height:\s*40px;/)
   expect(css).toMatch(/\.options\s*\{[^}]*padding:\s*12px 16px 56px;/)
-  expect(css).toContain('mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);')
+  expect(css).toContain('mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent 100%);')
+  expect(css).not.toContain('mask-image: linear-gradient(to bottom,')
   expect(css).not.toContain('padding: 0 160px 0 0;')
 })
 

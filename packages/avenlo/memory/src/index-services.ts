@@ -3,7 +3,6 @@
  * Strictly acyclic: never imports `index.ts`.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { isStudyPedagogyMode, type StudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
@@ -85,9 +84,6 @@ interface LaunchEnvReader {
 interface CompanionSilentProvider {
   silent(): boolean
 }
-interface CompanionStudyModeProvider {
-  studyMode(): unknown
-}
 interface ContextServiceGetter {
   get(name: string): unknown
 }
@@ -102,9 +98,6 @@ function isLaunchEnvReader(value: unknown): value is LaunchEnvReader {
 }
 function isCompanionSilentProvider(value: unknown): value is CompanionSilentProvider {
   return isPlainRecord(value) && typeof value['silent'] === 'function'
-}
-function isCompanionStudyModeProvider(value: unknown): value is CompanionStudyModeProvider {
-  return isPlainRecord(value) && typeof value['studyMode'] === 'function'
 }
 
 /**
@@ -129,23 +122,6 @@ export function readLaunchEnv(ctx: Context, envName: string): string | undefined
 export function isCompanionSilent(ctx: Context): boolean {
   const svc = readOptionalContextService(ctx, 'avenloCompanion')
   return isCompanionSilentProvider(svc) && svc.silent()
-}
-
-/**
- * 读取搭子服务当前的个性化伴学脚手架模式（`off` / `gentle-scaffold` / `strict-socratic`）。
- * @param ctx - Cordis 上下文。
- * @returns 搭子服务暴露合法伴学模式时返回对应枚举，否则返回 `undefined`。
- */
-export function readCompanionStudyMode(ctx: Context): StudyPedagogyMode | undefined {
-  const svc = readOptionalContextService(ctx, 'avenloCompanion')
-  if (!isCompanionStudyModeProvider(svc)) return undefined
-  try {
-    const mode = svc.studyMode()
-    return isStudyPedagogyMode(mode) ? mode : undefined
-  } catch (error) {
-    ctx.logger.debug('avenlo-memory: avenloCompanion.studyMode() failed: %s', error)
-    return undefined
-  }
 }
 
 /**

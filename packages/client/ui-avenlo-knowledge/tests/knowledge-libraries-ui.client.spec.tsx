@@ -1415,9 +1415,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       })
       expect(workspaceStatus).toHaveBeenCalledWith('ws-alpha', expect.any(AbortSignal))
       expect(container.textContent).not.toContain(zh.librariesShelfTitle)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
 
       // 1. Recovery via subscribeReset once backend supports libraries again.
       supported = true
@@ -1438,8 +1438,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
         expect(container.textContent).toContain('codfish-fallback.md')
       })
       expect(container.textContent).not.toContain(zh.librariesShelfTitle)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
 
       supported = true
       await renderSettings({ ...libraries })
@@ -1891,9 +1892,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       })
       expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsAlpha)
       expect(container.textContent).not.toContain(backfillHint)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
 
       // Switch workspace dropdown from ws-alpha -> ws-beta.
       const wsSelect = container.querySelector<HTMLButtonElement>('#knowledge-workspace-select')
@@ -1914,9 +1915,9 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
         expect(workspaceStatus).toHaveBeenLastCalledWith(wsBeta, expect.any(AbortSignal))
       })
       expect(container.querySelector('#knowledge-workspace-select')?.getAttribute('data-selected-value')).toBe(wsBeta)
-      expect(container.querySelector(`section[aria-label="${zh.ragflowTitle}"]`)).toBeNull()
-      expect(container.textContent).not.toContain(zh.ragflowRemoteOnlyHint)
-      expect(container.textContent).not.toContain(zh.ragflowDisableButton)
+      expect(container.querySelector('section[aria-label="外部知识库"]')).toBeNull()
+      expect(container.textContent).not.toContain('RAGFlow')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
 
       // Remount WorkspaceScopeSection by restoring libraries.
       workspaceLibraries.mockClear()

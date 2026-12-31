@@ -4,6 +4,30 @@
  */
 import { isPlainRecord, isSafeRelativeStudyPath, sliceUtf16Safe } from './guards.ts'
 
+/** 原生双学习预设 ID 列表（引导伴学模式 / 苏格拉底模式）。 */
+export const AVENLO_STUDY_PRESET_IDS = ['study-scaffold', 'study-socratic'] as const
+
+/** 原生学习预设 ID 联合类型。 */
+export type AvenloStudyPresetId = typeof AVENLO_STUDY_PRESET_IDS[number]
+
+/**
+ * 判断给定会话 `agentPreset` 是否为原生学习预设（`study-scaffold` 或 `study-socratic`）。
+ * @param agentPreset - 会话头部的预设标识。
+ * @returns 属于 `AvenloStudyPresetId` 时返回 `true`。
+ */
+export function isAvenloStudyPreset(agentPreset: string | undefined): agentPreset is AvenloStudyPresetId {
+  return agentPreset === 'study-scaffold' || agentPreset === 'study-socratic'
+}
+
+/**
+ * 判断给定会话 `agentPreset` 是否启用 Avenlo 搭子与多域工具集（`chat`、`super-agent` 与原生双学习预设）。
+ * @param agentPreset - 会话头部的预设标识。
+ * @returns 应挂载搭子与多域工具时返回 `true`。
+ */
+export function isAvenloCompanionCapablePreset(agentPreset: string | undefined): boolean {
+  return agentPreset === 'chat' || agentPreset === 'super-agent' || isAvenloStudyPreset(agentPreset)
+}
+
 /** 伴学脚手架互动模式：关闭 / 温柔脚手架（默认）/ 严格苏格拉底。 */
 export const STUDY_PEDAGOGY_MODES = ['off', 'gentle-scaffold', 'strict-socratic'] as const
 

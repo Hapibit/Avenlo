@@ -93,6 +93,7 @@ export interface MemoryEntryCurrentTabProps {
   readonly manual: MemoryEntryManualSlice
   readonly pagination: MemoryEntryPaginationSlice
   readonly capabilities: MemoryEntryCapabilities
+  readonly secondaryManualCta?: boolean | undefined
   readonly onClearFilters: () => void
   readonly onTogglePendingUpdates: () => void
 }
@@ -102,6 +103,7 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
     t, tabId, page, owner, ready, revision, data, emptyLibrary, memoryFiltered,
     showPending, canRejectDraft, actionWorkspaceId, currentSessionId,
     preferenceByFactId, exportableRecords, actions, backup, manual, pagination, capabilities,
+    secondaryManualCta = false,
     onClearFilters, onTogglePendingUpdates,
   } = props
 
@@ -227,7 +229,7 @@ export function MemoryEntryCurrentTab(props: MemoryEntryCurrentTabProps): React.
             {emptyLibrary && !manual.manualOpen && importBackup}
             <Button
               size="sm"
-              variant={manual.manualOpen ? 'ghost' : 'primary'}
+              variant={manual.manualOpen ? 'ghost' : secondaryManualCta ? 'outline' : 'primary'}
               className={management.manualCta}
               aria-expanded={manual.manualOpen}
               onClick={manual.onToggleManualOpen}

@@ -258,6 +258,47 @@ describe('ProviderOnboardingDialog', () => {
     expect(h.complete).not.toHaveBeenCalled()
   })
 
+  it('clears the entered API key when switching providers so credentials cannot cross-submit', async () => {
+    const h = harness({ includePiAi: true })
+    render(<ProviderOnboardingDialog {...h.props} />)
+    await screen.findByRole('dialog')
+    const keyInput = screen.getByLabelText<HTMLInputElement>(en.keyInput)
+    fireEvent.change(keyInput, { target: { value: 'sk-anthropic-secret' } })
+    expect(keyInput.value).toBe('sk-anthropic-secret')
+    fireEvent.click(screen.getByRole('radio', { name: en.onboardingProviderOpenai }))
+    expect(screen.getByLabelText<HTMLInputElement>(en.keyInput).value).toBe('')
+  })
+
+  it('skips re-writing settings when retrying after a failed credential store', async () => {
+    const h = harness({ includePiAi: true })
+    h.set
+      .mockResolvedValueOnce(remoteFail('credential store offline'))
+      .mockResolvedValueOnce(remoteOk(undefined))
+    render(<ProviderOnboardingDialog {...h.props} />)
+    await screen.findByRole('dialog')
+    fireEvent.click(screen.getByRole('radio', { name: en.onboardingProviderOpenai }))
+    fireEvent.change(screen.getByLabelText(en.keyInput), { target: { value: 'sk-openai-retry' } })
+    fireEvent.click(screen.getByRole('button', { name: en.onboardingStartChatting }))
+    expect(await screen.findByText('credential store offline')).toBeTruthy()
+    expect(h.mutate).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: en.onboardingStartChatting }))
+    await waitFor(() => { expect(h.complete).toHaveBeenCalledOnce() })
+    expect(h.mutate).toHaveBeenCalledTimes(1)
+    expect(h.set).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps keyboard focus on the provider radio group when navigating with arrow keys', async () => {
+    const h = harness({ includePiAi: true })
+    render(<ProviderOnboardingDialog {...h.props} />)
+    await screen.findByRole('dialog')
+    const zhipu = screen.getByRole('radio', { name: en.onboardingProviderZhipu })
+    zhipu.focus()
+    fireEvent.keyDown(zhipu, { key: 'ArrowRight' })
+    const ollama = screen.getByRole('radio', { name: en.onboardingProviderOllama })
+    expect(ollama.getAttribute('aria-checked')).toBe('true')
+    expect(document.activeElement).toBe(ollama)
+  })
+
   it('allows configure-later dismissal without opening settings', async () => {
     const h = harness()
     render(<ProviderOnboardingDialog {...h.props} />)

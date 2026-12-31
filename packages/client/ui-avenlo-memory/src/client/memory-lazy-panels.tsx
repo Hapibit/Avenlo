@@ -65,16 +65,53 @@ export function preloadMemoryTabPanels(): void {
     'companionSettings',
     'memoryHistory',
     'memoryHealth',
+    'personalTodos',
+    'companionPromises',
   ]
   for (const key of tabKeys) {
     void preloadMemoryLazyPanel(key)
   }
 }
 
-type LazySkeletonVariant = 'page' | 'hero' | 'modal'
+type LazySkeletonVariant = 'page' | 'hero' | 'modal' | 'todos'
 
 /** Tokenized lightweight placeholder rendered while a lazy memory/companion chunk loads. */
-export function MemoryLazyFallback({ variant = 'page' }: { readonly variant?: LazySkeletonVariant }): React.JSX.Element {
+export function MemoryLazyFallback({
+  variant = 'page',
+  loadingLabel,
+}: {
+  readonly variant?: LazySkeletonVariant
+  readonly loadingLabel?: string | undefined
+}): React.JSX.Element {
+  if (variant === 'todos') {
+    return (
+      <div
+        className={`${css.lazySkeleton} ${css.lazySkeletonTodos}`}
+        role="status"
+        aria-busy="true"
+        data-memory-lazy-skeleton="todos"
+      >
+        {loadingLabel !== undefined && loadingLabel.length > 0 && (
+          <span className={css.lazySkeletonCaption}>{loadingLabel}</span>
+        )}
+        <div className={css.lazySkeletonComposer} aria-hidden="true" />
+        <div className={css.lazySkeletonRows} aria-hidden="true">
+          <div className={css.lazySkeletonRow}>
+            <span className={css.lazySkeletonDot} />
+            <span className={`${css.lazySkeletonBar} ${css.lazySkeletonRowWide}`} />
+          </div>
+          <div className={css.lazySkeletonRow}>
+            <span className={css.lazySkeletonDot} />
+            <span className={`${css.lazySkeletonBar} ${css.lazySkeletonRowMid}`} />
+          </div>
+          <div className={css.lazySkeletonRow}>
+            <span className={css.lazySkeletonDot} />
+            <span className={`${css.lazySkeletonBar} ${css.lazySkeletonRowShort}`} />
+          </div>
+        </div>
+      </div>
+    )
+  }
   const variantClass = variant === 'hero'
     ? css.lazySkeletonHero
     : variant === 'modal'
@@ -151,12 +188,28 @@ export function LazyMemoryHistoryTabPanel(props: ComponentProps<typeof MemoryHis
 
 /** Lazy-loaded wrapper for {@link PersonalTodos}. */
 export function LazyPersonalTodos(props: ComponentProps<typeof PersonalTodos>): React.JSX.Element {
-  return <Suspense fallback={<MemoryLazyFallback variant="page" />}><PersonalTodosLazy {...props} /></Suspense>
+  return <Suspense fallback={<MemoryLazyFallback variant="todos" loadingLabel={props.t('loading')} />}><PersonalTodosLazy {...props} /></Suspense>
 }
 
 /** Lazy-loaded wrapper for {@link CompanionPromises}. */
 export function LazyCompanionPromises(props: ComponentProps<typeof CompanionPromises>): React.JSX.Element {
-  return <Suspense fallback={<MemoryLazyFallback variant="page" />}><CompanionPromisesLazy {...props} /></Suspense>
+  return <Suspense fallback={<MemoryLazyFallback variant="todos" loadingLabel={props.t('loading')} />}><CompanionPromisesLazy {...props} /></Suspense>
+}
+
+/** Unified Suspense wrapper for the personal to-dos tab so initial load shows one structural skeleton. */
+export function LazyTodosTabPanels({
+  todosProps,
+  promisesProps,
+}: {
+  readonly todosProps: ComponentProps<typeof PersonalTodos>
+  readonly promisesProps: ComponentProps<typeof CompanionPromises>
+}): React.JSX.Element {
+  return (
+    <Suspense fallback={<MemoryLazyFallback variant="todos" loadingLabel={todosProps.t('loading')} />}>
+      <PersonalTodosLazy {...todosProps} />
+      <CompanionPromisesLazy {...promisesProps} />
+    </Suspense>
+  )
 }
 
 /** Lazy-loaded wrapper for {@link StudyReviewModal}. */

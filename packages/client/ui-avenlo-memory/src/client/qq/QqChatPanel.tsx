@@ -702,7 +702,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={!remote || syncing}
+                    disabled={!remote || gatewayDisconnected || syncing}
                     onClick={handleSyncContactsClick}
                   >
                     {syncing ? copy.syncingButton : copy.syncButton}
@@ -768,7 +768,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
                     size="sm"
                     variant="outline"
                     className={chatCss.threadActionBtn}
-                    disabled={!remote || testingPush}
+                    disabled={!remote || gatewayDisconnected || testingPush}
                     onClick={handleTestPushClick}
                   >
                     {testingPush ? copy.testPushingButton : copy.testPushButton}
@@ -811,7 +811,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
                       placeholder={copy.composerPlaceholder}
                       enterKeyHint="send"
                       value={composerText}
-                      disabled={!remote || !selectedConversation || sending}
+                      disabled={!remote || gatewayDisconnected || !selectedConversation || sending}
                       onCompositionStart={handleComposerCompositionStart}
                       onCompositionEnd={handleComposerCompositionEnd}
                       onKeyDown={onComposerKeyDown}
@@ -822,7 +822,7 @@ export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
                     type="submit"
                     variant="primary"
                     className={chatCss.sendButton}
-                    disabled={!remote || !selectedConversation || sending || composerText.trim().length === 0}
+                    disabled={!remote || gatewayDisconnected || !selectedConversation || sending || composerText.trim().length === 0}
                   >
                     {sending ? copy.sendingButton : copy.sendButton}
                   </Button>

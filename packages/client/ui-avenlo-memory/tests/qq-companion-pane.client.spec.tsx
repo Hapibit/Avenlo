@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -614,6 +616,9 @@ describe('qq-ui-controller validation and reducer hygiene', () => {
     expect(validateQqDraft({ ...base, ownerQq: '01234' }).ownerQq).toBe('qq.err.owner_qq')
     expect(validateQqDraft({ ...base, botQq: '1234567890123456789' }).botQq).toBeUndefined()
     expect(validateQqDraft({ ...base, ownerQq: 'openid_ABC-123' }).ownerQq).toBeUndefined()
+    expect(validateQqDraft({ ...base, ownerQq: '31****80' }, { ...base, ownerQq: '' }).ownerQq).toBe('qq.err.owner_qq')
+    expect(validateQqDraft({ ...base, ownerQq: '••••••••' }, { ...base, ownerQq: '' }).ownerQq).toBe('qq.err.owner_qq')
+    expect(validateQqDraft({ ...base, ownerQq: '31****80' }, { ...base, ownerQq: '31****80' }).ownerQq).toBeUndefined()
     expect(validateQqDraft({ ...base, ttsVoiceId: '   ' }).ttsVoiceId).toBe('qq.err.voice_id')
     expect(validateQqDraft({ ...base, ttsVoiceId: 'a'.repeat(65) }).ttsVoiceId).toBe('qq.err.voice_id')
   })
@@ -3050,9 +3055,15 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
     fireEvent.click(within(callout).getByRole('button', { name: '去填写 QQ 号' }))
     expect(document.activeElement).toBe(ownerInput)
 
-    // Typing an Owner QQ hides the empty-owner callout immediately.
+    // Typing an Owner QQ keeps the callout visible as a focus guide and shows a single inline Save QQ Number button.
     fireEvent.change(ownerInput, { target: { value: '12345678' } })
-    expect(screen.queryByText('还差一步：填写你的 QQ 号')).toBeNull()
+    expect(screen.getByText('已填写你的 QQ 号，尚未保存')).toBeTruthy()
+    expect(screen.getByText('已填写但尚未保存，点击保存后生效')).toBeTruthy()
+    expect(within(callout).getByRole('button', { name: '去填写 QQ 号' })).toBeTruthy()
+    const saveQqButtons = screen.getAllByRole('button', { name: '保存 QQ 号' })
+    expect(saveQqButtons).toHaveLength(1)
+    expect(callout.textContent).not.toMatch(/视频分享|分享视频/u)
+    expect(document.body.textContent).not.toMatch(/视频分享|分享视频/u)
 
     // Unrelated Bilibili & idle-watching cross-tab filler is removed from Preferences & Voice.
     expect(screen.queryByRole('checkbox', { name: zhT.surfEnableCheck })).toBeNull()
@@ -3148,5 +3159,112 @@ describe('QQ UX P1/P2 fixes: local NapCat import, sticker inline edit, Bilibili 
       else Reflect.deleteProperty(document, 'visibilityState')
       vi.useRealTimers()
     }
+  })
+
+  it('auto-saves unsaved ownerQq via inline Save QQ Number, sticky footer, and proactive trigger button', async () => {
+    const zhT = createQqTranslator('zh')
+    const callOrder: string[] = []
+    let currentOv = makeOverview({
+      gatewayStatus: 'connected',
+      maskedOwnerQq: '',
+      proactiveReachoutEnabled: false,
+      proactiveThreshold: 85,
+    })
+    const saveSettings = vi.fn(async (input: QqSettingsSaveRequest) => {
+      callOrder.push('saveSettings')
+      currentOv = {
+        ...currentOv,
+        revision: input.expectedRevision + 1,
+        maskedOwnerQq: input.ownerQq ? '12****78' : currentOv.maskedOwnerQq,
+        proactiveReachoutEnabled: input.proactiveReachoutEnabled ?? currentOv.proactiveReachoutEnabled,
+        proactiveThreshold: input.proactiveThreshold ?? currentOv.proactiveThreshold,
+      }
+      return { ok: true as const, value: currentOv }
+    })
+    const triggerProactiveReachoutNow = vi.fn(async () => {
+      callOrder.push('triggerProactiveReachoutNow')
+      return {
+        ok: true as const,
+        value: {
+          sent: true,
+          reason: 'sent',
+          text: '刚帮你存好啦，想我了吗？',
+          sentAtMs: 12_000,
+          status: {
+            enabled: true,
+            tension: 10,
+            threshold: 70,
+            ratePerMin: 0.75,
+            minIntervalMinutes: 90,
+            quietStartHour: 23,
+            quietEndHour: 8,
+            inQuietHours: false,
+            lastSentAtMs: 12_000,
+            lastReason: 'sent',
+          },
+        },
+      }
+    })
+    const remote = makeRemote({
+      getOverview: vi.fn(async () => ({ ok: true as const, value: currentOv })),
+      saveSettings,
+      triggerProactiveReachoutNow,
+    })
+
+    // Verify sticky saveFooter CSS sits below .homeNavBar (z-index: 6) without :has(.
+    const cssText = readFileSync(resolve(import.meta.dirname, '../src/client/qq/QqCompanionPane.module.css'), 'utf8')
+    expect(cssText).toMatch(/\.saveFooter\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*5;/s)
+    expect(cssText).not.toContain(':has(')
+
+    render(<QqCompanionPane remote={remote} active sampleTabLabel="QQ 分身" />)
+    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
+
+    // Enter ownerQq + adjust proactive toggle/threshold without manually pressing Save first.
+    fireEvent.change(screen.getByRole('textbox', { name: zhT.ownerQqField }), { target: { value: '12345678' } })
+    fireEvent.click(screen.getByRole('switch', { name: '开启 QQ 定时主动找我' }))
+    fireEvent.change(screen.getByRole('slider', { name: '主动找你聊的频率' }), { target: { value: '70' } })
+    expect(screen.getByText('已填写你的 QQ 号，尚未保存')).toBeTruthy()
+
+    // Triggering reachout auto-saves first and aborts cleanly when save fails.
+    saveSettings.mockResolvedValueOnce({
+      ok: false as const,
+      code: 'REVISION_CONFLICT',
+      currentRevision: 9,
+      message: 'conflict',
+    } as never)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '现在就让她找我' }))
+    })
+    expect(saveSettings).toHaveBeenCalledTimes(1)
+    expect(triggerProactiveReachoutNow).not.toHaveBeenCalled()
+    expect(screen.getByText(/未能在触发前保存当前设置/)).toBeTruthy()
+
+    // Retry succeeds: saves unsaved ownerQq + proactive fields BEFORE calling triggerProactiveReachoutNow.
+    callOrder.length = 0
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '现在就让她找我' }))
+    })
+    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
+    expect(callOrder).toEqual(['saveSettings', 'triggerProactiveReachoutNow'])
+    expect(saveSettings.mock.calls[1]?.[0]).toMatchObject({
+      ownerQq: '12345678',
+      proactiveReachoutEnabled: true,
+      proactiveThreshold: 70,
+    })
+    expect(screen.queryByText('已填写你的 QQ 号，尚未保存')).toBeNull()
+    expect(screen.queryByRole('button', { name: '保存 QQ 号' })).toBeNull()
+
+    // Pasting a masked placeholder into an empty ownerQq field must be rejected and NEVER show inline Save QQ Number.
+    fireEvent.change(screen.getByRole('textbox', { name: zhT.ownerQqField }), { target: { value: '31****80' } })
+    expect(screen.queryByRole('button', { name: '保存 QQ 号' })).toBeNull()
+
+    // Editing ownerQq to a valid QQ number reveals the inline Save QQ Number button which saves directly.
+    fireEvent.change(screen.getByRole('textbox', { name: zhT.ownerQqField }), { target: { value: '87654321' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存 QQ 号' }))
+    })
+    await waitFor(() => { expect(screen.getByText(zhT.phaseSaved)).toBeTruthy() })
+    expect(saveSettings).toHaveBeenCalledTimes(3)
+    expect(saveSettings.mock.calls[2]?.[0]).toMatchObject({ ownerQq: '87654321' })
   })
 })

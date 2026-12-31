@@ -73,20 +73,27 @@ export function QqSubTabs(props: {
 }
 
 /**
- * Render a non-blocking post-QR inline callout guiding the user to enter their Owner QQ number.
- * @param props - Gateway copy dictionary and click handler that focuses the Owner QQ input.
+ * Render a non-blocking post-QR inline callout guiding the user to enter and save their Owner QQ number.
+ * @param props - Gateway copy dictionary, unsaved state, and focus/save handlers.
  * @returns Flush left-accent `role="status"` callout element.
  */
 export function OwnerQqCallout(props: {
   readonly copy: QqGatewayCopy
+  readonly unsaved?: boolean | undefined
+  readonly saveDisabled?: boolean | undefined
   readonly onFocusOwnerQq: () => void
+  readonly onSaveOwnerQq?: (() => void) | undefined
 }): React.JSX.Element {
-  const { copy, onFocusOwnerQq } = props
+  const { copy, unsaved = false, onFocusOwnerQq } = props
   return (
     <div role="status" className={qqCss.ownerQqCallout}>
       <div className={qqCss.ownerQqCalloutBody}>
-        <strong className={qqCss.ownerQqCalloutTitle}>{copy.ownerQqCalloutTitle}</strong>
-        <p className={qqCss.ownerQqCalloutText}>{copy.ownerQqCalloutBody}</p>
+        <strong className={qqCss.ownerQqCalloutTitle}>
+          {unsaved ? copy.ownerQqUnsavedCalloutTitle : copy.ownerQqCalloutTitle}
+        </strong>
+        <p className={qqCss.ownerQqCalloutText}>
+          {unsaved ? copy.ownerQqUnsavedCalloutBody : copy.ownerQqCalloutBody}
+        </p>
       </div>
       <Button size="sm" variant="outline" onClick={onFocusOwnerQq}>
         {copy.ownerQqCalloutButton}

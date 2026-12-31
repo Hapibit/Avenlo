@@ -32,6 +32,10 @@ export type AgentPresetSettingsKey =
   | 'presetChatDescription'
   | 'presetSuperAgentName'
   | 'presetSuperAgentDescription'
+  | 'presetStudyScaffoldName'
+  | 'presetStudyScaffoldDescription'
+  | 'presetStudySocraticName'
+  | 'presetStudySocraticDescription'
   | 'presetPtcName'
   | 'presetPtcDescription'
   | 'presetMinimalName'
@@ -77,7 +81,13 @@ export const en: Record<AgentPresetSettingsKey, string> = {
     'Lightweight conversation with web search. Searches the web and reads links as needed, without reading or changing local files or running commands.',
   presetSuperAgentName: 'Deep Autonomous mode',
   presetSuperAgentDescription:
-    'Built on Standard mode for deep autonomous execution. Coordinates parallel subagents, prioritizes batch read-only analysis, minimizes interruptions, and stays strictly within sandbox and permission boundaries.',
+    'Parallel subagents and batch read-only analysis with fewer interruptions inside sandbox bounds.',
+  presetStudyScaffoldName: 'Guided Study mode',
+  presetStudyScaffoldDescription:
+    '3-step progressive hints with full tools, instant full answers, and next-day review.',
+  presetStudySocraticName: 'Socratic Study mode',
+  presetStudySocraticDescription:
+    'Probing questions and Feynman teach-back with counter-examples and instant answers.',
   presetPtcName: 'Code Execution mode',
   presetPtcDescription:
     'Includes all Standard mode capabilities. Writes small scripts to batch tool calls, then filter, organize, deduplicate, count, or summarize the results.',
@@ -131,7 +141,13 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
     '轻量对话与联网检索：按需搜索网页、阅读链接后作答，不读写本地文件，也不运行命令。',
   presetSuperAgentName: '深度自主模式',
   presetSuperAgentDescription:
-    '基于标准模式强化深度自主执行：优先通过多子智能体并行分工协作，并用批量只读分析提升信息处理效率，减少中途打扰，同时严守现有沙箱与权限边界。',
+    '强化并行分工与批量只读分析，减少打扰并严守权限边界。',
+  presetStudyScaffoldName: '引导伴学模式',
+  presetStudyScaffoldDescription:
+    '3 阶渐进提示与工具查证，随时直看完整解析并加入明日复习。',
+  presetStudySocraticName: '苏格拉底模式',
+  presetStudySocraticDescription:
+    '追问与费曼复述引导思考，配合反例查证，随时可直看答案。',
   presetPtcName: '代码执行模式',
   presetPtcDescription: '包含标准模式的全部能力，擅长编写脚本批量调用工具，并对结果进行筛选、整理、去重、统计或汇总。',
   presetMinimalName: '极简模式',
@@ -163,6 +179,10 @@ export type AgentPresetDisplayCopyKey =
   | BuiltInPresetCopyKey
   | 'presetSuperAgentName'
   | 'presetSuperAgentDescription'
+  | 'presetStudyScaffoldName'
+  | 'presetStudyScaffoldDescription'
+  | 'presetStudySocraticName'
+  | 'presetStudySocraticDescription'
 
 const AVENLO_BUILT_IN_PRESET_KEYS: Readonly<Partial<Record<string, {
   readonly name: AgentPresetDisplayCopyKey
@@ -171,6 +191,14 @@ const AVENLO_BUILT_IN_PRESET_KEYS: Readonly<Partial<Record<string, {
   'super-agent': {
     name: 'presetSuperAgentName',
     description: 'presetSuperAgentDescription',
+  },
+  'study-scaffold': {
+    name: 'presetStudyScaffoldName',
+    description: 'presetStudyScaffoldDescription',
+  },
+  'study-socratic': {
+    name: 'presetStudySocraticName',
+    description: 'presetStudySocraticDescription',
   },
 }
 
@@ -226,6 +254,12 @@ export const ja = {
   'presetSuperAgentName': 'ディープ自律モード',
   'presetSuperAgentDescription':
     '標準モードを基盤に深い自律実行を強化します。並列サブエージェントで作業を分担し、一括の読み取り専用分析を優先して中断を最小限に抑えながら、サンドボックスと権限の境界を厳守します。',
+  'presetStudyScaffoldName': 'ガイド付き学習モード',
+  'presetStudyScaffoldDescription':
+    '3段階のヒントで段階的に導き、全標準ツールによる検証と、すぐ完全な解説・翌日の間隔復習へ進む逃げ道を備えます。',
+  'presetStudySocraticName': 'ソクラテス学習モード',
+  'presetStudySocraticDescription':
+    '鋭い問いかけとファインマン説明で自分で考える力を引き出し、知識ベースや反例実験台で誤った直感を丁寧に検証します。',
   'presetPtcName': 'コード実行モード',
   'presetPtcDescription': '標準モードのすべての機能を含みます。コードでツールを一括呼び出しし、結果を絞り込み・整理・重複排除・集計・要約するタスクに適しています。',
   'presetMinimalName': '最小モード',
@@ -273,6 +307,12 @@ export const es = {
   presetSuperAgentName: 'Modo autónomo profundo',
   presetSuperAgentDescription:
     'Basado en el modo Estándar para una ejecución autónoma profunda. Coordina subagentes en paralelo, prioriza el análisis por lotes de solo lectura, minimiza interrupciones y respeta estrictamente los límites de permisos y sandbox.',
+  presetStudyScaffoldName: 'Modo Estudio guiado',
+  presetStudyScaffoldDescription:
+    'Aprende con pistas progresivas de 3 pasos, todas las herramientas estándar para verificar con evidencia y acceso inmediato a la solución completa y al repaso espaciado.',
+  presetStudySocraticName: 'Modo Estudio socrático',
+  presetStudySocraticDescription:
+    'Razona paso a paso con preguntas focalizadas y explicación Feynman, todas las herramientas estándar, contraejemplos y opción para ver la respuesta.',
   presetPtcName: 'Modo de ejecución de código',
   presetPtcDescription:
     'Incluye todas las capacidades del modo Estándar. Más adecuado para tareas que llaman a herramientas en lotes y luego filtran, organizan, deduplican, cuentan o resumen los resultados.',
@@ -329,6 +369,12 @@ export const fr = {
   presetSuperAgentName: 'Mode autonome approfondi',
   presetSuperAgentDescription:
     "Construit sur le mode Standard pour une exécution autonome approfondie. Coordonne des sous-agents en parallèle, privilégie l'analyse par lots en lecture seule, limite les interruptions et respecte strictement les limites du bac à sable et des autorisations.",
+  presetStudyScaffoldName: 'Mode Étude guidée',
+  presetStudyScaffoldDescription:
+    'Apprenez avec des indices progressifs en 3 étapes, tous les outils standard pour vérifier par les faits et un accès direct à la solution complète et à la révision espacée.',
+  presetStudySocraticName: 'Mode Étude socratique',
+  presetStudySocraticDescription:
+    'Raisonnez étape par étape par des questions ciblées et l’explication Feynman, avec outils complets, contre-exemples et accès à la réponse sur demande.',
   presetPtcName: 'Mode exécution de code',
   presetPtcDescription:
     'Inclut toutes les fonctionnalités du mode Standard. Mieux adapté aux tâches qui appellent des outils par lots, puis filtrent, organisent, dédupliquent, comptent ou résument les résultats.',
@@ -385,6 +431,12 @@ export const de = {
   presetSuperAgentName: 'Tiefer autonomer Modus',
   presetSuperAgentDescription:
     'Baut auf dem Standardmodus für tiefe autonome Ausführung auf. Koordiniert parallele Subagenten, priorisiert schreibgeschützte Stapelanalysen, minimiert Unterbrechungen und hält Sandbox- sowie Berechtigungsgrenzen strikt ein.',
+  presetStudyScaffoldName: 'Geführter Lernmodus',
+  presetStudyScaffoldDescription:
+    'Lerne mit einer 3-stufigen Hinweistreppe, allen Standardwerkzeugen für belastbare Prüfung sowie direktem Zugang zur vollständigen Lösung und gezielten Wiederholung am nächsten Tag.',
+  presetStudySocraticName: 'Sokratischer Lernmodus',
+  presetStudySocraticDescription:
+    'Erarbeite Lösungen durch gezielte Rückfragen und Feynman-Erklärungen mit vollem Werkzeugsatz, Gegenbeispielen und direkter Antwortoption.',
   presetPtcName: 'Code-Ausführungsmodus',
   presetPtcDescription:
     'Beinhaltet alle Funktionen des Standardmodus. Besser geeignet für Aufgaben, bei denen Tools stapelweise aufgerufen und die Ergebnisse dann gefiltert, organisiert, dedupliziert, gezählt oder zusammengefasst werden.',
@@ -441,6 +493,12 @@ export const ru = {
   presetSuperAgentName: 'Глубокий автономный режим',
   presetSuperAgentDescription:
     'Построен на базе стандартного режима для глубокого автономного выполнения. Координирует параллельных субагентов, отдает приоритет пакетному анализу только для чтения, сводит прерывания к минимуму и строго соблюдает границы песочницы и разрешений.',
+  presetStudyScaffoldName: 'Режим учёбы с подсказками',
+  presetStudyScaffoldDescription:
+    'Обучение с 3-ступенчатыми подсказками, полным набором стандартных инструментов для проверки фактами и быстрым переходом к полному ответу и интервальному повторению.',
+  presetStudySocraticName: 'Сократовский режим',
+  presetStudySocraticDescription:
+    'Пошаговые рассуждения через точные вопросы и метод Фейнмана со всеми инструментами, контрпримерами и показом полного ответа по запросу.',
   presetPtcName: 'Режим выполнения кода',
   presetPtcDescription:
     'Включает все возможности стандартного режима. Лучше подходит для задач, которые вызывают инструменты в пакетном режиме, а затем фильтруют, упорядочивают, очищают от дубликатов, подсчитывают или обобщают результаты.',
@@ -497,6 +555,12 @@ export const pt = {
   presetSuperAgentName: 'Modo autônomo profundo',
   presetSuperAgentDescription:
     'Baseado no modo Padrão para execução autônoma profunda. Coordena subagentes em paralelo, prioriza análises em lote somente leitura, minimiza interrupções e respeita rigorosamente os limites de sandbox e permissões.',
+  presetStudyScaffoldName: 'Modo Estudo guiado',
+  presetStudyScaffoldDescription:
+    'Aprenda com dicas progressivas em 3 etapas, todas as ferramentas padrão para verificar com evidências e saída rápida para a resposta completa e revisão espaçada.',
+  presetStudySocraticName: 'Modo Estudo socrático',
+  presetStudySocraticDescription:
+    'Raciocine passo a passo com perguntas direcionadas e explicação Feynman, com ferramentas completas, contraexemplos e opção de ver a resposta.',
   presetPtcName: 'Modo de execução de código',
   presetPtcDescription:
     'Inclui todos os recursos do modo Padrão. Mais adequado para tarefas que chamam ferramentas em lotes e depois filtram, organizam, desduplicam, contam ou resumem os resultados.',

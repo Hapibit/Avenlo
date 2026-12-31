@@ -169,6 +169,14 @@ describe('desktop single-step equal-parity welcome presentation', () => {
     await vi.waitFor(() => { expect(view.input().value).toBe('') })
   })
 
+  it('clears the entered API key when switching providers so credentials cannot cross-submit', () => {
+    const view = mount()
+    view.enterKey('sk-anthropic-secret')
+    expect(view.input().value).toBe('sk-anthropic-secret')
+    fireEvent.click(view.button('#provider-openai'))
+    expect(view.input().value).toBe('')
+  })
+
   it('keeps visible copy in the shell dictionaries and denies network access', () => {
     expect([...html.matchAll(/>([^<]*\p{L}[^<]*)</gu)]).toEqual([])
     expect(html).toContain("default-src 'none'")

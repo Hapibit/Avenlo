@@ -272,10 +272,16 @@ function isBriefingSource(value: unknown): value is CompanionDailyBriefingSource
   return value === 'pet-todo' || value === 'companion-promise' || value === 'memory-promise'
 }
 
+function endOfLocalDayMs(nowMs: number): number {
+  const now = new Date(nowMs)
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime()
+}
+
 function isBriefingCue(value: unknown): value is CompanionDailyBriefingCue {
   return value === 'overdue'
     || value === 'due-soon'
     || value === 'time-window'
+    || value === 'tomorrow'
     || value === 'return-greeting'
     || value === 'idle-gentle'
 }
@@ -512,6 +518,8 @@ export async function readDailyBriefingFromRemotes(
 
   const byKey = new Map<string, CompanionDailyBriefingItem>()
   const nowMs = Date.now()
+  const endTodayMs = endOfLocalDayMs(nowMs)
+  const endTomorrowMs = endTodayMs + 86_400_000
   const today = localCalendarDay()
   const pushUnique = (item: CompanionDailyBriefingItem): void => {
     const key = normalizeBriefingKey(item.text)
@@ -539,18 +547,22 @@ export async function readDailyBriefingFromRemotes(
             ? 'overdue'
             : dueAt - nowMs <= 2 * 60 * 60_000
               ? 'due-soon'
-              : dueAt - nowMs <= 24 * 60 * 60_000
+              : dueAt <= endTodayMs
                 ? 'time-window'
-                : 'idle-gentle'
+                : dueAt <= endTomorrowMs
+                  ? 'tomorrow'
+                  : 'idle-gentle'
         const priority = triggerCue === 'overdue'
           ? 103
           : triggerCue === 'due-soon'
             ? 88
             : triggerCue === 'time-window'
               ? 68
-              : dueAt === undefined
-                ? 33
-                : 43
+              : triggerCue === 'tomorrow'
+                ? 52
+                : dueAt === undefined
+                  ? 33
+                  : 43
         pushUnique({
           id: `todo:${todo.id}`,
           source: 'pet-todo',

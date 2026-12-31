@@ -101,6 +101,7 @@ export type QqOwnerAgentBatchOutcome =
       | 'usage_hint'
       | 'no_session'
       | 'busy_other_session'
+      | 'mode_off'
       | 'duplicate'
     readonly taskId?: string | undefined
     readonly completion?: Promise<QqOwnerAgentTaskStatus> | undefined
@@ -607,7 +608,7 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
   return {
     async tryHandleOwnerBatch(batch, principal): Promise<QqOwnerAgentBatchOutcome> {
       const mode = deps.getMode()
-      if (mode === 'off' || isBridgeDisposed() || deps.isSilent()) {
+      if (isBridgeDisposed() || deps.isSilent()) {
         return { handled: false }
       }
       const verifiedOwnerQq = deps.memory.getVerifiedOwnerQqId()
@@ -628,6 +629,20 @@ export function createQqOwnerAgentBridge(deps: QqOwnerAgentBridgeDeps): QqOwnerA
 
       const rawText = batch.map(m => m.text.trim()).filter(Boolean).join('\n').trim()
       if (!rawText) return { handled: false }
+
+      if (mode === 'off') {
+        if (!EXPLICIT_TASK_RE.test(rawText)) return { handled: false }
+        const offIds = batch.map(m => m.messageId.trim()).filter(Boolean)
+        if (offIds.length > 0 && deps.memory.claimInboundMessageIds('owner_main', offIds, now()).length === 0) {
+          return { handled: true, action: 'duplicate' }
+        }
+        recordInboundOwnerBatch(batch, verifiedOwnerQq)
+        await sendOwnerReply(
+          verifiedOwnerQq,
+          '「QQ 远程让电脑干活」当前尚未开启，所以暂时无法执行 /do 任务。请在电脑端「搭子 → QQ 分身 → 远程让电脑干活」切换为「仅 /do 指令」或「自动识别」并保存，之后再发 /do 指令即可由电脑端执行。',
+        )
+        return { handled: true, action: 'mode_off' }
+      }
 
       const isCancelCommand = CANCEL_COMMAND_RE.test(rawText)
       const explicitMatch = !isCancelCommand ? EXPLICIT_TASK_RE.exec(rawText) : null

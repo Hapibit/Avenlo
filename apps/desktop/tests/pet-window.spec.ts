@@ -1819,7 +1819,7 @@ it('PetFix-3 P0-1/P0-2/P0-3: preserves 462x462 taskbar landing without 101px yan
   }
 })
 
-it('Pet-P0-1: clears active drag on setFullscreenSuppressed(true) and enforces 4s inactivity ceiling when button probe is undefined', async () => {
+it('Pet-P0-1: clears active drag on setFullscreenSuppressed(true) and keeps slow drags alive when button probe is undefined until blur or explicit release', async () => {
   vi.useFakeTimers()
   const onDragCancel = vi.fn()
   const pet = createPetWindow({ ...options(), onDragCancel })
@@ -1836,21 +1836,25 @@ it('Pet-P0-1: clears active drag on setFullscreenSuppressed(true) and enforces 4
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
     expect(pet.setFullscreenSuppressed(false)).toBe(true)
 
-    // 2. When native button probe returns undefined, drag stays alive under 4s and refreshes on setBounds.
+    // 2. When native button probe returns undefined (non-Win32 / missing koffi), slow drags are NOT cancelled after 4s.
     onDragCancel.mockClear()
     setExternalDragButtonProbeForTest(() => undefined)
     pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
-    vi.advanceTimersByTime(3_000)
+    vi.advanceTimersByTime(10_000)
     expect(onDragCancel).not.toHaveBeenCalled()
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
 
-    pet.setBounds({ x: 60, y: 60, width: 320, height: 320 })
-    vi.advanceTimersByTime(3_000)
-    expect(onDragCancel).not.toHaveBeenCalled()
+    // 3. Window blur clears an active drag when button probe is unavailable.
+    win.emit('blur')
+    expect(onDragCancel).toHaveBeenCalledTimes(1)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
 
-    // 3. Past 4s with zero drag updates, watchdog cancels drag and restores click-through.
-    vi.advanceTimersByTime(1_200)
+    // 4. Explicit native button release cancels drag after release ticks.
+    onDragCancel.mockClear()
+    setExternalDragButtonProbeForTest(() => false)
+    pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+    vi.advanceTimersByTime(400)
     expect(onDragCancel).toHaveBeenCalledTimes(1)
     expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
   } finally {

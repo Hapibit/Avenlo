@@ -37,6 +37,7 @@ export interface QqProactiveSectionProps {
   readonly fieldErrors: readonly (readonly [string, string])[]
   readonly onPatch: (patch: Partial<QqSettingsDraft>) => void
   readonly onStatusUpdated: (status: QqProactiveReachoutStatus) => void
+  readonly onEnsureSaved?: (() => Promise<boolean>) | undefined
 }
 
 /**
@@ -56,6 +57,7 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
     fieldErrors,
     onPatch,
     onStatusUpdated,
+    onEnsureSaved,
   } = props
   const controlsDisabled = disabled || disconnected
   const effectiveEnabled = !disconnected && draft.proactiveReachoutEnabled
@@ -102,8 +104,18 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
     triggeringRef.current = true
     setTriggering(true)
     setTriggerError(null)
-    void remote.triggerProactiveReachoutNow()
-      .then((res) => {
+    void (async () => {
+      try {
+        if (onEnsureSaved) {
+          const saved = await onEnsureSaved()
+          if (!mountedRef.current) return
+          if (!saved) {
+            setReceiptFeedback(null)
+            setTriggerError(copy.saveBeforeTriggerError)
+            return
+          }
+        }
+        const res = await remote.triggerProactiveReachoutNow()
         if (!mountedRef.current) return
         if (res.ok) {
           onStatusUpdated(res.value.status)
@@ -122,17 +134,16 @@ export function QqProactiveSection(props: QqProactiveSectionProps): React.JSX.El
           setReceiptFeedback(null)
           setTriggerError(translateQqErrorCode(res.message || res.code, locale))
         }
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!mountedRef.current) return
         setReceiptFeedback(null)
         setTriggerError(translateQqErrorCode(err instanceof Error ? err.message : 'qq.err.proactive_trigger_failed', locale))
-      })
-      .finally(() => {
+      } finally {
         triggeringRef.current = false
         if (mountedRef.current) setTriggering(false)
-      })
-  }, [copy, locale, onStatusUpdated, remote])
+      }
+    })()
+  }, [copy, locale, onEnsureSaved, onStatusUpdated, remote])
 
   const thresholdPct = sliderPercent(draft.proactiveThreshold, PROACTIVE_THRESHOLD_MIN, PROACTIVE_THRESHOLD_MAX)
   const ratePct = sliderPercent(draft.proactiveRate, PROACTIVE_RATE_MIN, PROACTIVE_RATE_MAX)

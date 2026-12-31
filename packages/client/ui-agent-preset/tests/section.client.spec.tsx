@@ -204,6 +204,8 @@ it('keeps a broken card focusable for diagnostics and refuses to select it', () 
 it.each([
   ['standard', en.presetStandardName, 'How it works', 'Fix a bug'],
   ['super-agent', en.presetSuperAgentName, 'Built on Standard mode', 'Audit and refactor across modules'],
+  ['study-scaffold', en.presetStudyScaffoldName, '3-step hint ladder', 'Learn a tough concept with hints'],
+  ['study-socratic', en.presetStudySocraticName, 'Probing questions first', 'Run a Feynman teach-back'],
   ['ptc', en.presetPtcName, 'How tools are called', 'Check a set of configuration files'],
   ['minimal', en.presetMinimalName, 'What is included', 'Compare performance on a small bug fix'],
   ['cordis', en.presetCordisName, 'What you can create', 'Add a UI'],
@@ -218,7 +220,7 @@ it.each([
   fireEvent.click(usage)
   expect(usage.getAttribute('aria-selected')).toBe('true')
   expect(within(dialog).getByRole('heading', { name: exampleTitle })).toBeTruthy()
-  expect(within(dialog).getAllByText(en.guideExampleTask).length).toBeGreaterThan(0)
+  expect(within(dialog).getAllByRole('button', { name: en.guideCopy }).length).toBeGreaterThan(0)
   fireEvent.click(within(dialog).getByRole('tab', { name: en.modeExplanation }))
   expect(within(dialog).getByRole('heading', { name: heading })).toBeTruthy()
   fireEvent.click(within(dialog).getByRole('button', { name: en.close }))

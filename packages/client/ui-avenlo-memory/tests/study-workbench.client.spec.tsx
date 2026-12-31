@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -15,7 +15,6 @@ import {
   AVENLO_STUDY_PROMPT_EVENT,
   type StudyOpenKnowledgeDetail,
   type StudyOpenMemoryDetail,
-  type StudyPedagogyMode,
   type StudySourceRef,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type {
@@ -194,8 +193,6 @@ function makeBasePageProps(overrides: Partial<StudyWorkbenchPageProps> = {}): St
     t,
     available: true,
     loadOverview: vi.fn(async () => makePopulatedOverview()),
-    getStudyMode: vi.fn(async (): Promise<StudyPedagogyMode> => 'gentle-scaffold'),
-    setStudyMode: vi.fn(async () => undefined),
     recordReview: vi.fn(async () => ({ promotedToMastered: false })),
     enqueueEscapeHatch: vi.fn(async () => ({
       recordId: 'mem-study-1' as MemoryId,
@@ -220,11 +217,8 @@ describe('registerStudyWorkbenchUi', () => {
       registerRootSlots(ctx)
 
       const getOwnerStudyOverview = vi.fn(async () => ({ ok: true as const, value: makePopulatedOverview() }))
-      const setStudyMode = vi.fn(async () => ({ ok: true as const, value: undefined }))
-      const getStudyMode = vi.fn(async () => ({ ok: true as const, value: 'gentle-scaffold' as StudyPedagogyMode }))
       const selectPanel = vi.fn()
       provideMock(ctx, 'remote:avenloMemory', { getOwnerStudyOverview })
-      provideMock(ctx, 'remote:avenloCompanion', { getStudyMode, setStudyMode })
       provideMock(ctx, 'layout', { selectPanel })
 
       const fiber = ctx.plugin({
@@ -322,12 +316,29 @@ describe('StudyWorkbenchPage', () => {
 
     fireEvent.click(screen.getByText(zh.emptyCardSandboxTitle))
     await waitFor(() => {
-      expect(startStudyPrompt).toHaveBeenCalledWith({ prompt: zh.promptQuickSandbox })
+      expect(startStudyPrompt).toHaveBeenCalledWith({
+        prompt: zh.promptQuickSandbox,
+        agentPreset: 'study-scaffold',
+      })
+    })
+    fireEvent.click(screen.getByText(zh.emptyCardPdfTitle))
+    await waitFor(() => {
+      expect(startStudyPrompt).toHaveBeenCalledWith({
+        prompt: zh.promptQuickPdfOutline,
+        agentPreset: 'study-scaffold',
+      })
+    })
+    fireEvent.click(screen.getByText(zh.emptyCardMistakeTitle))
+    await waitFor(() => {
+      expect(startStudyPrompt).toHaveBeenCalledWith({
+        prompt: zh.promptQuickMistakeReview,
+        agentPreset: 'study-socratic',
+      })
     })
   })
 
-  it('renders 4 KPIs, 4 retention buckets, switches studyMode, runs StudyReviewModal rating, and dispatches exact knowledge & memory links', async () => {
-    const setStudyMode = vi.fn(async () => undefined)
+  it('renders 4 KPIs, 4 retention buckets, omits global mode switch, launches preset-scoped study prompts, runs StudyReviewModal rating, and dispatches exact knowledge & memory links', async () => {
+    const startStudyPrompt = vi.fn(async () => true)
     const recordReview = vi.fn(async () => ({ promotedToMastered: true }))
     const openMemoryBook = vi.fn(() => true)
     const dispatchedKnowledge: StudyOpenKnowledgeDetail[] = []
@@ -357,7 +368,7 @@ describe('StudyWorkbenchPage', () => {
       render(
         <StudyWorkbenchPage
           {...makeBasePageProps({
-            setStudyMode,
+            startStudyPrompt,
             recordReview,
             openKnowledgeSource,
             openMemoryBook,
@@ -370,14 +381,21 @@ describe('StudyWorkbenchPage', () => {
         expect(screen.getByText('链式求导法则')).toBeTruthy()
       })
 
-      // Option 2A honest Feynman label and half-width parens review button
-      expect(screen.getByRole('button', { name: zh.voiceFeynmanBtn }).textContent).toBe('发起费曼复述（对话）')
+      // Concise unified Feynman label and half-width parens review button
+      const headerFeynmanBtn = document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-voice-feynman]')
+      assert(headerFeynmanBtn !== null)
+      expect(headerFeynmanBtn.textContent).toBe('费曼复述')
       expect(screen.getByRole('button', { name: t('startTodayReview', { count: 1 }) }).textContent).toBe('开始今日复测 (1)')
 
       // 4 KPI labels & 4 retention buckets rendered with text labels (WCAG 1.4.1).
       expect(screen.getAllByText(zh.kpiFadingSoon).length).toBeGreaterThanOrEqual(1)
       expect(screen.getByText(zh.kpiMisconceptions)).toBeTruthy()
       expect(screen.getByText(zh.kpiMastered)).toBeTruthy()
+      expect(screen.getByText(zh.kpiMisconceptionsSub)).toBeTruthy()
+      expect(screen.getByText(zh.kpiMasteredSub)).toBeTruthy()
+      expect(screen.getAllByText(t('retentionTotalTracked', { total: 3 }))).toHaveLength(1)
+      const kpiValues = document.body.querySelectorAll('[data-avenlo-study-kpis] strong')
+      expect(kpiValues[2]?.getAttribute('data-tone')).toBe('neutral')
       expect(screen.getAllByText(zh.bucketCritical).length).toBeGreaterThan(0)
       expect(screen.getAllByText(zh.bucketFading).length).toBeGreaterThan(0)
       expect(screen.getByText(zh.bucketConsolidating)).toBeTruthy()
@@ -390,11 +408,36 @@ describe('StudyWorkbenchPage', () => {
       expect(dueTab.getAttribute('aria-controls')).toBe(panel.id)
       expect(panel.getAttribute('aria-labelledby')).toBe(dueTab.id)
 
-      // Switch pedagogy mode -> calls setStudyMode('strict-socratic', AbortSignal) without disabling radio.
-      const strictRadio = screen.getByRole('radio', { name: zh.studyModeStrict })
-      fireEvent.click(strictRadio)
+      // Global 3-tier pedagogy radiogroup is removed in favor of dedicated learning presets.
+      expect(document.body.querySelector('[data-avenlo-study-mode-group]')).toBeNull()
+      expect(screen.getByText(zh.dedicatedSessionSubtitle)).toBeTruthy()
+
+      // Variant drill launches study-scaffold; Feynman teach-back & misconception drill launch study-socratic.
+      fireEvent.click(headerFeynmanBtn)
       await waitFor(() => {
-        expect(setStudyMode).toHaveBeenCalledWith('strict-socratic', expect.any(AbortSignal))
+        expect(startStudyPrompt).toHaveBeenCalledWith({
+          prompt: zh.promptVoiceFeynman,
+          agentPreset: 'study-socratic',
+        })
+      })
+      const dueList = document.body.querySelector<HTMLElement>('[data-avenlo-study-deck-list="due"]')
+      assert(dueList !== null)
+      expect(within(dueList).getByText(zh.kindMisconception)).toBeTruthy()
+      fireEvent.click(within(dueList).getAllByRole('button', { name: zh.actionVariantPractice })[0]!)
+      await waitFor(() => {
+        expect(startStudyPrompt).toHaveBeenCalledWith(expect.objectContaining({
+          agentPreset: 'study-scaffold',
+          conceptId: 'mem-study-1',
+          topic: '链式求导法则',
+        }))
+      })
+      fireEvent.click(within(dueList).getAllByRole('button', { name: zh.actionFeynmanTeachBack })[0]!)
+      await waitFor(() => {
+        expect(startStudyPrompt).toHaveBeenCalledWith(expect.objectContaining({
+          agentPreset: 'study-socratic',
+          conceptId: 'mem-study-1',
+          topic: '链式求导法则',
+        }))
       })
 
       // Memory Book header & per-card links.
@@ -418,10 +461,24 @@ describe('StudyWorkbenchPage', () => {
         expect(document.body.querySelector('[data-avenlo-study-toast]')?.textContent).toContain('已定位原文')
       })
 
-      // Open Misconceptions tab and verify grouping by errorTag.
+      // Open Misconceptions tab, verify grouping by errorTag, unified metadata line, and short falsify action.
       fireEvent.click(screen.getByRole('tab', { name: /错因本/u }))
       expect(screen.getByRole('heading', { name: '漏乘内层导数' })).toBeTruthy()
       expect(screen.getByRole('heading', { name: '边界 off-by-one' })).toBeTruthy()
+      const miscRow = document.body.querySelector<HTMLElement>('[data-avenlo-study-misconception-row="mem-study-1"]')
+      assert(miscRow !== null)
+      expect(within(miscRow).getByText(t('repsMeta', { count: 2 }))).toBeTruthy()
+      expect(within(miscRow).getByText(t('lapsesMeta', { count: 1 }))).toBeTruthy()
+      expect(zh.actionSandboxFalsify).toBe('变式证伪')
+      expect(en.actionSandboxFalsify).toBe('Counter-example')
+      fireEvent.click(screen.getAllByRole('button', { name: zh.actionSandboxFalsify })[0]!)
+      await waitFor(() => {
+        expect(startStudyPrompt).toHaveBeenCalledWith(expect.objectContaining({
+          agentPreset: 'study-socratic',
+          conceptId: 'mem-study-1',
+          topic: '链式求导法则',
+        }))
+      })
 
       // Launch StudyReviewModal from primary CTA, reveal answer, and submit Good (3).
       fireEvent.click(screen.getByRole('button', { name: t('startTodayReview', { count: 1 }) }))
@@ -437,6 +494,89 @@ describe('StudyWorkbenchPage', () => {
     } finally {
       window.removeEventListener(AVENLO_OPEN_KNOWLEDGE_EVENT, onKnowledge)
     }
+  })
+
+  it('disables the primary CTA and never spawns a session while loading or errored (P0-9)', async () => {
+    const startStudyPrompt = vi.fn(async () => true)
+    let resolveLoad: ((value: StudyWorkbenchOverview) => void) | undefined
+    const pendingLoad = vi.fn(() => new Promise<StudyWorkbenchOverview>((resolveOverview) => {
+      resolveLoad = resolveOverview
+    }))
+
+    render(
+      <StudyWorkbenchPage
+        {...makeBasePageProps({
+          loadOverview: pendingLoad,
+          startStudyPrompt,
+        })}
+      />,
+    )
+
+    const loadingCta = document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-primary-cta]')
+    assert(loadingCta !== null)
+    expect(loadingCta.disabled).toBe(true)
+    fireEvent.click(loadingCta)
+    expect(startStudyPrompt).not.toHaveBeenCalled()
+
+    resolveLoad?.(makeEmptyOverview())
+    await waitFor(() => {
+      expect(screen.getByText(zh.emptyTitle)).toBeTruthy()
+    })
+    expect(loadingCta.disabled).toBe(false)
+    fireEvent.click(loadingCta)
+    await waitFor(() => {
+      expect(startStudyPrompt).toHaveBeenCalledTimes(1)
+    })
+
+    // Initial error keeps primary CTA disabled
+    startStudyPrompt.mockClear()
+    cleanup()
+    render(
+      <StudyWorkbenchPage
+        {...makeBasePageProps({
+          loadOverview: vi.fn(async () => { throw new Error('disk busy') }),
+          startStudyPrompt,
+        })}
+      />,
+    )
+    await waitFor(() => {
+      expect(screen.getByText(zh.errorTitle)).toBeTruthy()
+    })
+    const errorCta = document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-primary-cta]')
+    assert(errorCta !== null)
+    expect(errorCta.disabled).toBe(true)
+    fireEvent.click(errorCta)
+    expect(startStudyPrompt).not.toHaveBeenCalled()
+
+    // Refresh error after initial load also disables primary CTA
+    let failRefresh = false
+    let notifyChange: (() => void) | undefined
+    cleanup()
+    render(
+      <StudyWorkbenchPage
+        {...makeBasePageProps({
+          loadOverview: vi.fn(async () => {
+            if (failRefresh) throw new Error('refresh failed')
+            return makePopulatedOverview()
+          }),
+          subscribeChanges: (onChanged) => { notifyChange = onChanged },
+          startStudyPrompt,
+        })}
+      />,
+    )
+    await waitFor(() => {
+      expect(screen.getByText('链式求导法则')).toBeTruthy()
+    })
+    failRefresh = true
+    notifyChange?.()
+    await waitFor(() => {
+      expect(screen.getByText('refresh failed')).toBeTruthy()
+    })
+    const refreshErrorCta = document.body.querySelector<HTMLButtonElement>('[data-avenlo-study-primary-cta]')
+    assert(refreshErrorCta !== null)
+    expect(refreshErrorCta.disabled).toBe(true)
+    fireEvent.click(refreshErrorCta)
+    expect(startStudyPrompt).not.toHaveBeenCalled()
   })
 
   it('uses neutral tone when mastered count is 0 and shows honest fallback toast when source preview is unhandled', async () => {
@@ -510,7 +650,13 @@ describe('StudyWorkbenchPage', () => {
         />
       </ul>,
     )
+    // Default collapsed row keeps the 4-button self-rating wall and workbench link out of the main list;
+    // expanding the details drawer reveals both controls cleanly.
+    expect(screen.queryByRole('group', { name: memoryZh.studyReviewLabel })).toBeNull()
+    expect(document.body.querySelector('[data-avenlo-record-open-study]')?.closest('[aria-hidden="true"]')).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: memoryZh.memoryDetails }))
     expect(screen.getByRole('group', { name: memoryZh.studyReviewLabel })).toBeTruthy()
+    expect(document.body.querySelector('[data-avenlo-record-open-study]')?.closest('[aria-hidden="true"]')).toBeNull()
     expect(document.body.querySelector('[data-avenlo-record-error-tag]')?.textContent).toContain('指数溢出')
     expect(document.body.querySelector('[data-avenlo-study-source]')?.textContent).toContain('微积分讲义.pdf P.12')
     fireEvent.click(document.body.querySelector<HTMLButtonElement>('[data-avenlo-record-open-study]')!)
@@ -533,6 +679,16 @@ describe('StudyWorkbenchPage', () => {
     expect(cssText).toContain('@media (forced-colors: active)')
     expect(cssText).toContain('@media (prefers-reduced-motion: reduce)')
     expect(cssText).toContain('tabular-nums')
+    expect(cssText).toContain('var(--dsw-z-toast, 1200)')
+    expect(cssText).toContain('.searchInput[data-has-value=\'true\']')
+    // Default retention colors must not contain stripes outside @media (forced-colors: active)
+    const defaultCss = cssText.split('@media (forced-colors: active)')[0] ?? ''
+    expect(defaultCss).not.toContain('repeating-linear-gradient')
+    const forcedColorsCss = cssText.split('@media (forced-colors: active)')[1] ?? ''
+    expect(forcedColorsCss).toContain('repeating-linear-gradient')
+    expect(forcedColorsCss).not.toContain('.retentionSwatch[data-band=')
+    expect(cssText).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))')
+    expect(cssText).toContain('scrollbar-width: none')
   })
 })
 
@@ -574,11 +730,12 @@ describe('mount.ts study reaction & prompt bridges + hero snapshot parsing', () 
     new MockResources()
     const selectPanel = vi.fn()
     const openSession = vi.fn()
+    const startSession = vi.fn()
     const requestDraftInitialization = vi.fn(() => 'applied')
     const focus = vi.fn()
     const binding = { ctx: { id: 'sess-ctx' } }
     provideMock(ctx, 'layout', { selectPanel })
-    provideMock(ctx, 'uiWorkspace', { openSession })
+    provideMock(ctx, 'uiWorkspace', { openSession, startSession })
     provideMock(ctx, 'conversation', {
       input: { requestDraftInitialization, for: () => ({ focus }) },
     })
@@ -608,6 +765,7 @@ describe('mount.ts study reaction & prompt bridges + hero snapshot parsing', () 
       recordExplainReaction,
       selectPanel,
       openSession,
+      startSession,
       requestDraftInitialization,
     }
   }
@@ -668,7 +826,7 @@ describe('mount.ts study reaction & prompt bridges + hero snapshot parsing', () 
         expect.any(AbortSignal),
       )
 
-      // AVENLO_STUDY_PROMPT_EVENT prefills the active root session composer and returns to Conversation.
+      // AVENLO_STUDY_PROMPT_EVENT without agentPreset prefills the active root session composer and returns to Conversation.
       window.dispatchEvent(new CustomEvent(AVENLO_STUDY_PROMPT_EVENT, {
         detail: { prompt: '帮我出一道链式求导变式题' },
       }))
@@ -680,6 +838,24 @@ describe('mount.ts study reaction & prompt bridges + hero snapshot parsing', () 
         expect(f.openSession).toHaveBeenCalledWith('study-root-1')
         expect(f.selectPanel).toHaveBeenCalledWith(null)
       })
+
+      // AVENLO_STUDY_PROMPT_EVENT with agentPreset opens a FRESH dedicated session via startSession
+      // using whenDraftExists: 'replace' and letting UiWorkspaceService reveal the new session without
+      // an eager pre-switch flash to the old session.
+      f.requestDraftInitialization.mockClear()
+      f.selectPanel.mockClear()
+      window.dispatchEvent(new CustomEvent(AVENLO_STUDY_PROMPT_EVENT, {
+        detail: { prompt: '用苏格拉底模式追问二分查找不变量', agentPreset: 'study-socratic' },
+      }))
+      await waitFor(() => {
+        expect(f.startSession).toHaveBeenCalledWith(undefined, {
+          prompt: '用苏格拉底模式追问二分查找不变量',
+          agentPreset: 'study-socratic',
+          whenDraftExists: 'replace',
+        })
+      })
+      expect(f.selectPanel).not.toHaveBeenCalled()
+      expect(f.requestDraftInitialization).not.toHaveBeenCalled()
 
       await fiber.dispose()
     } finally {

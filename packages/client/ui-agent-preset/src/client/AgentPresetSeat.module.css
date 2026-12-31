@@ -36,7 +36,7 @@
 }
 
 .seat[aria-expanded='true'] {
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-alias-interactive-bg-active);
 }
 
 @media (hover: hover) {
@@ -116,7 +116,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .seat {
+  .seat,
+  .chevron {
     transition: none;
   }
 
@@ -130,4 +131,9 @@
 .chevron {
   flex: none;
   color: var(--dsw-alias-label-caption);
+  transition: transform var(--dsw-duration-fast, 150ms) var(--dsw-ease-out, ease-out);
+}
+
+.seat[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
 }

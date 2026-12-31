@@ -182,6 +182,8 @@ export class PluginState extends Service implements PluginStateApi {
     const isSubagent = agent.session.header.origin === 'subagent'
     const isCompanionPreset = agent.session.header.agentPreset === 'chat'
       || agent.session.header.agentPreset === 'super-agent'
+      || agent.session.header.agentPreset === 'study-scaffold'
+      || agent.session.header.agentPreset === 'study-socratic'
     const entries = [...this.live.domains.entries()]
       .filter(([, entry]) => entry.value !== undefined
         && (isCompanionPreset || entry.domain !== COMPANION_DOMAIN)

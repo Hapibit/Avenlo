@@ -25,7 +25,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --pet-surface: rgba(30, 35, 44, 0.88);
     --pet-surface-solid: #202630;
     --pet-text: #f3f5f8;
@@ -48,13 +48,38 @@
   }
 }
 
+:root[data-theme="dark"],
+:root[data-ds-dark-theme],
+body[data-ds-dark-theme],
+body[data-theme="dark"] {
+  --pet-surface: rgba(30, 35, 44, 0.88);
+  --pet-surface-solid: #202630;
+  --pet-text: #f3f5f8;
+  --pet-secondary: #b4bfce;
+  --pet-border: rgba(255, 255, 255, 0.16);
+  --pet-highlight: rgba(255, 255, 255, 0.08);
+  --pet-subtle: rgba(255, 255, 255, 0.09);
+  --pet-accent-bg: rgba(96, 165, 250, 0.20);
+  --pet-accent: #bfdbfe;
+  --pet-accent-solid: #2563eb;
+  --pet-on-accent: #ffffff;
+  --pet-alert-bg: rgba(244, 63, 94, 0.20);
+  --pet-alert: #fecdd3;
+  --pet-danger: #e11d48;
+  --pet-danger-hover: #be123c;
+  --pet-score: #fbbf24;
+  --pet-scrollbar: rgba(255, 255, 255, 0.24);
+  --pet-scrollbar-hover: rgba(191, 219, 254, 0.75);
+  --pet-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--pet-highlight);
+}
+
 html, body, #pet-root, #pet-root *, .pet-score, .pet-score *, .pet-score-burst, .pet-score-burst * { box-sizing: border-box; }
 html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
 #pet-root { position: relative; color: var(--pet-text); user-select: none; }
 
 #pet-root[hidden], #pet-root[data-panic-hidden="true"], .pet-speaking-badge[hidden], .pet-dock-divider[hidden], .pet-dock-chip[hidden], .pet-feed-tray[hidden],
 .pet-drop-overlay[hidden], .pet-composer[hidden], .pet-composer[hidden] + .pet-failed-inputs, .pet-failed-inputs[hidden],
-.pet-staged-files[hidden], .pet-chat-log[hidden], .pet-status-pill[hidden], .pet-skydive-chip[hidden], .pet-work-rail[hidden], .pet-call-panel[hidden],
+.pet-staged-files[hidden], .pet-chat-log[hidden], .pet-chat-log[data-layout-clipped="true"], .pet-status-pill[hidden], .pet-skydive-chip[hidden], .pet-work-rail[hidden], .pet-call-panel[hidden],
 .pet-history-panel[hidden], .pet-history-action[hidden], .pet-menu-column[hidden], .pet-menu:not([open]), .pet-menu summary { display: none; }
 
 /* Shared Glass Surfaces, Pill Buttons, Truncation & Scrollbars */
@@ -219,18 +244,24 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 }
 .pet-drop-overlay {
   position: absolute; inset: 8px 6px 10px; z-index: 32; display: flex; flex-direction: column; align-items: center;
-  justify-content: space-between; padding: 0; background: transparent; border: none; box-shadow: none; pointer-events: auto;
+  justify-content: space-between; padding: 0; background: transparent;
+  border: 1.5px dashed color-mix(in srgb, var(--pet-accent) 55%, var(--pet-border));
+  border-radius: 20px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--pet-surface-solid) 65%, transparent), inset 0 0 24px color-mix(in srgb, var(--pet-accent) 16%, transparent);
+  pointer-events: auto;
   animation: petDropFadeIn 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .pet-drop-badge {
-  display: inline-flex; align-items: center; gap: 7px; max-width: calc(100vw - 16px); padding: 6px 14px; border-radius: 999px;
+  display: block; max-width: calc(100vw - 16px); padding: 6px 14px; border-radius: 999px;
+  overflow: hidden; text-overflow: ellipsis;
   background: color-mix(in srgb, var(--pet-surface) 95%, transparent); backdrop-filter: blur(14px) saturate(1.4);
   border: 1px solid color-mix(in srgb, var(--pet-accent) 32%, var(--pet-border)); color: var(--pet-text);
   font-weight: 600; font-size: 12px; line-height: 1.35; white-space: nowrap;
   box-shadow: 0 8px 22px rgba(15, 23, 42, 0.14); pointer-events: none;
 }
 .pet-drop-badge::before {
-  content: ''; flex: none; width: 6px; height: 6px; border-radius: 999px; background: var(--pet-accent);
+  content: ''; display: inline-block; vertical-align: middle; margin-inline-end: 7px;
+  width: 6px; height: 6px; border-radius: 999px; background: var(--pet-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--pet-accent) 20%, transparent);
   animation: petDropBadgeDot 1.8s ease-in-out infinite;
 }
@@ -248,7 +279,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
   flex: 0 1 auto; min-width: 0; border: none; background: transparent; color: var(--pet-text);
   font-size: 12px; font-weight: 500; line-height: 1.35; padding: 5px 10px; border-radius: 999px;
   cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
 }
 .pet-drop-mode-pill.is-selected {
   background: var(--pet-accent-solid); color: var(--pet-on-accent); font-weight: 600;
@@ -284,7 +315,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 .pet-composer-stack { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 25; pointer-events: none; }
 .pet-composer {
   display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 10px; border-radius: 999px; pointer-events: auto;
-  transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
+  transition: border-color 140ms ease-out;
 }
 .pet-composer:focus-within {
   border-color: color-mix(in srgb, var(--pet-accent) 62%, var(--pet-border));
@@ -304,7 +335,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
   display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 6px;
   border: 1px solid var(--pet-border); border-radius: 999px; background: var(--pet-surface-solid); font-size: 12px; line-height: 1.3;
 }
-.pet-staged-kind { flex: none; padding: 0 5px; border-radius: 999px; background: var(--pet-accent-bg); color: var(--pet-accent); font-size: 11.5px; font-weight: 600; }
+.pet-staged-kind { flex: none; padding: 0 5px; border-radius: 999px; background: var(--pet-accent-bg); color: var(--pet-accent); font-size: 12px; font-weight: 600; }
 .pet-staged-name { min-width: 0; max-width: 132px; color: var(--pet-text); }
 .pet-staged-remove {
   flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0;
@@ -445,7 +476,9 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 .pet-menu-column::-webkit-scrollbar-thumb {
   background: var(--pet-scrollbar); border-radius: 4px; border: 2px solid transparent; background-clip: content-box;
 }
-.pet-menu-column::-webkit-scrollbar-thumb:hover { background: var(--pet-scrollbar-hover); border: 2px solid transparent; background-clip: content-box; }
+@media (hover: hover) and (pointer: fine) {
+  .pet-menu-column::-webkit-scrollbar-thumb:hover { background: var(--pet-scrollbar-hover); border: 2px solid transparent; background-clip: content-box; }
+}
 .pet-actions button {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; min-height: 30px; padding: 5px 12px;
   text-align: left; white-space: nowrap; border-radius: 8px; font-size: 13px; transition: background-color 120ms ease;
@@ -469,7 +502,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
   overflow-wrap: anywhere;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1px 0 var(--pet-highlight);
   z-index: 20; pointer-events: none; opacity: 0; transform: translateY(5px) scale(0.985);
-  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
 }
 .pet-bubble.is-on { opacity: 1; transform: translateY(0) scale(1); backdrop-filter: blur(24px) saturate(1.45); }
 .pet-bubble.is-speaking {
@@ -504,13 +537,13 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 .pet-bubble-chip {
   flex: none; min-height: 27px; padding: 3px 11px; background: var(--pet-subtle); color: var(--pet-text);
   font-size: 12px; font-weight: 500; line-height: 1.35; white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .pet-bubble-chip.is-primary { background: var(--pet-accent-bg); border-color: color-mix(in srgb, var(--pet-accent) 42%, transparent); color: var(--pet-accent); font-weight: 600; }
 .pet-bubble-chip.is-ptt-active { border-color: var(--pet-accent-solid); color: var(--pet-on-accent); }
 .pet-bubble-row { display: flex; align-items: flex-start; gap: 9px; }
 .pet-bubble-content { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.pet-bubble-capsule { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; border: 1px solid transparent; font-size: 11.5px; font-weight: 600; line-height: 1.4; letter-spacing: 0.01em; }
+.pet-bubble-capsule { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; border: 1px solid transparent; font-size: 12px; font-weight: 600; line-height: 1.4; letter-spacing: 0.01em; }
 .pet-bubble-capsule.is-tone-green { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.34); color: #047857; }
 .pet-bubble-capsule.is-tone-dark { background: rgba(30, 41, 59, 0.82); border-color: rgba(15, 23, 42, 0.24); color: #f8fafc; }
 .pet-bubble-meme-thumb {
@@ -550,7 +583,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
   backdrop-filter: blur(18px) saturate(1.35); box-shadow: var(--pet-shadow); font-size: 12px; font-weight: 600; line-height: 1.35;
 }
 .pet-work-rail-count { color: var(--pet-secondary); font-variant-numeric: tabular-nums; }
-.pet-work-rail-alert { padding: 0 6px; border-radius: 999px; background: rgba(217, 119, 6, 0.16); color: #b45309; font-size: 11.5px; font-weight: 700; }
+.pet-work-rail-alert { padding: 0 6px; border-radius: 999px; background: rgba(217, 119, 6, 0.16); color: #b45309; font-size: 12px; font-weight: 700; }
 .pet-work-item { display: flex; align-items: center; gap: 4px; }
 .pet-work-item .pet-work-pill { flex: 1 1 auto; min-width: 0; }
 .pet-work-dismiss {
@@ -575,7 +608,7 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 .pet-work-body { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; gap: 2px; }
 .pet-work-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .pet-work-title { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 600; line-height: 1.25; color: var(--pet-text); }
-.pet-work-state-tag { flex: none; padding: 0 5px; border-radius: 999px; background: var(--pet-subtle); color: var(--pet-secondary); font-size: 11.5px; font-weight: 600; line-height: 1.5; }
+.pet-work-state-tag { flex: none; padding: 0 5px; border-radius: 999px; background: var(--pet-subtle); color: var(--pet-secondary); font-size: 12px; font-weight: 600; line-height: 1.5; }
 .pet-work-pill[data-state="thinking"] .pet-work-state-tag,
 .pet-work-pill[data-state="working"] .pet-work-state-tag { background: var(--pet-accent-bg); color: var(--pet-accent); }
 .pet-work-pill[data-state="waiting"] .pet-work-state-tag { background: rgba(217, 119, 6, 0.16); color: #b45309; }
@@ -677,13 +710,22 @@ html, body, #pet-root { margin: 0; width: 100%; height: 100%; background: transp
 .pet-history-detail { font-size: 12px; color: var(--pet-secondary); overflow-wrap: anywhere; }
 
 @media (prefers-color-scheme: dark) {
-  .pet-bubble-capsule.is-tone-green, .pet-work-pill[data-state="success"] .pet-work-state-tag, .pet-history-source.is-source-whisper { background: rgba(16, 185, 129, 0.22); color: #a7f3d0; }
-  .pet-bubble-capsule.is-tone-green { border-color: rgba(52, 211, 153, 0.38); }
-  .pet-bubble-capsule.is-tone-dark { background: rgba(15, 23, 42, 0.88); border-color: rgba(148, 163, 184, 0.28); color: #e2e8f0; }
-  .pet-work-rail-alert { background: rgba(251, 191, 36, 0.22); color: #fde68a; }
-  .pet-work-pill[data-state="waiting"] .pet-work-state-tag { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
-  .pet-drop-mode-pill.is-selected { box-shadow: 0 2px 10px rgba(37, 99, 235, 0.42); }
+  :root:not([data-theme="light"]) .pet-bubble-capsule.is-tone-green,
+  :root:not([data-theme="light"]) .pet-work-pill[data-state="success"] .pet-work-state-tag,
+  :root:not([data-theme="light"]) .pet-history-source.is-source-whisper { background: rgba(16, 185, 129, 0.22); color: #a7f3d0; }
+  :root:not([data-theme="light"]) .pet-bubble-capsule.is-tone-green { border-color: rgba(52, 211, 153, 0.38); }
+  :root:not([data-theme="light"]) .pet-bubble-capsule.is-tone-dark { background: rgba(15, 23, 42, 0.88); border-color: rgba(148, 163, 184, 0.28); color: #e2e8f0; }
+  :root:not([data-theme="light"]) .pet-work-rail-alert { background: rgba(251, 191, 36, 0.22); color: #fde68a; }
+  :root:not([data-theme="light"]) .pet-work-pill[data-state="waiting"] .pet-work-state-tag { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
+  :root:not([data-theme="light"]) .pet-drop-mode-pill.is-selected { box-shadow: 0 2px 10px rgba(37, 99, 235, 0.42); }
 }
+
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) :is(.pet-bubble-capsule.is-tone-green, .pet-work-pill[data-state="success"] .pet-work-state-tag, .pet-history-source.is-source-whisper) { background: rgba(16, 185, 129, 0.22); color: #a7f3d0; }
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) .pet-bubble-capsule.is-tone-green { border-color: rgba(52, 211, 153, 0.38); }
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) .pet-bubble-capsule.is-tone-dark { background: rgba(15, 23, 42, 0.88); border-color: rgba(148, 163, 184, 0.28); color: #e2e8f0; }
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) .pet-work-rail-alert { background: rgba(251, 191, 36, 0.22); color: #fde68a; }
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) .pet-work-pill[data-state="waiting"] .pet-work-state-tag { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
+:is(:root[data-theme="dark"], :root[data-ds-dark-theme], body[data-ds-dark-theme], body[data-theme="dark"]) .pet-drop-mode-pill.is-selected { box-shadow: 0 2px 10px rgba(37, 99, 235, 0.42); }
 
 @media (hover: hover) and (pointer: fine) {
   .pet-icon:hover, .pet-dock-chip:hover { background: var(--pet-subtle); }

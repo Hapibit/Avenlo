@@ -1,6 +1,11 @@
 /* Category marks and meter fills. Mix with primary ink for small labels. */
 :root {
   color-scheme: light;
+  --dsw-z-dropdown: 900;
+  --dsw-z-floating: 950;
+  --dsw-z-modal: 1000;
+  --dsw-z-popover-top: 1100;
+  --dsw-z-toast: 1200;
   --avenlo-hue-iris: rgb(80, 95, 200);
   --avenlo-hue-jade: rgb(17, 148, 93);
   --avenlo-hue-coral: rgb(216, 77, 89);
@@ -580,7 +585,7 @@ body[data-ds-dark-theme] {
   --dsw-specific-sidebar-right-flash: var(--dsw-static-neutral-00);
   --dsw-specific-input-major: var(--dsw-alias-bg-layer-2);
   --dsw-specific-login-input: rgb(19, 19, 21);
-  --dsw-menu-surface-fill: rgba(67, 69, 74, 0.45);
+  --dsw-menu-surface-fill: rgba(48, 49, 54, 0.94);
   --dsw-alias-menu-group-header-fill: rgba(28, 28, 30, 0.95);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
   --dsw-specific-selector: var(--dsw-alias-bg-layer-3);

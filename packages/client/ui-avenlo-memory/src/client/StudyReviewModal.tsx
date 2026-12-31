@@ -181,8 +181,17 @@ export function StudyReviewModal({
           <Button variant="primary" data-modal-autofocus onClick={handleClose}>
             {t('studyReviewCompleteClose')}
           </Button>
+        ) : !revealed && currentItem !== undefined ? (
+          <div className={css.footerActions}>
+            <Button variant="ghost" disabled={submitting} onClick={handleClose}>
+              {t('close')}
+            </Button>
+            <Button variant="primary" data-modal-autofocus onClick={handleReveal}>
+              {t('studyReviewRevealBtn')}
+            </Button>
+          </div>
         ) : (
-          <Button variant="outline" disabled={submitting} onClick={handleClose}>
+          <Button variant="ghost" disabled={submitting} onClick={handleClose}>
             {t('close')}
           </Button>
         )
@@ -224,13 +233,6 @@ export function StudyReviewModal({
             {!revealed ? (
               <div className={css.maskedSheet} data-avenlo-study-review-masked="true">
                 <p className={css.maskedNotice}>{t('studyReviewMaskedNotice')}</p>
-                <Button
-                  variant="primary"
-                  data-modal-autofocus
-                  onClick={handleReveal}
-                >
-                  {t('studyReviewRevealBtn')}
-                </Button>
               </div>
             ) : (
               <div className={css.answerSection} data-avenlo-study-review-revealed="true">

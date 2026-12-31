@@ -83,7 +83,7 @@ export function StudyForgettingOverview({
           <span className={css.kpiLabel}>{t('kpiMisconceptions')}</span>
           <strong
             className={css.kpiValue}
-            data-tone={counts.weakOrMisconception > 0 ? 'fading' : 'neutral'}
+            data-tone="neutral"
           >
             {counts.weakOrMisconception}
           </strong>
@@ -98,9 +98,7 @@ export function StudyForgettingOverview({
           >
             {counts.mastered}
           </strong>
-          <span className={css.kpiSub}>
-            {t('kpiMasteredSub', { total: counts.totalTracked })}
-          </span>
+          <span className={css.kpiSub}>{t('kpiMasteredSub')}</span>
         </div>
       </section>
 
@@ -108,7 +106,7 @@ export function StudyForgettingOverview({
         <div className={css.sectionHeaderRow}>
           <h2 className={css.sectionHeading}>{t('retentionHeading')}</h2>
           <span className={css.sectionMeta}>
-            {t('kpiMasteredSub', { total: counts.totalTracked })}
+            {t('retentionTotalTracked', { total: counts.totalTracked })}
           </span>
         </div>
 

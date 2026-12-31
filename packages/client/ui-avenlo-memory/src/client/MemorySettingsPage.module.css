@@ -74,7 +74,6 @@
 
 .card .infoTitle,
 .scopeHeader,
-.fileDisclosureSummary,
 .discardRow { display: flex; align-items: center; min-height: 36px; box-sizing: border-box; }
 
 .card .infoTitle { border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
@@ -128,8 +127,7 @@
 
 .selectMenuTrigger:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; opacity: 0.65; }
 
-.selectMenuTrigger:focus-visible,
-.fileDisclosureSummary:focus-visible {
+.selectMenuTrigger:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
@@ -203,23 +201,6 @@
   user-select: text;
 }
 
-.fileDisclosure { border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.fileDisclosureSummary { list-style: none; gap: 7px; cursor: pointer; user-select: none; padding: 2px 0; }
-.fileDisclosureSummary::-webkit-details-marker { display: none; }
-
-.fileDisclosureSummary::before {
-  content: "";
-  flex: none;
-  width: 8px;
-  height: 8px;
-  background: var(--dsw-alias-label-secondary);
-  clip-path: polygon(16% 30%, 50% 64%, 84% 30%, 94% 40%, 50% 84%, 6% 40%);
-  transform: rotate(-90deg);
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.fileDisclosure[open] > .fileDisclosureSummary::before { transform: rotate(0deg); }
-.fileDisclosureSummary:focus-visible { border-radius: var(--dsw-radius-xs); }
 .fileList { gap: 0; margin: 8px 0 0; padding: 0; list-style: none; }
 
 .fileItem {

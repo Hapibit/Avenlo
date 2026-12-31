@@ -67,7 +67,6 @@ export interface QqBehaviorCopy {
   readonly groupReplyModeHint: string
   readonly entertainmentHeading: string
   readonly pokeBackCheck: string
-  readonly biliShareToOwnerCheck: string
   readonly bubbleHumanizeCheck: string
   groupReplyModeChoice(mode: QqGroupReplyMode): string
 }
@@ -311,7 +310,6 @@ export function createQqBehaviorTranslator(locale: QqLocale): QqBehaviorCopy {
       groupReplyModeHint: 'Choose whether she responds only when mentioned, chimes in naturally, or answers every group message.',
       entertainmentHeading: 'Playful Interactions',
       pokeBackCheck: 'Poke back when poked in QQ',
-      biliShareToOwnerCheck: 'Share interesting Bilibili finds to your QQ',
       bubbleHumanizeCheck: 'Split replies into natural paced bubbles',
       groupReplyModeChoice: mode => (
         mode === 'mention' ? 'Mentions only' : mode === 'all' ? 'Reply to all' : 'Smart chime-in'
@@ -327,7 +325,6 @@ export function createQqBehaviorTranslator(locale: QqLocale): QqBehaviorCopy {
     groupReplyModeHint: '可选择只在被 @ 时回复、按语境自然插话，或回复每条群消息。',
     entertainmentHeading: '互动与娱乐',
     pokeBackCheck: '被戳回戳（戳一戳）',
-    biliShareToOwnerCheck: 'B 站逛到好视频发给主人',
     bubbleHumanizeCheck: '拟人分段打字节奏',
     groupReplyModeChoice: mode => (
       mode === 'mention' ? '仅被 @ 时' : mode === 'all' ? '全部回复' : '智能插话'

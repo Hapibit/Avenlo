@@ -109,8 +109,6 @@ const TOPMOST_REASSERT_MS = 5000
 const WINDOW_SUPERVISOR_POLL_MS = 250
 const DRAG_WATCHDOG_INTERVAL_MS = 150
 const DRAG_WATCHDOG_RELEASE_TICKS = 2
-/** Hard inactivity ceiling (ms) when native drag-button probing is unavailable (macOS/Linux or missing koffi). */
-const DRAG_WATCHDOG_UNKNOWN_MAX_IDLE_MS = 4_000
 const POINTER_TICK_WARN_THROTTLE_MS = 30_000
 
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
@@ -539,7 +537,6 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   }
   let dragWatchdogTimer: ReturnType<typeof setInterval> | undefined
   let dragReleasedTicks = 0
-  let lastDragActivityAt = 0
   const stopDragWatchdog = (): void => {
     dragReleasedTicks = 0
     if (dragWatchdogTimer === undefined) return
@@ -550,18 +547,16 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const startDragWatchdog = (): void => {
     if (dragWatchdogTimer !== undefined || !alive()) return
     dragReleasedTicks = 0
-    lastDragActivityAt = Date.now()
     const timer = setInterval(() => {
       if (!alive() || !inputState.dragging) { stopDragWatchdog(); return }
       const down = readExternalDragButtonDown()
       if (down === true) { dragReleasedTicks = 0; return }
       if (down === undefined) {
         dragReleasedTicks = 0
-        if (Date.now() - lastDragActivityAt < DRAG_WATCHDOG_UNKNOWN_MAX_IDLE_MS) return
-      } else {
-        dragReleasedTicks += 1
-        if (dragReleasedTicks < DRAG_WATCHDOG_RELEASE_TICKS) return
+        return
       }
+      dragReleasedTicks += 1
+      if (dragReleasedTicks < DRAG_WATCHDOG_RELEASE_TICKS) return
       stopDragWatchdog()
       inputState = { ...inputState, dragging: false, interactive: false }
       inputSyncRevision += 1
@@ -588,7 +583,18 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     }
   }
   const onReady = (): void => { loaded = true; showIfReady() }
-  const onBlur = (): void => { cancelOverlay() }
+  const onBlur = (): void => {
+    cancelOverlay()
+    if (inputState.dragging && readExternalDragButtonDown() === undefined) {
+      stopDragWatchdog()
+      inputState = { ...inputState, dragging: false, interactive: false }
+      inputSyncRevision += 1
+      options.onDragCancel?.()
+      syncWindowSupervisor(true)
+      syncPointerSchedule()
+      syncInput()
+    }
+  }
   const onClose = (event: { preventDefault(): void }): void => {
     if (allowNativeClose || disposed) return
     event.preventDefault()
@@ -734,7 +740,6 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     setBounds: (nextBounds) => {
       if (!alive()) return false
       assertIntBounds(nextBounds)
-      if (inputState.dragging) lastDragActivityAt = Date.now()
       if (lockScreen) {
         const lockedArea = resolveTargetWorkArea(bounds, screen)
         const effective = computeEffectiveBounds(nextBounds, sizePercent, screen, lockedArea)
@@ -873,7 +878,6 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       inputState = { ...state }
       inputSyncRevision += 1
       if (state.dragging && !inputSuppressed()) {
-        lastDragActivityAt = Date.now()
         startDragWatchdog()
       } else stopDragWatchdog()
       if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = 'none' }

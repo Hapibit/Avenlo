@@ -3,8 +3,8 @@
  * Strictly acyclic: never imports `index.ts`.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { StudyPedagogyMode } from '@deepseek-ai/dsh-avenlo-contracts'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { isAvenloStudyPreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { hasPriorityConstraintHubQuery, isAssociativeConstraintRecord } from './associative-consolidation.ts'
@@ -18,7 +18,7 @@ import {
   shouldRunPreStepRecall, type PendingRootDelta, type RecallMessageLike, type RootCoreProjection, type TextMessageLike,
 } from './index-prestep-helpers.ts'
 import {
-  joinNonCompanionText, readCompanionStudyMode, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
+  joinNonCompanionText, readMessageId, type SubagentProjection, type TurnAdoptionSignal,
 } from './index-services.ts'
 import { escapeXmlAngles, isAbortError, pickDefined, sliceSafeUtf16, touchLruMap } from './internal-helpers.ts'
 import { hasPersonalFactRecallEvidence } from './personal-fact-query.ts'
@@ -41,17 +41,26 @@ const MAX_INVALIDATION_DELTA = 8
 const MAX_CORE_UPDATE_DELTA = 6
 const NON_PERSONAL_MIN_RAW_LEXICAL_SCORE = 0.9
 const ANAPHORA_OR_ELLIPSIS_RE = /它|这个|那个|上面|刚才|继续|换成|为什么|怎么办|然后|\b(?:it|that|this|above|continue|why|switch)\b/iu
-const EXPLICIT_STUDY_DUE_CUE_RE = /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵|\b(?:study|review|quiz|mistake)\b/iu
+const NON_STUDY_EXPLICIT_REVIEW_CUE_RE = new RegExp(
+  String.raw`复习|复测|抽查|学习进度|错题本?|随堂测验|背诵|`
+    + String.raw`\b(?:study\s+review|spaced\s+review|review\s+(?:my\s+)?(?:cards?|flashcards?|study|notes?|mistakes?)|quiz\s+me|fsrs)\b`,
+  'iu',
+)
+const STUDY_PRESET_CUE_RE = new RegExp(
+  String.raw`复习|复测|抽查|学习进度|薄弱(?:点|项|知识|概念)|错题|测验|背诵|`
+    + String.raw`\b(?:study|spaced\s+review|review\s+(?:my\s+)?(?:cards?|flashcards?|study|notes?|mistakes?)|quiz|fsrs)\b`,
+  'iu',
+)
 
 function shouldInjectStudyReviewDue(
   userText: string,
   recallQuery: string,
-  companionStudyMode: StudyPedagogyMode | undefined,
+  agentPreset: string | undefined,
 ): boolean {
-  if (userText.length === 0 || companionStudyMode === 'off') return false
-  return inferRecallQueryDomain(recallQuery) === 'study'
-    || isStudyMemoryText(userText)
-    || EXPLICIT_STUDY_DUE_CUE_RE.test(userText)
+  if (userText.length === 0) return false
+  if (NON_STUDY_EXPLICIT_REVIEW_CUE_RE.test(userText)) return true
+  if (!isAvenloStudyPreset(agentPreset)) return false
+  return STUDY_PRESET_CUE_RE.test(userText) || inferRecallQueryDomain(recallQuery) === 'study' || isStudyMemoryText(userText)
 }
 
 /** 判定当前轮用户输入是否依赖上文回指或短省略而需拼接前序用户文本，避免独立提问或个人事实问句被上轮主题污染。 */
@@ -396,7 +405,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
     let recallExecuted = false, rawRecalledBlock = ''
     let rawRecalledIds: readonly MemoryId[] = []
     let matchedNonPinnedCoreIds: readonly MemoryId[] = []
-    const companionStudyMode = readCompanionStudyMode(ctx)
+    const agentPreset = agent.session.header.agentPreset
     const combinedSignal = AbortSignal.any([signal, lifetimeSignal])
     if (shouldRunPreStepRecall(latestUserText)) {
       const recallQuery = shouldConcatPriorUserTurns(latestUserText, priorUserTexts.length)
@@ -434,7 +443,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         rawRecalledBlock = trimmedKbRecall.block
         rawRecalledIds = trimmedKbRecall.ids
       }
-      studyDue = shouldInjectStudyReviewDue(latestUserText, recallQuery, companionStudyMode)
+      studyDue = shouldInjectStudyReviewDue(latestUserText, recallQuery, agentPreset)
         ? store.renderDueStudyContext(view, 3) : ''
 
       const directHits = rawRecalledIds
@@ -525,7 +534,7 @@ export function registerMemoryPreStepHook(params: RegisterPreStepHookParams): vo
         m => m.trigger.triggerType === 'workspace_enter' || m.trigger.triggerType === 'time_window',
       )
       if (envMatches.length > 0) v3Block = formatProspectiveReminderBlock(envMatches)
-      if (shouldInjectStudyReviewDue(latestUserText, latestUserText, companionStudyMode)) {
+      if (shouldInjectStudyReviewDue(latestUserText, latestUserText, agentPreset)) {
         studyDue = store.renderDueStudyContext(view, 3)
       }
     }

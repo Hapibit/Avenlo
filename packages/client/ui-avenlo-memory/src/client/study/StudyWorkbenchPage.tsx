@@ -1,15 +1,15 @@
 /**
  * Full-screen Study Workbench (`main` slot `'avenlo-study'`).
- * Opens directly into live learning progress, coaching mode switcher, retention telemetry,
- * concept deck, misconception book, and active-recall modal following `DESIGN.md` Scheme A.
+ * Opens directly into live learning progress, retention telemetry, concept deck,
+ * misconception book, and active-recall modal, launching dedicated learning sessions
+ * (`study-scaffold` / `study-socratic`) without disturbing regular work chats.
  */
 import type React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import {
-  STUDY_PEDAGOGY_MODES,
-  type StudyPromptEventDetail,
-  type StudySourceRef,
+import type {
+  StudyPromptEventDetail,
+  StudySourceRef,
 } from '@deepseek-ai/dsh-client-ui-avenlo-kit/client'
 import type { StudyWorkbenchItem } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { StudyWorkbenchPageInjected, StudyWorkbenchPageProps } from '../contract/study-contract.ts'
@@ -21,8 +21,6 @@ import {
   buildReviewModalTranslator,
   extractFileBasename,
   formatSourceBadge,
-  STUDY_MODE_DESC_KEYS,
-  STUDY_MODE_KEYS,
   studyItemToDueReviewItem,
   type StudyDeckTab,
 } from './study-helpers.ts'
@@ -52,8 +50,6 @@ export function StudyWorkbenchPage({
   getAvailable,
   subscribeAvailable,
   loadOverview,
-  getStudyMode,
-  setStudyMode,
   recordReview,
   openKnowledgeSource,
   openMemoryBook,
@@ -98,40 +94,19 @@ export function StudyWorkbenchPage({
   const {
     available,
     overview,
-    studyMode,
-    savingMode,
     refreshing,
     pendingTimedOut,
     loadFailed,
     loadErrorDetail,
     triggerRefresh,
-    handleSelectStudyMode,
   } = useStudyOverview({
     tRef,
     available: availableProp,
     getAvailable,
     subscribeAvailable,
     loadOverview,
-    getStudyMode,
-    setStudyMode,
     subscribeChanges,
-    showToast,
-    mountedRef,
   })
-
-  const handleModeKeyDown = useCallback((index: number, event: React.KeyboardEvent<HTMLButtonElement>): void => {
-    let nextIndex: number | null = null
-    if (event.key === 'ArrowRight') nextIndex = (index + 1) % STUDY_PEDAGOGY_MODES.length
-    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + STUDY_PEDAGOGY_MODES.length) % STUDY_PEDAGOGY_MODES.length
-    else if (event.key === 'Home') nextIndex = 0
-    else if (event.key === 'End') nextIndex = STUDY_PEDAGOGY_MODES.length - 1
-    if (nextIndex === null) return
-    const nextMode = STUDY_PEDAGOGY_MODES[nextIndex]
-    if (nextMode === undefined) return
-    event.preventDefault()
-    handleSelectStudyMode(nextMode)
-    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus()
-  }, [handleSelectStudyMode])
 
   const launchPrompt = useCallback((detail: StudyPromptEventDetail, successToastKey: 'promptStartedToast' | 'voiceFeynmanFallbackToast' = 'promptStartedToast'): void => {
     void Promise.resolve(startStudyPrompt(detail))
@@ -145,17 +120,18 @@ export function StudyWorkbenchPage({
   }, [showToast, startStudyPrompt])
 
   const handleOpenDueReview = useCallback((): void => {
-    if (overview === null || overview.dueItems.length === 0) {
-      launchPrompt({ prompt: tRef.current('promptQuickPdfOutline') })
+    if (overview === null || loadFailed) return
+    if (overview.dueItems.length === 0) {
+      launchPrompt({ prompt: tRef.current('promptQuickPdfOutline'), agentPreset: 'study-scaffold' })
       return
     }
     setReviewQueue(overview.dueItems.map(studyItemToDueReviewItem))
-  }, [launchPrompt, overview])
+  }, [launchPrompt, loadFailed, overview])
 
   const handleVoiceFeynman = useCallback((): void => {
     const prompt = tRef.current('promptVoiceFeynman')
     if (triggerVoiceTeachBack === undefined) {
-      launchPrompt({ prompt }, 'voiceFeynmanFallbackToast')
+      launchPrompt({ prompt, agentPreset: 'study-socratic' }, 'voiceFeynmanFallbackToast')
       return
     }
     void Promise.resolve(triggerVoiceTeachBack(prompt))
@@ -164,11 +140,11 @@ export function StudyWorkbenchPage({
           showToast(tRef.current('voiceFeynmanStartedToast'))
           return
         }
-        launchPrompt({ prompt }, 'voiceFeynmanFallbackToast')
+        launchPrompt({ prompt, agentPreset: 'study-socratic' }, 'voiceFeynmanFallbackToast')
       })
       .catch((error: unknown) => {
         console.warn('[avenlo-study] voice teach-back unavailable, falling back to text prompt:', error)
-        launchPrompt({ prompt }, 'voiceFeynmanFallbackToast')
+        launchPrompt({ prompt, agentPreset: 'study-socratic' }, 'voiceFeynmanFallbackToast')
       })
   }, [launchPrompt, showToast, triggerVoiceTeachBack])
 
@@ -179,6 +155,7 @@ export function StudyWorkbenchPage({
   const handleStartVariantPrompt = useCallback((item: StudyWorkbenchItem): void => {
     launchPrompt({
       prompt: tRef.current('promptVariant', { topic: item.topic, summary: compactPromptSnippet(item.text) }),
+      agentPreset: 'study-scaffold',
       conceptId: item.id,
       topic: item.topic,
       ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
@@ -188,6 +165,7 @@ export function StudyWorkbenchPage({
   const handleStartFeynmanPrompt = useCallback((item: StudyWorkbenchItem): void => {
     launchPrompt({
       prompt: tRef.current('promptFeynman', { topic: item.topic, summary: compactPromptSnippet(item.text) }),
+      agentPreset: 'study-socratic',
       conceptId: item.id,
       topic: item.topic,
       ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
@@ -202,6 +180,7 @@ export function StudyWorkbenchPage({
         topic: item.topic,
         summary: compactPromptSnippet(item.text),
       }),
+      agentPreset: 'study-socratic',
       conceptId: item.id,
       topic: item.topic,
       ...(item.sourceRef === undefined ? {} : { sourceRef: item.sourceRef }),
@@ -237,6 +216,7 @@ export function StudyWorkbenchPage({
     }
     launchPrompt({
       prompt: tRef.current('promptGraphFollowUp', { name }),
+      agentPreset: 'study-scaffold',
       sourceRef: { graphFilePath, ...(nodeId === undefined ? {} : { nodeId }) },
     })
   }, [launchPrompt, openGraphFile, showToast])
@@ -315,18 +295,21 @@ export function StudyWorkbenchPage({
           titleKey: 'emptyCardPdfTitle' as const,
           descKey: 'emptyCardPdfDesc' as const,
           promptKey: 'promptQuickPdfOutline' as const,
+          agentPreset: 'study-scaffold' as const,
         },
         {
           id: 'sandbox',
           titleKey: 'emptyCardSandboxTitle' as const,
           descKey: 'emptyCardSandboxDesc' as const,
           promptKey: 'promptQuickSandbox' as const,
+          agentPreset: 'study-scaffold' as const,
         },
         {
           id: 'mistake',
           titleKey: 'emptyCardMistakeTitle' as const,
           descKey: 'emptyCardMistakeDesc' as const,
           promptKey: 'promptQuickMistakeReview' as const,
+          agentPreset: 'study-socratic' as const,
         },
       ]
       return (
@@ -340,7 +323,7 @@ export function StudyWorkbenchPage({
                 type="button"
                 className={css.emptyQuickRow}
                 data-avenlo-study-quickstart={item.id}
-                onClick={() => { launchPrompt({ prompt: t(item.promptKey) }) }}
+                onClick={() => { launchPrompt({ prompt: t(item.promptKey), agentPreset: item.agentPreset }) }}
               >
                 <span className={css.emptyQuickTitle}>{t(item.titleKey)}</span>
                 <span className={css.emptyQuickDesc}>{t(item.descKey)}</span>
@@ -410,8 +393,8 @@ export function StudyWorkbenchPage({
               {t('voiceFeynmanBtn')}
             </Button>
             <Button
-              variant="primary"
-              disabled={!available}
+              variant={overview === null || loadFailed ? 'outline' : 'primary'}
+              disabled={!available || overview === null || loadFailed}
               onClick={handleOpenDueReview}
               data-avenlo-study-primary-cta=""
             >
@@ -420,35 +403,7 @@ export function StudyWorkbenchPage({
           </div>
         </div>
 
-        <div className={css.modeRow}>
-          <div className={css.modeControlGroup}>
-            <span className={css.modeGroupLabel}>{t('studyModeGroupLabel')}</span>
-            <div
-              className={css.modeSegmented}
-              role="radiogroup"
-              aria-label={t('studyModeGroupLabel')}
-              aria-busy={savingMode || undefined}
-              data-avenlo-study-mode-group=""
-            >
-              {STUDY_PEDAGOGY_MODES.map((mode, index) => (
-                <button
-                  key={mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={studyMode === mode}
-                  tabIndex={studyMode === mode ? 0 : -1}
-                  className={css.modeOption}
-                  data-mode={mode}
-                  onClick={() => { handleSelectStudyMode(mode) }}
-                  onKeyDown={(event) => { handleModeKeyDown(index, event) }}
-                >
-                  {t(STUDY_MODE_KEYS[mode])}
-                </button>
-              ))}
-            </div>
-          </div>
-          <p className={css.modeDesc}>{t(STUDY_MODE_DESC_KEYS[studyMode])}</p>
-        </div>
+        <p className={css.headerSubtitle}>{t('dedicatedSessionSubtitle')}</p>
       </header>
 
       <main className={css.container} aria-busy={refreshing ? 'true' : undefined}>

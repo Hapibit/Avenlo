@@ -1,21 +1,44 @@
 /* Menu rows carry the name over its description: the id alone never said what
-   a preset does, which is why the metadata exists. */
+   a preset does, which is why the metadata exists. Override Menu's 34px single-line
+   row height so multi-line descriptions never get clipped into a narrow slit. */
+.menuList {
+  --dsh-menu-row-height: 70px;
+  max-width: min(320px, calc(100vw - 24px));
+}
+
+.menuList [role='presentation']:first-of-type {
+  margin-block: 4px;
+  padding-inline-end: 10px;
+  overflow-y: auto;
+}
+
+.menuList [role='menuitem'] {
+  min-height: auto;
+  padding-block: 6px;
+}
+
 .item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   max-width: 280px;
+  padding-inline-end: 8px;
 }
 
 .itemName {
   font-size: 13px;
+  font-weight: 500;
   line-height: 20px;
   color: var(--dsw-alias-label-primary);
 }
 
 .itemDesc {
   font-size: 12px;
-  line-height: 16px;
+  line-height: 17px;
   color: var(--dsw-alias-label-caption);
   white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }

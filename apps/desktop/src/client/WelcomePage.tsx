@@ -95,6 +95,7 @@ export function Welcome({ api }: { api: ExtendedWelcomeApi }) {
   function selectProvider(option: ProviderOption) {
     if (busyRef.current) return
     setSelectedId(option.id)
+    setDraft('')
     setBaseUrl(option.defaultBaseUrl)
     setModelId('')
     setError('')

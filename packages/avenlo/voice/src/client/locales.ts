@@ -433,7 +433,7 @@ export const zh = {
   'settings.connection.step1': '如需使用云端空间，可在服务商控制台复制空间编号。',
   'settings.connection.workspace': '服务空间编号（选填）',
   'settings.connection.workspaceHint': '仅部分云服务在实时对话或控屏时需要',
-  'settings.connection.workspacePlaceholder': '选填，按服务商控制台提示填写空间编号',
+  'settings.connection.workspacePlaceholder': '按服务商控制台提示填写',
   'settings.connection.region': '服务地区',
   'settings.connection.regionBeijing': '华北2（北京）',
   'settings.connection.regionSingapore': '新加坡',

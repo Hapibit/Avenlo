@@ -41,8 +41,8 @@
 .heroBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; padding: 10px 16px 10px 20px; }
 .scoreCluster { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 140px; }
 .ringWrap {
-  --ring-size: 42px;
-  --ring-thickness: 3.5px;
+  --ring-size: 52px;
+  --ring-thickness: 2.5px;
   --health-meter-fill: var(--dsw-alias-state-success-secondary);
   --health-meter-start: var(--dsw-alias-brand-primary);
   --health-meter-track: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, var(--dsw-alias-bg-layer-1));
@@ -54,10 +54,10 @@
   height: var(--ring-size);
   border-radius: 50%;
   corner-shape: round;
-  background: radial-gradient(closest-side, transparent 58%, color-mix(in srgb, var(--health-meter-fill) 10%, transparent));
+  background: radial-gradient(closest-side, transparent 78%, color-mix(in srgb, var(--health-meter-fill) 10%, transparent));
 }
 
-.healthPanel[data-compact="true"] .ringWrap { --ring-size: 38px; --ring-thickness: 3px; }
+.healthPanel[data-compact="true"] .ringWrap { --ring-size: 42px; --ring-thickness: 2.5px; }
 .ringWrap[data-grade="attention"] {
   --health-meter-start: var(--dsw-alias-state-warn-primary);
   --health-meter-fill: var(--dsw-alias-state-warn-secondary);
@@ -130,7 +130,9 @@
 
 .healthPanel[data-compact="true"] .ringCenter { font-size: 12px; }
 .scoreMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; min-width: 0; }
+.titleRow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
 .title { margin: 0; color: var(--health-ink-1); font-size: 14px; line-height: 1.4; font-weight: 500; overflow-wrap: anywhere; }
+.scopeSubtitle { color: var(--health-ink-3); font-size: 12px; line-height: 1.4; font-weight: 400; overflow-wrap: anywhere; }
 .warning { color: var(--health-warn-ink); font-size: 12px; font-weight: 500; }
 .warning[data-grade="rot_risk"] { color: var(--health-error-ink); }
 .metrics { padding: 12px 20px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
@@ -201,8 +203,7 @@
 
 .headerActions { display: flex; align-items: center; flex-wrap: wrap; justify-content: end; gap: 4px; max-width: 100%; margin-left: auto; }
 
-.detailsAction,
-.refreshAction {
+.detailsAction {
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -222,19 +223,10 @@
   cursor: pointer;
 }
 
-.refreshAction:disabled,
 .inlineAction:disabled { opacity: 0.45; cursor: default; }
 
-.refreshAction { width: 36px; padding: 0; }
 .detailsAction[aria-expanded="true"] .chevron { transform: rotate(180deg); }
-.detailsAction:focus-visible,
-.refreshAction:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 2px; }
-.refreshIcon { flex: none; }
-
-@keyframes healthRefreshSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
+.detailsAction:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 2px; }
 
 .hygieneCta {
   border-color: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, var(--dsw-alias-border-l2));
@@ -422,8 +414,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .kpiItem[data-interactive="true"]:hover { background: var(--dsw-alias-interactive-bg-hover); }
-  .detailsAction:hover,
-  .refreshAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--health-ink-1); }
+  .detailsAction:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--health-ink-1); }
   .accordionSummary:hover { color: var(--health-ink-1); background: color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, transparent); }
   .accordionSummary:hover::before { background: var(--health-ink-1); }
   .inlineAction:hover:not(:disabled),
@@ -441,7 +432,6 @@
     .healthMeter { --health-ring-value: 0; }
   }
   .chevron { transition: transform 150ms ease; }
-  .refreshAction[data-loading="true"] .refreshIcon { animation: healthRefreshSpin 780ms linear infinite; }
   .kpiItem[data-interactive="true"] { transition: background-color 140ms ease; }
   .accordionSummary::before { transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease; }
   .accordion { interpolate-size: allow-keywords; }
@@ -455,13 +445,10 @@
   }
   .accordion[open]::details-content { block-size: auto; opacity: 1; }
   .detailsAction,
-  .refreshAction,
   .inlineAction,
   .topicChip,
   .kpiTrigger { transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1); }
-  .refreshAction:active:not(:disabled),
   .inlineAction:active:not(:disabled),
   .topicChip:active:not(.topicChipStatic),
   .kpiTrigger:active { transform: scale(0.97); }
 }
-/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

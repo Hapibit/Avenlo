@@ -72,20 +72,6 @@
 }
 
 .silentRow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.silentHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; padding-inline-start: 24px; }
-
-.posture {
-  margin: 0;
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.posture strong { font-weight: 500; color: var(--dsw-alias-label-primary); }
 .studioGrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; align-items: start; }
 .studioRail :global([class*="stateGroups"]) { grid-template-columns: minmax(0, 1fr); gap: 16px; }
 
@@ -133,21 +119,6 @@
   line-height: 1.72;
 }
 
-.actionBar {
-  display: flex;
-  align-items: center;
-  gap: 10px 12px;
-  flex-wrap: wrap;
-  padding: 10px 24px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-  background: transparent;
-}
-
-.quietActionBtn,
-.quietSaveBtn { border-radius: var(--dsw-radius-sm); box-shadow: none; font-weight: 500; }
-.quietActionBtn { color: var(--dsw-alias-label-tertiary); }
-.quietSaveBtn { color: var(--dsw-alias-label-secondary); }
-.actionBar[data-dirty="true"] .quietSaveBtn { color: var(--dsw-alias-label-primary); }
 .baselineHeaderActions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 .baselineStatus {
@@ -162,8 +133,7 @@
 }
 
 .baselineHeaderActions > button:disabled,
-.cardPortabilityActions > button:disabled,
-.actionBar button:disabled {
+.cardPortabilityActions > button:disabled {
   opacity: 1;
   color: var(--dsw-alias-label-secondary);
   background: var(--dsw-alias-bg-layer-2);
@@ -181,13 +151,6 @@
   line-height: 18px;
   white-space: nowrap;
 }
-
-.syncMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
-.baselineDraftHint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.5; }
-.syncState { display: inline-flex; align-items: center; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
-.syncState[data-dirty="true"] { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 72%, var(--dsw-alias-label-primary)); font-weight: 500; }
-.actionButtons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.actionButtons > button { border-radius: var(--dsw-radius-md); }
 
 .notice {
   margin: 0;
@@ -881,7 +844,6 @@ button.dangerConfirmBtn {
   .silentCard { padding: 13px 16px; }
   .settings section.editorCard > div:first-child { padding: 14px 16px 11px; }
   .settings .cardBody { padding: 14px 16px 16px; }
-  .actionBar { padding: 10px 16px; }
   .sliderGrid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .settingRowChoices { align-items: flex-start; }
   .settingRowChoices > div { margin-left: 0; }
@@ -892,7 +854,6 @@ button.dangerConfirmBtn {
 @container (max-width: 360px) {
   .settings section.editorCard > div:first-child { padding: 12px 12px 10px; }
   .settings .cardBody { padding: 12px 12px 14px; }
-  .actionBar { padding: 10px 12px; }
   .archetypeGrid { grid-template-columns: minmax(0, 1fr); }
 }
 
@@ -946,4 +907,3 @@ button.dangerConfirmBtn {
   .floatingJumpBtn:active,
   .livePreviewSceneBtn:active { transform: none; }
 }
-/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

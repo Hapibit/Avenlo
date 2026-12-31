@@ -27,6 +27,7 @@ export interface QqProactiveCopy {
   readonly tensionLabel: string
   readonly triggerNowButton: string
   readonly triggeringNowButton: string
+  readonly saveBeforeTriggerError: string
   readonly ownerAddressSyncNote: string
   tensionReadout(tension: number, threshold: number): string
   tensionProgressText(tension: number, threshold: number): string
@@ -249,7 +250,8 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
       tensionLabel: 'Check-in readiness',
       triggerNowButton: 'Reach Out to Me Now',
       triggeringNowButton: 'Reaching out…',
-      ownerAddressSyncNote: 'Once Your QQ Number is saved, replies, proactive check-ins, and shared videos automatically use your Companion nickname settings.',
+      saveBeforeTriggerError: 'Could not save your current settings before reaching out. Check the fields or resolve any conflict and retry.',
+      ownerAddressSyncNote: 'Once Your QQ Number is saved, replies and proactive check-ins automatically use your Companion nickname settings.',
       tensionReadout: (tension, threshold) => `${Math.round(tension)} / ${Math.round(threshold)}`,
       tensionProgressText: (tension, threshold) => `Check-in readiness ${Math.round(tension)} of ${Math.round(threshold)}`,
       rateValueText: rate => `${rate.toFixed(2)}/min`,
@@ -281,7 +283,8 @@ export function createQqProactiveTranslator(locale: QqLocale): QqProactiveCopy {
     tensionLabel: '想念值',
     triggerNowButton: '现在就让她找我',
     triggeringNowButton: '正在让她找你…',
-    ownerAddressSyncNote: '填好「你的 QQ 号」后，她在 QQ 回复、主动找你和分享视频时都会自动沿用「搭子 → 对我的称呼」设置。',
+    saveBeforeTriggerError: '未能在触发前保存当前设置，请先检查输入项或处理冲突后再试。',
+    ownerAddressSyncNote: '填好「你的 QQ 号」后，她在 QQ 回复和主动找你时都会自动沿用「搭子 → 对我的称呼」设置。',
     tensionReadout: (tension, threshold) => `${Math.round(tension)} / ${Math.round(threshold)}`,
     tensionProgressText: (tension, threshold) => `当前想念 ${Math.round(tension)} / 目标 ${Math.round(threshold)}`,
     rateValueText: rate => `${rate.toFixed(2)}/分`,

@@ -90,6 +90,7 @@ export interface StudyPromptEventDetail {
   readonly prompt: string
   readonly send?: boolean
   readonly sessionId?: string
+  readonly agentPreset?: 'study-scaffold' | 'study-socratic'
   readonly conceptId?: string
   readonly topic?: string
   readonly sourceRef?: StudySourceRef

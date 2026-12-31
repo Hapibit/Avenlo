@@ -152,12 +152,9 @@ export function createBubbleSpeechBar(options: {
       label.textContent = copy.webSpeechSpeaking
       status.append(wave, label)
     } else {
-      const dot = document.createElement('span')
-      dot.className = 'avenlo-web-pet-bubble-speech-dot'
-      dot.setAttribute('aria-hidden', 'true')
       const label = document.createElement('span')
       label.textContent = copy.webSpeechPreparing
-      status.append(dot, label)
+      status.append(label)
     }
     const stopBtn = document.createElement('button')
     stopBtn.type = 'button'

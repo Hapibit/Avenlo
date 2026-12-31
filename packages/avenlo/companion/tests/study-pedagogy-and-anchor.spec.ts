@@ -132,7 +132,13 @@ describe('avenlo-companion study pedagogy mode and anchor pass-through', () => {
     expect(r1.text).toContain('严格苏格拉底')
   })
 
-  it('persists studyMode across CompanionStore reopen, enforces owner RPC, and updates live root session context', async () => {
+  it('persists studyMode across CompanionStore reopen, enforces owner RPC, and resolves pedagogy strictly per agentPreset', async () => {
+    expect(companion.resolveStudyModeForAgentPreset('study-scaffold')).toBe('gentle-scaffold')
+    expect(companion.resolveStudyModeForAgentPreset('study-socratic')).toBe('strict-socratic')
+    for (const nonStudy of ['super-agent', 'standard', 'chat', 'ptc', 'minimal', 'cordis', undefined] as const) {
+      expect(companion.resolveStudyModeForAgentPreset(nonStudy), String(nonStudy)).toBe('off')
+    }
+
     const dir = await makeTempDir()
     const dbPath = join(dir, 'avenlo-core.sqlite')
     const sig = new AbortController().signal
@@ -152,7 +158,7 @@ describe('avenlo-companion study pedagogy mode and anchor pass-through', () => {
     expect(reopened.studyMode()).toBe('strict-socratic')
     expect(reopened.lifeHeroSnapshot().studyMode).toBe('strict-socratic')
 
-    // Live Host plugin + CompanionUiRemote RPC + CompanionService + live root prompt injection
+    // Live Host plugin + CompanionUiRemote RPC + per-session agentPreset pedagogy isolation
     const hostDir = await makeTempDir()
     vi.stubEnv('DSH_HOME', hostDir)
     const ctx = new Context()
@@ -163,7 +169,23 @@ describe('avenlo-companion study pedagogy mode and anchor pass-through', () => {
     const adapter = new CaptureAdapter()
     ctx.llm.registerAdapter(['mock'], adapter)
     await mountAgentLoopTestHarness(ctx)
-    const rootAgent = await createChatRootAgent(ctx, SessionId('study-rpc-root'))
+    const chatAgent = await createChatRootAgent(ctx, SessionId('study-rpc-chat'))
+    const superHandle = await ctx.agents.create({
+      sessionId: SessionId('study-rpc-super'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'super-agent' },
+    })
+    const scaffoldHandle = await ctx.agents.create({
+      sessionId: SessionId('study-rpc-scaffold'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'study-scaffold' },
+    })
+    const socraticHandle = await ctx.agents.create({
+      sessionId: SessionId('study-rpc-socratic'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'study-socratic' },
+    })
+    cleanups.push(() => superHandle.dispose(), () => scaffoldHandle.dispose(), () => socraticHandle.dispose())
     await ctx.plugin(companion)
 
     const owner = asPrincipal(ctx, { kind: 'owner' }, 'setStudyMode', sig)
@@ -171,25 +193,39 @@ describe('avenlo-companion study pedagogy mode and anchor pass-through', () => {
 
     expect(ctx.avenloCompanion.studyMode?.()).toBe('gentle-scaffold')
     expect(owner.getStudyMode(sig)).toBe('gentle-scaffold')
-    expect((await owner.getLifeHeroSnapshot(rootAgent.session.id, sig)).studyMode).toBe('gentle-scaffold')
+    expect((await owner.getLifeHeroSnapshot(chatAgent.session.id, sig)).studyMode).toBe('gentle-scaffold')
     await expect(guest.setStudyMode('off', sig)).rejects.toThrow('仅拥有者的用户界面调用可修改全局设定')
 
-    // Switch to strict-socratic via RPC and verify live root context updates immediately
+    // Setting global studyMode to strict-socratic stays persisted for compatibility,
+    // yet NEVER bleeds pedagogy lines into chat or super-agent sessions.
     await owner.setStudyMode('strict-socratic', sig)
     expect(owner.getStudyMode(sig)).toBe('strict-socratic')
     expect(ctx.avenloCompanion.studyMode?.()).toBe('strict-socratic')
-    expect((await owner.getLifeHeroSnapshot(rootAgent.session.id, sig)).studyMode).toBe('strict-socratic')
+    expect((await owner.getLifeHeroSnapshot(chatAgent.session.id, sig)).studyMode).toBe('strict-socratic')
 
-    rootAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '解释贝叶斯定理' }] }))
-    await rootAgent.whenIdle()
-    expect(runtimeContextText(adapter.requests[0]!)).toContain('严格苏格拉底')
+    chatAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '解释贝叶斯定理' }] }))
+    await chatAgent.whenIdle()
+    expect(runtimeContextText(adapter.requests[0]!)).not.toContain('<companion_tutoring_affect>')
 
-    // Switch to off via CompanionService -> tutoring-affect becomes empty with zero signals and default balanced style
+    superHandle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '检查构建报错' }] }))
+    await superHandle.agent.whenIdle()
+    expect(runtimeContextText(adapter.requests[1]!)).not.toContain('<companion_tutoring_affect>')
+
+    // Setting global studyMode to 'off' still never suppresses dedicated study preset sessions.
     await ctx.avenloCompanion.setStudyMode?.('off', sig)
     expect(owner.getStudyMode(sig)).toBe('off')
-    rootAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
-    await rootAgent.whenIdle()
-    expect(runtimeContextText(adapter.requests[1]!)).not.toContain('<companion_tutoring_affect>')
+
+    scaffoldHandle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '解释贝叶斯定理' }] }))
+    await scaffoldHandle.agent.whenIdle()
+    const scaffoldCtx = runtimeContextText(adapter.requests[2]!)
+    expect(scaffoldCtx).toContain('温柔脚手架')
+    expect(scaffoldCtx).toContain('3 阶渐进提示梯')
+
+    socraticHandle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '解释贝叶斯定理' }] }))
+    await socraticHandle.agent.whenIdle()
+    const socraticCtx = runtimeContextText(adapter.requests[3]!)
+    expect(socraticCtx).toContain('严格苏格拉底')
+    expect(socraticCtx).toContain('费曼复述')
   })
 
   it('retains graphFilePath, sourceDoc, and sanitized StudySourceRef across tracker, RPC, and store reopen', async () => {

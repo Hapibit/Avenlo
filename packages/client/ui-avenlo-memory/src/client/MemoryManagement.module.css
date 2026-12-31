@@ -65,7 +65,7 @@
 
 .formActions > label { flex: 1 1 auto; min-width: min(180px, 100%); }
 
-.studyReviewRow { grid-column: 1 / -1; margin-top: 4px; }
+.studyReviewRow { margin-top: 2px; }
 .recordEditor,
 .inlineDetailsBody { grid-column: 1 / -1; }
 .studyReviewLabel { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-right: 4px; }
@@ -103,9 +103,6 @@
 }
 .source { margin: 4px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .recordSettings .source { margin: 0; }
-.importanceRow { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
-.importanceRow label { display: flex; flex-direction: column; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.recordSettings .importanceRow input { width: 96px; }
 .recordEditor { min-width: 0; gap: 10px; }
 .editorField { gap: 6px; font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
 .intentRow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
@@ -393,7 +390,7 @@
 .skillCard { gap: 6px; padding-inline-start: 12px; border-inline-start: 0.5px solid var(--dsw-alias-border-l3); }
 .skillGoal { margin: 0; color: var(--dsw-alias-label-primary); font-size: 12.5px; font-weight: 500; line-height: 1.45; overflow-wrap: anywhere; }
 .skillSection { gap: 3px; }
-.skillSectionLabel { color: var(--avenlo-ink-3, var(--dsw-alias-label-tertiary)); font-size: 12px; font-weight: 500; line-height: 1.4; }
+.skillSectionLabel { color: var(--dsw-alias-label-tertiary); font-size: 12px; font-weight: 500; line-height: 1.4; }
 .skillStepList,
 .skillPitfallList { margin: 0; padding-left: 18px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .skillPitfallList { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 82%, var(--dsw-alias-label-primary)); }
@@ -418,7 +415,6 @@
   .undoButton:active:not(:disabled) { transform: none; }
   .inlineDetailsInner { transform: none; }
 }
-/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */
 .historySegmented {
   font-variant-numeric: tabular-nums;
 }

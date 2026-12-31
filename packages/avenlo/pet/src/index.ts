@@ -6,6 +6,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type { DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
+import { isAvenloCompanionCapablePreset, isAvenloStudyPreset } from '@deepseek-ai/dsh-avenlo-contracts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { openPetCoreDb } from './core-db-client.ts'
 import {
@@ -833,8 +834,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const install = (agent: Agent): void => {
       if (lifetime.signal.aborted || !isLiveRootAgent(ctx.agents, agent) || installed.has(agent)) return
       const agentPreset = agent.session.header.agentPreset ?? 'standard'
-      if (agentPreset !== 'chat' && agentPreset !== 'super-agent') return
-      if (agentPreset === 'super-agent' && !hasReadyEnabledPet()) return
+      if (!isAvenloCompanionCapablePreset(agentPreset)) return
+      if ((agentPreset === 'super-agent' || isAvenloStudyPreset(agentPreset)) && !hasReadyEnabledPet()) return
       const fiber = agent.ctx.inject(['tools'], (owner) => {
         owner.fiber.assertActive()
         lifetime.signal.throwIfAborted()

@@ -18,7 +18,10 @@ export {
 } from './schema.ts'
 
 export {
+  AVENLO_STUDY_PRESET_IDS,
   DEFAULT_STUDY_PEDAGOGY_MODE,
+  isAvenloCompanionCapablePreset,
+  isAvenloStudyPreset,
   isStudyPedagogyMode,
   isStudyReactionOutcome,
   sanitizeStudyEventId,
@@ -27,6 +30,7 @@ export {
   STUDY_FIELD_LIMITS,
   STUDY_PEDAGOGY_MODES,
   STUDY_REACTION_OUTCOMES,
+  type AvenloStudyPresetId,
   type ExplainStructuredReactionPayload,
   type StudyPedagogyMode,
   type StudyReactionOutcome,

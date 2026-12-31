@@ -159,7 +159,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  backdrop-filter: blur(32.609px);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
   transition: background-color 120ms ease;
 }
 

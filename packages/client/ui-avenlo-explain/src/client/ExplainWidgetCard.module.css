@@ -250,7 +250,7 @@
 .labStageExpanded {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--dsw-z-popover-top, 1100);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -279,7 +279,7 @@
   display: flex;
   flex-direction: column;
   width: min(1160px, 92vw);
-  height: 86vh;
+  height: 86dvh;
   border-radius: var(--dsw-radius-lg);
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
@@ -779,20 +779,4 @@
     border-color: Highlight;
     forced-color-adjust: auto;
   }
-
-  .actionBtn:focus-visible,
-  .iconActionBtn:focus-visible,
-  .companionPill:focus-visible,
-  .overflowExpandBtn:focus-visible,
-  .sleepResumeBtn:focus-visible,
-  .exploreChip:focus-visible,
-  .ahaNextBtn:focus-visible,
-  .styleReplayBtn:focus-visible,
-  .styleReplayDismissBtn:focus-visible,
-  .quickBreakChip:focus-visible,
-  .confirmBtn:focus-visible,
-  .teachingStyleBtn:focus-visible,
-  .inlineAskInput:focus-visible { outline: 2px solid Highlight; }
 }
-
-/* ---- 0.4-only class rules retained from the upgraded stylesheet ---- */

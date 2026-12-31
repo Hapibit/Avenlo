@@ -2152,7 +2152,7 @@ describe('createBrowserPetCarrier', () => {
     expect(feedTrayRule).toContain('gap: 2px;')
     expect(feedTrayRule).toContain('padding: 3px 4px;')
     expect(styleSheet).toMatch(/\.avenlo-web-pet-feed-tray::before\s*\{[^}]*bottom:\s*-10px;[^}]*height:\s*12px;/u)
-    expect(styleSheet).toMatch(/\.avenlo-web-pet-feed-item\s*\{[^}]*padding:\s*2px\s+7px;[^}]*font-size:\s*11\.5px;/u)
+    expect(styleSheet).toMatch(/\.avenlo-web-pet-feed-item\s*\{[^}]*padding:\s*2px\s+7px;[^}]*font-size:\s*12px;/u)
     expect(styleSheet).toContain('var(--dsw-alias-brand-primary')
     expect(styleSheet).not.toContain('rgb(126, 8, 56)')
     expect(styleSheet).not.toContain('#fce3ee')

@@ -22,7 +22,7 @@
   min-height: 36px;
   padding: 6px 8px;
   border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 10px;
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-settings-card-fill);
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
@@ -32,9 +32,11 @@
   cursor: pointer;
 }
 
-.providerChip:hover:not(:disabled) {
-  background: var(--dsw-alias-button-floating-hover);
-  color: var(--dsw-alias-label-primary);
+@media (hover: hover) {
+  .providerChip:hover:not(:disabled) {
+    background: var(--dsw-alias-button-floating-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .providerChipActive {
@@ -44,7 +46,7 @@
 }
 
 .providerChip:focus-visible {
-  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
 
@@ -72,7 +74,7 @@
   height: 40px;
   padding: 8px 12px;
   border: 0.5px solid var(--dsw-alias-settings-input-stroke);
-  border-radius: 10px;
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-settings-input-fill);
   color: var(--dsw-alias-label-primary);
   font-size: 14px;
@@ -81,8 +83,16 @@
 }
 
 .input:focus {
-  outline: none;
   border-color: var(--dsw-alias-state-business-primary);
+}
+
+.input:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.input:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
 }
 
 .input::placeholder {

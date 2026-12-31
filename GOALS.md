@@ -42,11 +42,11 @@
 - **Non-goals**: 不为了压缩包体而拆走用户核心陪伴/桌宠/语音入口
 
 ### G6: 个性化学习助手与「学习 ↔ 记忆 ↔ 知识库」全学科闭环（P1）
-- **Baseline**: 独立顶层侧栏「学习」工作台（`packages/client/ui-avenlo-memory/src/client/study/`）已落地三档伴学模式（默认「温柔脚手架」并带逃生舱）、FSRS-6 卡片与错因本、全局原生引用预览弹窗（`KnowledgeCitationOverlay.tsx` + 一键「加入学习复习」）、学习工作台与记忆簿双向跳转，以及 QQ 主人私聊 `/复习` 微复测；本轮改动仍需在主协调器串行复跑 Vitest / Build 后终验 (2026-12-31)
-- **Target**: 保持 **学习 ↔ 记忆 ↔ 知识库** 三向实时闭环稳定：共享单一 `avenlo-core.sqlite`（4 类 FSRS-6 卡片与错因本）、跨任意主面板打开原文并一键加入复习、语音费曼/桌宠提醒/QQ 主人私聊微复测安全接入；满足 0 新增 LLM 模型工具、`oxlint` 0 错、对抗探针 0 复现与桌面 `1440×900` / 移动 `390×844` 亮暗双主题真机 `PASS`
+- **Baseline**: 原生双学习预设 `study-scaffold`（引导伴学模式）与 `study-socratic`（苏格拉底模式）已注册并保留完整标准工具集，非学习会话零伴学反问打扰（显式复习指令仍可无缝联动）；独立顶层侧栏「学习」工作台（`packages/client/ui-avenlo-memory/src/client/study/`）已移除全局暗开关、始终以对应学习预设拉起全新学习会话，并打通 FSRS-6 卡片/错因本、全局原生引用预览弹窗（`KnowledgeCitationOverlay.tsx` + 一键「加入学习复习」）、记忆簿双向跳转与 QQ 主人私聊 `/复习` 微复测 (2026-12-31)
+- **Target**: 保持 **学习 ↔ 记忆 ↔ 知识库** 三向实时闭环稳定：共享单一 `avenlo-core.sqlite`（4 类 FSRS-6 卡片与错因本）、原生双学习预设与会话标题学习徽章清晰可见、跨任意主面板打开原文并一键加入复习、语音费曼/桌宠提醒/QQ 主人私聊微复测安全接入；满足 0 新增 LLM 模型工具、`oxlint` 0 错、对抗探针 0 复现与桌面 `1440×900` / 移动 `390×844` 亮暗双主题真机 `PASS`
 - **Guardrail**: 严守 P1 静态 `tools[]` 冻结（0 新增模型工具）、P3/G2 零硬编码中文语义分类正则、三窗学习辅助预算单事务原子防透支、全出站脱敏阻断嵌套 JSON/引号键凭据、Explain 双层 iframe CSP 与 QQ 三层 `MemoryLens` 隐私隔离零降级、受保护区 0-diff 且 115 个桌宠 `.webm` 完整保留
 - **Verify**: `pnpm run verify-avenlo-invariants && pnpm exec vitest run --maxWorkers=1 packages/avenlo/contracts packages/avenlo/memory/tests/durable-retry.spec.ts packages/avenlo/memory/tests/study-workbench-and-seams.spec.ts packages/avenlo/companion/tests/study-pedagogy-and-anchor.spec.ts packages/avenlo/graph/tests/memory-fsrs-projection.spec.ts packages/avenlo/voice/tests/study-feynman-bridge.spec.ts packages/avenlo/pet/tests/study-nudge.spec.ts packages/avenlo/qq/tests/study-micro-review.spec.ts packages/client/ui-avenlo-memory/tests/study-workbench.client.spec.tsx packages/client/ui-avenlo-graph/tests/study-mastery-node.client.spec.tsx packages/client/ui-avenlo-knowledge/tests/deep-link-citation-preview.client.spec.tsx packages/client/ui-avenlo-explain/tests/study-escape-hatch-and-reaction.client.spec.tsx`
-- **Non-goals**: 不新建独立学习 SQLite 库或专用 `preset-study`，不引入重型人群级 DKT/BKT 推理服务
+- **Non-goals**: 不新建独立学习 SQLite 库，不引入重型人群级 DKT/BKT 推理服务
 
 ### G7: 工程分发卫生 — 清除纯意外冗余与 `.blockmap` 增量自动更新（P2 卫生护栏，服务于 G1–G6）
 - **Baseline**: `apps/desktop/scripts/prepare-bundled-ocr.ts` 已钉死 CPU PP-OCRv5 模型与 `bge-small-zh-v1.5` INT8 ONNX（`24,010,842` 字节）及词表（`109,540` 字节），`electron-builder-config.mjs` 已将全部独立子进程 Worker（`index-worker.js`、`local-pdf-ocr.mjs`、`local-onnx-embed-worker.mjs`、`dsh-avenlo-observation/lib/types/**/*` 及 `silk-wasm/lib/**/*.wasm`）加入 `asarUnpack` 并补齐 `app.asar.unpacked` 路径重写，`packages/avenlo/pet/assets/dsh-pet/` 完整保留 115 个 `.webm` 动作 (2026-12-31)

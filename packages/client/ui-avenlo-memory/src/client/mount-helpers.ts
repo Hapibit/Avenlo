@@ -392,11 +392,32 @@ function submitSessionComposerDraft(ctx: Context, sessionId: SessionId): void {
   }
 }
 
+function hasReadyWorkspaceAvailable(ctx: Context): boolean {
+  const workspaces = optionalService(ctx, 'workspaces')
+  if (workspaces === undefined) return true
+  const list: unknown = Reflect.get(workspaces, 'list')
+  const listGetSnapshot = getOptionalMethod(list, 'getSnapshot')
+  const directGetSnapshot = getOptionalMethod(workspaces, 'getSnapshot')
+  const getSnapshot = listGetSnapshot ?? directGetSnapshot
+  if (getSnapshot === undefined) return true
+  const target = listGetSnapshot !== undefined ? list : workspaces
+  try {
+    const snapshot: unknown = getSnapshot.call(target)
+    if (!isPlainRecord(snapshot)) return true
+    if (typeof snapshot.phase === 'string' && snapshot.phase !== 'ready') return false
+    if (!Array.isArray(snapshot.items)) return true
+    return snapshot.items.length > 0
+  } catch {
+    return true
+  }
+}
+
 /**
- * Deliver a guided study prompt into the active root session composer (or start a fresh session
- * when none exist) and switch the main pane back to Conversation.
+ * Deliver a guided study prompt into a fresh dedicated learning session when `detail.agentPreset`
+ * is specified (never polluting an active coding/work session), or into the explicitly targeted
+ * or active root session composer otherwise, and switch the main pane back to Conversation.
  * @param ctx - Client Cordis context.
- * @param detail - Prompt text and optional target session/send flags.
+ * @param detail - Prompt text and optional target session/preset/send flags.
  * @returns Whether a conversation composer or new session accepted the prompt.
  */
 export async function deliverStudyPromptInContext(
@@ -406,6 +427,23 @@ export async function deliverStudyPromptInContext(
   const prompt = nonEmptyString(detail.prompt)
   if (prompt === undefined) return false
   const explicitSession = nonEmptyString(detail.sessionId) as SessionId | undefined
+  const requestedPreset = detail.agentPreset === 'study-scaffold' || detail.agentPreset === 'study-socratic'
+    ? detail.agentPreset
+    : undefined
+  const uiWorkspace = optionalService(ctx, 'uiWorkspace')
+  const startSession = getOptionalMethod(uiWorkspace, 'startSession')
+
+  if (requestedPreset !== undefined && explicitSession === undefined && uiWorkspace !== undefined && startSession !== undefined) {
+    try {
+      const hasWorkspace = hasReadyWorkspaceAvailable(ctx)
+      startSession.call(uiWorkspace, undefined, { prompt, agentPreset: requestedPreset, whenDraftExists: 'replace' })
+      return hasWorkspace
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'uiWorkspace.startSession', error)
+      return false
+    }
+  }
+
   const sessions = readAvailableRootSessions(ctx)
   const fallbackSession = (sessions.find(item => item.live)?.id ?? sessions[0]?.id) as SessionId | undefined
   const targetSessionId = explicitSession ?? fallbackSession
@@ -419,13 +457,15 @@ export async function deliverStudyPromptInContext(
       return true
     }
   }
-  const uiWorkspace = optionalService(ctx, 'uiWorkspace')
-  const startSession = getOptionalMethod(uiWorkspace, 'startSession')
   if (uiWorkspace !== undefined && startSession !== undefined) {
     try {
-      switchToConversationPanel(ctx)
-      startSession.call(uiWorkspace, undefined, { prompt, whenDraftExists: 'append' })
-      return true
+      const hasWorkspace = hasReadyWorkspaceAvailable(ctx)
+      startSession.call(uiWorkspace, undefined, {
+        prompt,
+        whenDraftExists: 'replace',
+        ...(requestedPreset === undefined ? {} : { agentPreset: requestedPreset }),
+      })
+      return hasWorkspace
     } catch (error: unknown) {
       logOptionalError(ctx.logger, 'uiWorkspace.startSession', error)
     }
@@ -658,8 +698,13 @@ export function registerStudyReactionAndPromptBridge(
     const prompt = nonEmptyString(raw.prompt)
     if (prompt === undefined) return
     event.preventDefault()
+    const parsedPreset: 'study-scaffold' | 'study-socratic' | undefined =
+      raw.agentPreset === 'study-scaffold' || raw.agentPreset === 'study-socratic'
+        ? raw.agentPreset
+        : undefined
     const parsedDetail: StudyPromptEventDetail = {
       prompt,
+      ...(parsedPreset === undefined ? {} : { agentPreset: parsedPreset }),
       ...pickDefined({
         send: raw.send === true ? true : undefined,
         sessionId: nonEmptyString(raw.sessionId),

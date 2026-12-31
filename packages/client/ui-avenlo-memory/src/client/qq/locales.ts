@@ -133,6 +133,8 @@ export interface QqLoginCopy {
   readonly qrPlaceholderInstalling: string
   readonly qrPlaceholderNeedBridge: string
   readonly qrPlaceholderIdle: string
+  readonly stepGuideNeedAck: string
+  readonly stepGuideNeedQr: string
   readonly phoneStepsTitle: string
   readonly phoneStep1: string
   readonly phoneStep2: string
@@ -354,6 +356,8 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
       qrPlaceholderInstalling: 'Installing bridge…',
       qrPlaceholderNeedBridge: 'Click button to install',
       qrPlaceholderIdle: 'Click to get QR code',
+      stepGuideNeedAck: 'Confirm alt account above, then click below to install and get a login QR code.',
+      stepGuideNeedQr: 'Click below to start the bridge and get a login QR code.',
       phoneStepsTitle: 'Open mobile QQ, scan the QR code, and confirm login on your phone.',
       phoneStep1: '1. Open mobile QQ → tap "+" → Scan',
       phoneStep2: '2. Scan the QR code',
@@ -619,6 +623,8 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
     qrPlaceholderInstalling: '正在安装连接服务…',
     qrPlaceholderNeedBridge: '点右侧按钮安装并扫码',
     qrPlaceholderIdle: '点右侧按钮获取二维码',
+    stepGuideNeedAck: '勾选确认后即可安装并扫码登录',
+    stepGuideNeedQr: '点击下方按钮启动并获取登录二维码',
     phoneStepsTitle: '打开手机 QQ 扫一扫二维码，并在手机上点「确认登录」。',
     phoneStep1: '1. 打开手机 QQ，点右上角「+」→ 扫一扫',
     phoneStep2: '2. 扫描二维码',
@@ -691,7 +697,7 @@ export function createQqTranslator(locale: QqLocale): QqTranslator {
         const stateText = running ? '运行中' : '未启动'
         return `${ver}（${stateText}）· 本地端口 ${webuiPort} / ${onebotPort}`
       }
-      return '首次安装将下载独立运行组件（约 124 MB），不依赖也不冲突桌面 QQ。'
+      return '首次安装将下载独立运行组件（约 124 MB），独立于桌面 QQ，互不冲突。'
     },
     biliPhaseText: (phase) => {
       if (phase === 'expired') return '二维码已过期，功能已停用'

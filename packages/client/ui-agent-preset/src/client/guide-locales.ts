@@ -1,5 +1,18 @@
 /** Curated help for shipped presets, kept separate from their short picker copy. */
+import {
+  studyGuideDe,
+  studyGuideEn,
+  studyGuideEs,
+  studyGuideFr,
+  studyGuideJa,
+  studyGuidePt,
+  studyGuideRu,
+  studyGuideZh,
+} from './study-guide-locales.ts'
+
+/** English preset guide copy merged with Guided Study and Socratic Study guidance. */
 export const guideEn = {
+  ...studyGuideEn,
   modeExplanation: 'Mode details',
   howToUse: 'How to use',
   guideSections: 'Guide sections',
@@ -111,6 +124,7 @@ export type PresetGuideKey = keyof typeof guideEn
 
 /** Simplified Chinese help. Examples describe suggested tasks, not recorded runs. */
 export const guideZh: Record<PresetGuideKey, string> = {
+  ...studyGuideZh,
   modeExplanation: '模式说明',
   howToUse: '如何使用',
   guideSections: '帮助内容',
@@ -219,6 +233,7 @@ export const guideZh: Record<PresetGuideKey, string> = {
 
 /** Japanese copy, checked against the English keys. */
 export const guideJa = {
+  ...studyGuideJa,
   'modeExplanation': 'モードの詳細',
   'howToUse': '使い方',
   'guideSections': 'ガイドのセクション',
@@ -274,6 +289,7 @@ export const guideJa = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const guideEs = {
+  ...studyGuideEs,
   modeExplanation: 'Detalles del modo',
   howToUse: 'como usar',
   guideSections: 'Secciones de guía',
@@ -381,6 +397,7 @@ export const guideEs = {
 
 /** French dictionary, checked against the English keys. */
 export const guideFr = {
+  ...studyGuideFr,
   modeExplanation: 'Détails du mode',
   howToUse: 'Comment utiliser',
   guideSections: 'Sections du guide',
@@ -488,6 +505,7 @@ export const guideFr = {
 
 /** German dictionary, checked against the English keys. */
 export const guideDe = {
+  ...studyGuideDe,
   modeExplanation: 'Modusdetails',
   howToUse: 'Wie zu verwenden',
   guideSections: 'Leitfadenabschnitte',
@@ -595,6 +613,7 @@ export const guideDe = {
 
 /** Russian dictionary, checked against the English keys. */
 export const guideRu = {
+  ...studyGuideRu,
   modeExplanation: 'Подробности режима',
   howToUse: 'Как использовать',
   guideSections: 'Разделы руководства',
@@ -703,6 +722,7 @@ export const guideRu = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const guidePt = {
+  ...studyGuidePt,
   modeExplanation: 'Detalhes do modo',
   howToUse: 'Como usar',
   guideSections: 'Seções do guia',

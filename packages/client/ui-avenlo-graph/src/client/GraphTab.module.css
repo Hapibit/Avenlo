@@ -465,9 +465,6 @@
   --avenlo-inspector-top: 54px;
 }
 
-.workspace[data-top-banners="1"] { --avenlo-inspector-top: 96px; }
-.workspace[data-top-banners="2"] { --avenlo-inspector-top: 134px; }
-
 .canvas {
   position: relative;
   flex: 1 1 auto;

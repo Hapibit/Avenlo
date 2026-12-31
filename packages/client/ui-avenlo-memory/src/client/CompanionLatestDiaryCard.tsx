@@ -115,9 +115,33 @@ export function CompanionLatestDiaryCard({
     : empty ? translateDiary(locale, 'latestDiaryWriteFirst') : writeLabel
   const canWrite = canGenerate && onWriteDiary && write
   if (!snapshotLoaded && !canWrite && !onOpenLife) return null
+  if (empty && !latestDiary) {
+    return (
+      <section className={`${css.card} ${css.emptyRow}`} aria-label={title} data-avenlo-latest-diary="empty">
+        <div className={css.emptyMeta}>
+          <p className={css.emptyHint}>{translateDiary(locale, 'latestDiaryEmptyTitle')}</p>
+          {schedulerStatus && <SchedulerStatusReadout
+            status={schedulerStatus} locale={locale} compact
+          />}
+        </div>
+        <div className={css.actions}>
+          {canWrite && (
+            <Button size="sm" variant="outline" icon={<IconListPenOutlineRegular size={16} />} disabled={busy} onClick={onWriteDiary}>
+              {write}
+            </Button>
+          )}
+          {onOpenLife && (
+            <button type="button" className={css.lifeLink} onClick={onOpenLife}>
+              {translateDiary(locale, 'latestDiaryOpenLife')}
+            </button>
+          )}
+        </div>
+      </section>
+    )
+  }
   return (
     <section className={css.card} aria-label={title}
-      data-avenlo-latest-diary={!snapshotLoaded ? 'loading' : latestDiary ? 'populated' : empty ? 'empty' : 'count-only'}>
+      data-avenlo-latest-diary={!snapshotLoaded ? 'loading' : latestDiary ? 'populated' : 'count-only'}>
       {latestDiary && (
         <>
           <header className={css.header}>
@@ -129,7 +153,7 @@ export function CompanionLatestDiaryCard({
       )}
       {snapshotLoaded && !latestDiary && (
         <p className={css.emptyHint}>
-          {empty ? translateDiary(locale, 'latestDiaryEmptyTitle') : translateDiary(locale, 'latestDiaryStoredSummary', { count })}
+          {translateDiary(locale, 'latestDiaryStoredSummary', { count })}
         </p>
       )}
       {schedulerStatus && <SchedulerStatusReadout
@@ -144,7 +168,7 @@ export function CompanionLatestDiaryCard({
         {count > 0 && <span className={css.countMeta}>{translateDiary(locale, 'latestDiaryCount', { count })}</span>}
         {onOpenLife && (
           <Button size="sm" variant="ghost" onClick={onOpenLife}>
-            {translateDiary(locale, empty ? 'latestDiaryOpenLife' : 'latestDiaryReadAll')}
+            {translateDiary(locale, 'latestDiaryReadAll')}
           </Button>
         )}
       </div>

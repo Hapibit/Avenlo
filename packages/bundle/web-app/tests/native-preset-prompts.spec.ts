@@ -420,4 +420,103 @@ describe('web-app static preset prompts & tool-table freeze', () => {
       })
     }
   })
+
+  it('defines preset-study-scaffold and preset-study-socratic with pedagogy prompts, full standard tools, and zero retired slugs', () => {
+    const asString = (value: unknown): string => (typeof value === 'string' ? value : '')
+    const { byId } = loadMergedWebAppEntries()
+
+    const cases = [
+      {
+        rowId: 'preset-study-scaffold',
+        id: 'study-scaffold',
+        order: 2.1,
+        mustContain: ['Guided Study mode', '3-Step Progressive Hint Ladder', 'Anti-Sycophancy', 'Graceful Escape Hatch', 'avenlo_kb_search', 'avenlo_explain_widget', 'FSRS'],
+      },
+      {
+        rowId: 'preset-study-socratic',
+        id: 'study-socratic',
+        order: 2.2,
+        mustContain: ['Socratic Study mode', 'Feynman teach-back', 'Anti-Sycophancy', 'Graceful Escape Hatch', 'avenlo_kb_search', 'avenlo_explain_widget', 'FSRS'],
+      },
+    ] as const
+
+    for (const spec of cases) {
+      const row = byId.get(spec.rowId)
+      expect(row, `missing ${spec.rowId}`).toBeDefined()
+      expect(row?.['name']).toBe('@deepseek-ai/dsh-agent-preset')
+      const cfg = row?.['config']
+      expect(isRecord(cfg)).toBe(true)
+      if (!isRecord(cfg)) continue
+      expect(cfg['id']).toBe(spec.id)
+      expect(cfg['order']).toBe(spec.order)
+
+      const plugins = getRecordList(cfg['plugins'])
+      const byPluginId = new Map(plugins.map(plugin => [asString(plugin['id']), plugin] as const))
+      for (const requiredId of [
+        'persona',
+        'tool-bash',
+        'tool-pwsh',
+        'tool-fs',
+        'tool-fs-search',
+        'tool-jobs',
+        'tool-schedule',
+        'skill-filesystem',
+        'tool-skill',
+        'command-goal',
+        'tool-goal',
+        'planning',
+        'compaction',
+        'tool-subagent-control',
+        'tool-subagent',
+        'tool-subagent-fork',
+        'tool-ask-user',
+        'tool-todo',
+        'tool-web',
+        'tool-cordis',
+        'present',
+        'tool-document',
+        'tool-plugin-manager',
+      ]) {
+        expect(byPluginId.has(requiredId), `${spec.rowId} missing full standard plugin "${requiredId}"`).toBe(true)
+      }
+
+      const personaCfg = byPluginId.get('persona')?.['config']
+      const prefix = isRecord(personaCfg) ? asString(personaCfg['prefix']) : ''
+      for (const token of spec.mustContain) {
+        expect(prefix, `${spec.rowId} persona missing "${token}"`).toContain(token)
+      }
+      const serialized = JSON.stringify(row)
+      for (const slug of RETIRED_SLUGS) {
+        expect(serialized, `${spec.rowId} leaked retired slug "${slug}"`).not.toContain(slug)
+      }
+    }
+
+    // All shipped presets have strictly unique, monotonic orders with both study presets adjacent after chat
+    // and upstream preset plugins preserved on order-only patches.
+    const shippedPresets = [...byId.values()]
+      .filter(entry => entry['name'] === '@deepseek-ai/dsh-agent-preset' && isRecord(entry['config']))
+      .map((entry) => {
+        const cfg = entry['config'] as Record<string, unknown>
+        return {
+          id: asString(cfg['id']),
+          order: typeof cfg['order'] === 'number' ? cfg['order'] : Number.NaN,
+          pluginCount: getRecordList(cfg['plugins']).length,
+        }
+      })
+      .sort((a, b) => a.order - b.order)
+
+    expect(shippedPresets.map(p => [p.id, p.order])).toEqual([
+      ['super-agent', 0],
+      ['standard', 1],
+      ['chat', 2],
+      ['study-scaffold', 2.1],
+      ['study-socratic', 2.2],
+      ['ptc', 3],
+      ['minimal', 4],
+      ['cordis', 5],
+    ])
+    for (const preset of shippedPresets) {
+      expect(preset.pluginCount, `preset "${preset.id}" lost its plugins after overlay`).toBeGreaterThan(0)
+    }
+  })
 })

@@ -394,8 +394,9 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
       img.addEventListener('load', () => { requestInputSync() }, { once: true })
       const hasRichImg = actionsRow !== undefined || Boolean(detail)
       status.classList.add('has-img')
-      status.classList.toggle('has-actions', hasRichImg && actionsRow !== undefined)
+      status.classList.toggle('has-actions', recallBtn !== undefined || (hasRichImg && actionsRow !== undefined))
       status.replaceChildren(
+        ...(recallBtn ? [recallBtn] : []),
         ...(capsuleEl ? [capsuleEl] : []),
         img,
         el(document, 'span', { className: hasRichImg ? 'pet-bubble-title' : 'pet-bubble-caption', text }),

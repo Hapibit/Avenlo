@@ -656,9 +656,9 @@ describe('SettingsPanel consumer grouping (<= 4 top-level categories)', () => {
     expect(topButtons).toHaveLength(4)
     expect(topButtons.map(btn => btn.textContent)).toEqual(['通用设置', '模型', '陪伴与多端', '记忆与知识库'])
 
-    // General group exposes 3 sub-tabs.
+    // General group exposes 3 sub-tabs without repeating the parent group title.
     expect(screen.getByRole('tablist', { name: '通用设置' })).toBeTruthy()
-    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['通用设置', '对话角色', '远程连接'])
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['基础', '对话角色', '远程连接'])
     expect(screen.getByTestId('section-general')).toBeTruthy()
 
     // Switch to Companion & Voice group and navigate sub-tabs via click + ArrowRight/Home/End.

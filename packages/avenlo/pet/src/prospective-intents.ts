@@ -15,6 +15,7 @@ export type ProspectiveTriggerCue =
   | 'overdue'
   | 'due-soon'
   | 'time-window'
+  | 'tomorrow'
   | 'return-greeting'
   | 'idle-gentle'
 
@@ -701,6 +702,16 @@ function classifyCueAndPriority(
   nowMs: number,
 ): { readonly triggerCue: ProspectiveTriggerCue; readonly priority: number } {
   const sourceWeight = source === 'pet-todo' ? 3 : source === 'companion-promise' ? 2 : 1
+  const nowDate = new Date(nowMs)
+  const endTodayMs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+    23,
+    59,
+    59,
+    999,
+  ).getTime()
   if (dueAt !== undefined && Number.isFinite(dueAt) && dueAt > 0) {
     if (dueAt <= nowMs) {
       return { triggerCue: 'overdue', priority: 100 + sourceWeight }
@@ -708,18 +719,25 @@ function classifyCueAndPriority(
     if (dueAt - nowMs <= DUE_SOON_WINDOW_MS) {
       return { triggerCue: 'due-soon', priority: 85 + sourceWeight }
     }
-    if (dueAt - nowMs <= DAY_MS) {
+    if (dueAt <= endTodayMs) {
       return { triggerCue: 'time-window', priority: 65 + sourceWeight }
+    }
+    if (dueAt <= endTodayMs + DAY_MS) {
+      return { triggerCue: 'tomorrow', priority: 52 + sourceWeight }
     }
     return { triggerCue: 'idle-gentle', priority: 40 + sourceWeight }
   }
   if (targetDate !== undefined && /^\d{4}-\d{2}-\d{2}$/u.test(targetDate)) {
     const today = localDayOf(nowMs)
+    const tomorrow = localDayOf(endTodayMs + 1_000)
     if (targetDate < today) {
       return { triggerCue: 'overdue', priority: 90 + sourceWeight }
     }
     if (targetDate === today) {
       return { triggerCue: 'time-window', priority: 70 + sourceWeight }
+    }
+    if (targetDate === tomorrow) {
+      return { triggerCue: 'tomorrow', priority: 55 + sourceWeight }
     }
     return { triggerCue: 'idle-gentle', priority: 45 + sourceWeight }
   }
@@ -816,6 +834,7 @@ const CUE_LABEL: Readonly<Record<ProspectiveTriggerCue, string>> = {
   overdue: '已临近/到期',
   'due-soon': '2小时内到期',
   'time-window': '今日待办/约定',
+  tomorrow: '明日待办/约定',
   'return-greeting': '重逢可轻提',
   'idle-gentle': '空闲可温和跟进',
 }

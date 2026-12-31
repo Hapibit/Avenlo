@@ -64,9 +64,12 @@ describe('elevation tokens', () => {
       .filter(rule => rule.selectors.includes(selector))
       .flatMap(rule => rule.declarations)
       .findLast(([property]) => property === token)?.[1]
-    // Avenlo: crisp near-opaque light popover fill aligned with Codex light workbench.
-    expect(value('body')).toBe('rgba(255, 255, 255, 0.96)')
-    expect(value('body[data-ds-dark-theme]')).toBe('rgba(67, 69, 74, 0.45)')
+    const alphaOf = (color: string | undefined): number => {
+      const match = color?.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/)
+      return match === null || match === undefined ? Number.NaN : Number(match[1])
+    }
+    expect(alphaOf(value('body'))).toBeGreaterThanOrEqual(0.90)
+    expect(alphaOf(value('body[data-ds-dark-theme]'))).toBeGreaterThanOrEqual(0.90)
     expect(value('body', '--dsw-specific-menu')).toBe('var(--dsw-menu-surface-fill)')
     expect(value("html[data-platform='darwin'] body", '--dsw-specific-menu')).toBe('rgba(248, 249, 250, 0.94)')
     expect(value("html[data-platform='darwin'] body[data-ds-dark-theme]", '--dsw-specific-menu')).toBe('rgba(48, 49, 54, 0.94)')

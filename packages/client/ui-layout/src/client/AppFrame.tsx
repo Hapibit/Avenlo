@@ -193,17 +193,20 @@ export function AppFrame({
       if (width > 0) actions.setViewportWidth(width)
     }
     measure()
-    const observer = new ResizeObserver(() => {
+    const onResize = () => {
       if (disposed) return
       raf ??= requestAnimationFrame(() => {
         raf = null
         measure()
       })
-    })
+    }
+    const observer = new ResizeObserver(onResize)
     observer.observe(el)
+    window.addEventListener('resize', onResize)
     return () => {
       disposed = true
       observer.disconnect()
+      window.removeEventListener('resize', onResize)
       if (raf !== null) cancelAnimationFrame(raf)
     }
   }, [actions])
